@@ -79,7 +79,7 @@ def _read_commit_windows() -> CommitReading:
 
     info = PerformanceInformation()
     info.cb = ctypes.sizeof(info)
-    if not ctypes.WinDLL("psapi").GetPerformanceInfo(ctypes.byref(info), info.cb):
+    if not ctypes.WinDLL("psapi").GetPerformanceInfo(ctypes.byref(info), info.cb):  # type: ignore[attr-defined,unused-ignore]  # WinDLL exists only in the Windows ctypes stubs
         raise OSError("GetPerformanceInfo failed")
     page = int(info.PageSize)
     return CommitReading(limit_bytes=int(info.CommitLimit) * page, committed_bytes=int(info.CommitTotal) * page)
