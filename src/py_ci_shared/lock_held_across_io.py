@@ -38,7 +38,7 @@ from typing import Optional, Union
 
 from ._core import Finding, ImportAliases, ParsedFile, child_nodes, scan_python
 from ._core import walk as shared_walk
-from ._core.node_index import nodes_of, tree_memo
+from ._core.node_index import nodes_of, parent_map, tree_memo
 
 __all__ = ["RULE", "assert_no_lock_held_across_io", "find_lock_held_across_io", "is_lock_like", "module_lock_names"]
 
@@ -91,20 +91,29 @@ def _module_lock_names(tree: ast.Module) -> frozenset[str]:
     names of guard helpers: a function whose body takes such a lock in a ``with``, so ``with self._guard():`` holds it."""
     names: set[str] = set()
     aliases = ImportAliases.from_tree(tree)
-    for node in shared_walk(tree):
-        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call) and _constructor_name(node.value, aliases) in LOCK_CONSTRUCTORS:
+    for node in nodes_of(tree, ast.Assign):
+        if isinstance(node.value, ast.Call) and _constructor_name(node.value, aliases) in LOCK_CONSTRUCTORS:
             names.update(_last_segment(t) for t in node.targets if _last_segment(t))
-    for node in shared_walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and _takes_a_lock(node, names):
-            names.add(node.name)
+    # The with-statements under each function (nested ones under every enclosing function), from one climb of the parent table per
+    # with-statement instead of a walk of every function's subtree; the functions are still judged in walk order against the growing name set.
+    parents = parent_map(tree)
+    withs_in: dict[int, list[ast.AST]] = {}
+    for with_node in nodes_of(tree, ast.With, ast.AsyncWith):
+        cur = parents.get(id(with_node))
+        while cur is not None:
+            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                withs_in.setdefault(id(cur), []).append(with_node)
+            cur = parents.get(id(cur))
+    for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
+        if _takes_a_lock(withs_in.get(id(fn), ()), names):
+            names.add(fn.name)
     return frozenset(names)
 
 
-def _takes_a_lock(fn: ast.AST, lock_names: set[str]) -> bool:
-    return any(
-        isinstance(node, (ast.With, ast.AsyncWith)) and any(is_lock_like(item.context_expr, frozenset(lock_names)) for item in node.items)
-        for node in shared_walk(fn)
-    )
+def _takes_a_lock(withs: Iterable[ast.AST], lock_names: set[str]) -> bool:
+    """Whether any of *withs* (the with-statements of one function) holds a lock-like item under the names known so far."""
+    known = frozenset(lock_names)
+    return any(isinstance(node, (ast.With, ast.AsyncWith)) and any(is_lock_like(item.context_expr, known) for item in node.items) for node in withs)
 
 
 _NON_THREAD_LOCK = re.compile(r"(?i)(^|_)(file_?lock|flock|advisory_?lock|claim_?lock)$|^(file_?lock|portalocker|fcntl)")

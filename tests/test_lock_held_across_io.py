@@ -233,3 +233,22 @@ def test_sync_with_on_a_thread_lock_still_flags_a_sleep(tmp_path):
                     time.sleep(1)
     """
     assert len(_lines(tmp_path, body)) == 1
+
+
+def test_guard_helpers_are_found_without_a_walk_of_every_function(monkeypatch):
+    """`module_lock_names` walked the subtree of every function to see whether it takes a lock; the with-statements are now collected once per tree, with the same names (a guard helper, a helper that calls under it, nested functions)."""
+    import ast
+
+    from py_ci_shared import lock_held_across_io as module
+
+    source = (
+        "import threading\n\n_state_lock = threading.Lock()\n\n\ndef guard():\n    with _state_lock:\n        return 1\n\n\ndef outer():\n    def inner():\n        with guard():\n            return 2\n    return inner\n\n\n"
+        "def plain(x):\n    return x\n\n\nclass K:\n    def m(self):\n        with self._lock:\n            return 3\n"
+    )
+    tree = ast.parse(source)
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("walk of a function subtree")
+
+    monkeypatch.setattr(module, "shared_walk", refuse)
+    assert module._module_lock_names(tree) == frozenset({"_state_lock", "guard", "outer", "inner", "m"})
