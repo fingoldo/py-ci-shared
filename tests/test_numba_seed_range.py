@@ -195,3 +195,37 @@ def test_find_takes_min_files_and_allow_unparsed(tmp_path):
     assert_numba_seeds_fit_int64(tmp_path, use_git=False, allow_unparsed=True)
     with pytest.raises(EmptyScanError):
         find_wide_numba_seeds(tmp_path, use_git=False, min_files=5, allow_unparsed=True)
+
+
+def test_a_file_with_no_seeding_call_builds_no_scope_tables(tmp_path: Path, monkeypatch):
+    """The word "seed" in a comment or a variable name made the gate walk every node of the file and build its assignment tables (14.6 s on mlframe); only a seeding call needs them."""
+    from py_ci_shared import numba_seed_range as gate
+
+    (tmp_path / "m.py").write_text("# the seed of the run\nseed_value = 3\n\n\ndef f(x):\n    return x + seed_value\n", encoding="utf-8")
+    clear_parse_cache()
+
+    def banned(tree):
+        raise AssertionError("scope tables built for a file without a seeding call")
+
+    monkeypatch.setattr(gate, "_assigned", banned)
+    assert find_wide_numba_seeds(tmp_path, min_files=1) == []
+
+
+def test_calls_in_nested_functions_see_the_assignments_of_every_enclosing_scope(tmp_path: Path):
+    src = HEADER + textwrap.dedent("""
+        WIDE = struct.unpack("<Q", os.urandom(8))[0]
+
+        def outer():
+            local = struct.unpack("<Q", os.urandom(8))[0]
+
+            def inner():
+                set_numba_random_seed(local)
+                set_numba_random_seed(WIDE)
+                set_numba_random_seed(7)
+
+            return inner
+        """)
+    (tmp_path / "m.py").write_text(src, encoding="utf-8")
+    clear_parse_cache()
+    found = find_wide_numba_seeds(tmp_path, min_files=1)
+    assert [(f.rule, f.message.split(":")[0]) for f in found] == [(RULE, "outer.inner")] * 2

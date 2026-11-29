@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 from ._core import Finding, ImportAliases, ParsedFile, child_nodes, tree_cached
-from ._core.node_index import walk as _fast_walk
+from ._core.node_index import nodes_of, parent_map
 from ._gate_report import collect_findings, enclosing_functions, line_has_marker, report
 
 __all__ = ["RULE", "REFRESH_FLAG", "find_wide_numba_seeds", "assert_numba_seeds_fit_int64"]
@@ -149,8 +149,8 @@ def _wide_call(node: ast.Call, aliases: ImportAliases) -> Optional[str]:
 
 def _njit_seeders(tree: ast.Module, aliases: ImportAliases) -> set[str]:
     out: set[str] = set()
-    for node in _fast_walk(tree):
-        if isinstance(node, ast.FunctionDef) and _SINK_NAME.search(node.name):
+    for node in nodes_of(tree, ast.FunctionDef):
+        if _SINK_NAME.search(node.name):
             for deco in node.decorator_list:
                 target = deco.func if isinstance(deco, ast.Call) else deco
                 if (aliases.qualified_name(target) or "").rsplit(".", 1)[-1] in ("njit", "jit", "generated_jit"):
@@ -180,30 +180,37 @@ def _assigned(tree: ast.Module) -> dict[int, dict[str, list[ast.expr]]]:
 
 
 class _FileCheck:
-    """Numba seeding calls in one file whose argument can reach ``2**63``."""
+    """Numba seeding calls in one file whose argument can reach ``2**63``.
+
+    Only a call can be a sink, so the calls are read from the tree's node index instead of by a walk of every node that carries a scope list down it; the scope chain of a call is
+    read from its parents, and the tables that only a candidate call needs (the assignments of each scope, the enclosing function names, the source lines) are built when the first candidate
+    appears. Findings are the same, in the same order (calls in walk order are in source order up to the nesting the old walk shared)."""
 
     def __init__(self, parsed: ParsedFile) -> None:
         self.parsed = parsed
+        self.tree = parsed.tree
         self.aliases = ImportAliases.from_tree(parsed.tree)
         self.njit_seeders = _njit_seeders(parsed.tree, self.aliases)
-        self.assigned = _assigned(parsed.tree)
-        self.functions = enclosing_functions(parsed.tree)
-        self.lines = parsed.source.splitlines()
         self.out: list[Finding] = []
 
     def run(self) -> list[Finding]:
-        self._scan(self.parsed.tree, [id(self.parsed.tree)])
+        sinks = [call for call in nodes_of(self.tree, ast.Call) if self._is_sink(call)]
+        if not sinks:
+            return self.out
+        self.assigned = _assigned(self.tree)
+        self.functions = enclosing_functions(self.tree)
+        self.lines = self.parsed.source.splitlines()
+        parents = parent_map(self.tree)
+        for call in sorted(sinks, key=lambda c: (c.lineno, c.col_offset)):
+            scopes: list[int] = []
+            parent = parents.get(id(call))
+            while parent is not None:
+                if isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    scopes.append(id(parent))
+                parent = parents.get(id(parent))
+            scopes.append(id(self.tree))
+            self._check(call, scopes)
         return self.out
-
-    def _scan(self, node: ast.AST, scopes: list[int]) -> None:
-        # An explicit stack in source order, not recursion: a deep expression in a generated module must not reach the recursion limit.
-        pending: list[tuple[ast.AST, list[int]]] = [(child, scopes) for child in reversed(child_nodes(node))]
-        while pending:
-            child, current = pending.pop()
-            if isinstance(child, ast.Call):
-                self._check(child, current)
-            inner = [id(child), *current] if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) else current
-            pending.extend((grandchild, inner) for grandchild in reversed(child_nodes(child)))
 
     def _source_of(self, arg: ast.expr, scopes: list[int]) -> Optional[str]:
         direct = _wide_source(arg, self.aliases)
