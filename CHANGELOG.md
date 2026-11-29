@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.19)
 
+- `drifted_duplicate_functions` computes the display path of a function (`_under_roots`) only for the members of a reported group, not for every module-level function of the tree (mlframe `src` 6.4 s to 4.7 s, autopsia `tests` 7.9 s to 1.5 s CPU, parse warm; identical groups: 18, 189, 23, 68, 10 and 38). Nothing to do.
+
 - `import_side_effects.find_import_time_env_mutations` skips a file that spells none of `environ`, `putenv`, `unsetenv` (an import-time env write names one under any alias): mlframe `tests` 2.5 s to 1.8 s, autopsia `tests` 0.8 s to 0.5 s CPU, parse warm; identical keys (0 and 4). Nothing to do.
 
 - `nondiscriminating_shapes._late_skip` looks for a `pytest.skip` call first and returns when the test has none (almost every test), builds the computing-statement list only then, and builds the whole parent table only for a skip that can still decide the verdict: mlframe `tests` 38.4 s to 29.6 s, autopsia `tests` 11.9 s to 9.6 s, glossum `tests` 8.5 s to 6.9 s CPU, parse warm; identical shapes (89, 26 and 115 tests). Nothing to do.

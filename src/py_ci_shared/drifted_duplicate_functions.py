@@ -189,7 +189,7 @@ def _groups_from(scan: ScanResult, similarity: float, roots: Sequence[Path] = ()
     groups: dict[tuple[str, str], list[tuple[Path, int, _FunctionNode]]] = defaultdict(list)
     for parsed in scan:
         for node in _module_level_functions(parsed.tree):
-            groups[(node.name, _signature_key(node))].append((_under_roots(Path(parsed.path), roots), node.lineno, node))
+            groups[(node.name, _signature_key(node))].append((Path(parsed.path), node.lineno, node))
 
     found: list[DriftGroup] = []
     for (name, _signature), members in groups.items():
@@ -200,7 +200,7 @@ def _groups_from(scan: ScanResult, similarity: float, roots: Sequence[Path] = ()
             continue
         best = _best_pair_ratio(dumps, similarity)
         if best >= similarity:
-            found.append(DriftGroup(name, [(p, line) for p, line, _ in members], best, len(set(dumps))))
+            found.append(DriftGroup(name, [(_under_roots(p, roots), line) for p, line, _ in members], best, len(set(dumps))))  # the display path only for a reported group
     return sorted(found, key=lambda g: (-g.similarity, g.name))
 
 

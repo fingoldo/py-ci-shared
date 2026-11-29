@@ -288,3 +288,19 @@ def test_only_functions_that_share_a_name_and_signature_are_rendered(tmp_path: P
     groups = find_drifted_duplicate_functions([tmp_path])
     assert [g.name for g in groups] == ["_fit_baseline"]
     assert sorted(rendered) == ["_fit_baseline", "_fit_baseline"]
+
+
+def test_the_display_path_is_computed_only_for_a_reported_group(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every module-level function of the tree used to get its display path up front; only the members of a reported group need one."""
+    from py_ci_shared import drifted_duplicate_functions as module
+
+    _write(tmp_path, "a.py", _baseline())
+    _write(tmp_path, "b.py", _baseline("    total += 1"))
+    for i in range(30):
+        _write(tmp_path, f"solo{i}.py", [f"def only_{i}(x):", f"    return x + {i}"])
+    asked: list[int] = []
+    real = module._under_roots
+    monkeypatch.setattr(module, "_under_roots", lambda path, roots: asked.append(1) or real(path, roots))
+    groups = find_drifted_duplicate_functions([tmp_path])
+    assert [g.name for g in groups] == ["_fit_baseline"]
+    assert len(asked) == 2  # the two members of the one reported group
