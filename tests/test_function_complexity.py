@@ -116,3 +116,64 @@ def test_a_corrupt_baseline_is_named_unreadable_not_a_json_traceback(tmp_path, r
     baseline.write_text("{not json", encoding="utf-8")
     with pytest.raises(pytest.fail.Exception, match=r"b\.json is unreadable .*fix or delete it"):
         assert_complexity_does_not_grow(files, tmp_path, baseline, limit=25, min_functions=3, refresh=refresh)
+
+
+def test_def_lines_name_nested_functions_and_classes_as_the_recursive_walk_did():
+    import ast
+    import textwrap
+
+    from py_ci_shared._core import child_nodes
+    from py_ci_shared.function_complexity import _def_lines
+
+    tree = ast.parse(textwrap.dedent("""
+            def top():
+                def inner():
+                    class Local:
+                        def method(self):
+                            pass
+                    return Local
+                return inner
+
+            class Outer:
+                async def a(self):
+                    pass
+
+                class Nested:
+                    def b(self):
+                        def c():
+                            pass
+
+            if True:
+                def conditional():
+                    pass
+            """))
+
+    def reference(node, prefix, out):
+        for child in child_nodes(node):
+            if isinstance(child, ast.ClassDef):
+                reference(child, f"{prefix}{child.name}.", out)
+            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                qual = f"{prefix}{child.name}"
+                out[child.lineno] = f"m.py::{qual}"
+                reference(child, f"{qual}.<locals>.", out)
+            else:
+                reference(child, prefix, out)
+
+    expected: dict = {}
+    reference(tree, "", expected)
+    assert len(expected) == 7
+    assert _def_lines(tree, "m.py") == expected
+
+
+def test_def_lines_do_not_visit_expressions(monkeypatch):
+    """A def sits in a statement block; walking every expression node of every file cost 9.9 s CPU on mlframe's source (1.3 s now)."""
+    import ast
+
+    from py_ci_shared import function_complexity
+
+    def banned(node):
+        raise AssertionError("an expression node was visited")
+
+    monkeypatch.setattr(function_complexity, "child_nodes", banned, raising=False)
+    tree = ast.parse("x = [i + j * k for i in range(3) for j in range(3) for k in range(3)]\n\n\ndef f():\n    return x\n")
+    assert function_complexity._def_lines(tree, "m.py") == {4: "m.py::f"}

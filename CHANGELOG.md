@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.18)
 
+- `function_complexity` finds the def lines of a file by visiting statement blocks only (9.9 s to 1.3 s CPU over mlframe's `src`), and `_core.scopes` reads children through `node_index.child_nodes` instead of `ast.iter_child_nodes` (the complexity measurement 12.7 s to 10.8 s); the complexities and keys are identical. Nothing to do.
+
 - `single_shot_timing_assertion` reads a file only when its text spells a measurement (`time`, `bench`, `best_of`, `min_of`, `repeat`, a `*_seconds`/`*_elapsed`/`*_duration_s` name, a configured timer or helper) and a test function only when its own lines do or call a local alias of a timer, and looks for timing helpers only in a module that calls a timer (36 s to 25 s CPU over mlframe's `tests`, parse warm; same findings). Nothing to do.
 
 - `order_losing_filters` does not walk a file whose text never spells `iloc`, `take` or `gather` (a finding needs a positional selection); same findings. Nothing to do.

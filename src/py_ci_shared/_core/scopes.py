@@ -42,13 +42,13 @@ class Scope(NamedTuple):
 def _own_nodes(opener: _Opener) -> "list[ast.AST]":
     """Nodes that execute in *opener*'s own body; nested function, class and lambda bodies are other scopes (the definition node is kept)."""
     out: "list[ast.AST]" = []
-    stack: "list[ast.AST]" = list(opener.body) if isinstance(opener, ast.Module) else list(ast.iter_child_nodes(opener))
+    stack: "list[ast.AST]" = list(opener.body) if isinstance(opener, ast.Module) else list(child_nodes(opener))
     while stack:
         node = stack.pop()
         out.append(node)
         if isinstance(node, SCOPE_TYPES):
             continue
-        stack.extend(ast.iter_child_nodes(node))
+        stack.extend(child_nodes(node))
     return out
 
 

@@ -27,7 +27,7 @@ from typing import Any, Optional
 
 from . import complexity_ratchet
 from ._core.outcome import refresh_hint, refreshed_skip
-from ._core import ScanResult, child_nodes, dump_json, refresh_requested, scan_python
+from ._core import ScanResult, dump_json, refresh_requested, scan_python
 from ._core.baseline import write_ratchet
 from ._core.errors import BaselineError
 
@@ -36,22 +36,28 @@ __all__ = ["REFRESH_FLAG", "assert_complexity_does_not_grow", "complexity_proble
 REFRESH_FLAG = "--refresh-function-complexity-baseline"
 
 
+_BLOCK_FIELDS = ("body", "orelse", "finalbody", "handlers", "cases")
+
+
 def _def_lines(tree: ast.AST, rel: str) -> dict[int, str]:
-    """``{def line: "rel::Qual.name"}`` for every function in ``tree``."""
+    """``{def line: "rel::Qual.name"}`` for every function in ``tree`` (a class adds ``Name.``, a function ``name.<locals>.``).
+
+    A def can only sit in a statement block (a body, an ``else``, a ``finally``, an ``except`` or ``case`` clause), so only statements are visited: the recursive walk this
+    replaced went through every expression node of every file."""
     out: dict[int, str] = {}
-
-    def walk(node: ast.AST, prefix: str) -> None:
-        for child in child_nodes(node):
-            if isinstance(child, ast.ClassDef):
-                walk(child, f"{prefix}{child.name}.")
-            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                qual = f"{prefix}{child.name}"
-                out[child.lineno] = f"{rel}::{qual}"
-                walk(child, f"{qual}.<locals>.")
-            else:
-                walk(child, prefix)
-
-    walk(tree, "")
+    stack: list[tuple[ast.AST, str]] = [(tree, "")]
+    while stack:
+        node, prefix = stack.pop()
+        for field in _BLOCK_FIELDS:
+            for child in reversed(getattr(node, field, None) or ()):
+                if isinstance(child, ast.ClassDef):
+                    stack.append((child, f"{prefix}{child.name}."))
+                elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    qual = f"{prefix}{child.name}"
+                    out[child.lineno] = f"{rel}::{qual}"
+                    stack.append((child, f"{qual}.<locals>."))
+                elif isinstance(child, ast.AST):
+                    stack.append((child, prefix))
     return out
 
 
