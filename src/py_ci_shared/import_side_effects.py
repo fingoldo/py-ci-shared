@@ -68,6 +68,7 @@ ENV_REFRESH_FLAG = "--refresh-import-env-mutation-baseline"
 _MUTATING_METHODS = frozenset({"setdefault", "update", "pop", "clear", "popitem"})
 _SCOPE_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
 _ENV_WRITERS = frozenset({"os.putenv", "os.unsetenv"})
+_ENV_WORDS = ("environ", "putenv", "unsetenv")
 
 
 def _is_environ(node: ast.AST, aliases: Optional[ImportAliases] = None) -> bool:
@@ -138,6 +139,8 @@ def _scan_env(root: Path, pattern: str) -> tuple[int, list[str], list[str]]:
     scan = scan_python(files, root=root)
     keys: list[str] = []
     for parsed in scan:
+        if not any(word in parsed.source for word in _ENV_WORDS):
+            continue  # a write, del or putenv names `environ`, `putenv` or `unsetenv` (under any import alias): a file spelling none of them has none
         seen: Counter[str] = Counter()
         for _line, text in import_time_env_mutations(parsed.tree):
             base = f"{parsed.rel}::{text}"

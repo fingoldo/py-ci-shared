@@ -159,3 +159,18 @@ def test_batched_isolation_reports_what_one_interpreter_per_module_reports_with_
     assert runs == [targets]
     assert sorted(batched.violations) == sorted(one_each.violations) and len(batched.violations) == 2
     assert batched.failed == one_each.failed and batched.unimportable == one_each.unimportable
+
+
+def test_a_file_that_spells_no_environment_word_is_not_walked_for_env_writes(tmp_path, monkeypatch):
+    """An import-time env write names environ, putenv or unsetenv under any alias; other files are skipped before their import-time nodes are collected."""
+    from py_ci_shared import import_side_effects as module
+
+    (tmp_path / "test_plain.py").write_text("def test_a():\n    assert 1 + 1 == 2\n", encoding="utf-8")
+    (tmp_path / "test_aliased.py").write_text("from os import environ as E\n\nE['K'] = 'v'\n", encoding="utf-8")
+    (tmp_path / "test_put.py").write_text("import os\n\nos.putenv('K', 'v')\n", encoding="utf-8")
+    seen: list[int] = []
+    real = module.import_time_env_mutations
+    monkeypatch.setattr(module, "import_time_env_mutations", lambda tree: seen.append(1) or real(tree))
+    parsed, keys = module.find_import_time_env_mutations(tmp_path)
+    assert parsed == 3 and sorted(k.split("::")[0] for k in keys) == ["test_aliased.py", "test_put.py"]
+    assert len(seen) == 2

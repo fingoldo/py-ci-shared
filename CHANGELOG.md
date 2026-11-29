@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.19)
 
+- `import_side_effects.find_import_time_env_mutations` skips a file that spells none of `environ`, `putenv`, `unsetenv` (an import-time env write names one under any alias): mlframe `tests` 2.5 s to 1.8 s, autopsia `tests` 0.8 s to 0.5 s CPU, parse warm; identical keys (0 and 4). Nothing to do.
+
 - `nondiscriminating_shapes._late_skip` looks for a `pytest.skip` call first and returns when the test has none (almost every test), builds the computing-statement list only then, and builds the whole parent table only for a skip that can still decide the verdict: mlframe `tests` 38.4 s to 29.6 s, autopsia `tests` 11.9 s to 9.6 s, glossum `tests` 8.5 s to 6.9 s CPU, parse warm; identical shapes (89, 26 and 115 tests). Nothing to do.
 
 - `constant_fallback_cache_key` skips a file whose text has no `except` or none of the digest / cache-key name patterns (a finding is an except handler in a function whose name or decorator matches an unanchored pattern, so the file text matches it too): mlframe `src` / `tests` 14.5 / 17.3 s to 10.9 / 4.8 s CPU, autopsia `tests` 5.2 s to 1.4 s, parse warm; identical findings (0, 1 and 2). Nothing to do.
