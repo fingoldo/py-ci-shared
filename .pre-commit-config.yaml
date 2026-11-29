@@ -70,14 +70,18 @@ repos:
 
       - id: mypy-blocking
         name: "mypy src/py_ci_shared (pre-push; CI self-ci.yml MyPy self-check)"
-        entry: python -m mypy src/py_ci_shared
+        entry: python -m py_ci_shared.host_gate_lock --label mypy-blocking --min-headroom-gib 30 -- python -m mypy src/py_ci_shared
         language: system
         pass_filenames: false
         files: '^(src/|pyproject\.toml$)'
         stages: [pre-push]
       - id: self-gates-blocking
         name: "self-gate tests, ~4 min (pre-push; the rest of tests/ runs in release_local.py, ~20 min)"
-        entry: python -m pytest -p no:randomly -n 2 -o addopts="-ra --strict-markers" tests/test_package_inventory.py tests/test_gate_teeth.py tests/test_release_version.py tests/test_self_gates.py tests/test_gates_use_shared_traversal.py tests/test_complexity_ratchet.py tests/test_pytest_markers.py tests/test_release_local.py
+        entry: >-
+          python -m py_ci_shared.host_gate_lock --label self-gates-blocking --min-headroom-gib 30 --
+          python -m pytest -p no:randomly -n 2 -o addopts="-ra --strict-markers" tests/test_package_inventory.py tests/test_gate_teeth.py
+          tests/test_release_version.py tests/test_self_gates.py tests/test_gates_use_shared_traversal.py tests/test_complexity_ratchet.py
+          tests/test_pytest_markers.py tests/test_release_local.py
         language: system
         pass_filenames: false
         files: '^(src/|tests/|configs/|pyproject\.toml$|README\.md$|CHANGELOG\.md$|\.github/)'
@@ -86,7 +90,9 @@ repos:
       - id: run-all-self
         name: "py-ci-shared run-all on this repo (pre-push; self-ci.yml dogfood step)"
         # src first on sys.path: in a worktree the interpreter's editable install points at another checkout.
-        entry: python -c "import sys; sys.path.insert(0, 'src'); from py_ci_shared.cli import main; sys.exit(main(['run-all']))"
+        entry: >-
+          python -m py_ci_shared.host_gate_lock --label run-all-self --min-headroom-gib 30 --
+          python -c "import sys; sys.path.insert(0, 'src'); from py_ci_shared.cli import main; sys.exit(main(['run-all']))"
         language: system
         pass_filenames: false
         files: '^(src/|tests/|configs/|pyproject\.toml$|README\.md$|CHANGELOG\.md$|\.github/)'
@@ -95,7 +101,10 @@ repos:
       # Every clone must reinstall the hooks to get this one (owner step: python -m pre_commit install --hook-type pre-push).
       - id: consumers-pinned-tests
         name: "consumers.toml pinned tests (pre-push, only when configs/consumers.toml changes)"
-        entry: python -m pytest -p no:randomly -o addopts="-ra --strict-markers" tests/test_strict_skipped_private.py tests/test_consumers.py tests/test_consumers_validation.py
+        entry: >-
+          python -m py_ci_shared.host_gate_lock --label consumers-pinned-tests --min-headroom-gib 30 --
+          python -m pytest -p no:randomly -o addopts="-ra --strict-markers" tests/test_strict_skipped_private.py tests/test_consumers.py
+          tests/test_consumers_validation.py
         language: system
         pass_filenames: false
         files: '^configs/consumers\.toml$'
