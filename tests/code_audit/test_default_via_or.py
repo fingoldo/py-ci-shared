@@ -627,3 +627,40 @@ def test_default_via_or_expr_repr_survives_the_pre_3_9_subscript_shape(monkeypat
 
     assert _expr_repr(legacy("k")) == _expr_repr(legacy("k"))
     assert _expr_repr(legacy("k")) != _expr_repr(legacy("other"))
+
+
+def test_the_per_module_maps_read_the_shared_index_and_equal_the_walks_they_replaced(monkeypatch):
+    """The parent/field table, the boolean-name set and the path-name set were built by three full walks per module (and a list copy of the node list each): same tables, from the shared node index."""
+    from py_ci_shared.code_audit import default_via_or as module
+
+    source = (
+        "from pathlib import Path\n\n\ndef f(a, flag: bool = False, root: Path = None, n=None):\n    ok = flag or a > 1\n    x = n or 5\n"
+        "    for item in a:\n        seen = item\n    return root or Path.cwd(), [y for y in a if y or flag], ok, x\n\nGLOBAL: Path = Path('.')\n"
+    )
+    tree = ast.parse(source)
+    reference = {}
+    for node in ast.walk(tree):
+        for field_name, value in ast.iter_fields(node):
+            for item in value if isinstance(value, list) else [value]:
+                if isinstance(item, ast.AST):
+                    reference[id(item)] = (node, field_name)
+    got = module._build_parent_field_map(tree)
+    assert got == reference
+
+    def refuse(name):
+        def raiser(*args, **kwargs):
+            raise AssertionError(name)
+
+        return raiser
+
+    with monkeypatch.context() as patched:
+        patched.setattr(ast, "iter_fields", refuse("iter_fields walk"))
+        patched.setattr(module, "walk_tree", refuse("walk_tree copy"), raising=False)
+        again = module._build_parent_field_map(tree)
+        booleans = module._module_boolean_names(tree)
+        paths = module._module_path_names(tree)
+        ors = module._or_nodes_of(tree)
+    assert again == reference
+    assert booleans == frozenset({"flag"})
+    assert paths == frozenset({"root", "GLOBAL"})
+    assert len(ors) == 4

@@ -9,11 +9,11 @@ import logging
 import re
 
 import ast
+from .._core.node_index import _FIELDS, nodes_of
 from .._core.unparse import unparse_stable
 from pathlib import Path
 
 from ._base import (
-    walk_tree,
     Finding,
     _DEFAULT_EXCLUDE_DIRS,
     _iter_py_files,
@@ -406,8 +406,9 @@ def _build_parent_field_map(tree: ast.AST) -> dict[int, tuple[ast.AST, str]]:
     """Map ``id(child) -> (parent_node, field_name)`` for every AST node,
     so a BoolOp can look up which field of which parent it occupies."""
     parent_map: dict[int, tuple[ast.AST, str]] = {}
-    for node in walk_tree(tree):
-        for field_name, value in ast.iter_fields(node):
+    for node in walk_nodes(tree):  # the shared node list itself, not a copy; the field names are read from the per-type table (what ``ast.iter_fields`` yields, without its generator)
+        for field_name in _FIELDS.get(type(node)) or node._fields:
+            value = getattr(node, field_name, None)
             if isinstance(value, ast.AST):
                 parent_map[id(value)] = (node, field_name)
             elif isinstance(value, list):
@@ -577,7 +578,7 @@ def _module_boolean_names(tree: ast.AST) -> frozenset[str]:
     this sound in the direction that matters -- one non-boolean assignment anywhere disqualifies
     the name, so a name that is sometimes a config value is never mistaken for a flag."""
     assigned: dict[str, list[ast.AST]] = {}
-    for node in walk_tree(tree):
+    for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef, ast.Assign, ast.AnnAssign, ast.AugAssign, ast.For, ast.comprehension):
         # A parameter annotated ``bool`` or defaulting to a bool literal is a flag by declaration:
         # ``def _visit(node, guarded: bool = False)`` then ``guarded or _guard_looks_throttled(t)``
         # is boolean logic, and nothing in the OR's own operands can say so.
@@ -830,7 +831,7 @@ def _module_path_names(tree: ast.AST) -> frozenset[str]:
     One annotation of another type anywhere in the module disqualifies the name, the same direction as ``_module_boolean_names``.
     """
     annotated: dict[str, list[bool]] = {}
-    for node in walk_tree(tree):
+    for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.AnnAssign):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             args = node.args
             for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs]:
@@ -897,7 +898,7 @@ def _symbol_at(tree: ast.AST, memo: dict[str, dict[int, str]], node: ast.AST) ->
 
 def _or_nodes_of(tree: ast.AST) -> list[ast.BoolOp]:
     """Every ``a or b`` of a module in walk order."""
-    return [node for node in walk_tree(tree) if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or)]
+    return [node for node in nodes_of(tree, ast.BoolOp) if isinstance(node.op, ast.Or)]
 
 
 def scan_default_via_or_trap(

@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.19)
 
+- `default_via_or` builds its per-module tables (the parent/field table, the boolean-name and path-name sets, the list of `or` nodes) from the tree index and the per-type field table instead of three full walks, a node-list copy and `ast.iter_fields` per module (mlframe `src` 19.9 s to 12.9 s, autopsia `autopsia` 4.0 s to 2.3 s, glossum 3.8 s to 2.5 s CPU, parse warm; identical findings: 13, 162, 45, 64 and 70 of them on the real trees). Nothing to do.
+
 - `getattr_unknown_attribute` collects the known attribute names, the in-tree classes, the dynamic-attribute classes and the three-argument `getattr` calls through the tree index (one bucket of `Attribute` nodes already holds every assignment target and read) instead of visiting every node four times (mlframe `src` / `tests` 8.5 / 13.2 s to 2.7 / 5.7 s CPU, parse warm; identical findings, 29 in mlframe tests). Nothing to do.
 
 - `llm_call_archive_gate.assert_every_llm_call_is_archived` lists and reads the corpus once and hands the files to its three passes (they each listed and read it again, 2,754 parse calls for 918 files in glossum), and each pass skips a file whose text names none of the methods or classes it looks for (glossum 5.1 s to 2.9 s, mlframe `src` 16.8 s to 8.3 s, autopsia 7.4 s to 4.2 s CPU, parse warm; identical findings and message). Nothing to do.
