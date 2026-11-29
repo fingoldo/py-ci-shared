@@ -107,3 +107,21 @@ def test_assert_names_the_twin_and_a_baseline_accepts_it(tmp_path):
     _corpus(tmp_path, {"test_b.py": TWINS})
     with pytest.raises(pytest.fail.Exception, match=r"test_b.py"):
         assert_no_duplicate_test_bodies(tmp_path, use_git=False, baseline_path=base)
+
+
+def test_only_tests_that_could_be_twins_are_dumped(tmp_path, monkeypatch):
+    """`ast.dump` of every test body was most of the gate's time: a test is dumped only when another test of its scope has the same def kind, decorator count and statement types."""
+    from py_ci_shared import duplicate_test_body as module
+
+    dumped: list[str] = []
+    real = module._body_dump
+    monkeypatch.setattr(module, "_body_dump", lambda fn: dumped.append(fn.name) or real(fn))
+    lone = "def test_other_shape():\n    for i in range(3):\n        assert i < 3\n"
+    root = _corpus(tmp_path, {"test_a.py": TWINS + "\n" + lone})
+    found = find_duplicate_test_bodies(root, use_git=False)
+    assert [f.path for f in found] == ["test_a.py"]
+    assert sorted(dumped) == ["test_prev_zero_returns_true", "test_zero_to_nonzero_is_changed"]
+    dumped.clear()
+    alone = _corpus(tmp_path / "x", {"test_b.py": FIRST})
+    assert find_duplicate_test_bodies(alone, use_git=False) == []
+    assert dumped == []

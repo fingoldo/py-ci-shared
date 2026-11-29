@@ -42,6 +42,14 @@ def _body_dump(fn: _FuncDef) -> str:
     return "|".join(ast.dump(stmt) for stmt in body)
 
 
+def _shape(fn: _FuncDef) -> tuple:
+    """What two twins must share before their dumps can be equal: the kind of def, the number of decorators and the statement types of the body (docstring left out)."""
+    body = fn.body
+    if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
+        body = body[1:]
+    return (type(fn).__name__, len(fn.decorator_list), tuple(type(stmt).__name__ for stmt in body))
+
+
 def _signature(fn: _FuncDef) -> tuple:
     return (type(fn).__name__, ast.dump(fn.args), tuple(ast.dump(d) for d in fn.decorator_list))
 
@@ -56,9 +64,16 @@ def _findings_in(tree: ast.Module, rel: str, min_dump_chars: int) -> list:
     out: list = []
     for body in _scopes(tree):
         seen: dict = {}
-        for node in body:
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or not node.name.startswith("test"):
-                continue
+        tests = [node for node in body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test")]
+        if len(tests) < 2:
+            continue  # a twin needs another test in the same scope
+        shapes = [_shape(node) for node in tests]
+        count: dict = {}
+        for shape in shapes:
+            count[shape] = count.get(shape, 0) + 1
+        for node, shape in zip(tests, shapes):
+            if count[shape] < 2:
+                continue  # no other test has this kind, decorator count and statement types, so none can have its dump
             dump = _body_dump(node)
             if len(dump) < min_dump_chars:
                 continue

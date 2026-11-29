@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.19)
 
+- `duplicate_test_body` dumps a test body (`ast.dump`) only when another test of its scope has the same kind of def, decorator count and statement types, and not at all for a scope with fewer than two tests (mlframe `tests` 21.2 s to 3.5 s, autopsia `tests` 4.8 s to 1.6 s CPU, parse warm; identical findings). Nothing to do.
+
 - `runtime_registry_mutation` collects the import-time helpers only when the tree has a registry, looks them up by function name instead of testing every helper for every function, and analyses only a file that spells a registry name (mlframe `src` / `tests`: 50.3 / 87.0 s to 1.9 / 2.2 s CPU, parse warm; the same 3 and 6 writes). Nothing to do.
 
 - `persisted_negative_probe` skips a file whose lower-cased text spells none of the hardware-probe words (`cupy`, `cuda`, `nvml`, `nvidia`, `gpu`, `device_count`, ...: a finding needs a try body that probes hardware) (mlframe `src` / `tests`: 11.0 / 12.8 s to 6.5 / 5.6 s CPU, parse warm; identical findings). Nothing to do.
