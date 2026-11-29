@@ -2,6 +2,10 @@
 
 Milestones only; the commit log has the detail. Versions are the release tags (`vX.Y.Z`).
 
+## Unreleased (next: 1.23.20)
+
+- `host_load` passes mypy on Linux and macOS (the Windows-only `ctypes.WinDLL` call is marked), which kept self-ci red for v1.23.19. Nothing to do.
+
 ## 1.23.19
 
 - `secret_assertion_operands` takes each scope's own nodes from the shared scope index (`iter_scopes`) and collects a scope's bindings once instead of walking the scope again in every round of the taint fixed point and once more for its assertions (mlframe `tests` 8.4 s to 7.3 s, autopsia `autopsia` / `tests` 2.0 / 2.2 s to 1.5 / 1.7 s CPU, parse warm; identical findings, none on any real tree: the positives are the 54 unit cases). Nothing to do.
