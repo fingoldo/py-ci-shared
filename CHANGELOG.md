@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.19)
 
+- `duplicate_function_body` counts a statement's nodes from the length of its memoised descendant list instead of iterating them, and it and `near_duplicate_function_body` list a module's functions from the tree index instead of testing every node (duplicate_function_body: mlframe `src` / `tests` 13.0 / 18.7 s to 10.9 / 13.6 s CPU; near_duplicate_function_body: 67.9 / 87.4 s to 62.5 / 73.0 s, the rest of its cost is the shingle comparison itself; identical findings: 22 / 1,020 and 6 / 84). Nothing to do.
+
 - `default_via_or` builds its per-module tables (the parent/field table, the boolean-name and path-name sets, the list of `or` nodes) from the tree index and the per-type field table instead of three full walks, a node-list copy and `ast.iter_fields` per module (mlframe `src` 19.9 s to 12.9 s, autopsia `autopsia` 4.0 s to 2.3 s, glossum 3.8 s to 2.5 s CPU, parse warm; identical findings: 13, 162, 45, 64 and 70 of them on the real trees). Nothing to do.
 
 - `getattr_unknown_attribute` collects the known attribute names, the in-tree classes, the dynamic-attribute classes and the three-argument `getattr` calls through the tree index (one bucket of `Attribute` nodes already holds every assignment target and read) instead of visiting every node four times (mlframe `src` / `tests` 8.5 / 13.2 s to 2.7 / 5.7 s CPU, parse warm; identical findings, 29 in mlframe tests). Nothing to do.

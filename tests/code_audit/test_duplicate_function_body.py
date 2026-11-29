@@ -169,3 +169,30 @@ class B:
         self._lock = threading.Lock()
 """)
     assert scan_duplicate_function_body(tmp_path) == []
+
+
+def test_node_count_reads_the_memoised_descendants_and_function_lists_come_from_the_index(tmp_path, monkeypatch):
+    """`_node_count` iterated every node of every function in Python (and the two body collectors tested every node of the module for FunctionDef): the counts and entries are unchanged."""
+    import ast
+
+    from py_ci_shared.code_audit import duplicate_function_body as module
+    from py_ci_shared.code_audit import near_duplicate_function_body as near
+
+    tree = ast.parse(
+        "def f(a, b):\n    x = [i * 2 for i in range(a)]\n    if b:\n        return x\n    try:\n        y = {k: v for k, v in zip(x, x)}\n"
+        "    except KeyError:\n        y = None\n    return y\n"
+    )
+    body = module._stripped_body(tree.body[0])
+    expected = sum(1 for stmt in body for _ in ast.walk(stmt))
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("per-node walk")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(module, "walk_nodes", refuse, raising=False)
+        patched.setattr(module, "walk_tree", refuse, raising=False)
+        patched.setattr(near, "walk_tree", refuse, raising=False)
+        assert module._node_count(body) == expected
+        (tmp_path / "m.py").write_text(ast.unparse(tree) + "\n", encoding="utf-8")
+        assert len(near._collect_entries(tmp_path, near._DEFAULT_EXCLUDE_DIRS, 8)) == 1
+        assert sum(len(v) for v in module._group_by_body(tmp_path, module._DEFAULT_EXCLUDE_DIRS, 8).values()) == 1

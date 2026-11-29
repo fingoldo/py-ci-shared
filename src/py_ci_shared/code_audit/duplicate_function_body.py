@@ -11,8 +11,9 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Union
 
+from .._core.node_index import _descendants, nodes_of
 from ..drifted_duplicate_functions import _canonical
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt, walk_nodes
+from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt
 
 __all__ = ["scan_duplicate_function_body"]
 
@@ -34,7 +35,7 @@ def _node_count(body: list) -> int:
     statement-count gate even though it's genuinely non-trivial code); counting LINES
     overcounts a one-line ``return None`` that happens to sit under a multi-line decorated
     signature. Recursive node count avoids both traps."""
-    return sum(1 for stmt in body for _ in walk_nodes(stmt))
+    return sum(1 + len(_descendants(stmt)) for stmt in body)  # a statement and every node below it: the length of the node's memoised descendant list, not a walk
 
 
 def _normalized_body(body: list) -> str:
@@ -63,9 +64,7 @@ def _group_by_body(
         if tree is None:
             continue
         src_lines = _read_src_lines(py)
-        for node in walk_tree(tree):
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
+        for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
             if node.name.startswith("__") and node.name.endswith("__"):
                 continue
             body = _stripped_body(node)
