@@ -383,3 +383,30 @@ def test_getattr_literal_on_known_dataclass_infers_type_from_a_parameter_annotat
     )
     findings = scan_getattr_literal_on_known_dataclass(tmp_path)
     assert [(f.file, f.line) for f in findings] == [("printer.py", 4)]
+
+
+def test_the_known_attribute_names_come_from_the_index_and_equal_a_full_walk(tmp_path: Path, monkeypatch):
+    """`_class_attribute_names` visited every node of every module with four isinstance tests; the Attribute bucket already holds every assignment target and read."""
+    import ast
+
+    from py_ci_shared.code_audit import getattr_unknown_attribute as module
+
+    _write(
+        tmp_path,
+        "m.py",
+        "import os\n\nLIMIT = 3\n\n\nclass Config:\n    size: int = 1\n    rows = []\n\n    def __init__(self, depth, width=2):\n        self.depth = depth\n        holder.extra = width\n\n    def run(self):\n        return os.path.join('a'), self.size\n\n\nholder = Config(1)\nholder.other: int = 5\n",
+    )
+    reference: set[str] = set()
+    for node in ast.walk(ast.parse((tmp_path / "m.py").read_text(encoding="utf-8"))):
+        if isinstance(node, ast.ClassDef):
+            module._add_class_body_names(node, reference)
+        elif isinstance(node, ast.Assign):
+            reference.update(t.attr for t in node.targets if isinstance(t, ast.Attribute))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Attribute):
+            reference.add(node.target.attr)
+        elif isinstance(node, ast.Attribute):
+            reference.add(node.attr)
+    module_level = {"LIMIT", "os", "Config", "holder"}
+    monkeypatch.setattr(module, "walk_tree", lambda tree: (_ for _ in ()).throw(AssertionError("full walk")))
+    assert module._class_attribute_names(tmp_path, module._DEFAULT_EXCLUDE_DIRS) == reference | module_level
+    assert {"depth", "width", "extra", "other", "size", "rows", "run", "join", "path"} <= reference

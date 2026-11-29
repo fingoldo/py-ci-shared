@@ -5,6 +5,8 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from .._core.node_index import nodes_of
+
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes, child_nodes
 
 __all__ = ["scan_getattr_unknown_attribute"]
@@ -66,14 +68,12 @@ def _class_attribute_names(root: Path, exclude_dirs: frozenset[str]) -> set[str]
         if tree is None:
             continue
         _add_module_level_names(tree, names)
-        for node in walk_tree(tree):
+        # An attribute assignment target (`anything.x = ...`) is an Attribute node of the tree like any read, so one bucket covers the
+        # assignment, annotated-assignment and read cases; classes are the only other node that adds names.
+        for node in nodes_of(tree, ast.ClassDef, ast.Attribute):
             if isinstance(node, ast.ClassDef):
                 _add_class_body_names(node, names)
-            elif isinstance(node, ast.Assign):
-                names.update(t.attr for t in node.targets if isinstance(t, ast.Attribute))
-            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Attribute):
-                names.add(node.target.attr)
-            elif isinstance(node, ast.Attribute):
+            else:
                 names.add(node.attr)
     return names
 
@@ -117,9 +117,7 @@ def _dynamic_attribute_classes(tree: ast.Module) -> set[str]:
     long tail of false ``getattr_unknown_attribute`` hits for its own, live fields.
     """
     dynamic: set[str] = set()
-    for node in walk_tree(tree):
-        if not isinstance(node, ast.ClassDef):
-            continue
+    for node in nodes_of(tree, ast.ClassDef):
         for inner in walk_nodes(node):
             if isinstance(inner, ast.Call) and isinstance(inner.func, ast.Name) and inner.func.id == "setattr" and len(inner.args) >= 2:
                 target, name_arg = inner.args[0], inner.args[1]
@@ -140,7 +138,7 @@ def _in_tree_class_names(root: Path, exclude_dirs: frozenset[str]) -> tuple[set[
         tree = _safe_parse(py)
         if tree is None:
             continue
-        classes.update(node.name for node in walk_tree(tree) if isinstance(node, ast.ClassDef))
+        classes.update(node.name for node in nodes_of(tree, ast.ClassDef))
         dynamic |= _dynamic_attribute_classes(tree)
     return classes, dynamic
 
@@ -260,8 +258,8 @@ def _module_receiver_names(tree: ast.Module) -> set[str]:
 def _unknown_name_getattrs(tree: ast.AST, known: set[str]) -> list[tuple[ast.Call, str]]:
     """Every ``getattr(obj, "<literal>", default)`` of a module whose literal is neither a known attribute nor a dunder, with the literal."""
     found: list[tuple[ast.Call, str]] = []
-    for node in walk_tree(tree):
-        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr"):
+    for node in nodes_of(tree, ast.Call):
+        if not (isinstance(node.func, ast.Name) and node.func.id == "getattr"):
             continue
         # Three arguments exactly: a two-argument getattr raises on a miss and is not silent.
         if len(node.args) != 3 or node.keywords:
