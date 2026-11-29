@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.19)
 
+- `code_audit` scanners no longer open the extensionless files of a `.hypothesis` directory for a Python shebang (3,277 of autopsia's 3,356 extensionless files, once per scanner): the file walk of one scanner takes 0.34 / 0.38 s instead of 0.83 / 1.58 s CPU over autopsia, the same 3,466 files. Nothing to do.
+
 - `_core.scopes` collects a scope's own nodes without a `child_nodes` call and list per node, and `vacuous_loop_assertions`, `unresolved_imports` and `ci_install_covers_entry_imports` resolve paths through `resolve_cached` (the first resolved the repository root again for every file: 26.0 / 28.4 s to 20.1 / 19.1 s CPU over mlframe's `src`, the same 42 findings). Nothing to do.
 
 - `comment_repo_paths` does not tokenize a Python file that has no `#` (the tokenizer was 65-80% of the gate's run; such a file has no comment token and its tree already parsed). Same findings. Nothing to do.

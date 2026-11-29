@@ -234,6 +234,29 @@ def test_iter_py_files_never_resolves_a_path(tmp_path: Path, monkeypatch):
     assert calls["n"] == 0
 
 
+def test_iter_py_files_does_not_open_the_hypothesis_cache(tmp_path: Path, monkeypatch):
+    """``.hypothesis`` is a local cache of extensionless constants files (3,277 of autopsia's 3,356 extensionless files): each was opened for a shebang by every one of ~74 scanners."""
+    from py_ci_shared.code_audit import _base
+
+    (tmp_path / "m.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "deploy").write_text("#!/usr/bin/env python3\nx = 1\n", encoding="utf-8")
+    (tmp_path / ".hypothesis" / "constants").mkdir(parents=True)
+    for i in range(5):
+        (tmp_path / ".hypothesis" / "constants" / f"{i:04x}").write_text("#!/usr/bin/env python\n", encoding="utf-8")
+    opened: list[str] = []
+    real = Path.open
+
+    def recording(self, *a, **kw):
+        opened.append(self.as_posix())
+        return real(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "open", recording)
+    files = [p.relative_to(tmp_path).as_posix() for p in _base._iter_py_files(tmp_path, _base._DEFAULT_EXCLUDE_DIRS)]
+    assert files == ["bin/deploy", "m.py"]
+    assert not [o for o in opened if ".hypothesis" in o]
+
+
 def test_module_sql_constants_sees_class_body_constants():
     """F215 regression: only tree.body was scanned, so a repository keeping its SQL in a
     ``class Queries:`` got no findings from any constant-resolving scanner."""
