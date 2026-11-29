@@ -175,3 +175,17 @@ def test_baseline_missing_refresh_and_ratchet(tmp_path: Path) -> None:
     _write(src, "m.py", "def f(p, t):\n    (p / 'x.sh').write_text(t)\n    (p / 'y.sh').write_text(t)\n")
     with pytest.raises(pytest.fail.Exception, match="1 new finding"):
         assert_no_crlf_writes(src, baseline_path=baseline, refresh=False, use_git=False)
+
+
+def test_the_per_tree_tables_are_built_only_for_a_file_with_a_candidate_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Assignments, scopes and enclosing functions are each a full pass over a tree: a file whose `open(...)` calls only read, or that carries the marker, is judged without them."""
+    from py_ci_shared import lf_file_writes as module
+
+    _write(tmp_path, "pkg/reads.py", "def f(path):\n    with open(path) as fh:\n        return fh.read()\n")
+    _write(tmp_path, "pkg/marked.py", "def g(text):\n    open('x.yml', 'w').write(text)  # lf-ok: reviewed\n")
+    _write(tmp_path, "pkg/bad.py", "def h(text):\n    open('ci.yml', 'w').write(text)\n")
+    built: list[int] = []
+    real = module._Resolver
+    monkeypatch.setattr(module, "_Resolver", lambda *a: built.append(1) or real(*a))
+    assert _found(tmp_path) == [("pkg/bad.py", 2)]
+    assert built == [1]

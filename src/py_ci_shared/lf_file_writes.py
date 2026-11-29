@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 from ._core import Finding, ImportAliases, ParsedFile, ScanResult, child_nodes, tree_cached
-from ._core.node_index import walk as _fast_walk
+from ._core.node_index import nodes_of, walk as _fast_walk
 from ._gate_report import enclosing_functions, line_has_marker, report, scan_tree, skip_set
 
 __all__ = ["DEFAULT_LF_SUFFIXES", "RULE", "REFRESH_FLAG", "find_crlf_writes", "assert_no_crlf_writes"]
@@ -187,17 +187,22 @@ def _file_findings(parsed: ParsedFile, suffixes: Sequence[str], name_pattern: Op
         return []  # a flagged call is Path.write_text or one of the open spellings (builtins, io, codecs, Path.open), under any import alias
     tree = parsed.tree
     aliases = ImportAliases.from_tree(tree)
+    lines = parsed.source.splitlines()
+    # The candidates first: a text-mode write without newline= that carries no marker. Most files that mention "open" have none, and the three per-tree tables
+    # below (assignments, scopes, enclosing functions) are each a full pass over the tree.
+    candidates = [
+        (node, target)
+        for node in nodes_of(tree, ast.Call)
+        for target in [_target(node, aliases)]
+        if target is not None and not line_has_marker(lines, node.lineno, MARKER)
+    ]
+    if not candidates:
+        return []
     resolver = _Resolver(tree, suffixes, name_pattern)
     scopes = _scopes_by_node(tree)
     functions = enclosing_functions(tree)
-    lines = parsed.source.splitlines()
     out: list[Finding] = []
-    for node in _fast_walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        target = _target(node, aliases)
-        if target is None or line_has_marker(lines, node.lineno, MARKER):
-            continue
+    for node, target in candidates:
         if not resolver.lf_required(target, scopes.get(id(node), [id(tree)])):
             continue
         shown = unparse_stable(target)
