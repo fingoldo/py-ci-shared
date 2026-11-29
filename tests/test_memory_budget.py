@@ -133,3 +133,39 @@ def test_without_room_for_two_workers_the_scanners_run_in_this_process(tmp_path,
     assert failed == {}
     expected, _ = registry.run_all_checked(tmp_path, checks=selected, parallel=False)
     assert sorted((f.check, f.file, f.line) for f in findings) == sorted((f.check, f.file, f.line) for f in expected if f.check != "unparsable")
+
+
+def test_the_hosts_physical_memory_is_asked_of_the_os_once_per_process(monkeypatch):
+    """The parse cache read the budget after every file it parsed and ``psutil.virtual_memory()`` costs about 2 ms on Windows (6.5 s over mlframe's 3600 files, py-spy)."""
+    import psutil
+
+    calls = []
+    real = psutil.virtual_memory
+
+    def counting():
+        calls.append(1)
+        return real()
+
+    monkeypatch.setattr(psutil, "virtual_memory", counting)
+    memory._total_memory_bytes_once.cache_clear()
+    try:
+        first = memory.total_memory_bytes()
+        assert [memory.total_memory_bytes() for _ in range(5)] == [first] * 5
+        assert len(calls) == 1
+    finally:
+        memory._total_memory_bytes_once.cache_clear()
+
+
+def test_check_parses_raises_what_parse_file_raises_and_keeps_no_tree(tmp_path):
+    """The run's unparsable-file check only needs the verdict: the trees it cached were a corpus-sized allocation nobody read again."""
+    good = tmp_path / "good.py"
+    good.write_text("x = 1\n", encoding="utf-8")
+    bad = tmp_path / "bad.py"
+    bad.write_text("def broken(:\n", encoding="utf-8")
+    source.check_parses(good)
+    assert parse_cache_size() == 0
+    with pytest.raises(source.SourceParseError):
+        source.check_parses(bad)
+    with pytest.raises(source.SourceReadError):
+        source.check_parses(tmp_path / "missing.py")
+    assert parse_cache_size() == 0

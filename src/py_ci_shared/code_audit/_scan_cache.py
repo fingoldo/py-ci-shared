@@ -24,6 +24,7 @@ from typing import Optional
 from collections.abc import Iterable
 
 from .._core.baseline import replace_file
+from .._core.source import read_bytes_cached
 from ._base import Finding
 
 logger = logging.getLogger(__name__)
@@ -33,37 +34,115 @@ _PACKAGE_DIR = Path(__file__).resolve().parent.parent
 #: A file untouched for this long cannot still be mid-write, so its content hash may be remembered for the process (same idea as ``_core.source``).
 _SETTLED_NS = 3_000_000_000
 _DIGESTS: dict[tuple[str, int, int], str] = {}
+#: The digests of settled files, kept on disk between processes as ``{path: [mtime_ns, size, digest]}``: a test session is a fresh process each time and hashing the 4,000 files of a tree and of this
+#: package took 13 s of a 25 s gate on mlframe (py-spy), while their ``stat`` takes under a second. An entry is trusted on the same terms as ``_DIGESTS`` (the file's mtime and size are unchanged and the
+#: file was already older than ``_SETTLED_NS`` when it was hashed, the rule git applies to its index), so only a rewrite that keeps both the size and the modification time goes unseen.
+_STORE_FILE = "file-digests.json"
+_STORE_MAX_ENTRIES = 200_000
+_store: dict[str, list] = {}
+_store_dir: Optional[Path] = None
+_store_dirty = False
+_used: set[str] = set()  # paths whose digest this process asked for
 
 
-def _file_digest(full: Path, stat: os.stat_result) -> Optional[str]:
-    """SHA-256 of one file's bytes; remembered per (path, mtime, size) once the file is old enough not to be mid-write. None when unreadable."""
-    key = (str(full), stat.st_mtime_ns, stat.st_size)
+def _load_store() -> None:
+    """Read the on-disk digests once per memo directory (the tests point the directory elsewhere)."""
+    global _store, _store_dir, _store_dirty
+    try:
+        directory = _cache_dir()
+    except OSError:  # best-effort: no usable home directory, so no memo
+        _store, _store_dir = {}, None
+        return
+    if _store_dir == directory:
+        return
+    _store, _store_dir, _store_dirty = {}, directory, False
+    _used.clear()
+    try:
+        with open(directory / _STORE_FILE, "r", encoding="utf-8") as handle:
+            document = json.load(handle)
+        if isinstance(document, dict):
+            _store = {path: entry for path, entry in document.items() if isinstance(entry, list) and len(entry) == 3}
+    except (OSError, ValueError):  # best-effort: a missing or damaged file only costs the hashing it was saving
+        _store = {}
+
+
+def _save_store() -> None:
+    """Write the digests back; past ``_STORE_MAX_ENTRIES`` only those this process used are kept. A failure only costs the next run its hashing."""
+    global _store, _store_dirty
+    if not _store_dirty or _store_dir is None:
+        return
+    if len(_store) > _STORE_MAX_ENTRIES:
+        _store = {path: entry for path, entry in _store.items() if path in _used}
+    target = _store_dir / _STORE_FILE
+    try:
+        tmp = target.with_suffix(f".{os.getpid()}.tmp")
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(_store, handle)
+        replace_file(tmp, target)
+        _store_dirty = False
+    except OSError as exc:
+        logger.warning("code-audit digest memo not written (%s); the next run hashes again", exc)
+
+
+def _file_digest(full: "os.PathLike[str] | str", stat: os.stat_result) -> Optional[str]:
+    """SHA-256 of one file's bytes; remembered per (path, mtime, size) once the file is old enough not to be mid-write (in this process and, through ``_store``, in the next). None when unreadable."""
+    global _store_dirty
+    spath = os.fspath(full)
+    key = (spath, stat.st_mtime_ns, stat.st_size)
+    _used.add(spath)
     cached = _DIGESTS.get(key)
     if cached is not None:
         return cached
+    stored = _store.get(spath)
+    if stored is not None and stored[0] == stat.st_mtime_ns and stored[1] == stat.st_size:
+        _DIGESTS[key] = stored[2]
+        return stored[2]
     try:
-        digest = hashlib.sha256(full.read_bytes()).hexdigest()
+        digest = hashlib.sha256(read_bytes_cached(spath)).hexdigest()  # the bytes the parse reads next: one open per file, not two
     except OSError:
         return None
     if time.time_ns() - stat.st_mtime_ns > _SETTLED_NS:
         _DIGESTS[key] = digest
+        _store[spath] = [stat.st_mtime_ns, stat.st_size, digest]
+        _store_dirty = True
     return digest
 
 
 def _signature(root: Path, exclude_dirs: frozenset[str]) -> str:
-    """One digest over (relative path, content hash) of every regular file under *root* outside *exclude_dirs*, in sorted order."""
+    """One digest over (relative path, content hash) of every regular file under *root* outside *exclude_dirs*, in sorted order.
+
+    Walked with ``os.scandir`` and plain strings: a ``DirEntry`` carries the size and modification time the directory listing already returned (no ``stat`` call of its own on Windows), where the
+    previous ``os.walk`` plus ``Path(...).stat()`` plus ``relative_to`` per file made three syscalls and three ``Path`` objects for each of them. Symbolic links to directories are listed and not entered, as ``os.walk`` does.
+    """
+    _load_store()
     entries: list[tuple[str, str]] = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in exclude_dirs]
-        for name in filenames:
-            full = Path(dirpath) / name
+    stack: list[tuple[str, str]] = [(os.fspath(root), "")]
+    while stack:
+        top, rel = stack.pop()
+        try:
+            with os.scandir(top) as scan:
+                listing = list(scan)
+        except OSError:  # as os.walk: a directory that cannot be listed is skipped
+            continue
+        for entry in listing:
             try:
-                stat = full.stat()
+                is_dir = entry.is_dir()
+                is_link = entry.is_symlink()
             except OSError:
                 continue
-            digest = _file_digest(full, stat)
+            if is_dir:
+                if entry.name not in exclude_dirs and not is_link:
+                    stack.append((entry.path, f"{rel}{entry.name}/"))
+                continue
+            try:
+                stat = entry.stat()
+                if time.time_ns() - stat.st_mtime_ns <= _SETTLED_NS:
+                    stat = os.stat(entry.path)  # a listing can lag a file that was just written; a young file gets its own stat
+            except OSError:
+                continue
+            digest = _file_digest(entry.path, stat)
             if digest is not None:
-                entries.append((full.relative_to(root).as_posix(), digest))
+                entries.append((f"{rel}{entry.name}", digest))
     entries.sort()
     return hashlib.sha256(repr(entries).encode("utf-8")).hexdigest()
 
@@ -80,6 +159,7 @@ def cache_key(root: Path, selected: Iterable[str], exclude_dirs: frozenset[str],
         _signature(_PACKAGE_DIR, frozenset({"__pycache__"})),
         tuple((c, _signature(Path(c), exclude_dirs)) for c in consumers),
     )
+    _save_store()
     description = (str(root.resolve()), tuple(sorted(selected)), tuple(sorted(exclude_dirs)), consumers)
     digest = hashlib.sha256(repr(description).encode("utf-8")).hexdigest()
     return digest, signature

@@ -93,3 +93,79 @@ def test_a_stored_result_is_loaded_for_the_same_signature_only(tmp_path):
     later = time.time_ns() + 10_000_000_000
     os.utime(root / "pkg" / "mod.py", ns=(later, later))
     assert sc.load(digest, _key(root)[1]) is None
+
+
+def test_the_signature_reads_a_file_through_the_shared_bytes_cache(tmp_path):
+    """The signature opened every file and the parse then opened it again: on NTFS with a scanner the open is the cost (13 s of mlframe's 25 s gate, py-spy)."""
+    from py_ci_shared._core import source
+
+    root = _tree(tmp_path)
+    target = root / "pkg" / "mod.py"
+    old = time.time() - 3600
+    os.utime(target, (old, old))
+    sc._file_digest(target, target.stat())
+    assert str(target) in source._BYTES
+
+
+def _age(root: Path) -> None:
+    """Make every file under *root* old enough to count as settled."""
+    old = time.time() - 3600
+    for path in root.rglob("*"):
+        if path.is_file():
+            os.utime(path, (old, old))
+
+
+def test_a_new_process_reuses_the_digests_of_settled_files_the_last_one_stored(tmp_path, monkeypatch, _private_memo):
+    """Hashing the tree and the package took 13 s of mlframe's 25 s gate on every fresh process; their stat takes under a second."""
+    root = _tree(tmp_path)
+    _age(root)
+    _age(_private_memo)
+    first = _key(root)
+
+    def must_not_read(path):
+        raise AssertionError(f"hashed {path} again")
+
+    monkeypatch.setattr(sc, "_DIGESTS", {})  # a new process: nothing in memory
+    monkeypatch.setattr(sc, "_store_dir", None)
+    monkeypatch.setattr(sc, "read_bytes_cached", must_not_read)
+    assert _key(root) == first
+
+
+def test_a_stored_digest_is_not_reused_once_the_file_changed(tmp_path, monkeypatch):
+    root = _tree(tmp_path)
+    _age(root)
+    first = _key(root)
+    target = root / "pkg" / "mod.py"
+    target.write_text("x = 22\n", encoding="utf-8")  # a different size
+    _age(root)
+    monkeypatch.setattr(sc, "_DIGESTS", {})
+    monkeypatch.setattr(sc, "_store_dir", None)
+    assert _key(root) != first
+
+
+def test_a_file_written_just_now_is_never_stored(tmp_path, monkeypatch):
+    """A file inside the timestamp granularity of its own hashing could be rewritten with the same size and mtime."""
+    root = _tree(tmp_path)  # fresh mtimes
+    _key(root)
+    assert str(root / "pkg" / "mod.py") not in sc._store
+
+
+def test_the_scandir_signature_lists_what_the_os_walk_signature_listed(tmp_path):
+    """Same entries, same order, same bytes hashed as the walk it replaced (nested directories, an excluded directory, a file with a non-ASCII name)."""
+    import hashlib
+
+    root = _tree(tmp_path)
+    (root / "pkg" / "deep" / "deeper").mkdir(parents=True)
+    (root / "pkg" / "deep" / "deeper" / "z.sql").write_text("SELECT 2;\n", encoding="utf-8")
+    (root / "pkg" / "b\u00e9ta.py").write_text("y = 2\n", encoding="utf-8")
+    (root / "legacy").mkdir()
+    (root / "legacy" / "old.py").write_text("y = 1\n", encoding="utf-8")
+    exclude = frozenset({"legacy"})
+    entries = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in exclude]
+        for name in filenames:
+            full = Path(dirpath) / name
+            entries.append((full.relative_to(root).as_posix(), hashlib.sha256(full.read_bytes()).hexdigest()))
+    entries.sort()
+    assert sc._signature(root, exclude) == hashlib.sha256(repr(entries).encode("utf-8")).hexdigest()

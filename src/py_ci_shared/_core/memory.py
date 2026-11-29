@@ -8,6 +8,7 @@ Reading the same trees back from a pickle on disk instead of parsing them was me
 
 from __future__ import annotations
 
+import functools
 import os
 from typing import Optional
 
@@ -17,13 +18,19 @@ TREE_BYTES_PER_SOURCE_BYTE = 55
 WORKER_BASE_BYTES = 400 * 2**20
 
 
-def total_memory_bytes() -> Optional[int]:
-    """Physical memory of the host, or ``None`` when ``psutil`` is not installed."""
+@functools.lru_cache(maxsize=1)
+def _total_memory_bytes_once() -> Optional[int]:
+    """The host's physical memory, asked of the OS once per process: ``psutil.virtual_memory()`` costs about 2 ms on Windows and the parse cache asked for it on every file it parsed."""
     try:
         import psutil
     except ImportError:
         return None
     return int(psutil.virtual_memory().total)
+
+
+def total_memory_bytes() -> Optional[int]:
+    """Physical memory of the host, or ``None`` when ``psutil`` is not installed."""
+    return _total_memory_bytes_once()
 
 
 def available_memory_bytes() -> Optional[int]:

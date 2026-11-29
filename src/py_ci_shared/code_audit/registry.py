@@ -12,7 +12,8 @@ import logging
 
 from . import _scan_cache
 from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, severity_rank
-from .._core.source import SourceParseError, SourceReadError, parse_file
+from .._core.scan import _collection_paused
+from .._core.source import SourceParseError, SourceReadError, check_parses
 from .mutable_defaults import scan_mutable_defaults, scan_parameter_aliasing_mutation
 from .closures import scan_late_binding_closures
 from .default_via_or import scan_default_via_or_trap
@@ -638,7 +639,12 @@ def _workers_for_memory(max_workers: int, root: Path, exclude_dirs: frozenset[st
     if fit is None:
         return max_workers
     if fit < max_workers:
-        logger.info("code_audit: %d of %d workers fit in the free memory (%d MiB available); the rest of the scanners run with them", fit, max_workers, (memory.available_memory_bytes() or 0) >> 20)
+        logger.info(
+            "code_audit: %d of %d workers fit in the free memory (%d MiB available); the rest of the scanners run with them",
+            fit,
+            max_workers,
+            (memory.available_memory_bytes() or 0) >> 20,
+        )
     return min(max_workers, fit)
 
 
@@ -661,12 +667,25 @@ def _plan_pool_tasks(selected: list[str], root: Path, exclude_dirs: frozenset[st
     return tasks, local_only
 
 
-def _collect_pool_results(tasks: list[_PoolTask], max_workers: int, out: list[Finding], failed: dict[str, str], local_only: list[str]) -> None:
-    """Run *tasks* on a process pool, appending findings to *out*, errors to *failed* and pool-refused names to *local_only*."""
+def _collect_pool_results(
+    tasks: list[_PoolTask],
+    max_workers: int,
+    out: list[Finding],
+    failed: dict[str, str],
+    local_only: list[str],
+    meanwhile: Optional[Callable[[], object]] = None,
+) -> None:
+    """Run *tasks* on a process pool, appending findings to *out*, errors to *failed* and pool-refused names to *local_only*.
+
+    *meanwhile* runs in this process once the tasks are submitted: the parent would otherwise sit idle until the workers finish."""
     import concurrent.futures
 
     with concurrent.futures.ProcessPoolExecutor(max_workers=max_workers) as pool:
-        for (name, *_), result in zip(tasks, pool.map(_run_one, tasks)):
+        futures = [pool.submit(_run_one, task) for task in tasks]
+        if meanwhile is not None:
+            meanwhile()
+        for (name, *_), future in zip(tasks, futures):
+            result = future.result()
             if result is None:
                 local_only.append(name)
                 continue
@@ -677,7 +696,7 @@ def _collect_pool_results(tasks: list[_PoolTask], max_workers: int, out: list[Fi
 
 
 def _run_scanners_parallel(
-    selected: list[str], root: Path, exclude_dirs: frozenset[str], consumer_roots: tuple[Path, ...] = ()
+    selected: list[str], root: Path, exclude_dirs: frozenset[str], consumer_roots: tuple[Path, ...] = (), meanwhile: Optional[Callable[[], object]] = None
 ) -> tuple[list[Finding], dict[str, str]]:
     """Run the selected scanners across a process pool; any the pool cannot take are run in this process.
 
@@ -699,7 +718,7 @@ def _run_scanners_parallel(
             local_only.extend(name for name, *_ in tasks)
             tasks = []
     if tasks:
-        _collect_pool_results(tasks, max_workers, out, failed, local_only)
+        _collect_pool_results(tasks, max_workers, out, failed, local_only, meanwhile)
     for name in local_only:
         findings, error = _run_scanner(name, _SCANNERS[name], root, exclude_dirs, extra=_consumer_kwargs(_SCANNERS[name], consumer_roots))
         out.extend(findings)
@@ -731,12 +750,13 @@ def _unparsable_findings(root: Path, exclude_dirs: frozenset[str]) -> list[Findi
     returns None), so without this an unparsable file passes every check of the run silently; it is checked here, in the
     parent process, because the scanners' parse results live in worker processes when the run is parallel."""
     out: list[Finding] = []
-    for path in _iter_py_files(root, exclude_dirs):
-        try:
-            parse_file(path)
-        except (SourceReadError, SourceParseError) as exc:  # noqa: PERF203 - one unparsable file must not stop the scan of the others
-            rel = path.relative_to(root).as_posix()
-            out.append(Finding("unparsable", "P2", rel, 1, "", f"skipped by every check: {exc}"))
+    with _collection_paused():  # a tree is acyclic: the collector would only walk the ones just built
+        for path in _iter_py_files(root, exclude_dirs):
+            try:
+                check_parses(path)
+            except (SourceReadError, SourceParseError) as exc:  # noqa: PERF203 - one unparsable file must not stop the scan of the others
+                rel = path.relative_to(root).as_posix()
+                out.append(Finding("unparsable", "P2", rel, 1, "", f"skipped by every check: {exc}"))
     return out
 
 
@@ -774,8 +794,14 @@ def run_all_checked(
 
     out: list[Finding] = []
     failed: dict[str, str] = {}
+    unparsable: list[list[Finding]] = []  # the one result, computed while the pool runs when there is one
+
+    def check_unparsable() -> None:
+        if not unparsable:
+            unparsable.append(_unparsable_findings(root, exclude_dirs))
+
     if parallel and len(selected) >= _MIN_SCANNERS_FOR_PARALLEL:
-        par_findings, failed = _run_scanners_parallel(selected, root, exclude_dirs, consumers)
+        par_findings, failed = _run_scanners_parallel(selected, root, exclude_dirs, consumers, meanwhile=check_unparsable)
         out.extend(par_findings)
     else:
         for name in selected:
@@ -784,7 +810,8 @@ def run_all_checked(
             if error is not None:
                 failed[name] = error
 
-    out.extend(_unparsable_findings(root, exclude_dirs))
+    check_unparsable()
+    out.extend(unparsable[0])
     # Unknown severities rank -1, i.e. ABOVE P0: a stray value is loud, never silently last.
     out.sort(key=lambda f: (severity_rank(f.severity), f.check, f.file, f.line))
     if cacheable:

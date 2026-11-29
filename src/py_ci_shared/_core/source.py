@@ -338,6 +338,23 @@ def parse_file(path: PathLike) -> ast.Module:
     return parse_source(path)[1]
 
 
+def check_parses(path: PathLike) -> None:
+    """Raise what :func:`parse_file` would raise for *path*, and keep nothing: a file the parse cache holds is trusted, any other is parsed and the tree dropped.
+
+    For a caller that only needs to know whether every file parses (the run's unparsable-file finding): the trees it would cache are a corpus-sized allocation, and
+    ``_note_cost`` bookkeeping, that nothing reads again."""
+    p = Path(path)
+    spath = os.fspath(path)
+    try:
+        st = os.stat(spath)
+    except OSError:
+        st = None
+    sig = _stat_sig(st) if st is not None else None
+    if _fast_lookup(spath, sig, st.st_mtime_ns if st is not None else 0) is not None:
+        return
+    _parse_text(p, _decode(p, _read_scanned(p)))
+
+
 def clear_parse_cache() -> None:
     """Drop every cached tree and what was derived from it (frees memory in long-lived processes; correctness never depends on it)."""
     from . import corpus, node_index
