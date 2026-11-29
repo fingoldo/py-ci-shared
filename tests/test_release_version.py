@@ -561,6 +561,9 @@ def _no_git_env(monkeypatch):
     """A pre-push hook exports GIT_DIR / GIT_INDEX_FILE, which would aim the nested git calls of a test at the repository being pushed."""
     for name in [n for n in os.environ if n.startswith("GIT_")]:
         monkeypatch.delenv(name)
+    # A CI runner has no global git identity, and the nested repositories commit; the environment supplies one without a config spawn.
+    for name, value in (("GIT_AUTHOR_NAME", "Test"), ("GIT_AUTHOR_EMAIL", "t@example.invalid"), ("GIT_COMMITTER_NAME", "Test"), ("GIT_COMMITTER_EMAIL", "t@example.invalid")):
+        monkeypatch.setenv(name, value)
 
 
 def _origin_and_clone(tmp_path):

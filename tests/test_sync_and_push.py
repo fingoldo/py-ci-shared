@@ -48,6 +48,7 @@ class World:
     def hook(self, script: str) -> None:
         path = self.a / ".git" / "hooks" / "pre-push"
         path.write_bytes(("#!/bin/sh\n" + script).encode("utf-8"))
+        path.chmod(0o755)  # git runs a hook only when it is executable (POSIX); Windows ignores the bit
 
 
 @pytest.fixture
