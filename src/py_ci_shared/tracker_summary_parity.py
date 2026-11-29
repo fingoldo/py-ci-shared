@@ -189,12 +189,12 @@ def _round_stamp(audits_dir: Path) -> tuple[tuple[str, int, int], ...]:
     for parent in (audits_dir, audits_dir / "implemented"):
         try:
             rounds = [e for e in os.scandir(parent) if e.is_dir() and _DATED.match(e.name)]
-        except OSError:
+        except OSError:  # swallow-ok: a directory that cannot be listed has no round files, as round_files (is_dir) treats a missing one; a change there changes the stamp
             continue
         for rnd in rounds:
             try:
                 entries = list(os.scandir(rnd.path))
-            except OSError:
+            except OSError:  # swallow-ok: an unlistable round directory contributes no files to the stamp, and its appearing or vanishing changes the stamp
                 continue
             for e in entries:
                 if e.name.lower().endswith(".md") and e.name != "README.md":

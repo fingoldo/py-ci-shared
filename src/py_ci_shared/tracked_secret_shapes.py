@@ -201,6 +201,44 @@ _ATOM_QUANTIFIER = re.compile(r"(?:[?*+]|\{(\d+)(?:,(\d*))?\})[?+]?")
 _MIN_PREFILTER_LITERAL = 3
 
 
+def _class_end(pattern: str, start: int) -> Optional[int]:
+    """The index just past the ``[...]`` class that opens at *start*, or None when it never closes."""
+    n = len(pattern)
+    j = start + 1
+    if j < n and pattern[j] == "^":
+        j += 1
+    if j < n and pattern[j] == "]":
+        j += 1
+    while j < n and pattern[j] != "]":
+        j += 2 if pattern[j] == "\\" else 1
+    return j + 1 if j < n else None
+
+
+def _atom(pattern: str, i: int) -> Optional[tuple[int, Optional[str]]]:
+    """``(index after the atom, its literal character or None)`` for the atom at *i*; None when the pattern is not a plain sequence there."""
+    ch = pattern[i]
+    if ch in "()|?*+{":
+        return None  # a group or alternation, or a quantifier with no atom / a brace that is no quantifier
+    if ch == "[":
+        end = _class_end(pattern, i)
+        return None if end is None else (end, None)
+    if ch == "\\":
+        if i + 1 >= len(pattern):
+            return None
+        nxt = pattern[i + 1]
+        return i + 2, (nxt if (not nxt.isalnum() and nxt.isascii()) else None)
+    if ch in "^$.":
+        return i + 1, None
+    return i + 1, (ch if ch.isascii() else None)
+
+
+def _minimum_repeats(quantifier: "re.Match[str]") -> int:
+    """How many times the quantified atom must occur at least."""
+    if quantifier.group(1) is not None:
+        return int(quantifier.group(1))
+    return 1 if quantifier.group(0)[0] == "+" else 0
+
+
 def required_literal(pattern: str) -> Optional[str]:
     """The longest ASCII text every match of *pattern* must contain, or None when it is not a plain sequence (a group, an alternation, an inline flag).
 
@@ -211,48 +249,22 @@ def required_literal(pattern: str) -> Optional[str]:
     i = 0
     n = len(pattern)
     while i < n:
-        ch = pattern[i]
-        if ch in "()|":
+        atom = _atom(pattern, i)
+        if atom is None:
             return None
-        literal: Optional[str] = None
-        if ch == "[":
-            j = i + 1
-            if j < n and pattern[j] == "^":
-                j += 1
-            if j < n and pattern[j] == "]":
-                j += 1
-            while j < n and pattern[j] != "]":
-                j += 2 if pattern[j] == "\\" else 1
-            if j >= n:
-                return None
-            i = j + 1
-        elif ch == "\\":
-            if i + 1 >= n:
-                return None
-            nxt = pattern[i + 1]
-            literal = nxt if (not nxt.isalnum() and nxt.isascii()) else None
-            i += 2
-        elif ch in "^$.":
-            i += 1
-        elif ch in "?*+{":
-            return None  # a quantifier with no atom, or a brace that is no quantifier
-        else:
-            literal = ch if ch.isascii() else None
-            i += 1
+        i, literal = atom
         quantifier = _ATOM_QUANTIFIER.match(pattern, i)
+        if quantifier is None and i < n and pattern[i] == "{":
+            return None
         minimum = 1
         if quantifier is not None:
             i = quantifier.end()
-            text = quantifier.group(0)
-            minimum = int(quantifier.group(1)) if quantifier.group(1) is not None else (1 if text[0] == "+" else 0)
-        elif i < n and pattern[i] == "{":
-            return None
+            minimum = _minimum_repeats(quantifier)
         if literal is not None and minimum >= 1:
             run += literal
-            if quantifier is not None:
-                best, run = max(best, run, key=len), ""
-        else:
-            best, run = max(best, run, key=len), ""
+            if quantifier is None:
+                continue
+        best, run = max(best, run, key=len), ""
     best = max(best, run, key=len)
     return best if len(best) >= _MIN_PREFILTER_LITERAL else None
 
@@ -276,17 +288,8 @@ def _blob_sizes(root: Path, shas: Sequence[str]) -> Optional[dict[str, int]]:
     return out
 
 
-def _prefiltered_contents(
-    root: Path, blobs: Mapping[str, str], shapes: Sequence[Shape], max_bytes: int
-) -> Optional[tuple[dict[str, Optional[bytes]], int, int, int]]:
-    """``(path -> content for the blobs that can hold a match, skipped_binary, skipped_large, scanned without being read)``; None when git cannot prefilter.
-
-    A blob that holds none of the shapes' required literals has no finding, so it is only COUNTED the way the reading route
-    counts it: a blob with a NUL in its first 8000 bytes is binary, one over *max_bytes* is large, a missing one is unreadable
-    (its path maps to None). The NUL test reads only the blobs ``git grep`` finds a NUL in (a few dozen of 37,000)."""
-    literals = _prefilter_literals(shapes)
-    if literals is None:
-        return None
+def _git_prefilter(root: Path, blobs: Mapping[str, str], literals: Sequence[str]) -> Optional[tuple[dict[str, int], set[str], set[str]]]:
+    """``(blob sizes, paths holding a NUL, paths holding a required literal)`` from git, or None when git cannot say (or a path is conflicted)."""
     try:
         if _git(root, "ls-files", "-u", "-z"):
             return None  # a conflicted path has several blobs: let the reading route pick one
@@ -298,6 +301,24 @@ def _prefiltered_contents(
         return None
     if sizes is None or nul_paths is None or hit_paths is None:
         return None
+    return sizes, nul_paths, hit_paths
+
+
+def _prefiltered_contents(
+    root: Path, blobs: Mapping[str, str], shapes: Sequence[Shape], max_bytes: int
+) -> Optional[tuple[dict[str, Optional[bytes]], int, int, int]]:
+    """``(path -> content for the blobs that can hold a match, skipped_binary, skipped_large, scanned without being read)``; None when git cannot prefilter.
+
+    A blob that holds none of the shapes' required literals has no finding, so it is only COUNTED the way the reading route
+    counts it: a blob with a NUL in its first 8000 bytes is binary, one over *max_bytes* is large, a missing one is unreadable
+    (its path maps to None). The NUL test reads only the blobs ``git grep`` finds a NUL in (a few dozen of 37,000)."""
+    literals = _prefilter_literals(shapes)
+    if literals is None:
+        return None
+    facts = _git_prefilter(root, blobs, literals)
+    if facts is None:
+        return None
+    sizes, nul_paths, hit_paths = facts
     nul_data = _cat_blobs(root, sorted({blobs[p] for p in nul_paths if p in blobs and blobs[p] in sizes}))
     contents: dict[str, Optional[bytes]] = {}
     binary = large = unread = 0
@@ -332,6 +353,50 @@ def _check_blob(path: str, data: Optional[bytes], shapes: Sequence[Shape], repor
         report.findings.extend(_scan_text(path, data.decode("utf-8-sig", "replace"), shapes, allow_marker))
 
 
+def _scan_index(root: Path, patterns: Sequence[str], compiled: Sequence[Shape], report: ScanReport, allow_marker: str, max_bytes: int) -> None:
+    """Judge the index blobs of the repository at *root* (git prefilter when the shapes allow it, else every blob read)."""
+    everything = _blobs(root)
+    blobs = {p: s for p, s in everything.items() if not _excluded(p, patterns)}
+    report.skipped_excluded = len(everything) - len(blobs)
+    pre = _prefiltered_contents(root, blobs, compiled, max_bytes)
+    if pre is None:
+        contents = _cat_blobs(root, sorted(set(blobs.values())))
+        for path in sorted(blobs):
+            _check_blob(path, contents.get(blobs[path]), compiled, report, allow_marker, max_bytes)
+        return
+    by_path, report.skipped_binary, report.skipped_large, report.scanned = pre
+    for path in sorted(by_path):
+        _check_blob(path, by_path[path], compiled, report, allow_marker, max_bytes)
+
+
+def _scan_files(
+    root: Path, files: Sequence[PathLike], patterns: Sequence[str], compiled: Sequence[Shape], report: ScanReport, allow_marker: str, max_bytes: int
+) -> None:
+    """Judge the named work-tree files (the pre-commit route)."""
+    for item in sorted({Path(f) for f in files}):
+        rel = item.as_posix()
+        if _excluded(rel, patterns):
+            report.skipped_excluded += 1
+            continue
+        try:
+            data: Optional[bytes] = (item if item.is_absolute() else root / item).read_bytes()
+        except OSError:
+            data = None
+        _check_blob(rel, data, compiled, report, allow_marker, max_bytes)
+
+
+def _enforce(report: ScanReport, root: Path, min_files: int, allow_unparsed: bool) -> None:
+    """Raise for unreadable files (unless *allow_unparsed*) and for a scan below the *min_files* floor."""
+    if report.unreadable and not allow_unparsed:
+        listed = ", ".join(capped(sorted(report.unreadable), 20))
+        raise CorpusError(
+            f"{len(report.unreadable)} tracked file(s) could not be read, so they were not checked: {listed}. "
+            "Fix or remove them, or pass allow_unparsed to skip them on purpose."
+        )
+    if report.scanned < min_files:
+        raise EmptyScanError(f"only {report.scanned} file(s) scanned under {display_root(root)} ({report.summary()}); expected at least {min_files}")
+
+
 def scan_tracked_secret_shapes(
     repo_root: PathLike,
     *,
@@ -358,37 +423,10 @@ def scan_tracked_secret_shapes(
     patterns = [p.replace("\\", "/") for p in exclude_paths]
     report = ScanReport()
     if files is None:
-        everything = _blobs(root)
-        blobs = {p: s for p, s in everything.items() if not _excluded(p, patterns)}
-        report.skipped_excluded = len(everything) - len(blobs)
-        pre = _prefiltered_contents(root, blobs, compiled, max_bytes)
-        if pre is None:
-            contents = _cat_blobs(root, sorted(set(blobs.values())))
-            for path in sorted(blobs):
-                _check_blob(path, contents.get(blobs[path]), compiled, report, allow_marker, max_bytes)
-        else:
-            by_path, report.skipped_binary, report.skipped_large, report.scanned = pre
-            for path in sorted(by_path):
-                _check_blob(path, by_path[path], compiled, report, allow_marker, max_bytes)
+        _scan_index(root, patterns, compiled, report, allow_marker, max_bytes)
     else:
-        for item in sorted({Path(f) for f in files}):
-            rel = item.as_posix()
-            if _excluded(rel, patterns):
-                report.skipped_excluded += 1
-                continue
-            try:
-                data: Optional[bytes] = (item if item.is_absolute() else root / item).read_bytes()
-            except OSError:
-                data = None
-            _check_blob(rel, data, compiled, report, allow_marker, max_bytes)
-    if report.unreadable and not allow_unparsed:
-        listed = ", ".join(capped(sorted(report.unreadable), 20))
-        raise CorpusError(
-            f"{len(report.unreadable)} tracked file(s) could not be read, so they were not checked: {listed}. "
-            "Fix or remove them, or pass allow_unparsed to skip them on purpose."
-        )
-    if report.scanned < min_files:
-        raise EmptyScanError(f"only {report.scanned} file(s) scanned under {display_root(root)} ({report.summary()}); expected at least {min_files}")
+        _scan_files(root, files, patterns, compiled, report, allow_marker, max_bytes)
+    _enforce(report, root, min_files, allow_unparsed)
     report.findings.sort(key=lambda f: (f.path, f.line, f.key))
     return report
 
