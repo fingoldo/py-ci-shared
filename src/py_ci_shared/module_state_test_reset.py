@@ -128,6 +128,9 @@ def find_module_state_test_reset(
     out: list[Finding] = []
     for parsed in scan:
         containers = _module_containers(parsed.tree)
+        unreset = [name for name in containers if name not in mentioned]
+        if not unreset:
+            continue  # every container is mentioned by a test (or there is none): no function's writes can make a finding, so none is walked
         out.extend(
             Finding(
                 parsed.rel,
@@ -135,8 +138,7 @@ def find_module_state_test_reset(
                 RULE,
                 f"module-level `{name}` is mutated by a function and no test mentions it, so nothing resets it between tests",
             )
-            for name in sorted(_mutated_in_functions(parsed.tree, containers))
-            if name not in mentioned
+            for name in sorted(_mutated_in_functions(parsed.tree, unreset))
         )
     return sorted(out, key=lambda f: (f.path, f.line))
 

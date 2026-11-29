@@ -130,3 +130,16 @@ def test_assert_fails_with_the_finding_and_passes_through_a_baseline(tmp_path, m
         "module-state write-without-reset branch (_CACHE is written from a function and no test resets it)",
     )
     assert_module_state_test_reset(root, tests, baseline_path=baseline, use_git=False)
+
+
+def test_functions_are_walked_only_for_containers_no_test_mentions(tmp_path, monkeypatch):
+    """A container a test mentions cannot be a finding, so a file whose containers are all mentioned (or that has none) is not walked for writes."""
+    from py_ci_shared import module_state_test_reset as module
+
+    walked: list[list[str]] = []
+    real = module._mutated_in_functions
+    monkeypatch.setattr(module, "_mutated_in_functions", lambda tree, names: walked.append(sorted(names)) or real(tree, names))
+    production, tests = _corpus(tmp_path, FILLS + b"_SEEN = []\n\n\ndef note(x):\n    _SEEN.append(x)\n", b"from pkg.mod import _SEEN\n\n\ndef test_it():\n    assert _SEEN == []\n")
+    found = find_module_state_test_reset(production, tests, min_files=0)
+    assert [f.message.split("`")[1] for f in found] == ["_CACHE"]
+    assert walked == [["_CACHE"]]  # `_SEEN` is mentioned by the test: it is not asked about
