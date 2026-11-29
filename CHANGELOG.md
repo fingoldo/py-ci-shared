@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.19)
 
+- `committed_line_endings` asks `git grep --cached` which index blobs hold a CR byte and runs `git ls-files --eol` (it stats every worktree file: 27 to 51 s on 37,000 files) and the blob read only for those, then counts the `min_files` floor from `git check-attr` and a NUL-byte grep; it falls back to the full read when git cannot answer, a path is conflicted, or most files hold a CR. Same findings (a blob without a CR cannot be one) and the same examined-file count on autopsia (11,662), mlframe (12,106) and glossum (3,141). Nothing to do.
+
 - Tests only: nested test repositories get a git identity and test hooks are executable, so the suite passes on a CI runner. Nothing to do.
 
 ## 1.23.18
@@ -64,7 +66,6 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 - `assert_entry_imports_without_extras` starts its entries concurrently (new keyword `workers`, default the CPU count capped at 4) instead of one after another; the failures are still reported in the order of the entries and the per-entry timeout is unchanged. mlframe's core-only import test went from 177 s to 43 s on the same 16 entries. Nothing to do.
 
-
 - This repository's own ruff run now selects `ARG001` and `ARG002` for `src` (52-R12): four dead parameters were removed from private helpers (`import_cycles._events`, `module_reload_safety._conftest_fixtures`, `phantom_code_references._outside_head_verdict` and `_token_problem`), and the parameters that belong to a table, visitor, public or pytest-hook signature carry a reasoned `noqa` or a per-file ignore. `HARNESS_VERSION` moves to 49 because one `noqa` comment is part of the tracked mutation harness; no verdict changes. Nothing to do.
 
 - Message wording (49-T10, 49-T11): `unparsed_listing` takes a `consequence` and ends with the fix, and `llm_call_archive_gate`, `marker_runner_coverage`, `meta_private_imports`, `pytest_markers` and `private_imports` build their "could not be parsed" text through it, so every such report names the count, the files and what to do (the phrase "could not be parsed" is unchanged); configuration errors print `<folder>/pyproject.toml` instead of the absolute path; `drifted_duplicate_functions` names each copy by its path under the scanned root. Nothing to do.
@@ -82,9 +83,6 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 - New gate `pytest_defaults_declared` (`assert_pytest_defaults_declared`): a repo whose `[tool.pytest.ini_options] addopts` lacks `--durations=<n>` or `-p no:cacheprovider` is reported, or a repo with no pytest table at all. **Behaviour change**: a consumer that lacks those flags turns red on the next release. What to do: add `--durations=200 -p no:cacheprovider` to `addopts`.
 
 - **Behaviour change**: a pytest run with no `-n` now gets its xdist worker count from free RAM, capped at the physical cores minus one, through the `py_ci_shared` pytest plugin (`_pytest_workers.plan_workers`). A run on a machine with little free memory, or on CI (`CI` set), stays serial as before. What to do: nothing if the suite passes serially; to keep a run serial or fix its count, pass `-n 0` or `-n N`, or set `PY_CI_SHARED_WORKERS=0` (or `=N`). `PY_CI_SHARED_WORKER_GIB` sets the per-worker memory estimate (1.5 GiB is a guess until measured).
-
-
-
 
 - **Behaviour change** (audit 49-T3): the text-ratchet gates (`skip_as_pass`, `wallclock_test_waits`, `guard_without_fixture`, `git_child_env`, `dup_baseline_percent_key` and others built on `enforce_findings`) now fail with the whole report: header, one finding per line, guidance, and the real reason for a stale or unjustified entry (previously "0 new violation(s)"). A PASS prints its count as a note on its row. Exit codes are unchanged. What to do: nothing for a green consumer; for a red one, read the listed findings, and for a stale entry delete the named keys from the baseline file.
 - **Behaviour change** (40-T6, `console_unicode`): the UTF-8 exemption is now structural: a module is exempt for a stream only when its AST has a live `sys.stdout.reconfigure(encoding=...)` (or `sys.stderr`) call. A comment, a string, a stderr-only reconfigure for stdout output, or a function nothing calls no longer exempts. The scanner also reads non-ASCII text in `print(...)` built with `+`, `%` or `.format`, in `sep=`/`end=`, and in `sys.stdout.write`, `click.echo` and `Console().print`. Print and logger output is matched to its stream (`file=sys.stderr` and logging are stderr). What to do: a module flagged now either adds `sys.stdout.reconfigure(encoding="utf-8")` at its entry point (or `sys.stderr` for stderr output), or replaces the non-ASCII text with ASCII, or waives it with an `audit-exempt` marker naming `console_unicode` plus a reason.
@@ -121,13 +119,6 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 - **Behaviour change** (47-T7, `configs/consumers.toml`): `finance` (private, hook-only, no pin) is now listed, so `consumer-pins` and `ci-health` check it and `adoption_matrix` reports its `unpinned-use` finding. Without `CONSUMER_READ_TOKEN` the private repo is skipped and `consumer-pins` fails on the skip unless it runs with allow-skipped-private. What to do: give the repo a token (the same secret as the other private consumers) or pin py-ci-shared in finance's dev dependencies.
 
 - New tool `bump_pin` (audit 47-T8): `py-ci-shared tool bump_pin <ref> <checkout> [--write]` moves every py-ci-shared pin line of one consumer checkout (workflow `uses:`, `py-ci-shared-ref:` inputs, pre-commit `rev:`, requirements and pyproject URLs) to one ref. Dry run by default; it never writes outside the given checkout and does not follow symlinks. Nothing to do for consumers until they run it.
-
-
-
-
-
-
-
 
 - **Behaviour change** (`ci_install_covers_entry_imports`): the generated core-only blocker now makes `importlib.util.find_spec` return `None` for every package it blocks, so an entry that probes with `find_spec(name) is not None` sees a blocked extra as absent instead of crashing the import. An entry whose probe now takes its fallback path runs that path, so it can turn red on a real core-only defect it used to hide. What to do: nothing for an entry that never probes; an entry whose probe now takes its fallback path must be checked for real: fix the fallback or add the extra to the install.
 
@@ -257,7 +248,6 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 - Security (audit 51-T3, additive): `corpus-drift.yml` scopes `CONSUMER_READ_TOKEN` to the corpus checkout step instead of the snapshot job, so the install and the snapshot run never hold it. `tests/test_security_supply_chain_workflows.py` fails a workflow job that sets `CONSUMER_READ_TOKEN` or `RELEASE_TOKEN` in its job-level `env`.
 
-
 - New gate `global_write_via_reexport_alias` (`assert_global_write_via_reexport_alias`): the write to a global through a re-exporting facade; a write through a re-exporting facade changes only the facade's copy, not the global. Nothing to do for existing consumers until they enable it.
 
 - New gate `append_only_log_shrink` (audit 50-T12): flags a first-parent commit that shrinks an append-only data file (JSONL, gzipped JSONL) relative to its parent; waive with an `Append-Only-Shrink: <reason>` trailer. No behaviour change for consumers until it is registered.
@@ -303,21 +293,6 @@ Tag `v1.23.13` was pushed at `d6e76b7` and its verify job failed (the registry r
 ## 1.23.12
 
 The v1.23.12 tag was never published (its Release run refused its own tag); its entries are listed under 1.23.13.
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 ## 1.23.11
 

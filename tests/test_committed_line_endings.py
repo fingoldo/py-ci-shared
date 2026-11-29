@@ -137,3 +137,42 @@ def test_skip_clean_leaves_an_lf_blob_unread_and_every_offender_counted(tmp_path
     assert [fast[p] for p in ("crlf.py", "mixed.txt", "cr.txt")] == [full[p] for p in ("crlf.py", "mixed.txt", "cr.txt")]
     assert fast["lf.py"] == cle.Endings("lf.py", 0, 0, 0) and full["lf.py"].lf == 2
     assert _rules(repo) == [("cr.txt", cle.RULE_BARE_CR), ("crlf.py", cle.RULE_CRLF), ("mixed.txt", cle.RULE_MIXED)]
+
+
+def _full_read_findings(repo: Path) -> "list[tuple[str, str]]":
+    """What the gate reported before it grepped for CR first: every index blob read."""
+    return [(f.path, f.rule) for f in (cle._finding(e) for e in cle.index_endings(repo)) if f is not None]
+
+
+def test_only_the_blobs_that_hold_a_cr_are_asked_about_and_the_findings_equal_a_full_read(tmp_path, monkeypatch):
+    """A blob without a CR byte cannot be a finding, so ``git ls-files --eol`` (it stats every worktree file) is asked only about the CR holders."""
+    files = {f"clean{i}.py": b"x = 1\n" for i in range(30)}
+    files.update(
+        {
+            "bare.py": b"a = 1\rb = 2\r",
+            "crlf.py": b"a = 1\r\nb = 2\r\n",
+            "mixed.txt": b"a\r\nb\n",
+            "zero.bin": b"\0\0\r\n\0",
+            "latin.txt": b"caf\xe9\r\n",
+            ".gitattributes": b"keep.txt -text\n",
+            "keep.txt": b"a\r\nb\n",
+        }
+    )
+    repo = _repo(tmp_path, files)
+    asked: "list[object]" = []
+    real = cle._text_files
+    monkeypatch.setattr(cle, "_text_files", lambda root, only=None: asked.append(only) or real(root, only))
+    found = _rules(repo)
+    assert asked and all(only is not None and len(only) <= 7 for only in asked)
+    assert found == _full_read_findings(repo)
+    assert found == [("bare.py", cle.RULE_BARE_CR), ("crlf.py", cle.RULE_CRLF), ("latin.txt", cle.RULE_CRLF), ("mixed.txt", cle.RULE_MIXED)]
+
+
+def test_the_floor_counts_the_same_files_as_a_full_read(tmp_path):
+    files = {f"f{i}.py": b"x = 1\n" for i in range(10)}
+    files.update({"img.png": b"\x89PNG\0\0\x01", "keep.txt": b"a\r\n", ".gitattributes": b"keep.txt -text\n", "crlf.py": b"a\r\n"})
+    repo = _repo(tmp_path, files)
+    expected = len(cle.index_endings(repo, skip_clean=True))
+    assert cle.find_committed_line_endings(repo, min_files=expected)
+    with pytest.raises(EmptyScanError):
+        cle.find_committed_line_endings(repo, min_files=expected + 1)

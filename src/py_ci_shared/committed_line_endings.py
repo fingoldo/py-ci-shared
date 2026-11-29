@@ -26,7 +26,7 @@ Usage in a consumer's meta test::
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Union
@@ -76,10 +76,17 @@ def _records(raw: bytes) -> Iterator[tuple[str, str]]:
             yield head.decode("utf-8", "replace"), path.decode("utf-8", "surrogateescape")
 
 
-def _text_files(root: Path) -> dict[str, str]:
-    """Index path -> git's verdict on the blob (``lf``, ``crlf``, ``mixed``, ``none``, ``-text``), for every file not marked ``-text``/``binary``."""
+def _text_files(root: Path, only: Optional[Sequence[str]] = None) -> dict[str, str]:
+    """Index path -> git's verdict on the blob (``lf``, ``crlf``, ``mixed``, ``none``, ``-text``), for every file not marked ``-text``/``binary``.
+
+    With *only*, just those paths are asked about (``git ls-files --eol`` stats the worktree file of each one it reports,
+    which is the whole cost of the call on a large tree), in command lines that stay under the Windows limit."""
     out: dict[str, str] = {}
-    for head, path in _records(_git(root, "ls-files", "-z", "--eol")):
+    if only is None:
+        raws = [_git(root, "ls-files", "-z", "--eol")]
+    else:
+        raws = [_git(root, "ls-files", "-z", "--eol", "--", *chunk) for chunk in _pathspec_chunks(only)]
+    for head, path in (record for raw in raws for record in _records(raw)):
         fields = head.split()
         index = next((f[2:] for f in fields if f.startswith("i/")), "")
         attr = " ".join(f[5:] if f.startswith("attr/") else f for f in fields if not f.startswith(("i/", "w/")))
@@ -88,6 +95,24 @@ def _text_files(root: Path) -> dict[str, str]:
             continue
         out[path] = index
     return out
+
+
+_ARGV_BUDGET = 20000  # characters of pathspec per git call; Windows caps a command line at 32,767
+
+
+def _pathspec_chunks(paths: Sequence[str]) -> Iterator[list[str]]:
+    """``:(literal)<path>`` pathspecs in groups whose total length stays under :data:`_ARGV_BUDGET`."""
+    chunk: list[str] = []
+    size = 0
+    for path in paths:
+        spec = ":(literal)" + path
+        if chunk and size + len(spec) + 1 > _ARGV_BUDGET:
+            yield chunk
+            chunk, size = [], 0
+        chunk.append(spec)
+        size += len(spec) + 1
+    if chunk:
+        yield chunk
 
 
 def _blobs(root: Path) -> dict[str, str]:
@@ -156,6 +181,73 @@ def index_endings(root: PathLike, *, skip_clean: bool = False) -> list[Endings]:
     return out
 
 
+def _grep_blobs(root: Path, *pattern_args: str) -> Optional[set[str]]:
+    """Index paths whose blob has a line matching the pattern (``git grep --cached -l``, binary blobs searched as text); None when git cannot say."""
+    try:
+        proc = run_git(root, "grep", "--cached", "-l", "-z", "-a", *pattern_args)
+    except GitError as exc:
+        logger.debug("git grep unavailable, reading every blob: %s", exc)
+        return None
+    if proc.returncode not in (0, 1):  # 1 = no match
+        logger.debug("git grep failed (exit %s), reading every blob", proc.returncode)
+        return None
+    return {record.decode("utf-8", "surrogateescape") for record in proc.stdout.split(b"\0") if record}
+
+
+def _text_attribute_unset(root: Path, paths: list[str]) -> Optional[set[str]]:
+    """Paths whose ``text`` attribute is unset (``-text``, ``binary``): the ones ``ls-files --eol`` reports as ``attr/-text``."""
+    proc = run_git(root, "check-attr", "-z", "--stdin", "text", stdin=b"".join(p.encode("utf-8", "surrogateescape") + b"\0" for p in paths))
+    if proc.returncode != 0:
+        return None
+    fields = proc.stdout.split(b"\0")
+    return {fields[i].decode("utf-8", "surrogateescape") for i in range(0, len(fields) - 2, 3) if fields[i + 2] == b"unset"}
+
+
+def _cr_candidate_endings(root: Path) -> Optional[tuple[list[Endings], int]]:
+    """``(endings of the blobs that hold a CR, number of text files examined)`` without reading the other blobs; None when this route is not safe.
+
+    A blob without a CR byte has no bare CR and no CRLF, so it can never be a finding: ``git grep --cached`` finds the few
+    blobs that have one (2.7 s over 37,000 files), and only those are asked for their attributes' verdict and read. The
+    count of examined files (the ``min_files`` floor) is every blob whose ``text`` attribute is not unset, less the blobs
+    with a NUL byte that the reading route skips as not text. It differs from the reading route only for a blob without a
+    NUL byte or CR that is not valid UTF-8 and that git counts as binary for its control characters."""
+    staged = _git(root, "ls-files", "-s", "-z")
+    blobs: dict[str, str] = {}
+    for head, path in _records(staged):
+        mode, sha, stage = head.split()
+        if stage != "0":
+            return None  # a conflicted path: let the reading route pick its stage
+        if mode not in _SKIPPED_MODES:
+            blobs[path] = sha
+    unset = _text_attribute_unset(root, list(blobs))
+    if unset is None:
+        return None
+    examined = [path for path in blobs if path not in unset]
+    holding_cr = _grep_blobs(root, "-F", "-e", "\r")
+    if holding_cr is None:
+        return None
+    candidates = sorted(path for path in examined if path in holding_cr)
+    n_candidates = len(candidates)
+    if len(candidates) > 64 and len(candidates) * 4 > len(examined):
+        return None  # most files hold a CR: reading them all is no slower
+    holding_nul = _grep_blobs(root, "-P", "-e", r"\x00")
+    if holding_nul is None:
+        return None
+    verdict = _text_files(root, candidates)
+    candidates = [path for path in candidates if path in verdict]
+    data = _cat_blobs(root, sorted({blobs[path] for path in candidates}))
+    out: list[Endings] = []
+    for path in candidates:
+        blob = data.get(blobs[path], b"")
+        if verdict[path] == "-text" and not _decodes_as_text(blob):
+            continue
+        crlf = blob.count(b"\r\n")
+        out.append(Endings(path, crlf, blob.count(b"\n") - crlf, blob.count(b"\r") - crlf))
+    others = len(examined) - n_candidates
+    skipped_nul = sum(1 for path in holding_nul if path in blobs and path not in unset and path not in holding_cr)
+    return out, others - skipped_nul + len(out)
+
+
 def _finding(e: Endings) -> Optional[Finding]:
     counts = f"{e.bare_cr} bare CR, {e.crlf} CRLF, {e.lf} LF"
     if e.bare_cr:
@@ -175,9 +267,17 @@ def find_committed_line_endings(root: PathLike, *, min_files: int = 1) -> list[F
 
     Raises ``CorpusError`` outside a git repository and ``EmptyScanError`` when fewer than *min_files* text files are
     in the index: a gate that reads nothing must not pass."""
-    endings = index_endings(root, skip_clean=True)
-    if len(endings) < min_files:
-        raise EmptyScanError(f"only {len(endings)} committed text file(s) under {display_root(root)}; expected at least {min_files}")
+    base = Path(root)
+    if not base.is_dir():
+        raise CorpusError(f"corpus root does not exist: {base}")
+    fast = _cr_candidate_endings(base)
+    if fast is None:
+        endings = index_endings(root, skip_clean=True)
+        examined = len(endings)
+    else:
+        endings, examined = fast
+    if examined < min_files:
+        raise EmptyScanError(f"only {examined} committed text file(s) under {display_root(root)}; expected at least {min_files}")
     return [f for f in (_finding(e) for e in endings) if f is not None]
 
 
