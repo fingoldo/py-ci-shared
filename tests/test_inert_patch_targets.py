@@ -8,6 +8,8 @@ switch the check off.
 from __future__ import annotations
 
 
+import ast
+
 import pytest
 
 from py_ci_shared.inert_patch_targets import module_index, scan
@@ -323,3 +325,20 @@ class TestAuditRegressions:
         unparsed: list = []
         index = module_index([tmp_path], package_root=tmp_path, unparsed=unparsed)
         assert "pkg.broken" not in index and len(unparsed) == 1 and "broken.py" in unparsed[0]
+
+
+def test_the_sentinel_pass_runs_only_over_a_file_that_spells_getattr(project, monkeypatch):
+    """`_FILE_SENTINELS` is filled from `getattr(obj, "name", default)` only; a file without that word is not walked for it."""
+    from py_ci_shared import inert_patch_targets as module
+
+    tmp_path, _pkg, tests = project
+    walked: list[object] = []
+    real = module._fast_walk
+    monkeypatch.setattr(module, "_fast_walk", lambda node: walked.append(node) or real(node))
+    plain = "import pkg._facade as f\n\n\ndef test_x():\n    f._SINGLETON = 1\n"
+    with_getattr = plain + "    seen = getattr(f, '_SINGLETON', None)\n"
+    assert [x.target for x in _scan(tmp_path, tests, plain)] == ["pkg._facade._SINGLETON"]
+    assert not [n for n in walked if isinstance(n, ast.Module)]  # no whole-tree walk for the sentinels
+    walked.clear()
+    assert [x.target for x in _scan(tmp_path, tests, with_getattr)] == ["pkg._facade._SINGLETON"]
+    assert len([n for n in walked if isinstance(n, ast.Module)]) == 1  # exactly the sentinel walk

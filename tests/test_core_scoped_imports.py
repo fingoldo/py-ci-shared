@@ -79,3 +79,35 @@ def test_naive_utcnow_aware_library_exemption_requires_a_real_import(tmp_path):
     assert len(find_naive_utcnow(tmp_path, use_git=False)) == 1
     (tmp_path / "m.py").write_text("import arrow\n\n\ndef f():\n    return arrow.utcnow()\n", encoding="utf-8")
     assert find_naive_utcnow(tmp_path, use_git=False) == []
+
+
+def _private_parent_map(self):
+    """The table the scoped aliases built for themselves before they read the shared one: every child to its parent, the tree's own children included."""
+    from py_ci_shared._core.node_index import child_nodes
+
+    parents = {}
+    stack = [self._scoped_tree]
+    while stack:
+        cur = stack.pop()
+        for child in child_nodes(cur):
+            parents[id(child)] = cur
+            stack.append(child)
+    return parents
+
+
+def test_scoped_resolution_reads_the_shared_parent_table_and_resolves_the_same_names(monkeypatch):
+    """swallowed_exceptions and systemexit_in_library built a private parent map of every file's tree."""
+    from py_ci_shared._core.node_index import parent_map
+
+    src = (
+        "import os\nimport pickle as pk\n\nclass C:\n    import json\n\n    def m(self, os):\n        a = os.path.join('a')\n        return a, json.dumps(1)\n\n"
+        "def f(b):\n    from safe import pk\n    g = lambda pk: pk.loads(b)\n    return pk.loads(b), g, os.getcwd()\n\nx = pk.dumps(1)\n"
+    )
+    tree = ast.parse(src)
+    shared = ImportAliases.from_tree(tree, scoped=True)
+    assert shared._parent_map() is parent_map(tree)
+    got = {id(n): shared.qualified_name(n) for n in ast.walk(tree) if isinstance(n, ast.Call)}
+    monkeypatch.setattr(ImportAliases, "_parent_map", _private_parent_map)
+    private = ImportAliases.from_tree(tree, scoped=True)
+    assert got == {id(n): private.qualified_name(n) for n in ast.walk(tree) if isinstance(n, ast.Call)}
+    assert "pickle.dumps" in got.values() and "safe.pk.loads" in got.values()

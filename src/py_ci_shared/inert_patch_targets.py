@@ -397,7 +397,7 @@ def scan(test_paths: "list[Path]", index: "dict[str, ModuleFacts]") -> "list[Fin
         path, tree = parsed.path, parsed.tree
 
         _FILE_SENTINELS.clear()
-        for node in _fast_walk(tree):
+        for node in _fast_walk(tree) if "getattr" in parsed.source else ():  # the sentinels come from `getattr(obj, "name", default)` only
             if not (isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)):
                 continue
             call = node.value

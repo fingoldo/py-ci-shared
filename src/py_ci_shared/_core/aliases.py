@@ -17,7 +17,7 @@ import ast
 from pathlib import Path
 from typing import Optional
 
-from .node_index import child_nodes
+from .node_index import child_nodes, parent_map
 
 
 def resolve_relative(module: Optional[str], level: int, package: Optional[str]) -> Optional[str]:
@@ -104,7 +104,7 @@ class ImportAliases:
         #: Set only by ``from_tree(..., scoped=True)``: resolution then follows Python's scoping for nodes of that tree.
         self._scoped_tree: Optional[ast.AST] = tree
         self._package = package
-        self._parents: "Optional[dict[int, ast.AST]]" = None
+        self._parents: "Optional[dict[int, Optional[ast.AST]]]" = None
         self._scope_bindings: "dict[int, dict[str, Optional[str]]]" = {}
         self._chains: "dict[int, Optional[list[ast.AST]]]" = {}  # a chain depends only on the tree: computed once per node
 
@@ -167,18 +167,19 @@ class ImportAliases:
 
     # ---- scope-aware resolution (opt-in, see from_tree(scoped=True)) ------------------------------------------------
 
-    def _parent_map(self) -> "dict[int, ast.AST]":
+    def _parent_map(self) -> "dict[int, Optional[ast.AST]]":
+        """The tree's shared parent table (``node_index.parent_map``, built once per tree for every gate): a child of the tree itself maps to ``None``."""
         if self._parents is None:
-            parents: "dict[int, ast.AST]" = {}
             assert self._scoped_tree is not None
-            stack: "list[ast.AST]" = [self._scoped_tree]
-            while stack:
-                cur = stack.pop()
-                for child in child_nodes(cur):
-                    parents[id(child)] = cur
-                    stack.append(child)
-            self._parents = parents
+            self._parents = parent_map(self._scoped_tree)  # type: ignore[arg-type]  # any AST root works: the table is built from its descendants
         return self._parents
+
+    def _up(self, node: ast.AST) -> Optional[ast.AST]:
+        """The parent of *node* in the scoped tree, the tree itself for one of its children, ``None`` for the tree."""
+        if node is self._scoped_tree:
+            return None
+        parent = self._parent_map().get(id(node))
+        return parent if parent is not None else self._scoped_tree
 
     def _enclosing_scopes(self, node: ast.AST) -> "Optional[list[ast.AST]]":
         key = id(node)
@@ -190,12 +191,11 @@ class ImportAliases:
         """Scopes whose body holds *node*, innermost first, ending with the module; ``None`` when *node* is not in the tree.
 
         A decorator, default or annotation belongs to the scope AROUND the function, a body statement to the function."""
-        parents = self._parent_map()
-        if id(node) not in parents:
+        if node is self._scoped_tree or id(node) not in self._parent_map():
             return None
         chain: "list[ast.AST]" = []
         child: ast.AST = node
-        cur: Optional[ast.AST] = parents.get(id(node))
+        cur: Optional[ast.AST] = self._up(node)
         while cur is not None:
             if isinstance(cur, ast.Lambda):
                 if child is cur.body:
@@ -206,7 +206,7 @@ class ImportAliases:
             elif isinstance(cur, ast.Module):
                 chain.append(cur)
             child = cur
-            cur = parents.get(id(cur))
+            cur = self._up(cur)
         return chain
 
     def _scan_scope(self, scope: ast.AST) -> "tuple[dict[str, str], dict[str, list[Optional[ast.expr]]]]":

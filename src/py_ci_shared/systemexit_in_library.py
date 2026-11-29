@@ -32,7 +32,7 @@ import re
 from pathlib import Path, PurePosixPath
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, child_nodes, scan_python, walk
+from ._core import Baseline, Finding, ImportAliases, child_nodes, nodes_of, scan_python, walk
 from ._core.scopes import SCOPE_TYPES, iter_scopes
 from ._core.shared_helpers import is_test_path as _is_test_path
 
@@ -60,15 +60,16 @@ def _imported_names(trees: dict) -> dict:
     out: dict = {}
     for rel, tree in trees.items():
         modules: set = set()
-        for node in walk(tree):
+        for node in nodes_of(tree, ast.ImportFrom, ast.Import):  # the index query, not two walks of every node of every module
             if isinstance(node, ast.ImportFrom):
                 for alias in node.names:
                     out.setdefault(alias.name, set()).add(rel)
-            elif isinstance(node, ast.Import):
+            else:
                 modules.update((a.asname or a.name).split(".")[0] for a in node.names)
-        for node in walk(tree):  # `import cli_tool; cli_tool.get_dsn()`
-            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in modules:
-                out.setdefault(node.attr, set()).add(rel)
+        if modules:  # `import cli_tool; cli_tool.get_dsn()`
+            for attribute in nodes_of(tree, ast.Attribute):
+                if isinstance(attribute.value, ast.Name) and attribute.value.id in modules:
+                    out.setdefault(attribute.attr, set()).add(rel)
     return out
 
 

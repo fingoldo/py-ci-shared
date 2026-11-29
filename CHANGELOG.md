@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.19)
 
+- `ImportAliases.from_tree(..., scoped=True)` reads the tree's shared parent table (`node_index.parent_map`) instead of building its own for every file, `systemexit_in_library` finds the imported names through the tree index (and looks for module attributes only in a module that imports a module), and `inert_patch_targets` collects its `getattr` sentinels only from a file that spells `getattr` (swallowed_exceptions: mlframe `src` / `tests` 22.5 / 28.9 s to 16.2 / 22.5 s CPU; systemexit_in_library: mlframe `tests` 3.4 s to 1.8 s; identical findings: 1, 32 and 54 swallowed-exception findings on mlframe, autopsia and glossum). Nothing to do.
+
 - `stub_signature_parity` skips a file that spells neither `setattr` nor `patch` (every patch site does) instead of visiting each of its calls (mlframe `src` / `tests`: 15.0 / 17.6 s to 6.6 / 8.3 s CPU, parse warm; identical findings). Nothing to do.
 
 - `duplicate_test_body` dumps a test body (`ast.dump`) only when another test of its scope has the same kind of def, decorator count and statement types, and not at all for a scope with fewer than two tests (mlframe `tests` 21.2 s to 3.5 s, autopsia `tests` 4.8 s to 1.6 s CPU, parse warm; identical findings). Nothing to do.

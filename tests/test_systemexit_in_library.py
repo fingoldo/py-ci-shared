@@ -162,3 +162,20 @@ def test_module_attribute_use_of_a_guarded_cli_helper_is_shared(tmp_path):
     alone = tmp_path / "alone"
     alone.mkdir()
     assert _find(alone, {"cli_tool.py": cli}) == []
+
+
+def test_imported_names_come_from_the_index_not_from_walks_of_every_module(monkeypatch):
+    """The per-module name table walked every node twice; it asks the tree's index for imports and, only for a module that imports one, attributes."""
+    import ast
+
+    from py_ci_shared import systemexit_in_library as module
+
+    walked: list[int] = []
+    real = module.walk
+    monkeypatch.setattr(module, "walk", lambda node: walked.append(1) or real(node))
+    trees = {
+        "a.py": ast.parse("import cli_tool\nfrom helpers import get_dsn as g, other\n\n\ndef f():\n    return cli_tool.get_dsn()\n"),
+        "b.py": ast.parse("def f():\n    return 1\n"),
+    }
+    assert module._imported_names(trees) == {"get_dsn": {"a.py"}, "other": {"a.py"}}
+    assert walked == []
