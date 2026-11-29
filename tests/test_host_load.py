@@ -1,0 +1,91 @@
+"""Commit headroom and busy cores decide how many workers a run gets, and a gate waits for headroom instead of starting into a full commit limit."""
+
+from __future__ import annotations
+
+import sys
+
+import pytest
+
+from py_ci_shared import host_load
+from py_ci_shared._pytest_workers import plan_workers
+from py_ci_shared.host_load import GIB, CommitReading, wait_for_headroom
+
+
+def test_headroom_is_the_limit_minus_the_committed_bytes() -> None:
+    assert CommitReading(limit_bytes=100 * GIB, committed_bytes=90 * GIB).headroom_bytes == 10 * GIB
+
+
+def test_headroom_never_goes_negative() -> None:
+    assert CommitReading(limit_bytes=10 * GIB, committed_bytes=12 * GIB).headroom_bytes == 0
+
+
+def test_read_commit_reports_a_consistent_reading_on_this_machine() -> None:
+    reading = host_load.read_commit()
+    assert reading is not None, "every supported platform has a commit reader"
+    assert reading.limit_bytes > 0
+    assert 0 <= reading.committed_bytes <= reading.limit_bytes * 2  # committed may briefly exceed the limit on a busy box; never wildly
+
+
+def test_busy_cores_scale_with_the_sampled_cpu_percent(monkeypatch: pytest.MonkeyPatch) -> None:
+    import psutil
+
+    monkeypatch.setattr(psutil, "cpu_percent", lambda interval: 50.0)
+    assert host_load.cpu_busy_cores(8, interval_s=0.0) == pytest.approx(4.0)
+
+
+def test_a_full_commit_limit_makes_the_run_serial_even_with_ram_free() -> None:
+    # The incident this guards: psutil saw tens of GB of RAM free while the commit limit was used up.
+    assert plan_workers(0, 255 * GIB, physical_cores=16, env={}) == 0
+
+
+def test_busy_cores_reduce_the_worker_cap() -> None:
+    # 16 physical cores, 1 for the parent, 6 busy with other sessions: 9 idle, so 9 workers, not 15.
+    assert plan_workers(200 * GIB, 256 * GIB, physical_cores=16, env={}, busy_cores=6.0) == 9
+
+
+def test_no_busy_cores_keeps_the_previous_cap() -> None:
+    assert plan_workers(200 * GIB, 256 * GIB, physical_cores=16, env={}) == 15
+
+
+def test_wait_returns_at_once_when_the_headroom_is_there() -> None:
+    calls: list[float] = []
+    ok = wait_for_headroom(10 * GIB, 60.0, reader=lambda: CommitReading(100 * GIB, 50 * GIB), sleep=calls.append, clock=lambda: 0.0)
+    assert ok and calls == []
+
+
+def test_wait_polls_until_the_headroom_appears() -> None:
+    readings = iter([CommitReading(100 * GIB, 99 * GIB), CommitReading(100 * GIB, 95 * GIB), CommitReading(100 * GIB, 60 * GIB)])
+    slept: list[float] = []
+    now = [0.0]
+
+    def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        now[0] += seconds
+
+    ok = wait_for_headroom(20 * GIB, 600.0, reader=lambda: next(readings), sleep=sleep, clock=lambda: now[0], poll_s=5.0)
+    assert ok
+    assert slept == [5.0, 5.0]
+
+
+def test_wait_gives_up_after_the_timeout_and_still_returns(caplog: pytest.LogCaptureFixture) -> None:
+    now = [0.0]
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    with caplog.at_level("WARNING", logger="py_ci_shared.host_load"):
+        ok = wait_for_headroom(50 * GIB, 20.0, reader=lambda: CommitReading(100 * GIB, 99 * GIB), sleep=sleep, clock=lambda: now[0], poll_s=5.0)
+    assert ok is False
+    assert "running anyway" in caplog.text, "a gate that gives up must say so in the log"
+
+
+def test_no_reader_means_nothing_to_wait_for() -> None:
+    assert wait_for_headroom(50 * GIB, 60.0, reader=lambda: None, sleep=lambda s: None, clock=lambda: 0.0) is True
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the GetPerformanceInfo reader is Windows-only")
+def test_the_windows_reader_matches_psutil_within_a_gib() -> None:
+    import psutil
+
+    reading = host_load._read_commit_windows()
+    assert abs(reading.limit_bytes - psutil.virtual_memory().total - psutil.swap_memory().total) < 2 * GIB

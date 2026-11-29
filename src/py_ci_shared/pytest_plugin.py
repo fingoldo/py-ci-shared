@@ -242,9 +242,17 @@ def pytest_cmdline_main(config: Any) -> None:
 
         if importlib.util.find_spec("xdist") is None:
             return
-        memory = psutil.virtual_memory()
+        from .host_load import cpu_busy_cores, read_commit
+
         cores = psutil.cpu_count(logical=False) or max((os.cpu_count() or 2) // 2, 1)
-        workers = plan_workers(memory.available, memory.total, cores, os.environ)
+        # The commit limit is what runs out on Windows, so it is read live; psutil's RAM figure is only the fallback.
+        commit = read_commit()
+        if commit is not None:
+            free, total = commit.headroom_bytes, commit.limit_bytes
+        else:
+            memory = psutil.virtual_memory()
+            free, total = memory.available, memory.total
+        workers = plan_workers(free, total, cores, os.environ, busy_cores=cpu_busy_cores(cores))
     except ImportError:
         workers = 0
     # Nested pytest runs (a gate that spawns pytest) inherit the decision and stay serial. The value is restored when the run

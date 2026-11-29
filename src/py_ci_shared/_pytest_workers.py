@@ -35,11 +35,13 @@ def plan_workers(
     total_bytes: int,
     physical_cores: int,
     env: Optional[Mapping[str, str]] = None,
+    busy_cores: float = 0.0,
 ) -> int:
-    """The worker count for a run with *free_bytes* of RAM free out of *total_bytes* on a machine with *physical_cores* cores.
+    """The worker count for a run with *free_bytes* of commit headroom out of a *total_bytes* commit limit.
 
-    The cap is the physical cores minus one for the parent process: hyperthreads share an execution unit, so counting them
-    as workers buys little. ``0`` means serial. An explicit ``PY_CI_SHARED_WORKERS`` integer is returned as given (a negative value is serial).
+    The cap is the physical cores minus one for the parent process and minus the cores already busy with other work, so a
+    machine busy with other sessions gets fewer workers. Hyperthreads share an execution unit, so counting them as workers buys little.
+    ``0`` means serial. An explicit ``PY_CI_SHARED_WORKERS`` integer is returned as given (a negative value is serial).
     """
     environ: Mapping[str, str] = env or {}
     explicit = environ.get("PY_CI_SHARED_WORKERS", "").strip()
@@ -54,7 +56,8 @@ def plan_workers(
     per_worker = _gib(environ.get("PY_CI_SHARED_WORKER_GIB"), DEFAULT_WORKER_GIB) * GIB
     reserve = max(RESERVE_FLOOR_GIB * GIB, 0.2 * total_bytes)
     by_memory = int((free_bytes - reserve) // per_worker) if free_bytes > reserve else 0
-    workers = min(by_memory, max(physical_cores - 1, 0))
+    idle_cores = int(max(physical_cores - 1 - busy_cores, 0.0))
+    workers = min(by_memory, idle_cores)
     return workers if workers >= MIN_WORKERS else 0
 
 

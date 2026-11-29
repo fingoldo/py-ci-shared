@@ -2,6 +2,10 @@
 
 Milestones only; the commit log has the detail. Versions are the release tags (`vX.Y.Z`).
 
+## Unreleased (next: 1.23.18)
+
+- Heavy gates are sized and queued by live machine load. `py_ci_shared.host_load` reads the Windows commit limit (the resource that exhausts first, not free RAM) and the busy cores when a run starts; `plan_workers` takes both, so a machine busy with other sessions gets fewer pytest workers. `py_ci_shared.host_gate_lock` is the host-wide FIFO lock (moved from autopsia's `scripts/host_gate_lock.py`, same queue directory) and takes `--min-headroom-gib N` to wait for commit headroom before the wrapped command starts. Both are internal modules, not gates. Nothing to do.
+
 ## 1.23.17
 
 - Gates first shipped here, carried from the unpublished tags v1.23.12 to v1.23.16 (their Release runs failed and no GitHub release exists, so v1.23.11 is the newest published release and these modules say 1.23.17 in `registry.toml`): `append_only_log_shrink`, `bump_pin`, `cuda_atomic_determinism`, `cuda_barrier_divergence`, `cuda_clang_tidy`, `cuda_const_restrict`, `cuda_device_idioms`, `cuda_fallback_logged`, `cuda_grid_caps`, `cuda_kernel_fp_types`, `cuda_ktc_residency`, `cuda_launch_bounds_literal`, `cuda_nvrtc_headers`, `cuda_offline_arch`, `cuda_optout_allocations`, `cuda_parity_test_shape`, `cuda_profile_records`, `cuda_tree_reduction_block`, `cuda_warp_intrinsics`, `cuda_wide_load_alignment`, `deprecated_docstring_without_warn`, `estimator_mixin_order`, `fit_at_test_module_import`, `global_write_via_reexport_alias`, `ktc_sweep_tolerances`, `numba_cuda_kernels`, `pandas_frame_copy_default`, `pytest_defaults_declared`, `required_call_kwargs`, `route_literal_after_catchall`, `sql_where_mixed_and_or`, `thread_lifecycle`, `tool_config_dead_entries`, `tracked_env_packages`, `unpruned_tree_walk`, `workflow_installs_pinned`. Their entries stay under those tags' headings below. Nothing to do.

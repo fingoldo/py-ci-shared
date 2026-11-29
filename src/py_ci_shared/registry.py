@@ -74,6 +74,8 @@ class GateSpec:
 
 # Modules that are not part of the public surface: the package plumbing and the private helpers of other modules.
 INTERNAL_MODULES: dict[str, str] = {
+    "host_gate_lock": "host-wide FIFO gate lock wrapped around heavy pre-push hooks; a CLI tool, not a gate: `python -m py_ci_shared.host_gate_lock -- cmd`",
+    "host_load": "live commit headroom and busy-core readings that size pytest workers and gate the heavy hooks",
     "_adoption_pin_comments": "private part of adoption_matrix: reads the trailing vX.Y.Z comment of a py-ci-shared pin line",
     "_adoption_waivers": "private part of adoption_matrix: dated lag waivers read from configs/pin_waivers.toml",
     "_adoption_pins": "private part of adoption_matrix: the pin vocabulary (Pin, classify_ref) and per-file pin readers, split out for the 1000-LOC budget",
