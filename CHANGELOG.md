@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.19)
 
+- `latched_availability_flags` skips a file with no `except` keyword (both of its findings sit in a handler) before collecting any function's own scope: mlframe `src` / `tests` 26.8 / 32.2 s to 15.1 / 7.4 s CPU, autopsia `tests` 8.1 s to 1.7 s, parse warm; identical findings (6, 2 and 1). Nothing to do.
+
 - `ci_install_covers_entry_imports` (through `_import_graph.ModuleIndex.is_sibling`) asks the "is this name a sibling script module" file-system question once per (directory, name) for the life of an index, not once per import statement (mlframe 62.9 / 47.9 s to 43.4 / 38.4 s CPU, autopsia 9.2 / 9.6 s to 7.6 / 9.1 s, two alternated rounds, parse warm; the same result: no gap on any of the three trees). Nothing to do.
 
 - `code_audit.redundant_test_fit` judges a helper (cached? only literal data?) by walking its body only for the helper names a test actually calls, skips a file with fewer than two test functions (a finding needs two), and lists the tests through the tree index (mlframe `tests` 30.1 s to 26.4 s, autopsia `tests` 14.1 s to 4.6 s, glossum `tests` 6.1 s to 4.6 s CPU, parse warm; identical findings: 4,302, 425 and 1,023). Nothing to do.

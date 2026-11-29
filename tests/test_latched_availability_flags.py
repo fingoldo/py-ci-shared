@@ -270,3 +270,15 @@ def test_a_cached_probe_returning_false_from_a_broad_except_is_a_latch(tmp_path)
 def test_an_uncached_probe_returning_false_is_fine(tmp_path):
     lines = ["def has_gpu():", "    try:", "        import cupy", "        return True", "    except Exception:", "        return False"]
     assert find_latched_availability_flags([_module(tmp_path, lines)]) == []
+
+
+def test_a_file_without_an_except_keyword_is_not_judged_function_by_function(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both findings sit in an except handler: files that never spell the keyword are skipped before any function's own scope is collected."""
+    from py_ci_shared import latched_availability_flags as module
+
+    plain = _module(tmp_path, ["_READY = False", "", "def f():", "    global _READY", "    _READY = True"], "plain.py")
+    seen: list[str] = []
+    real = module._own_scope
+    monkeypatch.setattr(module, "_own_scope", lambda function: seen.append(function.name) or real(function))
+    assert module.find_latched_availability_flags([plain]) == []
+    assert seen == []

@@ -169,6 +169,8 @@ def _cached_falsy_returns(path: Path, qualname: str, function: _FunctionNode, ow
 def _findings(scan: ScanResult) -> list[Finding]:
     findings: list[Finding] = []
     for parsed in scan:
+        if "except" not in parsed.source:
+            continue  # both findings sit in an ``except`` handler (``except*`` included): a file without the keyword has none
         tree = parsed.tree
         aliases = ImportAliases.from_tree(tree)
         module_names = _module_level_names(tree)
