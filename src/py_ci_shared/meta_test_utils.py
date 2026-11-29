@@ -673,6 +673,7 @@ def clear_repo_scan_caches() -> None:
     the same root see a stale set -- making the result depend on test ORDER. Any test (or tool) that
     mutates the tree between scans must call this.
     """
+    _repo_files.cache_clear()
     _repo_filenames.cache_clear()
     _repo_symbols.cache_clear()
 
@@ -683,10 +684,15 @@ _REPO_SCAN_SKIP_DIRS = frozenset({".git", "__pycache__", ".mypy_cache", ".pytest
 
 
 @lru_cache(maxsize=8)
+def _repo_files(repo_root: Path) -> tuple[Path, ...]:
+    """Every regular file of the repository (pruned walk, sorted), listed once for the filename set and the symbol scan -- see :func:`clear_repo_scan_caches`."""
+    return tuple(iter_files_pruned(repo_root, exclude_dirs=_REPO_SCAN_SKIP_DIRS))
+
+
+@lru_cache(maxsize=8)
 def _repo_filenames(repo_root: Path) -> frozenset[str]:
     """Every filename in the repository, cached on the root path -- see :func:`clear_repo_scan_caches`."""
-    skip = _REPO_SCAN_SKIP_DIRS
-    return frozenset(p.name for p in iter_files_pruned(repo_root, exclude_dirs=skip))
+    return frozenset(p.name for p in _repo_files(repo_root))
 
 
 @lru_cache(maxsize=8)
@@ -696,10 +702,9 @@ def _repo_symbols(repo_root: Path) -> frozenset[str]:
     An audit row citing `resolve_symptom` or `prior_basis` names something as real as a path - a function
     and a stored field. Reading only paths made 362 such rows read as citing nothing.
     """
-    skip = _REPO_SCAN_SKIP_DIRS
     names: set[str] = set()
     unreadable: list[str] = []
-    for py in iter_files_pruned(repo_root, (".py",), skip):
+    for py in (p for p in _repo_files(repo_root) if p.name.endswith(".py")):
         try:
             tree = parse_source(py)[1]
         except (SyntaxError, ValueError, OSError) as exc:

@@ -81,3 +81,20 @@ def test_repository_scans_do_not_enter_agent_worktrees(tmp_path):
         assert "copied_function" not in mtu._repo_symbols(tmp_path)
     finally:
         mtu.clear_repo_scan_caches()
+
+
+def test_filenames_and_symbols_share_one_walk_of_the_repository(tmp_path, monkeypatch):
+    """The two scans used to list the whole repository each (the second walk was ~1-3 s on a 37,000-file tree)."""
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "mod.py").write_text("def shared_walk_name():\n    return 1\n", encoding="utf-8")
+    (tmp_path / "notes.md").write_text("x\n", encoding="utf-8")
+    walks: "list[object]" = []
+    real = mtu.iter_files_pruned
+    monkeypatch.setattr(mtu, "iter_files_pruned", lambda *a, **k: walks.append(a) or real(*a, **k))
+    mtu.clear_repo_scan_caches()
+    try:
+        assert mtu._repo_filenames(tmp_path) == {"mod.py", "notes.md"}
+        assert "shared_walk_name" in mtu._repo_symbols(tmp_path)
+        assert len(walks) == 1
+    finally:
+        mtu.clear_repo_scan_caches()
