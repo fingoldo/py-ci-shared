@@ -35,11 +35,12 @@ import os
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional, Union
+from typing import Callable, Optional, Union
 
 from ._core import Baseline, Finding, SourceError, child_nodes, nodes_of, parse_source, scan_python
 from ._core import walk as shared_walk
 from ._core.gate_contract import check_scan
+from ._core.source import resolve_cached
 from .unresolved_imports import _bound_names, _is_dynamic_module, _literal_dunder_all, _module_level_nodes, _names_bound_by, _names_in
 
 logger = logging.getLogger(__name__)
@@ -381,10 +382,13 @@ def _submodule_names(package_dir: Path) -> set[str]:
     return out
 
 
-def _anchor(path: Path) -> Path:
-    """The directory pytest's default import mode puts on ``sys.path`` for *path*: the first ancestor with no ``__init__.py``."""
+def _anchor(path: Path, is_package: "Optional[Callable[[Path], bool]]" = None) -> Path:
+    """The directory pytest's default import mode puts on ``sys.path`` for *path*: the first ancestor with no ``__init__.py``.
+
+    *is_package* answers "does this directory hold an ``__init__.py``" (a scan passes a per-directory memo: the files of one package share their ancestors)."""
+    has_init = is_package or (lambda directory: (directory / "__init__.py").is_file())
     current = path.parent
-    while (current / "__init__.py").is_file() and current.parent != current:
+    while has_init(current) and current.parent != current:
         current = current.parent
     return current
 
@@ -557,10 +561,11 @@ def _skip(report: AttributeReport, seen: "set[tuple[str, str, str]]", rel: str, 
 
 def _display(path: Path, dirs: Sequence[Path]) -> str:
     """A target path relative to the first search directory that holds it, so a message is the same on every machine."""
-    resolved = path.resolve()
+    resolved = resolve_cached(path)
     for base in dirs:
-        if base.resolve() in resolved.parents:
-            return resolved.relative_to(base.resolve()).as_posix()
+        base_resolved = resolve_cached(base)
+        if base_resolved in resolved.parents:
+            return resolved.relative_to(base_resolved).as_posix()
     return path.name
 
 
@@ -568,10 +573,10 @@ def _dedupe(paths: Iterable[Path]) -> list[Path]:
     out: list[Path] = []
     seen: set[Path] = set()
     for p in paths:
-        key = p.resolve()
+        key = resolve_cached(p)
         if key not in seen:
             seen.add(key)
-            out.append(p.resolve())
+            out.append(key)
     return out
 
 
@@ -598,12 +603,20 @@ def scan_module_attributes(
     resolver = _Resolver()
     report = AttributeReport()
     scan_dirs = [Path(r) for r in root_list if Path(r).is_dir()]
+    init_files: dict[Path, bool] = {}
+
+    def is_package(directory: Path) -> bool:
+        if directory not in init_files:
+            init_files[directory] = (directory / "__init__.py").is_file()
+        return init_files[directory]
+
     for parsed in scan:
-        own_dir = parsed.path.resolve().parent
+        resolved = resolve_cached(parsed.path)
+        own_dir = resolved.parent
         # A file inside a package is never a bare-name source for its own directory: `import io` in mlframe/training/ means the stdlib module.
-        pkg_dirs = [] if (own_dir / "__init__.py").is_file() else [parsed.path.parent]
-        dirs = _dedupe([_anchor(parsed.path.resolve()), *pkg_dirs, *extra, *scan_dirs])
-        _scan_file(parsed.tree, parsed.rel, parsed.path.resolve(), dirs, resolver, report)
+        pkg_dirs = [] if is_package(own_dir) else [parsed.path.parent]
+        dirs = _dedupe([_anchor(resolved, is_package), *pkg_dirs, *extra, *scan_dirs])
+        _scan_file(parsed.tree, parsed.rel, resolved, dirs, resolver, report)
     report.findings.sort(key=lambda f: (f.path, f.line))
     return report
 

@@ -414,3 +414,28 @@ def test_a_bare_module_name_resolves_to_the_importers_own_package_first(tmp_path
         resolve_roots=[tmp_path / "proj_b"],
     )
     assert hits == ["proj_a/app.py:5:'db.ONLY_B'"]
+
+
+def test_the_init_file_of_a_directory_is_looked_for_once_per_scan(tmp_path, monkeypatch):
+    """Every file of a package asked the file system for ``__init__.py`` of its directory and each ancestor: 32 percent of the gate's time was path resolution on autopsia."""
+    from pathlib import Path
+
+    from py_ci_shared.unresolved_module_attributes import scan_module_attributes
+
+    package = tmp_path / "pkg" / "sub"
+    package.mkdir(parents=True)
+    (tmp_path / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    for index in range(6):
+        (package / f"m{index}.py").write_text("import os\n\nx = os.sep\n", encoding="utf-8")
+    asked: list[str] = []
+    real = Path.is_file
+
+    def counting(self, *args, **kwargs):
+        if self.name == "__init__.py":
+            asked.append(str(self))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "is_file", counting)
+    assert scan_module_attributes(tmp_path / "pkg", min_files=1).findings == []
+    assert len(asked) <= 8, asked
