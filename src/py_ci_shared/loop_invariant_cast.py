@@ -57,7 +57,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, child_nodes, scan_python
-from ._core import walk as shared_walk
+from ._core import nodes_of, walk as shared_walk
 
 __all__ = ["DEFAULT_HEAVY_FUNCS", "HEAVY_RULE", "RULE", "assert_loop_invariant_cast", "find_loop_invariant_cast"]
 
@@ -203,12 +203,18 @@ def _mutated_in_loop(name: str, loop: ast.AST) -> bool:
     return False
 
 
-def _function_findings(func: Union[ast.FunctionDef, ast.AsyncFunctionDef], rel: str, aliases: ImportAliases, lines: list[str]) -> list[Finding]:
+def _parent_table(func: ast.AST) -> dict[int, ast.AST]:
+    """``{id(child): parent}`` for every node below *func* (the function itself has no entry)."""
     parents: dict[int, ast.AST] = {}
     for parent in shared_walk(func):
         for child in child_nodes(parent):
             parents[id(child)] = parent
-    reassigned = _reassigned_names(func)
+    return parents
+
+
+def _function_findings(func: Union[ast.FunctionDef, ast.AsyncFunctionDef], rel: str, aliases: ImportAliases, lines: list[str]) -> list[Finding]:
+    parents: Optional[dict[int, ast.AST]] = None  # built for the first recognised cast: most functions have none
+    reassigned: set[str] = set()
     out: list[Finding] = []
     for node in shared_walk(func):
         if not isinstance(node, ast.Assign) or len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
@@ -217,7 +223,12 @@ def _function_findings(func: Union[ast.FunctionDef, ast.AsyncFunctionDef], rel: 
         if not isinstance(call, ast.Call):
             continue
         arg = _cast_argument(call, aliases)
-        if arg is None or arg.id in reassigned:
+        if arg is None:
+            continue
+        if parents is None:
+            parents = _parent_table(func)
+            reassigned = _reassigned_names(func)
+        if arg.id in reassigned:
             continue
         loop = _enclosing_loop(node, parents, id(func))
         if loop is None:
@@ -343,15 +354,14 @@ def _heavy_marked(lines: list[str], call: ast.Call) -> bool:
 def _heavy_function_findings(
     func: Union[ast.FunctionDef, ast.AsyncFunctionDef], rel: str, aliases: ImportAliases, lines: list[str], funcs: Collection[str]
 ) -> list[Finding]:
-    parents: dict[int, ast.AST] = {}
-    for parent in shared_walk(func):
-        for child in child_nodes(parent):
-            parents[id(child)] = parent
+    parents: Optional[dict[int, ast.AST]] = None  # built for the first call that names a heavy function
     out: list[Finding] = []
     variant_cache: dict[int, set[str]] = {}
     for call in (n for n in shared_walk(func) if isinstance(n, ast.Call)):
         operands = _heavy_operands(call, funcs, aliases)
-        held = _loop_holding(call, parents) if operands is not None else None
+        if operands is not None and parents is None:
+            parents = _parent_table(func)
+        held = _loop_holding(call, parents) if operands is not None and parents is not None else None
         if operands is None or held is None:
             continue
         loop, tests = held
@@ -371,7 +381,11 @@ def _findings_in(
 ) -> list[Finding]:
     out: list[Finding] = []
     seen: set[tuple[int, str]] = set()
-    for func in (n for n in shared_walk(tree) if isinstance(n, _FUNCTIONS)):
+    if not nodes_of(tree, *_LOOPS):
+        return out  # both rules need an enclosing loop: a module without one has no finding
+    for func in nodes_of(tree, *_FUNCTIONS):
+        if not any(isinstance(n, _LOOPS) for n in shared_walk(func)):
+            continue  # no loop below this function: its parent map and name tables would only be built to find nothing
         out.extend(_function_findings(func, rel, aliases, lines))
         if heavy:
             # a call in a function nested inside another is walked from both; one finding per source line

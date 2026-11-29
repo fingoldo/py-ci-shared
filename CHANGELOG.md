@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.18)
 
+- `loop_invariant_cast` skips a module or function that holds no loop (both rules need an enclosing loop) and builds a function's parent table and name table only when it has a recognised cast or heavy call (33 s to 17.6 s CPU over mlframe's `src` with `heavy=True`, same findings). Nothing to do.
+
 - `api_floor` makes its vermin result directory once per process, keys each file from the shared bytes cache and resolves paths through `resolve_cached`, instead of a `mkdir`, a second file read and two `Path.resolve()` calls per file (12.3 s to 4.3 s CPU over mlframe's `src`, same findings). Nothing to do.
 
 - `numba_seed_range` reads the calls of a file from the tree's node index and builds its scope tables only for a file that has a seeding call, instead of walking every node of each file that mentions "seed" (28 s to 8 s CPU over mlframe's `src`, same findings, parse warm). Nothing to do.

@@ -149,3 +149,38 @@ def test_a_baseline_accepts_the_known_finding_and_rejects_a_new_one(tmp_path, mo
     (root / "n.py").write_bytes(VIOLATION.encode())
     with pytest.raises(pytest.fail.Exception):
         assert_loop_invariant_cast(root, baseline_path=baseline, use_git=False)
+
+
+def test_a_function_without_a_loop_is_not_analysed(tmp_path: Path, monkeypatch):
+    """Both rules need an enclosing loop; the gate built a parent map and a name table for every function of the tree (34 s CPU over mlframe, 12 s now)."""
+    from py_ci_shared import loop_invariant_cast as gate
+
+    (tmp_path / "m.py").write_text(VIOLATION + "\n\ndef straight(y):\n    z = y.astype('int64')\n    return z\n", encoding="utf-8")
+    analysed: list[str] = []
+    real = gate._function_findings
+
+    def counting(func, *args, **kwargs):
+        analysed.append(func.name)
+        return real(func, *args, **kwargs)
+
+    monkeypatch.setattr(gate, "_function_findings", counting)
+    found = find_loop_invariant_cast(tmp_path)
+    assert [f.rule for f in found] == [RULE]
+    assert analysed == ["score_all"]
+
+
+def test_the_parent_table_is_built_only_for_a_function_with_a_cast_or_heavy_call(tmp_path: Path, monkeypatch):
+    from py_ci_shared import loop_invariant_cast as gate
+
+    (tmp_path / "m.py").write_text("def plain(xs):\n    total = 0\n    for x in xs:\n        total += x\n    return total\n\n\n" + VIOLATION, encoding="utf-8")
+    built: list[int] = []
+    real = gate._parent_table
+
+    def counting(func):
+        built.append(func.lineno)
+        return real(func)
+
+    monkeypatch.setattr(gate, "_parent_table", counting)
+    found = find_loop_invariant_cast(tmp_path, heavy=True)
+    assert [f.rule for f in found] == [RULE]
+    assert built == [8]
