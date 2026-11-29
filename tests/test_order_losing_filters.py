@@ -104,3 +104,24 @@ def test_assert_fails_on_unlisted_stale_and_reasonless_entries(tmp_path):
         assert_no_order_losing_filters([src], tmp_path, {key: "r", "gone.py::f::m": "r"})
     with pytest.raises(AssertionError, match="gives no reason"):
         assert_no_order_losing_filters([src], tmp_path, {key: " "})
+
+
+def test_a_file_without_a_positional_selection_word_is_not_analysed(tmp_path, monkeypatch):
+    """A finding needs ``.iloc``, ``.take`` or ``.gather`` in the function; the gate walked every function of every file to learn that (11 s on mlframe)."""
+    from py_ci_shared import order_losing_filters as gate
+
+    plain = tmp_path / "plain.py"
+    plain.write_text("def f(df, m):\n    return df[m]\n", encoding="utf-8")
+    positional = tmp_path / "positional.py"
+    positional.write_text("def g(df, idx):\n    return df.iloc[idx]\n", encoding="utf-8")
+    seen: list[str] = []
+    real = gate._functions
+
+    def counting(tree):
+        for scope, func in real(tree):
+            seen.append(scope)
+            yield scope, func
+
+    monkeypatch.setattr(gate, "_functions", counting)
+    assert gate.find_order_losing_filters([plain, positional], tmp_path) == []
+    assert seen == ["g"]

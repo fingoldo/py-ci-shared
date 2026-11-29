@@ -37,6 +37,7 @@ from ._core.node_index import walk as _fast_walk
 __all__ = ["OrderLosingFilter", "assert_no_order_losing_filters", "find_order_losing_filters"]
 
 _MEMBERSHIP_CALLS = frozenset({"isin", "is_in", "in1d"})
+_POSITIONAL_WORDS = ("iloc", "take", "gather")
 
 
 class OrderLosingFilter:
@@ -130,6 +131,8 @@ def find_order_losing_filters(files: Iterable[Path], repo_root: Path, *, min_fil
     result.assert_ok(allow_unparsed=allow_unparsed)
     out: list[OrderLosingFilter] = []
     for parsed in result.files:
+        if not any(word in parsed.source for word in _POSITIONAL_WORDS):
+            continue  # a finding needs a positional selection (``.iloc[...]``, ``.take(...)``, ``.gather(...)``), whose attribute name is spelled in the text
         tree, rel = parsed.tree, parsed.rel
         seen: set[tuple[str, str]] = set()
         for scope, func in _functions(tree):

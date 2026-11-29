@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.18)
 
+- `order_losing_filters` does not walk a file whose text never spells `iloc`, `take` or `gather` (a finding needs a positional selection); same findings. Nothing to do.
+
 - `loop_invariant_cast` skips a module or function that holds no loop (both rules need an enclosing loop) and builds a function's parent table and name table only when it has a recognised cast or heavy call (33 s to 17.6 s CPU over mlframe's `src` with `heavy=True`, same findings). Nothing to do.
 
 - `api_floor` makes its vermin result directory once per process, keys each file from the shared bytes cache and resolves paths through `resolve_cached`, instead of a `mkdir`, a second file read and two `Path.resolve()` calls per file (12.3 s to 4.3 s CPU over mlframe's `src`, same findings). Nothing to do.
