@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+
 import ast
 
 from py_ci_shared._core import clear_parse_cache, nodes_of, parse_file, tree_memo
@@ -136,10 +138,11 @@ def test_import_statements_are_the_imports_of_the_type_index_found_without_build
     sample = ast.parse(
         "import a\nif x:\n    import b\nelse:\n    from c import d\ntry:\n    import e\nexcept ImportError:\n    import f\nelse:\n    import g\nfinally:\n    import h\n"
         "class K:\n    import i\n\n    def m(self):\n        from . import j\n        with open('x') as fh:\n            import k\n"
-        "match y:\n    case 1:\n        import l\nasync def q():\n    async with z:\n        import m\n"
+        + ("match y:\n    case 1:\n        import l\n" if sys.version_info >= (3, 10) else "")  # a match statement is a syntax error before 3.10
+        + "async def q():\n    async with z:\n        import m\n"
     )
     assert {id(n) for n in import_statements(sample)} == {id(n) for n in nodes_of(sample, ast.Import, ast.ImportFrom)}
-    assert len(import_statements(sample)) == 12
+    assert len(import_statements(sample)) == (12 if sys.version_info >= (3, 10) else 11)
     src = Path(__file__).resolve().parents[1] / "src" / "py_ci_shared"
     for path in sorted(src.rglob("*.py"))[:200]:
         tree = parse_file(path)
