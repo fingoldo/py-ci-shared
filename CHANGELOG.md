@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.19)
 
+- `ml_api_contracts` runs each of its three rules only on a file that spells that rule's word (`best_iteration`, `argmax`, an estimator base class name) (mlframe `src` / `tests`: 10.8 / 12.1 s to 2.5 / 2.3 s CPU, parse warm; identical findings, 4 of them in mlframe's tests). Nothing to do.
+
 - `ordinal_rank_scatter` skips a file that never spells `argsort`, `lexsort` or `argpartition` (every finding scatters through one) instead of cutting a source segment for every function of it (mlframe `src` / `tests`: 23.6 / 24.0 s to 6.7 / 2.4 s CPU, parse warm; identical findings on mlframe, autopsia and glossum, src and tests). Nothing to do.
 
 - `meta_test_utils` lists the repository once for both the filename set and the symbol scan (`unbacked_audit_dispositions` walked it twice). Same sets. Nothing to do.

@@ -124,7 +124,12 @@ def _init_findings(tree: ast.Module, rel: str) -> list[Finding]:
 
 
 def _findings_in(tree: ast.Module, rel: str, source: str, lines: list[str]) -> list[Finding]:
-    found = _best_iteration_findings(tree, rel) + _argmax_findings(tree, rel, source) + _init_findings(tree, rel)
+    # Each rule needs a word only its own findings spell (an attribute or call named so, a class naming one of the estimator bases): a rule whose word the file lacks is not run.
+    found = _best_iteration_findings(tree, rel) if "best_iteration" in source else []
+    if "argmax" in source:
+        found += _argmax_findings(tree, rel, source)
+    if any(base in source for base in _ESTIMATOR_BASES):
+        found += _init_findings(tree, rel)
     return [f for f in found if not (1 <= f.line <= len(lines) and SUPPRESSION in lines[f.line - 1])]
 
 

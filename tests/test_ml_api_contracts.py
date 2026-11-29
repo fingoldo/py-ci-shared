@@ -79,3 +79,16 @@ def test_an_unparsable_file_fails_by_name_unless_allowed(tmp_path):
 def test_an_empty_corpus_fails_the_floor(tmp_path):
     with pytest.raises(EmptyScanError):
         find_ml_api_contracts(tmp_path, use_git=False)
+
+
+def test_each_rule_runs_only_on_a_file_that_spells_its_word(tmp_path, monkeypatch):
+    """Rules look for `best_iteration`, `argmax` and an estimator base class: a file with none of the three words is not walked at all."""
+    from py_ci_shared import ml_api_contracts as module
+
+    ran: list[str] = []
+    for name in ("_best_iteration_findings", "_argmax_findings", "_init_findings"):
+        real = getattr(module, name)
+        monkeypatch.setattr(module, name, lambda *a, _real=real, _name=name: ran.append(_name) or _real(*a))
+    root = _corpus(tmp_path, {"plain.py": b"def f(x):\n    return x + 1\n", "iter.py": b"def g(m):\n    n_estimators = m.best_iteration\n    return n_estimators\n"})
+    assert [(f.path, f.rule) for f in find_ml_api_contracts(root, use_git=False)] == [("iter.py", RULES[0])]
+    assert ran == ["_best_iteration_findings"]
