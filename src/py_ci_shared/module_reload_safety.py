@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import DEFAULT_EXCLUDE, ImportAliases, child_nodes, relative_posix, scan_python
-from ._core.node_index import walk as _fast_walk
+from ._core.node_index import nodes_of, walk as _fast_walk
 from ._core.source import source_segment
 from ._text_ratchet import is_test_path
 
@@ -429,8 +429,10 @@ def _reloads_in_code(
             if is_test_path(rel):  # a test module reloading its own stubs is judged by find_unpaired_reloads, not as production code
                 continue
             parsed_count += 1
+            if not _SOURCE_HINTS.search(parsed.source):
+                continue  # every primitive spells `reload` or `modules`, whatever the alias (the test-side scan below already relies on it)
             aliases = ImportAliases.from_tree(parsed.tree, scoped=True)
-            for node in _fast_walk(parsed.tree):
+            for node in nodes_of(parsed.tree, ast.Call, ast.Assign, ast.Delete):  # the only node types a primitive is
                 prim = reload_primitive(node, aliases)
                 if prim is None:
                     continue

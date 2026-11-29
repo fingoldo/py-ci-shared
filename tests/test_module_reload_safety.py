@@ -351,3 +351,18 @@ def test_clear_none_assignment_and_getattr_reload_are_production_sites(tmp_path)
     sites = find_reloads_in_code([root / "pkg"], root)
 
     assert sorted((s.line, s.primitive) for s in sites) == [(4, "sys.modules.clear"), (5, "sys.modules[...] = None"), (6, "importlib.reload")]
+
+
+def test_production_scan_skips_a_file_with_neither_reload_nor_modules_and_visits_only_calls_assigns_and_deletes(tmp_path, monkeypatch):
+    """Every primitive spells `reload` or `modules`, and is a call, an assignment or a delete: other files and nodes are not asked."""
+    from py_ci_shared import module_reload_safety as module
+
+    root = _file(tmp_path, "pkg/plain.py", "def f(x):\n    return [x.name for _ in range(3)] + [x]\n")
+    _file(tmp_path, "pkg/bad.py", "import importlib, sys\n\n\ndef f(m):\n    importlib.reload(m)\n    del sys.modules['x']\n    y = [1, 2, 3]\n")
+    asked: list[str] = []
+    real = module.reload_primitive
+    monkeypatch.setattr(module, "reload_primitive", lambda node, aliases=None: asked.append(type(node).__name__) or real(node, aliases))
+    sites = find_reloads_in_code([root / "pkg"], root)
+    assert sorted((s.path, s.primitive) for s in sites) == [("pkg/bad.py", "del sys.modules"), ("pkg/bad.py", "importlib.reload")]
+    assert set(asked) <= {"Call", "Assign", "Delete"}
+    assert "plain.py" not in " ".join(asked) and len(asked) <= 6
