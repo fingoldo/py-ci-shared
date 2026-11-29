@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.20)
 
+- `ci_install_covers_entry_imports` builds one `ModuleIndex` per distinct root list for the whole scan instead of two per entry of every workflow job (mlframe 30.8 s to 23.7 s, autopsia 6.6 s to 5.9 s CPU, parse warm; the same result: no gap on any tree). Nothing to do.
+
 - `patch_target_read_at_call` builds the facts of a first-party module (a pass over each of its functions) the first time a patch needs them, not for every module of the package up front, reads the facts of the functions in one pass, and skips a test file whose text spells no `patch` (mlframe 22.9 s to 19.4 s CPU, autopsia and glossum within noise; identical findings: 0, 0 and 1). Nothing to do.
 
 - `drifted_duplicate_literals` visits only the node types that can yield a site (the type index, in walk order), and `_core.node_index.docstring_ids` reads the docstring owners from that index and keeps its set per tree for every gate that asks (drifted_duplicate_literals, machine_specific_paths, destructive_tests_throwaway_only): mlframe `src` 12.8 s to 11.5 s, autopsia 2.7 s to 2.0 s, glossum 2.2 s to 1.8 s CPU, parse warm; identical groups (205, 1, 18 and 13). Nothing to do.

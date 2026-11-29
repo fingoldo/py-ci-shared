@@ -454,3 +454,16 @@ def test_the_sibling_probe_is_asked_once_per_directory_and_name_per_index(tmp_pa
     assert [index.is_sibling(tmp_path / name, "helper") for name in ("script_a.py", "script_a.py", "script_b.py")] == [True, True, True]
     assert index.is_sibling(tmp_path / "script_a.py", "missing") is False
     assert len(calls) == 2  # (directory, helper) once for the three questions, (directory, missing) once
+
+
+def test_one_module_index_serves_every_entry_with_the_same_roots(tmp_path):
+    """Each entry of each workflow job built two indexes (roots resolved, modules re-probed); one per distinct root list is shared for the scan."""
+    from py_ci_shared.ci_install_covers_entry_imports import _Run
+
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    run = _Run(repo=None, declared=None, name_map={}, include_pytest=False)  # type: ignore[arg-type]
+    first = run.module_index([tmp_path, tmp_path / "src"])
+    assert run.module_index([tmp_path, tmp_path / "src"]) is first
+    assert run.module_index([tmp_path]) is not first
+    assert first.resolve("pkg")  # still an ordinary index

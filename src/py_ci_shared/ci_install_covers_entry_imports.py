@@ -333,6 +333,14 @@ class _Run:
     include_pytest: bool
     gaps: dict[tuple[str, str, str], _Gap] = field(default_factory=dict)
     sources: dict[Path, list[ModuleImport]] = field(default_factory=dict)
+    indexes: dict[tuple[Path, ...], ModuleIndex] = field(default_factory=dict)
+
+    def module_index(self, roots: Sequence[Path]) -> ModuleIndex:
+        """One :class:`ModuleIndex` per distinct root list for the whole scan: every entry of every workflow job used to build its own, resolving the roots and re-probing the file system for the same modules."""
+        key = tuple(roots)
+        if key not in self.indexes:
+            self.indexes[key] = ModuleIndex(roots)
+        return self.indexes[key]
 
     def imports_of(self, path: Path) -> list[ModuleImport]:
         key = resolve_cached(path)
@@ -358,10 +366,10 @@ def _judge(run: _Run, workflow: str, job: str, entry: _Entry) -> None:
     if provided.unresolved or declared.project not in provided.dists:
         return
     roots = [entry.cwd, entry.cwd / "src", repo.root, repo.root / "src"]
-    starts = _start_files(ModuleIndex(roots), repo, entry, run.include_pytest)
+    starts = _start_files(run.module_index(roots), repo, entry, run.include_pytest)
     if not starts:
         return
-    index = ModuleIndex([*([p.parent for p in starts] if entry.kind == "script" else []), *roots])
+    index = run.module_index([*([p.parent for p in starts] if entry.kind == "script" else []), *roots])
     parents, third = reach(index, starts, run.imports_of)
     available = frozenset(provided.available(None))
     missing = {module: run.missing_distribution(module, available) for module in {site.module for site in third}}
