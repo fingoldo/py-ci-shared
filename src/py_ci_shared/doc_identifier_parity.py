@@ -153,9 +153,23 @@ def find_absent_doc_identifiers(
 _CORPUS_WORD = re.compile(r"[\w-]+")
 
 
+# Every ASCII character that is not part of a word becomes a space; the bytes of a non-ASCII character are left alone.
+_ASCII_WORD_TABLE = bytes(0x20 if b < 0x80 and not (chr(b).isalnum() or chr(b) in "_-") else b for b in range(256))
+
+
 def _words(corpus: str) -> frozenset[str]:
-    """Every ``[\\w-]+`` run of *corpus*. Each is a substring of it, so membership proves a token occurs there."""
-    return frozenset(_CORPUS_WORD.findall(corpus))
+    """Every ``[\\w-]+`` run of *corpus*. Each is a substring of it, so membership proves a token occurs there.
+
+    The corpus is split as UTF-8 bytes at its ASCII separators (a C-speed translate and split), and only the distinct pieces that
+    hold a non-ASCII character go through the regular expression: the same words as ``_CORPUS_WORD.findall(corpus)``, in half the time."""
+    out: set[str] = set()
+    for piece in set(corpus.encode("utf-8", "surrogatepass").translate(_ASCII_WORD_TABLE).split()):
+        text = piece.decode("utf-8", "surrogatepass")
+        if text.isascii():
+            out.add(text)
+        else:
+            out.update(_CORPUS_WORD.findall(text))
+    return frozenset(out)
 
 
 _PARALLEL_MIN_TOKENS = 64
@@ -197,6 +211,14 @@ def _membership(tokens: list[str], corpus: str, words: frozenset[str]) -> dict[s
             memo[token] = True
         else:
             pending.append(token)
+    # A token made only of word characters that occurs in the corpus lies inside one maximal run of them, i.e. inside one word, so
+    # it is searched in the few megabytes of distinct words instead of the whole corpus (hundreds of megabytes for a large suite).
+    word_only = [token for token in pending if _CORPUS_WORD.fullmatch(token)]
+    if word_only:
+        vocabulary = "\n".join(words)
+        for token in word_only:
+            memo[token] = token in vocabulary
+        pending = [token for token in pending if token not in memo]
     if len(pending) < _PARALLEL_MIN_TOKENS:
         for token in pending:
             memo[token] = token in corpus

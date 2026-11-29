@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.19)
 
+- `doc_identifier_parity` builds the corpus's word set by splitting its UTF-8 bytes at the ASCII separators (a C-speed translate and split; only the distinct pieces with a non-ASCII character go through the regular expression) and answers a token made of word characters from the few megabytes of distinct words instead of a substring search of the whole corpus, which also keeps such a run out of the process pool (mlframe: 18.0 / 18.3 s to 15.5 / 13.4 s parent CPU, wall 23.5 / 32.0 s to 19.9 / 16.7 s; the same 742 problems). Nothing to do.
+
 - `source_text_claims` walks each statement of a scope once per file: `_path_names` (run by every caller of a scope) and the name analyses of a body now share one list per statement, and a body's node list is those lists joined in the order `_walk_scope` yields them (26.5 / 27.7 s to 17.6 / 20.7 s CPU over mlframe's `tests`, 6,861 files, parse warm, alternated; the same claims). Nothing to do.
 
 - `tracked_secret_shapes` finds the blobs that can hold a match with `git grep --cached -F` for the text each shape must contain (`required_literal`, read from the pattern: `sk-or-v1-` for `sk-or-v1-[0-9a-f]{32,}`), reads only those blobs, and counts the binary (NUL in the first 8000 bytes), over-size and unreadable ones from `git cat-file --batch-check` and a NUL grep exactly as the full read counts them; a shape with a group, an alternation or no text of 3 characters falls back to reading every blob (autopsia, 37,000 files: 70 s to 10 s with its two shapes; the same findings and the same counters on autopsia, mlframe and glossum, with the configured shapes and with positives-producing ones). Nothing to do.
