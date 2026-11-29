@@ -5,8 +5,8 @@ non-fast-forward more often than not. Each attempt: fetch, merge what arrived (c
 endings), push. Nothing is reset, stashed or forced: a merge conflict stops the loop for a human.
 
 Exit codes: 0 pushed, 1 gave up after the attempts, 2 no ``origin/<branch>`` (or a detached HEAD), 3 merge conflict, 4 a pre-push hook failed
-(its findings are printed), 5 a merge that could not be completed, 6 the interpreter lost ``py_ci_shared.host_gate_lock`` and
-``PY_CI_SHARED_DIR`` could not restore it.
+(its findings are printed), 5 a merge that could not be completed, 6 the interpreter has no ``host_gate_lock`` package and
+``PY_CI_SHARED_DIR`` could not install it.
 
 Usage::
 
@@ -48,7 +48,7 @@ _ENV = {"LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0"}
 _REMOTE_MOVED = re.compile(r"rejected|cannot lock|fetch first|non-fast-forward")
 _FAILED_HOOK = re.compile(r"^(?P<name>.*?)\.*Failed$", re.MULTILINE)
 _LINE_ENDING_HOOK = "mixed line ending"
-_LOCK_MISSING = re.compile(r"No module named ['\"]?py_ci_shared\.host_gate_lock")
+_LOCK_MISSING = re.compile(r"No module named ['\"]?(?:py_ci_shared\.)?host_gate_lock")
 _FINDINGS = re.compile(r"Failed$|error:|: error|FAIL|unused|Unused")
 
 
@@ -175,28 +175,29 @@ def _after_failed_push(out: str, push_log: Path) -> Optional[int]:
 
 
 def _repair_install() -> bool:
-    """Reinstall py-ci-shared from the checkout ``PY_CI_SHARED_DIR`` names, editable. True when the lock module imports afterwards.
+    """Install the standalone ``host-gate-lock`` package, editable, from the checkout ``PY_CI_SHARED_DIR`` names. True when it imports afterwards.
 
-    Another session's ``pip install`` of an older py-ci-shared replaces the shared interpreter's copy while a push is running, and every hook
-    behind the lock then fails with "No module named". The checkout is the one place that always has the lock.
+    The hooks run ``python -m host_gate_lock``; a machine that never installed it, or a clean interpreter, fails every hook behind the lock with
+    "No module named". The package in the checkout is the one place that always has it.
     """
     checkout = os.environ.get(ENV_CHECKOUT, "").strip()
-    if not checkout or not (Path(checkout) / "pyproject.toml").is_file():
+    package = Path(checkout) / "packages" / "host_gate_lock" if checkout else None
+    if package is None or not (package / "pyproject.toml").is_file():
         return False
-    pip = subprocess.run([sys.executable, "-m", "pip", "install", "-e", checkout, "--no-deps", "-q"], capture_output=True, check=False, timeout=900)  # nosec B603
+    pip = subprocess.run([sys.executable, "-m", "pip", "install", "-e", str(package), "--no-deps", "-q"], capture_output=True, check=False, timeout=900)  # nosec B603
     if pip.returncode != 0:
-        _say(f"pip install -e {checkout} failed: {pip.stderr.decode('utf-8', 'replace').strip()[-300:]}")
+        _say(f"pip install -e {package} failed: {pip.stderr.decode('utf-8', 'replace').strip()[-300:]}")
         return False
-    probe = subprocess.run([sys.executable, "-c", "import py_ci_shared.host_gate_lock"], capture_output=True, check=False, timeout=120)  # nosec B603
+    probe = subprocess.run([sys.executable, "-c", "import host_gate_lock"], capture_output=True, check=False, timeout=120)  # nosec B603
     return probe.returncode == 0
 
 
 def _repair_or_stop() -> Optional[int]:
-    _say("the interpreter's py-ci-shared has no host_gate_lock (another session reinstalled an older one); reinstalling the checkout")
+    _say("the interpreter has no host_gate_lock package; reinstalling it from the py-ci-shared checkout")
     if _repair_install():
         _say("reinstalled; retrying")
         return None
-    _say(f"could not repair it: set {ENV_CHECKOUT} to a py-ci-shared checkout, or run `python -m pip install -e <checkout> --no-deps`, then push again")
+    _say(f"could not repair it: set {ENV_CHECKOUT} to a py-ci-shared checkout, or run `python -m pip install -e <checkout>/packages/host_gate_lock`, then push again")
     return EXIT_ENVIRONMENT
 
 

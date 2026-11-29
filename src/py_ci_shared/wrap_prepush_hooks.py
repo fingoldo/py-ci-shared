@@ -2,17 +2,17 @@
 
 WHY. Several sessions on one machine run the pre-push hooks of different repositories at the same time, and a hook that starts mypy or a pytest
 run reserves commit for its whole address space. A dozen of them used up the Windows commit limit and killed unrelated processes. The lock
-(``py_ci_shared.host_gate_lock``) runs one heavy gate at a time on the host; this tool is how a repository joins it without every checkout
+(the standalone ``host_gate_lock`` package, installed once per machine) runs one heavy gate at a time on the host; this tool is how a repository joins it without every checkout
 hand-editing its ``.pre-commit-config.yaml``.
 
 WHAT. For each hook that runs at the ``pre-push`` stage and whose command is heavy (pytest, mypy, ``py_ci_shared.mypy_gate``, tox, nox,
 pyright, ``py-ci-shared run-all``, or a command containing an ``--also`` substring), the ``entry:`` becomes
-``python -m py_ci_shared.host_gate_lock --label <hook id> --min-headroom-gib N -- <the old entry>``. Comments and every other line are kept
+``python -m host_gate_lock --label <hook id> --min-headroom-gib N -- <the old entry>``. Comments and every other line are kept
 byte for byte. Hooks already behind the lock, quoted or literal-block entries (their shell meaning would change) and non-heavy hooks are left alone;
 the first two are reported.
 
-A repository whose config never mentions ``py_ci_shared`` is skipped as a whole: its hooks may run in an interpreter that cannot import the
-lock, and a wrapped hook that cannot start is a gate that fails closed on every push.
+A repository whose config never mentions ``py_ci_shared`` is skipped as a whole: it is not one of ours, and a wrapped hook on a machine without
+the ``host-gate-lock`` package cannot start, which is a gate that fails closed on every push.
 
 Usage::
 
@@ -38,7 +38,7 @@ from .gate_integrity import _program_tokens, _split
 __all__ = ["HEAVY_PROGRAMS", "Wrapped", "assert_pre_push_hooks_under_lock", "find_unwrapped", "main", "wrap_text"]
 
 HEAVY_PROGRAMS = frozenset({"pytest", "mypy", "py_ci_shared.mypy_gate", "tox", "nox", "pyright"})
-_LOCK = "python -m py_ci_shared.host_gate_lock"
+_LOCK = "python -m host_gate_lock"
 _LINE_LIMIT = 140
 _HOOK_START = re.compile(r"^(?P<indent>\s*)-\s+id:\s*(?P<id>[^\s#]+)")
 _REPO_START = re.compile(r"^\s*-\s+repo:")

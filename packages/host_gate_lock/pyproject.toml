@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "host-gate-lock"
+version = "1.0.0"
+description = "Host-wide FIFO lock that lets one heavy pre-push gate run at a time on a machine; stdlib only (psutil is used when present)."
+requires-python = ">=3.9"
+dependencies = []
+
+[tool.setuptools]
+py-modules = ["host_gate_lock", "host_load"]

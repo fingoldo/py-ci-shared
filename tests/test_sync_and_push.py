@@ -156,7 +156,7 @@ def tempfile_root() -> str:
     return tempfile.gettempdir()
 
 
-_MISSING = 'echo "python.exe: No module named py_ci_shared.host_gate_lock" >&2\nexit 1\n'
+_MISSING = 'echo "python.exe: No module named host_gate_lock" >&2\nexit 1\n'
 
 
 def test_a_lock_module_that_vanished_mid_push_is_repaired_and_the_push_retried(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -184,6 +184,6 @@ def test_the_repair_needs_a_py_ci_shared_checkout(monkeypatch: pytest.MonkeyPatc
     assert sp._repair_install() is False, "a directory without a pyproject.toml is no checkout"
 
 
-@pytest.mark.parametrize("line", ["python.exe: No module named py_ci_shared.host_gate_lock", "No module named 'py_ci_shared.host_gate_lock'"])
+@pytest.mark.parametrize("line", ["python.exe: No module named py_ci_shared.host_gate_lock", "No module named 'py_ci_shared.host_gate_lock'", "python.exe: No module named host_gate_lock"])
 def test_the_vanished_lock_is_recognised_in_either_quoting(line: str) -> None:
     assert sp._LOCK_MISSING.search(line)

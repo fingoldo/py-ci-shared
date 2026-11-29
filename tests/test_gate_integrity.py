@@ -261,20 +261,21 @@ class TestHostGateLockWrapper:
     """A hook queued behind the host gate lock is still the gate inside it: the wrapper must neither hide a narrowing nor excuse a bare tool."""
 
     _MODULE = "python -m py_ci_shared.host_gate_lock --label smoke --min-headroom-gib 30 -- "
+    _STANDALONE = "python -m host_gate_lock --label smoke --min-headroom-gib 30 -- "
     _SCRIPT = "python scripts/host_gate_lock.py --label smoke -- "
 
-    @pytest.mark.parametrize("wrapper", [_MODULE, _SCRIPT])
+    @pytest.mark.parametrize("wrapper", [_MODULE, _STANDALONE, _SCRIPT])
     def test_a_narrowing_behind_the_lock_is_still_found(self, tmp_path, wrapper):
         precommit = _hooks(tmp_path, f'      - id: smoke\n        entry: {wrapper}pytest tests/stats -m "not gpu and not slow" -x\n')
         assert "pre-commit::smoke::-m=not gpu and not slow" in find_narrowings(precommit, None)
 
-    @pytest.mark.parametrize("wrapper", [_MODULE, _SCRIPT])
+    @pytest.mark.parametrize("wrapper", [_MODULE, _STANDALONE, _SCRIPT])
     def test_a_bare_mypy_behind_the_lock_is_still_reported(self, tmp_path, wrapper):
         precommit = _hooks(tmp_path, f"      - id: mypy-full\n        entry: {wrapper}python -m mypy src/pkg\n        stages: [pre-push]\n")
         violations = find_gates_without_completion_assertion(precommit, {"python -m mypy": "py_ci_shared.mypy_gate"})
         assert len(violations) == 1 and "mypy-full" in violations[0]
 
-    @pytest.mark.parametrize("wrapper", [_MODULE, _SCRIPT])
+    @pytest.mark.parametrize("wrapper", [_MODULE, _STANDALONE, _SCRIPT])
     def test_the_completion_wrapper_behind_the_lock_passes(self, tmp_path, wrapper):
         precommit = _hooks(tmp_path, f"      - id: mypy-full\n        entry: {wrapper}python -m py_ci_shared.mypy_gate src/pkg\n        stages: [pre-push]\n")
         assert find_gates_without_completion_assertion(precommit, {"python -m mypy": "py_ci_shared.mypy_gate"}) == []

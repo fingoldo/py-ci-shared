@@ -74,7 +74,7 @@ class GateSpec:
 
 # Modules that are not part of the public surface: the package plumbing and the private helpers of other modules.
 INTERNAL_MODULES: dict[str, str] = {
-    "host_gate_lock": "host-wide FIFO gate lock wrapped around heavy pre-push hooks; a CLI tool, not a gate: `python -m py_ci_shared.host_gate_lock -- cmd`",
+    "host_gate_lock": "host-wide FIFO gate lock wrapped around heavy pre-push hooks; a CLI tool, not a gate; the standalone host-gate-lock package in packages/ is its byte-for-byte copy",
     "wrap_prepush_hooks": "puts a consumer's heavy pre-push hooks behind the host gate lock (dry run by default); a CLI tool and a meta-test helper, not a gate",
     "sync_and_push": "fetch, merge and push loop for a branch other sessions push to; a CLI tool, not a gate: `python -m py_ci_shared.sync_and_push`",
     "host_load": "live commit headroom and busy-core readings that size pytest workers and gate the heavy hooks",

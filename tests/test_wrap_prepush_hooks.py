@@ -9,7 +9,7 @@ import yaml
 
 from py_ci_shared import wrap_prepush_hooks as wph
 
-_LOCK = "python -m py_ci_shared.host_gate_lock"
+_LOCK = "python -m host_gate_lock"
 
 _CONFIG = """\
 repos:

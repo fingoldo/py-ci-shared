@@ -87,7 +87,7 @@ _SHORT_FLAGS: dict[str, dict[str, bool]] = {
 _PROGRAM_ALIASES = {"py.test": "pytest"}
 _RUNNERS = (("uv", "run"), ("poetry", "run"), ("pdm", "run"), ("hatch", "run"), ("pipx", "run"), ("uvx",))
 # The host-wide gate lock wraps a hook as ``... host_gate_lock --label X -- <the real command>``; the real command is the gate.
-_LOCK_MODULES = frozenset({"py_ci_shared.host_gate_lock"})
+_LOCK_MODULES = frozenset({"py_ci_shared.host_gate_lock", "host_gate_lock"})
 _LOCK_SCRIPT = "host_gate_lock.py"
 # Reusable-workflow / action inputs that narrow the called gate the same way a CLI flag would.
 _NARROWING_INPUT_RE = re.compile(r"^[\w-]*(?:ignore|select|exclude|fail-under|advisory|skip)[\w-]*$", re.IGNORECASE)

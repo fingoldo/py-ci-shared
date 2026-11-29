@@ -22,11 +22,15 @@ HOW. A queue of ticket files in one durable host-wide directory (``~/.cache/auto
 
 Usage::
 
-    python -m py_ci_shared.host_gate_lock --label meta-tests -- python -m pytest <paths> ...
-    python -m py_ci_shared.host_gate_lock --label pytest -- python -m py_ci_shared.pytest_run OUT.txt <paths> -n 2
-    python -m py_ci_shared.host_gate_lock --status
+    python -m host_gate_lock --label meta-tests -- python -m pytest <paths> ...
+    python -m host_gate_lock --label pytest -- python -m py_ci_shared.pytest_run OUT.txt <paths> -n 2
+    python -m host_gate_lock --status
 
 Exit code: the wrapped command's, 75 when the wait expired, 2 on a usage error. Stdlib only (``psutil`` is used for liveness when present).
+
+Two copies are kept byte for byte equal (``tests/test_host_gate_lock_package.py``): this module, and the standalone ``host-gate-lock`` package
+in ``packages/host_gate_lock`` that a machine installs once with ``pip install -e``. The hooks run ``python -m host_gate_lock``, so another session's
+``pip install`` of an older py-ci-shared into the shared interpreter cannot take the lock away.
 """
 
 from __future__ import annotations
@@ -299,7 +303,7 @@ class HostGateLock:
                 self.release()
                 raise GateLockTimeoutError(
                     f"host gate lock not acquired within {self.wait_s:.0f}s for '{self.label}' ({status}). "
-                    "The gate did NOT run and was NOT skipped: retry later, or inspect with `python -m py_ci_shared.host_gate_lock --status`."
+                    "The gate did NOT run and was NOT skipped: retry later, or inspect with `python -m host_gate_lock --status`."
                 )
             if last_report is None or self.clock() - last_report >= self.report_s:
                 last_report = self.clock()
@@ -448,7 +452,10 @@ def _run_locked(lock: HostGateLock, cmd: list[str], min_headroom_gib: float) -> 
     try:
         if min_headroom_gib > 0:
             # Holding the lock makes this run the only heavy one on the host, but other processes may still hold commit.
-            from .host_load import GIB, HEADROOM_WAIT_S, wait_for_headroom
+            try:
+                from .host_load import GIB, HEADROOM_WAIT_S, wait_for_headroom
+            except ImportError:  # run as the top-level module of the standalone package, which has no parent package to be relative to
+                from host_load import GIB, HEADROOM_WAIT_S, wait_for_headroom  # type: ignore[no-redef,import-not-found,unused-ignore]
 
             wait_for_headroom(int(min_headroom_gib * GIB), timeout_s=min(lock.wait_s, HEADROOM_WAIT_S))
         env = dict(os.environ)
