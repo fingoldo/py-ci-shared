@@ -438,3 +438,19 @@ def test_single_process_passes_when_nothing_is_blocked_and_refuses_a_run_entry(t
     assert_entry_imports_without_extras(root, ["mypkg.ok", "mypkg.bad_one", "mypkg.exits"], ["db"], name_map=mapping, single_process=True)
     with pytest.raises(AssertionError, match="module names only"):
         assert_entry_imports_without_extras(root, ["mypkg.ok", ["mypkg.ok", "--x"]], ["signal"], name_map=mapping, single_process=True)
+
+
+def test_the_sibling_probe_is_asked_once_per_directory_and_name_per_index(tmp_path, monkeypatch):
+    """Each import statement of a script paid the sibling test's three file-system probes again."""
+    from py_ci_shared import _import_graph as graph
+
+    (tmp_path / "helper.py").write_text("X = 1\n", encoding="utf-8")
+    (tmp_path / "script_a.py").write_text("import helper\nimport helper as h2\n", encoding="utf-8")
+    (tmp_path / "script_b.py").write_text("import helper\n", encoding="utf-8")
+    calls: list[tuple[str, str]] = []
+    real = graph.is_sibling
+    monkeypatch.setattr(graph, "is_sibling", lambda path, top: calls.append((path.name, top)) or real(path, top))
+    index = graph.ModuleIndex([tmp_path])
+    assert [index.is_sibling(tmp_path / name, "helper") for name in ("script_a.py", "script_a.py", "script_b.py")] == [True, True, True]
+    assert index.is_sibling(tmp_path / "script_a.py", "missing") is False
+    assert len(calls) == 2  # (directory, helper) once for the three questions, (directory, missing) once

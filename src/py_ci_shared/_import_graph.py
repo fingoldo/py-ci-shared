@@ -297,6 +297,14 @@ class ModuleIndex:
         self.roots = [r for r in dict.fromkeys(Path(r).resolve() for r in roots) if r.is_dir()]
         self._first_party: dict[str, bool] = {}
         self._resolved: dict[str, list[Path]] = {}
+        self._siblings: dict[tuple[Path, str], bool] = {}
+
+    def is_sibling(self, path: Path, top: str) -> bool:
+        """:func:`is_sibling`, asked once per (directory, name) for the life of this index: each import statement of a file paid its three file-system probes again."""
+        key = (path.parent, top)
+        if key not in self._siblings:
+            self._siblings[key] = is_sibling(path, top)
+        return self._siblings[key]
 
     def is_first_party(self, top: str) -> bool:
         if top not in self._first_party:
@@ -374,7 +382,7 @@ def is_sibling(path: Path, top: str) -> bool:
 
 def _third_party(index: ModuleIndex, current: Path, imp: ModuleImport, top: str) -> bool:
     """Is the import a third-party package (not stdlib, not first-party, not a sibling script module)?"""
-    if imp.level or is_sibling(current, top) or index.is_first_party(top):
+    if imp.level or index.is_sibling(current, top) or index.is_first_party(top):
         return False
     return top != "__future__" and not is_stdlib(top)
 
@@ -383,7 +391,7 @@ def _followed(index: ModuleIndex, current: Path, targets: Sequence[str], top: st
     found: list[Path] = []
     for target in targets:
         found.extend(index.resolve(target))
-    if level == 0 and is_sibling(current, top):
+    if level == 0 and index.is_sibling(current, top):
         found.extend(p for p in (current.parent / f"{top}.py", current.parent / top / "__init__.py") if p.is_file())
     return found
 
