@@ -232,3 +232,16 @@ def test_the_assert_takes_the_contract_keywords(tmp_path):
     assert_cross_package_private_names(_pkgs(root), use_git=False, allow_unparsed=True, min_files=1)
     with pytest.raises(UnparsedFilesError):
         assert_cross_package_private_names(_pkgs(root), use_git=False)
+
+
+def test_a_module_without_type_checking_is_read_from_the_type_index_and_one_with_it_keeps_the_guarded_walk(tmp_path, monkeypatch):
+    """The walk of every node (a generator with a TYPE_CHECKING test per `if`) is needed only where a guard exists; elsewhere the imports and private attributes come from the index, with the same findings."""
+    from py_ci_shared import cross_package_private_names as module
+
+    walked: list[int] = []
+    real = module._runtime_nodes
+    monkeypatch.setattr(module, "_runtime_nodes", lambda tree: walked.append(1) or real(tree))
+    plain = _a_over_b(tmp_path / "p", "from b_mod import _helper\nimport b_mod\n\nvalue = b_mod._CACHE\n")
+    assert walked == [] and len(plain) == 2
+    guarded = _a_over_b(tmp_path / "g", "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from b_mod import _helper\nimport b_mod\n\nvalue = b_mod._CACHE\n")
+    assert walked and len(guarded) == 1  # the guarded import is not a runtime reach

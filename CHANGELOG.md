@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.20)
 
+- `cross_package_private_names` reads a module's imports and private attributes from the type index when the module spells no `TYPE_CHECKING` (only a guard needs the runtime-node walk): the social monorepo's tests 5.2 s to 3.5 s, production 1.1 s to 1.0 s CPU, parse warm; the same 0 and 106 findings. Nothing to do.
+
 - `phantom_code_references` tokenizes a Python file for comment lines only when its text holds a backtick (the judged tokens are backticked) and asks for a file's import list only when it has one (autopsia 16.4 s to 14.5 s, glossum 15.2 s to 14.8 s CPU, parse warm; identical references: 0 and 15; an unparsable file is still reported). Nothing to do.
 
 - `ci_install_covers_entry_imports` builds one `ModuleIndex` per distinct root list for the whole scan instead of two per entry of every workflow job (mlframe 30.8 s to 23.7 s, autopsia 6.6 s to 5.9 s CPU, parse warm; the same result: no gap on any tree). Nothing to do.

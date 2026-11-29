@@ -48,7 +48,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import DEFAULT_EXCLUDE, CorpusError, Finding, ImportAliases, ParsedFile, child_nodes, parse_file, scan_python
+from ._core import DEFAULT_EXCLUDE, CorpusError, Finding, ImportAliases, ParsedFile, child_nodes, nodes_of, parse_file, scan_python
+from ._core.node_index import import_statements
 from ._core.errors import SourceError
 from ._core.gate_contract import check_scan
 from ._core.shared_helpers import head_name as _head
@@ -224,8 +225,17 @@ def _module_of_attribute(node: ast.Attribute, aliases: ImportAliases, importer: 
     return dotted if any(owners.is_module(c, dotted) for c in cands) else None
 
 
+def _candidate_nodes(parsed: ParsedFile) -> "list[ast.AST]":
+    """The nodes a reach can come from, in an order the verdict does not depend on: every import, and every attribute that names something private.
+
+    A module with no ``TYPE_CHECKING`` has all its nodes at runtime, so the type index answers (no walk of every node); one that has it keeps the walk that skips the guarded body."""
+    if "TYPE_CHECKING" in parsed.source:
+        return list(_runtime_nodes(parsed.tree))
+    return [*import_statements(parsed.tree), *(n for n in nodes_of(parsed.tree, ast.Attribute) if _is_private(n.attr))]
+
+
 def _reaches_in(parsed: ParsedFile, importer: _Package, owners: _Owners, cache: "_AliasCache") -> list[Finding]:
-    nodes = list(_runtime_nodes(parsed.tree))
+    nodes = _candidate_nodes(parsed)
     imports = [n for n in nodes if isinstance(n, (ast.Import, ast.ImportFrom))]
     aliases = ImportAliases.from_tree(ast.Module(body=imports, type_ignores=[]))  # type: ignore[arg-type]
     reaches: list[tuple[str, str, int]] = []
