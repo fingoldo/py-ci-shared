@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.19)
 
+- `source_text_claims` walks each statement of a scope once per file: `_path_names` (run by every caller of a scope) and the name analyses of a body now share one list per statement, and a body's node list is those lists joined in the order `_walk_scope` yields them (26.5 / 27.7 s to 17.6 / 20.7 s CPU over mlframe's `tests`, 6,861 files, parse warm, alternated; the same claims). Nothing to do.
+
 - `tracked_secret_shapes` finds the blobs that can hold a match with `git grep --cached -F` for the text each shape must contain (`required_literal`, read from the pattern: `sk-or-v1-` for `sk-or-v1-[0-9a-f]{32,}`), reads only those blobs, and counts the binary (NUL in the first 8000 bytes), over-size and unreadable ones from `git cat-file --batch-check` and a NUL grep exactly as the full read counts them; a shape with a group, an alternation or no text of 3 characters falls back to reading every blob (autopsia, 37,000 files: 70 s to 10 s with its two shapes; the same findings and the same counters on autopsia, mlframe and glossum, with the configured shapes and with positives-producing ones). Nothing to do.
 
 - `committed_line_endings` asks `git grep --cached` which index blobs hold a CR byte and runs `git ls-files --eol` (it stats every worktree file: 27 to 51 s on 37,000 files) and the blob read only for those, then counts the `min_files` floor from `git check-attr` and a NUL-byte grep; it falls back to the full read when git cannot answer, a path is conflicted, or most files hold a CR. Same findings (a blob without a CR cannot be one) and the same examined-file count on autopsia (11,662), mlframe (12,106) and glossum (3,141). Nothing to do.

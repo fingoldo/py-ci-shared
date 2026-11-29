@@ -198,6 +198,7 @@ class _Detector:
     def __init__(self, tree: ast.Module, *, readers: frozenset[str], treat_sql_as_source: bool, follow_helpers: bool) -> None:
         self.tree = tree
         self._scope_node_cache: dict[int, tuple[list[ast.stmt], list[ast.AST]]] = {}
+        self._stmt_node_cache: dict[int, tuple[ast.stmt, list[ast.AST]]] = {}
         self.readers = readers
         self.aliases = ImportAliases.from_tree(tree)
         self.suffixes = (".py", ".sql") if treat_sql_as_source else (".py",)
@@ -242,7 +243,7 @@ class _Detector:
         """Names bound to a source path: ``_SCRIPT = ROOT / "x.py"`` and ``for p in DIR.glob("*.py")``."""
         names: set[str] = set(inherited)
         for stmt in body:
-            for node in _walk_scope([stmt]):
+            for node in self._stmt_nodes(stmt):
                 if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None and not _contains_read(node.value):
                     if self._is_source_path_expr(node.value, names):
                         names.update(_target_names(node))
@@ -362,7 +363,7 @@ class _Detector:
                 continue
             paths = self._path_names(node.body, frozenset(self.module_paths) | _param_names(node))
             tainted = self._tainted(node.body, paths, set())
-            for sub in _walk_scope(node.body):
+            for sub in self._scope_nodes(node.body):
                 value = sub.value if isinstance(sub, (ast.Return, ast.Yield)) else None
                 if isinstance(sub, ast.Expr) and isinstance(sub.value, ast.Yield):
                     value = sub.value.value
@@ -379,8 +380,21 @@ class _Detector:
         """
         hit = self._scope_node_cache.get(id(body))
         if hit is None or hit[0] is not body:
-            hit = (body, list(_walk_scope(body)))
+            # ``_walk_scope`` pops its stack from the end, so a body's nodes are its last statement's nodes, then the one before, and so on: the
+            # per-statement lists (which ``_path_names`` also reads) concatenated in reverse, so no statement is walked twice.
+            nodes: list[ast.AST] = []
+            for stmt in reversed(body):
+                nodes.extend(self._stmt_nodes(stmt))
+            hit = (body, nodes)
             self._scope_node_cache[id(body)] = hit
+        return hit[1]
+
+    def _stmt_nodes(self, stmt: ast.stmt) -> list[ast.AST]:
+        """``list(_walk_scope([stmt]))`` for one statement, built once per statement for the life of this detector (``_path_names`` walks each statement of a function for every caller)."""
+        hit = self._stmt_node_cache.get(id(stmt))
+        if hit is None or hit[0] is not stmt:
+            hit = (stmt, list(_walk_scope([stmt])))
+            self._stmt_node_cache[id(stmt)] = hit
         return hit[1]
 
     def _tainted(self, body: list[ast.stmt], path_names: set[str], inherited: set[str]) -> set[str]:
@@ -615,7 +629,7 @@ def _match_names(body: list[ast.stmt], det: _Detector, paths: set[str], tainted:
     """Names bound to a content check over source: ``m = re.search(pat, src)``, ``i = src.find("def f")`` or
     ``ok = "x" in src`` makes a bare ``assert m`` (or ``assert i > 0``) a content check."""
     out: set[str] = set()
-    for node in _walk_scope(body):
+    for node in det._scope_nodes(body):
         if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and node.value is not None and _is_content_check(node.value):
             if det.reader_kind(node.value, paths, tainted) or _uses(node.value, tainted):
                 out.update(_target_names(node))
@@ -647,7 +661,7 @@ def _file_checks(det: _Detector, scope: _Scope) -> tuple[set[str], set[str]]:
     """``(position names, code-search names)``: names bound to a position taken in, or a code-like search of, file text."""
     positions: set[str] = set()
     searches: set[str] = set()
-    for node in _walk_scope(scope.body):
+    for node in det._scope_nodes(scope.body):
         if not isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) or node.value is None or not _is_content_check(node.value):
             continue
         if any(det.file_read(c.func.value, scope.tmp, scope.file_tainted) for c in _position_calls(node.value)):  # type: ignore[attr-defined]
@@ -699,16 +713,16 @@ def _is_output_against_source_read(det: _Detector, test: ast.AST, scope: _Scope)
             continue
         if det.reader_kind(output, scope.paths, scope.tainted) is not None or _text_uses(output, scope.tainted):
             continue
-        call_names = _call_results(scope.body)
+        call_names = _call_results(det, scope.body)
         if any(isinstance(sub, ast.Call) or (isinstance(sub, ast.Name) and sub.id in call_names) for sub in _fast_walk(output)):
             return True
     return False
 
 
-def _call_results(body: list[ast.stmt]) -> set[str]:
+def _call_results(det: _Detector, body: list[ast.stmt]) -> set[str]:
     """Names in *body* bound to an expression that contains a call: ``contents = closure(tmp)`` holds what a call returned."""
     out: set[str] = set()
-    for node in _walk_scope(body):
+    for node in det._scope_nodes(body):
         if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None and any(isinstance(s, ast.Call) for s in _fast_walk(node.value)):
             out.update(_target_names(node))
     return out
@@ -758,7 +772,7 @@ def _scan_scope(det: _Detector, scope: _Scope, mode: str, claims: dict[int, Sour
     function, body, paths, tainted = scope.function, scope.body, scope.paths, scope.tainted
     matches = _match_names(body, det, paths, tainted)
     positions, searches = _file_checks(det, scope) if mode == "assertion" else (set(), set())
-    for node in _walk_scope(body):
+    for node in det._scope_nodes(body):
         if mode == "read":
             if isinstance(node, (ast.Call, ast.Attribute)) and node.lineno not in claims:
                 kind = _read_mode_kind(det, node, paths)

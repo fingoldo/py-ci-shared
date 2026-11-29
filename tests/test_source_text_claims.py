@@ -562,3 +562,76 @@ class TestAParsedArgumentDoesNotCarryTheText:
             "    assert 'x' in chunk\n"
         )
         assert _lines(tmp_path, body) != []
+
+
+def test_no_statement_and_no_body_is_walked_twice_for_one_file(tmp_path, monkeypatch):
+    """``_path_names`` runs once per scope for each of its callers (module, helpers, fixtures, nested scopes) and every name analysis re-reads the same body: each statement is walked once per detector."""
+    from py_ci_shared import source_text_claims as module
+
+    seen: "list[tuple[int, ...]]" = []
+    real = module._walk_scope
+
+    def recording(body):
+        body = list(body)
+        seen.append(tuple(id(stmt) for stmt in body))
+        return real(body)
+
+    monkeypatch.setattr(module, "_walk_scope", recording)
+    body = """
+from pathlib import Path
+
+ROOT = Path(__file__).parent
+SRC = ROOT / "mod.py"
+
+
+def _read(name):
+    path = ROOT / name
+    return path.read_text()
+
+
+@pytest.fixture
+def text():
+    return SRC.read_text()
+
+
+def test_a(text):
+    src = _read("mod.py")
+    other = src.upper()
+    assert "def f" in other
+    assert "class C" in text
+
+
+def test_b():
+    path = SRC
+    data = path.read_text()
+    assert "x" in data
+"""
+    assert [c.function for c in _claims(tmp_path, body)] == ["test_a", "test_a", "test_b"]
+    assert len(seen) == len(set(seen))
+    assert all(len(key) == 1 for key in seen)  # statements are walked one at a time; a body's list is their concatenation
+
+
+def test_a_bodys_scope_nodes_equal_the_walk_of_the_body(tmp_path):
+    import ast
+
+    from py_ci_shared import source_text_claims as module
+
+    tree = ast.parse(
+        "\n".join(
+            [
+                "import os",
+                "class C:",
+                "    x = 1",
+                "def f(a):",
+                "    b = a",
+                "    if b:",
+                "        c = [i for i in b]",
+                "    return c",
+                "with open('p') as h:",
+                "    h.read()",
+            ]
+        )
+    )
+    det = module._Detector(tree, readers=frozenset({"read_text"}), treat_sql_as_source=True, follow_helpers=False)
+    for body in (tree.body, tree.body[2].body, tree.body[1].body, tree.body[:1], []):
+        assert det._scope_nodes(body) == list(module._walk_scope(body))
