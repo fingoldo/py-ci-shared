@@ -2,6 +2,10 @@
 
 Milestones only; the commit log has the detail. Versions are the release tags (`vX.Y.Z`).
 
+## Unreleased (next: 1.23.19)
+
+- Tests only: nested test repositories get a git identity and test hooks are executable, so the suite passes on a CI runner. Nothing to do.
+
 ## 1.23.18
 
 - `unresolved_module_attributes` resolves each file's path once through `resolve_cached` (it resolved it three times) and asks for each directory's `__init__.py` once per scan (42.9 s to 29.3 s CPU over autopsia's package, bench and tests, parse warm; identical findings). Nothing to do.
