@@ -108,6 +108,14 @@ def _parsed(
     return out
 
 
+_Parsed = list[tuple[Path, str, ast.Module]]
+
+
+def _mentions(source: str, words: Iterable[str]) -> bool:
+    """Whether the text spells any of *words*: every call these scans look for names one of them, so a file that spells none holds none."""
+    return any(word in source for word in words)
+
+
 def _tree_of(source_or_tree: "str | ast.Module") -> ast.Module:
     return source_or_tree if isinstance(source_or_tree, ast.Module) else parse_text(source_or_tree)
 
@@ -129,10 +137,14 @@ def find_direct_sdk_calls(
     *,
     sdk_methods: frozenset[tuple[str | None, str]] = DEFAULT_SDK_METHODS,
     allow_unparsed: bool = False,
+    parsed: Optional[_Parsed] = None,
 ) -> dict[str, list[int]]:
-    """``{file: [lines]}`` of direct model-SDK payload calls."""
+    """``{file: [lines]}`` of direct model-SDK payload calls. *parsed* is the scan ``assert_every_llm_call_is_archived`` already made."""
     found = {}
-    for path, _source, tree in _parsed(repo_root, scanned, allow_unparsed=allow_unparsed):
+    words = {method for _owner, method in sdk_methods}
+    for path, source, tree in parsed if parsed is not None else _parsed(repo_root, scanned, allow_unparsed=allow_unparsed):
+        if not _mentions(source, words):
+            continue
         if lines := _sdk_call_lines(tree, sdk_methods):
             found[_rel(path, repo_root)] = lines
     return found
@@ -169,6 +181,7 @@ def find_unwrapped_providers(
     unwrapping_factory_modules: Sequence[str] = ("pyutilz.llm",),
     factory_names: Sequence[str] = ("get_llm_provider",),
     allow_unparsed: bool = False,
+    parsed: Optional[_Parsed] = None,
 ) -> dict[str, list[int]]:
     """``{file: [lines]}`` constructing a provider outside the wrapping factory module(s).
 
@@ -177,9 +190,10 @@ def find_unwrapped_providers(
     """
     classes, factories = frozenset(provider_classes), set(wrapping_factories)
     found = {}
-    for path, _source, tree in _parsed(repo_root, scanned, allow_unparsed=allow_unparsed):
+    words = {*classes, *factory_names}
+    for path, source, tree in parsed if parsed is not None else _parsed(repo_root, scanned, allow_unparsed=allow_unparsed):
         rel = _rel(path, repo_root)
-        if rel in factories:
+        if rel in factories or not _mentions(source, words):
             continue
         if lines := _unwrapped_provider_lines(tree, classes, unwrapping_factory_modules, factory_names):
             found[rel] = lines
@@ -213,6 +227,7 @@ def find_generate_calls_without_archive(
     archive_names: Iterable[str],
     generate_methods: frozenset[str] = DEFAULT_GENERATE_METHODS,
     allow_unparsed: bool = False,
+    parsed: Optional[_Parsed] = None,
 ) -> dict[str, list[int]]:
     """``{file: [lines]}`` for modules that call ``generate*`` and never name any of ``archive_names``.
 
@@ -223,7 +238,9 @@ def find_generate_calls_without_archive(
     """
     markers = set(archive_names)
     found = {}
-    for path, _source, tree in _parsed(repo_root, scanned, allow_unparsed=allow_unparsed):
+    for path, source, tree in parsed if parsed is not None else _parsed(repo_root, scanned, allow_unparsed=allow_unparsed):
+        if not _mentions(source, generate_methods):
+            continue
         lines = _generate_call_lines(tree, generate_methods)
         if lines and not (markers & _names_in(tree)):
             found[_rel(path, repo_root)] = lines
@@ -264,7 +281,7 @@ def assert_every_llm_call_is_archived(
     if unparsed and not allow_unparsed:
         raise AssertionError(unparsed_listing(unparsed, consequence="so their LLM calls are unknown"))
     problems: dict[str, dict[str, list[int]]] = {
-        "direct model-SDK call": find_direct_sdk_calls(repo_root, scanned, sdk_methods=sdk_methods, allow_unparsed=allow_unparsed),
+        "direct model-SDK call": find_direct_sdk_calls(repo_root, scanned, sdk_methods=sdk_methods, allow_unparsed=allow_unparsed, parsed=parsed),
         "provider built outside the wrapping factory": find_unwrapped_providers(
             repo_root,
             scanned,
@@ -273,11 +290,12 @@ def assert_every_llm_call_is_archived(
             unwrapping_factory_modules=unwrapping_factory_modules,
             factory_names=factory_names,
             allow_unparsed=allow_unparsed,
+            parsed=parsed,
         ),
     }
     if archive_names is not None:
         problems["generate* call in a module that never names the archive"] = find_generate_calls_without_archive(
-            repo_root, scanned, archive_names=archive_names, allow_unparsed=allow_unparsed
+            repo_root, scanned, archive_names=archive_names, allow_unparsed=allow_unparsed, parsed=parsed
         )
     matched = {f for found in problems.values() for f in found}
     offenders = {kind: {f: lines for f, lines in found.items() if f not in allowed} for kind, found in problems.items()}

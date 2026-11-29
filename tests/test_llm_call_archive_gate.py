@@ -83,3 +83,21 @@ class TestTheShapes:
     def test_a_same_named_factory_from_elsewhere_is_not(self, tmp_path):
         _write(tmp_path, "src/a.py", "import myapp.factory as f\np = f.get_llm_provider('claude')\n")
         assert find_unwrapped_providers(tmp_path, ["src"], provider_classes=[], wrapping_factories=[]) == {}
+
+
+def test_the_corpus_is_parsed_once_per_call_and_files_without_the_words_are_not_walked(tmp_path, monkeypatch):
+    """Each of the three passes (and the stale-allowlist pass) re-listed and re-read the whole corpus; a file counts only when its text names a call the pass looks for."""
+    from py_ci_shared import llm_call_archive_gate as module
+
+    _write(tmp_path, "src/plain.py", "def f(x):\n    return x + 1\n")
+    _write(tmp_path, "src/direct.py", "def g(client):\n    return client.messages.create(model='m')\n")
+    _write(tmp_path, "src/gen.py", "def h(p):\n    return p.generate('x')\n")
+    listed: list[int] = []
+    walked: list[str] = []
+    real_files, real_sdk = module.python_files, module._sdk_call_lines
+    monkeypatch.setattr(module, "python_files", lambda root, scanned: listed.append(1) or real_files(root, scanned))
+    monkeypatch.setattr(module, "_sdk_call_lines", lambda source, methods: walked.append("x") or real_sdk(source, methods))
+    with pytest.raises(AssertionError, match=r"direct.py"):
+        _assert(tmp_path, ["src"], archive_names=["archive_provider"])
+    assert listed == [1]
+    assert len(walked) == 1  # direct.py only
