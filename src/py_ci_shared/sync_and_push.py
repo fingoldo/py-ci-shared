@@ -5,7 +5,8 @@ non-fast-forward more often than not. Each attempt: fetch, merge what arrived (c
 endings), push. Nothing is reset, stashed or forced: a merge conflict stops the loop for a human.
 
 Exit codes: 0 pushed, 1 gave up after the attempts, 2 no ``origin/<branch>`` (or a detached HEAD), 3 merge conflict, 4 a pre-push hook failed
-(its findings are printed), 5 a merge that could not be completed.
+(its findings are printed), 5 a merge that could not be completed, 6 the interpreter lost ``py_ci_shared.host_gate_lock`` and
+``PY_CI_SHARED_DIR`` could not restore it.
 
 Usage::
 
@@ -17,7 +18,9 @@ The branch defaults to the checked-out one. The log of each attempt goes to ``<l
 from __future__ import annotations
 
 import argparse
+import os
 import re
+import subprocess  # nosec B404 - pip and an import probe with a fixed argv, no shell
 import sys
 import tempfile
 import time
@@ -27,7 +30,7 @@ from typing import Optional
 
 from ._core.git import GitError, git_text, run_git
 
-__all__ = ["EXIT_CONFLICT", "EXIT_GAVE_UP", "EXIT_HOOK_FAILED", "EXIT_MERGE_FAILED", "EXIT_NO_REMOTE", "EXIT_OK", "main", "sync_and_push"]
+__all__ = ["EXIT_CONFLICT", "EXIT_ENVIRONMENT", "EXIT_GAVE_UP", "EXIT_HOOK_FAILED", "EXIT_MERGE_FAILED", "EXIT_NO_REMOTE", "EXIT_OK", "main", "sync_and_push"]
 
 EXIT_OK = 0
 EXIT_GAVE_UP = 1
@@ -35,6 +38,8 @@ EXIT_NO_REMOTE = 2
 EXIT_CONFLICT = 3
 EXIT_HOOK_FAILED = 4
 EXIT_MERGE_FAILED = 5
+EXIT_ENVIRONMENT = 6
+ENV_CHECKOUT = "PY_CI_SHARED_DIR"
 COMMIT_TRIES = 3
 FETCH_RETRY_S = 5.0
 FETCH_TIMEOUT_S = 300.0
@@ -43,6 +48,7 @@ _ENV = {"LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0"}
 _REMOTE_MOVED = re.compile(r"rejected|cannot lock|fetch first|non-fast-forward")
 _FAILED_HOOK = re.compile(r"^(?P<name>.*?)\.*Failed$", re.MULTILINE)
 _LINE_ENDING_HOOK = "mixed line ending"
+_LOCK_MISSING = re.compile(r"No module named ['\"]?py_ci_shared\.host_gate_lock")
 _FINDINGS = re.compile(r"Failed$|error:|: error|FAIL|unused|Unused")
 
 
@@ -149,16 +155,49 @@ def _push(repo: Path, branch: str, logdir: Path, attempt: int) -> Optional[int]:
     if code == 0:
         _say(_git(repo, "log", "--oneline", "-1")[1].strip())
         return EXIT_OK
+    return _after_failed_push(out, push_log)
+
+
+def _after_failed_push(out: str, push_log: Path) -> Optional[int]:
+    """Decide from a failed push's output: None to try again, otherwise the exit code that stops the loop."""
     if _REMOTE_MOVED.search(out):
         _say("remote moved under the push; retrying")
         return None
     if _only_line_ending_hook_failed(out):
         _say("line-ending hook autofixed files; retrying")
         return None
+    if _LOCK_MISSING.search(out):
+        return _repair_or_stop()
     _say(f"pre-push hook failed; findings (full log: {push_log}):")
     for line in [ln for ln in out.splitlines() if _FINDINGS.search(ln)][:40]:
         _say(line)
     return EXIT_HOOK_FAILED
+
+
+def _repair_install() -> bool:
+    """Reinstall py-ci-shared from the checkout ``PY_CI_SHARED_DIR`` names, editable. True when the lock module imports afterwards.
+
+    Another session's ``pip install`` of an older py-ci-shared replaces the shared interpreter's copy while a push is running, and every hook
+    behind the lock then fails with "No module named". The checkout is the one place that always has the lock.
+    """
+    checkout = os.environ.get(ENV_CHECKOUT, "").strip()
+    if not checkout or not (Path(checkout) / "pyproject.toml").is_file():
+        return False
+    pip = subprocess.run([sys.executable, "-m", "pip", "install", "-e", checkout, "--no-deps", "-q"], capture_output=True, check=False, timeout=900)  # nosec B603
+    if pip.returncode != 0:
+        _say(f"pip install -e {checkout} failed: {pip.stderr.decode('utf-8', 'replace').strip()[-300:]}")
+        return False
+    probe = subprocess.run([sys.executable, "-c", "import py_ci_shared.host_gate_lock"], capture_output=True, check=False, timeout=120)  # nosec B603
+    return probe.returncode == 0
+
+
+def _repair_or_stop() -> Optional[int]:
+    _say("the interpreter's py-ci-shared has no host_gate_lock (another session reinstalled an older one); reinstalling the checkout")
+    if _repair_install():
+        _say("reinstalled; retrying")
+        return None
+    _say(f"could not repair it: set {ENV_CHECKOUT} to a py-ci-shared checkout, or run `python -m pip install -e <checkout> --no-deps`, then push again")
+    return EXIT_ENVIRONMENT
 
 
 def _attempt(repo: Path, branch: str, logdir: Path, attempt: int) -> Optional[int]:

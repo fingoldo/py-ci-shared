@@ -154,3 +154,36 @@ def tempfile_root() -> str:
     import tempfile
 
     return tempfile.gettempdir()
+
+
+_MISSING = 'echo "python.exe: No module named py_ci_shared.host_gate_lock" >&2\nexit 1\n'
+
+
+def test_a_lock_module_that_vanished_mid_push_is_repaired_and_the_push_retried(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    flag = world.a.parent / "gone.flag"
+    world.hook(f'if [ ! -f "{flag.as_posix()}" ]; then\n  touch "{flag.as_posix()}"\n  {_MISSING}fi\nexit 0\n')
+    repairs: list[int] = []
+    monkeypatch.setattr(sp, "_repair_install", lambda: repairs.append(1) or True)
+    _commit_file(world.a, "a.txt", "a\n", "a")
+    assert sp.sync_and_push(world.a, "master", logdir=world.logs) == sp.EXIT_OK
+    assert repairs == [1] and world.origin_has("a.txt")
+
+
+def test_an_install_that_cannot_be_repaired_stops_with_the_environment_code(world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    world.hook(_MISSING)
+    monkeypatch.setattr(sp, "_repair_install", lambda: False)
+    _commit_file(world.a, "a.txt", "a\n", "a")
+    assert sp.sync_and_push(world.a, "master", logdir=world.logs) == sp.EXIT_ENVIRONMENT
+    assert sp.ENV_CHECKOUT in capsys.readouterr().out and not world.origin_has("a.txt")
+
+
+def test_the_repair_needs_a_py_ci_shared_checkout(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv(sp.ENV_CHECKOUT, raising=False)
+    assert sp._repair_install() is False
+    monkeypatch.setenv(sp.ENV_CHECKOUT, str(tmp_path))
+    assert sp._repair_install() is False, "a directory without a pyproject.toml is no checkout"
+
+
+@pytest.mark.parametrize("line", ["python.exe: No module named py_ci_shared.host_gate_lock", "No module named 'py_ci_shared.host_gate_lock'"])
+def test_the_vanished_lock_is_recognised_in_either_quoting(line: str) -> None:
+    assert sp._LOCK_MISSING.search(line)
