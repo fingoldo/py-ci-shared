@@ -22,13 +22,14 @@ Two checks, both recomputed from the rows:
 from __future__ import annotations
 from ._core.outcome import entries_word
 
+import os
 import re
 from collections.abc import Iterable
 from pathlib import Path
 
 from py_ci_shared._core import read_source
 from py_ci_shared.audit_disposition_parity import parse_disposition
-from py_ci_shared.audit_round_format import FINDING_ID_RE, TRACKER_ROW_RE, closing_word, round_files, table_cells, without_fenced_blocks
+from py_ci_shared.audit_round_format import _DATED, FINDING_ID_RE, TRACKER_ROW_RE, closing_word, round_files, table_cells, without_fenced_blocks
 
 __all__ = [
     "DEFAULT_STATUSES",
@@ -178,18 +179,42 @@ def summary_problems(tracker: Path, *, statuses: Iterable[str] = DEFAULT_STATUSE
 _ROUND_HEADINGS_CACHE: dict[Path, tuple[tuple[tuple[str, int, int], ...], tuple[tuple[Path, tuple[str, ...]], ...]]] = {}
 
 
+def _round_stamp(audits_dir: Path) -> tuple[tuple[str, int, int], ...]:
+    """``(path, mtime_ns, size)`` of every ``.md`` file of the dated round directories (open and ``implemented/``), from one directory listing each.
+
+    ``DirEntry.stat()`` answers from the listing on Windows, so this costs no stat call per file; ``round_files`` (``iterdir``, ``glob``, a ``stat`` per file) made
+    every one of the ~120 trackers of a repository pay that for ~3,000 files. A file ``round_files`` returns is always in the stamp (README and the case of ``.md``
+    are filtered more loosely here), so a change to one of them still changes the stamp."""
+    out: list[tuple[str, int, int]] = []
+    for parent in (audits_dir, audits_dir / "implemented"):
+        try:
+            rounds = [e for e in os.scandir(parent) if e.is_dir() and _DATED.match(e.name)]
+        except OSError:
+            continue
+        for rnd in rounds:
+            try:
+                entries = list(os.scandir(rnd.path))
+            except OSError:
+                continue
+            for e in entries:
+                if e.name.lower().endswith(".md") and e.name != "README.md":
+                    st = e.stat()
+                    out.append((e.path, st.st_mtime_ns, st.st_size))
+    out.sort()
+    return tuple(out)
+
+
 def _round_headings(audits_dir: Path) -> tuple[tuple[Path, tuple[str, ...]], ...]:
     """Every round file's ``###`` headings outside fenced blocks, read once per change of the file set and its contents.
 
     The tracker check runs once per tracker, and each run used to re-read and re-blank every round file: on this repository that was
     the same work repeated once per tracker. The key is each file's path, mtime and size, so an edit invalidates the entry.
     """
-    files = round_files(audits_dir)
-    stamp = tuple((str(f), st.st_mtime_ns, st.st_size) for f in files for st in (f.stat(),))
+    stamp = _round_stamp(audits_dir)
     hit = _ROUND_HEADINGS_CACHE.get(audits_dir)
     if hit is not None and hit[0] == stamp:
         return hit[1]
-    value = tuple((f, tuple(_HEADING.findall(without_fenced_blocks(read_source(f))))) for f in files)
+    value = tuple((f, tuple(_HEADING.findall(without_fenced_blocks(read_source(f))))) for f in round_files(audits_dir))
     _ROUND_HEADINGS_CACHE[audits_dir] = (stamp, value)
     return value
 

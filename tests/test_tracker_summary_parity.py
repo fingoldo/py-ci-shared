@@ -185,3 +185,32 @@ class TestDispositionStates:
         assert_tracker_summaries_agree(audits, tracker)
         with pytest.raises(pytest.fail.Exception, match="different states"):
             assert_tracker_summaries_agree(audits, tracker, check_states=True)
+
+
+def test_round_headings_are_listed_once_per_unchanged_audits_dir_and_follow_every_change(tmp_path: Path, monkeypatch):
+    """The tracker check runs once per tracker; the round files are listed and stat-ed for each run only through one directory scan, and any edit, addition or removal still reads again."""
+    from py_ci_shared import tracker_summary_parity as tsp
+
+    audits = tmp_path / "audits"
+    rnd = audits / "2026-01-01"
+    rnd.mkdir(parents=True)
+    (audits / "implemented" / "2026-02-02").mkdir(parents=True)
+    first = rnd / "01.md"
+    first.write_text("### A-1 one -- RESOLVED\n", encoding="utf-8")
+    (rnd / "README.md").write_text("### A-9 skipped -- OPEN\n", encoding="utf-8")
+    calls: "list[int]" = []
+    real = tsp.round_files
+    monkeypatch.setattr(tsp, "round_files", lambda d: calls.append(1) or real(d))
+
+    def headings() -> "list[str]":
+        return [h for _p, hs in tsp._round_headings(audits) for h in hs]
+
+    assert headings() == ["A-1 one -- RESOLVED"]
+    assert headings() == ["A-1 one -- RESOLVED"]
+    assert len(calls) == 1
+    first.write_text("### A-1 one -- RESOLVED\n### A-2 two -- OPEN\n", encoding="utf-8")
+    assert headings() == ["A-1 one -- RESOLVED", "A-2 two -- OPEN"]
+    (audits / "implemented" / "2026-02-02" / "03.md").write_text("### B-1 three -- DEFERRED\n", encoding="utf-8")
+    assert headings()[-1] == "B-1 three -- DEFERRED"
+    first.unlink()
+    assert headings() == ["B-1 three -- DEFERRED"]
