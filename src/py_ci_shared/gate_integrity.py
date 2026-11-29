@@ -86,6 +86,9 @@ _SHORT_FLAGS: dict[str, dict[str, bool]] = {
 }
 _PROGRAM_ALIASES = {"py.test": "pytest"}
 _RUNNERS = (("uv", "run"), ("poetry", "run"), ("pdm", "run"), ("hatch", "run"), ("pipx", "run"), ("uvx",))
+# The host-wide gate lock wraps a hook as ``... host_gate_lock --label X -- <the real command>``; the real command is the gate.
+_LOCK_MODULES = frozenset({"py_ci_shared.host_gate_lock"})
+_LOCK_SCRIPT = "host_gate_lock.py"
 # Reusable-workflow / action inputs that narrow the called gate the same way a CLI flag would.
 _NARROWING_INPUT_RE = re.compile(r"^[\w-]*(?:ignore|select|exclude|fail-under|advisory|skip)[\w-]*$", re.IGNORECASE)
 _COV_FAIL_UNDER_RE = re.compile(r"--cov-fail-under(?![\w-])[=\s]+(\S+)")
@@ -157,10 +160,19 @@ def _program_tokens(tokens: list[str]) -> list[str]:
             break
     rest = tokens[i:]
     if len(rest) >= 3 and _normalise_program(rest[0]) == "python" and rest[1] == "-m":
-        return [_normalise_program(rest[2]), *rest[3:]]
+        return _unwrap_gate_lock([_normalise_program(rest[2]), *rest[3:]])
     if rest:
-        return [_normalise_program(rest[0]), *rest[1:]]
+        return _unwrap_gate_lock([_normalise_program(rest[0]), *rest[1:]])
     return rest
+
+
+def _unwrap_gate_lock(tokens: list[str]) -> list[str]:
+    """*tokens* with the host gate lock wrapper removed: the command after its ``--`` is the gate the hook runs."""
+    head = tokens[0] if tokens else ""
+    as_script = len(tokens) > 1 and head == "python" and tokens[1].replace("\\", "/").rsplit("/", 1)[-1] == _LOCK_SCRIPT
+    if (head in _LOCK_MODULES or as_script) and "--" in tokens:
+        return _program_tokens(tokens[tokens.index("--") + 1 :])
+    return tokens
 
 
 def _short_flag_narrowings(command: str) -> list[str]:
