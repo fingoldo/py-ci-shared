@@ -1,0 +1,140 @@
+"""``sync_and_push`` against real repositories: a bare origin and two clones, no mocked git."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from py_ci_shared import sync_and_push as sp
+from py_ci_shared._core.git import git_text, run_git
+
+
+def _git(repo: Path, *args: str) -> str:
+    return git_text(run_git(repo, *args, check=True).stdout).strip()
+
+
+def _commit_file(repo: Path, name: str, text: str, message: str) -> None:
+    (repo / name).write_bytes(text.encode("utf-8"))
+    _git(repo, "add", name)
+    _git(repo, "commit", "-q", "-m", message)
+
+
+def _configure(repo: Path) -> None:
+    for key, value in (("user.email", "t@example.invalid"), ("user.name", "Test"), ("commit.gpgsign", "false"), ("core.autocrlf", "input")):
+        _git(repo, "config", key, value)
+
+
+class World:
+    """A bare ``origin`` with its first commit pushed from ``a``; ``b`` is a second clone, standing for another session."""
+
+    def __init__(self, root: Path) -> None:
+        self.origin = root / "origin.git"
+        self.a = root / "a"
+        self.b = root / "b"
+        self.logs = root / "logs"
+        _git(root, "init", "-q", "--bare", "-b", "master", str(self.origin))
+        _git(root, "init", "-q", "-b", "master", str(self.a))
+        _configure(self.a)
+        _git(self.a, "remote", "add", "origin", str(self.origin))
+        _commit_file(self.a, "base.txt", "base\n", "base")
+        _git(self.a, "push", "-q", "origin", "master")
+        _git(root, "clone", "-q", str(self.origin), str(self.b))
+        _configure(self.b)
+
+    def origin_has(self, name: str) -> bool:
+        return run_git(self.origin, "cat-file", "-e", f"master:{name}").returncode == 0
+
+    def hook(self, script: str) -> None:
+        path = self.a / ".git" / "hooks" / "pre-push"
+        path.write_bytes(("#!/bin/sh\n" + script).encode("utf-8"))
+
+
+@pytest.fixture
+def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
+    monkeypatch.setattr(sp.time, "sleep", lambda _s: None)
+    return World(tmp_path)
+
+
+def test_an_up_to_date_branch_is_pushed(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    _commit_file(world.a, "a.txt", "a\n", "a")
+    assert sp.sync_and_push(world.a, "master", logdir=world.logs) == sp.EXIT_OK
+    assert world.origin_has("a.txt")
+    assert "ahead=1 behind=0" in capsys.readouterr().out
+
+
+def test_what_arrived_is_merged_before_the_push(world: World) -> None:
+    _commit_file(world.b, "b.txt", "b\n", "b")
+    _git(world.b, "push", "-q", "origin", "master")
+    _commit_file(world.a, "a.txt", "a\n", "a")
+    assert sp.sync_and_push(world.a, "master", logdir=world.logs) == sp.EXIT_OK
+    assert world.origin_has("a.txt") and world.origin_has("b.txt"), "the other session's commit must survive the push"
+
+
+def test_a_conflict_stops_the_loop_and_leaves_the_merge_for_a_human(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    _commit_file(world.b, "base.txt", "from b\n", "b edits base")
+    _git(world.b, "push", "-q", "origin", "master")
+    _commit_file(world.a, "base.txt", "from a\n", "a edits base")
+    assert sp.sync_and_push(world.a, "master", logdir=world.logs) == sp.EXIT_CONFLICT
+    assert (world.a / ".git" / "MERGE_HEAD").exists(), "nothing is reset: the half-finished merge is left in place"
+    assert "base.txt" in capsys.readouterr().out
+    assert not world.origin_has("a.txt")
+
+
+def test_a_remote_that_moves_under_the_push_is_retried(world: World) -> None:
+    moved = world.a.parent / "moved.flag"
+    world.hook(
+        f'if [ ! -f "{moved.as_posix()}" ]; then\n'
+        f'  touch "{moved.as_posix()}"\n'
+        "  unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE\n"
+        f'  cd "{world.b.as_posix()}" && echo x > late.txt && git add late.txt && git commit -q -m late && git push -q origin HEAD:master\n'
+        "fi\nexit 0\n"
+    )
+    _commit_file(world.a, "a.txt", "a\n", "a")
+    assert sp.sync_and_push(world.a, "master", logdir=world.logs) == sp.EXIT_OK
+    assert world.origin_has("a.txt") and world.origin_has("late.txt")
+
+
+def test_a_failing_pre_push_hook_stops_without_another_try(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    runs = world.a.parent / "runs.txt"
+    world.hook(f'echo run >> "{runs.as_posix()}"\necho "my gate error: unused import" >&2\nexit 1\n')
+    _commit_file(world.a, "a.txt", "a\n", "a")
+    assert sp.sync_and_push(world.a, "master", logdir=world.logs) == sp.EXIT_HOOK_FAILED
+    assert runs.read_text(encoding="utf-8").split() == ["run"], "a hook failure is not fixed by pushing again"
+    assert "unused import" in capsys.readouterr().out
+    assert not world.origin_has("a.txt")
+
+
+def test_a_detached_head_needs_an_explicit_branch(world: World) -> None:
+    _git(world.a, "checkout", "-q", "--detach")
+    assert sp.sync_and_push(world.a, logdir=world.logs) == sp.EXIT_NO_REMOTE
+
+
+def test_a_branch_that_cannot_be_fetched_gives_up_after_the_attempts(world: World) -> None:
+    assert sp.sync_and_push(world.a, "no-such-branch", max_attempts=2, logdir=world.logs) == sp.EXIT_GAVE_UP
+
+
+def test_the_checked_out_branch_is_the_default(world: World) -> None:
+    _commit_file(world.a, "a.txt", "a\n", "a")
+    assert sp.sync_and_push(world.a, logdir=world.logs) == sp.EXIT_OK
+    assert world.origin_has("a.txt")
+
+
+def test_the_command_line_syncs_the_repository_it_runs_in(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    _commit_file(world.a, "a.txt", "a\n", "a")
+    monkeypatch.chdir(world.a)
+    assert sp.main(["--max-attempts", "2", "--log-dir", str(world.logs)]) == sp.EXIT_OK
+    assert world.origin_has("a.txt")
+
+
+@pytest.mark.parametrize(
+    ("log", "expected"),
+    [
+        ("mixed line ending....................Failed\n- hook id: mixed-line-ending\n", True),
+        ("mixed line ending....Failed\nmypy....Failed\n", False),
+        ("black....Failed\n", False),
+        ("everything Passed\n", False),
+    ],
+)
+def test_only_the_line_ending_hook_failing_is_worth_a_retry(log: str, expected: bool) -> None:
+    assert sp._only_line_ending_hook_failed(log) is expected
