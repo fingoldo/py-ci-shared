@@ -44,7 +44,7 @@ Usage::
 from __future__ import annotations
 
 import ast
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, Union
@@ -173,7 +173,27 @@ def _facts_of(module: _Module) -> _Facts:
     return facts
 
 
-def _is_inert(name: str, owner: _Module, facts: _Facts, all_facts: dict[str, _Facts]) -> bool:
+class _LazyFacts(Mapping[str, _Facts]):
+    """``module name -> _Facts``, each built the first time it is asked for: a patch target needs its owner's facts, and the facts of every other module only when
+    the owner leaves the name's fate open (imported there, never read there), which most patches never reach."""
+
+    def __init__(self, modules: Mapping[str, _Module]) -> None:
+        self._modules = modules
+        self._built: dict[str, _Facts] = {}
+
+    def __getitem__(self, name: str) -> _Facts:
+        if name not in self._built:
+            self._built[name] = _facts_of(self._modules[name])
+        return self._built[name]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._modules)
+
+    def __len__(self) -> int:
+        return len(self._modules)
+
+
+def _is_inert(name: str, owner: _Module, facts: _Facts, all_facts: Mapping[str, _Facts]) -> bool:
     """True when patching ``owner.name`` reaches no code: bound only by import here, and never read through the module object."""
     if facts.star_import or facts.dynamic_namespace:
         return False
@@ -251,8 +271,11 @@ def _index(package_roots: Iterable[Union[str, Path]], *, allow_unparsed: bool, u
     return modules
 
 
-def _findings_in(parsed: ParsedFile, modules: dict[str, _Module], facts: dict[str, _Facts]) -> list[Finding]:
+def _findings_in(parsed: ParsedFile, modules: dict[str, _Module], facts: Mapping[str, _Facts]) -> list[Finding]:
     from .code_audit import is_line_exempt
+
+    if "patch" not in parsed.source:
+        return []  # a patch call is `monkeypatch.setattr` or `unittest.mock.patch[.object]`: each spells "patch", whatever alias it came through
 
     out: list[Finding] = []
     aliases = ImportAliases.from_tree(parsed.tree)
@@ -298,7 +321,7 @@ def find_inert_patches(
     not pass it.
     """
     modules = _index(package_roots, allow_unparsed=allow_unparsed, use_git=use_git)
-    facts = {name: _facts_of(module) for name, module in modules.items()}
+    facts = _LazyFacts(modules)
     scan = scan_python(list(test_paths), min_files=min_files, use_git=use_git)
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: list[Finding] = []

@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.20)
 
+- `patch_target_read_at_call` builds the facts of a first-party module (a pass over each of its functions) the first time a patch needs them, not for every module of the package up front, reads the facts of the functions in one pass, and skips a test file whose text spells no `patch` (mlframe 22.9 s to 19.4 s CPU, autopsia and glossum within noise; identical findings: 0, 0 and 1). Nothing to do.
+
 - `drifted_duplicate_literals` visits only the node types that can yield a site (the type index, in walk order), and `_core.node_index.docstring_ids` reads the docstring owners from that index and keeps its set per tree for every gate that asks (drifted_duplicate_literals, machine_specific_paths, destructive_tests_throwaway_only): mlframe `src` 12.8 s to 11.5 s, autopsia 2.7 s to 2.0 s, glossum 2.2 s to 1.8 s CPU, parse warm; identical groups (205, 1, 18 and 13). Nothing to do.
 
 - `module_reload_safety.find_reloads_in_code` (production code) skips a file whose text spells neither `reload` nor `modules` and asks `reload_primitive` only of calls, assignments and deletes, the only node types a primitive is: mlframe `src` 15.1 s to 2.0 s, autopsia `autopsia` 1.7 s to 0.3 s CPU, parse warm; identical sites (6 and 0). Nothing to do.

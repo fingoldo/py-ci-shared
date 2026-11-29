@@ -211,3 +211,23 @@ def test_a_marker_for_another_check_does_not_suppress(tmp_path):
     """The marker is per check: excusing a different check leaves this one."""
     found = _found(tmp_path, _base(VIOLATION_SERVICE, _with_marker("# audit-exempt: resource_handle_safety -- unrelated")))
     assert [(f.line, f.rule) for f in found] == [(6, RULE)]
+
+
+def test_facts_are_built_only_for_the_modules_a_patch_needs_and_files_without_patch_are_not_walked(tmp_path, monkeypatch):
+    """The facts of every first-party module (a pass over each, ~50 s on mlframe) are built when first asked for: a read target needs its owner's only, and a file spelling no `patch` is skipped."""
+    from py_ci_shared import patch_target_read_at_call as module
+
+    root = tmp_path
+    (root / "config_base.py").write_bytes(CONFIG_BASE)
+    (root / "reexport.py").write_bytes(REEXPORT)
+    (root / "service.py").write_bytes(CLEAN_SERVICE)
+    (root / "zz_last.py").write_text("def last(x):\n    return x\n", encoding="utf-8")
+    (root / "test_service.py").write_bytes(TEST_PATCHES)
+    (root / "test_plain.py").write_text("import service\n\n\ndef test_plain():\n    assert service.cap(1) == 1\n", encoding="utf-8")
+    built: list[str] = []
+    real = module._facts_of
+    monkeypatch.setattr(module, "_facts_of", lambda m: built.append(m.name) or real(m))
+    found = find_inert_patches([root], [root], use_git=False)
+    assert found == []  # the patched name is read through the module by service.py
+    assert "zz_last" not in built  # the any-module search stopped at service.py, so later modules' facts were never built
+    assert "test_service" not in built and built.count("reexport") == 1
