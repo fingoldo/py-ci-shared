@@ -186,16 +186,16 @@ def _under_roots(path: Path, roots: Sequence[Path]) -> Path:
 
 
 def _groups_from(scan: ScanResult, similarity: float, roots: Sequence[Path] = ()) -> list[DriftGroup]:
-    groups: dict[tuple[str, str], list[tuple[Path, int, str]]] = defaultdict(list)
+    groups: dict[tuple[str, str], list[tuple[Path, int, _FunctionNode]]] = defaultdict(list)
     for parsed in scan:
         for node in _module_level_functions(parsed.tree):
-            groups[(node.name, _signature_key(node))].append((_under_roots(Path(parsed.path), roots), node.lineno, _body_dump(node)))
+            groups[(node.name, _signature_key(node))].append((_under_roots(Path(parsed.path), roots), node.lineno, node))
 
     found: list[DriftGroup] = []
     for (name, _signature), members in groups.items():
         if len(members) < 2:
-            continue
-        dumps = [dump for _, _, dump in members]
+            continue  # nothing to drift from: its body is never rendered (rendering every function of a 3,500-module tree was the cost of this gate)
+        dumps = [_body_dump(node) for _, _, node in members]
         if len(set(dumps)) == 1:
             continue
         best = _best_pair_ratio(dumps, similarity)

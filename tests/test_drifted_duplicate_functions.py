@@ -269,3 +269,22 @@ def test_the_report_names_each_copy_by_its_path_under_the_root_not_the_absolute_
     message = str(raised.value)
     assert "a.py:1" in message and "b.py:1" in message
     assert tmp_path.as_posix() not in message.replace("\\", "/")
+
+
+def test_only_functions_that_share_a_name_and_signature_are_rendered(tmp_path: Path, monkeypatch):
+    """The canonical rendering of a body is the cost of this gate (14.8 s on mlframe); a function nobody else shares a name with needs none."""
+    from py_ci_shared import drifted_duplicate_functions as gate
+
+    _write(tmp_path, "a.py", [*_baseline(), "", "def only_here(x):", "    return x + 1"])
+    _write(tmp_path, "b.py", [*_baseline("    n += 0"), "", "def also_only_here(x):", "    return x + 2"])
+    rendered: list[str] = []
+    real = gate._body_dump
+
+    def counting(fn):
+        rendered.append(fn.name)
+        return real(fn)
+
+    monkeypatch.setattr(gate, "_body_dump", counting)
+    groups = find_drifted_duplicate_functions([tmp_path])
+    assert [g.name for g in groups] == ["_fit_baseline"]
+    assert sorted(rendered) == ["_fit_baseline", "_fit_baseline"]
