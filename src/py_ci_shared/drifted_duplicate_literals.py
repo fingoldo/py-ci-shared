@@ -49,7 +49,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core.node_index import docstring_ids
+from ._core.node_index import docstring_ids, nodes_of
 from ._core import UNJUSTIFIED_MARKER, Baseline, Finding, ParsedFile, ScanResult, refresh_requested
 from ._core import walk as shared_walk
 from ._gate_report import line_has_marker, report, scan_tree, skip_set
@@ -259,10 +259,14 @@ def _text_site(node: ast.AST, rel: str, ignore: frozenset[float], docstrings: se
         yield LiteralSite(rel, getattr(node, "lineno", 1), "text", found)
 
 
+_SITE_NODES = (ast.If, ast.Assign, ast.AnnAssign, ast.Compare, ast.FunctionDef, ast.AsyncFunctionDef, ast.Constant, ast.JoinedStr)
+
+
 def _sites(parsed: ParsedFile, ignore: frozenset[float]) -> Iterator[LiteralSite]:
     docstrings = docstring_ids(parsed.tree)
     in_ladder: set[int] = set()
-    for node in shared_walk(parsed.tree):
+    # only these node types can yield a site: the index query keeps walk order, so the ladders and sites come out as before
+    for node in nodes_of(parsed.tree, *_SITE_NODES):
         if isinstance(node, ast.If):
             if id(node) in in_ladder:
                 continue

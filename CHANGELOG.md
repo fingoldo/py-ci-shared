@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.20)
 
+- `drifted_duplicate_literals` visits only the node types that can yield a site (the type index, in walk order), and `_core.node_index.docstring_ids` reads the docstring owners from that index and keeps its set per tree for every gate that asks (drifted_duplicate_literals, machine_specific_paths, destructive_tests_throwaway_only): mlframe `src` 12.8 s to 11.5 s, autopsia 2.7 s to 2.0 s, glossum 2.2 s to 1.8 s CPU, parse warm; identical groups (205, 1, 18 and 13). Nothing to do.
+
 - `module_reload_safety.find_reloads_in_code` (production code) skips a file whose text spells neither `reload` nor `modules` and asks `reload_primitive` only of calls, assignments and deletes, the only node types a primitive is: mlframe `src` 15.1 s to 2.0 s, autopsia `autopsia` 1.7 s to 0.3 s CPU, parse warm; identical sites (6 and 0). Nothing to do.
 
 - `cancellation_prone_moments` skips a module that holds no `+`/`-` expression or no power (sum) anywhere (a scope's own nodes are nodes of the tree) before it collects the own nodes of each scope: mlframe `src` / `tests` 11.1 / 15.2 s to 4.1 / 8.6 s CPU, autopsia `autopsia` 1.6 s to 0.3 s, parse warm; identical findings (7, 4, 0 and 0). Nothing to do.
