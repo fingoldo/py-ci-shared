@@ -48,7 +48,7 @@ from ._core.ast_try import TRY_NODES
 import re
 from collections.abc import Iterable, Iterator
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any, Optional, Union, cast
 
 from ._core.outcome import refresh_hint, refreshed_skip
 from ._core import BaselineGrowthError, ScanResult, child_nodes, dump_json, load_json, refresh_requested, scan_python, write_ratchet
@@ -509,12 +509,19 @@ def _relevant_ids(tree: ast.Module) -> frozenset[int]:
 
 
 def _scan_function(
-    fn: _Scope, rel: str, lines: list[str], gate_re: re.Pattern, qualname: Optional[str] = None, relevant: Optional[frozenset[int]] = None
+    fn: _Scope,
+    rel: str,
+    lines: list[str],
+    gate_re: re.Pattern,
+    qualname: Optional[str] = None,
+    relevant: Optional[frozenset[int]] = None,
+    try_of: Optional[dict[int, ast.Try]] = None,
 ) -> list[FailOpenHandler]:
     """Findings inside one function or module body (nested functions and classes are scanned on their own)."""
     found: list[FailOpenHandler] = []
     name: str = qualname or str(getattr(fn, "name", "<module>"))
-    try_of: dict[int, ast.Try] = {id(h): n for n in _fast_walk(fn) if isinstance(n, TRY_NODES) for h in n.handlers}
+    if try_of is None:  # the tree-wide table is a superset of this scope's, and only handlers met below *fn* are looked up
+        try_of = {id(h): n for n in _fast_walk(fn) if isinstance(n, TRY_NODES) for h in n.handlers}
     is_gate = not isinstance(fn, ast.Module) and bool(gate_re.search(fn.name))
 
     def visit(node: ast.AST, loop_vars: frozenset[str]) -> None:
@@ -564,8 +571,9 @@ def _find_in_scan(scan: ScanResult, gate_re: re.Pattern) -> list[FailOpenHandler
     for parsed in scan:
         lines = parsed.source.splitlines()
         relevant = tree_memo(parsed.tree, "fail_open_handlers.relevant", partial(_relevant_ids, parsed.tree))
+        try_of: dict[int, ast.Try] = {id(h): n for n in cast("list[ast.Try]", nodes_of(parsed.tree, *TRY_NODES)) for h in n.handlers}  # one table per tree, not a walk of every function's subtree
         for qual, node in _scopes(parsed.tree):
-            out.extend(_scan_function(node, parsed.rel, lines, gate_re, qual, relevant))
+            out.extend(_scan_function(node, parsed.rel, lines, gate_re, qual, relevant, try_of))
     return out
 
 

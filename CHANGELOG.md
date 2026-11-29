@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.19)
 
+- `fail_open_handlers` builds its handler-to-try table once per tree from the index instead of walking every function's subtree for it (mlframe `src` / `tests` 21.4 / 34.3 s to 16.7 / 22.7 s CPU, parse warm; identical findings: 180 and 92 on mlframe, 19 and 6 on autopsia, 9 and 4 on glossum). Nothing to do.
+
 - `lock_held_across_io.module_lock_names` (also read by `check_then_act_outside_lock`) finds the functions that take a lock from the with-statements collected once per tree and the parent table, instead of a walk of every function's subtree (a memoised node list per function, nested functions again under each enclosing one): mlframe `src` / `tests` 6.1 / 7.6 s to 2.7 / 3.5 s CPU, parse warm; identical findings and lock names. Nothing to do.
 
 - `duplicate_function_body` counts a statement's nodes from the length of its memoised descendant list instead of iterating them, and it and `near_duplicate_function_body` list a module's functions from the tree index instead of testing every node (duplicate_function_body: mlframe `src` / `tests` 13.0 / 18.7 s to 10.9 / 13.6 s CPU; near_duplicate_function_body: 67.9 / 87.4 s to 62.5 / 73.0 s, the rest of its cost is the shingle comparison itself; identical findings: 22 / 1,020 and 6 / 84). Nothing to do.

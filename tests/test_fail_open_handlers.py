@@ -825,3 +825,34 @@ def test_a_fail_closed_marker_documents_a_non_predicate_name(tmp_path):
 def test_a_name_that_contains_a_predicate_word_in_the_middle_is_not_a_predicate(tmp_path):
     body = "def load_checkpoint(x):\n    try:\n        return read(x)\n    except Exception:\n        return None\n"
     assert _rules(tmp_path, body) == ["silent_default_return"]
+
+
+def test_the_try_table_is_built_once_per_tree_not_by_a_walk_of_every_function(tmp_path, monkeypatch):
+    """`_scan_function` walked its whole subtree for a handler-to-try table (a memoised node list per function, nested ones again under each outer one)."""
+    from py_ci_shared import fail_open_handlers as module
+
+    walked: list[str] = []
+    real = module._fast_walk
+    monkeypatch.setattr(module, "_fast_walk", lambda node: walked.append(type(node).__name__) or real(node))
+    source = """
+        def outer(items):
+            def inner(x):
+                try:
+                    return int(x)
+                except ValueError:
+                    return 0
+            for item in items:
+                try:
+                    inner(item)
+                except Exception:
+                    pass
+
+        def second(v):
+            try:
+                return v.run()
+            except OSError:
+                return None
+    """
+    found = find_fail_open_handlers([_module(tmp_path, source)], tmp_path)
+    assert found  # the handlers are still judged
+    assert not [kind for kind in walked if kind in ("FunctionDef", "AsyncFunctionDef", "Module")]
