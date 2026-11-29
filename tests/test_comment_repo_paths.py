@@ -107,3 +107,21 @@ def test_an_empty_corpus_fails_the_floor(tmp_path):
     root = _corpus(tmp_path, {"README.md": b"# tool/gone.sh\n"})
     with pytest.raises(BaseException, match="expected at least 1"):
         assert_comment_repo_paths(root, use_git=False)
+
+
+def test_a_python_file_without_a_hash_is_never_tokenized_and_one_with_a_comment_still_is(tmp_path, monkeypatch):
+    """The tokenizer is the gate's hot loop; a source with no '#' has no comment to read."""
+    from py_ci_shared import comment_repo_paths as crp
+
+    tokenized: list[int] = []
+    real = crp.comment_tokens
+    monkeypatch.setattr(crp, "comment_tokens", lambda source: tokenized.append(len(source)) or real(source))
+    root = _corpus(
+        tmp_path,
+        {
+            "plain.py": b'"""Doc."""\n\n\ndef f():\n    return "tool/never-named.sh"\n',
+            "commented.py": b"x = 1  # see tool/check-core-pin.sh\n",
+        },
+    )
+    assert _found(root) == [("commented.py", 1, "names `tool/check-core-pin.sh`, which does not exist under the repo root")]
+    assert len(tokenized) == 1

@@ -79,8 +79,9 @@ def _python_comments(source: str, tree: ast.Module) -> list[tuple[int, str]]:
         if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
             for lineno in range(node.lineno, (node.end_lineno or node.lineno) + 1):
                 out[lineno] = lines[lineno - 1] if lineno - 1 < len(lines) else ""
-    for line, text in comment_tokens(source):
-        out.setdefault(line, text)
+    if "#" in source:  # a source with no '#' has no COMMENT token: the tokenizer (65-80% of this gate's run) is skipped, and the tree it came with parsed
+        for line, text in comment_tokens(source):
+            out.setdefault(line, text)
     return sorted(out.items())
 
 

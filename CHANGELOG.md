@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.19)
 
+- `comment_repo_paths` does not tokenize a Python file that has no `#` (the tokenizer was 65-80% of the gate's run; such a file has no comment token and its tree already parsed). Same findings. Nothing to do.
+
 - `effect_assertion_parity.build_import_map` computes a module's own import edges (and parses its file) the first time a test reaches that module instead of for every module under each of its dotted names (autopsia 29.0 to 28.1 s, mlframe 106.9 to 88.1 s, glossum 19.8 to 15.6 s CPU, parse cold; the same map). Nothing to do.
 
 - `tracker_summary_parity` keys its round-heading cache on one `os.scandir` listing of the dated round directories (modification time and size come with the listing) instead of `round_files` plus a `stat` per file, which every tracker of a repository (124 of them, ~3,000 round files, in autopsia) paid again; an edit, an added or a removed round file still invalidates the entry (22.9 / 31.8 s to 11.7 / 14.4 s CPU, the same problems). Nothing to do.
