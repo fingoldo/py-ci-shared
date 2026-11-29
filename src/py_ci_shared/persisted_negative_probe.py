@@ -61,6 +61,7 @@ __all__ = ["RULE", "MARKER", "assert_persisted_negative_probe", "find_persisted_
 RULE = "persisted-negative-probe"
 MARKER = "probe-ok"
 _PROBE_TOKENS = ("cupy", "cuda", "nvml", "nvidia", "device_count", "mem_info", "get_device", "getdevice")
+_PROBE_WORDS = (*_PROBE_TOKENS, "gpu")  # `_probes_hardware` also accepts a call whose last name part contains "gpu"
 _NEGATIVE_TEXT = ("no-gpu", "no_gpu", "nogpu", "no gpu", "cpu", "unavailable", "none", "0 devices")
 _PERMANENT_ABSENCE = frozenset({"ImportError", "ModuleNotFoundError"})
 _DUMPERS = frozenset({"json.dump", "pickle.dump", "yaml.dump", "yaml.safe_dump", "cPickle.dump", "dill.dump", "orjson.dump"})
@@ -241,6 +242,9 @@ def find_persisted_negative_probe(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: list[Finding] = []
     for parsed in scan:
+        lowered = parsed.source.lower()
+        if not any(token in lowered for token in _PROBE_WORDS):
+            continue  # a finding needs a try body that probes hardware (`_probes_hardware`): a name spelling one of these words, which must then be in the text
         out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.source))
     return sorted(out, key=lambda f: (f.path, f.line))
 

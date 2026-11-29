@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.19)
 
+- `persisted_negative_probe` skips a file whose lower-cased text spells none of the hardware-probe words (`cupy`, `cuda`, `nvml`, `nvidia`, `gpu`, `device_count`, ...: a finding needs a try body that probes hardware) (mlframe `src` / `tests`: 11.0 / 12.8 s to 6.5 / 5.6 s CPU, parse warm; identical findings). Nothing to do.
+
 - `clock_day_boundary` skips a file whose text spells none of its day words (`day`, `midnight`, `cursor`, `calendar`, `today`, `yesterday`, `tomorrow`, ...: a test is judged only when it speaks of days), mlframe `tests` 18.4 s to 3.1 s CPU, parse warm; identical findings on mlframe, autopsia and glossum. Nothing to do.
 
 - `ml_api_contracts` runs each of its three rules only on a file that spells that rule's word (`best_iteration`, `argmax`, an estimator base class name) (mlframe `src` / `tests`: 10.8 / 12.1 s to 2.5 / 2.3 s CPU, parse warm; identical findings, 4 of them in mlframe's tests). Nothing to do.

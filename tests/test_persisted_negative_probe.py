@@ -174,3 +174,19 @@ def test_the_assert_names_the_site_and_passes_a_clean_tree(tmp_path):
     with pytest.raises(AssertionError, match=r"m\.py:8: \[persisted-negative-probe\]"):
         assert_persisted_negative_probe(_corpus(tmp_path / "bad", {"m.py": VIOLATION.encode()}), use_git=False)
     assert_persisted_negative_probe(_corpus(tmp_path / "ok", {"m.py": b"x = 1\n"}), use_git=False)
+
+
+def test_a_file_that_names_no_hardware_word_is_not_walked(tmp_path, monkeypatch):
+    """A try body must probe hardware for a finding, and every probe name spells cupy, cuda, nvml, nvidia, a device call or gpu: a file without those words is skipped."""
+    from py_ci_shared import persisted_negative_probe as module
+
+    seen: list[str] = []
+    real = module._findings_in
+    monkeypatch.setattr(module, "_findings_in", lambda tree, rel, *a: seen.append(rel) or real(tree, rel, *a))
+    plain = "import json\n\n\ndef save(path):\n    try:\n        value = compute()\n    except Exception:\n        path.write_text(json.dumps({'x': 'none'}))\n    return 1\n"
+    root = _corpus(tmp_path, {"plain.py": plain.encode(), "bad.py": VIOLATION.encode(), "upper.py": VIOLATION.replace("cupy", "CuPy").encode()})
+    filtered = [f.path for f in _find(root)]
+    assert "plain.py" not in seen and {"bad.py", "upper.py"} <= set(seen)
+    monkeypatch.setattr(module, "_PROBE_WORDS", ("",))  # the empty word is in every text: nothing is prefiltered
+    assert filtered == [f.path for f in _find(root)]
+    assert "bad.py" in filtered
