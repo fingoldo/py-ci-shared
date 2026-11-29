@@ -123,3 +123,20 @@ def _justify_entries(path, seeded_by, branch):
     for key, entry in data["entries"].items():
         entry["note"] = f"{key} is seeded by {seeded_by} to exercise the {branch} of the gate, and is not a defect in repo code."
     path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def test_a_file_that_spells_no_one_shot_type_is_not_walked(tmp_path, monkeypatch):
+    """Every finding is a parameter annotated Iterable, Iterator, Generator or an Async form; the other files are skipped before anything is built for them."""
+    from py_ci_shared import reiterated_iterable_params as module
+
+    clear_parse_cache()
+    root = tmp_path / "pkg"
+    root.mkdir()
+    (root / "plain.py").write_text("def f(xs: list):\n    return list(xs) + list(xs)\n", encoding="utf-8")
+    (root / "aliased.py").write_text("from typing import Iterable as It\n\n\ndef g(xs: It[int]):\n    return list(xs), sum(xs)\n", encoding="utf-8")
+    built: list[int] = []
+    real = module.ImportAliases.from_tree
+    monkeypatch.setattr(module.ImportAliases, "from_tree", staticmethod(lambda tree, **kw: built.append(1) or real(tree, **kw)))
+    found = find_reiterated_iterable_params(root, use_git=False)
+    assert [f.path for f in found] == ["aliased.py"]
+    assert built == [1]

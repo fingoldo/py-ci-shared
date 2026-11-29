@@ -44,6 +44,7 @@ RULE = "reiterated-iterable-param"
 REFRESH_FLAG = "--refresh-reiterated-iterables-baseline"
 MARKER = "reiterable-ok"
 ONE_SHOT_TYPES = frozenset({"Iterable", "Iterator", "Generator", "AsyncIterable", "AsyncIterator", "AsyncGenerator"})
+_ONE_SHOT_WORDS = ("Iterable", "Iterator", "Generator")  # contained in every name of ONE_SHOT_TYPES
 _CONSUMERS = frozenset({"list", "tuple", "set", "frozenset", "sorted", "sum", "min", "max", "any", "all", "dict", "enumerate", "zip", "map", "filter", "iter"})
 _METHOD_CONSUMERS = frozenset({"join", "extend", "update", "union", "intersection", "difference", "issubset", "issuperset", "fromkeys"})
 _UNREACHABLE = -(10**6)
@@ -180,6 +181,8 @@ def _rebound(func: _FunctionNode, name: str) -> bool:
 
 
 def _file_findings(parsed: ParsedFile) -> list[Finding]:
+    if not any(word in parsed.source for word in _ONE_SHOT_WORDS):
+        return []  # a finding is a parameter annotated with one of ONE_SHOT_TYPES (any alias, or a string annotation): each spells one of these words
     aliases = ImportAliases.from_tree(parsed.tree)
     lines = parsed.source.splitlines()
     names = enclosing_functions(parsed.tree)
