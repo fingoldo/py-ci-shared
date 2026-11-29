@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.20)
 
+- The pre-push hooks (`mypy-platform-linux`, `mypy-platform-darwin`) and `release_local.py` now also run `mypy src/py_ci_shared --platform linux` and `--platform darwin` (one mypy cache per platform), because a Windows host's plain mypy run never type-checks a Linux or macOS branch: v1.23.19 was tagged with a red self-ci for `ctypes.WinDLL`, which the non-Windows ctypes stubs lack. `tests/test_mypy_platform_check.py` holds a fixture with an unguarded `ctypes.WinDLL` (both platform runs fail) and a `sys.platform == "win32"`-guarded one (both pass), checks the hooks and the release steps are the same commands, and checks that no module imports a Windows-only module at its top level. Both platform runs are clean on the current tree. Development tooling only; nothing to do for consumers.
+
 - `cross_package_private_names` reads a module's imports and private attributes from the type index when the module spells no `TYPE_CHECKING` (only a guard needs the runtime-node walk): the social monorepo's tests 5.2 s to 3.5 s, production 1.1 s to 1.0 s CPU, parse warm; the same 0 and 106 findings. Nothing to do.
 
 - `phantom_code_references` tokenizes a Python file for comment lines only when its text holds a backtick (the judged tokens are backticked) and asks for a file's import list only when it has one (autopsia 16.4 s to 14.5 s, glossum 15.2 s to 14.8 s CPU, parse warm; identical references: 0 and 15; an unparsable file is still reported). Nothing to do.

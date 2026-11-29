@@ -75,6 +75,20 @@ repos:
         pass_filenames: false
         files: '^(src/|pyproject\.toml$)'
         stages: [pre-push]
+      - id: mypy-platform-linux
+        name: "mypy src/py_ci_shared --platform linux (pre-push; a Windows host never type-checks the linux branches)"
+        entry: python -m host_gate_lock --label mypy-platform-linux --min-headroom-gib 30 -- python -m mypy src/py_ci_shared --platform linux --cache-dir=.mypy_cache/platform-linux
+        language: system
+        pass_filenames: false
+        files: '^(src/|pyproject\.toml$)'
+        stages: [pre-push]
+      - id: mypy-platform-darwin
+        name: "mypy src/py_ci_shared --platform darwin (pre-push; a Windows host never type-checks the darwin branches)"
+        entry: python -m host_gate_lock --label mypy-platform-darwin --min-headroom-gib 30 -- python -m mypy src/py_ci_shared --platform darwin --cache-dir=.mypy_cache/platform-darwin
+        language: system
+        pass_filenames: false
+        files: '^(src/|pyproject\.toml$)'
+        stages: [pre-push]
       - id: self-gates-blocking
         name: "self-gate tests, ~4 min (pre-push; the rest of tests/ runs in release_local.py, ~20 min)"
         entry: >-

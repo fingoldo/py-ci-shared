@@ -42,6 +42,10 @@ VERSION = re.compile(r"^\d+\.\d+\.\d+$")
 PYTHONS = ("3.9", "3.10", "3.11", "3.12", "3.13", "3.15")
 COVERAGE_PYTHON = "3.11"
 MYPY_VERSION = "2.1.0"
+#: platforms mypy also checks from this host: the release runs on Windows, where a ``sys.platform`` branch or a Windows-only name (``ctypes.WinDLL``) is
+#: never type-checked for the platforms self-ci runs on (v1.23.19 was tagged with a red Linux/macOS mypy run for that reason). One cache dir per platform: the
+#: options differ, so a shared cache is rebuilt on every alternation.
+MYPY_PLATFORMS = ("linux", "darwin")
 RUNTIME_CONSTRAINTS = ".github/constraints/runtime.txt"
 
 
@@ -55,6 +59,17 @@ class Step:
 
 
 Runner = Callable[[Step], int]
+
+
+def mypy_platform_steps(python: str) -> tuple["Step", ...]:
+    """``mypy src/py_ci_shared --platform P`` for each of :data:`MYPY_PLATFORMS` (the pre-push ``mypy-platform-*`` hooks run the same commands)."""
+    return tuple(
+        Step(
+            f"mypy src/py_ci_shared --platform {name} (self-ci MyPy self-check on {name})",
+            (python, "-m", "mypy", "src/py_ci_shared", "--platform", name, f"--cache-dir=.mypy_cache/platform-{name}"),
+        )
+        for name in MYPY_PLATFORMS
+    )
 
 
 def _env(extra: dict[str, str]) -> dict[str, str]:
@@ -183,6 +198,7 @@ def check_steps(version: str, *, pythons: Sequence[str], venv_root: Path, worker
                 ),
                 Step("install mypy (self-ci)", ("uv", "pip", "install", "--python", python, f"mypy=={MYPY_VERSION}")),
                 Step("mypy src/py_ci_shared (self-ci MyPy self-check)", (python, "-m", "mypy", "src/py_ci_shared")),
+                *mypy_platform_steps(python),
             ]
     steps += [
         Step(
