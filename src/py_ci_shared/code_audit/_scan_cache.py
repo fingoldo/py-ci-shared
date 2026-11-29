@@ -95,8 +95,9 @@ def _file_digest(full: "os.PathLike[str] | str", stat: os.stat_result) -> Option
         return cached
     stored = _store.get(spath)
     if stored is not None and stored[0] == stat.st_mtime_ns and stored[1] == stat.st_size:
-        _DIGESTS[key] = stored[2]
-        return stored[2]
+        remembered = str(stored[2])
+        _DIGESTS[key] = remembered
+        return remembered
     try:
         digest = hashlib.sha256(read_bytes_cached(spath)).hexdigest()  # the bytes the parse reads next: one open per file, not two
     except OSError:
