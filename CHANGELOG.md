@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.19)
 
+- `unresolved_imports` collects a module's module-scope nodes once per tree (the dynamic-module test, the star-import sources and the bound names each walked them again): autopsia / mlframe / glossum 16.5 / 52.8 / 12.4 s to 10.2 / 33.8 / 10.0 s CPU, parse warm; identical findings (0, 23,445 and 1). Nothing to do.
+
 - `lf_file_writes` looks for its candidate writes first (a text-mode `open`/`write_text` with no `newline=` and no `# lf-ok:` marker, from the `Call` bucket of the tree index) and builds its three per-tree tables (assignments, scopes, enclosing functions: a full pass over the tree each) only for a file that has one (mlframe `src` 7.5 s to 4.2 s, autopsia 4.7 s to 1.6 s, glossum 3.1 s to 0.6 s CPU, parse warm; identical findings: none on the real trees, 533 on a seeded 300-file corpus of flagged and clean writes). Nothing to do.
 
 - `phantom_code_references` reads declarations, string constants, imports and docstring lines through the tree index and takes comment tokens from the shared `comment_tokens` cache (skipped for a source with no `#`) instead of five full walks and a tokenizer of its own per file (autopsia 26.4 s to 22.1 s CPU, glossum 22.8 s to 22.4 s, parse warm; identical references: 0 and 15). Nothing to do.

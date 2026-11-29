@@ -59,6 +59,11 @@ def _module_level_nodes(body: "list[ast.stmt]") -> Iterator[ast.AST]:
         stack.extend(child_nodes(node))
 
 
+def _module_scope_nodes(tree: ast.Module) -> "list[ast.AST]":
+    """:func:`_module_level_nodes` of *tree* as a list, built once per tree: the dynamic-module test, the star-import sources and the bound names each walked it again."""
+    return tree_memo(tree, "unresolved_imports.module_scope_nodes", lambda: list(_module_level_nodes(tree.body)))
+
+
 def _is_dynamic_module(tree: ast.Module) -> bool:
     """Does the module build names at import time in a way a parse cannot see? A module-level ``def __getattr__``,
     ``globals()[...] = ...`` / ``globals().update(...)`` / ``vars()[...] = ...`` outside a function, an ``exec`` at import
@@ -66,7 +71,7 @@ def _is_dynamic_module(tree: ast.Module) -> bool:
     for statement in tree.body:
         if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)) and statement.name == "__getattr__":
             return True
-    for node in _module_level_nodes(tree.body):
+    for node in _module_scope_nodes(tree):
         if _is_namespace_subscript_assign(node) or (isinstance(node, ast.Call) and _is_dynamic_call(node)):
             return True
     return False
@@ -99,7 +104,7 @@ def _star_import_sources(tree: ast.Module, importing: str, *, is_package: bool) 
     """The dotted module of every module-level ``from X import *`` (None when a relative import cannot be resolved)."""
     return [
         _resolve_relative(importing, node, is_package=is_package)
-        for node in _module_level_nodes(tree.body)
+        for node in _module_scope_nodes(tree)
         if isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names)
     ]
 
@@ -318,7 +323,7 @@ def _bound_names(tree: ast.Module) -> set[str]:
     walrus/``match`` targets and ``type`` aliases at import time, and names a function declares ``global``. Locals of
     a function or class body defined under a guard are NOT module names."""
     out: set[str] = set()
-    for node in _module_level_nodes(tree.body):
+    for node in _module_scope_nodes(tree):
         out |= _names_bound_by(node)
     for node in nodes_of(tree, ast.Global):
         out.update(node.names)  # type: ignore[attr-defined]

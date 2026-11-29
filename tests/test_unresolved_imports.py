@@ -364,3 +364,19 @@ def test_a_file_is_resolved_once_per_process_not_once_per_scan(tmp_path, monkeyp
     monkeypatch.setattr(pathlib.Path, "resolve", counting)
     assert _scan(root) == []
     assert len(calls) <= 3  # the roots of the new ModuleIndex; no file is resolved again
+
+
+def test_the_module_scope_nodes_are_collected_once_per_tree(tmp_path, monkeypatch):
+    """The dynamic-module test, the star-import sources and the bound names of a module each walked its module scope again."""
+    import ast
+
+    from py_ci_shared import unresolved_imports as module
+
+    tree = ast.parse("from os import *\nimport sys\nX = 1\nif X:\n    Y = 2\n\n\ndef f(a=X):\n    return a\n")
+    calls: list[int] = []
+    real = module._module_level_nodes
+    monkeypatch.setattr(module, "_module_level_nodes", lambda body: calls.append(1) or real(body))
+    assert module._is_dynamic_module(tree) is False
+    assert module._star_import_sources(tree, "pkg.mod", is_package=False) == ["os"]
+    assert {"X", "Y", "f", "sys"} <= module._bound_names(tree)
+    assert len(calls) == 1
