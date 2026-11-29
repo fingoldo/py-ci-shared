@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.18)
 
+- `api_floor` makes its vermin result directory once per process, keys each file from the shared bytes cache and resolves paths through `resolve_cached`, instead of a `mkdir`, a second file read and two `Path.resolve()` calls per file (12.3 s to 4.3 s CPU over mlframe's `src`, same findings). Nothing to do.
+
 - `numba_seed_range` reads the calls of a file from the tree's node index and builds its scope tables only for a file that has a seeding call, instead of walking every node of each file that mentions "seed" (28 s to 8 s CPU over mlframe's `src`, same findings, parse warm). Nothing to do.
 
 - `code_audit._base._read_src_lines` reads a file through the shared bytes cache the parse uses instead of a second `read_text`, so each worker of the pool opens a file once (25 s of one mlframe run was that second open). Same lines. Nothing to do.

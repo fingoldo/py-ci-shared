@@ -177,3 +177,39 @@ class TestRealVermin:
 def test_batches_respect_the_budget(monkeypatch):
     monkeypatch.setattr(api_floor, "_CMDLINE_BUDGET", 12)
     assert list(api_floor._batches(["aaaa", "bbbb", "cccc", "dddddddddddddddd"])) == [["aaaa", "bbbb"], ["cccc"], ["dddddddddddddddd"]]
+
+
+def test_the_result_directory_is_made_once_per_home_not_once_per_file(tmp_path, monkeypatch):
+    """``_run_vermin`` asked for the directory for every file it keyed (a mkdir each, 3,600 times on mlframe)."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    api_floor._result_dir_of.cache_clear()
+    made: list[Path] = []
+    real = Path.mkdir
+
+    def counting(self, *args, **kwargs):
+        if self.name == "vermin":
+            made.append(self)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", counting)
+    first = api_floor._result_dir()
+    after_first = len(made)
+    assert [api_floor._result_dir() for _ in range(5)] == [first] * 5
+    assert len(made) == after_first
+    api_floor._result_dir_of.cache_clear()
+
+
+def test_a_file_is_keyed_from_the_shared_bytes_cache(tmp_path):
+    """The key reads the file's bytes, which the scan has already read."""
+    import os
+    import time
+
+    from py_ci_shared._core import source
+
+    target = tmp_path / "m.py"
+    target.write_bytes(b"x = 1\n")
+    old = time.time() - 3600
+    os.utime(target, (old, old))
+    assert api_floor._file_key(str(target), "3.8", "v") is not None
+    assert str(target) in source._BYTES

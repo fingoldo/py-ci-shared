@@ -32,6 +32,7 @@ Usage in a consumer's meta test::
 from __future__ import annotations
 
 import ast
+import functools
 import hashlib
 import importlib.metadata
 import json
@@ -46,6 +47,7 @@ from typing import Optional, Union
 
 from ._core import Baseline, CorpusError, Finding, ParsedFile, nodes_of, read_source, replace_file, scan_python
 from ._core import walk as shared_walk
+from ._core.source import read_bytes_cached, resolve_cached
 from ._toml_compat import tomllib
 
 logger = logging.getLogger(__name__)
@@ -184,8 +186,15 @@ def _result_key(data: bytes, target: str, version: str) -> str:
 
 
 def _result_dir() -> Path:
-    """Per-user cache of vermin results, under the home directory (not the shared temp directory: another user must not plant entries)."""
-    path = Path.home() / ".cache" / "py_ci_shared" / "vermin"
+    """Per-user cache of vermin results, under the home directory (not the shared temp directory: another user must not plant entries).
+
+    Created once per home directory and process: a ``mkdir`` per file made 3,600 system calls for nothing."""
+    return _result_dir_of(str(Path.home()))
+
+
+@functools.lru_cache(maxsize=4)
+def _result_dir_of(home: str) -> Path:
+    path = Path(home) / ".cache" / "py_ci_shared" / "vermin"
     path.mkdir(parents=True, exist_ok=True)
     if os.name == "posix":
         os.chmod(path, 0o700)
@@ -249,7 +258,7 @@ def _run_vermin_raw(paths: Sequence[str], target: str) -> tuple[dict[str, list[s
 def _file_key(path: str, target: str, version: str) -> Optional[str]:
     """The cache key of the file at *path*, or None (logged at WARNING) when it cannot be read."""
     try:
-        return _result_key(Path(path).read_bytes(), target, version)
+        return _result_key(read_bytes_cached(path), target, version)
     except OSError as exc:
         logger.warning("could not read %s to key the vermin cache (%s); it is analysed without the cache", path, type(exc).__name__)
         return None
@@ -283,11 +292,11 @@ def _run_vermin(paths: Sequence[str], target: str) -> list[tuple[str, int, str, 
 
 
 def _findings(files: Iterable[ParsedFile], hits: Iterable[tuple[str, int, str, str]], target: str) -> list[Finding]:
-    by_path = {str(f.path.resolve()): f for f in files}
+    by_path = {str(resolve_cached(f.path)): f for f in files}
     guards: dict[str, set[int]] = {}
     out = []
     for path, line, minimum, feature in hits:
-        parsed = by_path.get(str(Path(path).resolve()))
+        parsed = by_path.get(str(resolve_cached(path)))
         if parsed is None:
             continue
         if parsed.rel not in guards:
@@ -317,7 +326,7 @@ def find_api_floor(
         message = "vermin is not installed, so no API level was checked: pip install 'py-ci-shared[api]' (or vermin) in this environment"
         return [Finding("<environment>", 1, RULE_UNAVAILABLE, message)]
     files = list(scan)
-    hits = _run_vermin([str(f.path.resolve()) for f in files], floor)
+    hits = _run_vermin([str(resolve_cached(f.path)) for f in files], floor)
     return sorted(_findings(files, hits, floor), key=lambda f: (f.path, f.line, f.message))
 
 
