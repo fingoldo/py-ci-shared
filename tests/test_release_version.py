@@ -8,6 +8,7 @@ from __future__ import annotations
 import atexit
 import functools
 import importlib.util
+import os
 import re
 import shutil
 import subprocess
@@ -555,6 +556,13 @@ def test_a_prepare_rerun_after_publish_hands_the_previous_release_to_run_prep(mo
     assert seen["published"] == "v1.23.10"
 
 
+@pytest.fixture
+def _no_git_env(monkeypatch):
+    """A pre-push hook exports GIT_DIR / GIT_INDEX_FILE, which would aim the nested git calls of a test at the repository being pushed."""
+    for name in [n for n in os.environ if n.startswith("GIT_")]:
+        monkeypatch.delenv(name)
+
+
 def _origin_and_clone(tmp_path):
     """A bare origin and a clone of it holding one commit; returns ``(clone_dir, head_sha)``."""
     import subprocess
@@ -571,7 +579,7 @@ def _origin_and_clone(tmp_path):
 
 
 @pytest.mark.parametrize("annotated", [True, False])
-def test_the_release_run_may_verify_the_tag_its_own_commit_carries(tmp_path, annotated):
+def test_the_release_run_may_verify_the_tag_its_own_commit_carries(tmp_path, annotated, _no_git_env):
     """``prepare --check`` of the tagged commit (``allow_head``) passes for a lightweight tag and for an ANNOTATED one, whose ls-remote line holds the tag object, not the commit; a tag on another commit, or ``allow_head`` off, still refuses."""
     clone, _head, run = _origin_and_clone(tmp_path)
     if annotated:
