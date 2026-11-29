@@ -138,3 +138,19 @@ def test_the_command_line_syncs_the_repository_it_runs_in(world: World, monkeypa
 )
 def test_only_the_line_ending_hook_failing_is_worth_a_retry(log: str, expected: bool) -> None:
     assert sp._only_line_ending_hook_failed(log) is expected
+
+
+def test_without_a_log_dir_the_logs_go_to_a_fresh_private_directory(world: World, capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    world.hook('echo "my gate error: unused import" >&2\nexit 1\n')
+    _commit_file(world.a, "a.txt", "a\n", "a")
+    assert sp.sync_and_push(world.a, "master") == sp.EXIT_HOOK_FAILED
+    line = next(ln for ln in capsys.readouterr().out.splitlines() if "full log:" in ln)
+    log = Path(line.split("full log: ", 1)[1].rstrip("):"))
+    assert log.parent.name.startswith("sync_and_push_") and log.parent != Path(tempfile_root()), "a private subdirectory, not the shared temp root"
+    assert log.exists()
+
+
+def tempfile_root() -> str:
+    import tempfile
+
+    return tempfile.gettempdir()

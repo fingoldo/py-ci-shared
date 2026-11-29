@@ -170,10 +170,11 @@ def assert_pre_push_hooks_under_lock(config_path: Path, also: Sequence[str] = ()
     ``python -m py_ci_shared.wrap_prepush_hooks <checkout> --write``.
     """
     names = find_unwrapped(config_path.read_bytes().decode("utf-8").replace("\r\n", "\n"), also)
-    assert not names, (
-        f"heavy pre-push hooks outside the host gate lock in {config_path.name}: {names}. Concurrent pre-push runs exhaust the Windows commit limit; "
-        "run `python -m py_ci_shared.wrap_prepush_hooks <checkout> --write`."
-    )
+    if names:
+        raise AssertionError(
+            f"heavy pre-push hooks outside the host gate lock in {config_path.name}: {names}. Concurrent pre-push runs exhaust the Windows commit limit; "
+            "run `python -m py_ci_shared.wrap_prepush_hooks <checkout> --write`."
+        )
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

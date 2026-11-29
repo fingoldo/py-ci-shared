@@ -11,7 +11,7 @@ Usage::
 
     python -m py_ci_shared.sync_and_push [--branch NAME] [--max-attempts N] [--log-dir DIR]
 
-The branch defaults to the checked-out one. The log of each attempt goes to ``<log-dir>/sync_and_push_<attempt>_*.log``.
+The branch defaults to the checked-out one. The log of each attempt goes to ``<log-dir>/sync_and_push_<attempt>_*.log``; without ``--log-dir`` that is a fresh directory the run prints with its findings.
 """
 
 from __future__ import annotations
@@ -187,7 +187,7 @@ def sync_and_push(repo: Path, branch: Optional[str] = None, max_attempts: int = 
     if name is None:
         _say("detached HEAD: pass --branch")
         return EXIT_NO_REMOTE
-    directory = logdir or Path(tempfile.gettempdir())
+    directory = logdir or Path(tempfile.mkdtemp(prefix="sync_and_push_"))
     directory.mkdir(parents=True, exist_ok=True)
     for attempt in range(1, max_attempts + 1):
         result = _attempt(repo, name, directory, attempt)
@@ -202,7 +202,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="py_ci_shared.sync_and_push", description=__doc__.split("\n\n")[0] if __doc__ else None)
     parser.add_argument("--branch", default=None, help="the branch to sync and push (default: the checked-out one)")
     parser.add_argument("--max-attempts", type=int, default=6, help="fetch, merge and push this many times at most (default 6)")
-    parser.add_argument("--log-dir", type=Path, default=None, help="where the per-attempt logs go (default: the temp directory)")
+    parser.add_argument("--log-dir", type=Path, default=None, help="where the per-attempt logs go (default: a fresh private directory)")
     args = parser.parse_args(argv)
     try:
         top = Path(git_text(run_git(None, "rev-parse", "--show-toplevel", env=_ENV, check=True).stdout).strip())
