@@ -295,7 +295,12 @@ if cfg["forbid_open_tokens"]:
     builtins.open = _guarded_open
 
 failed, unimportable = [], []
+_reset = tuple(cfg.get("reset_prefixes", ()))
 for target in cfg["targets"]:
+    if _reset:
+        # Batch mode: the next target starts as if in a fresh interpreter as far as the modules under test go.
+        for _name in [m for m in sys.modules if any(m == p or m.startswith(p + ".") for p in _reset)]:
+            del sys.modules[_name]
     try:
         __import__(target)
     except ImportError as e:
@@ -359,6 +364,8 @@ def probe_import_side_effects(
     allowed_env_keys: Iterable[str] = (),
     forbid_open_tokens: Iterable[str] = (),
     isolate: bool = False,
+    isolate_batch: int = 1,
+    reset_prefixes: Iterable[str] = (),
     timeout: float = 600,
     python: str | None = None,
     cwd: Path | None = None,
@@ -368,6 +375,12 @@ def probe_import_side_effects(
 
     ``isolate=True`` gives each target its own interpreter, so one module's imports cannot hide another's side
     effect behind a cached import; the processes run on a thread pool, since each one waits without the GIL.
+
+    ``isolate_batch=N`` (N > 1, with ``isolate=True``) is the opt-in cheaper form: one interpreter probes N targets in turn, and
+    before each target the modules named by *reset_prefixes* (default: the top-level package of every target in the batch) are
+    dropped from ``sys.modules``, so the first-party code is imported afresh for each target while the interpreter start-up and
+    the third-party imports (numpy, pandas: not safe to unload) are paid once per batch. A third-party module's own side
+    effect is then seen on the first target that imports it only, which is why the default stays one interpreter per target.
     """
     names = list(targets)
     cfg = {
@@ -382,8 +395,18 @@ def probe_import_side_effects(
     if not isolate:
         result.merge(_run_probe(names, cfg, timeout, exe, cwd, run_env))
         return result
-    with ThreadPoolExecutor(max_workers=max(1, min(8, len(names)))) as pool:
-        for part in pool.map(lambda t: _run_probe([t], cfg, timeout, exe, cwd, run_env), names):
+    batch = max(1, int(isolate_batch))
+    groups = [names[i : i + batch] for i in range(0, len(names), batch)]
+    prefixes = list(reset_prefixes)
+
+    def run(group: list[str]) -> ProbeResult:
+        if batch == 1:
+            return _run_probe(group, cfg, timeout, exe, cwd, run_env)
+        reset = prefixes or sorted({t.split(".")[0] for t in group})
+        return _run_probe(group, {**cfg, "reset_prefixes": reset}, timeout, exe, cwd, run_env)
+
+    with ThreadPoolExecutor(max_workers=max(1, min(8, len(groups)))) as pool:
+        for part in pool.map(run, groups):
             result.merge(part)
     return result
 

@@ -134,3 +134,28 @@ def test_a_repo_with_no_test_files_or_targets_skips_with_a_reason(tmp_path):
         assert_no_new_import_time_env_mutations(tmp_path)
     with pytest.raises(pytest.skip.Exception, match="import target"):
         assert_imports_have_no_side_effects([])
+
+
+def test_batched_isolation_reports_what_one_interpreter_per_module_reports_with_fewer_interpreters(tmp_path, monkeypatch):
+    """`isolate_batch=N` probes N targets in one interpreter and drops the first-party modules between them, so a module's side effect is not hidden by a sibling's earlier import."""
+    from py_ci_shared import import_side_effects as module
+
+    pkg = tmp_path / "bp"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "shared.py").write_text("import socket\nsocket.socket()\n", encoding="utf-8")  # imported by both: only a fresh import sees it twice
+    (pkg / "a.py").write_text("from bp import shared\n", encoding="utf-8")
+    (pkg / "b.py").write_text("from bp import shared\n", encoding="utf-8")
+    (pkg / "clean.py").write_text("X = 1\n", encoding="utf-8")
+    env = {**os.environ, "PYTHONPATH": str(tmp_path)}
+    targets = ["bp.a", "bp.b", "bp.clean"]
+    runs: list[list[str]] = []
+    real = module._run_probe
+    monkeypatch.setattr(module, "_run_probe", lambda targets, *a, **k: runs.append(list(targets)) or real(targets, *a, **k))
+    one_each = probe_import_side_effects(targets, isolate=True, env=env)
+    assert len(runs) == 3
+    runs.clear()
+    batched = probe_import_side_effects(targets, isolate=True, isolate_batch=3, env=env)
+    assert runs == [targets]
+    assert sorted(batched.violations) == sorted(one_each.violations) and len(batched.violations) == 2
+    assert batched.failed == one_each.failed and batched.unimportable == one_each.unimportable

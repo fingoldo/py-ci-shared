@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.19)
 
+- `probe_import_side_effects` and `assert_imports_have_no_side_effects` take an opt-in `isolate_batch=N` (with `isolate=True`): one interpreter probes N targets in turn and drops the first-party modules (`reset_prefixes`, default the targets' top-level packages) between them, so the interpreter start-up and the third-party imports are paid once per batch instead of once per module; the default stays one interpreter per target. Nothing to do.
+
 - `reiterated_iterable_params` skips a file that spells none of `Iterable`, `Iterator`, `Generator` (every one-shot annotation does, under any alias or as a string), mlframe `src` 14.6 s to 2.5 s CPU, parse warm; identical findings. Nothing to do.
 
 - `module_state_test_reset` walks a file's functions only for the module-level containers no test mentions (a mentioned container cannot be a finding), mlframe `src` 17.6 s to 6.4 s CPU, parse warm; the same 24 findings. Nothing to do.
