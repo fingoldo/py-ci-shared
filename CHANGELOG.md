@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.19)
 
+- `_core.scopes` collects a scope's own nodes without a `child_nodes` call and list per node, and `vacuous_loop_assertions`, `unresolved_imports` and `ci_install_covers_entry_imports` resolve paths through `resolve_cached` (the first resolved the repository root again for every file: 26.0 / 28.4 s to 20.1 / 19.1 s CPU over mlframe's `src`, the same 42 findings). Nothing to do.
+
 - `comment_repo_paths` does not tokenize a Python file that has no `#` (the tokenizer was 65-80% of the gate's run; such a file has no comment token and its tree already parsed). Same findings. Nothing to do.
 
 - `effect_assertion_parity.build_import_map` computes a module's own import edges (and parses its file) the first time a test reaches that module instead of for every module under each of its dotted names (autopsia 29.0 to 28.1 s, mlframe 106.9 to 88.1 s, glossum 19.8 to 15.6 s CPU, parse cold; the same map). Nothing to do.

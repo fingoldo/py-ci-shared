@@ -89,3 +89,33 @@ def test_scope_nodes_lookup_and_unknown_opener():
     other = ast.parse("def h():\n    pass\n").body[0]
     with pytest.raises(ValueError, match="not a scope of this tree"):
         scope_nodes(tree, other)
+
+
+def _reference_own_nodes(opener):
+    """The traversal before ``child_nodes`` was inlined: the oracle for node set and order."""
+    from py_ci_shared._core import scopes as module
+    from py_ci_shared._core.node_index import child_nodes
+
+    out = []
+    stack = list(opener.body) if isinstance(opener, ast.Module) else list(child_nodes(opener))
+    while stack:
+        node = stack.pop()
+        out.append(node)
+        if isinstance(node, module.SCOPE_TYPES):
+            continue
+        stack.extend(child_nodes(node))
+    return out
+
+
+def test_own_nodes_are_the_same_nodes_in_the_same_order_without_a_child_nodes_call_per_node(monkeypatch):
+    from py_ci_shared._core import scopes as module
+
+    tree = ast.parse(SRC + "\nasync def h(x):\n    async with x as y:\n        return [i for i in y if i]\nZ = lambda q: q + 1\n")
+    expected = {id(s.node): _reference_own_nodes(s.node or tree) for s in iter_scopes(tree)}
+    fresh = ast.parse(SRC + "\nasync def h(x):\n    async with x as y:\n        return [i for i in y if i]\nZ = lambda q: q + 1\n")
+    calls: "list[int]" = []
+    real = module.child_nodes
+    monkeypatch.setattr(module, "child_nodes", lambda node: calls.append(1) or real(node))
+    scopes = iter_scopes(fresh)
+    assert [type(n).__name__ for s in scopes for n in s.nodes] == [type(n).__name__ for key in expected for n in expected[key]]
+    assert len(calls) <= len(scopes)  # one per definition (its opener), not one per node

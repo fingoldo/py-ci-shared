@@ -419,3 +419,20 @@ def test_a_unittest_loop_with_a_floor_is_clean(tmp_path):
 """
     p = _module(tmp_path, "test_a.py", body)
     assert find_floorless_loops([p], tmp_path) == []
+
+
+def test_the_repository_root_is_resolved_once_not_once_per_file(tmp_path, monkeypatch):
+    """Path.resolve() is a few system calls on Windows: the root used to be resolved again for every parsed file."""
+    import pathlib
+
+    files = [_module(tmp_path, f"test_{i}.py", "def test_a():\n    assert True\n") for i in range(12)]
+    calls: "list[object]" = []
+    real = pathlib.Path.resolve
+
+    def counting(self, *args, **kwargs):
+        calls.append(self)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "resolve", counting)
+    assert find_floorless_loops(files, tmp_path) == []
+    assert len(calls) <= len(files) + 2

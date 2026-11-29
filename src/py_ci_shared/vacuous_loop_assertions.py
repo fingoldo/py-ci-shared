@@ -61,6 +61,7 @@ from pathlib import Path
 from typing import Union
 
 from ._core import child_nodes, load_json, nodes_of, relative_posix, scan_python
+from ._core.source import resolve_cached
 from ._core.node_index import walk as _fast_walk
 from ._core.scopes import iter_scopes
 
@@ -352,13 +353,14 @@ def find_floorless_loops(
 
 def _floorless_loops(files: Iterable[Path], repo_root: Path, *, allow_unparsed: bool = False) -> "tuple[list[FloorlessLoop], int]":
     """``(loops, parsed file count)`` for :func:`find_floorless_loops`."""
-    scan = scan_python([Path(p).resolve() for p in files], min_files=0, root=Path(repo_root).resolve())
+    root = resolve_cached(repo_root)
+    scan = scan_python([resolve_cached(p) for p in files], min_files=0, root=root)
     if scan.unparsed and not allow_unparsed:
         scan.check_unparsed()
     out: list[FloorlessLoop] = []
     for parsed in scan:
         tree = parsed.tree
-        rel = relative_posix(parsed.path, Path(repo_root).resolve())
+        rel = relative_posix(parsed.path, root)
         per_file: list[tuple[str, int]] = []
         own_of = {id(scope.node): scope.nodes for scope in iter_scopes(tree) if scope.node is not None}  # the shared per-tree index, not a walk per function
         for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):

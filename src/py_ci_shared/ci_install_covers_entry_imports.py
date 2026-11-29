@@ -50,6 +50,7 @@ from typing import Any, Optional, Union
 from ._ci_install_parts import Provided, Repo, add_project, add_target, dependency_group, norm
 from ._core.corpus import iter_files_pruned
 from ._core import Baseline, EmptyScanError, Finding, SourceError, UnparsedFilesError, parse_source
+from ._core.source import resolve_cached
 from ._import_graph import (
     MORE_ALIASES,
     Declared,
@@ -334,7 +335,7 @@ class _Run:
     sources: dict[Path, list[ModuleImport]] = field(default_factory=dict)
 
     def imports_of(self, path: Path) -> list[ModuleImport]:
-        key = path.resolve()
+        key = resolve_cached(path)
         if key not in self.sources:
             try:
                 source, tree = parse_source(key)

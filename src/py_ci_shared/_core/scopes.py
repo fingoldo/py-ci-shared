@@ -18,7 +18,7 @@ import ast
 from collections.abc import Iterable, Iterator
 from typing import NamedTuple, Optional, Union
 
-from .node_index import child_nodes, tree_memo
+from .node_index import _FIELDS, child_nodes, tree_memo
 
 __all__ = ["SCOPE_TYPES", "Scope", "iter_scopes", "qualified_functions", "scope_nodes"]
 
@@ -43,12 +43,19 @@ def _own_nodes(opener: _Opener) -> "list[ast.AST]":
     """Nodes that execute in *opener*'s own body; nested function, class and lambda bodies are other scopes (the definition node is kept)."""
     out: "list[ast.AST]" = []
     stack: "list[ast.AST]" = list(opener.body) if isinstance(opener, ast.Module) else list(child_nodes(opener))
+    fields_of, ast_node, scope_types = _FIELDS, ast.AST, SCOPE_TYPES
     while stack:
         node = stack.pop()
         out.append(node)
-        if isinstance(node, SCOPE_TYPES):
+        if isinstance(node, scope_types):
             continue
-        stack.extend(child_nodes(node))
+        # ``child_nodes`` inlined: the same children in the same order, without a call and a list per node (every node of every tree passes here)
+        for name in fields_of.get(type(node)) or node._fields:
+            value = getattr(node, name, None)
+            if isinstance(value, ast_node):
+                stack.append(value)
+            elif isinstance(value, list):
+                stack.extend([item for item in value if isinstance(item, ast_node)])
     return out
 
 

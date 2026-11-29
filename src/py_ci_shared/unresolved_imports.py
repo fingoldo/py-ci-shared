@@ -29,6 +29,7 @@ from typing import Optional, cast
 
 from ._core import DEFAULT_EXCLUDE, SourceError, child_nodes, iter_files, nodes_of, parse_source, tree_memo
 from ._core.node_index import walk as _fast_walk
+from ._core.source import resolve_cached
 
 __all__ = [
     "ModuleIndex",
@@ -218,7 +219,7 @@ class ModuleIndex:
         resolved: Optional[Path] = None
         for base in self._resolved_roots:
             if resolved is None:
-                resolved = path.resolve()  # the file is resolved on first use, so a run with no roots makes no call
+                resolved = resolve_cached(path)  # the file is resolved on first use, so a run with no roots makes no call
             try:
                 rel = resolved.relative_to(base)
             except ValueError:
@@ -411,7 +412,7 @@ def _unresolved(scan_roots: Sequence[Path], index: ModuleIndex, prefixes: "tuple
             except SourceError as exc:
                 if allow_unparsed:
                     continue
-                seen_unparsed.add(str(path.resolve()))
+                seen_unparsed.add(str(resolve_cached(path)))
                 problems.append(f"{path.as_posix()}:{(exc.line if exc.line is not None else 1)}: {exc.kind}: {exc.message}")
                 continue
             parsed_count += 1
@@ -423,7 +424,7 @@ def _unresolved(scan_roots: Sequence[Path], index: ModuleIndex, prefixes: "tuple
                     if problem:
                         problems.append(problem)
     for path, detail in index.unparsed:
-        if not allow_unparsed and str(path.resolve()) not in seen_unparsed:
+        if not allow_unparsed and str(resolve_cached(path)) not in seen_unparsed:
             problems.append(f"{path.as_posix()}:{detail}")
     return problems, parsed_count
 

@@ -346,3 +346,21 @@ def test_a_second_index_does_not_inherit_the_first_indexs_submodules(tmp_path):
     (tmp_path / "pkg" / "sub.py").unlink()
 
     assert [line for line in _scan(tmp_path) if "'sub'" in line]
+
+
+def test_a_file_is_resolved_once_per_process_not_once_per_scan(tmp_path, monkeypatch):
+    """ModuleIndex._dotted resolves each file it names; the second scan of the same tree answers from the memo."""
+    import pathlib
+
+    root = _pkg(tmp_path, "pkg", {"__init__.py": "", "a.py": "X = 1\n", "b.py": "from pkg.a import X\n", "c.py": "from pkg import b\n"})
+    assert _scan(root) == []
+    calls: "list[object]" = []
+    real = pathlib.Path.resolve
+
+    def counting(self, *args, **kwargs):
+        calls.append(self)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "resolve", counting)
+    assert _scan(root) == []
+    assert len(calls) <= 3  # the roots of the new ModuleIndex; no file is resolved again
