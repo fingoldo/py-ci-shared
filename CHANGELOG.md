@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.19)
 
+- `ordinal_rank_scatter` skips a file that never spells `argsort`, `lexsort` or `argpartition` (every finding scatters through one) instead of cutting a source segment for every function of it (mlframe `src` / `tests`: 23.6 / 24.0 s to 6.7 / 2.4 s CPU, parse warm; identical findings on mlframe, autopsia and glossum, src and tests). Nothing to do.
+
 - `meta_test_utils` lists the repository once for both the filename set and the symbol scan (`unbacked_audit_dispositions` walked it twice). Same sets. Nothing to do.
 
 - `code_audit` scanners no longer open the extensionless files of a `.hypothesis` directory for a Python shebang (3,277 of autopsia's 3,356 extensionless files, once per scanner): the file walk of one scanner takes 0.34 / 0.38 s instead of 0.83 / 1.58 s CPU over autopsia, the same 3,466 files. Nothing to do.

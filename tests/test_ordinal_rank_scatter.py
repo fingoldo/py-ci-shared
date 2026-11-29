@@ -79,3 +79,18 @@ def test_an_unparsable_file_fails_by_name_unless_allowed(tmp_path):
 def test_an_empty_corpus_fails_the_floor(tmp_path):
     with pytest.raises(EmptyScanError):
         find_ordinal_rank_scatter(tmp_path, use_git=False)
+
+
+def test_a_file_that_spells_no_order_call_is_not_walked(tmp_path, monkeypatch):
+    """Every finding scatters through argsort, lexsort or argpartition; the walk of every function of every other file is skipped."""
+    from py_ci_shared import ordinal_rank_scatter as module
+
+    root = _corpus(
+        tmp_path,
+        {"plain.py": b"def f(x):\n    ranks = [0] * len(x)\n    ranks[0] = list(range(3))\n    return ranks\n", "bad.py": VIOLATION.encode(), "lexed.py": b"import numpy as np\n\n\ndef g(x):\n    o = np.lexsort(x)\n    return o\n"},
+    )
+    walked: list[str] = []
+    real = module._findings_in
+    monkeypatch.setattr(module, "_findings_in", lambda tree, rel, source, lines: walked.append(rel) or real(tree, rel, source, lines))
+    assert [f.path for f in find_ordinal_rank_scatter(root)] == ["bad.py"]
+    assert sorted(walked) == ["bad.py", "lexed.py"]

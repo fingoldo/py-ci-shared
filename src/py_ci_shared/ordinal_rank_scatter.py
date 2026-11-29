@@ -119,6 +119,8 @@ def find_ordinal_rank_scatter(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: list[Finding] = []
     for parsed in scan:
+        if not any(word in parsed.source for word in _ORDER_CALLS):
+            continue  # a finding scatters through an order call (`_is_order_call`): a file that never spells one has none
         out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source, parsed.source.splitlines()))
     return sorted(out, key=lambda f: (f.path, f.line))
 
