@@ -936,3 +936,23 @@ def test_an_unparsable_test_the_import_map_dropped_is_still_reported(tmp_path):
     assert list(find_unasserted_effects(tmp_path, import_map)) == ["tests/test_broken.py::<unparsable>"]
     with pytest.raises(pytest.fail.Exception, match=r"test_broken\.py could not be parsed"):
         assert_effects_are_asserted(tmp_path, import_map)
+
+
+def test_build_import_map_reads_a_source_module_only_when_a_test_reaches_it(tmp_path: Path, monkeypatch):
+    """The own edges of a module (one level of transitivity) are needed only for the modules a test imports: the unreached ones are not read at all."""
+    from py_ci_shared import effect_assertion_parity as eap
+
+    pkg = tmp_path / "src" / "pkg"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "a.py").write_text("from pkg import b\n", encoding="utf-8")
+    (pkg / "b.py").write_text("X = 1\n", encoding="utf-8")
+    (pkg / "c.py").write_text("from pkg import a\n", encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_a.py").write_text("from pkg import a\n", encoding="utf-8")
+    read: "list[str]" = []
+    real = eap._import_records
+    monkeypatch.setattr(eap, "_import_records", lambda path: read.append(path.name) or real(path))
+    got = eap.build_import_map(tmp_path)
+    assert got == {"src/pkg/__init__.py": ["tests/test_a.py"], "src/pkg/a.py": ["tests/test_a.py"], "src/pkg/b.py": ["tests/test_a.py"]}
+    assert "c.py" not in read and "b.py" not in read

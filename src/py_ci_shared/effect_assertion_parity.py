@@ -711,12 +711,20 @@ def build_import_map(repo_root: Path, *, package_name: str = "", src_dir: str = 
     def package_of(name: str, path: Path) -> str:
         return name if path.stem == "__init__" else name.rpartition(".")[0]
 
-    own_edges = {name: {i for i in _names_from_records(records_of(path), package_of(name, path)) if i in by_module} for name, path in by_module.items()}
+    own_edges: dict[str, set[str]] = {}
+
+    def own_edges_of(name: str) -> set[str]:
+        """The modules *name* imports, computed (and its file parsed) the first time a test reaches it, not for every module of the tree."""
+        found = own_edges.get(name)
+        if found is None:
+            path = by_module[name]
+            found = own_edges[name] = {i for i in _names_from_records(records_of(path), package_of(name, path)) if i in by_module}
+        return found
 
     hits: dict[str, set[str]] = {}
     for test in tests:
         reached = {i for i in _names_from_records(records_of(test)) if i in by_module}
-        reached |= {n for m in list(reached) for n in own_edges.get(m, set())}
+        reached |= {n for m in list(reached) for n in own_edges_of(m)}
         for name in reached:
             hits.setdefault(by_module[name].relative_to(repo_root).as_posix(), set()).add(test.relative_to(repo_root).as_posix())
     return {source: sorted(found) for source, found in sorted(hits.items())}
