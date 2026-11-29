@@ -1,4 +1,5 @@
 """Scanner tests for claimed_invariants, split verbatim out of the former tests/test_code_audit.py."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -17,15 +18,23 @@ def test_unenforced_docstring_invariant_flags_an_unnamed_claim(tmp_path: Path):
     tests_dir = tmp_path / "t"
     src.mkdir()
     tests_dir.mkdir()
-    _write(src, "mod.py", '''
+    _write(
+        src,
+        "mod.py",
+        '''
 def decompose(x):
     """Never decompose a posterior produced by a different model."""
     return x
-''')
-    _write(tests_dir, "test_other.py", """
+''',
+    )
+    _write(
+        tests_dir,
+        "test_other.py",
+        """
 def test_something():
     assert True
-""")
+""",
+    )
     findings = scan_unenforced_docstring_invariants(src, test_roots=(tests_dir,))
     assert len(findings) == 1 and "decompose" in findings[0].detail, findings
 
@@ -35,18 +44,26 @@ def test_unenforced_docstring_invariant_accepts_a_named_symbol(tmp_path: Path):
     tests_dir = tmp_path / "t"
     src.mkdir()
     tests_dir.mkdir()
-    _write(src, "mod.py", '''
+    _write(
+        src,
+        "mod.py",
+        '''
 def decompose(x):
     """Never decompose a posterior produced by a different model."""
     return x
-''')
-    _write(tests_dir, "test_mod.py", """
+''',
+    )
+    _write(
+        tests_dir,
+        "test_mod.py",
+        """
 from mod import decompose
 
 
 def test_decompose_refuses_a_foreign_model():
     assert decompose(1) == 1
-""")
+""",
+    )
     assert scan_unenforced_docstring_invariants(src, test_roots=(tests_dir,)) == []
 
 
@@ -58,7 +75,10 @@ def test_unenforced_docstring_invariant_accepts_a_private_helper_via_its_public_
     tests_dir = tmp_path / "t"
     src.mkdir()
     tests_dir.mkdir()
-    _write(src, "mod.py", '''
+    _write(
+        src,
+        "mod.py",
+        '''
 def _match_index(name):
     """EXACT name match only - never fuzzy/substring, an ambiguous name is refused rather than guessed."""
     return name
@@ -66,14 +86,19 @@ def _match_index(name):
 
 def build(name):
     return _match_index(name)
-''')
-    _write(tests_dir, "test_mod.py", """
+''',
+    )
+    _write(
+        tests_dir,
+        "test_mod.py",
+        """
 from mod import build
 
 
 def test_build_refuses_an_ambiguous_name():
     assert build("x") == "x"
-""")
+""",
+    )
     assert scan_unenforced_docstring_invariants(src, test_roots=(tests_dir,)) == []
 
 
@@ -85,7 +110,10 @@ def test_unenforced_docstring_invariant_does_not_chase_two_hops(tmp_path: Path):
     tests_dir = tmp_path / "t"
     src.mkdir()
     tests_dir.mkdir()
-    _write(src, "mod.py", '''
+    _write(
+        src,
+        "mod.py",
+        '''
 def _match_index(name):
     """EXACT name match only - never fuzzy/substring."""
     return name
@@ -97,13 +125,43 @@ def _build_one(name):
 
 def build_all(names):
     return [_build_one(n) for n in names]
-''')
-    _write(tests_dir, "test_mod.py", """
+''',
+    )
+    _write(
+        tests_dir,
+        "test_mod.py",
+        """
 from mod import build_all
 
 
 def test_build_all_refuses_an_ambiguous_name():
     assert build_all(["x"]) == ["x"]
-""")
+""",
+    )
     findings = scan_unenforced_docstring_invariants(src, test_roots=(tests_dir,))
     assert len(findings) == 1 and "_match_index" in findings[0].detail, findings
+
+
+def test_a_name_is_looked_up_in_the_test_corpus_once_however_many_symbols_carry_it(tmp_path: Path, monkeypatch):
+    """``name in corpus`` scans megabytes of tests; ``run`` and ``main`` are claimed by hundreds of symbols (34 percent of the gate's time on autopsia)."""
+    from py_ci_shared.code_audit import claimed_invariants as module
+
+    src = tmp_path / "src"
+    tests_dir = tmp_path / "t"
+    src.mkdir()
+    tests_dir.mkdir()
+    doc = '"""Never mutate the input."""'
+    for index in range(4):
+        _write(src, f"mod{index}.py", f"\ndef run(x):\n    {doc}\n    return x\n")
+    _write(tests_dir, "test_other.py", "def test_x():\n    assert True\n")
+    asked: list[str] = []
+
+    class Corpus(str):
+        def __contains__(self, item):
+            asked.append(item)
+            return str.__contains__(self, item)
+
+    monkeypatch.setattr(module, "_test_corpus", lambda roots, exclude: Corpus("def test_x(): pass"))
+    found = scan_unenforced_docstring_invariants(src, test_roots=(tests_dir,))
+    assert len(found) == 4
+    assert asked == ["run"]

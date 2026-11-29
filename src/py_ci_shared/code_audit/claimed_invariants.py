@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 import re
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Optional, Union
 
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
@@ -58,7 +58,27 @@ def _test_corpus(test_roots: tuple[Path, ...], exclude_dirs: frozenset[str]) -> 
     return "".join(parts)
 
 
-def _is_unenforced_claim(name: str, doc: str, callers_of: Callable[[], dict[str, set[str]]], test_corpus: str) -> bool:
+class _CorpusIndex:
+    """``name in corpus`` for the test corpus, answered from the corpus's words first and remembered per name.
+
+    The corpus is megabytes of text and the gate asks about thousands of distinct names (1,625 on autopsia, 10 s of the scan, 6 ms each): a name that is a whole word of the corpus is in it,
+    which a set lookup settles; only a name that is no word (a fragment of a longer identifier, or absent) pays the substring search, once."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self._words: Optional[frozenset[str]] = None
+        self._memo: dict[str, bool] = {}
+
+    def __contains__(self, name: str) -> bool:
+        hit = self._memo.get(name)
+        if hit is None:
+            if self._words is None:
+                self._words = frozenset(re.findall(r"\w+", self.text))
+            hit = self._memo[name] = name in self._words or name in self.text
+        return hit
+
+
+def _is_unenforced_claim(name: str, doc: str, callers_of: Callable[[], dict[str, set[str]]], test_corpus: Union[str, _CorpusIndex]) -> bool:
     """True when ``doc`` states an absolute claim and neither ``name`` nor a one-hop caller appears in tests.
 
     ``callers_of`` is asked only for a symbol that makes a claim and is not named in the tests: most modules have none, and building the call map walks
@@ -105,7 +125,7 @@ def scan_unenforced_docstring_invariants(
     if not test_roots:
         return []
 
-    test_corpus = _test_corpus(test_roots, exclude_dirs)
+    test_corpus = _CorpusIndex(_test_corpus(test_roots, exclude_dirs))
 
     findings: list[Finding] = []
     for py in _iter_py_files(root, exclude_dirs):

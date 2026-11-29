@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.18)
 
+- `code_audit.claimed_invariants` answers "is this name in the test corpus" from the corpus's words first (one set lookup) and falls back to the substring search once per name that is no whole word, instead of scanning megabytes of tests for each of 1,625 distinct names (17.6 s to 10.5 s CPU over autopsia's `autopsia` and `bench`, parse warm, 13 identical findings). Nothing to do.
+
 - `hardcoded_seed_in_library` finds its scopes through a new `_core.node_index.block_children` (the statements of a node's `body`/`orelse`/`finalbody`/`handlers`/`cases`) instead of visiting every expression node (20.3 s to 15.4 s CPU over mlframe's `src`, parse warm), `function_complexity` uses it too, and `ImportAliases` reads children through `child_nodes` instead of `ast.iter_child_nodes`. Same findings. Nothing to do.
 
 - `function_complexity` finds the def lines of a file by visiting statement blocks only (9.9 s to 1.3 s CPU over mlframe's `src`), and `_core.scopes` reads children through `node_index.child_nodes` instead of `ast.iter_child_nodes` (the complexity measurement 12.7 s to 10.8 s); the complexities and keys are identical. Nothing to do.
