@@ -174,6 +174,9 @@ def find_clock_day_boundary(
     scan = scan_python(tests_root, exclude=DEFAULT_EXCLUDE | frozenset(exclude_parts), use_git=use_git)
     findings: list[Finding] = []
     for f in scan:
+        lowered = f.source.lower()
+        if not any(word in lowered for word in _DAY_WORDS):
+            continue  # a test is judged only when its name, identifiers or strings spell a day word (`_speaks_of_days`): a file without one has no finding
         aliases = ImportAliases.from_tree(f.tree)
         lines = f.source.splitlines()
         for fn in (n for n in _fast_walk(f.tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):

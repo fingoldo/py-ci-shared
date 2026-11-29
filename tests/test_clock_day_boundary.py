@@ -130,3 +130,17 @@ def test_bom_unparsable_empty_and_the_ratchet(tmp_path):
     (tmp_path / "e").mkdir()
     with pytest.raises(pytest.fail.Exception, match="parsed"):
         assert_no_clock_day_boundary(tmp_path / "e", use_git=False)
+
+
+def test_a_file_without_a_day_word_is_not_walked(tmp_path, monkeypatch):
+    """A test is judged only when it speaks of days; a file spelling no day word anywhere is skipped before its functions are walked."""
+    from py_ci_shared import clock_day_boundary as module
+
+    (tmp_path / "test_plain.py").write_text("import time\n\n\ndef test_a(client):\n    assert client.accepts(1, now=time.time() + 3600)\n", encoding="utf-8")
+    (tmp_path / "test_incident.py").write_text(textwrap.dedent(_INCIDENT), encoding="utf-8")
+    seen: list[str] = []
+    real = module._fn_findings
+    monkeypatch.setattr(module, "_fn_findings", lambda rel, *a: seen.append(rel) or real(rel, *a))
+    findings, _ = find_clock_day_boundary(tmp_path, use_git=False)
+    assert [f.path for f in findings] == ["test_incident.py"]
+    assert set(seen) == {"test_incident.py"}
