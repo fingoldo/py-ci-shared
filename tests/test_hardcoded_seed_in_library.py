@@ -225,3 +225,27 @@ def test_forwarding_the_callers_seed_to_new_spellings_is_clean(tmp_path):
 def test_folded_numpy_string_and_widened_seed_names_are_reported(tmp_path, param, call):
     src = f"import random\nimport numpy as np\n\n\ndef fit(X, {param}=None):\n    return {call}\n"
     assert len(_found(tmp_path, src)) == 1, _found(tmp_path, src)
+
+
+def test_scopes_are_found_through_statement_blocks_without_visiting_expressions(tmp_path, monkeypatch):
+    """The scope walk visited every expression node of every file that spells ``seed`` (20.3 s to 15.4 s CPU on mlframe's src after this); a def only sits in a statement block."""
+    from py_ci_shared import hardcoded_seed_in_library as gate
+    from py_ci_shared._core import clear_parse_cache
+
+    src = (
+        "import numpy as np\n\n\nclass K:\n    def run(self, seed=None):\n        try:\n            if seed is None:\n                pass\n        finally:\n"
+        "            def inner():\n                return np.random.default_rng(42)\n            return inner\n"
+    )
+    (tmp_path / "m.py").write_text(src, encoding="utf-8")
+    clear_parse_cache()
+    visited: list[str] = []
+    real = gate.block_children
+
+    def counting(node):
+        visited.append(type(node).__name__)
+        return real(node)
+
+    monkeypatch.setattr(gate, "block_children", counting)
+    found = gate.find_hardcoded_seed_in_library(tmp_path)
+    assert [f.line for f in found] == [11]
+    assert not set(visited) & {"Call", "Name", "Attribute", "Constant", "Compare"}

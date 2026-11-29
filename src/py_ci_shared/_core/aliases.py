@@ -17,6 +17,8 @@ import ast
 from pathlib import Path
 from typing import Optional
 
+from .node_index import child_nodes
+
 
 def resolve_relative(module: Optional[str], level: int, package: Optional[str]) -> Optional[str]:
     """Absolute module for ``from <'.' * level><module> import ...`` inside *package*; ``None`` if it cannot resolve.
@@ -172,7 +174,7 @@ class ImportAliases:
             stack: "list[ast.AST]" = [self._scoped_tree]
             while stack:
                 cur = stack.pop()
-                for child in ast.iter_child_nodes(cur):
+                for child in child_nodes(cur):
                     parents[id(child)] = cur
                     stack.append(child)
             self._parents = parents
@@ -230,7 +232,7 @@ class ImportAliases:
                 for target, value in _bound_targets(n):
                     for name, bound in _target_names(target, value):
                         others.setdefault(name, []).append(bound)
-            stack.extend(reversed(list(ast.iter_child_nodes(n))))
+            stack.extend(reversed(child_nodes(n)))
         return imports, others
 
     def _bindings_of(self, scope: ast.AST) -> "dict[str, Optional[str]]":

@@ -28,15 +28,13 @@ from typing import Any, Optional
 from . import complexity_ratchet
 from ._core.outcome import refresh_hint, refreshed_skip
 from ._core import ScanResult, dump_json, refresh_requested, scan_python
+from ._core.node_index import block_children
 from ._core.baseline import write_ratchet
 from ._core.errors import BaselineError
 
 __all__ = ["REFRESH_FLAG", "assert_complexity_does_not_grow", "complexity_problems", "function_complexities", "write_complexity_baseline"]
 
 REFRESH_FLAG = "--refresh-function-complexity-baseline"
-
-
-_BLOCK_FIELDS = ("body", "orelse", "finalbody", "handlers", "cases")
 
 
 def _def_lines(tree: ast.AST, rel: str) -> dict[int, str]:
@@ -48,16 +46,15 @@ def _def_lines(tree: ast.AST, rel: str) -> dict[int, str]:
     stack: list[tuple[ast.AST, str]] = [(tree, "")]
     while stack:
         node, prefix = stack.pop()
-        for field in _BLOCK_FIELDS:
-            for child in reversed(getattr(node, field, None) or ()):
-                if isinstance(child, ast.ClassDef):
-                    stack.append((child, f"{prefix}{child.name}."))
-                elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    qual = f"{prefix}{child.name}"
-                    out[child.lineno] = f"{rel}::{qual}"
-                    stack.append((child, f"{qual}.<locals>."))
-                elif isinstance(child, ast.AST):
-                    stack.append((child, prefix))
+        for child in reversed(block_children(node)):
+            if isinstance(child, ast.ClassDef):
+                stack.append((child, f"{prefix}{child.name}."))
+            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                qual = f"{prefix}{child.name}"
+                out[child.lineno] = f"{rel}::{qual}"
+                stack.append((child, f"{qual}.<locals>."))
+            else:
+                stack.append((child, prefix))
     return out
 
 

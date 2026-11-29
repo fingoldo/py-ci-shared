@@ -114,6 +114,23 @@ def child_nodes(node: ast.AST) -> "list[ast.AST]":
     return out
 
 
+_BLOCK_FIELDS = frozenset({"body", "orelse", "finalbody", "handlers", "cases"})
+
+
+def block_children(node: ast.AST) -> "list[ast.AST]":
+    """The nodes held in *node*'s statement blocks (``body``, ``orelse``, ``finalbody``, ``handlers``, ``cases``), in field order.
+
+    A ``def`` or ``class`` can only sit in a statement block, so a gate that looks for scopes visits these and never an expression: on a typical module that is a tenth of the nodes.
+    A ``Lambda`` or ``IfExp`` ``body`` is one expression, not a block, and is not returned."""
+    out: "list[ast.AST]" = []
+    for name in _FIELDS.get(type(node)) or node._fields:
+        if name in _BLOCK_FIELDS:
+            value = getattr(node, name, None)
+            if isinstance(value, list):
+                out.extend([item for item in value if isinstance(item, ast.AST)])
+    return out
+
+
 def parent_map(tree: ast.Module) -> "dict[int, Optional[ast.AST]]":
     """``{id(node): its parent node}`` for every node below *tree*, built once per tree and shared (do not mutate).
 

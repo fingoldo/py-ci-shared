@@ -107,3 +107,16 @@ def test_the_root_node_is_still_returned_in_walk_order():
     assert nodes_of(tree, ast.Module) == [tree]
     assert nodes_of(tree, ast.AST) == list(ast.walk(tree))
     assert nodes_of(tree, ast.Module, ast.Import) == _walk_filtered(tree, ast.Module, ast.Import)
+
+
+def test_block_children_are_the_statements_of_each_block_in_field_order():
+    import ast
+
+    from py_ci_shared._core.node_index import block_children
+
+    tree = ast.parse("try:\n    a = 1\nexcept E:\n    b = 2\nelse:\n    c = 3\nfinally:\n    d = 4\n")
+    node = tree.body[0]
+    kinds = [(type(child).__name__, getattr(child, "lineno", 0)) for child in block_children(node)]
+    assert kinds == [("Assign", 2), ("ExceptHandler", 3), ("Assign", 6), ("Assign", 8)]
+    assert block_children(ast.parse("x = (lambda: 1) if y else 2").body[0]) == []
+    assert [type(c).__name__ for c in block_children(ast.parse("match x:\n    case 1:\n        pass\n").body[0])] == ["match_case"]

@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, child_nodes, nodes_of, scan_python
-from ._core.node_index import postorder_fold
+from ._core.node_index import block_children, postorder_fold
 
 __all__ = ["DEFAULT_EXCLUDE_FRAGMENTS", "RULE", "assert_hardcoded_seed_in_library", "find_hardcoded_seed_in_library"]
 
@@ -341,7 +341,7 @@ def _visit_seed_scopes(
     """Walk classes and functions below *node*, checking each function that has (or inherits) a seed parameter."""
     out: list[Finding] = []
     # An explicit stack in source order, not recursion: a deep expression in a generated module must not reach the recursion limit.
-    pending: list[tuple[ast.AST, str, frozenset[str]]] = [(child, prefix, inherited) for child in reversed(child_nodes(node))]
+    pending: list[tuple[ast.AST, str, frozenset[str]]] = [(child, prefix, inherited) for child in reversed(block_children(node))]
     while pending:
         child, child_prefix, child_inherited = pending.pop()
         if isinstance(child, ast.ClassDef):
@@ -354,7 +354,7 @@ def _visit_seed_scopes(
             inner_prefix, inner_inherited = f"{qualname}.<locals>.", params
         else:
             inner_prefix, inner_inherited = child_prefix, child_inherited
-        pending.extend((grandchild, inner_prefix, inner_inherited) for grandchild in reversed(child_nodes(child)))
+        pending.extend((grandchild, inner_prefix, inner_inherited) for grandchild in reversed(block_children(child)))
     return out
 
 
