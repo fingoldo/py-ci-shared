@@ -246,3 +246,52 @@ def test_the_candidate_prefilter_never_hides_a_hit(monkeypatch):
     without_filter = [list(m._hits(line, [], workflow=wf)) for line in corpus for wf in (False, True)]
     assert with_filter == without_filter
     assert any(with_filter), "the corpus must contain real hits, or the comparison proves nothing"
+
+
+_BS = chr(92)
+_CANDIDATE_TEXTS = (
+    "plain text with nothing in it\n",
+    f"path: C:{_BS}Users{_BS}bob{_BS}x\nother: d:/data/x\nnext: http://example.org\n",
+    "db = postgresql://user:" + "pw" + "@host/db\n",
+    "cache = ~/.CACHE/Huggingface\nroot = /HOME/alice/\n",
+    "x = /Users/carol/proj\nstanza_RESOURCES\n",
+    f"caf\u00e9 \u0431\u0443\u043a\u0432\u044b z:{_BS}data\n\u00fcber://x\n",
+    "line one\r\nZ:/two\r\nthree\r\n",
+    "a\u017fb /u\u017fers/dave/x\n",
+    "\u0130stanbul .cache/torch\n",
+    ": / :\n",
+)
+
+
+@pytest.mark.parametrize("text", _CANDIDATE_TEXTS)
+def test_the_candidate_search_finds_every_line_the_regular_expression_finds(text):
+    """The search that picks the lines to read may add a line, never drop one."""
+    from bisect import bisect_right
+
+    from py_ci_shared import machine_specific_paths as gate
+
+    lines = text.splitlines(keepends=True)
+    found = set(gate._candidate_line_numbers(text, lines))
+    starts = [sum(len(line) for line in lines[:i]) for i in range(len(lines))]
+    expected = {bisect_right(starts, m.start()) for m in gate._CANDIDATE.finditer(text)}
+    assert expected <= found
+
+
+def test_an_ascii_config_text_is_searched_without_the_slow_alternation(monkeypatch):
+    """The case-insensitive alternation took 17.6 s over autopsia's 176 MB of configuration (18,743 matches): the lines come from ``str.find`` instead."""
+    from py_ci_shared import machine_specific_paths as gate
+
+    class Banned:
+        def finditer(self, text):
+            raise AssertionError("the alternation was run over a plain ASCII text")
+
+    monkeypatch.setattr(gate, "_CANDIDATE", Banned())
+    text = f"alpha\nroot: D:{_BS}data\nbeta\n"
+    assert gate._candidate_line_numbers(text, text.splitlines(keepends=True)) == [2]
+
+
+def test_a_config_file_with_a_folded_letter_is_still_read_by_the_expression(tmp_path):
+    """``re.IGNORECASE`` matches the long s as ``s``: ``/u\u017fers/bob/`` is a home path to the gate, so it stays one."""
+    _write(tmp_path, "settings.yml", "home: /u\u017fers/bob/data\n")
+    found = find_machine_specific_paths(tmp_path, use_git=False)
+    assert [(f.path, f.rule) for f in found] == [("settings.yml", "user-home-path")]

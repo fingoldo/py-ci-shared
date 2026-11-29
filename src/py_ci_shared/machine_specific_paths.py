@@ -168,6 +168,32 @@ def _strip_config_comment(line: str) -> str:
     return line if cut == -1 else line[:cut]
 
 
+#: Characters ``re.IGNORECASE`` folds onto an ASCII letter (the Kelvin sign, the long s, the dotless and the dotted capital i), which a plain ``lower()`` does not: a text holding one is searched with the regular expression itself.
+_FOLDS_ONTO_ASCII = ("\u212a", "\u017f", "\u0131", "\u0130")
+#: Lowercase spellings that start a :data:`_CANDIDATE` match, each found with ``str.find``: a colon followed by a slash or a backslash covers a drive letter and ``://``.
+_CANDIDATE_NEEDLES = (":/", ":" + chr(92), "/home/", "/users/", ".cache", "stanza_resources")
+
+
+def _candidate_offsets(text: str) -> "list[int]":
+    """Offsets inside every :data:`_CANDIDATE` match of *text*, and possibly inside a few more (a colon that no letter precedes): the lines to read, never fewer.
+
+    The expression is the cost of this gate on a large corpus (17.6 s over the 176 MB of JSON, YAML and scripts of autopsia, 18,743 matches): a case-insensitive alternation is tried at every character. Six ``str.find`` loops over the
+    lower-cased text find the same places at memory speed. The lower-cased text is used only when it is as long as the original and no character folds onto an ASCII letter, so every offset is the original's.
+    """
+    if not text.isascii() and any(char in text for char in _FOLDS_ONTO_ASCII):
+        return [m.start() for m in _CANDIDATE.finditer(text)]
+    lowered = text.lower()
+    if len(lowered) != len(text):
+        return [m.start() for m in _CANDIDATE.finditer(text)]
+    offsets: list[int] = []
+    for needle in _CANDIDATE_NEEDLES:
+        at = lowered.find(needle)
+        while at != -1:
+            offsets.append(at)
+            at = lowered.find(needle, at + 1)
+    return offsets
+
+
 def _candidate_line_numbers(text: str, lines_with_ends: "list[str]") -> "list[int]":
     """1-based numbers of the lines of *text* (as ``splitlines`` cuts it) that hold a :data:`_CANDIDATE` match, in order.
 
@@ -178,7 +204,7 @@ def _candidate_line_numbers(text: str, lines_with_ends: "list[str]") -> "list[in
     for line in lines_with_ends:
         starts.append(at)
         at += len(line)
-    return sorted({bisect_right(starts, m.start()) for m in _CANDIDATE.finditer(text)})
+    return sorted({bisect_right(starts, offset) for offset in _candidate_offsets(text)})
 
 
 def _config_findings(tf: TextFile, allow: Sequence[re.Pattern[str]]) -> list[Finding]:

@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.18)
 
+- `machine_specific_paths` finds the lines of a configuration file that can hold a path with `str.find` over the lower-cased text instead of running its case-insensitive alternation at every character (17.6 s of 43 s over autopsia's 176 MB of JSON, YAML and scripts); a text that holds a character `re.IGNORECASE` folds onto an ASCII letter, or whose lower-cased form changes length, still uses the expression. Same findings. Nothing to do.
+
 - `drifted_duplicate_functions` renders the canonical body of a function only when another module-level function shares its name and parameters, instead of rendering every function of the tree first (the gate took 14.8 s on mlframe). Same groups, same similarities. Nothing to do.
 
 - The code-audit run no longer hashes, reads and parses its tree twice over. The result memo's key (`code_audit/_scan_cache.py`) walks the tree with `os.scandir` instead of `os.walk` plus a `Path` and a `stat` per file, reads each file through the shared bytes cache (so the parse that follows finds it in memory) and keeps the digests of settled files in `file-digests.json` beside the memo, so a fresh process hashes only files that changed (the signature of mlframe's tree and of this package took 13 s of a 25 s gate); the unparsable-file check parses with the collector paused, keeps no trees and runs in the parent while the worker pool scans; `_core.memory.total_memory_bytes` asks the OS once per process (the parse cache asked after every file, 6.5 s over 3,600 files). Same findings, same baselines. Nothing to do.
