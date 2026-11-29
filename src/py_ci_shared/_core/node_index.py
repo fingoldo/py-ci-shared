@@ -131,6 +131,22 @@ def block_children(node: ast.AST) -> "list[ast.AST]":
     return out
 
 
+def import_statements(tree: ast.AST) -> "list[Union[ast.Import, ast.ImportFrom]]":
+    """Every ``import`` / ``from ... import`` statement of *tree*, found by walking statement blocks only (about a tenth of the nodes), in source order.
+
+    A module that only needs its imports (an import graph, an alias table) no longer builds the whole per-type node index for them; the statements are
+    the same ones ``nodes_of(tree, ast.Import, ast.ImportFrom)`` returns, up to order (that one is breadth-first)."""
+    out: "list[Union[ast.Import, ast.ImportFrom]]" = []
+    stack: "list[ast.AST]" = [tree]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            out.append(node)
+        else:
+            stack.extend(reversed(block_children(node)))
+    return out
+
+
 def parent_map(tree: ast.Module) -> "dict[int, Optional[ast.AST]]":
     """``{id(node): its parent node}`` for every node below *tree*, built once per tree and shared (do not mutate).
 
@@ -276,10 +292,15 @@ def names_read(node: ast.AST) -> set[str]:
 
 def docstring_ids(tree: ast.AST) -> set[int]:
     """``id()`` of each docstring: a bare string statement that opens a module, class or function body."""
+    return tree_memo(tree, "py_ci_shared.docstring_ids", lambda: _docstring_ids(tree))
+
+
+def _docstring_ids(tree: ast.AST) -> set[int]:
+    """The docstring owners (module, class, function) come from the type index, and the set is kept per tree for every gate that asks; do not mutate it."""
     ids: set[int] = set()
-    for node in walk(tree):
-        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
-            first = node.body[0]
+    for node in nodes_of(tree, ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef):
+        if node.body:  # type: ignore[attr-defined]
+            first = node.body[0]  # type: ignore[attr-defined]
             if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
                 ids.add(id(first.value))
     return ids

@@ -123,3 +123,24 @@ def test_block_children_are_the_statements_of_each_block_in_field_order():
     if sys.version_info < (3, 10):
         return
     assert [type(c).__name__ for c in block_children(ast.parse("match x:\n    case 1:\n        pass\n").body[0])] == ["match_case"]
+
+
+def test_import_statements_are_the_imports_of_the_type_index_found_without_building_it():
+    """`import_statements` walks statement blocks only: the same import nodes as `nodes_of(tree, Import, ImportFrom)` for every module of this package, plus nested, try, match and class-body imports."""
+    import ast
+    from pathlib import Path
+
+    from py_ci_shared._core import parse_file
+    from py_ci_shared._core.node_index import import_statements, nodes_of
+
+    sample = ast.parse(
+        "import a\nif x:\n    import b\nelse:\n    from c import d\ntry:\n    import e\nexcept ImportError:\n    import f\nelse:\n    import g\nfinally:\n    import h\n"
+        "class K:\n    import i\n\n    def m(self):\n        from . import j\n        with open('x') as fh:\n            import k\n"
+        "match y:\n    case 1:\n        import l\nasync def q():\n    async with z:\n        import m\n"
+    )
+    assert {id(n) for n in import_statements(sample)} == {id(n) for n in nodes_of(sample, ast.Import, ast.ImportFrom)}
+    assert len(import_statements(sample)) == 12
+    src = Path(__file__).resolve().parents[1] / "src" / "py_ci_shared"
+    for path in sorted(src.rglob("*.py"))[:200]:
+        tree = parse_file(path)
+        assert {id(n) for n in import_statements(tree)} == {id(n) for n in nodes_of(tree, ast.Import, ast.ImportFrom)}, path.name

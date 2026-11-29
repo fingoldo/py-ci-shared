@@ -43,8 +43,8 @@ from collections.abc import Collection, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Optional
 
-from ._core import DEFAULT_EXCLUDE, ImportAliases, SourceError, iter_files, nodes_of, parse_file, relative_posix, resolve_relative
-from ._core.node_index import walk as _fast_walk
+from ._core import DEFAULT_EXCLUDE, ImportAliases, SourceError, iter_files, nodes_of, parse_file, read_source, relative_posix, resolve_relative
+from ._core.node_index import import_statements, walk as _fast_walk
 
 logger = logging.getLogger(__name__)
 
@@ -241,7 +241,7 @@ def _local_module_names(tree: ast.AST, path: Path, repo_root: Optional[Path]) ->
     as graphql``, ``import helpers``. ``from pkg.db import conn`` binds whatever ``conn`` is -- an object, not a module --
     unless ``pkg/db/conn.py`` exists; without *repo_root* every non-driver ``from`` import is assumed to be a module."""
     names: set[str] = set()
-    for node in nodes_of(tree, ast.Import, ast.ImportFrom):
+    for node in import_statements(tree):
         if isinstance(node, ast.ImportFrom) and (node.level or (node.module or "").split(".")[0] not in _THIRD_PARTY_ROOTS):
             for alias in node.names:
                 if alias.name == "*":
@@ -254,6 +254,19 @@ def _local_module_names(tree: ast.AST, path: Path, repo_root: Optional[Path]) ->
                     continue
                 names.add(alias.asname or alias.name.split(".")[0])
     return names
+
+
+class _LazyLocalModules:
+    """:func:`_local_module_names` of a module, computed on the first membership test."""
+
+    def __init__(self, tree: ast.AST, path: Path, repo_root: Optional[Path]) -> None:
+        self._args = (tree, path, repo_root)
+        self._names: Optional[set[str]] = None
+
+    def __contains__(self, name: object) -> bool:
+        if self._names is None:
+            self._names = _local_module_names(*self._args)
+        return name in self._names
 
 
 def _performs(path: Path, effects: Sequence[str], *, repo_root: Optional[Path] = None, tree: Optional[ast.Module] = None) -> set[str]:
@@ -280,7 +293,7 @@ def _performs(path: Path, effects: Sequence[str], *, repo_root: Optional[Path] =
             return set()
 
     defined_here = {node.name for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef) if node.name in effects}
-    local_modules = _local_module_names(tree, path, repo_root)
+    local_modules = _LazyLocalModules(tree, path, repo_root)  # the import statements are resolved against the file system only when an effect call has a bare-name base
 
     found: set[str] = set()
     for node in nodes_of(tree, ast.Call):
@@ -528,6 +541,16 @@ def _inspected_effects(func: ast.AST, effects: Sequence[str]) -> set[str]:
     return inspected
 
 
+def _spells_an_inspection(path: Path) -> bool:
+    """Whether the file's text spells ``assert_`` or one of the inspection attribute names (a necessary condition for an inspection attribute in its tree)."""
+    try:
+        text = read_source(path)
+    except SourceError as exc:
+        logger.debug("could not read source for the inspection prefilter: %s", type(exc).__name__)
+        return True  # unreadable here: let the tree decide, as before
+    return "assert_" in text or any(name in text for name in _INSPECTIONS)
+
+
 def _inspection_helpers(repo_root: Path, effects: Sequence[str], parse: Optional[_Parser] = None) -> dict[str, set[str]]:
     """``{helper name: effects it inspects}`` for helpers defined in non-test modules of the tree.
 
@@ -551,6 +574,8 @@ def _inspection_helpers(repo_root: Path, effects: Sequence[str], parse: Optional
         tree = parse(path)
         if tree is None:
             continue
+        if not _spells_an_inspection(path):
+            continue  # an inspection is an attribute named assert_* or one of _INSPECTIONS: a module whose text has neither has no helper (3,974 of mlframe's 3,983)
         for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
             inspected = _inspected_effects(node, effects)
             if inspected:
@@ -605,7 +630,7 @@ def _import_records(path: Path) -> list[_ImportRecord]:
     if tree is None:
         return []
     records: list[_ImportRecord] = []
-    for node in nodes_of(tree, ast.Import, ast.ImportFrom):
+    for node in import_statements(tree):  # statement blocks only: a graph of imports does not need the whole per-type node index of every module
         if isinstance(node, ast.Import):
             records.append((0, None, tuple(alias.name for alias in node.names)))
         elif isinstance(node, ast.ImportFrom):

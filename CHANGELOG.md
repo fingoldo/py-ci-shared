@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.20)
 
+- `effect_assertion_parity` searches for inspection helpers only in a module whose text spells `assert_` or an inspection name (3,974 of mlframe's 3,983 modules do not, and each of their 25,218 functions used to be walked), resolves a module's first-party imports against the file system only when an effect call has a bare-name base, and reads the import graph through a new `_core.node_index.import_statements` (statement blocks only) instead of building the whole per-type node index of every module: mlframe build 52.3 s to 45.8 s and find 17.7 s to 10.2 s, autopsia 17.3 / 8.8 s to 9.0 / 5.0 s CPU (glossum within noise); the same import map and findings on all three trees. Nothing to do.
+
 - `host_load` passes mypy on Linux and macOS (the Windows-only `ctypes.WinDLL` call is marked), which kept self-ci red for v1.23.19. Nothing to do.
 
 ## 1.23.19
