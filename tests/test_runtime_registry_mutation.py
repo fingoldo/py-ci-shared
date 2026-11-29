@@ -324,3 +324,23 @@ def test_a_helper_called_by_an_import_time_decorator_factory_is_import_time(tmp_
     """,
     )
     assert _found(tmp_path, reg, use) == ["late:_REGISTRY"]
+
+
+def test_only_a_file_that_spells_a_registry_is_analysed_and_helpers_are_looked_up_by_name(tmp_path, monkeypatch):
+    """A write names its registry: other files are not analysed, and a tree with no registry never collects the import-time helpers."""
+    from py_ci_shared import runtime_registry_mutation as module
+
+    reg = _write(tmp_path, "registry.py", "_TRANSFORMS_REGISTRY = {}\n")
+    use = _write(tmp_path, "discover.py", "from registry import _TRANSFORMS_REGISTRY\n\n\ndef discover(name, t):\n    _TRANSFORMS_REGISTRY[name] = t\n")
+    other = _write(tmp_path, "plain.py", "def helper(x):\n    return x + 1\n")
+    analysed: list[str] = []
+    real = module._import_aliases_of
+    monkeypatch.setattr(module, "_import_aliases_of", lambda tree, registries: analysed.append("x") or real(tree, registries))
+    assert _found(tmp_path, reg, use, other) == ["discover:_TRANSFORMS_REGISTRY"]
+    assert len(analysed) == 2  # registry.py and discover.py, not plain.py
+
+    def no_helpers(trees):
+        raise AssertionError("helpers collected although the tree has no registry")
+
+    monkeypatch.setattr(module, "_import_time_helpers", no_helpers)
+    assert _found(tmp_path, other) == []

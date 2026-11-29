@@ -262,19 +262,23 @@ def _called_names(func: _FunctionNode) -> set[str]:
 
 
 def _writes(parsed: list[ParsedFile]) -> list[RegistryWrite]:
-    helpers = _import_time_helpers((f.rel, f.tree) for f in parsed)
     # A registry is usually written through an import (``from .registry import _REGISTRY``), so every module-level
     # ``*REGISTRY*`` dict defined anywhere in the scanned files counts in every file.
     registries: set[str] = set().union(*(_module_registries(f.tree) for f in parsed)) if parsed else set()
     writes: list[RegistryWrite] = []
     if not registries:
         return writes
+    helpers_by_name: dict[str, list[_Helper]] = {}
+    for helper in _import_time_helpers((f.rel, f.tree) for f in parsed):
+        helpers_by_name.setdefault(helper.name, []).append(helper)
     for f in parsed:
+        if not any(registry in f.source for registry in registries):
+            continue  # a write names the registry (or an alias bound by an import that names it): a file that never spells one has none
         local_aliases = _import_aliases_of(f.tree, registries)
         functions = list(_functions(f.tree))
         # A decorator factory's inner function runs when the (import-time) factory applies it, and so does a function of
         # this module that such code calls (``deco`` calls ``_record``): both are exempt, transitively.
-        exempt: set[int] = {id(func) for func, in_class, _ in functions if _runs_at_import(func, f.rel, in_class, helpers)}
+        exempt: set[int] = {id(func) for func, in_class, _ in functions if _runs_at_import(func, f.rel, in_class, helpers_by_name.get(func.name, []))}
         changed = True
         while changed:
             changed = False
