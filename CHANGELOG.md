@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.19)
 
+- `phantom_code_references` reads declarations, string constants, imports and docstring lines through the tree index and takes comment tokens from the shared `comment_tokens` cache (skipped for a source with no `#`) instead of five full walks and a tokenizer of its own per file (autopsia 26.4 s to 22.1 s CPU, glossum 22.8 s to 22.4 s, parse warm; identical references: 0 and 15). Nothing to do.
+
 - `fail_open_handlers` builds its handler-to-try table once per tree from the index instead of walking every function's subtree for it (mlframe `src` / `tests` 21.4 / 34.3 s to 16.7 / 22.7 s CPU, parse warm; identical findings: 180 and 92 on mlframe, 19 and 6 on autopsia, 9 and 4 on glossum). Nothing to do.
 
 - `lock_held_across_io.module_lock_names` (also read by `check_then_act_outside_lock`) finds the functions that take a lock from the with-statements collected once per tree and the parent table, instead of a walk of every function's subtree (a memoised node list per function, nested functions again under each enclosing one): mlframe `src` / `tests` 6.1 / 7.6 s to 2.7 / 3.5 s CPU, parse warm; identical findings and lock names. Nothing to do.
