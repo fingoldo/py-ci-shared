@@ -111,6 +111,7 @@ def test_the_root_node_is_still_returned_in_walk_order():
 
 def test_block_children_are_the_statements_of_each_block_in_field_order():
     import ast
+    import sys
 
     from py_ci_shared._core.node_index import block_children
 
@@ -119,4 +120,6 @@ def test_block_children_are_the_statements_of_each_block_in_field_order():
     kinds = [(type(child).__name__, getattr(child, "lineno", 0)) for child in block_children(node)]
     assert kinds == [("Assign", 2), ("ExceptHandler", 3), ("Assign", 6), ("Assign", 8)]
     assert block_children(ast.parse("x = (lambda: 1) if y else 2").body[0]) == []
+    if sys.version_info < (3, 10):
+        return
     assert [type(c).__name__ for c in block_children(ast.parse("match x:\n    case 1:\n        pass\n").body[0])] == ["match_case"]

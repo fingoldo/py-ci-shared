@@ -183,7 +183,7 @@ class HostGateLock:
         tmp = self._path(f".tmp-{name}")
         lines = [f"{k}={' '.join(str(v).splitlines())}" for k, v in body.items()]
         tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        os.replace(tmp, self._path(name))
+        tmp.replace(self._path(name))
         os.utime(self._path(name), (now, now))
         return name
 
@@ -471,8 +471,17 @@ def _run_locked(lock: HostGateLock, cmd: list[str], min_headroom_gib: float) -> 
         lock.release()
 
 
+def _safe_stdio() -> None:
+    """Make the standard streams write an unencodable character as an escape, not raise (stdlib twin of ``py_ci_shared._core.console.safe_stdio``)."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(errors="backslashreplace")
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run ``-- cmd...`` while holding the host gate lock; ``--status`` lists the queue. See the module docstring."""
+    _safe_stdio()
     args = list(sys.argv[1:] if argv is None else argv)
     cmd: list[str] = []
     if "--" in args:
