@@ -240,3 +240,22 @@ def test_b():
     assert _build_data(2)
 """)
     assert scan_redundant_test_fit_calls(tmp_path) == []
+
+
+def test_helper_bodies_are_judged_only_for_names_a_test_calls_and_a_file_with_one_test_is_skipped(tmp_path, monkeypatch):
+    """Every function of every test file was walked for the data-factory test; only the helpers that tests call matter, and a finding needs two tests."""
+    from py_ci_shared.code_audit import redundant_test_fit as module
+
+    _write(
+        tmp_path,
+        "test_a.py",
+        "def _build(n):\n    return [n, n + 1]\n\n\ndef _unrelated():\n    return {'k': 1}\n\n\ndef _heavy(n):\n    return sum(range(n))\n\n\n"
+        "def test_one():\n    assert _heavy(1000) == 499500\n\n\ndef test_two():\n    assert _heavy(1000) == 499500\n    assert _build(2)\n",
+    )
+    _write(tmp_path, "test_b.py", "def _only(n):\n    return sum(range(n))\n\n\ndef test_alone():\n    assert _only(5) == 10\n    assert _only(5) == 10\n")
+    judged: list[str] = []
+    real = module._is_literal_data_factory
+    monkeypatch.setattr(module, "_is_literal_data_factory", lambda fn: judged.append(fn.name) or real(fn))
+    found = module.scan_redundant_test_fit_calls(tmp_path)
+    assert [f.file for f in found] == ["test_a.py"]
+    assert sorted(set(judged)) == ["_build", "_heavy"]  # `_unrelated` is never called; test_b.py has a single test

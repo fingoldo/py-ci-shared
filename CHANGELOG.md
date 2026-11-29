@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.19)
 
+- `code_audit.redundant_test_fit` judges a helper (cached? only literal data?) by walking its body only for the helper names a test actually calls, skips a file with fewer than two test functions (a finding needs two), and lists the tests through the tree index (mlframe `tests` 30.1 s to 26.4 s, autopsia `tests` 14.1 s to 4.6 s, glossum `tests` 6.1 s to 4.6 s CPU, parse warm; identical findings: 4,302, 425 and 1,023). Nothing to do.
+
 - `unresolved_imports` collects a module's module-scope nodes once per tree (the dynamic-module test, the star-import sources and the bound names each walked them again): autopsia / mlframe / glossum 16.5 / 52.8 / 12.4 s to 10.2 / 33.8 / 10.0 s CPU, parse warm; identical findings (0, 23,445 and 1). Nothing to do.
 
 - `lf_file_writes` looks for its candidate writes first (a text-mode `open`/`write_text` with no `newline=` and no `# lf-ok:` marker, from the `Call` bucket of the tree index) and builds its three per-tree tables (assignments, scopes, enclosing functions: a full pass over the tree each) only for a file that has one (mlframe `src` 7.5 s to 4.2 s, autopsia 4.7 s to 1.6 s, glossum 3.1 s to 0.6 s CPU, parse warm; identical findings: none on the real trees, 533 on a seeded 300-file corpus of flagged and clean writes). Nothing to do.

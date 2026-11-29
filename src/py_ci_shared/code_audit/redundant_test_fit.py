@@ -5,9 +5,11 @@ import logging
 
 import ast
 from .._core.unparse import unparse_stable
+from collections.abc import Callable
 from pathlib import Path
 
-from ._base import walk_tree, Finding, is_cached, is_test_file, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from .._core.node_index import nodes_of
+from ._base import Finding, is_cached, is_test_file, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_redundant_test_fit_calls"]
 
@@ -116,7 +118,7 @@ def _iteration_bound_names(func_node: ast.FunctionDef | ast.AsyncFunctionDef) ->
 
 def _enclosing_test_functions(tree: ast.Module) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
     """Every ``def test_*`` / ``async def test_*`` at module or class level (pytest discovery convention)."""
-    return [node for node in walk_tree(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_")]
+    return [node for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef) if node.name.startswith("test_")]
 
 
 def _call_signature(call: ast.Call) -> str | None:
@@ -141,16 +143,32 @@ def _call_signature(call: ast.Call) -> str | None:
     return f"{call.func.id}({parts})"
 
 
+def _exempt_helper_names(tree: ast.Module) -> "Callable[[str], bool]":
+    """A predicate over helper names: some function of the name is cached or only assembles literal data.
+
+    Judged lazily (a walk of the function's body) and once per name, for a name a test actually calls, instead of for every function of the file."""
+    functions_named: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
+    for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
+        functions_named.setdefault(fn.name, []).append(fn)
+    exempt: dict[str, bool] = {}
+
+    def is_cached_name(name: str) -> bool:
+        if name not in exempt:
+            exempt[name] = any(is_cached(fn) or _is_literal_data_factory(fn) for fn in functions_named.get(name, ()))
+        return exempt[name]
+
+    return is_cached_name
+
+
 def _literal_call_occurrences(tree: ast.Module) -> dict[str, list[tuple[str, int]]]:
     """``{call signature: [(test name, line), ...]}`` for helper calls with literal arguments made inside test functions."""
-    cached_names = {
-        node.name
-        for node in walk_tree(tree)
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and (is_cached(node) or _is_literal_data_factory(node))
-    }
+    test_functions = _enclosing_test_functions(tree)
+    if len(test_functions) < 2:
+        return {}  # a finding is one call made from two different tests of the file
+    is_cached_name = _exempt_helper_names(tree)
     # signature -> [(test_qualname, lineno), ...]
     occurrences: dict[str, list[tuple[str, int]]] = {}
-    for test_fn in _enclosing_test_functions(tree):
+    for test_fn in test_functions:
         loop_bound = _iteration_bound_names(test_fn)
         for node in walk_nodes(test_fn):
             if not isinstance(node, ast.Call):
@@ -161,7 +179,7 @@ def _literal_call_occurrences(tree: ast.Module) -> dict[str, list[tuple[str, int
             if any(isinstance(n, ast.Name) and n.id in loop_bound for arg in (*node.args, *(kw.value for kw in node.keywords)) for n in walk_nodes(arg)):
                 continue
             func_name = sig.split("(", 1)[0]
-            if func_name in cached_names:
+            if is_cached_name(func_name):
                 continue
             occurrences.setdefault(sig, []).append((test_fn.name, node.lineno))
     return occurrences
