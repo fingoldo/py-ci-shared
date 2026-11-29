@@ -123,13 +123,13 @@ def _signature(root: Path, exclude_dirs: frozenset[str]) -> str:
         try:
             with os.scandir(top) as scan:
                 listing = list(scan)
-        except OSError:  # as os.walk: a directory that cannot be listed is skipped
+        except OSError:  # swallow-ok: as os.walk, a directory that cannot be listed is skipped
             continue
         for entry in listing:
             try:
                 is_dir = entry.is_dir()
                 is_link = entry.is_symlink()
-            except OSError:
+            except OSError:  # swallow-ok: an entry that cannot be inspected is left out of the signature, as os.walk leaves it out
                 continue
             if is_dir:
                 if entry.name not in exclude_dirs and not is_link:
