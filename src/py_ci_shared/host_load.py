@@ -22,9 +22,11 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["CommitReading", "cpu_busy_cores", "read_commit", "wait_for_headroom"]
+__all__ = ["HEADROOM_WAIT_S", "CommitReading", "cpu_busy_cores", "read_commit", "wait_for_headroom"]
 
 GIB = 1024**3
+#: The longest a heavy run waits for commit headroom before it runs anyway and says so: a gate must not hang for hours on a busy host.
+HEADROOM_WAIT_S = 600.0
 
 
 @dataclass(frozen=True)
@@ -121,27 +123,33 @@ def wait_for_headroom(
     reader: Callable[[], Optional[CommitReading]] = read_commit,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
+    cap_fraction_of_limit: float = 0.5,
 ) -> bool:
     """Block until at least *min_bytes* of commit is free, or *timeout_s* passes. True when the headroom was reached.
 
+    The requirement is capped at *cap_fraction_of_limit* of the commit limit, so a fixed request such as 30 GiB cannot be unreachable on
+    a machine whose whole limit is smaller: a 16 GiB box then needs at most half of its own limit, not a number it can never have.
     A platform with no reader returns True at once: the gate then has nothing to wait for, and it does not block the run.
     """
     started = clock()
     last_note = None
     while True:
         reading = reader()
-        if reading is None or reading.headroom_bytes >= min_bytes:
+        if reading is None:
+            return True
+        needed = min(min_bytes, int(reading.limit_bytes * cap_fraction_of_limit))
+        if reading.headroom_bytes >= needed:
             return True
         waited = clock() - started
         if waited >= timeout_s:
             logger.warning(
                 "commit headroom %.1f GiB is below the %.1f GiB this run needs after %.0f s; running anyway",
                 reading.headroom_bytes / GIB,
-                min_bytes / GIB,
+                needed / GIB,
                 waited,
             )
             return False
         if last_note is None or waited - last_note >= 60:
             last_note = waited
-            logger.info("waiting for commit headroom: %.1f GiB free, %.1f GiB needed", reading.headroom_bytes / GIB, min_bytes / GIB)
+            logger.info("waiting for commit headroom: %.1f GiB free, %.1f GiB needed", reading.headroom_bytes / GIB, needed / GIB)
         sleep(poll_s)

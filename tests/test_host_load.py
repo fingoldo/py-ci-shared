@@ -89,3 +89,20 @@ def test_the_windows_reader_matches_psutil_within_a_gib() -> None:
 
     reading = host_load._read_commit_windows()
     assert abs(reading.limit_bytes - psutil.virtual_memory().total - psutil.swap_memory().total) < 2 * GIB
+
+
+def test_a_request_above_a_small_machines_limit_is_capped_to_half_of_it() -> None:
+    # A 16 GiB machine can never have 30 GiB free: the request is capped at half of its limit (8 GiB), and 10 GiB free is enough.
+    slept: list[float] = []
+    ok = wait_for_headroom(30 * GIB, 600.0, reader=lambda: CommitReading(16 * GIB, 6 * GIB), sleep=slept.append, clock=lambda: 0.0)
+    assert ok and slept == []
+
+
+def test_a_small_machine_that_is_really_full_still_waits_then_gives_up() -> None:
+    now = [0.0]
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    ok = wait_for_headroom(30 * GIB, 20.0, reader=lambda: CommitReading(16 * GIB, 12 * GIB), sleep=sleep, clock=lambda: now[0], poll_s=5.0)
+    assert ok is False and now[0] >= 20.0

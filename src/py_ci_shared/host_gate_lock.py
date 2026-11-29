@@ -22,8 +22,8 @@ HOW. A queue of ticket files in one durable host-wide directory (``~/.cache/auto
 
 Usage::
 
-    python -m py_ci_shared.host_gate_lock --label meta-tests -- python -m pytest tests/test_meta ...
-    python -m py_ci_shared.host_gate_lock --label pytest -- python -m py_ci_shared.pytest_run OUT.txt tests/test_x.py -n 2
+    python -m py_ci_shared.host_gate_lock --label meta-tests -- python -m pytest <paths> ...
+    python -m py_ci_shared.host_gate_lock --label pytest -- python -m py_ci_shared.pytest_run OUT.txt <paths> -n 2
     python -m py_ci_shared.host_gate_lock --status
 
 Exit code: the wrapped command's, 75 when the wait expired, 2 on a usage error. Stdlib only (``psutil`` is used for liveness when present).
@@ -58,6 +58,7 @@ EXIT_TIMEOUT = 75
 RETRIES = 3
 RETRY_S = 0.25
 _T = TypeVar("_T")
+_REQUEUED = "requeued"
 
 
 def _write(stream: Any, text: str) -> None:
@@ -81,7 +82,7 @@ def _process_create_time(pid: int) -> float | None:
         import psutil
 
         return float(psutil.Process(pid).create_time())
-    except Exception:
+    except Exception:  # best-effort: no create time means the pid-reuse check is skipped, which is the documented fallback
         return None
 
 
@@ -98,29 +99,35 @@ def _probe_pid(pid: int, create_time: float | None) -> bool | None:
     try:
         import psutil
     except ImportError:
-        psutil = None  # type: ignore[assignment]
-    if psutil is not None:
-        try:
-            proc = psutil.Process(pid)
-        except psutil.NoSuchProcess:
+        return _probe_os(pid)
+    return _probe_psutil(psutil, pid, create_time)
+
+
+def _probe_psutil(psutil: Any, pid: int, create_time: float | None) -> bool | None:
+    try:
+        proc = psutil.Process(pid)
+    except psutil.NoSuchProcess:  # best-effort: a process that no longer exists is the False verdict itself
+        return False
+    except Exception:  # best-effort: None is the "unknown" verdict; the caller logs it and keeps the ticket
+        return None
+    try:
+        if proc.status() == psutil.STATUS_ZOMBIE:
             return False
-        except Exception:
-            return None
-        try:
-            if proc.status() == psutil.STATUS_ZOMBIE:
-                return False
-            return create_time is None or abs(proc.create_time() - create_time) < 2.0
-        except psutil.NoSuchProcess:
-            return False
-        except Exception:
-            return None
+        return create_time is None or abs(proc.create_time() - create_time) < 2.0
+    except psutil.NoSuchProcess:  # best-effort: it exited between the two reads, which is the False verdict
+        return False
+    except Exception:  # best-effort: None is the "unknown" verdict; the caller logs it and keeps the ticket
+        return None
+
+
+def _probe_os(pid: int) -> bool | None:
     try:
         os.kill(pid, 0)
-    except ProcessLookupError:
+    except ProcessLookupError:  # best-effort: no such process is the False verdict itself
         return False
-    except OSError as exc:
-        return False if getattr(exc, "winerror", None) == 87 else None  # Windows "no such process" is WinError 87; others are transient
-    except Exception:
+    except OSError as exc:  # best-effort: Windows "no such process" (WinError 87) is False; any other OS error is unknown (None)
+        return False if getattr(exc, "winerror", None) == 87 else None
+    except Exception:  # best-effort: None is the "unknown" verdict; the caller logs it and keeps the ticket
         return None
     return True
 
@@ -211,8 +218,8 @@ class HostGateLock:
             create_time = body.get("create_time", "None")
             return Ticket(path.name, int(body["pid"]), None if create_time == "None" else float(create_time), body.get("label", "?"), body.get("worktree", "?"),
                           float(body.get("enqueued", heartbeat)), heartbeat)
-        except (ValueError, KeyError):
-            return None  # corrupt ticket: skipped, as before
+        except (ValueError, KeyError):  # best-effort: a corrupt ticket is skipped, as before
+            return None
 
     def tickets(self) -> list[Ticket]:
         """Every ticket on disk in FIFO order (stale ones included; ``_prune`` removes those). Raises ``_UnknownError`` when the directory
@@ -272,28 +279,22 @@ class HostGateLock:
                 return
             self._ticket = self._retry(self._enqueue, "enqueue")
         except _TRANSIENT as exc:
-            raise GateLockTimeoutError(f"host gate lock could not be queued for '{self.label}' ({type(exc).__name__}: {exc}). "
-                                  "The gate did NOT run and was NOT skipped: retry later.") from None
+            raise GateLockTimeoutError(
+                f"host gate lock could not be queued for '{self.label}' ({type(exc).__name__}: {exc}). "
+                "The gate did NOT run and was NOT skipped: retry later."
+            ) from None
         if self.start_heartbeat:
-            self._beat_stop = threading.Event()
-            threading.Thread(target=self._beat_loop, args=(self._beat_stop,), daemon=True, name="gate-lock-heartbeat").start()
+            self._start_heartbeat()
         started, last_report = self.clock(), None
         while True:
             waited = self.clock() - started
-            try:
-                queue = self._prune()
-                names = [t.name for t in queue]
-                if self._ticket not in names:  # our ticket was deleted under us (clock jump / manual cleanup): re-queue, keep waiting
-                    self._ticket = self._enqueue()
-                    continue
-                if names[0] == self._ticket:
-                    if last_report is not None:
-                        self.say(f"[gate-lock] acquired after {self.clock() - started:.0f}s")
-                    return
-                status = f"position {names.index(self._ticket)} of {len(queue) - 1} queued, holder {self._describe(queue[0])}"
-            except _TRANSIENT as exc:
-                # Not acquired, nothing pruned on this error: the queue is unknown, so the holder cannot honestly be named
-                status = f"queue state unreadable this round ({type(exc).__name__}: {exc}), holder NOT verified"
+            acquired, status = self._queue_status()
+            if acquired:
+                if last_report is not None:
+                    self.say(f"[gate-lock] acquired after {self.clock() - started:.0f}s")
+                return
+            if status == _REQUEUED:
+                continue
             if waited >= self.wait_s:
                 self.release()
                 raise GateLockTimeoutError(
@@ -304,6 +305,29 @@ class HostGateLock:
                 last_report = self.clock()
                 self.say(f"[gate-lock] '{self.label}' waiting: {status}, waited {waited:.0f}s of {self.wait_s:.0f}s")
             self.sleep(self.poll_s)
+
+    def _start_heartbeat(self) -> None:
+        self._beat_stop = threading.Event()
+        threading.Thread(target=self._beat_loop, args=(self._beat_stop,), daemon=True, name="gate-lock-heartbeat").start()
+
+    def _queue_status(self) -> tuple[bool, str]:
+        """One look at the queue: ``(True, "")`` when this ticket is the live head, else ``(False, status text)``.
+
+        A ticket that vanished is re-queued and reported as ``_REQUEUED``. A transient read error is reported as an unverified status,
+        never as a holder that is alive or dead.
+        """
+        try:
+            queue = self._prune()
+            names = [t.name for t in queue]
+            if self._ticket not in names:  # our ticket was deleted under us (clock jump / manual cleanup): re-queue, keep waiting
+                self._ticket = self._enqueue()
+                return False, _REQUEUED
+            if names[0] == self._ticket:
+                return True, ""
+            return False, f"position {names.index(self._ticket)} of {len(queue) - 1} queued, holder {self._describe(queue[0])}"
+        except _TRANSIENT as exc:
+            # Not acquired, nothing pruned on this error: the queue is unknown, so the holder cannot honestly be named
+            return False, f"queue state unreadable this round ({type(exc).__name__}: {exc}), holder NOT verified"
 
     def _beat_loop(self, stop: threading.Event) -> None:
         while not stop.wait(self.heartbeat_s):
@@ -369,36 +393,53 @@ def _status(lock: HostGateLock) -> int:
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Run ``-- cmd...`` while holding the host gate lock; ``--status`` lists the queue. See the module docstring."""
-    args = list(sys.argv[1:] if argv is None else argv)
-    cmd: list[str] = []
-    if "--" in args:
-        split = args.index("--")
-        args, cmd = args[:split], args[split + 1 :]
-    label, wait_s, stale_s, status = "gate", float(os.environ.get(ENV_WAIT_S, WAIT_S)), float(os.environ.get(ENV_STALE_S, STALE_S)), False
-    min_headroom_gib = 0.0
+@dataclass
+class _Options:
+    label: str = "gate"
+    wait_s: float = WAIT_S
+    stale_s: float = STALE_S
+    min_headroom_gib: float = 0.0
+    status: bool = False
+
+
+def _set_text(opts: _Options, field_name: str, value: str) -> None:
+    setattr(opts, field_name, value)
+
+
+def _set_float(opts: _Options, field_name: str, value: str) -> None:
+    setattr(opts, field_name, float(value))
+
+
+_VALUE_FLAGS: dict[str, tuple[str, Callable[[_Options, str, str], None]]] = {
+    "--label": ("label", _set_text),
+    "--wait-s": ("wait_s", _set_float),
+    "--stale-s": ("stale_s", _set_float),
+    "--min-headroom-gib": ("min_headroom_gib", _set_float),
+}
+
+
+def _parse_options(args: list[str]) -> _Options | None:
+    """The options from *args*, or None after reporting a usage error."""
+    opts = _Options(wait_s=float(os.environ.get(ENV_WAIT_S, WAIT_S)), stale_s=float(os.environ.get(ENV_STALE_S, STALE_S)))
     it = iter(args)
     for a in it:
-        if a == "--label":
-            label = next(it, label)
-        elif a == "--wait-s":
-            wait_s = float(next(it, wait_s))
-        elif a == "--stale-s":
-            stale_s = float(next(it, stale_s))
-        elif a == "--min-headroom-gib":
-            min_headroom_gib = float(next(it, "0"))
-        elif a == "--status":
-            status = True
+        if a == "--status":
+            opts.status = True
+        elif a in _VALUE_FLAGS:
+            field_name, setter = _VALUE_FLAGS[a]
+            try:
+                setter(opts, field_name, next(it, ""))
+            except ValueError:
+                _write(sys.stderr, f"host_gate_lock: {a} needs a number or a name, not the value given")
+                return None
         else:
             _write(sys.stderr, f"host_gate_lock: unknown argument {a!r}")
-            return 2
-    lock = HostGateLock(label=label, wait_s=wait_s, stale_s=stale_s)
-    if status:
-        return _status(lock)
-    if not cmd:
-        _write(sys.stderr, "host_gate_lock: no command after `--`")
-        return 2
+            return None
+    return opts
+
+
+def _run_locked(lock: HostGateLock, cmd: list[str], min_headroom_gib: float) -> int:
+    """Hold the lock while *cmd* runs, after waiting for commit headroom when asked. The lock is always released."""
     try:
         lock.acquire()
     except GateLockTimeoutError as exc:
@@ -407,9 +448,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if min_headroom_gib > 0:
             # Holding the lock makes this run the only heavy one on the host, but other processes may still hold commit.
-            from .host_load import GIB, wait_for_headroom
+            from .host_load import GIB, HEADROOM_WAIT_S, wait_for_headroom
 
-            wait_for_headroom(int(min_headroom_gib * GIB), timeout_s=wait_s)
+            wait_for_headroom(int(min_headroom_gib * GIB), timeout_s=min(lock.wait_s, HEADROOM_WAIT_S))
         env = dict(os.environ)
         if lock.ticket_name:
             env[ENV_TICKET] = lock.ticket_name
@@ -421,6 +462,25 @@ def main(argv: list[str] | None = None) -> int:
             return 130
     finally:
         lock.release()
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run ``-- cmd...`` while holding the host gate lock; ``--status`` lists the queue. See the module docstring."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    cmd: list[str] = []
+    if "--" in args:
+        split = args.index("--")
+        args, cmd = args[:split], args[split + 1 :]
+    opts = _parse_options(args)
+    if opts is None:
+        return 2
+    lock = HostGateLock(label=opts.label, wait_s=opts.wait_s, stale_s=opts.stale_s)
+    if opts.status:
+        return _status(lock)
+    if not cmd:
+        _write(sys.stderr, "host_gate_lock: no command after `--`")
+        return 2
+    return _run_locked(lock, cmd, opts.min_headroom_gib)
 
 
 if __name__ == "__main__":

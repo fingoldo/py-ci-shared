@@ -285,3 +285,21 @@ def test_transient_listing_failure_is_retried_then_reported_unknown(tmp_path: Pa
 
     with pytest.raises(hgl._UnknownError):
         lock._retry(denied, "list the queue")
+
+
+def test_the_headroom_wait_is_bounded_whatever_the_lock_wait(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A three-hour lock wait must not become a three-hour headroom wait: the headroom wait is capped at ``HEADROOM_WAIT_S``."""
+    from py_ci_shared import host_load
+
+    seen: dict[str, float] = {}
+
+    def fake_wait(min_bytes: int, timeout_s: float, **_kw: Any) -> bool:
+        seen["timeout_s"] = timeout_s
+        return True
+
+    monkeypatch.setenv(hgl.ENV_DIR, str(tmp_path))
+    monkeypatch.delenv(hgl.ENV_TICKET, raising=False)
+    monkeypatch.setattr(host_load, "wait_for_headroom", fake_wait)
+    code = hgl.main(["--wait-s", "10800", "--min-headroom-gib", "30", "--", sys.executable, "-c", "pass"])
+    assert code == 0
+    assert seen["timeout_s"] == host_load.HEADROOM_WAIT_S
