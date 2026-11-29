@@ -43,7 +43,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core.scopes import own_nodes
-from ._core import Baseline, Finding, ImportAliases, child_nodes, scan_python
+from ._core import Baseline, Finding, ImportAliases, child_nodes, nodes_of, scan_python
 from ._core import walk as shared_walk
 from ._core.call_names import call_name as _call_name
 
@@ -228,6 +228,12 @@ def _scope_may_cancel(own: list[ast.AST]) -> bool:
     return any(_is_power(n) or _is_power_sum_call(n) for n in own if isinstance(n, (ast.BinOp, ast.Call)))
 
 
+def _tree_may_cancel(tree: ast.Module) -> bool:
+    """The module-wide form of :func:`_scope_may_cancel`: a scope's own nodes are nodes of the tree, so a tree with no ``+``/``-`` or no power (sum) has no scope that can cancel."""
+    nodes = nodes_of(tree, ast.BinOp, ast.Call)
+    return any(_is_additive(n) for n in nodes) and any(_is_power(n) or _is_power_sum_call(n) for n in nodes)
+
+
 def _statement_anchor(node: ast.AST, parents: dict[int, ast.AST]) -> ast.AST:
     """The enclosing statement of *node* (or the topmost parent reachable)."""
     anchor = node
@@ -277,6 +283,8 @@ def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, lines: Opti
     """The findings in one parsed file. ``lines`` are its source lines, for the suppression comment."""
     lines = lines or []
     out: list[Finding] = []
+    if not _tree_may_cancel(tree):
+        return out
     scopes: list[ast.AST] = [tree, *(n for n in shared_walk(tree) if isinstance(n, _FUNCTIONS))]
     for scope in scopes:
         own = list(own_nodes(child_nodes(scope), (*_FUNCTIONS, ast.Lambda)))

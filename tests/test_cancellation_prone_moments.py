@@ -154,3 +154,23 @@ def test_a_baseline_accepts_the_known_finding_and_rejects_a_new_one(tmp_path, mo
     (root / "n.py").write_bytes(VIOLATION.encode())
     with pytest.raises(pytest.fail.Exception):
         assert_cancellation_prone_moments(root, baseline_path=baseline, use_git=False)
+
+
+def test_a_module_without_an_additive_expression_and_a_power_is_not_scanned_scope_by_scope(tmp_path, monkeypatch):
+    """The own nodes of every scope were collected before asking whether a cancelling moment is possible; a module with no `+`/`-` or no power (sum) cannot hold one."""
+    from py_ci_shared import cancellation_prone_moments as module
+
+    root = _corpus(
+        tmp_path,
+        {
+            "plain.py": b"def f(a, b):\n    return a + b\n\n\ndef g(x):\n    return x * 2\n",
+            "no_add.py": b"def f(x):\n    return x * x\n",
+            "bad.py": VIOLATION.encode(),
+        },
+    )
+    collected: list[int] = []
+    real = module.own_nodes
+    monkeypatch.setattr(module, "own_nodes", lambda *a, **k: collected.append(1) or real(*a, **k))
+    found = find_cancellation_prone_moments(root, use_git=False)
+    assert [f.path for f in found] == ["bad.py"]
+    assert len(collected) >= 1 and len(collected) <= 3  # bad.py's scopes only (module + its function(s))
