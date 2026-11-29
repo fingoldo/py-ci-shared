@@ -177,3 +177,23 @@ def _mutant(old: str, new: str) -> types.ModuleType:
 def test_teeth_reverting_a_core_condition_lets_the_case_through(old, new, case):
     assert gate.offenders_in_source(OFFENDERS[case]), "the unmutated gate must report the case"
     assert _mutant(old, new).offenders_in_source(OFFENDERS[case]) == [], "the mutant still reports it, so the condition is not what catches it"
+
+
+def test_a_scopes_nodes_come_from_the_shared_scope_index_and_its_bindings_are_collected_once(monkeypatch):
+    """The taint fixed point walked the scope again each round and `visit` once more for the assertions: one collection per scope, from `iter_scopes`."""
+    source = (
+        "import os\n\n\ndef test_chain():\n    a = os.environ.get('DATABASE_URL')\n    b = a.strip()\n    c = b.lower()\n    d = c + 'x'\n    assert d == 'x'\n\n\n"
+        "class TestK:\n    def test_inner(self):\n        value = os.getenv('API_TOKEN')\n        assert value == 'y'\n"
+    )
+    calls: list[int] = []
+    real = gate._bindings
+    monkeypatch.setattr(gate, "_bindings", lambda node: calls.append(1) or real(node))
+    found = gate.offenders_in_source(source, "t.py")
+    assert found == [("test_chain", 9, "d"), ("TestK.test_inner", 15, "value")]
+    import ast
+
+    from py_ci_shared._core.scopes import iter_scopes
+
+    nodes = sum(len(scope.nodes) for scope in iter_scopes(ast.parse(source)))
+    assert len(calls) <= nodes  # one _bindings call per own node of every scope, however many rounds the fixed point takes
+    assert not hasattr(gate, "own_nodes")

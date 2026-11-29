@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.19)
 
+- `secret_assertion_operands` takes each scope's own nodes from the shared scope index (`iter_scopes`) and collects a scope's bindings once instead of walking the scope again in every round of the taint fixed point and once more for its assertions (mlframe `tests` 8.4 s to 7.3 s, autopsia `autopsia` / `tests` 2.0 / 2.2 s to 1.5 / 1.7 s CPU, parse warm; identical findings, none on any real tree: the positives are the 54 unit cases). Nothing to do.
+
 - `drifted_duplicate_functions` computes the display path of a function (`_under_roots`) only for the members of a reported group, not for every module-level function of the tree (mlframe `src` 6.4 s to 4.7 s, autopsia `tests` 7.9 s to 1.5 s CPU, parse warm; identical groups: 18, 189, 23, 68, 10 and 38). Nothing to do.
 
 - `import_side_effects.find_import_time_env_mutations` skips a file that spells none of `environ`, `putenv`, `unsetenv` (an import-time env write names one under any alias): mlframe `tests` 2.5 s to 1.8 s, autopsia `tests` 0.8 s to 0.5 s CPU, parse warm; identical keys (0 and 4). Nothing to do.

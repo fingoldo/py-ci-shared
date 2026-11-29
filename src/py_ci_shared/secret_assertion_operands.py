@@ -31,7 +31,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Optional
 
-from ._core.scopes import own_nodes
+from ._core.scopes import iter_scopes
 from ._core.node_index import binop_operands
 from ._core import Finding, ScanResult, child_nodes, nodes_of, parse_text, scan_python
 from ._core.gate_contract import check_scan
@@ -232,16 +232,16 @@ def _bindings(node: ast.AST) -> "list[tuple[ast.AST, ast.AST]]":
     return []
 
 
-def _scope_taint(scope: ast.AST, inherited: "set[str]", resolvers: "frozenset[str]") -> "set[str]":
-    """Names bound from a tainted value in *scope*, to a fixed point (``b = a.strip()`` after ``a = getenv(..)``)."""
+def _scope_taint(own: "list[ast.AST]", inherited: "set[str]", resolvers: "frozenset[str]") -> "set[str]":
+    """Names bound from a tainted value in a scope (*own*: its own nodes), to a fixed point (``b = a.strip()`` after ``a = getenv(..)``)."""
     names = set(inherited)
+    bindings = [pair for node in own for pair in _bindings(node)]  # collected once: every round of the fixed point used to walk the scope again
     while True:
         taint = _Taint(names, resolvers)
         grown = set(names)
-        for node in own_nodes(child_nodes(scope), (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-            for target, value in _bindings(node):
-                if taint.is_tainted(value):
-                    grown.update(_targets(target))
+        for target, value in bindings:
+            if taint.is_tainted(value):
+                grown.update(_targets(target))
         if grown == names:
             return names
         names = grown
@@ -278,9 +278,11 @@ def offenders_in_source(source: str, path: str = "<string>", *, resolvers: Itera
     tree = parse_text(source, filename=path)
     found: list[tuple[str, int, str]] = []
 
+    own_of = {id(scope.node if scope.node is not None else tree): scope.nodes for scope in iter_scopes(tree)}  # the shared per-tree index: each scope's own nodes, collected once
+
     def visit(scope: ast.AST, qual: str, inherited: "set[str]") -> None:
-        names = _scope_taint(scope, inherited, resolver_set)
-        own = list(own_nodes(child_nodes(scope), (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)))
+        own = own_of[id(scope)]
+        names = _scope_taint(own, inherited, resolver_set)
         taint = _Taint(names, resolver_set, _literal_bindings(own))
         for node in own:
             for expr in _printed_operands(node):
