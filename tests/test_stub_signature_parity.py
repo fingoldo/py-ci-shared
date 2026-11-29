@@ -229,3 +229,18 @@ def _justify_entries(path, seeded_by, branch):
     for key, entry in data["entries"].items():
         entry["note"] = f"{key} is seeded by {seeded_by} to exercise the {branch} of the gate, and is not a defect in repo code."
     path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def test_a_file_with_neither_setattr_nor_patch_is_not_walked(tmp_path, monkeypatch):
+    """A patch site is `<patcher>.setattr(...)` or a `patch` call; a file spelling neither is skipped before its calls are visited."""
+    (tmp_path / "real.py").write_text("def fetch(url, timeout):\n    return url\n", encoding="utf-8")
+    (tmp_path / "test_plain.py").write_text("import real\n\n\ndef test_plain():\n    assert real.fetch('u', 1) == 'u'\n", encoding="utf-8")
+    (tmp_path / "test_patch.py").write_text(
+        "import real\n\n\ndef test_it(monkeypatch):\n    monkeypatch.setattr(real, 'fetch', lambda url: url)\n    assert real.fetch('u') == 'u'\n", encoding="utf-8"
+    )
+    seen: list[str] = []
+    real_findings = gate._findings_in
+    monkeypatch.setattr(gate, "_findings_in", lambda tree, rel, *a: seen.append(rel) or real_findings(tree, rel, *a))
+    found = find_stub_signature_parity(tmp_path, use_git=False)
+    assert [f.path for f in found] == ["test_patch.py"]
+    assert sorted(seen) == ["test_patch.py"]

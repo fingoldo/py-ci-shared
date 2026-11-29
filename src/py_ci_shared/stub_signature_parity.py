@@ -412,6 +412,8 @@ def find_stub_signature_parity(
     patchers = frozenset(patcher_names)
     out: list[Finding] = []
     for p in parsed:
+        if "setattr" not in p.source and "patch" not in p.source:
+            continue  # a patch site is `<patcher>.setattr(...)` or a `patch` / `patch.object` call: a file spelling neither has none
         out.extend(_findings_in(p.tree, p.rel, index, patchers))
     return sorted(out, key=lambda f: (f.path, f.line))
 
