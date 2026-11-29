@@ -15,7 +15,7 @@ from collections.abc import Iterable, Iterator
 from typing import Optional
 
 from .._core.node_index import child_nodes, walk as walk_nodes
-from .._core.source import SourceParseError, SourceReadError, parse_file
+from .._core.source import SourceParseError, SourceReadError, parse_file, read_bytes_cached
 from .._core.node_index import dotted_name as dotted_name  # the one copy lives in _core
 
 # Parse trees live in ONE cache, ``_core.source`` (see ``_safe_parse``); this module keeps only the source-line cache below.
@@ -328,7 +328,7 @@ def _read_src_lines(path: Path) -> list[str]:
             _SRC_LINES_CACHE.move_to_end(cache_key)
             return cached
     try:
-        src = path.read_text(encoding="utf-8", errors="replace")
+        src = read_bytes_cached(path).decode("utf-8", errors="replace")  # the bytes the parse reads too: one open per file and process
     except OSError as exc:
         logger.warning("_read_src_lines: read failed, file skipped by the code audit: %s: %s", type(exc).__name__, exc)
         return []

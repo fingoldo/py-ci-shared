@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.18)
 
+- `code_audit._base._read_src_lines` reads a file through the shared bytes cache the parse uses instead of a second `read_text`, so each worker of the pool opens a file once (25 s of one mlframe run was that second open). Same lines. Nothing to do.
+
 - `machine_specific_paths` finds the lines of a configuration file that can hold a path with `str.find` over the lower-cased text instead of running its case-insensitive alternation at every character (17.6 s of 43 s over autopsia's 176 MB of JSON, YAML and scripts); a text that holds a character `re.IGNORECASE` folds onto an ASCII letter, or whose lower-cased form changes length, still uses the expression. Same findings. Nothing to do.
 
 - `drifted_duplicate_functions` renders the canonical body of a function only when another module-level function shares its name and parameters, instead of rendering every function of the tree first (the gate took 14.8 s on mlframe). Same groups, same similarities. Nothing to do.
