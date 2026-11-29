@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.18)
 
+- `single_shot_timing_assertion` reads a file only when its text spells a measurement (`time`, `bench`, `best_of`, `min_of`, `repeat`, a `*_seconds`/`*_elapsed`/`*_duration_s` name, a configured timer or helper) and a test function only when its own lines do or call a local alias of a timer, and looks for timing helpers only in a module that calls a timer (36 s to 25 s CPU over mlframe's `tests`, parse warm; same findings). Nothing to do.
+
 - `order_losing_filters` does not walk a file whose text never spells `iloc`, `take` or `gather` (a finding needs a positional selection); same findings. Nothing to do.
 
 - `loop_invariant_cast` skips a module or function that holds no loop (both rules need an enclosing loop) and builds a function's parent table and name table only when it has a recognised cast or heavy call (33 s to 17.6 s CPU over mlframe's `src` with `heavy=True`, same findings). Nothing to do.

@@ -48,7 +48,8 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, child_nodes, scan_python
-from ._core import walk as shared_walk
+from ._core import nodes_of, walk as shared_walk
+from ._core.source import source_lines
 
 __all__ = [
     "RULE",
@@ -369,6 +370,8 @@ def _timed_positions(own: list[ast.AST], aliases: ImportAliases, timers: frozens
 def _timing_helpers(tree: ast.Module, aliases: ImportAliases, timers: frozenset[str], extra: Iterable[str]) -> dict[str, _Helper]:
     """``name -> ("single" | "repeated", timed tuple positions)`` for each non-test function of the module that times its body and returns the measurement."""
     out: dict[str, _Helper] = {name: ("single", None) for name in extra}
+    if not any(aliases.qualified_name(call.func) in timers for call in nodes_of(tree, ast.Call)):
+        return out  # a helper is a function that times its body: with no timer call in the module there is none
     for node in shared_walk(tree):
         if not isinstance(node, _FuncDef) or node.name.startswith("test"):
             continue
@@ -448,19 +451,45 @@ def _findings_in(
     markers: frozenset[str],
     timers: frozenset[str],
     extra_helpers: Iterable[str],
+    source: Optional[str] = None,
 ) -> list[Finding]:
-    """The findings in one parsed file."""
+    """The findings in one parsed file (*source*, when given, lets a test function that spells no measurement be skipped unread)."""
     if _module_marked(tree, markers):
         return []
     helpers = _timing_helpers(tree, aliases, timers, extra_helpers)
     out: list[Finding] = []
+    lines = source_lines(source) if source is not None else None
+    needle = _measurement_words(timers - _TIMERS, [*helpers, *_timer_bindings(tree, timers)]) if lines is not None else None
     for qualname, func in _test_functions(tree, markers):
+        if lines is not None and needle is not None and func.end_lineno is not None and not needle.search("".join(lines[func.lineno - 1 : func.end_lineno])):  # type: ignore[attr-defined]
+            continue  # no measurement is spelled in the function's own text: nothing in it can carry a duration
         loops = [(n.lineno, n.end_lineno or n.lineno) for n in _own_nodes(func) if isinstance(n, (ast.For, ast.AsyncFor, ast.While))]
         analysis = _Analysis(aliases, helpers, timers, loops)
         analysis.run(func.body, False)  # type: ignore[attr-defined]
         _skip_after_measure(func, analysis)
         out.extend(Finding(rel, line, rule, f"{qualname}: {what}") for line, rule, what in analysis.problems)
     return out
+
+
+def _timer_bindings(tree: ast.Module, timers: frozenset[str]) -> list[str]:
+    """The local names an import binds to something on a timer's dotted path (``from time import perf_counter as pc`` binds ``pc``): a function may call a timer by that name alone."""
+    parts = {part for name in timers for part in name.split(".")}
+    out: list[str] = []
+    for node in nodes_of(tree, ast.Import, ast.ImportFrom):
+        module = [] if isinstance(node, ast.Import) else (node.module or "").split(".")
+        out.extend(alias.asname or alias.name.split(".")[0] for alias in node.names if parts.intersection([*module, *alias.name.split(".")]))
+    return out
+
+
+_MEASUREMENT_WORDS = r"time|bench|best_?of|min_?of|repeat|_seconds|_elapsed|_duration_s"
+
+
+def _measurement_words(timer_calls: Iterable[str], helpers: Iterable[str]) -> "re.Pattern[str]":
+    """A pattern that every file holding a measurement matches: a timer is reached through ``time`` or ``timeit`` (or an extra timer's dotted name), the
+    aggregating measurement helpers are spelled ``best_of``/``min_of``/``repeat``, a reported duration ends ``_seconds``/``_elapsed``/``_duration_s``, and
+    an outside helper is named."""
+    extra = [re.escape(part) for name in (*timer_calls, *helpers) for part in name.split(".") if part]
+    return re.compile("|".join([_MEASUREMENT_WORDS, *extra]), re.IGNORECASE)
 
 
 def find_single_shot_timing_assertion(
@@ -488,8 +517,11 @@ def find_single_shot_timing_assertion(
     timers = _TIMERS | frozenset(timer_calls)
     extra = tuple(single_shot_helpers)
     out: list[Finding] = []
+    needle = _measurement_words(timers - _TIMERS, extra)
     for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), markers, timers, extra))
+        if not needle.search(parsed.source):
+            continue  # nothing in the file can be a measurement: no timer, timeit, best-of or repeat helper, helper name or ``*_seconds`` value
+        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), markers, timers, extra, parsed.source))
     return sorted(out, key=lambda f: (f.path, f.line))
 
 

@@ -626,3 +626,59 @@ def test_a_test_function_under_a_compound_statement_or_class_is_still_read(tmp_p
     root = _corpus(tmp_path, {"test_x.py": textwrap.dedent(body).encode()})
     names = sorted(f.message.split(":")[0] for f in find_single_shot_timing_assertion(root, use_git=False))
     assert names == ["TestGroup.test_in_class", "test_in_except", "test_in_if"]
+
+
+def test_a_file_that_measures_nothing_is_not_analysed(tmp_path, monkeypatch):
+    """15.6 s on mlframe: every test function of every test file was analysed, though only a file that times something can hold a finding."""
+    from py_ci_shared import single_shot_timing_assertion as gate
+
+    (tmp_path / "test_plain.py").write_text("def test_adds():\n    assert 1 + 1 == 2\n", encoding="utf-8")
+    (tmp_path / "test_timed.py").write_text(
+        "import time\n\n\ndef test_fast():\n    t0 = time.perf_counter()\n    work = sum(range(10))\n    assert time.perf_counter() - t0 < 5\n",
+        encoding="utf-8",
+    )
+    seen: list[str] = []
+    real = gate._findings_in
+
+    def counting(tree, rel, *args, **kwargs):
+        seen.append(rel)
+        return real(tree, rel, *args, **kwargs)
+
+    monkeypatch.setattr(gate, "_findings_in", counting)
+    found = gate.find_single_shot_timing_assertion(tmp_path)
+    assert seen == ["test_timed.py"]
+    assert [f.path for f in found] == ["test_timed.py"]
+
+
+def test_an_extra_timer_and_an_outside_helper_are_still_found_by_name(tmp_path):
+    from py_ci_shared import single_shot_timing_assertion as gate
+
+    (tmp_path / "test_a.py").write_text(
+        "from fastclock import tick\n\n\ndef test_one():\n    a = tick()\n    b = tick()\n    assert b - a < 1\n", encoding="utf-8"
+    )
+    (tmp_path / "test_b.py").write_text("def test_two(helpers):\n    took = run_once()\n    other = run_once()\n    assert took < other\n", encoding="utf-8")
+    plain = gate.find_single_shot_timing_assertion(tmp_path)
+    configured = gate.find_single_shot_timing_assertion(tmp_path, timer_calls=["fastclock.tick"], single_shot_helpers=["run_once"])
+    assert plain == []
+    assert sorted({f.path for f in configured}) == ["test_a.py", "test_b.py"]
+
+
+def test_a_test_function_that_spells_no_measurement_is_not_analysed(tmp_path, monkeypatch):
+    """Within a file that times something, the other tests were analysed too."""
+    from py_ci_shared import single_shot_timing_assertion as gate
+
+    (tmp_path / "test_mixed.py").write_text(
+        "import time\n\n\ndef test_plain():\n    assert 1 + 1 == 2\n\n\ndef test_timed():\n    t0 = time.perf_counter()\n    t1 = time.perf_counter()\n    assert t1 - t0 < 5\n",
+        encoding="utf-8",
+    )
+    ran: list[int] = []
+    real = gate._Analysis.run
+
+    def counting(self, stmts, in_loop):
+        ran.append(stmts[0].lineno)
+        return real(self, stmts, in_loop)
+
+    monkeypatch.setattr(gate._Analysis, "run", counting)
+    found = gate.find_single_shot_timing_assertion(tmp_path)
+    assert ran == [9]
+    assert [f.line for f in found] == [11]
