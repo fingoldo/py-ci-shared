@@ -205,3 +205,19 @@ def test_an_unknown_extra_shape_slug_raises():
     """N-17: a typo in the opt-in (``nonempty_only_assert``) used to switch the shape off without a word."""
     with pytest.raises(ValueError, match="nonempty_only_assert"):
         _reasons("def test_x():\n    assert len(r) > 0\n", extra_shapes=["nonempty_only_assert"])
+
+
+def test_a_test_with_no_skip_call_is_judged_without_its_computing_statements_or_parent_table(monkeypatch):
+    """`_late_skip` collected the computing statements and a whole parent table before it looked for a skip call; almost no test has one."""
+    import ast
+
+    from py_ci_shared import nondiscriminating_shapes as module
+
+    tree = ast.parse("def test_a(x):\n    y = compute(x)\n    z = y + 1\n    assert z > 0\n\n\ndef test_b(x):\n    y = compute(x)\n    pytest.skip('late')\n")
+    calls: list[str] = []
+    real = module._computes
+    monkeypatch.setattr(module, "_computes", lambda node: calls.append(type(node).__name__) or real(node))
+    assert module._late_skip(tree.body[0]) is False
+    assert calls == []
+    assert module._late_skip(tree.body[1]) is True
+    assert calls

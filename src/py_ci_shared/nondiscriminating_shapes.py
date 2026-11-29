@@ -232,6 +232,9 @@ def _computes(node: ast.AST) -> bool:
 
 def _late_skip(func: ast.AST, aliases: Optional[ImportAliases] = None) -> bool:
     """A ``pytest.skip`` after the function assigned from a call, outside an ``if`` that probes the environment."""
+    skips = [n for n in _fast_walk(func) if _is_skip_call(n, aliases)]
+    if not skips:
+        return False  # almost every test: no skip call, so neither the computing statements nor the parent table are needed
     body = getattr(func, "body", [])
     computing = [n for n in _fast_walk(func) if _computes(n)]
     first_compute = min((getattr(n, "lineno", 0) for n in computing), default=None)
@@ -239,15 +242,16 @@ def _late_skip(func: ast.AST, aliases: Optional[ImportAliases] = None) -> bool:
         return False
     computed = _computed_names(computing)
     parents: dict[int, ast.AST] = {}
-    for p in _fast_walk(func):
-        for c in child_nodes(p):
-            parents[id(c)] = p
-    for node in _fast_walk(func):
+    for node in skips:
         line = getattr(node, "lineno", 0)
-        if not _is_skip_call(node, aliases) or line <= first_compute:
+        if line <= first_compute:
             continue
         if body and getattr(body[0], "lineno", None) == line:
             continue
+        if not parents:  # the whole parent table (a second walk over every node) only for a skip that can still decide the verdict
+            for p in _fast_walk(func):
+                for c in child_nodes(p):
+                    parents[id(c)] = p
         if not _under_environment_probe(node, parents, computed):
             return True
     return False
