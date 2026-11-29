@@ -57,7 +57,8 @@ from ._core.config import ConfigError
 import logging
 
 from ._toml_compat import tomllib
-from .committed_line_endings import _blobs, _cat_blobs  # one reader of index blobs; a second copy would drift
+from .committed_line_endings import _blobs, _cat_blobs, _git, _grep_blobs  # one reader of index blobs; a second copy would drift
+from ._core.git import GitError, run_git
 
 logger = logging.getLogger(__name__)
 
@@ -196,6 +197,129 @@ def _scan_text(path: str, text: str, shapes: Sequence[Shape], allow_marker: str)
     return out
 
 
+_ATOM_QUANTIFIER = re.compile(r"(?:[?*+]|\{(\d+)(?:,(\d*))?\})[?+]?")
+_MIN_PREFILTER_LITERAL = 3
+
+
+def required_literal(pattern: str) -> Optional[str]:
+    """The longest ASCII text every match of *pattern* must contain, or None when it is not a plain sequence (a group, an alternation, an inline flag).
+
+    Walks atoms (a literal character, an escaped punctuation mark, a class, ``.``, an escape such as ``\\d``), each with an
+    optional quantifier; an atom that may repeat zero times ends a run and is not part of it, a literal that may repeat joins
+    the run once and ends it. ``git grep -F`` for this text finds a superset of the blobs the regex can match in."""
+    best = run = ""
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch in "()|":
+            return None
+        literal: Optional[str] = None
+        if ch == "[":
+            j = i + 1
+            if j < n and pattern[j] == "^":
+                j += 1
+            if j < n and pattern[j] == "]":
+                j += 1
+            while j < n and pattern[j] != "]":
+                j += 2 if pattern[j] == "\\" else 1
+            if j >= n:
+                return None
+            i = j + 1
+        elif ch == "\\":
+            if i + 1 >= n:
+                return None
+            nxt = pattern[i + 1]
+            literal = nxt if (not nxt.isalnum() and nxt.isascii()) else None
+            i += 2
+        elif ch in "^$.":
+            i += 1
+        elif ch in "?*+{":
+            return None  # a quantifier with no atom, or a brace that is no quantifier
+        else:
+            literal = ch if ch.isascii() else None
+            i += 1
+        quantifier = _ATOM_QUANTIFIER.match(pattern, i)
+        minimum = 1
+        if quantifier is not None:
+            i = quantifier.end()
+            text = quantifier.group(0)
+            minimum = int(quantifier.group(1)) if quantifier.group(1) is not None else (1 if text[0] == "+" else 0)
+        elif i < n and pattern[i] == "{":
+            return None
+        if literal is not None and minimum >= 1:
+            run += literal
+            if quantifier is not None:
+                best, run = max(best, run, key=len), ""
+        else:
+            best, run = max(best, run, key=len), ""
+    best = max(best, run, key=len)
+    return best if len(best) >= _MIN_PREFILTER_LITERAL else None
+
+
+def _prefilter_literals(shapes: Sequence[Shape]) -> Optional[list[str]]:
+    """One required literal per shape, or None when any shape has none (then every blob must be read)."""
+    found = [required_literal(shape.regex.pattern) for shape in shapes]
+    return None if any(f is None for f in found) else [f for f in found if f is not None]
+
+
+def _blob_sizes(root: Path, shas: Sequence[str]) -> Optional[dict[str, int]]:
+    """Blob id -> size for every blob that exists (``git cat-file --batch-check``: the header only, no content)."""
+    proc = run_git(root, "cat-file", "--batch-check", stdin=("\n".join(shas) + "\n").encode("ascii") if shas else b"")
+    if proc.returncode != 0:
+        return None
+    out: dict[str, int] = {}
+    for line in proc.stdout.decode("ascii", "replace").split("\n"):
+        fields = line.split()
+        if len(fields) == 3 and fields[1] != "missing":
+            out[fields[0]] = int(fields[2])
+    return out
+
+
+def _prefiltered_contents(
+    root: Path, blobs: Mapping[str, str], shapes: Sequence[Shape], max_bytes: int
+) -> Optional[tuple[dict[str, Optional[bytes]], int, int, int]]:
+    """``(path -> content for the blobs that can hold a match, skipped_binary, skipped_large, scanned without being read)``; None when git cannot prefilter.
+
+    A blob that holds none of the shapes' required literals has no finding, so it is only COUNTED the way the reading route
+    counts it: a blob with a NUL in its first 8000 bytes is binary, one over *max_bytes* is large, a missing one is unreadable
+    (its path maps to None). The NUL test reads only the blobs ``git grep`` finds a NUL in (a few dozen of 37,000)."""
+    literals = _prefilter_literals(shapes)
+    if literals is None:
+        return None
+    try:
+        if _git(root, "ls-files", "-u", "-z"):
+            return None  # a conflicted path has several blobs: let the reading route pick one
+        sizes = _blob_sizes(root, sorted(set(blobs.values())))
+        nul_paths = _grep_blobs(root, "-P", "-e", r"\x00")
+        hit_paths = _grep_blobs(root, "-F", *[arg for literal in literals for arg in ("-e", literal)])
+    except (GitError, CorpusError) as exc:
+        logger.debug("git prefilter unavailable, reading every blob: %s", exc)
+        return None
+    if sizes is None or nul_paths is None or hit_paths is None:
+        return None
+    nul_data = _cat_blobs(root, sorted({blobs[p] for p in nul_paths if p in blobs and blobs[p] in sizes}))
+    contents: dict[str, Optional[bytes]] = {}
+    binary = large = unread = 0
+    wanted: dict[str, list[str]] = {}
+    for path, sha in blobs.items():
+        if sha not in sizes:
+            contents[path] = None
+        elif path in nul_paths and b"\0" in nul_data.get(sha, b"")[:_BINARY_PROBE]:
+            binary += 1
+        elif sizes[sha] > max_bytes:
+            large += 1
+        elif path in hit_paths:
+            wanted.setdefault(sha, []).append(path)
+        else:
+            unread += 1
+    read = _cat_blobs(root, sorted(wanted))
+    for sha, paths in wanted.items():
+        for path in paths:
+            contents[path] = read.get(sha)
+    return contents, binary, large, unread
+
+
 def _check_blob(path: str, data: Optional[bytes], shapes: Sequence[Shape], report: ScanReport, allow_marker: str, max_bytes: int) -> None:
     if data is None:
         report.unreadable.append(path)
@@ -237,9 +361,15 @@ def scan_tracked_secret_shapes(
         everything = _blobs(root)
         blobs = {p: s for p, s in everything.items() if not _excluded(p, patterns)}
         report.skipped_excluded = len(everything) - len(blobs)
-        contents = _cat_blobs(root, sorted(set(blobs.values())))
-        for path in sorted(blobs):
-            _check_blob(path, contents.get(blobs[path]), compiled, report, allow_marker, max_bytes)
+        pre = _prefiltered_contents(root, blobs, compiled, max_bytes)
+        if pre is None:
+            contents = _cat_blobs(root, sorted(set(blobs.values())))
+            for path in sorted(blobs):
+                _check_blob(path, contents.get(blobs[path]), compiled, report, allow_marker, max_bytes)
+        else:
+            by_path, report.skipped_binary, report.skipped_large, report.scanned = pre
+            for path in sorted(by_path):
+                _check_blob(path, by_path[path], compiled, report, allow_marker, max_bytes)
     else:
         for item in sorted({Path(f) for f in files}):
             rel = item.as_posix()

@@ -244,3 +244,55 @@ def test_the_gate_still_fails_on_a_malformed_config_and_on_a_real_finding(tmp_pa
     seeded = _repo(tmp_path / "b", {"pyproject.toml": WIDE_CONFIG, "bad.py": f"{FAKE}\n".encode()})
     with pytest.raises(AssertionError, match="secret-shaped"):
         tss.assert_no_tracked_secret_shapes(seeded)
+
+
+@pytest.mark.parametrize(
+    ("pattern", "literal"),
+    [
+        ("sk-or-v1-[0-9a-f]{32,}", "sk-or-v1-"),
+        ("[Bb]earer [A-Za-z0-9._~+/-]{32,}=*", "earer "),
+        ("hf_[A-Za-z0-9]{34,}", "hf_"),
+        ("oauth2v2_[0-9a-f]{20,}", "oauth2v2_"),
+        (r"key\.[a-z]{3}", "key."),
+        ("abcd?[0-9]", "abc"),  # the d is optional
+        ("ab[0-9]", None),
+        ("(int_)?abcd", None),
+        ("abcd|efgh", None),
+        ("a{2}bcd", "bcd"),
+        (r"\d{3}xyz", "xyz"),
+    ],
+)
+def test_required_literal(pattern, literal):
+    assert tss.required_literal(pattern) == literal
+
+
+def test_every_text_a_regex_matches_holds_its_required_literal():
+    import re
+
+    cases = {"sk-or-v1-[0-9a-f]{4,}": "x sk-or-v1-abcd1234 y", "[Bb]earer [A-Za-z0-9]{3,}=*": "Authorization: bearer abc123", r"ab+c{2}d": "zabbbccd", "x*yz[0-9]+k": "yz9k"}
+    for pattern, text in cases.items():
+        assert re.search(pattern, text)
+        literal = tss.required_literal(pattern)
+        assert literal is None or literal in text
+
+
+def test_the_prefilter_reads_only_the_blobs_that_can_match_and_counts_the_rest_like_a_full_read(tmp_path, monkeypatch):
+    files = {f"clean{i}.py": f"x = {i}\n".encode() for i in range(20)}
+    files["hit.py"] = f'TOKEN = "sk-or-v1-{"0f" * 20}"\n'.encode()
+    files["near.py"] = b"# sk-or-v1- is the prefix of an OpenRouter key\n"
+    files["blob.bin"] = b"\0\0 sk-or-v1-" + b"0f" * 20
+    files["late_nul.bin"] = b"a" * 9000 + b"\0 sk-or-v1-" + b"0f" * 20 + b"\n"
+    files["big.txt"] = (b"sk-or-v1-" + b"0f" * 20 + b"\n") * 400
+    repo = _repo(tmp_path, files)
+    shapes = {"or": "sk-or-v1-[0-9a-f]{32,}"}
+    read: "list[int]" = []
+    real = tss._cat_blobs
+    monkeypatch.setattr(tss, "_cat_blobs", lambda root, shas: read.append(len(shas)) or real(root, shas))
+    fast = tss.scan_tracked_secret_shapes(repo, shapes=shapes, max_bytes=10000, min_files=0)
+    monkeypatch.setattr(tss, "_prefiltered_contents", lambda *a, **k: None)
+    full = tss.scan_tracked_secret_shapes(repo, shapes=shapes, max_bytes=10000, min_files=0)
+    assert [(f.path, f.line, f.key) for f in fast.findings] == [(f.path, f.line, f.key) for f in full.findings]
+    assert {f.path for f in fast.findings} == {"hit.py", "late_nul.bin"}
+    assert fast.summary() == full.summary()
+    assert (fast.skipped_binary, fast.skipped_large) == (1, 1)
+    assert read[0] <= 3 and read[0] < read[-1] / 4  # the NUL holders, then the candidates; the full read took every blob
