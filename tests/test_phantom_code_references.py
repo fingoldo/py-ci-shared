@@ -462,3 +462,55 @@ def test_repo_local_prefix_rule_only_judges_names_of_this_repo(tmp_path: Path) -
         "pkg/doc.py:1: `to_plotly_json()` names nothing declared in this repo",
         "pkg/doc.py:1: `mypkg_gone()` names nothing declared in this repo",
     ]
+
+
+def test_declarations_constants_and_comment_lines_come_from_the_index_and_the_shared_token_cache(tmp_path, monkeypatch):
+    """Five passes visited every node of every file and `_python_comment_lines` ran its own tokenizer: same declarations and lines, from the index and `comment_tokens`."""
+    import ast
+    import tokenize
+
+    from py_ci_shared import phantom_code_references as module
+
+    source = (
+        "import os\nfrom pkg import thing as other\n\nLIMIT = 3\nFLAG: bool = True\n\n\nclass Box:\n    '''Doc `Box`.'''\n    size = 1\n\n    def __init__(self, width):\n        self.width = width  # keeps `width` here\n\n\n"
+        'def helper(a, *, b=2):\n    """Names `helper`."""\n    return {\'key\': a, \'other_key\': b}  # trailing\n'
+    )
+    path = tmp_path / "mod.py"
+    path.write_text(source, encoding="utf-8")
+    tree = ast.parse(source)
+    reference_lines = {}
+    lines = source.splitlines()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+            for lineno in range(node.lineno, (node.end_lineno or node.lineno) + 1):
+                reference_lines[lineno] = lines[lineno - 1]
+    import io
+
+    for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+        if tok.type == tokenize.COMMENT:
+            reference_lines.setdefault(tok.start[0], tok.string)
+    reference_names: set[str] = set()
+    members: dict = {}
+    bases: dict = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            module._collect_class(node, reference_names, members, bases)
+        else:
+            module._collect_non_class(node, reference_names)
+    real_walk = module._fast_walk
+
+    def no_module_walk(node):
+        assert not isinstance(node, ast.Module), "full walk of a module"
+        return real_walk(node)
+
+    monkeypatch.setattr(module, "_fast_walk", no_module_walk)
+    assert not hasattr(module, "tokenize")  # no tokenizer of its own left: the comment tokens are `_core.source.comment_tokens`
+    assert module._python_comment_lines(source, tree) == sorted(reference_lines.items())
+    names: set[str] = set()
+    got_members: dict = {}
+    got_bases: dict = {}
+    module._collect_file(path, names, got_members, got_bases)
+    assert names == reference_names | {"mod"} and got_members == members and got_bases == bases
+    assert module._names_imported_by(path) == frozenset({"os", "other"})
+    exact, words, constants = module._data_name_index([path])
+    assert {"key", "other_key"} <= exact and "key" in words and "key" in constants

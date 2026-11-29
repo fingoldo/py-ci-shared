@@ -49,10 +49,8 @@ from ._core.unparse import unparse_stable
 import errno
 import functools
 import importlib
-import io
 import logging
 import re
-import tokenize
 import types
 from collections.abc import Iterable
 from pathlib import Path
@@ -60,7 +58,8 @@ from typing import Optional
 
 from ._ci_install_parts import is_stdlib
 from ._core import DEFAULT_EXCLUDE, SourceError, iter_files, load_json, parse_source, read_source, relative_posix
-from ._core.node_index import walk as _fast_walk
+from ._core.node_index import nodes_of, walk as _fast_walk
+from ._core.source import comment_tokens
 from ._phantom_vocabulary import is_sql_token, local_package_prefixes, stdlib_names
 
 __all__ = [
@@ -338,7 +337,8 @@ def _collect_file(path: Path, names: set[str], members: dict[str, set[str]], bas
     except SourceError as exc:
         logger.warning("phantom_code_references: %s was skipped, its names are not known: %s", path, exc)
         return
-    for node in _fast_walk(tree):
+    # the index query, in walk order: only these node types declare anything (every other node was a no-op in `_collect_non_class`)
+    for node in nodes_of(tree, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.Assign, ast.AnnAssign, ast.Import, ast.ImportFrom):
         if isinstance(node, ast.ClassDef):
             _collect_class(node, names, members, bases)
         else:
@@ -408,9 +408,7 @@ def _is_test_file(path: Path) -> bool:
 
 def _docstring_ids(tree: ast.Module) -> set[int]:
     """``id()`` of the bare string statements (docstrings) of a module."""
-    return {
-        id(node.value) for node in _fast_walk(tree) if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)
-    }
+    return {id(node.value) for node in nodes_of(tree, ast.Expr) if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)}
 
 
 def _data_name_index(files: Iterable[Path]) -> "tuple[frozenset[str], dict[str, frozenset[int]], list[str]]":
@@ -431,8 +429,8 @@ def _data_name_index(files: Iterable[Path]) -> "tuple[frozenset[str], dict[str, 
             continue
         docstrings = _docstring_ids(tree)
         production = not _is_test_file(path)
-        for node in _fast_walk(tree):
-            if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstrings and node.value:
+        for node in nodes_of(tree, ast.Constant):
+            if isinstance(node.value, str) and id(node) not in docstrings and node.value:
                 if production:
                     exact.add(node.value)
                 index = len(constants)
@@ -451,10 +449,9 @@ def _names_imported_by(path: Path) -> frozenset[str]:
     except SourceError:  # best-effort: an unparsable file imports nothing here; the comment check reports the file itself
         return frozenset()
     out: set[str] = set()
-    for node in _fast_walk(tree):
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            for alias in node.names:
-                out.add((alias.asname or alias.name).split(".")[0])
+    for node in nodes_of(tree, ast.Import, ast.ImportFrom):
+        for alias in node.names:
+            out.add((alias.asname or alias.name).split(".")[0])
     return frozenset(out)
 
 
@@ -463,13 +460,14 @@ def _python_comment_lines(source: str, tree: ast.Module) -> list[tuple[int, str]
     and attribute docstrings; an assigned triple-quoted literal such as ``SQL = ...`` is code, not documentation)."""
     lines = source.splitlines()
     out: dict[int, str] = {}
-    for node in _fast_walk(tree):
-        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+    for node in nodes_of(tree, ast.Expr):
+        if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
             for lineno in range(node.lineno, (node.end_lineno or node.lineno) + 1):
                 out[lineno] = lines[lineno - 1] if lineno - 1 < len(lines) else ""
-    for tok in tokenize.generate_tokens(io.StringIO(source).readline):
-        if tok.type == tokenize.COMMENT:
-            out.setdefault(tok.start[0], tok.string)
+    # no '#', no COMMENT token (and the source parsed): the tokenizer is skipped; the tokens of a source are shared with every other gate that asks
+    if "#" in source:
+        for line, text in comment_tokens(source):
+            out.setdefault(line, text)
     return sorted(out.items())
 
 
