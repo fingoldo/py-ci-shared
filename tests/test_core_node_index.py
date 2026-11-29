@@ -144,3 +144,21 @@ def test_import_statements_are_the_imports_of_the_type_index_found_without_build
     for path in sorted(src.rglob("*.py"))[:200]:
         tree = parse_file(path)
         assert {id(n) for n in import_statements(tree)} == {id(n) for n in nodes_of(tree, ast.Import, ast.ImportFrom)}, path.name
+
+
+def test_docstring_ids_equal_the_walk_they_replaced_and_are_kept_per_tree():
+    """`docstring_ids` walked every node of the tree on every call (three gates ask); the docstring owners now come from the type index and the set is memoised per tree."""
+    import ast
+
+    from py_ci_shared._core.node_index import docstring_ids
+
+    tree = ast.parse('"""Module."""\n\n\nclass K:\n    """Class."""\n\n    def m(self):\n        """Method."""\n        "not a docstring"\n\n\nasync def f():\n    x = "plain"\n    return x\n')
+    reference = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
+            first = node.body[0]
+            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+                reference.add(id(first.value))
+    assert len(reference) == 3
+    assert docstring_ids(tree) == reference
+    assert docstring_ids(tree) is docstring_ids(tree)

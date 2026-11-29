@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+
 import json
 from pathlib import Path
 
@@ -332,3 +333,21 @@ def test_type_bounds_and_significance_levels_are_not_a_duplicated_set(tmp_path: 
     _write(tmp_path, "a.py", [f"X = {pair}"])
     _write(tmp_path, "b.py", [f"Y = {pair}"])
     assert _find(tmp_path) == []
+
+
+def test_sites_come_from_the_type_index_in_walk_order_without_a_walk_of_every_node(tmp_path, monkeypatch):
+    """Only ifs, assignments, comparisons, defs and string nodes can yield a site: `_sites` asks the type index for them (walk order kept) instead of visiting every node."""
+    import ast
+
+    from py_ci_shared import drifted_duplicate_literals as module
+    from py_ci_shared._core import scan_python
+
+    path = tmp_path / "a.py"
+    path.write_text("LIMITS = (30, 40, 50)\n\n\ndef f(x):\n    if x > 30:\n        return 'between 30 and 40'\n    return [i for i in range(3)]\n", encoding="utf-8")
+    parsed = next(iter(scan_python(tmp_path, use_git=False)))
+    expected = [(s.line, s.kind, s.values) for s in module._sites(parsed, frozenset())]
+    real_walk = module.shared_walk
+    walks: list[object] = []
+    monkeypatch.setattr(module, "shared_walk", lambda node: walks.append(node) or real_walk(node))
+    assert [(s.line, s.kind, s.values) for s in module._sites(parsed, frozenset())] == expected and expected
+    assert not [n for n in walks if isinstance(n, ast.Module)]  # the ladder walks only an `if` test
