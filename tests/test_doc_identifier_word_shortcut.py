@@ -25,11 +25,14 @@ def test_whole_word_token_is_answered_from_the_word_set() -> None:
     assert CountingText.searches == 0
 
 
-def test_absent_token_still_searches_the_corpus() -> None:
+def test_absent_word_token_is_searched_in_the_vocabulary_and_a_non_word_token_in_the_corpus() -> None:
     CountingText.searches = 0
     corpus = CountingText(CORPUS)
     words = _words(corpus)
+    # a token made of word characters can only occur inside one word of the corpus: the few megabytes of distinct words are searched, not the corpus
     assert _membership(["gamma_delta"], corpus, words) == {"gamma_delta": False}
+    assert CountingText.searches == 0
+    assert _membership(["gamma.delta"], corpus, words) == {"gamma.delta": False}
     assert CountingText.searches == 1
 
 
