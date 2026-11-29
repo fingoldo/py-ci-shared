@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.19)
 
+- `constant_fallback_cache_key` skips a file whose text has no `except` or none of the digest / cache-key name patterns (a finding is an except handler in a function whose name or decorator matches an unanchored pattern, so the file text matches it too): mlframe `src` / `tests` 14.5 / 17.3 s to 10.9 / 4.8 s CPU, autopsia `tests` 5.2 s to 1.4 s, parse warm; identical findings (0, 1 and 2). Nothing to do.
+
 - `latched_availability_flags` skips a file with no `except` keyword (both of its findings sit in a handler) before collecting any function's own scope: mlframe `src` / `tests` 26.8 / 32.2 s to 15.1 / 7.4 s CPU, autopsia `tests` 8.1 s to 1.7 s, parse warm; identical findings (6, 2 and 1). Nothing to do.
 
 - `ci_install_covers_entry_imports` (through `_import_graph.ModuleIndex.is_sibling`) asks the "is this name a sibling script module" file-system question once per (directory, name) for the life of an index, not once per import statement (mlframe 62.9 / 47.9 s to 43.4 / 38.4 s CPU, autopsia 9.2 / 9.6 s to 7.6 / 9.1 s, two alternated rounds, parse warm; the same result: no gap on any of the three trees). Nothing to do.

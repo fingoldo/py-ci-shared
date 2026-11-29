@@ -162,3 +162,25 @@ def test_an_empty_corpus_fails_the_floor(tmp_path):
 def test_exclude_skips_paths_by_fragment(tmp_path):
     root = _corpus(tmp_path, {"gen/m.py": VIOLATION.encode(), "lib/m.py": VIOLATION.encode()})
     assert [f.path for f in find_constant_fallback_cache_key(root, use_git=False, exclude=("gen/",))] == ["lib/m.py"]
+
+
+def test_a_file_without_an_except_or_a_key_like_name_is_not_walked(tmp_path, monkeypatch):
+    """A finding is an except handler in a function named like a digest/key builder (or decorated like one): the text of any other file cannot hold one."""
+    from py_ci_shared import constant_fallback_cache_key as module
+
+    root = _corpus(
+        tmp_path,
+        {
+            "plain.py": b"def helper(x):\n    return x + 1\n",
+            "no_name.py": b"def helper(x):\n    try:\n        return int(x)\n    except ValueError:\n        return 0\n",
+            "no_except.py": b"def config_digest(x):\n    return repr(x)\n",
+            "bad.py": VIOLATION.encode(),
+            "decorated.py": b"@cache_key\ndef g(x):\n    try:\n        return repr(x)\n    except Exception:\n        return ''\n",
+        },
+    )
+    seen: list[str] = []
+    real = module._findings_in
+    monkeypatch.setattr(module, "_findings_in", lambda tree, rel, *a: seen.append(rel) or real(tree, rel, *a))
+    found = find_constant_fallback_cache_key(root, use_git=False)
+    assert sorted(f.path for f in found) == ["bad.py", "decorated.py"]
+    assert sorted(seen) == ["bad.py", "decorated.py"]

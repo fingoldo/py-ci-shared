@@ -211,6 +211,8 @@ def find_constant_fallback_cache_key(
     for parsed in scan:
         if any(fragment in parsed.rel for fragment in skipped):
             continue
+        if "except" not in parsed.source or not (_NAME.search(parsed.source) or _DECORATOR.search(parsed.source)):
+            continue  # a finding is an except handler in a function whose NAME (or decorator) matches these unanchored patterns, so the text matches them too
         out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.source.splitlines()))
     return sorted(out, key=lambda f: (f.path, f.line))
 
