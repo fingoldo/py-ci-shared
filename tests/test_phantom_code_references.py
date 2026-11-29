@@ -514,3 +514,24 @@ def test_declarations_constants_and_comment_lines_come_from_the_index_and_the_sh
     assert module._names_imported_by(path) == frozenset({"os", "other"})
     exact, words, constants = module._data_name_index([path])
     assert {"key", "other_key"} <= exact and "key" in words and "key" in constants
+
+
+def test_a_python_file_without_a_backtick_is_neither_tokenized_nor_asked_for_its_imports(tmp_path, monkeypatch):
+    """Only backticked tokens are judged: a file with no backtick skips the comment tokens and the import list, and an unparsable one is still reported."""
+    from py_ci_shared import phantom_code_references as module
+
+    plain = tmp_path / "plain.py"
+    plain.write_text("import os\n\n\ndef f():\n    # no backtick here\n    return os.sep\n", encoding="utf-8")
+    ticked = tmp_path / "ticked.py"
+    ticked.write_text("import os\n\n\ndef f():\n    # see `nosuchpkg.thing` for the separator\n    return os.sep\n", encoding="utf-8")
+    broken = tmp_path / "broken.py"
+    broken.write_text("def f(:\n    pass\n", encoding="utf-8")
+    comment_calls: list[str] = []
+    import_calls: list[str] = []
+    real_lines, real_imports = module._python_comment_lines, module._names_imported_by
+    monkeypatch.setattr(module, "_python_comment_lines", lambda source, tree: comment_calls.append(source[:12]) or real_lines(source, tree))
+    monkeypatch.setattr(module, "_names_imported_by", lambda path: import_calls.append(path.name) or real_imports(path))
+    out = module.find_phantom_code_references([plain, ticked, broken], tmp_path, module.python_declarations([plain, ticked]))
+    assert any(v.startswith("ticked.py:5:") and "nosuchpkg.thing" in v for v in out)
+    assert any(v.startswith("broken.py:") for v in out)
+    assert len(comment_calls) == 1 and import_calls == ["ticked.py"]

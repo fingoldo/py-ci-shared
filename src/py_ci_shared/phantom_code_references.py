@@ -471,11 +471,16 @@ def _python_comment_lines(source: str, tree: ast.Module) -> list[tuple[int, str]
     return sorted(out.items())
 
 
-def _comment_lines_checked(path: Path) -> "tuple[list[tuple[int, str]], Optional[SourceError]]":
-    """``(lines, problem)``: comment/docstring lines, or the reason the file could not be read or parsed."""
+def _comment_lines_checked(path: Path, *, backticks_only: bool = False) -> "tuple[list[tuple[int, str]], Optional[SourceError]]":
+    """``(lines, problem)``: comment/docstring lines, or the reason the file could not be read or parsed.
+
+    With *backticks_only* a Python file whose text has no backtick returns no lines at all: the caller judges backticked tokens only, and the file was read and parsed (so
+    its problem, if any, is still reported) before the comment tokens were skipped."""
     try:
         if path.suffix == ".py":
             source, tree = parse_source(path)
+            if backticks_only and "`" not in source:
+                return [], None
             return _python_comment_lines(source, tree), None
         source = read_source(path)
     except SourceError as exc:
@@ -710,12 +715,14 @@ def find_phantom_code_references(
     violations: list[str] = []
     for path in files:
         rel = relative_posix(path, repo_root)
-        imported = _names_imported_by(path)
-        lines, problem = _comment_lines_checked(path)
+        lines, problem = _comment_lines_checked(path, backticks_only=True)
         if problem is not None and not allow_unparsed:
             violations.append(f"{rel}:{(problem.line if problem.line is not None else 1)}: {problem.kind}: {problem.message}")
+        imported: Optional[frozenset[str]] = None
         for lineno, text in lines:
             for m in _BACKTICK_RE.finditer(text):
+                if imported is None:
+                    imported = _names_imported_by(path)  # only a file with a backticked token needs its import list
                 token = m.group(1).strip()
                 problem_text = _token_problem(
                     token,

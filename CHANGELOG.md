@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.20)
 
+- `phantom_code_references` tokenizes a Python file for comment lines only when its text holds a backtick (the judged tokens are backticked) and asks for a file's import list only when it has one (autopsia 16.4 s to 14.5 s, glossum 15.2 s to 14.8 s CPU, parse warm; identical references: 0 and 15; an unparsable file is still reported). Nothing to do.
+
 - `ci_install_covers_entry_imports` builds one `ModuleIndex` per distinct root list for the whole scan instead of two per entry of every workflow job (mlframe 30.8 s to 23.7 s, autopsia 6.6 s to 5.9 s CPU, parse warm; the same result: no gap on any tree). Nothing to do.
 
 - `patch_target_read_at_call` builds the facts of a first-party module (a pass over each of its functions) the first time a patch needs them, not for every module of the package up front, reads the facts of the functions in one pass, and skips a test file whose text spells no `patch` (mlframe 22.9 s to 19.4 s CPU, autopsia and glossum within noise; identical findings: 0, 0 and 1). Nothing to do.
