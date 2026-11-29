@@ -62,9 +62,9 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 - `code_audit` scanners no longer open the extensionless files of a `.hypothesis` directory for a Python shebang (3,277 of autopsia's 3,356 extensionless files, once per scanner): the file walk of one scanner takes 0.34 / 0.38 s instead of 0.83 / 1.58 s CPU over autopsia, the same 3,466 files. Nothing to do.
 
-- `_core.scopes` collects a scope's own nodes without a `child_nodes` call and list per node, and `vacuous_loop_assertions`, `unresolved_imports` and `ci_install_covers_entry_imports` resolve paths through `resolve_cached` (the first resolved the repository root again for every file: 26.0 / 28.4 s to 20.1 / 19.1 s CPU over mlframe's `src`, the same 42 findings). Nothing to do.
+- `_core.scopes` collects a scope's own nodes without a `child_nodes` call and list per node (the scope collection alone over mlframe's `src`, three alternated rounds: 9.6 / 10.0 / 9.9 s to 7.1 / 7.9 / 8.1 s CPU, the same 4,504,750 nodes), and `vacuous_loop_assertions`, `unresolved_imports` and `ci_install_covers_entry_imports` resolve paths through `resolve_cached` (the first resolved the repository root again for every file: 26.0 / 28.4 s to 20.1 / 19.1 s CPU over mlframe's `src`, the same 42 findings). Nothing to do.
 
-- `comment_repo_paths` does not tokenize a Python file that has no `#` (the tokenizer was 65-80% of the gate's run; such a file has no comment token and its tree already parsed). Same findings. Nothing to do.
+- `comment_repo_paths` does not tokenize a Python file that has no `#` (the tokenizer was 65-80% of the gate's run; such a file has no comment token and its tree already parsed; mlframe `tests` 20.3 s to 18.3 s, autopsia `tests` 5.8 s to 5.0 s, glossum `tests` 5.6 s to 4.2 s CPU, parse warm, so a small gain where the corpus is mostly commented). Identical findings (11, 3, 47 and 55). Nothing to do.
 
 - `effect_assertion_parity.build_import_map` computes a module's own import edges (and parses its file) the first time a test reaches that module instead of for every module under each of its dotted names (autopsia 29.0 to 28.1 s, mlframe 106.9 to 88.1 s, glossum 19.8 to 15.6 s CPU, parse cold; the same map). Nothing to do.
 
