@@ -2,6 +2,16 @@
 
 Milestones only; the commit log has the detail. Versions are the release tags (`vX.Y.Z`).
 
+## Unreleased (next: 1.23.22)
+
+- `checkout_resolution` leaves a virtual environment out of the copy it probes whatever the directory is called (a `pyvenv.cfg` inside), not only `.venv` and `venv`: a venv kept in a checkout as `.venv-311` or `env` made the copy 53 s against 9-13 s without it (dash_app_core). The probe sees the same first-party files.
+
+- `effect_assertion_parity.build_import_map` and `find_unasserted_effects` parse and keep every module they reach with the cyclic collector paused (restored after, as `scan_python` and the code audit already do): the collector otherwise re-walks the trees just built. First call on the loaded host, alternated fresh processes, CPU seconds, identical map and findings: mlframe build 83.0 / 86.8 -> 53.7 / 51.9 (this and the `relative_to` change above), autopsia find 15.4 / 17.4 -> 10.9 / 10.8, glossum find 15.6 / 17.4 -> 9.2 / 8.7, mlframe find 20.6 / 21.8 -> 19.3 / 21.3 (none).
+
+- `effect_assertion_parity.build_import_map` makes each path repo-relative once instead of twice per import edge: a test reaches hundreds of modules through its one level of transitivity, which made 314,217 `Path.relative_to` calls over mlframe (about 97 s of a 207 s profile; `relative_to` is 20 us a call on Python 3.14). First call over mlframe 73.4 / 74.3 -> 67.9 / 63.5 s CPU (alternated fresh processes, loaded host), the same 2,505-module map.
+
+- `machine_specific_paths` searches a non-ASCII configuration file as UTF-8 bytes (`bytes.lower` and `bytes.find`, offsets mapped back to characters; a file with a lone surrogate or a letter that folds onto ASCII keeps the `str` route) and cuts a file into lines only when it has a candidate: over autopsia's 176 MB of JSON, YAML and scripts (158 MB of it non-ASCII) the configuration pass is 11.4 -> 9.0 s CPU (alternated, parse and read excluded) with the same 28,376 candidate offsets and the same findings.
+
 ## 1.23.21
 
 - `checkout_resolution` leaves a virtual environment out of the copy it probes whatever the directory is called (a `pyvenv.cfg` inside), not only `.venv` and `venv`: a venv kept in a checkout as `.venv-311` or `env` made the copy 53 s against 9-13 s without it (dash_app_core). The probe sees the same first-party files.
