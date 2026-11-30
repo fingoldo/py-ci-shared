@@ -271,7 +271,7 @@ def test_the_candidate_search_finds_every_line_the_regular_expression_finds(text
     from py_ci_shared import machine_specific_paths as gate
 
     lines = text.splitlines(keepends=True)
-    found = set(gate._candidate_line_numbers(text, lines))
+    found = set(gate._line_numbers_at(gate._candidate_offsets(text), lines))
     starts = [sum(len(line) for line in lines[:i]) for i in range(len(lines))]
     expected = {bisect_right(starts, m.start()) for m in gate._CANDIDATE.finditer(text)}
     assert expected <= found
@@ -287,7 +287,7 @@ def test_an_ascii_config_text_is_searched_without_the_slow_alternation(monkeypat
 
     monkeypatch.setattr(gate, "_CANDIDATE", Banned())
     text = f"alpha\nroot: D:{_BS}data\nbeta\n"
-    assert gate._candidate_line_numbers(text, text.splitlines(keepends=True)) == [2]
+    assert gate._line_numbers_at(gate._candidate_offsets(text), text.splitlines(keepends=True)) == [2]
 
 
 def test_a_config_file_with_a_folded_letter_is_still_read_by_the_expression(tmp_path):

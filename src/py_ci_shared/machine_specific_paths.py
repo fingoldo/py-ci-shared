@@ -239,14 +239,6 @@ def _line_numbers_at(offsets: "list[int]", lines_with_ends: "list[str]") -> "lis
     return sorted({bisect_right(starts, offset) for offset in offsets})
 
 
-def _candidate_line_numbers(text: str, lines_with_ends: "list[str]") -> "list[int]":
-    """1-based numbers of the lines of *text* (as ``splitlines`` cuts it) that hold a :data:`_CANDIDATE` match, in order.
-
-    A rule needs a candidate on its own line, so every other line has no hit; finding the few lines from match positions costs one scan
-    of the text instead of a marker check, a comment strip and a search on each line."""
-    return _line_numbers_at(_candidate_offsets(text), lines_with_ends)
-
-
 def _config_findings(tf: TextFile, allow: Sequence[re.Pattern[str]]) -> list[Finding]:
     out: list[Finding] = []
     offsets = _candidate_offsets(tf.text)
