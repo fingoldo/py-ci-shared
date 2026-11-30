@@ -31,6 +31,7 @@ from __future__ import annotations
 import ast
 import re
 from bisect import bisect_right
+from itertools import accumulate
 from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Any, Optional, Union
@@ -174,24 +175,68 @@ _FOLDS_ONTO_ASCII = ("\u212a", "\u017f", "\u0131", "\u0130")
 _CANDIDATE_NEEDLES = (":/", ":" + chr(92), "/home/", "/users/", ".cache", "stanza_resources")
 
 
+#: UTF-8 spellings of :data:`_FOLDS_ONTO_ASCII`; each starts with a lead byte, so a match is always a whole character.
+_FOLD_BYTES = tuple(char.encode("utf-8") for char in _FOLDS_ONTO_ASCII)
+
+
+def _find_all(haystack: "Union[str, bytes]", needle: "Union[str, bytes]", into: "list[int]") -> None:
+    at = haystack.find(needle)  # type: ignore[arg-type]
+    while at != -1:
+        into.append(at)
+        at = haystack.find(needle, at + 1)  # type: ignore[arg-type]
+
+
+def _candidate_offsets_of_bytes(text: str) -> "Optional[list[int]]":
+    """:func:`_candidate_offsets` of a non-ASCII *text* from its UTF-8 bytes: ``bytes.lower`` folds ASCII letters only, which is all a needle is made of, and costs a quarter of ``str.lower`` on a text of 2-byte characters (``labels_ru.json``: 10 MB). None when the text has a character that folds onto an ASCII letter or cannot be encoded: the caller reads it the long way."""
+    try:
+        data = text.encode("utf-8")
+    except UnicodeEncodeError:  # a lone surrogate (an undecodable byte kept by an error handler): the str route reads it
+        return None
+    if any(fold in data for fold in _FOLD_BYTES):
+        return None
+    lowered = data.lower()
+    found: list[int] = []
+    for needle in _CANDIDATE_NEEDLES:
+        _find_all(lowered, needle.encode("ascii"), found)
+    if not found:
+        return []
+    found.sort()
+    offsets: list[int] = []
+    done_bytes = done_chars = 0
+    for at in found:  # a needle starts with an ASCII character, so every byte offset is a character boundary
+        done_chars += len(data[done_bytes:at].decode("utf-8"))
+        done_bytes = at
+        offsets.append(done_chars)
+    return offsets
+
+
 def _candidate_offsets(text: str) -> "list[int]":
     """Offsets inside every :data:`_CANDIDATE` match of *text*, and possibly inside a few more (a colon that no letter precedes): the lines to read, never fewer.
 
     The expression is the cost of this gate on a large corpus (17.6 s over the 176 MB of JSON, YAML and scripts of autopsia, 18,743 matches): a case-insensitive alternation is tried at every character. Six ``str.find`` loops over the
-    lower-cased text find the same places at memory speed. The lower-cased text is used only when it is as long as the original and no character folds onto an ASCII letter, so every offset is the original's.
+    lower-cased text find the same places at memory speed. The lower-cased text is used only when it is as long as the original and no character folds onto an ASCII letter, so every offset is the original's. A text of non-ASCII
+    characters (158 of the 176 MB) is searched as UTF-8 bytes instead, where lowering and ``find`` run on bytes.
     """
-    if not text.isascii() and any(char in text for char in _FOLDS_ONTO_ASCII):
-        return [m.start() for m in _CANDIDATE.finditer(text)]
+    if not text.isascii():
+        by_bytes = _candidate_offsets_of_bytes(text)
+        if by_bytes is not None:
+            return by_bytes
+        if any(char in text for char in _FOLDS_ONTO_ASCII):
+            return [m.start() for m in _CANDIDATE.finditer(text)]
     lowered = text.lower()
     if len(lowered) != len(text):
         return [m.start() for m in _CANDIDATE.finditer(text)]
     offsets: list[int] = []
     for needle in _CANDIDATE_NEEDLES:
-        at = lowered.find(needle)
-        while at != -1:
-            offsets.append(at)
-            at = lowered.find(needle, at + 1)
+        _find_all(lowered, needle, offsets)
     return offsets
+
+
+def _line_numbers_at(offsets: "list[int]", lines_with_ends: "list[str]") -> "list[int]":
+    """1-based numbers of the lines that hold the character *offsets*, in order."""
+    starts = [0, *accumulate(map(len, lines_with_ends))]  # one start per line (the last entry is the text's end, no line begins there)
+    starts.pop()
+    return sorted({bisect_right(starts, offset) for offset in offsets})
 
 
 def _candidate_line_numbers(text: str, lines_with_ends: "list[str]") -> "list[int]":
@@ -199,19 +244,15 @@ def _candidate_line_numbers(text: str, lines_with_ends: "list[str]") -> "list[in
 
     A rule needs a candidate on its own line, so every other line has no hit; finding the few lines from match positions costs one scan
     of the text instead of a marker check, a comment strip and a search on each line."""
-    starts: list[int] = []
-    at = 0
-    for line in lines_with_ends:
-        starts.append(at)
-        at += len(line)
-    return sorted({bisect_right(starts, offset) for offset in _candidate_offsets(text)})
+    return _line_numbers_at(_candidate_offsets(text), lines_with_ends)
 
 
 def _config_findings(tf: TextFile, allow: Sequence[re.Pattern[str]]) -> list[Finding]:
     out: list[Finding] = []
-    candidates = _candidate_line_numbers(tf.text, tf.text.splitlines(keepends=True))
-    if not candidates:
-        return out
+    offsets = _candidate_offsets(tf.text)
+    if not offsets:
+        return out  # nearly every file: the lines are cut only for a file that has a candidate
+    candidates = _line_numbers_at(offsets, tf.text.splitlines(keepends=True))
     lines = tf.text.splitlines()
     for number in candidates:
         raw = lines[number - 1]

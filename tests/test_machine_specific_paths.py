@@ -295,3 +295,51 @@ def test_a_config_file_with_a_folded_letter_is_still_read_by_the_expression(tmp_
     _write(tmp_path, "settings.yml", "home: /u\u017fers/bob/data\n")
     found = find_machine_specific_paths(tmp_path, use_git=False)
     assert [(f.path, f.rule) for f in found] == [("settings.yml", "user-home-path")]
+
+
+_NON_ASCII_TEXTS = (
+    f"\u0431\u0443\u043a\u0432\u044b z:{_BS}data\n\u00fcber://x\n/Users/carol/proj\n",
+    "\u043f\u0443\u0442\u044c: /HOME/\u0430\u043b\u0438\u0441\u0430/x .CACHE/torch stanza_Resources\n",
+    "\u0431\u0443\u043a\u0432\u044b \u0431\u0435\u0437 \u043f\u0443\u0442\u0435\u0439\n" * 3,
+    "caf\u00e9\r\nQ:/two\rthree\u2028:/ four\n\u0130 .cache",
+)
+
+
+@pytest.mark.parametrize("text", _NON_ASCII_TEXTS)
+def test_a_non_ascii_text_is_searched_as_bytes_and_yields_the_offsets_of_the_str_search(text):
+    """The UTF-8 route returns character offsets, the same set the lower-cased str search finds."""
+    from py_ci_shared import machine_specific_paths as gate
+
+    by_str = []
+    lowered = text.lower()
+    if len(lowered) == len(text) and not any(char in text for char in gate._FOLDS_ONTO_ASCII):
+        for needle in gate._CANDIDATE_NEEDLES:
+            gate._find_all(lowered, needle, by_str)
+        assert sorted(gate._candidate_offsets(text)) == sorted(by_str)
+        assert gate._candidate_offsets_of_bytes(text) is not None
+    else:
+        assert gate._candidate_offsets_of_bytes(text) is None  # a folding letter: the expression reads it
+
+
+def test_a_lone_surrogate_or_a_folding_letter_leaves_the_bytes_route_to_the_str_route():
+    from py_ci_shared import machine_specific_paths as gate
+
+    assert gate._candidate_offsets_of_bytes("x \ud800 /home/a/") is None
+    assert gate._candidate_offsets_of_bytes("\u0431 /u\u017fers/a/") is None
+    assert gate._candidate_offsets("x \ud800 /home/a/") == [4]
+
+
+def test_the_lines_of_a_file_with_no_candidate_are_never_cut(monkeypatch):
+    """Cutting a 10 MB JSON into lines to look up no candidate was 1.2 s of the gate's 9 s over autopsia's configuration: the cut waits for the first candidate."""
+    from py_ci_shared import machine_specific_paths as gate
+    from py_ci_shared._gate_report import TextFile
+
+    class NoCut(str):
+        def splitlines(self, *args, **kwargs):
+            raise AssertionError("the lines were cut for a file without a candidate")
+
+    for text in ("plain: value\n" * 4, "\u0431\u0443\u043a\u0432\u044b: value\n" * 4):
+        assert gate._config_findings(TextFile(Path("a.yml"), "a.yml", NoCut(text)), []) == []
+    hit = NoCut(f"root: D:{_BS}data\n")
+    with pytest.raises(AssertionError, match="lines were cut"):
+        gate._config_findings(TextFile(Path("a.yml"), "a.yml", hit), [])

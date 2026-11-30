@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## 1.23.21
 
+- `machine_specific_paths` searches a non-ASCII configuration file as UTF-8 bytes (`bytes.lower` and `bytes.find`, offsets mapped back to characters; a file with a lone surrogate or a letter that folds onto ASCII keeps the `str` route) and cuts a file into lines only when it has a candidate: over autopsia's 176 MB of JSON, YAML and scripts (158 MB of it non-ASCII) the configuration pass is 11.4 -> 9.0 s CPU (alternated, parse and read excluded) with the same 28,376 candidate offsets and the same findings.
+
 - The pytest plugin no longer starts automatic xdist workers on a run with `--cov` and no `-n`: pytest-cov 6.x has already chosen its serial controller by then, and the run died with `INTERNALERROR: 'Central' object has no attribute 'configure_node'` (a pre-push hook such as `pytest tests/ --cov=src --cov-fail-under=95` failed on every push). A coverage run stays serial unless `-n` is passed. Nothing to do.
 - `tests/test_deep_operator_chain_41_t1.py` no longer fails on Python 3.14 and 3.15 (23 red tests, never seen because the release matrix stops at 3.13): the interpreter's own parser overflows its C stack (`Stack overflow ... during compilation`) on a 30000-operand chain, and the test only recognised the older message (`during ast construction`) as that limit. The test now probes the longest chain the running interpreter parses from 30000, 20000, 10000, 5000 operands (20000 on 3.14 and 3.15, none on 3.12 and 3.13, where the parser cannot build the tree for even 3000 operands and the test still skips) and runs every gate on it; a new test pins that 3.14 and later reach at least 20000. Test change only; nothing to do.
 
