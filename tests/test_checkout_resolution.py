@@ -126,3 +126,19 @@ def test_a_worktree_resolves_its_own_package_when_another_checkout_is_first_on_t
     finally:
         for name in [m for m in sys.modules if m == "zz_wt_pkg" or m.startswith("zz_wt_pkg.")]:
             del sys.modules[name]
+
+
+def test_a_virtual_environment_under_any_name_is_not_copied(tmp_path):
+    """A venv kept in the checkout as ``.venv-311`` or ``env`` (a ``pyvenv.cfg`` inside) is third-party code: copying it cost 53 s against 9-13 s on dash_app_core."""
+    from py_ci_shared.checkout_resolution import _copy_ignore
+
+    repo = tmp_path / "repo"
+    (repo / ".venv-311" / "Lib").mkdir(parents=True)
+    (repo / ".venv-311" / "pyvenv.cfg").write_text("home = x\n", encoding="utf-8")
+    (repo / "env").mkdir()
+    (repo / "env" / "pyvenv.cfg").write_text("home = y\n", encoding="utf-8")
+    (repo / "src").mkdir()
+    (repo / "venv").mkdir()
+    (repo / "docs").mkdir()
+    skipped = _copy_ignore(str(repo), ["src", ".venv-311", "env", "venv", "docs", "__pycache__"])
+    assert skipped == {".venv-311", "env", "venv", "__pycache__"}

@@ -46,6 +46,17 @@ logger = logging.getLogger(__name__)
 _COPY_IGNORE = ("__pycache__", ".git", ".pytest_cache", ".mypy_cache", ".ruff_cache", "*.egg-info", ".venv", "venv", "node_modules")
 
 
+def _copy_ignore(directory: str, names: "list[str]") -> "set[str]":
+    """What ``copytree`` leaves out of *directory*: the fixed names, and any directory that is a virtual environment under another name (a ``pyvenv.cfg`` inside).
+
+    A venv kept in the checkout as ``.venv-311`` or ``env`` copied thousands of third-party files into the probe's workdir (53 s against 9-13 s on dash_app_core)."""
+    skipped = set(shutil.ignore_patterns(*_COPY_IGNORE)(directory, names))
+    for name in names:
+        if name not in skipped and os.path.isfile(os.path.join(directory, name, "pyvenv.cfg")):
+            skipped.add(name)
+    return skipped
+
+
 def _prefer_checkout(root: Path, module_names: list[str]) -> None:
     """Put the checkout's own package first on ``sys.path`` and forget copies imported from elsewhere.
 
@@ -108,7 +119,7 @@ def _run_probe_in_a_copy(
         shutil.rmtree(copy)
     # symlinks=True copies a link as a link. The default copies the TARGET's content, so a repo symlink to a home directory would put
     # that directory's files into the probe's workdir, where pytest prints and an upload could publish them.
-    shutil.copytree(repo_root, copy, symlinks=True, ignore=shutil.ignore_patterns(*_COPY_IGNORE))
+    shutil.copytree(repo_root, copy, symlinks=True, ignore=_copy_ignore)
     tests = copy / "tests"
     tests.mkdir(exist_ok=True)
     (tests / "test_zz_resolution_probe.py").write_text(
