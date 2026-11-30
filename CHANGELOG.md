@@ -2,6 +2,10 @@
 
 Milestones only; the commit log has the detail. Versions are the release tags (`vX.Y.Z`).
 
+## Unreleased (next: 1.23.23)
+
+- Python 3.14, the interpreter the owner develops on, is a blocking leg of `self-ci.yml` and of the default `--pythons` of `release_local.py` (it was a preview leg of the CI matrix and absent from the local release run, so 3.14-only breaks such as the 23 red 41-T1 tests were found by hand). A release run now takes one more Python version (about 15-20 minutes with two workers).
+
 ## 1.23.22
 
 - `checkout_resolution` leaves a virtual environment out of the copy it probes whatever the directory is called (a `pyvenv.cfg` inside), not only `.venv` and `venv`: a venv kept in a checkout as `.venv-311` or `env` made the copy 53 s against 9-13 s without it (dash_app_core). The probe sees the same first-party files.
