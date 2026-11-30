@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 import pytest
@@ -28,11 +29,14 @@ def _configure(repo: Path) -> None:
 class World:
     """A bare ``origin`` with its first commit pushed from ``a``; ``b`` is a second clone, standing for another session."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, template: "Path | None" = None) -> None:
         self.origin = root / "origin.git"
         self.a = root / "a"
         self.b = root / "b"
         self.logs = root / "logs"
+        if template is not None:
+            self._copy_of(template)
+            return
         _git(root, "init", "-q", "--bare", "-b", "master", str(self.origin))
         _git(root, "init", "-q", "-b", "master", str(self.a))
         _configure(self.a)
@@ -41,6 +45,20 @@ class World:
         _git(self.a, "push", "-q", "origin", "master")
         _git(root, "clone", "-q", str(self.origin), str(self.b))
         _configure(self.b)
+
+    def _copy_of(self, template: Path) -> None:
+        """The same world as the steps above build (about a dozen git runs), copied from one built once: only the origin's path inside the clones' config differs."""
+        for name in ("origin.git", "a", "b"):
+            shutil.copytree(template / name, self.origin.parent / name)
+        old = template / "origin.git"
+        for repo in (self.a, self.b):
+            config = repo / ".git" / "config"
+            text = config.read_bytes().decode("utf-8")
+            # git writes a Windows path into its config with every backslash doubled, so that spelling is replaced too.
+            spellings = ((str(old), str(self.origin)), (old.as_posix(), self.origin.as_posix()))
+            for before, after in (*spellings, *((b.replace("\\", "\\\\"), a.replace("\\", "\\\\")) for b, a in spellings)):
+                text = text.replace(before, after)
+            config.write_bytes(text.encode("utf-8"))
 
     def origin_has(self, name: str) -> bool:
         return run_git(self.origin, "cat-file", "-e", f"master:{name}").returncode == 0
@@ -51,10 +69,17 @@ class World:
         path.chmod(0o755)  # git runs a hook only when it is executable (POSIX); Windows ignores the bit
 
 
+@pytest.fixture(scope="module")
+def _world_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    root = tmp_path_factory.mktemp("world_template")
+    World(root)
+    return root
+
+
 @pytest.fixture
-def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
+def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _world_template: Path) -> World:
     monkeypatch.setattr(sp.time, "sleep", lambda _s: None)
-    return World(tmp_path)
+    return World(tmp_path, _world_template)
 
 
 def test_an_up_to_date_branch_is_pushed(world: World, capsys: pytest.CaptureFixture[str]) -> None:

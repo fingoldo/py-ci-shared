@@ -503,6 +503,20 @@ MIN_SCANNERS_PER_WORKER = 5
 _MIN_SCANNERS_PER_WORKER = MIN_SCANNERS_PER_WORKER  # old private name, kept for consumers that import it
 
 
+# A pool is spawned only for a corpus worth the spawn: each worker costs about 1.4 s before it scans anything (see above), and a tree of a few files
+# is scanned by all ~55 scanners in this process in well under a second (a test's two-file tree: 3.0 s wall through the pool, 0.3 s CPU). Below this
+# many bytes of Python source the scan runs in this process; the findings are identical, a crashed scanner is still reported through ``failed``.
+# ``PY_CI_SHARED_AUDIT_POOL_MIN_BYTES`` overrides it (``0``: always a pool when more than one worker fits).
+_POOL_MIN_SOURCE_BYTES = 64 * 1024
+
+
+def _pool_min_source_bytes() -> int:
+    import os
+
+    raw = os.environ.get("PY_CI_SHARED_AUDIT_POOL_MIN_BYTES", "").strip()
+    return int(raw) if raw.isdigit() else _POOL_MIN_SOURCE_BYTES
+
+
 def physical_cpu_count() -> int:
     """Physical cores, falling back to ``os.cpu_count()``.
 
@@ -712,6 +726,9 @@ def _run_scanners_parallel(
     tasks, local_only = _plan_pool_tasks(selected, root, exclude_dirs, consumer_roots)
     out: list[Finding] = []
     failed: dict[str, str] = {}
+    if tasks and _corpus_source_bytes(root, exclude_dirs) < _pool_min_source_bytes():
+        local_only.extend(name for name, *_ in tasks)
+        tasks = []
     if tasks:
         max_workers = _workers_for_memory(max_workers, root, exclude_dirs)
         if max_workers < 2:  # not even two workers fit beside this process: one pool of one is just a slower in-process run

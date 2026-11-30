@@ -13,6 +13,9 @@ import pytest
 
 from py_ci_shared import mutation_teeth
 
+# The module-scoped sweeps below are computed once per worker that runs one of their tests; one group keeps the file on one worker (35-48 s of setup each, twice).
+pytestmark = pytest.mark.xdist_group("mutation_teeth_sweep")
+
 
 # 256 s alone on a Windows workstation, 282 s under -n 4: past the global 300 s pytest-timeout, whose thread method
 # os._exit()s the xdist worker ("node down: Not properly terminated", audit 2026-10-03 WF-12). Its own, larger budget.
@@ -48,20 +51,21 @@ class TestConcurrencyChangesSpeedAndNothingElse:
         )
         return repo
 
-    def test_four_workers_reach_the_same_verdict_as_one(self, tmp_path, _clamp_sweep):
-        repo = self._repo(tmp_path)
+    def test_four_workers_reach_the_same_verdict_as_one(self, _clamp_sweep, _clamp_parallel):
         serial, _logged = _clamp_sweep  # the same fixture, same arguments, one worker: already swept once this module
-        parallel = mutation_teeth.find_surviving_mutants("m.py", ["tests/test_m.py"], repo, limit=3, timeout=300, use_cache=False, jobs=4)
+        parallel = _clamp_parallel
 
         assert serial.mutants_run == parallel.mutants_run
         assert serial.killed == parallel.killed
         assert [m.key for m in serial.survivors] == [m.key for m in parallel.survivors]
 
-    def test_survivors_come_back_in_source_order(self, tmp_path):
+    def test_survivors_come_back_in_source_order(self, _clamp_parallel):
         """Merged from several partitions, so completion order is arbitrary. A survivor list that
-        reorders itself between runs is a diff nobody can read, and a baseline that churns."""
-        repo = self._repo(tmp_path)
-        outcome = mutation_teeth.find_surviving_mutants("m.py", ["tests/test_m.py"], repo, limit=3, timeout=300, use_cache=False, jobs=3)
+        reorders itself between runs is a diff nobody can read, and a baseline that churns.
+
+        Read from the four-job sweep the test above compares with the serial one (one sweep of the fixture, not two): three mutants over four
+        partitions, so one partition is empty and the others hold one mutant each."""
+        outcome = _clamp_parallel
 
         lines = [m.line for m in outcome.survivors]
         assert lines == sorted(lines), lines
@@ -327,6 +331,13 @@ def _clamp_sweep(tmp_path_factory):
         logger.removeHandler(handler)
         logger.setLevel(previous_level)
     return outcome, handler.records
+
+
+@pytest.fixture(scope="module")
+def _clamp_parallel(tmp_path_factory):
+    """One four-job sweep of the clamp fixture, shared by the two concurrency tests."""
+    repo = TestConcurrencyChangesSpeedAndNothingElse()._repo(tmp_path_factory.mktemp("clamp_parallel"))
+    return mutation_teeth.find_surviving_mutants("m.py", ["tests/test_m.py"], repo, limit=3, timeout=300, use_cache=False, jobs=4)
 
 
 class TestSurvivorsAreLoggedAsTheyLand:
