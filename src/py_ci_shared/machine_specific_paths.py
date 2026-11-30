@@ -190,7 +190,7 @@ def _candidate_offsets_of_bytes(text: str) -> "Optional[list[int]]":
     """:func:`_candidate_offsets` of a non-ASCII *text* from its UTF-8 bytes: ``bytes.lower`` folds ASCII letters only, which is all a needle is made of, and costs a quarter of ``str.lower`` on a text of 2-byte characters (``labels_ru.json``: 10 MB). None when the text has a character that folds onto an ASCII letter or cannot be encoded: the caller reads it the long way."""
     try:
         data = text.encode("utf-8")
-    except UnicodeEncodeError:  # a lone surrogate (an undecodable byte kept by an error handler): the str route reads it
+    except UnicodeEncodeError:  # best-effort: a lone surrogate (an undecodable byte kept by an error handler) has no UTF-8 spelling; the caller reads the text through the str route, which finds the same candidates
         return None
     if any(fold in data for fold in _FOLD_BYTES):
         return None
