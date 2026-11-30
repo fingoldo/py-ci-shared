@@ -45,6 +45,7 @@ from typing import Optional
 
 from ._core import DEFAULT_EXCLUDE, ImportAliases, SourceError, iter_files, nodes_of, parse_file, read_source, relative_posix, resolve_relative
 from ._core.node_index import import_statements, walk as _fast_walk
+from ._core.scan import _collection_paused
 
 logger = logging.getLogger(__name__)
 
@@ -720,6 +721,11 @@ def build_import_map(repo_root: Path, *, package_name: str = "", src_dir: str = 
     findings. Detection makes the default correct; an explicit argument still wins. A src directory holding several
     packages maps every one of them.
     """
+    with _collection_paused():  # every module a test reaches is parsed and kept: the collector would only walk the trees just built (as scan_python and the code audit do)
+        return _import_map(repo_root, package_name, src_dir)
+
+
+def _import_map(repo_root: Path, package_name: str, src_dir: str) -> dict[str, list[str]]:
     package_name, src_dir = _detect_layout(repo_root, package_name, src_dir)
     files = _py_files(repo_root)
     sources = [p for p in files if "tests" not in p.relative_to(repo_root).parts]
@@ -858,6 +864,11 @@ def find_unasserted_effects(
     *repo_root* that cannot be parsed is reported as ``"<path>::<unparsable>"``, whether or not the map names it:
     nothing about it can be vouched for.
     """
+    with _collection_paused():  # the modules and tests are parsed once and kept (a cached tree is acyclic): the collector would only walk the trees just built
+        return _unasserted_effects(repo_root, import_map, effects, allow_unparsed)
+
+
+def _unasserted_effects(repo_root: Path, import_map: Mapping[str, Sequence[str]], effects: Sequence[str], allow_unparsed: bool) -> dict[str, str]:
     parse = _Parser(repo_root)
     mock_inspected: dict[str, set[str]] = {}
     helpers = _inspection_helpers(repo_root, effects, parse)
