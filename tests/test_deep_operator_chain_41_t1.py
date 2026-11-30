@@ -7,7 +7,8 @@ A recursive walker raised RecursionError on this input before the walkers were m
 
 from __future__ import annotations
 
-import ast
+import functools
+import subprocess
 import sys
 from pathlib import Path
 
@@ -55,14 +56,24 @@ def _chain(operands: int) -> str:
     return "x = " + " + ".join(["1"] * operands) + "\n"
 
 
+_PROBE = "import ast, sys; ast.parse('x = ' + ' + '.join(['1'] * int(sys.argv[1])) + chr(10))"
+
+
+def _parses_in_a_child(operands: int) -> bool:
+    """``True`` when a fresh interpreter parses a chain of *operands* operands; a ``RecursionError`` and a fatal C-stack overflow both count as ``False``.
+
+    The parse runs in a child because 3.9's parser can overflow the C stack outright (``Windows fatal exception: stack overflow``) instead of raising
+    ``RecursionError``, and that would kill the pytest process, not just fail a probe.
+    """
+    return subprocess.run([sys.executable, "-c", _PROBE, str(operands)], capture_output=True, check=False).returncode == 0
+
+
+@functools.cache
 def _longest_parsable_chain() -> int:
     """The longest rung of :data:`CHAIN_LADDER` this interpreter's parser accepts (with the margin), ``0`` when it accepts none."""
     for operands in CHAIN_LADDER:
-        try:
-            ast.parse(_chain(int(operands * _PROBE_MARGIN)))
-        except RecursionError:
-            continue
-        return operands
+        if _parses_in_a_child(int(operands * _PROBE_MARGIN)):
+            return operands
     return 0
 
 
