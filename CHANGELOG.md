@@ -2,6 +2,10 @@
 
 Milestones only; the commit log has the detail. Versions are the release tags (`vX.Y.Z`).
 
+## Unreleased (next: 1.23.21)
+
+- The pytest plugin no longer starts automatic xdist workers on a run with `--cov` and no `-n`: pytest-cov 6.x has already chosen its serial controller by then, and the run died with `INTERNALERROR: 'Central' object has no attribute 'configure_node'` (a pre-push hook such as `pytest tests/ --cov=src --cov-fail-under=95` failed on every push). A coverage run stays serial unless `-n` is passed. Nothing to do.
+
 ## 1.23.20
 
 - The pre-push hooks (`mypy-platform-linux`, `mypy-platform-darwin`) and `release_local.py` now also run `mypy src/py_ci_shared --platform linux` and `--platform darwin` (one mypy cache per platform), because a Windows host's plain mypy run never type-checks a Linux or macOS branch: v1.23.19 was tagged with a red self-ci for `ctypes.WinDLL`, which the non-Windows ctypes stubs lack. `tests/test_mypy_platform_check.py` holds a fixture with an unguarded `ctypes.WinDLL` (both platform runs fail) and a `sys.platform == "win32"`-guarded one (both pass), checks the hooks and the release steps are the same commands, and checks that no module imports a Windows-only module at its top level. Both platform runs are clean on the current tree. Development tooling only; nothing to do for consumers.
