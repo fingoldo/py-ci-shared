@@ -5,6 +5,7 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 ## Unreleased (next: 1.23.21)
 
 - The pytest plugin no longer starts automatic xdist workers on a run with `--cov` and no `-n`: pytest-cov 6.x has already chosen its serial controller by then, and the run died with `INTERNALERROR: 'Central' object has no attribute 'configure_node'` (a pre-push hook such as `pytest tests/ --cov=src --cov-fail-under=95` failed on every push). A coverage run stays serial unless `-n` is passed. Nothing to do.
+- `tests/test_deep_operator_chain_41_t1.py` no longer fails on Python 3.14 and 3.15 (23 red tests, never seen because the release matrix stops at 3.13): the interpreter's own parser overflows its C stack (`Stack overflow ... during compilation`) on a 30000-operand chain, and the test only recognised the older message (`during ast construction`) as that limit. The test now probes the longest chain the running interpreter parses from 30000, 20000, 10000, 5000 operands (20000 on 3.14 and 3.15, none on 3.12 and 3.13, where the parser cannot build the tree for even 3000 operands and the test still skips) and runs every gate on it; a new test pins that 3.14 and later reach at least 20000. Test change only; nothing to do.
 
 ## 1.23.20
 
