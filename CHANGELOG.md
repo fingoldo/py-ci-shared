@@ -2,7 +2,7 @@
 
 Milestones only; the commit log has the detail. Versions are the release tags (`vX.Y.Z`).
 
-## Unreleased (next: 1.23.22)
+## 1.23.22
 
 - `checkout_resolution` leaves a virtual environment out of the copy it probes whatever the directory is called (a `pyvenv.cfg` inside), not only `.venv` and `venv`: a venv kept in a checkout as `.venv-311` or `env` made the copy 53 s against 9-13 s without it (dash_app_core). The probe sees the same first-party files.
 
