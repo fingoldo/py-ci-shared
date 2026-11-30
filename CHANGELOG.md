@@ -12,6 +12,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 - `machine_specific_paths` searches a non-ASCII configuration file as UTF-8 bytes (`bytes.lower` and `bytes.find`, offsets mapped back to characters; a file with a lone surrogate or a letter that folds onto ASCII keeps the `str` route) and cuts a file into lines only when it has a candidate: over autopsia's 176 MB of JSON, YAML and scripts (158 MB of it non-ASCII) the configuration pass is 11.4 -> 9.0 s CPU (alternated, parse and read excluded) with the same 28,376 candidate offsets and the same findings.
 
+- `host_load.wait_for_headroom` (and the `host_gate_lock` package copy) ends the wait for commit headroom when the free commit has not grown by `MIN_GAIN_BYTES` (256 MiB) for `STALL_S` (90 s): memory that other processes hold does not come back by waiting, and a gate that waited the whole 600 s on each run cost a push (five gates) about fifty minutes of idle time on a 16 GiB machine with 5 GiB free. A headroom that is growing keeps waiting up to the timeout, as before; the lock still runs the heavy gates one at a time.
+
 ## 1.23.21
 
 - The pytest plugin no longer starts automatic xdist workers on a run with `--cov` and no `-n`: pytest-cov 6.x has already chosen its serial controller by then, and the run died with `INTERNALERROR: 'Central' object has no attribute 'configure_node'` (a pre-push hook such as `pytest tests/ --cov=src --cov-fail-under=95` failed on every push). A coverage run stays serial unless `-n` is passed. Nothing to do.

@@ -22,11 +22,14 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["HEADROOM_WAIT_S", "CommitReading", "cpu_busy_cores", "read_commit", "wait_for_headroom"]
+__all__ = ["HEADROOM_WAIT_S", "MIN_GAIN_BYTES", "STALL_S", "CommitReading", "cpu_busy_cores", "read_commit", "wait_for_headroom"]
 
 GIB = 1024**3
 #: The longest a heavy run waits for commit headroom before it runs anyway and says so: a gate must not hang for hours on a busy host.
 HEADROOM_WAIT_S = 600.0
+#: Without growth of the free commit by MIN_GAIN_BYTES for STALL_S seconds the wait for headroom ends early: other processes hold that memory and it does not come back by waiting.
+STALL_S = 90.0
+MIN_GAIN_BYTES = 256 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -124,8 +127,13 @@ def wait_for_headroom(
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
     cap_fraction_of_limit: float = 0.5,
+    stall_s: float = STALL_S,
+    min_gain_bytes: int = MIN_GAIN_BYTES,
 ) -> bool:
-    """Block until at least *min_bytes* of commit is free, or *timeout_s* passes. True when the headroom was reached.
+    """Block until at least *min_bytes* of commit is free, or *timeout_s* passes, or the headroom stops growing. True when the headroom was reached.
+
+    The wait ends early (False, and a warning) when the free commit has not grown by *min_gain_bytes* for *stall_s* seconds: memory that other processes hold does not come back by waiting, and a
+    gate that waits the whole *timeout_s* on every run (five gates of a push, ten minutes each) only delays the work it is serialised to protect. The lock still keeps the heavy gates one at a time.
 
     The requirement is capped at *cap_fraction_of_limit* of the commit limit, so a fixed request such as 30 GiB cannot be unreachable on
     a machine whose whole limit is smaller: a 16 GiB box then needs at most half of its own limit, not a number it can never have.
@@ -133,6 +141,8 @@ def wait_for_headroom(
     """
     started = clock()
     last_note = None
+    best = -1
+    progress_at = started
     while True:
         reading = reader()
         if reading is None:
@@ -141,6 +151,16 @@ def wait_for_headroom(
         if reading.headroom_bytes >= needed:
             return True
         waited = clock() - started
+        if best < 0 or reading.headroom_bytes >= best + min_gain_bytes:
+            best, progress_at = reading.headroom_bytes, clock()
+        elif clock() - progress_at >= stall_s:
+            logger.warning(
+                "commit headroom %.1f GiB (the run asks for %.1f GiB) has not grown for %.0f s: waiting longer does not help, running anyway",
+                reading.headroom_bytes / GIB,
+                needed / GIB,
+                clock() - progress_at,
+            )
+            return False
         if waited >= timeout_s:
             logger.warning(
                 "commit headroom %.1f GiB is below the %.1f GiB this run needs after %.0f s; running anyway",
