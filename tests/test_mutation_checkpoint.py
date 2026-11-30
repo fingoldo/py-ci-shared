@@ -7,6 +7,7 @@ mutant the checkpoint already holds: those are replayed onto the current run's o
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -47,19 +48,38 @@ def _count_judgements(monkeypatch, stop_after: int | None = None) -> list[int]:
     return calls
 
 
-def test_a_resumed_sweep_reaches_the_clean_verdicts_in_order(tmp_path, monkeypatch):
-    repo = _repo(tmp_path)
+@pytest.fixture(scope="module")
+def _killed_after_two(tmp_path_factory):
+    """The fixture repo and the checkpoint a sweep killed on its third judgement leaves: one interrupted sweep, taken once for the tests that resume it."""
+    root = tmp_path_factory.mktemp("killed_after_two")
+    repo = _repo(root)
+    checkpoint = root / "checkpoint.jsonl"
+    patch = pytest.MonkeyPatch()
+    try:
+        _count_judgements(patch, stop_after=2)
+        with pytest.raises(KeyboardInterrupt):
+            _sweep(repo, checkpoint)
+    finally:
+        patch.undo()
+    return repo, checkpoint
+
+
+def _resumable_copy(killed, tmp_path: Path) -> "tuple[Path, Path]":
+    """This test's own copy of the interrupted sweep's repo and checkpoint, so no test sees another's resume."""
+    repo, checkpoint = killed
+    shutil.copytree(repo, tmp_path / "repo")
+    shutil.copyfile(checkpoint, tmp_path / "checkpoint.jsonl")
+    return tmp_path / "repo", tmp_path / "checkpoint.jsonl"
+
+
+def test_a_resumed_sweep_reaches_the_clean_verdicts_in_order(tmp_path, monkeypatch, _killed_after_two):
+    repo, checkpoint = _resumable_copy(_killed_after_two, tmp_path)
     clean_calls = _count_judgements(monkeypatch)
     clean = _sweep(repo, None)
     assert clean.survivors, "the fixture must leave a survivor, or resuming proves nothing"
     total = len(clean_calls)
     assert total >= 3, "the fixture must have more than two judgements, or the interruption lands on the last one"
 
-    checkpoint = tmp_path / "checkpoint.jsonl"
-    monkeypatch.undo()
-    _count_judgements(monkeypatch, stop_after=2)
-    with pytest.raises(KeyboardInterrupt):
-        _sweep(repo, checkpoint)
     recorded = [json.loads(line) for line in checkpoint.read_text(encoding="utf-8").splitlines()]
     assert len(recorded) == 2
 
@@ -87,15 +107,10 @@ def test_a_checkpoint_from_other_code_is_ignored(tmp_path, monkeypatch):
     assert calls, "a checkpoint written for different code must not be replayed"
 
 
-def test_a_torn_last_line_is_skipped_not_fatal(tmp_path, monkeypatch):
-    repo = _repo(tmp_path)
-    checkpoint = tmp_path / "checkpoint.jsonl"
-    _count_judgements(monkeypatch, stop_after=2)
-    with pytest.raises(KeyboardInterrupt):
-        _sweep(repo, checkpoint)
+def test_a_torn_last_line_is_skipped_not_fatal(tmp_path, _killed_after_two):
+    repo, checkpoint = _resumable_copy(_killed_after_two, tmp_path)
     with open(checkpoint, "a", encoding="utf-8") as handle:
         handle.write('{"key": "trunc')
 
-    monkeypatch.undo()
     outcome = _sweep(repo, checkpoint)
     assert outcome.mutants_run > 0

@@ -252,7 +252,10 @@ def pytest_cmdline_main(config: Any) -> None:
         else:
             memory = psutil.virtual_memory()
             free, total = memory.available, memory.total
-        workers = plan_workers(free, total, cores, os.environ, busy_cores=cpu_busy_cores(cores))
+        # pytest-cov (6.x) picks its serial or xdist controller in pytest_load_initial_conftests, before this hook can turn xdist on; workers
+        # started after that crash the run (INTERNALERROR: 'Central' object has no attribute 'configure_node'). A measured run stays serial
+        # unless the caller passed -n itself.
+        workers = 0 if getattr(config.option, "cov_source", None) else plan_workers(free, total, cores, os.environ, busy_cores=cpu_busy_cores(cores))
     except ImportError:
         workers = 0
     # Nested pytest runs (a gate that spawns pytest) inherit the decision and stay serial. The value is restored when the run

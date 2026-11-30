@@ -71,3 +71,16 @@ def test_a_malformed_per_worker_estimate_is_logged(caplog) -> None:
     with caplog.at_level(logging.WARNING, logger="py_ci_shared._pytest_workers"):
         plan_workers(12 * GIB, 16 * GIB, physical_cores=8, env={"PY_CI_SHARED_WORKER_GIB": "lots"})
     assert "PY_CI_SHARED_WORKER_GIB='lots' is not a number" in caplog.text
+
+
+def test_a_coverage_run_without_n_stays_serial(monkeypatch) -> None:
+    """pytest-cov has already chosen its serial controller by the time the plugin runs; turning xdist on then crashes the run."""
+    from types import SimpleNamespace
+
+    from py_ci_shared import pytest_plugin
+
+    monkeypatch.delenv("PY_CI_SHARED_WORKERS", raising=False)
+    option = SimpleNamespace(numprocesses=None, dist="no", tx=[], cov_source=["src"])
+    config = SimpleNamespace(option=option, add_cleanup=lambda _fn: None)
+    pytest_plugin.pytest_cmdline_main(config)
+    assert option.numprocesses is None and option.dist == "no", "a --cov run must not get auto workers"
