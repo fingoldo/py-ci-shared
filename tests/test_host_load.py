@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from typing import Callable
 
 import pytest
 
@@ -106,3 +107,43 @@ def test_a_small_machine_that_is_really_full_still_waits_then_gives_up() -> None
 
     ok = wait_for_headroom(30 * GIB, 20.0, reader=lambda: CommitReading(16 * GIB, 12 * GIB), sleep=sleep, clock=lambda: now[0], poll_s=5.0)
     assert ok is False and now[0] >= 20.0
+
+
+def _clock() -> "tuple[list[float], Callable[[float], None]]":
+    """A fake clock and the sleep that advances it."""
+    now = [0.0]
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    return now, sleep
+
+
+def test_a_flat_headroom_ends_the_wait_after_the_stall_window_not_the_timeout() -> None:
+    # 5 GiB free of the 11 GiB the run asks for, and nothing frees it: the wait stops after stall_s, far before the 600 s timeout.
+    now, sleep = _clock()
+    ok = wait_for_headroom(30 * GIB, 600.0, reader=lambda: CommitReading(22 * GIB, 17 * GIB), sleep=sleep, clock=lambda: now[0], poll_s=5.0, stall_s=60.0)
+    assert ok is False
+    assert 60.0 <= now[0] < 90.0
+
+
+def test_a_growing_headroom_keeps_waiting_until_it_is_reached() -> None:
+    # Memory comes back 1 GiB every 30 s: no stall (each step is above min_gain_bytes), and the 8 GiB the run needs is reached.
+    now, sleep = _clock()
+
+    def reader() -> CommitReading:
+        return CommitReading(100 * GIB, 100 * GIB - int((1 + now[0] // 30) * GIB))
+
+    ok = wait_for_headroom(8 * GIB, 600.0, reader=reader, sleep=sleep, clock=lambda: now[0], poll_s=5.0, stall_s=60.0)
+    assert ok is True and now[0] >= 30.0 * 7
+
+
+def test_the_timeout_still_ends_a_slow_but_steady_growth() -> None:
+    # Growth of just above min_gain_bytes every 50 s never stalls, and never reaches 30 GiB: the timeout ends it.
+    now, sleep = _clock()
+
+    def reader() -> CommitReading:
+        return CommitReading(100 * GIB, 100 * GIB - (1 * GIB + int(now[0] // 50) * 300 * 1024 * 1024))
+
+    ok = wait_for_headroom(60 * GIB, 300.0, reader=reader, sleep=sleep, clock=lambda: now[0], poll_s=5.0, stall_s=60.0)
+    assert ok is False and now[0] >= 300.0

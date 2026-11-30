@@ -2,6 +2,10 @@
 
 Milestones only; the commit log has the detail. Versions are the release tags (`vX.Y.Z`).
 
+## Unreleased
+
+- `host_load.wait_for_headroom` (and the `host_gate_lock` package copy) ends the wait for commit headroom when the free commit has not grown by `MIN_GAIN_BYTES` (256 MiB) for `STALL_S` (90 s): memory that other processes hold does not come back by waiting, and a gate that waited the whole 600 s on each run cost a push (five gates) about fifty minutes of idle time on a 16 GiB machine with 5 GiB free. A headroom that is growing keeps waiting up to the timeout, as before; the lock still runs the heavy gates one at a time.
+
 ## 1.23.20
 
 - The pre-push hooks (`mypy-platform-linux`, `mypy-platform-darwin`) and `release_local.py` now also run `mypy src/py_ci_shared --platform linux` and `--platform darwin` (one mypy cache per platform), because a Windows host's plain mypy run never type-checks a Linux or macOS branch: v1.23.19 was tagged with a red self-ci for `ctypes.WinDLL`, which the non-Windows ctypes stubs lack. `tests/test_mypy_platform_check.py` holds a fixture with an unguarded `ctypes.WinDLL` (both platform runs fail) and a `sys.platform == "win32"`-guarded one (both pass), checks the hooks and the release steps are the same commands, and checks that no module imports a Windows-only module at its top level. Both platform runs are clean on the current tree. Development tooling only; nothing to do for consumers.
