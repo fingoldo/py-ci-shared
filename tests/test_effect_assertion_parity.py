@@ -998,3 +998,23 @@ def test_the_import_graph_reads_import_statements_without_the_per_type_node_inde
 
     assert sorted(eap._import_records(mod), key=repr) == sorted(expected, key=repr)
     assert eap._local_module_names(parse_file(mod), mod, None) >= {"sibling", "t"}
+
+
+def test_the_import_map_computes_each_relative_path_once_not_once_per_edge(tmp_path, monkeypatch):
+    """A test reaches hundreds of modules and each edge used to cost two ``relative_to`` calls (314,217 of them, 6 s self and 97 s under the profiler, over mlframe's 2,505 modules): a path is made relative once."""
+    from pathlib import Path
+
+    from py_ci_shared.effect_assertion_parity import build_import_map
+
+    modules = 20
+    for i in range(modules):
+        (tmp_path / f"mod{i}.py").write_text("X = 1\n", encoding="utf-8")
+    for j in range(modules):
+        imports = "".join(f"import mod{i}\n" for i in range(modules))
+        (tmp_path / f"test_t{j}.py").write_text(imports + "\n\ndef test_x():\n    assert mod0.X == 1\n", encoding="utf-8")
+    calls = []
+    real = Path.relative_to
+    monkeypatch.setattr(Path, "relative_to", lambda self, *a, **k: calls.append(1) or real(self, *a, **k))
+    found = build_import_map(tmp_path)
+    assert sorted(found) == sorted(f"mod{i}.py" for i in range(modules)) and all(len(v) == modules for v in found.values())
+    assert len(calls) < 2 * modules * modules // 2, f"{len(calls)} relative_to calls for {modules} tests x {modules} modules"

@@ -746,12 +746,21 @@ def build_import_map(repo_root: Path, *, package_name: str = "", src_dir: str = 
             found = own_edges[name] = {i for i in _names_from_records(records_of(path), package_of(name, path)) if i in by_module}
         return found
 
+    rel_posix: dict[Path, str] = {}  # a path's repo-relative text, computed once: a test reaches hundreds of modules, and relative_to is 20 us a call
+
+    def rel_of(path: Path) -> str:
+        text = rel_posix.get(path)
+        if text is None:
+            text = rel_posix[path] = path.relative_to(repo_root).as_posix()
+        return text
+
     hits: dict[str, set[str]] = {}
     for test in tests:
         reached = {i for i in _names_from_records(records_of(test)) if i in by_module}
         reached |= {n for m in list(reached) for n in own_edges_of(m)}
+        test_rel = rel_of(test)
         for name in reached:
-            hits.setdefault(by_module[name].relative_to(repo_root).as_posix(), set()).add(test.relative_to(repo_root).as_posix())
+            hits.setdefault(rel_of(by_module[name]), set()).add(test_rel)
     return {source: sorted(found) for source, found in sorted(hits.items())}
 
 

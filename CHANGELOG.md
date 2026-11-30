@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## 1.23.21
 
+- `effect_assertion_parity.build_import_map` makes each path repo-relative once instead of twice per import edge: a test reaches hundreds of modules through its one level of transitivity, which made 314,217 `Path.relative_to` calls over mlframe (about 97 s of a 207 s profile; `relative_to` is 20 us a call on Python 3.14). First call over mlframe 73.4 / 74.3 -> 67.9 / 63.5 s CPU (alternated fresh processes, loaded host), the same 2,505-module map.
+
 - `machine_specific_paths` searches a non-ASCII configuration file as UTF-8 bytes (`bytes.lower` and `bytes.find`, offsets mapped back to characters; a file with a lone surrogate or a letter that folds onto ASCII keeps the `str` route) and cuts a file into lines only when it has a candidate: over autopsia's 176 MB of JSON, YAML and scripts (158 MB of it non-ASCII) the configuration pass is 11.4 -> 9.0 s CPU (alternated, parse and read excluded) with the same 28,376 candidate offsets and the same findings.
 
 - The pytest plugin no longer starts automatic xdist workers on a run with `--cov` and no `-n`: pytest-cov 6.x has already chosen its serial controller by then, and the run died with `INTERNALERROR: 'Central' object has no attribute 'configure_node'` (a pre-push hook such as `pytest tests/ --cov=src --cov-fail-under=95` failed on every push). A coverage run stays serial unless `-n` is passed. Nothing to do.
