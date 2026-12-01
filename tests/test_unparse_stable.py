@@ -134,14 +134,14 @@ def test_body_fingerprint_is_the_canonical_rendering_not_ast_dump() -> None:
 
 
 def test_self_ci_runs_a_python_314_leg() -> None:
-    """The newest interpreter has a leg (non-blocking until it has run green once): 3.14-only breaks were found locally, not by CI."""
+    """The interpreter the owner develops on is a BLOCKING leg of the self-ci matrix (it ran green on every push since 1.23.20): 3.14-only breaks were found locally, not by CI."""
     import yaml  # optional-import-ok: PyYAML is a runtime dependency of the package
 
     workflow = yaml.safe_load((_SRC.parent.parent / ".github" / "workflows" / "self-ci.yml").read_text(encoding="utf-8"))
     matrix = workflow["jobs"]["test"]["strategy"]["matrix"]
-    legs = [leg for leg in matrix["include"] if leg["python"] == "3.14"]
-    assert legs, "no Python 3.14 leg in the self-ci matrix"
-    assert all(leg.get("preview") is True for leg in legs)
+    assert "3.14" in matrix["python"], "no blocking Python 3.14 leg in the self-ci matrix"
+    previews = [leg for leg in matrix.get("include", []) if leg["python"] == "3.14" and leg.get("preview")]
+    assert not previews, "the Python 3.14 leg must not be a non-blocking preview"
 
 
 def test_no_stale_python_38_floor_claims_in_the_fallbacks() -> None:
