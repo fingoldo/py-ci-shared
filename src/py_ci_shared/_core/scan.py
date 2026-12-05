@@ -22,6 +22,7 @@ from typing import Optional, Union
 from .corpus import DEFAULT_EXCLUDE, iter_files, relative_posix
 from .errors import CorpusError, EmptyScanError, SourceError, UnparsedFilesError
 from .findings import UNPARSED_RULE, Finding
+from .memory import TREE_BYTES_PER_SOURCE_BYTE, parse_cache_budget_bytes
 from .source import parse_source, resolve_cached
 
 logger = logging.getLogger(__name__)
@@ -38,6 +39,28 @@ class ParsedFile:
 
     def __iter__(self) -> Iterator[object]:  # allows ``for path, tree, source in result``-style unpacking
         return iter((self.path, self.tree, self.source))
+
+
+class LazyParsedFile(ParsedFile):
+    """A :class:`ParsedFile` that does not hold its tree and text: they are read back through the parse cache on access.
+
+    A corpus whose trees do not fit the parse cache budget would otherwise be held whole by the scan result, every tree of it alive until the gate ends (mlframe: 5 million nodes, 3 GB).
+    Each access costs a cache hit, or a parse when the cache has dropped the entry: the cost of a small budget is time, never a wrong answer.
+    """
+
+    def __init__(self, path: Path, rel: str) -> None:
+        object.__setattr__(self, "path", path)
+        object.__setattr__(self, "rel", rel)
+
+    @property  # type: ignore[override]
+    def tree(self) -> ast.Module:  # type: ignore[override]
+        """The module's tree, from the parse cache."""
+        return parse_source(self.path)[1]
+
+    @property  # type: ignore[override]
+    def source(self) -> str:  # type: ignore[override]
+        """The module's text, from the parse cache."""
+        return parse_source(self.path)[0]
 
 
 @dataclass(frozen=True)
@@ -192,15 +215,33 @@ def scan_python(
                     pairs.append((found_path, found_base))
         pairs.sort(key=lambda pr: pr[0])
     result = ScanResult(root=rel_root, min_files=min_files)
+    lazy = _corpus_exceeds_parse_budget(path for path, _ in pairs)
     with _collection_paused():
         for path, rel_base in pairs:
             item = _parse_one(path, relative_posix(path, rel_base))
             if isinstance(item, ParsedFile):
-                result.files.append(item)
+                result.files.append(LazyParsedFile(item.path, item.rel) if lazy else item)
             else:
                 result.unparsed.append(item)
     record_files_read(result.parsed_count + len(result.unparsed))
     return result
+
+
+def _size_or_zero(path: Path) -> int:
+    """Size of ``path`` in bytes; 0 for a file that cannot be statted (the parse reports it)."""
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
+def _corpus_exceeds_parse_budget(paths: Iterable[Path]) -> bool:
+    """Whether the trees of ``paths`` would not fit the parse cache budget (``PY_CI_SHARED_PARSE_CACHE_MB``, else half of the host memory), judged by source size."""
+    budget = parse_cache_budget_bytes()
+    if budget is None:
+        return False
+    total = sum(_size_or_zero(path) for path in paths)
+    return total * TREE_BYTES_PER_SOURCE_BYTE > budget
 
 
 def _identity(path: Path) -> Path:

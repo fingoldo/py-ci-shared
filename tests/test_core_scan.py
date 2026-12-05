@@ -142,3 +142,37 @@ def test_the_collector_is_paused_during_a_scan_and_left_as_it_was(tmp_path, monk
         assert gc.isenabled() is enabled_before
     finally:
         gc.enable()
+
+
+def _write_corpus(tmp_path: Path, n: int = 3) -> list[Path]:
+    paths = []
+    for i in range(n):
+        path = tmp_path / f"m{i}.py"
+        path.write_text(f"def f{i}(a):\n    return a + {i}\n" * 400, encoding="utf-8")
+        paths.append(path)
+    return paths
+
+
+def test_a_corpus_over_the_parse_budget_is_scanned_without_holding_its_trees(tmp_path, monkeypatch):
+    """With 1 MB for the parse cache, 3 files of 12 KB (about 2 MB parsed) do not fit: the result reads each tree and text back on access and holds none."""
+    from py_ci_shared._core.scan import LazyParsedFile
+
+    _write_corpus(tmp_path)
+    monkeypatch.setenv("PY_CI_SHARED_PARSE_CACHE_MB", "1")
+    result = scan_python(tmp_path)
+    assert [type(f) for f in result.files] == [LazyParsedFile] * 3
+    first = result.files[0]
+    assert first.source == (tmp_path / "m0.py").read_bytes().decode()
+    assert first.tree.body[0].name == "f0"
+    path, tree, source = first
+    assert (path, source) == (first.path, first.source) and tree.body[0].name == "f0"
+
+
+def test_a_corpus_inside_the_parse_budget_keeps_plain_parsed_files(tmp_path, monkeypatch):
+    """With room in the budget the result is what it was: ParsedFile entries holding their trees."""
+    from py_ci_shared._core.scan import LazyParsedFile
+
+    _write_corpus(tmp_path)
+    monkeypatch.setenv("PY_CI_SHARED_PARSE_CACHE_MB", "512")
+    result = scan_python(tmp_path)
+    assert result.files and not any(isinstance(f, LazyParsedFile) for f in result.files)
