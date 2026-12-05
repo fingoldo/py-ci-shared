@@ -231,7 +231,7 @@ def _size_or_zero(path: Path) -> int:
     """Size of ``path`` in bytes; 0 for a file that cannot be statted (the parse reports it)."""
     try:
         return path.stat().st_size
-    except OSError:
+    except OSError:  # best-effort: an unreadable file is reported by the parse itself; here it only sizes the corpus
         return 0
 
 
