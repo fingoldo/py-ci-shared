@@ -161,7 +161,7 @@ def _scan(repo_root: Path, files: Optional[Iterable[Path]], roots: Sequence[str]
         except SourceError as exc:
             scan.unparsed.append(SourceProblem(path, rel, (exc.line if exc.line is not None else 1), exc.kind, exc.message))
             continue
-        scan.files.append(ParsedFile(path, rel, tree, source))
+        scan.files.append(ParsedFile(path, rel, _EMPTY_TREE, ""))  # the gate counts files read; keeping every tree and text alive until the verdict cost 1.4 GB on mlframe
         for lineno, text in lines:
             for token in _paths_in(text, pattern):
                 if not exists_exact_case(repo_root / token, repo_root):
