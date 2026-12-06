@@ -741,6 +741,16 @@ CANARIES: dict[str, Canary] = {
             lambda d: _gate("pandas_frame_copy_default").assert_pandas_frame_copy_default(d, advisory=False, use_git=False),
             tokens=("seed.py:6", "seed.py:7", "seed.py:8"),
         ),
+        Canary(
+            "cuda_memory_share_gates",
+            lambda d: _gate("cuda_memory_share_gates").assert_cuda_memory_share_gates(d, use_git=False),
+            tokens=("seed.py:2", "seed.py:6"),
+        ),
+        Canary(
+            "cuda_block_slack_declared",
+            lambda d: _gate("cuda_block_slack_declared").assert_cuda_block_slack_declared(d, use_git=False),
+            tokens=("seed.py:5", "fit_items"),
+        ),
     ]
 }
 

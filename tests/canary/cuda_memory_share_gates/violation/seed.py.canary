@@ -1,0 +1,6 @@
+def fits(need, free):
+    return need <= 0.5 * free
+
+
+def block(room, per_col):
+    return (room // 5) // per_col

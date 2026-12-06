@@ -417,6 +417,13 @@ since = "1.23.17"
 summary = "CUDA kernel strings place no __syncthreads() inside thread-dependent control flow (advisory: nor after a thread-dependent return)"
 
 [[gate]]
+name = "cuda_block_slack_declared"
+kind = "gate"
+entries = ["assert_cuda_block_slack_declared"]
+since = "1.23.23"
+summary = "A column-block sizing call in a function that sorts on the device declares the scratch the sort needs (slack=), as the arrays it keeps are not the whole peak"
+
+[[gate]]
 name = "cuda_clang_tidy"
 kind = "cli"
 since = "1.23.17"
@@ -519,6 +526,13 @@ kind = "gate"
 entries = ["assert_cuda_launch_geometry"]
 since = "1.23.8"
 summary = "A CUDA kernel launch takes its block size from the device (occupancy, registers, shared memory), not from a literal tuned on one card"
+
+[[gate]]
+name = "cuda_memory_share_gates"
+kind = "gate"
+entries = ["assert_cuda_memory_share_gates"]
+since = "1.23.23"
+summary = "A device or host memory gate is sized from the bytes the operation needs plus a margin, not from a fraction of the card or of the free memory (free * 0.25, room // 5, a *_FRACTION constant)"
 
 [[gate]]
 name = "cuda_nvrtc_headers"

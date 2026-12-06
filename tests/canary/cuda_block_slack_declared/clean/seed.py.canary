@@ -1,0 +1,6 @@
+import cupy as cp
+
+
+def run(x, room, n):
+    block = fit_items(room, n * 36, x.shape[1], slack=2.0)
+    return cp.sort(x[:, :block])

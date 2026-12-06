@@ -2,6 +2,12 @@
 
 Milestones only; the commit log has the detail. Versions are the release tags (`vX.Y.Z`).
 
+## Unreleased
+
+- New gate `cuda_memory_share_gates`: a device or host memory budget taken as a fraction of the card or of the free bytes (`free // 4`, `0.25 * total`) is reported; the budget is the bytes the operation needs plus a margin against the absolute free memory (`# share-ok: <reason>` marks a reviewed site).
+
+- New gate `cuda_block_slack_declared`: a block-sizing call (`fit_items`, `pool_column_block`, `max_items`) in a function that sorts on the device must pass `slack=` for the sort scratch (`# slack-ok: <reason>`); removing a fraction without declaring the scratch ran a 100000 x 500 fit out of memory and aborted the process inside thrust.
+
 ## 1.23.23
 
 - `scan_python` hands out lazy files (`LazyParsedFile`: tree and source are re-read through the parse cache on access) when the corpus would not fit the parse cache budget, so a gate no longer keeps every tree of the repository alive in its scan result; the price of a small budget is time, never a wrong answer.
