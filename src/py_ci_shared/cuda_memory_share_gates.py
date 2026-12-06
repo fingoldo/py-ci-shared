@@ -27,12 +27,14 @@ from __future__ import annotations
 import ast
 import re
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
-from ._core import Baseline, Finding, nodes_of, scan_python, walk
+from ._core import Baseline, Finding, refresh_requested, nodes_of, scan_python, walk
 
-__all__ = ["MARKER", "RULE", "assert_cuda_memory_share_gates", "find_cuda_memory_share_gates"]
+__all__ = ["DEFAULT_NOTE", "REFRESH_FLAG", "MARKER", "RULE", "assert_cuda_memory_share_gates", "find_cuda_memory_share_gates"]
 
+REFRESH_FLAG = "--refresh-cuda-memory-share-gates-baseline"
+DEFAULT_NOTE = "reviewed: see the site comment"
 RULE = "cuda-memory-share-gates"
 MARKER = "share-ok:"
 _WORDS = {"free", "room", "vram", "memgetinfo", "device_room", "pool_room", "total_b", "free_b", "free_bytes", "free_device", "free_host"}
@@ -160,7 +162,10 @@ def assert_cuda_memory_share_gates(
     root: Union[str, Path],
     *,
     baseline_path: Optional[Union[str, Path]] = None,
-    refresh: bool = False,
+    refresh: Optional[bool] = None,
+    grow: Optional[bool] = None,
+    request: Any = None,
+    new_note: str = DEFAULT_NOTE,
     min_files: int = 1,
     allow_unparsed: bool = False,
     use_git: Optional[bool] = None,
@@ -169,8 +174,10 @@ def assert_cuda_memory_share_gates(
     found = find_cuda_memory_share_gates(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
     guidance = "compare the bytes the operation needs plus a margin (a tenth and a few MB) with the absolute free room, and list the scratch in the per-item bytes of a block width, or mark `# share-ok: <reason>`"
     if baseline_path is not None:
-        baseline = Baseline(baseline_path, gate="cuda_memory_share_gates", refresh_command="PY_CI_SHARED_REFRESH=cuda_memory_share_gates")
-        baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
+        baseline = Baseline(baseline_path, gate="cuda_memory_share_gates", refresh_command="PY_CI_SHARED_REFRESH=cuda_memory_share_gates", new_note=new_note)
+        baseline.enforce(
+            found, refresh=refresh if refresh is not None else refresh_requested(REFRESH_FLAG, request), guidance=guidance, grow=grow, request=request
+        ).raise_for_pytest()
         return
     if found:
         raise AssertionError(f"{len(found)} memory gate(s) sized as a share of free memory; {guidance}:\n  " + "\n  ".join(f.render() for f in found))

@@ -24,12 +24,14 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
-from ._core import Baseline, Finding, nodes_of, scan_python
+from ._core import Baseline, Finding, refresh_requested, nodes_of, scan_python
 
-__all__ = ["BLOCK_SIZERS", "MARKER", "RULE", "SORTS", "assert_cuda_block_slack_declared", "find_cuda_block_slack_declared"]
+__all__ = ["DEFAULT_NOTE", "REFRESH_FLAG", "BLOCK_SIZERS", "MARKER", "RULE", "SORTS", "assert_cuda_block_slack_declared", "find_cuda_block_slack_declared"]
 
+REFRESH_FLAG = "--refresh-cuda-block-slack-declared-baseline"
+DEFAULT_NOTE = "reviewed: see the site comment"
 RULE = "cuda-block-without-slack"
 MARKER = "slack-ok:"
 BLOCK_SIZERS = frozenset({"fit_items", "pool_column_block", "max_items"})
@@ -99,7 +101,10 @@ def assert_cuda_block_slack_declared(
     root: Union[str, Path],
     *,
     baseline_path: Optional[Union[str, Path]] = None,
-    refresh: bool = False,
+    refresh: Optional[bool] = None,
+    grow: Optional[bool] = None,
+    request: Any = None,
+    new_note: str = DEFAULT_NOTE,
     min_files: int = 1,
     allow_unparsed: bool = False,
     use_git: Optional[bool] = None,
@@ -108,8 +113,12 @@ def assert_cuda_block_slack_declared(
     found = find_cuda_block_slack_declared(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
     guidance = "pass `slack=<factor>` for the scratch the device sort holds (or list it in the per-item bytes and mark `# slack-ok: <reason>`)"
     if baseline_path is not None:
-        baseline = Baseline(baseline_path, gate="cuda_block_slack_declared", refresh_command="PY_CI_SHARED_REFRESH=cuda_block_slack_declared")
-        baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
+        baseline = Baseline(
+            baseline_path, gate="cuda_block_slack_declared", refresh_command="PY_CI_SHARED_REFRESH=cuda_block_slack_declared", new_note=new_note
+        )
+        baseline.enforce(
+            found, refresh=refresh if refresh is not None else refresh_requested(REFRESH_FLAG, request), guidance=guidance, grow=grow, request=request
+        ).raise_for_pytest()
         return
     if found:
         raise AssertionError(
