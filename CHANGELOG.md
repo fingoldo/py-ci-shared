@@ -2,7 +2,7 @@
 
 Milestones only; the commit log has the detail. Versions are the release tags (`vX.Y.Z`).
 
-## Unreleased
+## 1.23.24
 
 - New gate `cuda_memory_share_gates`: a device or host memory budget taken as a fraction of the card or of the free bytes (`free // 4`, `0.25 * total`) is reported; the budget is the bytes the operation needs plus a margin against the absolute free memory (`# share-ok: <reason>` marks a reviewed site).
 
