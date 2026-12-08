@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 from ._core import Baseline, Finding, refresh_requested, nodes_of, scan_python, walk
+from ._core.ast_try import TRY_NODES
 
 __all__ = ["DEFAULT_NOTE", "REFRESH_FLAG", "MARKER", "RULE", "assert_cuda_memory_share_gates", "find_cuda_memory_share_gates"]
 
@@ -84,7 +85,7 @@ def _statement_spans(tree: ast.Module) -> "dict[int, tuple[int, int]]":
     spans: "dict[int, tuple[int, int]]" = {}
     for stmt in walk(tree):
         if isinstance(stmt, ast.stmt) and not isinstance(
-            stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.If, ast.For, ast.While, ast.With, ast.Try)
+            stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.If, ast.For, ast.While, ast.With, *TRY_NODES)
         ):
             first, last = stmt.lineno, getattr(stmt, "end_lineno", stmt.lineno) or stmt.lineno
             for number in range(first, last + 1):
