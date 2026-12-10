@@ -2,6 +2,10 @@
 
 Milestones only; the commit log has the detail. Versions are the release tags (`vX.Y.Z`).
 
+## Unreleased
+
+- `configs/consumers.toml` lists public repositories only (`pyutilz`, `llm_bench`, `claude-usage-notifier`). The private consumers were dropped: `consumer-pins`, `ci-health` and `corpus-drift` read their sources and runs through `CONSUMER_READ_TOKEN` and reported them red on every scheduled run for causes outside this repo. A private consumer comes back by adding a `private = true` block and the secret.
+
 ## 1.23.24
 
 - New gate `cuda_memory_share_gates`: a device or host memory budget taken as a fraction of the card or of the free bytes (`free // 4`, `0.25 * total`) is reported; the budget is the bytes the operation needs plus a margin against the absolute free memory (`# share-ok: <reason>` marks a reviewed site).

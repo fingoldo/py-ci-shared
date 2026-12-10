@@ -27,29 +27,14 @@ def _config(tmp_path: Path, text: str) -> Path:
 
 def test_the_checked_in_list_names_every_consumer_with_owner_repo_and_branch():
     consumers = {c.name: c for c in load_consumers(CONFIG)}
-    assert set(consumers) == {
-        "autopsia",
-        "pyutilz",
-        "social",
-        "dash_app_core",
-        "llm_bench",
-        "glossum_backend_scripts",
-        "flutter_app_core",
-        "polyvocab_app",
-        "noema_app",
-        "flutter_uptime_monitor",
-        "algopacksimple",
-        "claude-usage-notifier",
-        "finance",
-    }
-    # 47-T7: finance is a private repo that runs py-ci-shared in its hook with no pin; it is listed private and kept out of the nightly corpus.
-    assert (consumers["finance"].private, consumers["finance"].corpus) == (True, False)
+    # Private repositories are not listed (their runs and sources need CONSUMER_READ_TOKEN, so the scheduled checks would be red for reasons this repo cannot fix).
+    assert set(consumers) == {"pyutilz", "llm_bench", "claude-usage-notifier"}
+    assert not any(c.private for c in consumers.values()), "a private consumer needs CONSUMER_READ_TOKEN in the scheduled workflows before it is listed"
     assert all(c.repo.startswith("fingoldo/") for c in consumers.values())
-    assert consumers["polyvocab_app"].branch == "staging"
     assert consumers["llm_bench"].branch == "main"
     corpus = sorted(n for n, c in consumers.items() if c.corpus)
     # The nightly corpus is a decided set (every scanning gate runs over each member): growing it is a deliberate edit of this line.
-    assert corpus == ["algopacksimple", "glossum_backend_scripts", "llm_bench", "pyutilz"], corpus
+    assert corpus == ["llm_bench", "pyutilz"], corpus
 
 
 @pytest.mark.parametrize(
