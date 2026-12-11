@@ -52,8 +52,8 @@ import logging
 from ._core.baseline import UNJUSTIFIED_MARKER, _parse_entries, is_unjustified, load_json
 from ._core.errors import BaselineError
 from ._core.git import GitError, run_git
-from ._core.node_index import nodes_of
 from ._core.source import parse_source
+from ._repo_symbol_scan import scan_symbols
 from ._core.corpus import DEFAULT_EXCLUDE, iter_files_pruned
 from .code_audit import DEFAULT_EXCLUDE_DIRS as _DEFAULT_EXCLUDE_DIRS
 from .deferred_entries import count_user_deferred_entries
@@ -702,21 +702,10 @@ def _repo_symbols(repo_root: Path) -> frozenset[str]:
     An audit row citing `resolve_symptom` or `prior_basis` names something as real as a path - a function
     and a stored field. Reading only paths made 362 such rows read as citing nothing.
     """
-    names: set[str] = set()
-    unreadable: list[str] = []
-    for py in (p for p in _repo_files(repo_root) if p.name.endswith(".py")):
-        try:
-            tree = parse_source(py)[1]
-        except (SyntaxError, ValueError, OSError) as exc:
-            unreadable.append(f"{py}: {exc}")
-            continue
-        names.update(n.name for n in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)))
-        names.update(n.id for n in nodes_of(tree, ast.Name) if isinstance(n.ctx, ast.Store))
-        # Field names of the rows this repository writes, which audit rows cite as often as functions.
-        names.update(n.value for n in nodes_of(tree, ast.Constant) if isinstance(n.value, str) and n.value.isidentifier())
+    names, unreadable = scan_symbols(p for p in _repo_files(repo_root) if p.name.endswith(".py"))
     if unreadable:
         logger.warning("%d file(s) could not be read and were not scanned: %s", len(unreadable), "; ".join(unreadable))
-    return frozenset(names)
+    return names
 
 
 def _is_a_commit_this_repo_has(cite: str, repo_root: Path) -> bool:

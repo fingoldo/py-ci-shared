@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.25)
 
+- `meta_test_utils._repo_symbols` (behind `unbacked_audit_dispositions` and the audit-disposition meta tests) returns the same set but no longer parses every `.py` file in every pytest worker: the names of each file are remembered per `(path, mtime, size)` in `~/.cache/py-ci-shared/repo-symbols.json` (written atomically and merged between workers, versioned by `SCAN_VERSION`, only for files older than 3 s, so an edit is always noticed), and a file that has to be parsed is walked once with `node_index._walk` instead of three `nodes_of` index passes. Measurements, rejected options and the benchmark (`scripts/bench_repo_symbols.py`) are in `audits/2026-12-12_repo_symbols_cost.md`. **Behaviour change**: a new file under the user cache directory (`PY_CI_SHARED_SYMBOL_CACHE_DIR` moves it). Nothing to do; delete the file to force a full re-parse.
+
 - `configs/consumers.toml` lists public repositories only (`pyutilz`, `llm_bench`, `claude-usage-notifier`). The private consumers were dropped: `consumer-pins`, `ci-health` and `corpus-drift` read their sources and runs through `CONSUMER_READ_TOKEN` and reported them red on every scheduled run for causes outside this repo. A private consumer comes back by adding a `private = true` block and the secret.
 
 ## 1.23.24
