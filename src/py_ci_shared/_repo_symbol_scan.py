@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Optional
 
 from ._core.baseline import replace_file
+from ._core.errors import SourceError
 from ._core.node_index import _walk
 from ._core.source import parse_source
 
@@ -115,7 +116,7 @@ def scan_symbols(py_files: "Iterable[Path]") -> "tuple[frozenset[str], list[str]
                 continue
         try:
             found = tree_names(parse_source(py)[1])
-        except (SyntaxError, ValueError, OSError) as exc:
+        except (SourceError, SyntaxError, ValueError, OSError) as exc:
             unreadable.append(f"{py}: {exc}")
             continue
         names.update(found)

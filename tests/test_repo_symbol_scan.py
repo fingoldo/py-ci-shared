@@ -87,6 +87,14 @@ def _age(path: Path, delta: float = 0.0) -> None:
     os.utime(path, (_LONG_AGO + delta, _LONG_AGO + delta))
 
 
+def _reference_repo_symbols_without(root: Path, skipped: str) -> "frozenset[str]":
+    """The names of every file of *root* except the one called *skipped*, taken by the plain per-file parse."""
+    names: "set[str]" = set()
+    for py in (p for p in mtu._repo_files(root) if p.name.endswith(".py") and p.name != skipped):
+        names.update(scan.tree_names(parse_source(py)[1]))
+    return frozenset(names)
+
+
 def _reference_repo_symbols(root: Path) -> "frozenset[str]":
     """The body of ``_repo_symbols`` before the memo, verbatim apart from taking the file list from the walk."""
     names: "set[str]" = set()
@@ -161,26 +169,18 @@ def test_a_warm_scan_parses_nothing(repo, monkeypatch):
     assert calls == []
 
 
-@pytest.mark.parametrize("bad, text", [("syntax.py", "def broken(:\n"), ("nul.py", "x = 1\x00\n")])
-def test_an_unparsable_file_fails_the_same_way_as_before(repo, bad, text):
-    (repo / "pkg" / bad).write_text(text, encoding="utf-8")
-    with pytest.raises(Exception) as old:
-        _reference_repo_symbols(repo)
+@pytest.mark.parametrize(
+    "bad, content",
+    [("syntax.py", b"def broken(:\n"), ("nul.py", b"x = 1\x00\n"), ("bytes.py", b"x = '\xff\xfe'\n")],
+)
+def test_an_unreadable_file_is_skipped_and_reported_not_fatal(repo, bad, content, caplog):
+    (repo / "pkg" / bad).write_bytes(content)
+    healthy = _reference_repo_symbols_without(repo, bad)
     mtu.clear_repo_scan_caches()
-    with pytest.raises(Exception) as new:
-        mtu._repo_symbols(repo)
-    assert type(new.value) is type(old.value)
-    assert str(new.value) == str(old.value)
-
-
-def test_undecodable_bytes_fail_the_same_way_as_before(repo):
-    (repo / "pkg" / "bytes.py").write_bytes(b"x = '\xff\xfe'\n")
-    with pytest.raises(Exception) as old:
-        _reference_repo_symbols(repo)
-    mtu.clear_repo_scan_caches()
-    with pytest.raises(Exception) as new:
-        mtu._repo_symbols(repo)
-    assert type(new.value) is type(old.value) and str(new.value) == str(old.value)
+    with caplog.at_level("WARNING"):
+        names = mtu._repo_symbols(repo)
+    assert names == healthy
+    assert any(bad in rec.getMessage() for rec in caplog.records)
 
 
 def test_an_edited_file_is_noticed_even_with_an_old_mtime(repo):
