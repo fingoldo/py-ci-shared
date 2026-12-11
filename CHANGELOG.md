@@ -2,7 +2,7 @@
 
 Milestones only; the commit log has the detail. Versions are the release tags (`vX.Y.Z`).
 
-## Unreleased (next: 1.23.25)
+## 1.23.25
 
 - **Behaviour change**: `meta_test_utils._repo_symbols` now skips a `.py` file that cannot be read or parsed and logs it in the "could not be read" warning, as its code always intended. Before, `parse_source` raised `SourceParseError`/`SourceReadError`, which the handler did not catch, so one broken file made the call raise. What to do: nothing; a consumer with an unparsable `.py` file now gets the warning instead of a traceback.
 
