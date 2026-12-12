@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import json
 import os
+import sys
 import time
 from pathlib import Path
 
@@ -56,9 +57,6 @@ GOOD = {
         "        pass\n"
         "    except ValueError as caught:\n"
         "        pass\n"
-        "    match total:\n"
-        "        case [matched_a, *matched_rest]:\n"
-        "            pass\n"
         "    return 'result_label'\n"
         "def _private(): pass\n"
     ),
@@ -127,6 +125,8 @@ def _isolated(tmp_path, monkeypatch):
 def repo(tmp_path):
     root = tmp_path / "repo"
     _write(root, GOOD)
+    if sys.version_info >= (3, 10):
+        _write(root, {"pkg/match_stmt.py": "def matcher(total):\n    match total:\n        case [matched_a, *matched_rest]:\n            pass\n"})
     return root
 
 
