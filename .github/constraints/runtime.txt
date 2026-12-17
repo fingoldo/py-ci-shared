@@ -3,7 +3,7 @@
 # corpus-drift's pytest. Used as a constraints file (-c), so the same commit installs the same code on every run.
 # tests/test_reusable_workflows.py holds every runtime dependency pinned here and every such install using it.
 # Bump deliberately, with a test run.
-PyYAML==6.0.3
+PyYAML==6.0.4
 tomli==2.4.1 ; python_version < "3.11"
-pytest==9.1.1 ; python_version >= "3.10"
+pytest==9.2.0 ; python_version >= "3.10"
 pytest==8.4.2 ; python_version < "3.10"
