@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 
 from ._base import walk_tree, Finding, is_test_file, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._batched import corpus_index, merge_lists, merge_sets, merge_tuple
 
 __all__ = ["scan_lazy_log_assertion"]
 
@@ -35,6 +36,7 @@ _CALL_RECORD_ATTRS = {"call_args", "call_args_list", "mock_calls", "call_count"}
 _HAS_DIGIT = re.compile(r"\d")
 
 
+@corpus_index(merge_tuple(merge_sets, merge_lists))
 def _format_strings(root: Path, exclude_dirs: frozenset[str]) -> tuple[set[str], list[list[str]]]:
     """Logger message formats, split by WHEN they are formatted.
 

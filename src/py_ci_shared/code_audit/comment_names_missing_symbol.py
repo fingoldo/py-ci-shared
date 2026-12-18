@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Optional
 
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt
+from ._batched import corpus_index, merge_sets
 
 __all__ = ["scan_comment_cites_absolute_line", "scan_comment_names_missing_symbol"]
 
@@ -53,6 +54,7 @@ _LINE_CITATION = re.compile(r"\b(?:at |on )?line[s]? (\d+)\b", re.IGNORECASE)
 logger = logging.getLogger(__name__)
 
 
+@corpus_index(merge_sets)
 def _defined_names(root: Path, exclude_dirs: frozenset[str]) -> set[str]:
     """Every function, class, and method name defined anywhere in the tree, plus imported names."""
     names: set[str] = set()

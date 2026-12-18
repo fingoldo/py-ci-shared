@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 
 import ast
+import contextlib
 import os
 import re
 import threading
@@ -230,6 +231,23 @@ def is_test_file(path: "Path | str", root: Optional[Path] = None, extra_test_glo
     return any(fnmatch(name, pattern) for pattern in extra_test_globs)
 
 
+# (root, exclude_dirs, files) while a batched run is in progress, else None: ``_iter_py_files`` for that root and exclusion set then yields exactly *files* (a slice of the corpus), so a scanner
+# that walks "the corpus" sees only this batch and nothing walks the directory tree again. Set only by :func:`pinned_files`, in the one thread that runs the scanners.
+_PINNED_FILES: "Optional[tuple[Path, frozenset[str], list[Path]]]" = None
+
+
+@contextlib.contextmanager
+def pinned_files(root: Path, exclude_dirs: frozenset[str], files: "list[Path]") -> Iterator[None]:
+    """Make every ``_iter_py_files(root, exclude_dirs)`` inside the block yield *files* (already sorted, as ``_iter_py_files`` returns them) instead of walking the tree."""
+    global _PINNED_FILES
+    previous = _PINNED_FILES
+    _PINNED_FILES = (root, exclude_dirs, files)
+    try:
+        yield
+    finally:
+        _PINNED_FILES = previous
+
+
 def _iter_py_files(root: Path, exclude_dirs: frozenset[str]) -> Iterable[Path]:
     """Yield every ``.py`` file under ``root`` in a stable, sorted-by-path order, skipping
     files whose path BELOW ``root`` has a component matching ``exclude_dirs``. Where the root
@@ -251,6 +269,10 @@ def _iter_py_files(root: Path, exclude_dirs: frozenset[str]) -> Iterable[Path]:
     # ``run_all()``: 0.173 s -> 0.006 s over src/pyutilz's 242 files, same 242 paths in the same
     # order. Deliberately NOT memoised across calls: a scanner's own test writes a file into a tmp
     # tree and rescans within one process, and a stale file list would silently miss it.
+    pinned = _PINNED_FILES
+    if pinned is not None and pinned[0] == root and pinned[1] == exclude_dirs:
+        yield from pinned[2]
+        return
     candidates: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in exclude_dirs]

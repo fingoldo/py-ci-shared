@@ -8,10 +8,12 @@ from pathlib import Path
 from .._core.node_index import nodes_of
 
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes, child_nodes
+from ._batched import corpus_index, merge_sets, merge_tuple
 
 __all__ = ["scan_getattr_unknown_attribute"]
 
 
+@corpus_index(merge_sets)
 def _class_attribute_names(root: Path, exclude_dirs: frozenset[str]) -> set[str]:
     """Every name that is a class attribute ANYWHERE in the tree.
 
@@ -130,6 +132,7 @@ def _dynamic_attribute_classes(tree: ast.Module) -> set[str]:
     return dynamic
 
 
+@corpus_index(merge_tuple(merge_sets, merge_sets))
 def _in_tree_class_names(root: Path, exclude_dirs: frozenset[str]) -> tuple[set[str], set[str]]:
     """``(class names defined in the tree, of those the ones with dynamic attribute binding)``."""
     classes: set[str] = set()

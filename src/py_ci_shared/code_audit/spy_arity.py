@@ -5,6 +5,7 @@ import ast
 from pathlib import Path
 
 from ._base import walk_tree, Finding, is_test_file, _DEFAULT_EXCLUDE_DIRS, _dotted_module_path, _iter_py_files, _line_text, _module_aliases, _read_src_lines, _safe_parse
+from ._batched import corpus_index, merge_max_by_key
 
 __all__ = ["scan_stale_test_spy_arity"]
 
@@ -44,6 +45,7 @@ def _resolve_call_qualified(node: ast.Call, own_module: str, module_level_defs: 
     return None
 
 
+@corpus_index(merge_max_by_key)
 def _collect_prod_call_max(root: Path, exclude_dirs: frozenset[str]) -> dict[str, int]:
     """Pass 1: production functions -> max positional args seen at any real call site.
 

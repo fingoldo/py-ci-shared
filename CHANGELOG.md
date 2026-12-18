@@ -2,6 +2,10 @@
 
 Milestones only; the commit log has the detail. Versions are the release tags (`vX.Y.Z`).
 
+## Unreleased (next: 1.23.26)
+
+- The code audit run in one process (`run_all(parallel=False)`, or when the free memory has no room for a pool) parses and walks the corpus once for all the scanners that look at one file at a time, instead of once per scanner. The corpus is cut into slices that fit the parse cache (`PY_CI_SHARED_PARSE_CACHE_MB`), every such scanner runs over a slice before the next is parsed, and the cache is emptied between slices. Scanners that summarise the whole corpus first (`comment_names_missing_symbol`, `getattr_unknown_attribute`, `lazy_log_assertion`, `stale_test_spy_arity`) get their summary slice by slice and then run as the others do. The findings are the same: `tests/test_code_audit_batched.py` runs every listed scanner both ways, and checks that each listed scanner is one plain loop over the files. Measured on mlframe (9928 files, a 128 MB cache): the same 47 scanners took 350 s sliced (340 s of CPU) against 3734 s one after another (3147 s of CPU), measured one after the other on the same host; peak memory of the audit test fell from 5.6 GB to 4.2 GB. A scanner that compares files (duplicate bodies, unused symbols, import cycles) is not sliced and runs over the whole corpus as before. Nothing to do.
+
 ## 1.23.25
 
 - **Behaviour change**: `meta_test_utils._repo_symbols` now skips a `.py` file that cannot be read or parsed and logs it in the "could not be read" warning, as its code always intended. Before, `parse_source` raised `SourceParseError`/`SourceReadError`, which the handler did not catch, so one broken file made the call raise. What to do: nothing; a consumer with an unparsable `.py` file now gets the warning instead of a traceback.
