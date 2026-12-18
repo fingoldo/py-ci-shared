@@ -28,7 +28,7 @@ def _corpus(tmp_path: Path) -> Path:
     for rel, text in _SEEDED.items():
         path = tmp_path / rel
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8", newline="\n")
+        path.write_bytes(text.encode("utf-8"))
     return tmp_path
 
 
