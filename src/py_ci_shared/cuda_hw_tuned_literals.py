@@ -158,7 +158,7 @@ def _shared_findings(root: ast.AST, rel: str) -> "list[Finding]":
     names = [n for n in _targets(root) if _SHARED_NAME.search(n)]
     folded = _int_literal(value) if value is not None else None
     if names and folded is not None and _MIN_SHARED_BYTES <= folded <= _MAX_SHARED_BYTES:
-        out.append(Finding(rel, root.lineno, RULE_SHARED, f"{names[0]} = {folded} bytes of shared memory is the limit of one card: size it from MaxSharedMemoryPerBlockOptin"))
+        out.append(Finding(rel, root.lineno, RULE_SHARED, f"{names[0]} = {folded} sizes shared memory (bytes, cells or values) for one card: derive it from MaxSharedMemoryPerBlockOptin"))
         return out
     for sub in walk(root):
         if isinstance(sub, (ast.BinOp, ast.Constant)) and _int_literal(sub) == _STATIC_SHARED_LIMIT:
