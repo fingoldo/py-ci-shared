@@ -38,6 +38,12 @@ def test_the_48k_static_limit_is_reported_anywhere(tmp_path):
     assert _found(tmp_path, "budget = 49152 - 2048\nif need > 48 * 1024:\n    pass") == [(5, RULE_SHARED), (6, RULE_SHARED)]
 
 
+def test_the_48kb_product_inside_a_larger_size_is_not_the_limit(tmp_path):
+    """``48 * 1024 * 1024`` is a 48 MB host batch: its ``48 * 1024`` factor is not the shared-memory limit, while a share of the limit still is."""
+    assert _found(tmp_path / "a", "batch_bytes = 48 * 1024 * 1024") == []
+    assert _found(tmp_path / "b", "cells = 48 * 1024 // 4") == [(5, RULE_SHARED)]
+
+
 def test_a_non_optin_read_is_reported_and_the_optin_read_is_not(tmp_path):
     body = "a = dev.attributes['MaxSharedMemoryPerBlock']\nb = props.sharedMemPerBlock\nc = dev.attributes['MaxSharedMemoryPerBlockOptin']"
     assert _found(tmp_path, body) == [(5, RULE_NON_OPTIN), (6, RULE_NON_OPTIN)]

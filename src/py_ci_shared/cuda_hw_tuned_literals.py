@@ -152,6 +152,12 @@ def _assigned_value(stmt: ast.AST) -> "Optional[ast.AST]":
     return stmt.value if isinstance(stmt, (ast.Assign, ast.AnnAssign)) else None
 
 
+def _literal_operands(root: ast.AST) -> "set[int]":
+    """Ids of the factors of every literal-only product: ``48 * 1024`` inside ``48 * 1024 * 1024`` scales to a 48 MB size, not the 48 KB limit
+    (an offset or a share of the limit, ``49152 - 2048`` or ``49152 // 4``, still derives from it)."""
+    return {id(part) for sub in walk(root) if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.Mult) and _int_literal(sub) is not None for part in (sub.left, sub.right)}
+
+
 def _shared_findings(root: ast.AST, rel: str) -> "list[Finding]":
     out: "list[Finding]" = []
     value = _assigned_value(root)
@@ -160,8 +166,9 @@ def _shared_findings(root: ast.AST, rel: str) -> "list[Finding]":
     if names and folded is not None and _MIN_SHARED_BYTES <= folded <= _MAX_SHARED_BYTES:
         out.append(Finding(rel, root.lineno, RULE_SHARED, f"{names[0]} = {folded} sizes shared memory (bytes, cells or values) for one card: derive it from MaxSharedMemoryPerBlockOptin"))
         return out
+    inner = _literal_operands(root)
     for sub in walk(root):
-        if isinstance(sub, (ast.BinOp, ast.Constant)) and _int_literal(sub) == _STATIC_SHARED_LIMIT:
+        if isinstance(sub, (ast.BinOp, ast.Constant)) and id(sub) not in inner and _int_literal(sub) == _STATIC_SHARED_LIMIT:
             out.append(Finding(rel, sub.lineno, RULE_SHARED, "49152 is the 48 KB static shared-memory limit: read MaxSharedMemoryPerBlockOptin for dynamic shared memory"))
             break
     return out
