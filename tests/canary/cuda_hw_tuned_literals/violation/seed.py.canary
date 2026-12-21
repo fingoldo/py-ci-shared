@@ -1,0 +1,11 @@
+import cupy as cp
+
+_HIST_SMEM_BYTES = 40 * 1024
+_BLOCKS_PER_SM = 8
+
+
+def grid(n):
+    props = cp.cuda.Device().attributes
+    sms = props.get("MultiProcessorCount", 16)
+    limit = props["MaxSharedMemoryPerBlock"]
+    return min(n, sms * _BLOCKS_PER_SM), limit

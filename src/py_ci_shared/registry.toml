@@ -466,6 +466,13 @@ since = "1.23.17"
 summary = "A CUDA launch grid is not capped by a literal tuned on one card (min(64, ...), a *_BLOCKS constant of 16..512 used in a grid) instead of following SM count x resident blocks x waves"
 
 [[gate]]
+name = "cuda_hw_tuned_literals"
+kind = "gate"
+entries = ["assert_cuda_hw_tuned_literals"]
+since = "1.23.27"
+summary = "GPU code reads the card it runs on: no shared-memory byte literals (48 * 1024), non-opt-in MaxSharedMemoryPerBlock reads, assumed device values (.get(\"MultiProcessorCount\", 16), sms = 8) or literals scaling an SM count or L2 size"
+
+[[gate]]
 name = "cuda_kernel_factories"
 kind = "gate"
 entries = ["assert_cuda_kernel_factories"]

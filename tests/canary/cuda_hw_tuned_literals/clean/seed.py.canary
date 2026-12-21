@@ -1,0 +1,10 @@
+import cupy as cp
+
+_HIST_SMEM_BYTES = 40 * 1024  # hw-ok: KTC pre-sweep fallback of the histogram kernel
+
+
+def grid(n, occupancy):
+    props = cp.cuda.Device().attributes
+    sms = int(props["MultiProcessorCount"])
+    limit = int(props["MaxSharedMemoryPerBlockOptin"])
+    return min(n, sms * occupancy), limit
