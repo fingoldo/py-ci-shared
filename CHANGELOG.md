@@ -6,6 +6,7 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 v1.23.27 was tagged but never published (its Release run failed on lint and type errors of the new gate), so this release carries it: the entries under 1.23.27 below ship here.
 
+- `host_gate_lock` (and the standalone package, now 1.1.0): without `psutil` a waiter on Windows no longer ends the process that holds the lock (Python 3.9 to 3.11) or takes the lock from it (3.12 and later); it asked with `os.kill(pid, 0)`, which is a Ctrl+C there. The lock now also stays closed while a wrapped command outlives its killed wrapper, and after the machine was asleep a holder gets two heartbeats before its ticket counts as abandoned. A `.cmd` program such as an npm `pyright` starts by its bare name, an interrupted wait leaves no ticket behind, an interrupted command is ended with its children also without `psutil`, and leftover temporary files are removed. **Behaviour change**: a command that cannot be started exits 127 with a message instead of a traceback, and a wrong `AUTOPSIA_GATE_LOCK_WAIT_S` or `AUTOPSIA_GATE_LOCK_STALE_S` is a usage error (exit 2). Nothing to do.
 
 ## 1.23.27
 
