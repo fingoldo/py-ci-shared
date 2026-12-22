@@ -59,6 +59,7 @@ from typing import Optional
 from ._ci_install_parts import is_stdlib
 from ._core import DEFAULT_EXCLUDE, SourceError, iter_files, load_json, parse_source, read_source, relative_posix
 from ._core.node_index import nodes_of, walk as _fast_walk
+from ._core.shared_helpers import is_test_path
 from ._core.source import comment_tokens
 from ._phantom_vocabulary import is_sql_token, local_package_prefixes, stdlib_names
 
@@ -401,17 +402,12 @@ def dart_declarations(files: Iterable[Path]) -> set[str]:
     return names
 
 
-def _is_test_file(path: Path) -> bool:
-    """A test module by its name (``test_*.py``, ``*_test.py``) or by a ``tests`` directory on its path."""
-    return path.name.startswith("test_") or path.name.endswith("_test.py") or "tests" in path.parts
-
-
 def _docstring_ids(tree: ast.Module) -> set[int]:
     """``id()`` of the bare string statements (docstrings) of a module."""
     return {id(node.value) for node in nodes_of(tree, ast.Expr) if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)}
 
 
-def _data_name_index(files: Iterable[Path]) -> "tuple[frozenset[str], dict[str, frozenset[int]], list[str]]":
+def _data_name_index(files: Iterable[Path], repo_root: Path) -> "tuple[frozenset[str], dict[str, frozenset[int]], list[str]]":
     """What the repo's code SPELLS OUT, from its string constants. A string that a NON-TEST module uses as a literal, in
     any role (a comparison, a call argument, a key, a column read, an assignment), is a data name: the repo handles that
     value, so a comment naming it is not a phantom. Docstrings are excluded (a docstring naming a thing is the claim being
@@ -428,7 +424,7 @@ def _data_name_index(files: Iterable[Path]) -> "tuple[frozenset[str], dict[str, 
         except SourceError:
             continue
         docstrings = _docstring_ids(tree)
-        production = not _is_test_file(path)
+        production = not is_test_path(relative_posix(path, repo_root))
         for node in nodes_of(tree, ast.Constant):
             if isinstance(node.value, str) and id(node) not in docstrings and node.value:
                 if production:
@@ -711,7 +707,7 @@ def find_phantom_code_references(
     # The heads of every dotted declaration, once: `_token_problem` asks per token whether a head has any member declared.
     declared_heads = frozenset(k.partition(".")[0] for k in declared if "." in k)
     test_names, test_paths = _test_file_index(repo_root)
-    spelled_exact, spelled_words, spelled_constants = _data_name_index(files)
+    spelled_exact, spelled_words, spelled_constants = _data_name_index(files, repo_root)
     violations: list[str] = []
     for path in files:
         rel = relative_posix(path, repo_root)

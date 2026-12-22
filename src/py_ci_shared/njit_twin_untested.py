@@ -41,6 +41,7 @@ from typing import Optional, Union
 
 from ._core import Baseline, Finding, ParsedFile, iter_scopes, scan_python, walk
 from ._core.call_names import call_name_or_none, func_name_or_none
+from ._core.shared_helpers import is_test_path
 
 __all__ = [
     "MARKER",
@@ -178,12 +179,6 @@ def _evidence_of(tree: ast.Module) -> _Evidence:
     return ev
 
 
-def _is_test_path(rel: str) -> bool:
-    parts = rel.split("/")
-    name = parts[-1]
-    return bool({"tests", "test"} & set(parts[:-1])) or name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py"
-
-
 @dataclass(frozen=True)
 class _Obligation:
     path: str
@@ -306,10 +301,10 @@ def find_njit_twin_untested(
     if tests_root is not None:
         extra = scan_python(tests_root, min_files=0, use_git=use_git)
         extra.assert_ok(allow_unparsed=allow_unparsed)
-        tests = [p for p in scan.files if _is_test_path(p.rel)] + list(extra.files)
+        tests = [p for p in scan.files if is_test_path(p.rel)] + list(extra.files)
     else:
-        tests = [p for p in scan.files if _is_test_path(p.rel)]
-    sources = [p for p in scan.files if not _is_test_path(p.rel) and not (skip_dirs & set(p.rel.split("/")))]
+        tests = [p for p in scan.files if is_test_path(p.rel)]
+    sources = [p for p in scan.files if not is_test_path(p.rel) and not (skip_dirs & set(p.rel.split("/")))]
     evidence = [_evidence_of(p.tree) for p in tests]
     out = [Finding(o.path, o.line, o.rule, o.message) for o in _obligations(sources) if not any(_met(o, ev) for ev in evidence)]
     return sorted(out, key=lambda f: (f.path, f.line, f.rule, f.message))

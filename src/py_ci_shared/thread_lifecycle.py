@@ -31,7 +31,8 @@ from typing import Optional, Union
 
 from ._core import Finding, ImportAliases, child_nodes, walk
 from ._core.gate_contract import check_scan
-from ._gate_report import _is_test_file, line_has_marker, scan_tree, skip_set
+from ._core.shared_helpers import is_test_path
+from ._gate_report import line_has_marker, scan_tree, skip_set
 
 __all__ = ["MARKER", "RULE", "assert_thread_lifecycle", "find_thread_lifecycle"]
 
@@ -141,7 +142,7 @@ def find_thread_lifecycle(
         aliases = ImportAliases.from_tree(parsed.tree)
         parents = _parents(parsed.tree)
         lines = parsed.source.splitlines()
-        test_file = _is_test_file(parsed.rel)
+        test_file = is_test_path(parsed.rel)
         for node in walk(parsed.tree):
             if not (isinstance(node, ast.Call) and aliases.qualified_name(node.func) == "threading.Thread"):
                 continue

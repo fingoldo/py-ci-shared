@@ -35,6 +35,7 @@ from ._core import (
     scan_python,
     tree_cached,
 )
+from ._core.shared_helpers import is_test_path
 
 PathLike = Union[str, "os.PathLike[str]"]
 
@@ -56,8 +57,8 @@ def scan_tree(root: PathLike, *, skip: Iterable[str], use_git: Optional[bool] = 
     skip = frozenset(skip)
     scan = scan_python(root, min_files=0, patterns=patterns, exclude=skip, use_git=use_git)
     if TEST_DIR_NAMES <= skip:
-        scan.files = [f for f in scan.files if not _is_test_file(f.rel)]
-        scan.unparsed = [p for p in scan.unparsed if not _is_test_file(p.rel)]
+        scan.files = [f for f in scan.files if not is_test_path(f.rel)]
+        scan.unparsed = [p for p in scan.unparsed if not is_test_path(p.rel)]
     return scan
 
 
@@ -73,11 +74,6 @@ def collect_findings(
     scan = scan_tree(root, skip=skip_set(skip_dir_names, include_tests=include_tests), use_git=use_git)
     findings = [f for parsed in scan for f in file_findings(parsed)]
     return sorted(findings, key=lambda f: (f.path, f.line)), scan
-
-
-def _is_test_file(rel: str) -> bool:
-    name = rel.rsplit("/", 1)[-1]
-    return name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py"
 
 
 @dataclass(frozen=True)

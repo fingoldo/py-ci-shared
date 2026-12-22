@@ -33,10 +33,15 @@ def head_name(node: ast.AST) -> Optional[str]:
     return node.id if isinstance(node, ast.Name) else None
 
 
+#: Directory names that hold tests.
+TEST_DIR_NAMES = frozenset({"test", "tests"})
+
+
 def is_test_path(rel: str) -> bool:
-    """Whether a repo-relative path (``/`` separated) is a test file: under ``tests``, named ``test_*``, or a ``conftest.py``."""
-    parts = rel.split("/")
-    return "tests" in parts[:-1] or parts[-1].startswith("test_") or parts[-1] == "conftest.py"
+    """Whether a repo-relative path (``/`` separated) is a test file: under a ``test`` or ``tests`` directory, a ``conftest.py``, or named
+    ``test_*``, ``*_test.py`` or ``*_test.dart``. The one definition: a file must not be a test for one gate and production code for another."""
+    *folders, name = rel.split("/")
+    return not TEST_DIR_NAMES.isdisjoint(folders) or name == "conftest.py" or name.startswith("test_") or name.endswith(("_test.py", "_test.dart"))
 
 
 def is_type_checking_test(test: ast.expr) -> bool:

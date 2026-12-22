@@ -17,6 +17,7 @@ from typing import Optional
 
 from .._core.corpus import refuse_unlistable
 from .._core.node_index import child_nodes, walk as walk_nodes
+from .._core.shared_helpers import is_test_path
 from .._core.source import SourceParseError, SourceReadError, parse_file, read_bytes_cached
 from .._core.node_index import dotted_name as dotted_name  # the one copy lives in _core
 
@@ -191,16 +192,12 @@ def module_level_names(tree: ast.Module) -> "frozenset[str]":
     return frozenset(names)
 
 
-_TEST_DIR_NAMES = frozenset({"tests", "test"})
-
-
 def is_test_file(path: "Path | str", root: Optional[Path] = None, extra_test_globs: Iterable[str] = ()) -> bool:
     """Whether ``path`` is test code. ONE definition, called from every scanner that needs it.
 
-    True when the file name matches either pytest naming convention (``test_*.py`` / ``*_test.py``)
-    OR the file lives under a directory component named ``tests``/``test`` OR its name matches one
-    of ``extra_test_globs`` (the escape hatch for a project whose tests are named something else,
-    e.g. ``("check_*.py",)``).
+    True when ``_core.shared_helpers.is_test_path`` says so (either pytest naming convention, a ``conftest.py``,
+    a directory component named ``tests``/``test``) OR its name matches one of ``extra_test_globs`` (the escape
+    hatch for a project whose tests are named something else, e.g. ``("check_*.py",)``).
 
     Thirteen scanners each grew their own version of this predicate, with six mutually incompatible
     semantics -- name-prefix only, prefix-or-suffix, prefix-or-``tests``-in-parts, and so on. The
@@ -224,12 +221,7 @@ def is_test_file(path: "Path | str", root: Optional[Path] = None, extra_test_glo
         parts = tuple(str(path).replace("\\", "/").split("/"))
     if not parts:
         return False
-    name = parts[-1]
-    if name.startswith("test_") or name.endswith("_test.py"):
-        return True
-    if any(part in _TEST_DIR_NAMES for part in parts[:-1]):
-        return True
-    return any(fnmatch(name, pattern) for pattern in extra_test_globs)
+    return is_test_path("/".join(parts)) or any(fnmatch(parts[-1], pattern) for pattern in extra_test_globs)
 
 
 # (root, exclude_dirs, files) while a batched run is in progress, else None: ``_iter_py_files`` for that root and exclusion set then yields exactly *files* (a slice of the corpus), so a scanner

@@ -53,6 +53,7 @@ from ._core.node_index import import_statements
 from ._core.errors import SourceError
 from ._core.gate_contract import check_scan
 from ._core.shared_helpers import head_name as _head
+from ._core.shared_helpers import is_test_path
 
 __all__ = ["AMBIGUOUS_RULE", "RULE", "assert_cross_package_private_names", "find_cross_package_private_names"]
 
@@ -88,11 +89,6 @@ def _resolve_specs(packages: Mapping[str, PackageSpec]) -> dict[str, _Package]:
         if unknown:
             raise ValueError(f"package {pkg.label!r}: sys_path names unknown package(s) {unknown}; known: {sorted(out)}")
     return out
-
-
-def _is_test_file(path: Path) -> bool:
-    name = path.name
-    return name == "conftest.py" or name.startswith("test_") or name.endswith("_test.py")
 
 
 def _top_level_names(root: Path) -> frozenset[str]:
@@ -272,7 +268,7 @@ def find_cross_package_private_names(
         scan = scan_python(pkg.root, exclude=exclude, use_git=use_git)
         check_scan(scan, min_files=min_files, allow_unparsed=allow_unparsed)
         for parsed in scan:
-            if not include_tests and _is_test_file(parsed.path):
+            if not include_tests and is_test_path(parsed.rel):
                 continue
             out.extend(_reaches_in(parsed, pkg, owners, cache))
     return sorted(out, key=lambda f: (f.path, f.line, f.message))
