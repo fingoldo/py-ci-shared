@@ -16,6 +16,7 @@ the path and line. Whether an unparsable file fails the gate is then a decision 
 from __future__ import annotations
 
 import ast
+import codecs
 import functools
 import hashlib
 import io
@@ -221,16 +222,32 @@ def read_source(path: PathLike) -> str:
 _BINARY_PROBE_BYTES = 8000
 
 
+#: Byte-order marks of the encodings whose text is full of NUL bytes. UTF-32 comes first: its little-endian mark begins with the one of UTF-16.
+_WIDE_MARKS = ((codecs.BOM_UTF32_LE, "utf-32"), (codecs.BOM_UTF32_BE, "utf-32"), (codecs.BOM_UTF16_LE, "utf-16"), (codecs.BOM_UTF16_BE, "utf-16"))
+
+
+def _wide_text(raw: bytes) -> Optional[str]:
+    """The text of UTF-16 or UTF-32 bytes that start with a byte-order mark (what a redirect in Windows PowerShell 5.1 writes), else ``None``."""
+    for mark, encoding in _WIDE_MARKS:
+        if raw.startswith(mark):
+            try:
+                text = raw.decode(encoding)
+            except UnicodeDecodeError:  # best-effort: a binary file that happens to start with these bytes
+                continue
+            return None if "\0" in text else text
+    return None
+
+
 def read_text_if_not_binary(path: PathLike) -> Optional[str]:
     """The decoded text of *path*, or ``None`` when its first bytes hold a NUL (a binary file: an image, an archive, a profile).
 
-    Binary files are not text and not unreadable text, so a gate reading a text corpus skips them instead of reporting them.
-    Undecodable text still raises :class:`SourceReadError`. Shares the bytes cache with :func:`read_source`: one open per file.
+    Binary files are not text and not unreadable text, so a gate reading a text corpus skips them instead of reporting them. UTF-16 and UTF-32 text
+    with a byte-order mark is text. Undecodable text still raises :class:`SourceReadError`. Shares the bytes cache with :func:`read_source`: one open per file.
     """
     p = Path(path)
     raw = _read_scanned(p)
     if b"\x00" in raw[:_BINARY_PROBE_BYTES]:
-        return None
+        return _wide_text(raw)
     return _decode(p, raw)
 
 

@@ -26,15 +26,18 @@ from ._core import (
     ParsedFile,
     ScanResult,
     SourceError,
+    SourceParseError,
     SourceProblem,
     child_nodes,
     iter_files,
+    read_source,
     read_text_if_not_binary,
     refresh_requested,
     relative_posix,
     scan_python,
     tree_cached,
 )
+from ._core.corpus import PYTHON_SUFFIXES
 from ._core.shared_helpers import is_test_path
 
 PathLike = Union[str, "os.PathLike[str]"]
@@ -92,6 +95,17 @@ class TextCorpus:
     unreadable: list[SourceProblem] = field(default_factory=list)
 
 
+def _text_of(path: Path) -> Optional[str]:
+    """The text of *path*, or None for a binary file. A Python file is never binary: one with a NUL byte or in UTF-16 is source the interpreter refuses,
+    so it raises, and the gate reports a file it could not judge."""
+    if not path.name.lower().endswith(PYTHON_SUFFIXES):
+        return read_text_if_not_binary(path)
+    text = read_source(path)
+    if "\0" in text:  # before Python 3.12 the decoder lets it through
+        raise SourceParseError(path, "source code cannot contain null bytes", text.count("\n", 0, text.index("\0")) + 1)
+    return text
+
+
 def read_text_corpus(root: PathLike, *, patterns: Sequence[str], skip: Iterable[str], use_git: Optional[bool] = None) -> TextCorpus:
     """Every file under *root* matching *patterns*, decoded with the BOM stripped; undecodable files are kept as problems."""
     base = Path(root)
@@ -99,7 +113,7 @@ def read_text_corpus(root: PathLike, *, patterns: Sequence[str], skip: Iterable[
     for path in iter_files(base, patterns, exclude=frozenset(skip), use_git=use_git):
         rel = relative_posix(path, base)
         try:
-            text = read_text_if_not_binary(path)
+            text = _text_of(path)
             if text is not None:  # a binary file (image, archive, profile) is not text: skipped, not reported
                 corpus.files.append(TextFile(path, rel, text))
         except SourceError as exc:

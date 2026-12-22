@@ -6,7 +6,10 @@ on the real polyvocab_app and glossum files.
 
 from __future__ import annotations
 
+import codecs
 from pathlib import Path
+
+import pytest
 
 from py_ci_shared._core import read_text_if_not_binary
 from py_ci_shared._gate_report import read_text_corpus
@@ -62,3 +65,30 @@ def test_comment_repo_paths_ignores_a_binary_under_tools(tmp_path: Path):
     _write(tmp_path / "scripts" / "run.sh", b"# see tools/missing.sh\n")
     problems = find_comment_repo_path_problems(tmp_path, use_git=False)
     assert [(p.path, p.rule) for p in problems] == [("scripts/run.sh", "comment-repo-path")]
+
+
+@pytest.mark.parametrize("encoding, mark", [("utf-16-le", codecs.BOM_UTF16_LE), ("utf-16-be", codecs.BOM_UTF16_BE), ("utf-32-le", codecs.BOM_UTF32_LE)])
+def test_utf_16_and_utf_32_text_with_a_mark_is_text(tmp_path, encoding, mark):
+    """What ``>`` writes in Windows PowerShell 5.1. It holds NUL bytes, so it was skipped as a binary file."""
+    f = tmp_path / "run.ps1"
+    f.write_bytes(mark + "$home = 'C:/Users/alice'\n".encode(encoding))
+    assert read_text_if_not_binary(f) == "$home = 'C:/Users/alice'\n"
+    assert [t.rel for t in read_text_corpus(tmp_path, patterns=("*",), skip=()).files] == ["run.ps1"]
+
+
+@pytest.mark.parametrize("content", [b"\xff\xfe\x00\xd8", b"\xff\xfea\x00\x00\x00"])
+def test_bytes_that_only_start_like_utf_16_stay_binary(tmp_path, content):
+    f = tmp_path / "blob.bin"
+    f.write_bytes(content)
+    assert read_text_if_not_binary(f) is None
+
+
+@pytest.mark.parametrize("content", [b"x = 1\n\x00\n", codecs.BOM_UTF16_LE + "x = 1\n".encode("utf-16-le")])
+def test_a_python_file_with_nul_bytes_is_reported_not_skipped(tmp_path, content):
+    """The interpreter refuses such a file, so a gate that could not judge it must say so."""
+    (tmp_path / "ok.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "test_broken.py").write_bytes(content)
+    (tmp_path / "image.png").write_bytes(b"\x89PNG\x00")
+    corpus = read_text_corpus(tmp_path, patterns=("*",), skip=())
+    assert [f.rel for f in corpus.files] == ["ok.py"]
+    assert [p.rel for p in corpus.unreadable] == ["test_broken.py"]
