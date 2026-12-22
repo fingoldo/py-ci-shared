@@ -24,6 +24,7 @@ from typing import Optional
 from collections.abc import Iterable
 
 from .._core.baseline import replace_file
+from .._core.inputs import interpreter_identity
 from .._core.source import read_bytes_cached
 from ._base import Finding
 
@@ -123,7 +124,7 @@ def _signature(root: Path, exclude_dirs: frozenset[str]) -> str:
         try:
             with os.scandir(top) as scan:
                 listing = list(scan)
-        except OSError:  # swallow-ok: as os.walk, a directory that cannot be listed is skipped
+        except OSError:  # swallow-ok: the scan itself raises for a directory that cannot be listed
             continue
         for entry in listing:
             try:
@@ -161,7 +162,8 @@ def cache_key(root: Path, selected: Iterable[str], exclude_dirs: frozenset[str],
         tuple((c, _signature(Path(c), exclude_dirs)) for c in consumers),
     )
     _save_store()
-    description = (str(root.resolve()), tuple(sorted(selected)), tuple(sorted(exclude_dirs)), consumers)
+    # What one Python version cannot parse another can, so each interpreter has an entry of its own.
+    description = (str(root.resolve()), tuple(sorted(selected)), tuple(sorted(exclude_dirs)), consumers, interpreter_identity())
     digest = hashlib.sha256(repr(description).encode("utf-8")).hexdigest()
     return digest, signature
 
@@ -198,7 +200,7 @@ def store(digest: str, signature: tuple, findings: list[Finding], failed: dict[s
     }
     try:
         target = _cache_dir() / f"{digest}.json"
-        tmp = target.with_suffix(".tmp")
+        tmp = target.with_suffix(f".{os.getpid()}.tmp")  # workers that scan one tree write the same digest at the same time
         with open(tmp, "w", encoding="utf-8") as handle:
             json.dump(document, handle)
         replace_file(tmp, target)
