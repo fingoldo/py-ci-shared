@@ -213,3 +213,43 @@ def test_the_repair_needs_a_py_ci_shared_checkout(monkeypatch: pytest.MonkeyPatc
 @pytest.mark.parametrize("line", ["python.exe: No module named py_ci_shared.host_gate_lock", "No module named 'py_ci_shared.host_gate_lock'", "python.exe: No module named host_gate_lock"])
 def test_the_vanished_lock_is_recognised_in_either_quoting(line: str) -> None:
     assert sp._LOCK_MISSING.search(line)
+
+
+def test_a_hook_whose_output_says_rejected_is_reported_after_one_run(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    """The word used to read as "the remote moved": the hook ran six times and the finding was never printed."""
+    runs = world.a.parent / "runs.txt"
+    finding = "FAILED tests/test_api.py::test_a_bad_token_is_rejected - assert 200 == 401"
+    world.hook(f'echo run >> "{runs.as_posix()}"\necho "{finding}"\necho "non-fast-forward, fetch first, cannot lock"\nexit 1\n')
+    _commit_file(world.a, "a.txt", "a\n", "a")
+    assert sp.sync_and_push(world.a, "master", logdir=world.logs) == sp.EXIT_HOOK_FAILED
+    assert runs.read_text(encoding="utf-8").split() == ["run"]
+    assert finding in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "line, moved",
+    [
+        (" ! [rejected]        HEAD -> master (fetch first)", True),
+        (" ! [rejected]        HEAD -> master (non-fast-forward)", True),
+        (" ! [remote rejected] HEAD -> master (cannot lock ref 'refs/heads/master': is at 1 but expected 2)", True),
+        (" ! [remote rejected] HEAD -> master (failed to lock)", True),
+        (" ! [remote rejected] HEAD -> master (incorrect old value provided)", True),
+        (" ! [remote rejected] HEAD -> master (protected branch hook declined)", False),
+        (" ! [remote rejected] HEAD -> master (pre-receive hook declined)", False),
+        ("error: failed to push some refs to 'origin'", False),
+        ("tests/test_block.py: the request was [rejected]", False),
+    ],
+)
+def test_only_gits_own_line_about_a_moved_ref_is_worth_a_retry(line: str, moved: bool) -> None:
+    out = f"To origin\n{line}\nerror: failed to push some refs to 'origin'\n"
+    assert (sp._REMOTE_MOVED.search(out) is not None) is moved
+
+
+def test_pushing_to_another_branch_than_the_checked_out_one_is_announced(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    _git(world.a, "checkout", "-q", "-b", "feature")
+    _commit_file(world.a, "f.txt", "f\n", "f")
+    assert sp.sync_and_push(world.a, "master", logdir=world.logs) == sp.EXIT_OK
+    assert capsys.readouterr().out.startswith("pushing the commit checked out here (feature) to origin/master\n")
+    assert world.origin_has("f.txt")
+    assert sp.sync_and_push(world.b, "master", logdir=world.logs) == sp.EXIT_OK
+    assert "checked out here" not in capsys.readouterr().out

@@ -1,4 +1,4 @@
-"""Merge ``origin/<branch>`` into the local branch and push, repeating while the remote moves under the push.
+"""Merge ``origin/<branch>`` into the checked-out commit and push it to that branch, repeating while the remote moves under the push.
 
 WHY. A shared branch is pushed to by several sessions at once, and the pre-push hooks take minutes, so a plain ``git push`` is rejected as
 non-fast-forward more often than not. Each attempt: fetch, merge what arrived (committing the merge, retrying the hook that rewrites line
@@ -12,7 +12,8 @@ Usage::
 
     python -m py_ci_shared.sync_and_push [--branch NAME] [--max-attempts N] [--log-dir DIR]
 
-The branch defaults to the checked-out one. The log of each attempt goes to ``<log-dir>/sync_and_push_<attempt>_*.log``; without ``--log-dir`` that is a fresh directory the run prints with its findings.
+The branch defaults to the checked-out one. With ``--branch`` what is pushed is still the checked-out commit (``HEAD:<branch>``): that is how a worktree
+on a branch of its own lands its commits on ``master``, and the run says so before it pushes. The log of each attempt goes to ``<log-dir>/sync_and_push_<attempt>_*.log``; without ``--log-dir`` that is a fresh directory the run prints with its findings.
 """
 
 from __future__ import annotations
@@ -45,7 +46,9 @@ FETCH_RETRY_S = 5.0
 FETCH_TIMEOUT_S = 300.0
 #: git prints localized text under other locales, and the retry decisions below match the English messages.
 _ENV = {"LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0"}
-_REMOTE_MOVED = re.compile(r"rejected|cannot lock|fetch first|non-fast-forward")
+#: git's own line about a ref that moved: `` ! [rejected] HEAD -> master (fetch first)``, or the remote losing a race for the ref lock. The words alone
+#: also occur in a hook's output (a test named ``..._is_rejected``), and a protected branch refuses every retry the same way.
+_REMOTE_MOVED = re.compile(r"^\s*! \[(?:rejected\]|remote rejected\].*\([^)]*(?:\block|incorrect old value))", re.MULTILINE)
 _FAILED_HOOK = re.compile(r"^(?P<name>.*?)\.*Failed$", re.MULTILINE)
 _LINE_ENDING_HOOK = "mixed line ending"
 _LOCK_MISSING = re.compile(r"No module named ['\"]?(?:py_ci_shared\.)?host_gate_lock")
@@ -223,10 +226,13 @@ def _attempt(repo: Path, branch: str, logdir: Path, attempt: int) -> Optional[in
 
 def sync_and_push(repo: Path, branch: Optional[str] = None, max_attempts: int = 6, logdir: Optional[Path] = None) -> int:
     """Sync *branch* (default: the checked-out one) with ``origin`` and push it; returns the exit code described in the module doc."""
-    name = branch or _current_branch(repo)
+    current = _current_branch(repo)
+    name = branch or current
     if name is None:
         _say("detached HEAD: pass --branch")
         return EXIT_NO_REMOTE
+    if name != current:
+        _say(f"pushing the commit checked out here ({current or 'detached HEAD'}) to origin/{name}")
     directory = logdir or Path(tempfile.mkdtemp(prefix="sync_and_push_"))
     directory.mkdir(parents=True, exist_ok=True)
     for attempt in range(1, max_attempts + 1):
@@ -240,7 +246,7 @@ def sync_and_push(repo: Path, branch: Optional[str] = None, max_attempts: int = 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """Command line entry: syncs and pushes the repository the command runs in."""
     parser = argparse.ArgumentParser(prog="py_ci_shared.sync_and_push", description=__doc__.split("\n\n")[0] if __doc__ else None)
-    parser.add_argument("--branch", default=None, help="the branch to sync and push (default: the checked-out one)")
+    parser.add_argument("--branch", default=None, help="the branch of origin that the checked-out commit is merged with and pushed to (default: the checked-out branch)")
     parser.add_argument("--max-attempts", type=int, default=6, help="fetch, merge and push this many times at most (default 6)")
     parser.add_argument("--log-dir", type=Path, default=None, help="where the per-attempt logs go (default: a fresh private directory)")
     args = parser.parse_args(argv)
