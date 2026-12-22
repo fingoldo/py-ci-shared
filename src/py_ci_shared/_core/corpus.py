@@ -19,19 +19,23 @@ Rules here:
   the walk (``PY_CI_SHARED_GIT_TIMEOUT_S`` raises the timeout, see :mod:`py_ci_shared._core.git`).
 * :data:`DEFAULT_EXCLUDE` is matched against path components RELATIVE to *root*, in both modes.
 * A missing root raises :class:`CorpusError`; it is never an empty, passing scan.
+* A directory that cannot be listed raises :class:`CorpusError` too (in git's own listing as well): its files would otherwise be missing from the
+  corpus without a word. Not an error: one that is excluded, one that git ignores (a database volume of another user), one that is gone by now.
 * Output is sorted, so findings and baselines are deterministic.
 """
 
 from __future__ import annotations
 from .paths import display_root
 
+import errno
 import fnmatch
 import logging
 import os
+import re
 import stat
 import subprocess
 import threading
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Optional, Union
 
@@ -85,7 +89,7 @@ def clear_listing_cache() -> None:
 def _git(root: Path, *args: str) -> "Optional[subprocess.CompletedProcess[bytes]]":
     """A git call, or None when git itself is missing. A TIMEOUT is not "no git": it raises :class:`CorpusError`."""
     try:
-        return run_git(root, *args)
+        return run_git(root, *args, noted=False)
     except GitError as exc:
         if exc.timed_out:
             raise CorpusError(f"cannot list the corpus under {display_root(root)}: {exc}") from exc
@@ -93,16 +97,26 @@ def _git(root: Path, *args: str) -> "Optional[subprocess.CompletedProcess[bytes]
 
 
 _LS_FILES_ATTEMPTS = 3
+#: git's warning for a directory it could not read; it lists the rest and exits 0. A directory that has just been removed is not a gap.
+_UNLISTED_BY_GIT = re.compile(r"^warning: could not open directory '(.*)': (?!No such file or directory|Not a directory)(.+)$", re.MULTILINE)
 
 
-def _ls_files(root: Path, args: list[str]) -> bytes:
+def _unlistable(root: Path, directory: str, why: str) -> CorpusError:
+    return CorpusError(
+        f"cannot list the directory {directory!r} of {display_root(root)} ({why}), so its files would be missing from the corpus. "
+        "Make it readable, delete it, or add it to .gitignore"
+    )
+
+
+def _ls_files(root: Path, args: list[str], *, noted: bool, exclude: "frozenset[str]") -> bytes:
     """stdout of ``git ls-files`` in *root*. A timeout, or a non-zero exit with no stderr, is retried up to two more times
     (each retry logged at WARNING with the exit code); anything else, or the last failure, raises :class:`CorpusError`
-    naming the exit code, git's stderr (or ``no stderr``) and the working directory."""
+    naming the exit code, git's stderr (or ``no stderr``) and the working directory. So does a directory git could not read,
+    unless a component of its path is in *exclude*."""
     detail = ""
     for attempt in range(1, _LS_FILES_ATTEMPTS + 1):
         try:
-            proc = run_git(root, *args)
+            proc = run_git(root, *args, noted=noted, env={"LC_ALL": "C"})  # the warning below is matched in English
         except GitError as exc:
             if not exc.timed_out:
                 raise CorpusError(f"git ls-files could not run in the work tree {root}: {exc}; refusing to fall back to a walk") from exc
@@ -110,6 +124,9 @@ def _ls_files(root: Path, args: list[str]) -> bytes:
             transient = True
         else:
             if proc.returncode == 0:
+                for unread in _UNLISTED_BY_GIT.finditer(git_text(proc.stderr)):
+                    if exclude.isdisjoint(unread.group(1).split("/")):
+                        raise _unlistable(root, unread.group(1).rstrip("/"), unread.group(2).strip())
                 return proc.stdout
             stderr = git_text(proc.stderr).strip()[:300]
             detail = f"exit code {proc.returncode}, stderr: {stderr or 'no stderr'}"
@@ -135,7 +152,7 @@ def _raise_on_dubious_ownership(root: Path, probe: "Optional[subprocess.Complete
         )
 
 
-def git_listing(root: Path, *, include_untracked: bool = True) -> Optional[list[str]]:
+def git_listing(root: Path, *, include_untracked: bool = True, exclude: Iterable[str] = DEFAULT_EXCLUDE) -> Optional[list[str]]:
     """Root-relative POSIX paths git would commit under *root*, or ``None`` when *root* is not usable via git.
 
     ``None`` covers: git missing, not a work tree, and *root* itself being ignored (then the
@@ -143,6 +160,7 @@ def git_listing(root: Path, *, include_untracked: bool = True) -> Optional[list[
     tree, a failed or timed-out ``ls-files`` raises :class:`CorpusError`: falling back to the walk would silently
     widen the corpus to ignored build output and submodules (audit 2026-10-03 K-4). Pass ``use_git=False`` to
     :func:`iter_files` to walk on purpose. A work tree git refuses as "dubious ownership" also raises :class:`CorpusError`.
+    So does a directory git cannot read, unless its path has a component in *exclude*, which filters nothing else here.
     """
     key = str(root.resolve())
     with _USABLE_LOCK:
@@ -160,14 +178,38 @@ def git_listing(root: Path, *, include_untracked: bool = True) -> Optional[list[
     args = ["ls-files", "-z", "--cached"]
     if include_untracked:
         args += ["--others", "--exclude-standard"]
-    stdout = _ls_files(root, args)
+    # Which files git tracks is a question to the index. Which files the default listing has is part of the gate cache's key already.
+    stdout = _ls_files(root, args, noted=not include_untracked, exclude=frozenset(exclude))
     names = stdout.decode("utf-8", "surrogateescape").split("\0")
     # --cached and --others can both list a path in a conflicted state; dedupe.
     return sorted({n for n in names if n})
 
 
+#: "There is no such file here": it vanished, or its name cannot exist on this file system (a tracked ``a?b`` on Windows).
+_ABSENT = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EINVAL, errno.ELOOP, errno.ENAMETOOLONG})
+
+
+def _ignored_by_git(root: Path, directory: str) -> bool:
+    """Whether git ignores *directory*, so that its files are not the repository's (False outside a work tree)."""
+    proc = _git(root, "check-ignore", "-q", "--", directory)
+    return proc is not None and proc.returncode == 0
+
+
+def refuse_unlistable(root: Path) -> Callable[[OSError], None]:
+    """The ``onerror`` of a corpus walk (``os.walk`` skips what it cannot list): raises :class:`CorpusError`, unless the directory is gone or git ignores it."""
+
+    def refuse(exc: OSError) -> None:
+        if exc.errno in _ABSENT:
+            return
+        directory = relative_posix(exc.filename, root)
+        if not _ignored_by_git(root, directory):
+            raise _unlistable(root, directory, exc.strerror or type(exc).__name__) from exc
+
+    return refuse
+
+
 def _walk(root: Path, exclude: frozenset[str]) -> Iterator[str]:
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=refuse_unlistable(root)):
         # A directory holding a `.git` FILE (submodule, linked worktree) or DIRECTORY (nested clone, vendored repository) is another
         # repository: git mode never lists its content, so the walk does not either. Only children are judged, never *root* itself.
         dirnames[:] = sorted(d for d in dirnames if d not in exclude and not os.path.exists(os.path.join(dirpath, d, ".git")))
@@ -182,7 +224,8 @@ def iter_files_pruned(root: PathLike, suffixes: Sequence[str] = (), exclude_dirs
     The replacement for ``root.rglob(...)`` and an unpruned ``os.walk(root)``: those descend into ``.claude``, where Claude Code keeps
     its agent worktrees, each a COMPLETE copy of the repository, and a gate handed the repo root then reads every copy (one audit test
     took 19 to 30 minutes with about 20 of them). Directories are pruned before they are entered and only components BELOW *root* are
-    judged, so where *root* itself lives never matters. A missing *root* yields an empty list. Symlinked files are NOT listed (as in ``iter_files``).
+    judged, so where *root* itself lives never matters. A missing *root* yields an empty list; a directory that cannot be listed and that git
+    does not ignore raises :class:`CorpusError`. Symlinked files are NOT listed (as in ``iter_files``).
     """
     base = Path(root)
     skip = frozenset(exclude_dirs)
@@ -193,7 +236,7 @@ def iter_files_pruned(root: PathLike, suffixes: Sequence[str] = (), exclude_dirs
             continue
         p = base.joinpath(*rel.split("/"))
         # A symlink is not corpus content: its target may sit outside the checkout (audit 51-T1), and iter_files drops it for the same reason.
-        if _is_regular_file(p):
+        if _is_regular_file(p, base):
             out.append(p)
     return out
 
@@ -230,12 +273,14 @@ class _TrackedNames:
         return rel in self._tracked
 
 
-def _is_regular_file(path: Path) -> bool:
+def _is_regular_file(path: Path, root: Path) -> bool:
     """A regular file that is not a symlink: one ``lstat`` instead of ``is_file`` plus ``is_symlink`` (two stats per listed file)."""
     try:
         return stat.S_ISREG(os.lstat(path).st_mode)
-    except OSError:  # best-effort: a path that vanished or cannot be read is not part of the corpus, as is_file() treated it
-        return False
+    except OSError as exc:
+        if exc.errno in _ABSENT:  # best-effort: a path that vanished is not part of the corpus, as is_file() treated it
+            return False
+        raise _unlistable(root, relative_posix(path.parent, root), exc.strerror or type(exc).__name__) from exc
 
 
 def iter_files(
@@ -266,7 +311,7 @@ def iter_files(
     skip = frozenset(exclude)
     rels: Optional[Iterable[str]] = None
     if use_git is not False:
-        rels = git_listing(base, include_untracked=include_untracked)
+        rels = git_listing(base, include_untracked=include_untracked, exclude=skip)
         if rels is None and use_git:
             raise CorpusError(f"use_git=True but {base} is not a usable git work tree")
     if rels is None:
@@ -283,7 +328,7 @@ def iter_files(
         p = base.joinpath(*parts)
         # A tracked file deleted from the work tree is not part of the corpus. A symlink is not either: git lists it, is_file() follows it,
         # and a link to a file outside the checkout would put that file's text into a gate's findings and make the run machine-dependent.
-        if _is_regular_file(p):
+        if _is_regular_file(p, base):
             out.append(("/".join(parts), p))
     # sorted on the listing's own POSIX spelling: ``Path.relative_to`` per file was 62 percent of a warm scan (audit 48-F5)
     return [p for _, p in sorted(out, key=lambda item: item[0])]

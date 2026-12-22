@@ -15,6 +15,7 @@ from pathlib import Path
 from collections.abc import Iterable, Iterator
 from typing import Optional
 
+from .._core.corpus import refuse_unlistable
 from .._core.node_index import child_nodes, walk as walk_nodes
 from .._core.source import SourceParseError, SourceReadError, parse_file, read_bytes_cached
 from .._core.node_index import dotted_name as dotted_name  # the one copy lives in _core
@@ -274,7 +275,7 @@ def _iter_py_files(root: Path, exclude_dirs: frozenset[str]) -> Iterable[Path]:
         yield from pinned[2]
         return
     candidates: list[Path] = []
-    for dirpath, dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in os.walk(root, onerror=refuse_unlistable(root)):
         dirnames[:] = [d for d in dirnames if d not in exclude_dirs]
         for name in filenames:
             path = Path(dirpath) / name

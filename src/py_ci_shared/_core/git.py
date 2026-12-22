@@ -17,6 +17,8 @@ hook. Rules here:
 * A missing ``git`` binary or a timeout raises :class:`GitError`; a non-zero exit is returned (``check=False``) or
   raised (``check=True``). Nothing is turned into an empty answer here: a caller that wants "empty on failure"
   says so where it calls.
+* Every call is noted as an input of the running gate (:mod:`py_ci_shared._core.inputs`), so a remembered PASS is not
+  replayed after the index, the history or the refs changed.
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ from collections.abc import Mapping, Sequence
 from typing import Optional, Union
 
 from .errors import CoreError
+from .inputs import NETWORK, git_input, note_input
 
 # Windows searches the current directory BEFORE PATH when it resolves a bare name such as "git" (CreateProcess, and shutil.which
 # from Python 3.12). A gate run with cwd inside an untrusted checkout would then run a planted git.exe with the gate's
@@ -78,6 +81,10 @@ class GitError(CoreError):
         self.timed_out = timed_out
 
 
+#: Subcommands whose answer comes from another machine: no local state says whether it is still true.
+_NETWORK_COMMANDS = frozenset({"clone", "fetch", "ls-remote", "pull", "push"})
+
+
 def git_env(extra: Optional[Mapping[str, str]] = None, *, base: Optional[Mapping[str, str]] = None) -> dict[str, str]:
     """*base* (default ``os.environ``) without :data:`REPO_LOCATION_VARS`, then *extra* on top."""
     env = {k: v for k, v in (os.environ if base is None else base).items() if k.upper() not in REPO_LOCATION_VARS}
@@ -114,13 +121,17 @@ def run_git(
     stdin: Optional[bytes] = None,
     env: Optional[Mapping[str, str]] = None,
     inherit_location: bool = False,
+    noted: bool = True,
 ) -> "subprocess.CompletedProcess[bytes]":
     """``git -C <repo> <args>`` (no ``-C`` when *repo* is None), output as bytes; see the module doc for the policy.
 
     *env* holds variables added after the location variables are removed (``GIT_TERMINAL_PROMPT=0``, a
     ``GIT_CONFIG_*`` triple). Raises :class:`GitError` when git is missing or times out, and with *check* when it
     exits non-zero (the message carries git's stderr). ``inherit_location=True`` keeps :data:`REPO_LOCATION_VARS`: only
-    for a tool that asks about "the repository the user is in" (``install_safe_hook``), never for a gate."""
+    for a tool that asks about "the repository the user is in" (``install_safe_hook``), never for a gate.
+    ``noted=False`` is for the corpus listing and the gate cache itself, whose answers the cache key already holds."""
+    if noted:
+        note_input(NETWORK if args and args[0] in _NETWORK_COMMANDS else git_input(os.path.realpath(repo if repo is not None else os.curdir)))
     argv = ["git", *(["-C", str(repo)] if repo is not None else []), *args]
     limit = _timeout(timeout)
     try:
