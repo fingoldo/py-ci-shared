@@ -171,7 +171,7 @@ def test_a_warm_scan_parses_nothing(repo, monkeypatch):
 
 @pytest.mark.parametrize(
     "bad, content",
-    [("syntax.py", b"def broken(:\n"), ("nul.py", b"x = 1\x00\n"), ("bytes.py", b"x = '\xff\xfe'\n")],
+    [("syntax.py", b"def broken(:\n"), ("nul_byte.py", b"x = 1\x00\n"), ("bytes.py", b"x = '\xff\xfe'\n")],
 )
 def test_an_unreadable_file_is_skipped_and_reported_not_fatal(repo, bad, content, caplog):
     (repo / "pkg" / bad).write_bytes(content)
