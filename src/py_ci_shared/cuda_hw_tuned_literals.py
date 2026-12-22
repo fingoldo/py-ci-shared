@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Iterator, Optional, Union
 
 from ._core import Baseline, Finding, scan_python, walk
+from ._core.unparse import unparse_stable
 from .cuda_launch_geometry import _int_literal
 
 __all__ = [
@@ -229,7 +230,7 @@ def _assumed_findings(root: ast.AST, rel: str) -> "list[Finding]":
     hw_targets = [n for n in _targets(root) if _hw_name(n)]
     folded = _number(value) if value is not None else None
     if hw_targets and folded is not None and folded == int(folded) and folded not in (0.0, 1.0):
-        out.append(Finding(rel, root.lineno, RULE_ASSUMED, f"{hw_targets[0]} = {ast.unparse(value)} assumes a card: read the device, or fall back to 0 / 1 and log it"))
+        out.append(Finding(rel, root.lineno, RULE_ASSUMED, f"{hw_targets[0]} = {unparse_stable(value)} assumes a card: read the device, or fall back to 0 / 1 and log it"))
     for sub in walk(root):
         if isinstance(sub, ast.Call):
             key = _lookup_default_key(sub) or _append_default_key(sub)
@@ -253,17 +254,25 @@ def _ratio_operands(binop: ast.BinOp) -> "Optional[tuple[ast.AST, ast.AST]]":
     return None
 
 
+def _unsigned(node: ast.AST) -> ast.AST:
+    """``node`` without the unary minus or plus signs around it."""
+    while isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        node = node.operand
+    return node
+
+
 def _ratio_findings(root: ast.AST, rel: str, ratio_consts: "dict[str, float]", used: "set[str]") -> "list[Finding]":
     out: "list[Finding]" = []
     for sub in walk(root):
         if not isinstance(sub, ast.BinOp) or not isinstance(sub.op, (ast.Mult, ast.Div, ast.FloorDiv)):
             continue
         for side, other in ((sub.left, sub.right), (sub.right, sub.left)):
+            side = _unsigned(side)  # the ceiling idiom ``-(-BLOCKS_PER_SM * sms // n)`` negates the constant
             if isinstance(side, ast.Name) and side.id in ratio_consts and _is_hw(other):
                 used.add(side.id)
         pair = _ratio_operands(sub)
         if pair is not None and _is_hw(pair[1]) and not any(isinstance(n, ast.BinOp) and _ratio_operands(n) for n in walk(pair[1]) if n is not pair[1]):
-            message = f"the literal {ast.unparse(pair[0])} scales a device value ({ast.unparse(pair[1])[:60]}): take blocks per SM from the occupancy API, waves and L2 shares from the tuning cache"
+            message = f"the literal {unparse_stable(pair[0])} scales a device value ({unparse_stable(pair[1])[:60]}): take blocks per SM from the occupancy API, waves and L2 shares from the tuning cache"
             out.append(Finding(rel, sub.lineno, RULE_RATIO, message))
             break
     return out

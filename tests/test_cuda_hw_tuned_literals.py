@@ -86,6 +86,13 @@ def test_a_ratio_constant_is_reported_only_when_it_scales_a_device_value(tmp_pat
     assert (2, RULE_RATIO) in found and (4, RULE_RATIO) in found and (3, RULE_RATIO) not in found
 
 
+def test_a_ratio_constant_inside_the_ceiling_idiom_is_reported(tmp_path):
+    head = "import cupy as cp\n_FILL_BLOCKS_PER_SM = 2"
+    body = "\n\ndef g(sms, blocks):\n    return -(-_FILL_BLOCKS_PER_SM * max(1, int(sms)) // max(1, blocks))\n"
+    found = [(f.line, f.rule) for f in _find(_corpus(tmp_path, {"m.py": (head + body).encode()}))]
+    assert (2, RULE_RATIO) in found
+
+
 def test_a_module_without_cuda_is_not_scanned(tmp_path):
     assert _found(tmp_path, "sms = 8\nshare = 0.2 * l2_bytes", head="import numpy as np\n") == []
 
