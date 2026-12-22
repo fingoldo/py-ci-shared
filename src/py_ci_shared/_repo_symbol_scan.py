@@ -111,7 +111,8 @@ def scan_symbols(py_files: "Iterable[Path]") -> "tuple[frozenset[str], list[str]
             st = None
         if st is not None:
             hit = stored.get(spath)
-            if hit is not None and hit[0] == st.st_mtime_ns and hit[1] == st.st_size and isinstance(hit[2], list):
+            # The names are checked here and not in _load, which reads every repository's entries: a damaged one costs a parse, never a crash.
+            if hit is not None and hit[0] == st.st_mtime_ns and hit[1] == st.st_size and isinstance(hit[2], list) and set(map(type, hit[2])) <= {str}:
                 names.update(hit[2])
                 continue
         try:

@@ -61,7 +61,11 @@ def test_no_budget_means_one_slice() -> None:
     assert _batched.slice_source_bytes(1) == 1
 
 
-def test_sliced_findings_equal_whole_findings_for_every_per_file_scanner(tmp_path: Path) -> None:
+#: The per-file scanners the seeded corpus makes fire: the only ones whose findings the comparison below really compares.
+FIRE_ON_THE_CORPUS = {"bare_except", "broad_except_swallow", "mutable_default", "tautological_is_not_none_only_test", "vacuous_assertion"}
+
+
+def test_sliced_findings_equal_whole_findings(tmp_path: Path) -> None:
     root = _corpus(tmp_path)
     exclude = registry._DEFAULT_EXCLUDE_DIRS
     names = sorted(_batched.PER_FILE_SCANNERS)
@@ -71,7 +75,7 @@ def test_sliced_findings_equal_whole_findings_for_every_per_file_scanner(tmp_pat
         found, error = run_one(name)
         assert error is None, (name, error)
         whole.extend(found)
-    assert len(whole) >= 5, "the seeded corpus must make several scanners fire, or this test proves nothing"
+    assert {finding.check for finding in whole} == FIRE_ON_THE_CORPUS
     sliced, failed = _batched.run_per_file(names, root, exclude, run_one, max_source_bytes=60)
     assert failed == {}
     assert _key(sliced) == _key(whole)

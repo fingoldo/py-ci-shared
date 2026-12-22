@@ -282,3 +282,15 @@ def test_tree_names_matches_the_node_index_formulation_on_every_stdlib_shape():
     expected |= {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
     expected |= {n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value.isidentifier()}
     assert scan.tree_names(tree) == expected
+
+
+def test_a_damaged_entry_costs_a_parse_not_a_crash(repo):
+    expected = mtu._repo_symbols(repo)
+    store = Path(os.environ["PY_CI_SHARED_SYMBOL_CACHE_DIR"]) / "repo-symbols.json"
+    document = json.loads(store.read_text(encoding="utf-8"))
+    damaged = [path for path in document["files"] if path.endswith(("models.py", "text.py"))]
+    document["files"][damaged[0]][2] = [1, None, "planted"]
+    document["files"][damaged[1]][2] = [["nested"]]
+    store.write_text(json.dumps(document), encoding="utf-8")
+    mtu.clear_repo_scan_caches()
+    assert mtu._repo_symbols(repo) == expected
