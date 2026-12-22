@@ -69,6 +69,7 @@ from typing import Any, Callable, Optional
 import yaml
 
 from ._consumers import TOKEN_ENV, Consumer, load_consumers
+from ._core.inputs import utc_now
 from ._http_safety import SameHostRedirects
 
 logger = logging.getLogger(__name__)
@@ -724,7 +725,7 @@ def main(argv: Optional[Sequence[str]] = None, *, api: Optional[Api] = None, now
     else:
         can_read_private = True
     bounded = with_deadline(api, time.monotonic() + args.deadline)
-    at = now or datetime.now(timezone.utc)
+    at = now or utc_now()
     lock = threading.Lock()
     started = time.monotonic()
     skipped_workflows = frozenset(args.skip_workflow)

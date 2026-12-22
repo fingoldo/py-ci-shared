@@ -15,6 +15,7 @@ from typing import Any, Callable, Optional
 
 from . import gate_cache
 from .config import ConfigError, GateRun, RepoConfig, resolve_kwargs
+from .inputs import collect_inputs
 from .outcome import REFRESHED, collect_notes, entry_delta, kind_of, running_gate, track_writes
 from .refresh import ENV_VAR, GROW_ENV_VAR
 
@@ -139,6 +140,8 @@ def _call(func: Callable[..., Any], config: RepoConfig, kwargs: dict, flags: "tu
             func(**kwargs)
     finally:
         os.chdir(cwd)
+        if any(config.repo_root in (config.repo_root / path).parents for path, _, _ in writes):
+            gate_cache.forget_tree_digests()  # the next gate must not be looked up by the tree as it was before this one rewrote a file
     return notes
 
 
@@ -189,9 +192,10 @@ def _run_gate(config: RepoConfig, run: GateRun, *, refresh: bool = False, grow: 
             return GateResult(
                 run.name, PASSED, "cached: nothing in the repository changed since it last passed", time.perf_counter() - start, budget, cached=True
             )
-        notes = _call(func, config, kwargs, (refresh, grow), writes)
+        with collect_inputs() as inputs:
+            notes = _call(func, config, kwargs, (refresh, grow), writes)
         if cache_key is not None:
-            gate_cache.record(config.repo_root, cache_key)
+            gate_cache.record(config.repo_root, cache_key, inputs)
     except ConfigError as exc:
         logger.debug("gate configuration invalid, reporting ERROR: %s", type(exc).__name__)
         return GateResult(run.name, ERROR, f"configuration: {exc}", time.perf_counter() - start, budget)

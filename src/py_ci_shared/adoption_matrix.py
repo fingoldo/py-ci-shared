@@ -48,12 +48,13 @@ import os
 import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import date
 from pathlib import Path
 from typing import Callable, Optional, Union
 
 from ._core import DEFAULT_EXCLUDE, CoreError, Finding, ImportAliases, iter_files, parse_text, read_source
 from ._core.git import GitError, git_text, run_git
+from ._core.inputs import utc_now
 from ._core.node_index import walk as _fast_walk
 from ._toml_compat import tomllib
 from .version_tag_currency import is_release_tag
@@ -431,7 +432,7 @@ class RepoReport:
         since = self.lacking_since.get(ref)
         if since is None:  # no date for the release: count it, as the release-count rule alone does
             return True
-        today = self.today or datetime.now(timezone.utc).date()
+        today = self.today or utc_now().date()
         return (today - since).days >= self.grace_days
 
     @property
@@ -816,7 +817,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 1
     reports = []
     for name, root in _unique_names(roots):
-        allow, note = waived_allowance(waivers.get(name), releases, args.allow_behind, datetime.now(timezone.utc).date())
+        allow, note = waived_allowance(waivers.get(name), releases, args.allow_behind, utc_now().date())
         report = scan_repo(
             root,
             name=name,

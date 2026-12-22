@@ -15,6 +15,7 @@ v1.23.27 was tagged but never published (its Release run failed on lint and type
 - `sync_and_push` stops with exit 4 and prints the findings when a failed hook's output contains a word such as "rejected"; it used to run the hook again for every attempt and then exit 1. With `--branch` it says which commit goes to which branch. Nothing to do.
 - `py-ci-shared new-gate` refuses before it writes anything, not half-way. Nothing to do.
 - **Behaviour change**: a directory that cannot be listed is an error that names it; its files were missing from every gate and from the code audit without a word, also in git mode, where git only warns. A directory that is excluded, that git ignores or that has just vanished is no error. What to do: make the named directory readable, delete it, or add it to `.gitignore`.
+- `run-all` replays a remembered PASS only while everything the gate read is unchanged, not only the files: a staged file, a commit, a tag or a branch for a gate that reads git, the day for a gate that checks a date, the installed packages, `CI` and the `PY_CI_SHARED_*` settings. A gate that uses the network or is pointed at a path outside the repository is not remembered. The first run after the update judges everything once. Nothing to do.
 
 ## 1.23.27
 

@@ -45,7 +45,6 @@ import ast
 import logging
 import re
 import subprocess
-import time
 import tokenize
 import warnings
 from collections.abc import Iterable, Sequence
@@ -53,6 +52,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+from ._core.inputs import utc_now
 from ._core.source import comment_tokens
 from ._core import DEFAULT_EXCLUDE, CorpusError, SourceReadError, iter_files, parse_text, read_source
 from ._core import walk as shared_walk
@@ -513,7 +513,7 @@ def find_stale_comments(
     seconds) freezes the clock; the default is the real one.
     """
     problems, dated = _scan(repo_root, scan_dirs, suffixes=suffixes, require_issue_ref=require_issue_ref, skip_dirs=skip_dirs)
-    return problems + _stale(dated, max_age_days, time.time() if now is None else now)
+    return problems + _stale(dated, max_age_days, utc_now().timestamp() if now is None else now)
 
 
 def find_comments_going_stale(
@@ -531,7 +531,7 @@ def find_comments_going_stale(
     ``warn_days`` days, naming ``file:line`` and the UTC date it goes stale. Never a failure; a line that cannot be
     dated is left to :func:`find_stale_comments`, which reports it."""
     _, dated = _scan(repo_root, scan_dirs, suffixes=suffixes, require_issue_ref=require_issue_ref, skip_dirs=skip_dirs)
-    return _going_stale(dated, max_age_days, warn_days, time.time() if now is None else now)
+    return _going_stale(dated, max_age_days, warn_days, utc_now().timestamp() if now is None else now)
 
 
 def assert_no_stale_todos(
@@ -558,7 +558,7 @@ def assert_no_stale_todos(
     """
     import pytest
 
-    at = time.time() if now is None else now
+    at = utc_now().timestamp() if now is None else now
     problems, dated = _scan(
         repo_root,
         scan_dirs,
@@ -608,7 +608,7 @@ def stale_warning_summary(
     come from the arguments, else the repo's own gate table, else ``["."]``, 30 and 7 days. A repo whose comments cannot be
     dated (shallow clone, not a git tree, missing scan dir) is listed as not checked and counted, never as zero.
     """
-    at = time.time() if now is None else now
+    at = utc_now().timestamp() if now is None else now
     lines: list[str] = []
     total = unchecked = 0
     for repo in repos:

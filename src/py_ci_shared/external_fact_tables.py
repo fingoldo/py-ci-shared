@@ -48,6 +48,7 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 from ._core import CoreError, Finding, SourceError, parse_source, scan_python
+from ._core.inputs import utc_now
 from ._core import walk as shared_walk
 
 logger = logging.getLogger(__name__)
@@ -214,7 +215,7 @@ def find_external_fact_table_problems(
     found, problems = _resolve(Path(root), _declared(tables, min_tables))
     if allow_unparsed:
         problems = [p for p in problems if _UNREADABLE not in p.message]
-    day = today or _dt.datetime.now(_dt.timezone.utc).date()
+    day = today or utc_now().date()
     for table in found:
         why = _judge(table, day)
         if why:
@@ -227,7 +228,7 @@ def find_expiring_fact_tables(
 ) -> list[str]:
     """``path:line: NAME ...`` for each dated table that is still valid and expires within *warn_days* days."""
     found, _ = _resolve(Path(root), _declared(tables, min_tables))
-    day = today or _dt.datetime.now(_dt.timezone.utc).date()
+    day = today or utc_now().date()
     out = []
     for t in found:
         if t.checked is None or t.source is None or t.checked > day:

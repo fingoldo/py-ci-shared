@@ -1,11 +1,17 @@
-"""A gate's PASSED result, remembered on disk until something in the repository changes.
+"""A gate's PASSED result, remembered on disk until something it depends on changes.
 
 A gate reads files of the repository it was pointed at, and a re-run on an unchanged tree gives the same verdict. The cache key is therefore everything
-that decides a gate's verdict: the gate's module and entry, its keyword arguments and budget, this package's version, and the digest of every file under
-the repository root (the ``.git`` directory and cache directories excluded). Any change to any of them is a miss, so a stale PASSED cannot be replayed.
+that decides a gate's verdict: the gate's module and entry, its keyword arguments and budget, this package's version and settings, the interpreter and
+its installed packages, the digest of every file under the repository root (the ``.git`` directory and cache directories excluded), and which of those
+files git lists.
 
-Only PASSED is stored. A FAILED or ERROR result is always recomputed, and so is any run with ``refresh`` (it rewrites a baseline on purpose), and a gate
-whose kwargs ask for the network (its answer can change without a file changing). ``PY_CI_SHARED_NO_CACHE=1`` disables the cache.
+Some gates also read the index, the history, the refs or today's date, which no file shows. They are not in the key, because a commit would then re-run
+every gate; :mod:`py_ci_shared._core.inputs` notes what a gate asked for while it ran, and its PASSED is replayed only while the answer is still the same.
+
+Only PASSED is stored. A FAILED or ERROR result is always recomputed, and so is any run with ``refresh`` (it rewrites a baseline on purpose), a gate that
+uses the network (its answer can change without a file changing), and one whose arguments name a path outside the repository (its content is not in the
+digest). ``PY_CI_SHARED_NO_CACHE=1`` disables the cache; that is also the way to judge again after a change in code outside the repository that a gate
+runs without naming it: a sibling checkout installed in editable mode, or a program such as ``clang-tidy``. Neither is in the key.
 
 The cache lives in the temporary directory, one file per repository (keyed by its resolved path), never in the repository itself.
 """
@@ -16,11 +22,16 @@ import hashlib
 import json
 import logging
 import os
-import platform
-import sys
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Optional
 
+from .. import __version__ as package_version
+from .corpus import git_listing
+from .errors import CoreError
+from .git import GitError, run_git
+from .inputs import CLOCK, environment_identity, git_repository, utc_now
+from .inputs import interpreter_identity as _interpreter_identity
 from .source import read_bytes_cached
 
 logger = logging.getLogger(__name__)
@@ -36,6 +47,7 @@ def enabled() -> bool:
 
 
 _TREE_DIGESTS: dict[str, str] = {}
+_GIT_STATES: dict[str, Optional[str]] = {}
 
 
 def _file_stat(entry: os.DirEntry) -> tuple[int, int]:
@@ -75,8 +87,17 @@ def _stat_signature(root: Path) -> tuple:
     return tuple(out)
 
 
+def _listed_by_git(root: Path) -> "list[str]":
+    """The corpus names git gives, or why it gave none: ``git add -f`` of an ignored file changes what a gate reads and changes no file."""
+    try:
+        names = git_listing(root)
+    except CoreError as exc:  # best-effort: the gate that lists this root raises the same error, and an ERROR is never remembered
+        return [f"<{type(exc).__name__}>"]
+    return ["<not a work tree>"] if names is None else names
+
+
 def tree_digest(root: Path) -> str:
-    """A digest of every file under *root* (relative path and content), skipping the caches and the git directory.
+    """A digest of every file under *root* (relative path and content), skipping the caches and the git directory, and of git's listing of it.
 
     Computed once per process and root: every gate of one run shares it, so the tree is walked and read once, not once per gate.
     A file changed later in the same process is not seen until :func:`forget_tree_digests` is called, which is the cost of
@@ -93,15 +114,69 @@ def tree_digest(root: Path) -> str:
             content = read_bytes_cached(path)
         except OSError:
             content = b"<unreadable>"
-        digest.update(rel.encode("utf-8") + b"\x00" + hashlib.sha256(content).digest())
+        digest.update(rel.encode("utf-8", "surrogatepass") + b"\x00" + hashlib.sha256(content).digest())
+    digest.update("\0".join(_listed_by_git(root)).encode("utf-8", "surrogatepass"))
     value = digest.hexdigest()
     _TREE_DIGESTS[key] = value
     return value
 
 
+#: What git can answer without a file changing: the commit, the depth of the clone, every ref and the current branch, the whole index, the worktrees.
+_GIT_QUERIES = (
+    ("rev-parse", "--is-shallow-repository", "HEAD"),
+    ("for-each-ref", "--format=%(refname) %(objectname) %(HEAD)"),
+    ("ls-files", "--stage", "-z", "--", ":/"),
+    ("worktree", "list", "--porcelain"),
+)
+
+
+def git_state(repo: str) -> Optional[str]:
+    """A digest of the git state of the repository that the directory *repo* is in, read once per process; None when git cannot be asked."""
+    if repo not in _GIT_STATES:
+        digest = hashlib.sha256()
+        state: Optional[str] = None
+        try:
+            for query in _GIT_QUERIES:
+                proc = run_git(repo, *query, noted=False)
+                digest.update(f"{proc.returncode} {len(proc.stdout)} ".encode("ascii") + proc.stdout)
+            state = digest.hexdigest()
+        except GitError as exc:
+            logger.debug("git state not readable, the result is not remembered: %s", exc)
+        _GIT_STATES[repo] = state
+    return _GIT_STATES[repo]
+
+
+def _input_state(name: str) -> Optional[str]:
+    """What the input *name* says now, or None when nothing can be said about it."""
+    if name == CLOCK:
+        return utc_now().date().isoformat()
+    repo = git_repository(name)
+    return None if repo is None else git_state(repo)
+
+
 def forget_tree_digests() -> None:
-    """Drop the tree digests this process remembers, so the next gate walks and reads the tree again."""
+    """Drop the tree digests and git states this process remembers, so the next gate walks and reads the tree again."""
     _TREE_DIGESTS.clear()
+    _GIT_STATES.clear()
+
+
+def _outside(repo_root: Path, value: Any) -> bool:
+    """Whether *value*, an argument of the gate, names something that exists outside *repo_root*."""
+    if isinstance(value, dict):
+        return any(_outside(repo_root, v) for v in value.values())
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return any(_outside(repo_root, v) for v in value)
+    if not isinstance(value, (str, os.PathLike)):
+        return False
+    text = os.fspath(value)
+    if text != ".." and "/" not in text and "\\" not in text:
+        return False  # a plain word or a file name
+    root = repo_root.resolve()
+    try:
+        path = (root / text).resolve()
+        return path != root and root not in path.parents and path.exists()
+    except (OSError, ValueError):  # best-effort: a pattern or a sentence, not a path
+        return False
 
 
 def _kwargs_ask_for_network(kwargs: dict[str, Any]) -> bool:
@@ -139,17 +214,10 @@ def _tool_identity() -> dict[str, Optional[str]]:
     return {name: _installed_version(name) for name in _TOOLS}
 
 
-def _interpreter_identity() -> str:
-    """A verdict from one Python build can differ from another's (40-F2): the key carries the implementation and full version."""
-    return f"{platform.python_implementation()} {'.'.join(str(part) for part in sys.version_info[:3])}"
-
-
 def key_for(repo_root: Path, module: str, entry: Optional[str], kwargs: dict[str, Any], budget: Optional[float], tree: str) -> Optional[str]:
-    """The cache key, or None when this run must not be cached (network-dependent)."""
-    if _kwargs_ask_for_network(kwargs):
+    """The cache key, or None when this run must not be cached (it uses the network, or reads outside the repository)."""
+    if _kwargs_ask_for_network(kwargs) or _outside(repo_root, kwargs):
         return None
-    from .. import __version__ as package_version  # lazy: the package imports this module
-
     payload = json.dumps(
         {
             "module": module,
@@ -158,6 +226,7 @@ def key_for(repo_root: Path, module: str, entry: Optional[str], kwargs: dict[str
             "budget": budget,
             "package": package_version,
             "interpreter": _interpreter_identity(),
+            "environment": environment_identity(),
             "tools": _tool_identity(),
             "tree": tree,
             "root": repo_root.as_posix(),
@@ -182,27 +251,41 @@ def _store_path(repo_root: Path) -> Path:
     return _store_dir() / f"{tag}.json"
 
 
-def lookup(repo_root: Path, key: str) -> bool:
-    """Whether *key* is recorded as PASSED for this repository."""
+_KEPT = 500
+
+
+def _load(repo_root: Path) -> "dict[str, dict[str, str]]":
+    """``{key: {input: its state when the gate passed}}``. An unreadable file and the layout of an older version (a list of keys) read as empty."""
     try:
         data = json.loads(_store_path(repo_root).read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         logger.debug("gate cache not readable, treated as empty: %s", type(exc).__name__)
-        return False
-    return key in data.get("passed", [])
+        return {}
+    passed = data.get("passed") if isinstance(data, dict) else None
+    return {k: v for k, v in passed.items() if isinstance(v, dict)} if isinstance(passed, dict) else {}
 
 
-def record(repo_root: Path, key: str) -> None:
-    """Remember *key* as PASSED. A cache that cannot be written costs only the next run's time."""
-    path = _store_path(repo_root)
+def lookup(repo_root: Path, key: str) -> bool:
+    """Whether *key* is recorded as PASSED for this repository, and everything else that run read still says the same."""
+    git_state(os.path.realpath(repo_root))  # read before the first gate runs: a commit made meanwhile must not be recorded as the state that was judged
+    inputs = _load(repo_root).get(key)
+    return inputs is not None and all(state is not None and _input_state(name) == state for name, state in inputs.items())
+
+
+def record(repo_root: Path, key: str, inputs: Iterable[str] = ()) -> None:
+    """Remember *key* as PASSED, with the state of the *inputs* the gate read. A cache that cannot be written costs only the next run's time."""
+    states: "dict[str, Optional[str]]" = {}
+    for name in sorted(inputs):
+        repo = git_repository(name)
+        if repo is None or os.path.isdir(repo):  # a repository that is gone again was the gate's own temporary one
+            states[name] = _input_state(name)
+    if None in states.values():
+        return  # the network, or a git that does not answer: nothing could tell later whether the answer is still the same
+    passed: "dict[str, dict[str, Any]]" = dict(list(_load(repo_root).items())[-_KEPT:])
+    passed.pop(key, None)  # to the end: the oldest entries are the ones dropped
+    passed[key] = states
     try:
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            data = {}
-        passed = [k for k in data.get("passed", []) if isinstance(k, str)][-500:]
-        if key not in passed:
-            passed.append(key)
+        path = _store_path(repo_root)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({"passed": passed}), encoding="utf-8")
     except OSError as exc:

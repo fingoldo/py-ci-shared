@@ -71,6 +71,11 @@ def kind_of(exc: BaseException) -> str:
     return str(getattr(exc, KIND_ATTR, ""))
 
 
+def _drop(stack: "list[Any]", bucket: "list[Any]") -> None:
+    """Take *bucket* itself off *stack*. ``list.remove`` compares by value, so of two empty buckets it took the outer one."""
+    stack[:] = [other for other in stack if other is not bucket]
+
+
 @contextmanager
 def collect_notes() -> Iterator["list[str]"]:
     """Collect the notes :func:`add_note` receives while the block runs."""
@@ -79,7 +84,7 @@ def collect_notes() -> Iterator["list[str]"]:
     try:
         yield bucket
     finally:
-        _notes.remove(bucket)
+        _drop(_notes, bucket)
 
 
 def add_note(message: str) -> None:
@@ -96,7 +101,7 @@ def track_writes(bucket: "Optional[list[Any]]" = None) -> Iterator["list[Any]"]:
     try:
         yield bucket
     finally:
-        _writes.remove(bucket)
+        _drop(_writes, bucket)
 
 
 def record_write(path: Path, text: str) -> None:
