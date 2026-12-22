@@ -340,7 +340,7 @@ class Baseline:
         return Counter(f.key if isinstance(f, Finding) else f for f in found)
 
     def regenerate(self, found: Iterable[Union[Finding, str]], *, grow: Optional[bool] = None, request: Any = None) -> "Counter[str]":
-        """Write today's findings, keeping existing notes; new keys get ``self.new_note``.
+        """Write today's findings; a new key gets ``self.new_note``, and a key that was accepted before keeps what it had, also when that is no note.
 
         Shrink-only unless growth is allowed (*grow*, else :func:`grow_requested`): see :func:`write_ratchet`, whose
         :class:`BaselineGrowthError` this raises after writing the removals. A baseline that exists but cannot be read
@@ -354,7 +354,8 @@ class Baseline:
             previous_counts, notes = self.load()
 
         def render(kept: dict[str, int]) -> str:
-            entries = {k: {"count": n, "note": notes.get(k) or self.new_note} for k, n in sorted(kept.items())}
+            known: Mapping[str, int] = previous_counts or {}
+            entries = {k: {"count": n, "note": notes.get(k, "") if k in known else self.new_note} for k, n in sorted(kept.items())}
             return dump_json({"schema": SCHEMA_VERSION, "gate": self.gate, "entries": entries})
 
         kept = write_ratchet(self.path, current, gate=self.gate, previous=previous_counts, render=render, grow=grow, request=request)

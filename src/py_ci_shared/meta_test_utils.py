@@ -637,6 +637,9 @@ def findings_ratchet(findings: Iterable[str], baseline_path: Path) -> tuple[list
         marked = sorted(k for k in known if is_unjustified(notes.get(k)))
         if marked:
             raise BaselineError(f"{baseline_path}: {len(marked)} {entries_word(len(marked))} still marked {UNJUSTIFIED_MARKER!r}: {marked[0]!r}")
+        blank = sorted(k for k, note in notes.items() if not note.strip())  # a list, or {key: count}, holds no notes at all and stays valid
+        if blank:
+            raise BaselineError(f"{baseline_path}: {len(blank)} {entries_word(len(blank))} with an empty note: {blank[0]!r}; write why it is kept")
     current = set(findings)
     return sorted(current - known), sorted(known - current)
 
