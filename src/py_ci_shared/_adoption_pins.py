@@ -18,6 +18,13 @@ from ._toml_compat import tomllib
 logger = logging.getLogger(__name__)
 PathLike = Union[str, Path]
 
+#: The files a pin can be in, as ``fnmatch`` patterns; ``bump_pin`` moves the pins of the same files.
+PYPROJECT_FILES = ("pyproject.toml",)
+REQUIREMENTS_FILES = ("requirements*.txt", "requirements*.in", "*requirements.txt", "constraints*.txt")
+LOCK_FILES = ("uv.lock",)
+PRECOMMIT_FILES = (".pre-commit-config.yaml", ".pre-commit-config.yml")
+WORKFLOW_FILES = (".github/*.yml", ".github/*.yaml")
+
 MOVING_KINDS = frozenset({"branch", "moving-tag", "unpinned", "sibling"})
 _SHA = re.compile(r"^[0-9a-f]{7,40}$")
 _RELEASE = re.compile(r"^v?\d+\.\d+\.\d+([.-]?[0-9A-Za-z.]+)?$")
@@ -280,18 +287,20 @@ def _safe(reader: Callable[[Path, Path], list[Pin]], path: Path, root: Path) -> 
         return []
 
 
-def find_pins(repo_root: PathLike) -> list[Pin]:
-    """Every py-ci-shared pin in the repo's tracked files, sorted by path and line."""
+_READERS: tuple[tuple[tuple[str, ...], Callable[[Path, Path], list[Pin]]], ...] = (
+    (PYPROJECT_FILES, _pyproject_pins),
+    (REQUIREMENTS_FILES, _requirements_pins),
+    (LOCK_FILES, _uv_lock_pins),
+    (PRECOMMIT_FILES, _precommit_pins),
+    (WORKFLOW_FILES, _workflow_pins),
+)
+
+
+def find_pins(repo_root: PathLike, *, use_git: Optional[bool] = None) -> list[Pin]:
+    """Every py-ci-shared pin in the repo's tracked files, sorted by path and line. ``use_git=False`` reads every file of a plain directory."""
     root = Path(repo_root)
     pins: list[Pin] = []
-    for path in iter_files(root, ("pyproject.toml",), include_untracked=False):
-        pins.extend(_safe(_pyproject_pins, path, root))
-    for path in iter_files(root, ("requirements*.txt", "requirements*.in", "*requirements.txt", "constraints*.txt"), include_untracked=False):
-        pins.extend(_safe(_requirements_pins, path, root))
-    for path in iter_files(root, ("uv.lock",), include_untracked=False):
-        pins.extend(_safe(_uv_lock_pins, path, root))
-    for path in iter_files(root, (".pre-commit-config.yaml", ".pre-commit-config.yml"), include_untracked=False):
-        pins.extend(_safe(_precommit_pins, path, root))
-    for path in iter_files(root, (".github/*.yml", ".github/*.yaml"), include_untracked=False):
-        pins.extend(_safe(_workflow_pins, path, root))
+    for patterns, reader in _READERS:
+        for path in iter_files(root, patterns, include_untracked=False, use_git=use_git):
+            pins.extend(_safe(reader, path, root))
     return sorted(set(with_comments(pins, root)), key=lambda p: (p.path, p.line, p.target))

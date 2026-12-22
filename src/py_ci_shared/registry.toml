@@ -126,7 +126,7 @@ name = "bump_pin"
 kind = "cli"
 since = "1.23.17"
 cli = true
-summary = "Dry-run-by-default rewrite of one consumer checkout's py-ci-shared pin lines (workflow uses, ref inputs, pre-commit rev, requirements URLs) to a single ref"
+summary = "Dry-run-by-default move of one consumer checkout's py-ci-shared pins (workflow uses, ref inputs, checkout refs, pre-commit rev, clone commands, requirements and pyproject sources) to a single ref; exits 1 when a pin is left behind"
 
 [[gate]]
 name = "cache_key_sensitivity"
