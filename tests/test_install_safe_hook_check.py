@@ -1,14 +1,21 @@
-"""47-T3 (refuse to patch a hook whose interpreter cannot run the wrapper), 47-T4 (`--check` and a manual hook entry)."""
+"""``install_safe_hook``: it refuses to patch a hook whose interpreter cannot run the wrapper, and ``--check`` reports a clone whose hooks are
+missing or not patched without writing anything."""
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
+from pathlib import Path
 
+import pytest
+
+from _git_repo_helper import make_repo
+
+from py_ci_shared import cli, safe_precommit
 from py_ci_shared import install_safe_hook as mod
-from py_ci_shared import safe_precommit
 
-REPO_ROOT = __import__("pathlib").Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[1]
 MISSING = "/nonexistent-py-ci-shared-test/python3"
 
 _TEMPLATE = f"""#!/bin/sh
@@ -25,6 +32,7 @@ def _hooks(tmp_path, monkeypatch, text=_TEMPLATE):
     hooks.mkdir()
     (hooks / "pre-commit").write_text(text, encoding="utf-8")
     monkeypatch.setattr(mod, "_hooks_dir", lambda: hooks)
+    monkeypatch.chdir(tmp_path)  # not a repository, so no .pre-commit-config.yaml says which hooks are in use
     return hooks / "pre-commit"
 
 
@@ -71,3 +79,86 @@ def test_the_hook_manifest_declares_the_check_as_manual_only():
     block = text[text.index("id: py-ci-shared-hooks-patched") :]
     block = block[: block.find("\n- id:", 1) if "\n- id:" in block[1:] else len(block)]
     assert "install_safe_hook --check" in block and "stages: [manual]" in block
+
+
+def _clone(tmp_path: Path, config: str, *hooks: str) -> Path:
+    repo = make_repo(tmp_path / "clone", {".pre-commit-config.yaml": config})
+    hooks_dir = repo / ".git" / "hooks"
+    hooks_dir.mkdir(exist_ok=True)
+    for name in hooks:
+        (hooks_dir / name).write_bytes(_TEMPLATE.encode("utf-8"))
+    return repo
+
+
+def _command_line(repo: Path, *args: str) -> "subprocess.CompletedProcess[str]":
+    env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")}
+    return subprocess.run([sys.executable, "-m", "py_ci_shared.install_safe_hook", *args], cwd=repo, env=env, capture_output=True, text=True, check=False, timeout=60)
+
+
+@pytest.mark.parametrize("args, code", [(["--check"], 1), (["--bogus"], 2), (["--check", "extra"], 2)])
+def test_the_arguments_of_the_command_line_are_read_and_none_of_these_writes(tmp_path: Path, args: list[str], code: int) -> None:
+    """``main()`` without a list used to ignore them: ``--check`` patched the hook and exited 0."""
+    repo = _clone(tmp_path, "repos: []\n", "pre-commit")
+    done = _command_line(repo, *args)
+    assert done.returncode == code, done.stdout + done.stderr
+    assert (repo / ".git" / "hooks" / "pre-commit").read_bytes() == _TEMPLATE.encode("utf-8")
+    assert _command_line(repo).returncode == 0
+    assert _command_line(repo, "--check").returncode == 0
+
+
+_PUSH_HOOK = "repos:\n  - repo: local\n    hooks:\n      - id: a\n        name: a\n        entry: a\n        language: system\n        stages: {stages}\n"
+
+
+@pytest.mark.parametrize(
+    "config, missing",
+    [
+        ("repos: []\n", []),
+        ("default_install_hook_types: [pre-commit, pre-push]\nrepos: []\n", ["pre-push"]),
+        ("default_stages: [pre-push]\nrepos: []\n", ["pre-push"]),
+        (_PUSH_HOOK.format(stages="[pre-push]"), ["pre-push"]),
+        (_PUSH_HOOK.format(stages="[push, commit-msg]"), ["pre-push", "commit-msg"]),
+        (_PUSH_HOOK.format(stages="\n          - pre-merge-commit\n          - manual"), ["pre-merge-commit"]),
+        (_PUSH_HOOK.format(stages="[manual]"), []),
+    ],
+)
+def test_check_names_the_hooks_that_the_configuration_uses_and_the_clone_lacks(tmp_path: Path, monkeypatch, capsys, config: str, missing: list[str]) -> None:
+    repo = _clone(tmp_path, config, "pre-commit")
+    monkeypatch.chdir(repo)
+    assert mod.main([]) == 0
+    capsys.readouterr()
+    assert mod.main(["--check"]) == (1 if missing else 0)
+    out = capsys.readouterr().out
+    flags = " ".join(f"--hook-type {name}" for name in missing)
+    assert (f"`python -m pre_commit install {flags}`" in out) is bool(missing), out
+    for name in missing:
+        (repo / ".git" / "hooks" / name).write_bytes(_TEMPLATE.encode("utf-8").replace(b"-mpre_commit", b"-m py_ci_shared.safe_precommit"))
+    assert mod.main(["--check"]) == 0
+
+
+def test_a_clone_without_any_hook_is_reported_once_with_one_command(tmp_path: Path, monkeypatch, capsys) -> None:
+    repo = _clone(tmp_path, "default_install_hook_types: [pre-commit, pre-push]\nrepos: []\n")
+    monkeypatch.chdir(repo)
+    assert mod.main(["--check"]) == 1
+    out = capsys.readouterr().out.strip().splitlines()
+    assert len(out) == 1 and "pre_commit install --hook-type pre-commit --hook-type pre-push" in out[0]
+
+
+def test_missing_hooks_problem_is_silent_when_there_is_nothing_to_install(tmp_path: Path) -> None:
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    assert mod.missing_hooks_problem(plain) is None
+    (plain / ".pre-commit-config.yaml").write_text("repos: []\n", encoding="utf-8")
+    assert mod.missing_hooks_problem(plain) is None, "not a git repository"
+    assert mod.missing_hooks_problem(_clone(tmp_path, "repos: []\n", "pre-commit")) is None
+
+
+def test_run_all_warns_about_missing_hooks_except_on_ci(tmp_path: Path, monkeypatch, capsys) -> None:
+    config = "default_install_hook_types: [pre-push]\nrepos: []\n"
+    repo = _clone(tmp_path, config)
+    (repo / "pyproject.toml").write_text('[project]\nname = "demo"\nversion = "1"\n[tool.py_ci_shared]\nenable = ["debris"]\n', encoding="utf-8")
+    monkeypatch.delenv("CI", raising=False)
+    code = cli.main(["run-all", "--repo", str(repo)])
+    assert "WARNING" in (err := capsys.readouterr().err) and "--hook-type pre-push" in err
+    monkeypatch.setenv("CI", "true")
+    assert cli.main(["run-all", "--repo", str(repo)]) == code, "a warning does not change the result"
+    assert "--hook-type" not in capsys.readouterr().err

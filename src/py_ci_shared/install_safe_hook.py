@@ -21,9 +21,14 @@ that stage (a hook's explicit ``stages: [pre-commit]`` does not implicitly inclu
 Idempotent -- safe to run repeatedly. Re-run after ``pre-commit install`` (it regenerates the hook
 file(s) from its own template and resets this override).
 
+``--check`` writes nothing. It exits 1 when the clone lacks a git hook that ``.pre-commit-config.yaml`` uses (the ``default_install_hook_types`` and
+every stage a hook names, except ``manual``), or when a hook that should run the safe wrapper does not. A clone without its hooks commits and pushes
+as if every local check had passed, and nothing else says so.
+
 Usage::
 
     python -m py_ci_shared.install_safe_hook
+    python -m py_ci_shared.install_safe_hook --check
 """
 
 from __future__ import annotations
@@ -33,15 +38,18 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from ._core.baseline import replace_file
 
-__all__ = ["main"]
+__all__ = ["OLD_STAGES", "hook_types_in_use", "main", "missing_hooks_problem"]
 
 _TARGET = "-mpre_commit"
 _REPLACEMENT = "-m py_ci_shared.safe_precommit"
 _HOOK_NAMES = ("pre-commit", "pre-merge-commit")
+_CONFIG = ".pre-commit-config.yaml"
+#: Stage names that pre-commit renamed and still accepts.
+OLD_STAGES = {"commit": "pre-commit", "push": "pre-push", "merge-commit": "pre-merge-commit"}
 _INSTALL_PYTHON = re.compile(r"^INSTALL_PYTHON=(['\"]?)(.+?)\1\s*$", re.M)
 _PROBE = "import py_ci_shared.safe_precommit, pre_commit"
 
@@ -66,13 +74,13 @@ def _interpreter_problem(hook_text: str) -> Optional[str]:
     )
 
 
-def _git_rev_parse(*args: str) -> str:
-    """``git rev-parse`` in the current directory, the user's GIT_DIR honoured (this tool patches the repository the
+def _git_rev_parse(*args: str, repo: Optional[Path] = None) -> str:
+    """``git rev-parse`` in *repo*, by default the current directory with the user's GIT_DIR honoured (this tool patches the repository the
     user is in). Raises ``CalledProcessError`` when git fails, as its callers expect."""
     from ._core.git import GitError, git_text, run_git
 
     try:
-        out = run_git(None, "rev-parse", *args, inherit_location=True)
+        out = run_git(repo, "rev-parse", *args, inherit_location=repo is None)
     except GitError as exc:
         raise subprocess.CalledProcessError(127, ("git", "rev-parse", *args), b"", str(exc).encode("utf-8", "replace")) from exc
     if out.returncode != 0:
@@ -80,11 +88,54 @@ def _git_rev_parse(*args: str) -> str:
     return git_text(out.stdout).strip()
 
 
-def _hooks_dir() -> Path:
+def _hooks_dir(repo: Optional[Path] = None) -> Path:
     """The directory git runs hooks from: ``core.hooksPath`` when set, else ``<git-dir>/hooks`` (``--git-path hooks``
     answers both, and a linked worktree's shared hooks too)."""
-    path = Path(_git_rev_parse("--git-path", "hooks"))
-    return path if path.is_absolute() else Path.cwd() / path
+    path = Path(_git_rev_parse("--git-path", "hooks", repo=repo))
+    return path if path.is_absolute() else (repo or Path.cwd()) / path
+
+
+def _names(value: Any) -> list[str]:
+    return [str(item) for item in value] if isinstance(value, list) else []
+
+
+def hook_types_in_use(config: Any) -> list[str]:
+    """The git hooks that a parsed ``.pre-commit-config.yaml`` needs in a clone. A hook without ``stages`` runs in whatever is installed, so it adds nothing."""
+    data = config if isinstance(config, dict) else {}
+    used = _names(data.get("default_install_hook_types")) or ["pre-commit"]
+    used += _names(data.get("default_stages"))
+    for repo in data.get("repos") or []:
+        for hook in repo.get("hooks") or []:
+            used += _names(hook.get("stages"))
+    return [name for name in dict.fromkeys(OLD_STAGES.get(stage, stage) for stage in used) if name != "manual"]
+
+
+def _missing_hooks(hooks_dir: Path, config: Path) -> list[str]:
+    import yaml
+
+    return [name for name in hook_types_in_use(yaml.safe_load(config.read_text(encoding="utf-8"))) if not (hooks_dir / name).exists()]
+
+
+def _missing_message(hooks_dir: Path, missing: list[str]) -> str:
+    flags = " ".join(f"--hook-type {name}" for name in missing)
+    return (
+        f"{hooks_dir} has no {', '.join(missing)} hook, which {_CONFIG} uses, so those checks never run in this clone: "
+        f"run `python -m pre_commit install {flags}`, then `python -m py_ci_shared.install_safe_hook`."
+    )
+
+
+def missing_hooks_problem(repo_root: Path) -> Optional[str]:
+    """One line naming the git hooks that the repository's ``.pre-commit-config.yaml`` uses and this clone does not have, with the command that
+    installs them; None when there is nothing to say (all installed, no such file, not a git repository)."""
+    config = repo_root / _CONFIG
+    if not config.is_file():
+        return None
+    try:
+        hooks_dir = _hooks_dir(repo_root)
+    except subprocess.CalledProcessError:  # best-effort: outside a git repository there is no hook to install
+        return None
+    missing = _missing_hooks(hooks_dir, config)
+    return _missing_message(hooks_dir, missing) if missing else None
 
 
 def _check_one(hook_path: Path) -> int:
@@ -139,11 +190,25 @@ def _patch_one(hook_path: Path) -> int:
     return 0
 
 
+def _check(hooks_dir: Path) -> int:
+    """Report every hook that is missing or not patched; writes nothing."""
+    try:
+        config: Optional[Path] = Path(_git_rev_parse("--show-toplevel")) / _CONFIG
+    except subprocess.CalledProcessError:  # best-effort: a bare repository has no configuration to compare with
+        config = None
+    missing = _missing_hooks(hooks_dir, config) if config is not None and config.is_file() else []
+    if missing:
+        print(_missing_message(hooks_dir, missing))
+    results = [_check_one(hooks_dir / name) for name in _HOOK_NAMES if name not in missing]
+    return 1 if missing or any(results) else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """Patch the git hooks of the current repository to run through the safe pre-commit wrapper; returns 1 outside a git repository."""
-    check = argv == ["--check"]
-    if argv and not check:
-        print(f"install_safe_hook takes no arguments but --check; got: {' '.join(argv)}", file=sys.stderr)
+    args = list(sys.argv[1:] if argv is None else argv)
+    check = args == ["--check"]
+    if args and not check:
+        print(f"install_safe_hook takes no arguments but --check; got: {' '.join(args)}", file=sys.stderr)
         return 2
     try:
         hooks_dir = _hooks_dir()
@@ -151,8 +216,9 @@ def main(argv: list[str] | None = None) -> int:
         print("Not inside a git repository.", file=sys.stderr)
         return 1
 
-    action = _check_one if check else _patch_one
-    results = [action(hooks_dir / name) for name in _HOOK_NAMES]
+    if check:
+        return _check(hooks_dir)
+    results = [_patch_one(hooks_dir / name) for name in _HOOK_NAMES]
     return 1 if any(r != 0 for r in results) else 0
 
 

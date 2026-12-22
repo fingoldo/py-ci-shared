@@ -7,6 +7,7 @@
   still running, fails when it failed or never ran.
 * ``prepare VERSION [--write | --check]``: bring pyproject, ``__version__``, the README install tag, the reusable workflows' default ref and the
   ``since`` of every not-yet-published module to ``VERSION`` (dry run by default; ``--check`` exits 1 while anything still differs). Run it BEFORE tagging.
+  Outside CI it also warns when this clone lacks the git hooks, because then no local check ran on the commits being released.
 * ``version`` (used by ``tests/test_release_version.py``): the declared version is ahead of every release tag, or
   is exactly the release whose tagged commit is ``HEAD``.
 
@@ -415,6 +416,23 @@ def _warn_failed_legs(api: Callable[[str], Any], args: argparse.Namespace) -> No
         _say(f"::warning title=failed leg in a green run::{name}")
 
 
+def _hooks_warning(repo_dir: Path) -> Optional[str]:
+    """What ``install_safe_hook --check`` says about this clone, or ``None``. Run as a program, because this script imports the standard library only."""
+    if os.environ.get("CI") or not (repo_dir / ".pre-commit-config.yaml").is_file():
+        return None
+    path = os.pathsep.join(p for p in (str((repo_dir / "src").resolve()), os.environ.get("PYTHONPATH")) if p)
+    env = {**os.environ, "PYTHONPATH": path, "PYTHONIOENCODING": "utf-8"}
+    try:
+        out = subprocess.run(
+            [sys.executable, "-m", "py_ci_shared.install_safe_hook", "--check"], cwd=repo_dir, env=env, capture_output=True, encoding="utf-8", errors="replace", check=False, timeout=60
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"the git hooks of this clone could not be checked ({type(exc).__name__})"
+    if out.returncode == 0:
+        return None
+    return " ".join(out.stdout.split()) or (out.stderr.strip().splitlines() or ["the git hooks of this clone could not be checked"])[-1]
+
+
 def _main_prepare(args: argparse.Namespace) -> int:
     repo_dir = Path(args.repo_dir)
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
@@ -439,6 +457,9 @@ def _main_prepare(args: argparse.Namespace) -> int:
         return 2
     verb = "wrote" if args.write else "would change"
     _say(f"release {args.version} (newest published: {published}): " + (f"{verb} {', '.join(changed)}" if changed else "nothing differs, ready to tag"))
+    hooks = _hooks_warning(repo_dir)
+    if hooks:
+        _say(f"::warning::{hooks}")
     return 1 if (args.check and changed) else 0
 
 

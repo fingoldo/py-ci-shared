@@ -164,3 +164,21 @@ def test_prepare_refuses_a_version_whose_tag_already_exists_on_origin(tree: Path
     assert guard.main(["prepare", "99.0.0", "--repo-dir", str(tree), "--published", "v1.0.0", "--write"]) == 2
     assert "already exists on origin" in capsys.readouterr().out
     assert {name: _text(tree, name) for name in guard.PREP_FILES} == before
+
+
+def test_a_clone_without_its_git_hooks_is_named_except_on_ci(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """1.23.27 was tagged from a clone without hooks: no local check had run, and the Release run was the first to find two errors."""
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.setenv("PYTHONPATH", str(REPO / "src"))
+    clone = make_repo(tmp_path / "clone", {"a.txt": "a\n"})
+    assert guard._hooks_warning(clone) is None, "no .pre-commit-config.yaml, so there is no hook to install"
+    (clone / ".pre-commit-config.yaml").write_text("default_install_hook_types: [pre-commit, pre-push]\nrepos: []\n", encoding="utf-8")
+    assert "pre_commit install --hook-type pre-commit --hook-type pre-push" in str(guard._hooks_warning(clone))
+    monkeypatch.setenv("CI", "true")
+    assert guard._hooks_warning(clone) is None
+
+
+def test_prepare_prints_the_hooks_warning_and_keeps_its_exit_code(tree: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    monkeypatch.setattr(guard, "_hooks_warning", lambda repo_dir: f"no hooks in {repo_dir.name}")
+    assert guard.main(["prepare", "99.0.0", "--repo-dir", str(tree), "--published", "v1.0.0"]) == 0
+    assert f"::warning::no hooks in {tree.name}" in capsys.readouterr().out

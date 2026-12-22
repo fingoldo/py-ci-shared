@@ -162,8 +162,9 @@ def _append_to_shell_profile(value: str) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     """Persist ``PY_CI_SHARED_DIR`` for the user on this OS and print the value; returns 1 when the checkout is not found or the OS step fails."""
-    if argv:
-        print(f"setup_env takes no arguments; got: {' '.join(argv)}", file=sys.stderr)
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args:
+        print(f"setup_env takes no arguments; got: {' '.join(args)}", file=sys.stderr)
         return 2
     try:
         value = str(_repo_root())

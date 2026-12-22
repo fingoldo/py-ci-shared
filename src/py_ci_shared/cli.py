@@ -204,13 +204,20 @@ def _install_mismatch(root: Path, package_file: str) -> Optional[str]:
     )
 
 
+def _hooks_not_installed(root: Path) -> Optional[str]:
+    """The git hooks this clone lacks, as one line. Only a warning: a clone may leave a stage out on purpose. None on CI, where nobody commits."""
+    from .install_safe_hook import missing_hooks_problem
+
+    return None if os.environ.get("CI") else missing_hooks_problem(root)
+
+
 def _cmd_run(args: argparse.Namespace, *, everything: bool, refresh: bool = False) -> int:
     grow = bool(getattr(args, "grow", False))
     config = _load(args.repo)
     if everything:
-        mismatch = _install_mismatch(config.repo_root, __file__)
-        if mismatch:
-            _print(f"WARNING {mismatch}", err=True)
+        for warning in (_install_mismatch(config.repo_root, __file__), _hooks_not_installed(config.repo_root)):
+            if warning:
+                _print(f"WARNING {warning}", err=True)
         runs = list(config.gates)
     else:
         names = list(args.gates)
