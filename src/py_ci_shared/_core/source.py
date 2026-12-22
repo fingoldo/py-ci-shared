@@ -55,7 +55,7 @@ _RACY_NS = 3_000_000_000
 _RESOLVED: dict[str, Path] = {}
 
 # module text -> tree, for gates handed a source STRING rather than a path (the same module is judged by many gates in one run). Only module-sized text is kept: a comment
-# body or a one-line annotation is parsed afresh, so the table is bounded by the corpus and never fills with snippets.
+# body or a one-line annotation is parsed afresh, so the table never fills with snippets. Its trees count towards the budget of ``_COST`` like the others.
 _TEXT_TREES: dict[str, ast.Module] = {}
 _TEXT_MIN_CHARS = 1000
 
@@ -346,8 +346,13 @@ def parse_text(text: str, filename: str = "<unknown>") -> ast.Module:
     if hit is not None:
         return hit
     tree = ast.parse(text, filename=filename)
+    key = "text:" + hashlib.blake2b(text.encode("utf-8", "surrogatepass"), digest_size=16).hexdigest()
     with _LOCK:
-        return _TEXT_TREES.setdefault(text, tree)
+        tree = _TEXT_TREES.setdefault(text, tree)
+        over_budget = _note_cost(key, len(text))
+    if over_budget:
+        clear_parse_cache()  # as in parse_source: the caller holds its tree
+    return tree
 
 
 def parse_file(path: PathLike) -> ast.Module:

@@ -169,3 +169,25 @@ def test_check_parses_raises_what_parse_file_raises_and_keeps_no_tree(tmp_path):
     with pytest.raises(source.SourceReadError):
         source.check_parses(tmp_path / "missing.py")
     assert parse_cache_size() == 0
+
+
+def test_a_malformed_budget_means_the_default_and_is_said_once(monkeypatch, caplog):
+    """``PY_CI_SHARED_PARSE_CACHE_MB=2GB`` used to switch the limit off without a word."""
+    monkeypatch.setattr(memory, "total_memory_bytes", lambda: 8 * 2**30)
+    monkeypatch.setenv("PY_CI_SHARED_PARSE_CACHE_MB", "2GB")
+    memory._megabytes.cache_clear()
+    with caplog.at_level("WARNING"):
+        assert [memory.parse_cache_budget_bytes() for _ in range(3)] == [4 * 2**30] * 3
+    assert [r.getMessage() for r in caplog.records if "PY_CI_SHARED_PARSE_CACHE_MB" in r.getMessage()] == [
+        "PY_CI_SHARED_PARSE_CACHE_MB='2GB' is not a whole number of megabytes; the default budget is used"
+    ]
+
+
+def test_a_tree_parsed_from_text_counts_towards_the_budget(monkeypatch):
+    text = "".join(f"value_{i} = {i}\n" for i in range(200))
+    assert source.parse_text(text) is source.parse_text(text)
+    assert source._COST_TOTAL == len(text) * memory.TREE_BYTES_PER_SOURCE_BYTE  # counted once, however often it is asked for
+    monkeypatch.setattr(memory, "parse_cache_budget_bytes", lambda: 1)
+    assert isinstance(source.parse_text(text + "last = 1\n"), ast.Module)
+    assert source._TEXT_TREES == {}
+    assert source._COST_TOTAL == 0
