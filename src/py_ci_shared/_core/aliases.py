@@ -9,6 +9,9 @@ that dotted path.
 Scope: module-level and nested imports are all collected (a function-local ``import x as y`` binds ``y`` in that
 function; collapsing scopes is the usual trade-off for a lint and errs toward finding). Names that no import binds
 resolve to themselves, so builtins and locals come back as their own spelling.
+
+A name imported twice in one scope (``try: import ujson as js`` / ``except ImportError: import json as js``) has two targets. ``qualified_name`` gives the
+last one; a gate that bans a target asks :meth:`ImportAliases.qualified_names`, which gives them all.
 """
 
 from __future__ import annotations
@@ -62,6 +65,23 @@ def _scope_roots(scope: ast.AST) -> "list[ast.AST]":
     return list(scope.body)[::-1]  # type: ignore[attr-defined,no-any-return]
 
 
+#: A comprehension runs in a scope of its own; only its first iterable is evaluated around it.
+_COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+#: The capture patterns of a ``case``; Python 3.9 has none.
+_CAPTURES = tuple(getattr(ast, name) for name in ("MatchAs", "MatchStar", "MatchMapping") if hasattr(ast, name))
+
+
+def _runs_in(scope: ast.AST, child: ast.AST, below: Optional[ast.AST]) -> bool:
+    """Whether code in *child*, a child of *scope*, runs in the scope that *scope* opens (False when it opens none). *below* is the child of *child* it is in."""
+    if isinstance(scope, ast.Lambda):
+        return child is scope.body
+    if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return any(child is stmt for stmt in scope.body)
+    if isinstance(scope, _COMPREHENSIONS):
+        return child is not scope.generators[0] or below is not scope.generators[0].iter
+    return isinstance(scope, ast.Module)
+
+
 def _scope_params(scope: ast.AST) -> "list[str]":
     if not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
         return []
@@ -71,7 +91,7 @@ def _scope_params(scope: ast.AST) -> "list[str]":
 
 
 def _bound_targets(n: ast.AST) -> "list[tuple[ast.AST, Optional[ast.expr]]]":
-    """``(target, assigned value or None)`` pairs the statement *n* binds (assignment, loop, ``with`` and walrus targets)."""
+    """``(target, assigned value or None)`` pairs the node *n* binds (assignment, loop, ``with``, walrus, ``except`` and ``case`` targets)."""
     if isinstance(n, ast.Assign):
         return [(t, n.value) for t in n.targets]
     if isinstance(n, ast.AnnAssign):
@@ -80,9 +100,8 @@ def _bound_targets(n: ast.AST) -> "list[tuple[ast.AST, Optional[ast.expr]]]":
         return [(n.target, None)]
     if isinstance(n, (ast.With, ast.AsyncWith)):
         return [(item.optional_vars, None) for item in n.items if item.optional_vars is not None]
-    if isinstance(n, ast.ExceptHandler) and n.name:
-        return [(ast.Name(id=n.name, ctx=ast.Store()), None)]
-    return []
+    name = getattr(n, "name", None) or getattr(n, "rest", None) if isinstance(n, (ast.ExceptHandler, *_CAPTURES)) else None
+    return [(ast.Name(id=name, ctx=ast.Store()), None)] if name else []
 
 
 def _target_names(target: ast.AST, value: "Optional[ast.expr]") -> "list[tuple[str, Optional[ast.expr]]]":
@@ -96,16 +115,36 @@ def _target_names(target: ast.AST, value: "Optional[ast.expr]") -> "list[tuple[s
     return []
 
 
+def _names_bound_by(n: ast.AST) -> "list[tuple[str, Optional[ast.expr]]]":
+    """``(name, assigned value or None)`` for each name that *n* itself binds other than by an import."""
+    if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return [(n.name, None)]
+    return [pair for target, value in _bound_targets(n) for pair in _target_names(target, value)]
+
+
+def _chain(node: ast.AST) -> "tuple[Optional[ast.Name], str]":
+    """``(root name, ".attr.attr")`` of a ``Name``/``Attribute`` chain, or of the callee of a ``Call``; no root for anything else."""
+    if isinstance(node, ast.Call):
+        node = node.func  # one level only: the callee of `f()()` is a call result, not a name
+    tail = ""
+    while isinstance(node, ast.Attribute):
+        tail = f".{node.attr}{tail}"
+        node = node.value
+    return (node if isinstance(node, ast.Name) else None), tail
+
+
 class ImportAliases:
     """``local name -> qualified dotted target`` for one module."""
 
     def __init__(self, mapping: Optional[dict[str, str]] = None, *, tree: Optional[ast.AST] = None, package: Optional[str] = None) -> None:
         self.mapping: dict[str, str] = dict(mapping or {})
+        #: Every target of a name, in source order; ``mapping`` holds the last one.
+        self._targets: "dict[str, tuple[str, ...]]" = {name: (target,) for name, target in self.mapping.items()}
         #: Set only by ``from_tree(..., scoped=True)``: resolution then follows Python's scoping for nodes of that tree.
         self._scoped_tree: Optional[ast.AST] = tree
         self._package = package
         self._parents: "Optional[dict[int, Optional[ast.AST]]]" = None
-        self._scope_bindings: "dict[int, dict[str, Optional[str]]]" = {}
+        self._scope_bindings: "dict[int, dict[str, tuple[str, ...]]]" = {}
         self._chains: "dict[int, Optional[list[ast.AST]]]" = {}  # a chain depends only on the tree: computed once per node
 
     @classmethod
@@ -120,21 +159,25 @@ class ImportAliases:
         from .node_index import nodes_of, tree_memo
 
         def build() -> "ImportAliases":
-            return cls(cls._collect(nodes_of(tree, ast.Import, ast.ImportFrom), package), tree=tree if scoped else None, package=package)
+            targets = cls._collect(nodes_of(tree, ast.Import, ast.ImportFrom), package)
+            out = cls({name: found[-1] for name, found in targets.items()}, tree=tree if scoped else None, package=package)
+            out._targets = targets
+            return out
 
         return tree_memo(tree, ("ImportAliases.from_tree", package, scoped), build)
 
     @staticmethod
-    def _collect(imports: "list[ast.AST]", package: Optional[str]) -> dict[str, str]:
-        out: dict[str, str] = {}
+    def _collect(imports: "list[ast.AST]", package: Optional[str]) -> "dict[str, tuple[str, ...]]":
+        out: "dict[str, tuple[str, ...]]" = {}
+
+        def bind(name: str, target: str) -> None:
+            out[name] = (*(known for known in out.get(name, ()) if known != target), target)
+
         for node in imports:
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    if alias.asname:
-                        out[alias.asname] = alias.name
-                    else:
-                        head = alias.name.split(".", 1)[0]
-                        out[head] = head  # `import a.b.c` binds `a`; the attribute chain supplies `.b.c`
+                    head = alias.name.split(".", 1)[0]
+                    bind(alias.asname or head, alias.name if alias.asname else head)  # `import a.b.c` binds `a`; the attribute chain supplies `.b.c`
             elif isinstance(node, ast.ImportFrom):
                 base = resolve_relative(node.module, node.level, package)
                 if base is None:
@@ -143,27 +186,28 @@ class ImportAliases:
                     if alias.name == "*":
                         continue
                     sep = "" if base.endswith(".") or not base else "."
-                    out[alias.asname or alias.name] = f"{base}{sep}{alias.name}"
+                    bind(alias.asname or alias.name, f"{base}{sep}{alias.name}")
         return out
 
     def qualified_name(self, node: ast.AST) -> Optional[str]:
         """Dotted target of a ``Name``/``Attribute`` chain (``il.reload`` -> ``importlib.reload``); for a ``Call``, of
         its callee. ``None`` for anything else (a subscript, a call result in the middle of the chain, ...)."""
-        if isinstance(node, ast.Call):
-            node = node.func  # one level only: the callee of `f()()` is a call result, not a name
-        attrs = []
-        while isinstance(node, ast.Attribute):
-            attrs.append(node.attr)
-            node = node.value
-        if not isinstance(node, ast.Name):
+        root, tail = _chain(node)
+        if root is None:
             return None
-        if self._scoped_tree is not None:
-            scoped_head = self._resolve_scoped(node)
-            if scoped_head is None:
-                return None
-            return ".".join([scoped_head, *attrs[::-1]])
-        head = self.mapping.get(node.id, node.id)
-        return ".".join([head, *attrs[::-1]])
+        if self._scoped_tree is None:
+            return self.mapping.get(root.id, root.id) + tail
+        heads = self._resolve_scoped(root)
+        return heads[-1] + tail if heads else None
+
+    def qualified_names(self, node: ast.AST) -> "tuple[str, ...]":
+        """Every dotted target the chain can have, in source order: more than one when the name is imported more than once where it is bound.
+        Empty where :meth:`qualified_name` gives ``None``."""
+        root, tail = _chain(node)
+        if root is None:
+            return ()
+        heads = self._resolve_scoped(root) if self._scoped_tree is not None else self._targets.get(root.id, (root.id,))
+        return tuple([head + tail for head in heads]) if tail else heads
 
     # ---- scope-aware resolution (opt-in, see from_tree(scoped=True)) ------------------------------------------------
 
@@ -194,90 +238,69 @@ class ImportAliases:
         if node is self._scoped_tree or id(node) not in self._parent_map():
             return None
         chain: "list[ast.AST]" = []
+        below: Optional[ast.AST] = None
         child: ast.AST = node
         cur: Optional[ast.AST] = self._up(node)
         while cur is not None:
-            if isinstance(cur, ast.Lambda):
-                if child is cur.body:
-                    chain.append(cur)
-            elif isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                if any(child is stmt for stmt in cur.body):
-                    chain.append(cur)
-            elif isinstance(cur, ast.Module):
+            if _runs_in(cur, child, below):
                 chain.append(cur)
-            child = cur
-            cur = self._up(cur)
+            below, child, cur = child, cur, self._up(cur)
         return chain
 
-    def _scan_scope(self, scope: ast.AST) -> "tuple[dict[str, str], dict[str, list[Optional[ast.expr]]]]":
-        """``(imports, other bindings)`` of *scope*'s own body: name -> target for imports, name -> assigned values for the rest."""
-        imports: dict[str, str] = {}
+    def _scan_scope(self, scope: ast.AST) -> "tuple[dict[str, tuple[str, ...]], dict[str, list[Optional[ast.expr]]]]":
+        """``(imports, other bindings)`` of *scope*'s own body: name -> targets for imports, name -> assigned values for the rest."""
+        imports: "dict[str, tuple[str, ...]]" = {}
+        import_statements: "list[ast.AST]" = []
         others: "dict[str, list[Optional[ast.expr]]]" = {}
+        if isinstance(scope, _COMPREHENSIONS):  # it binds its loop targets and nothing else: a walrus inside binds in the function around it
+            return {}, {name: [None] for generator in scope.generators for name, _ in _target_names(generator.target, None)}
         for arg in _scope_params(scope):
             others.setdefault(arg, []).append(None)
         stack: "list[ast.AST]" = _scope_roots(scope)
         while stack:
             n = stack.pop()
-            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                others.setdefault(n.name, []).append(None)
-                continue  # its body is another scope
-            if isinstance(n, ast.Lambda):
-                continue
             if isinstance(n, (ast.Import, ast.ImportFrom)):
-                imports.update(self._collect([n], self._package))
-            elif isinstance(n, (ast.Global, ast.Nonlocal)):
-                for g in n.names:
-                    imports.setdefault(g, self.mapping.get(g, g))  # declared elsewhere: not a local shadow
-            else:
-                for target, value in _bound_targets(n):
-                    for name, bound in _target_names(target, value):
-                        others.setdefault(name, []).append(bound)
-            stack.extend(reversed(child_nodes(n)))
+                import_statements.append(n)
+            elif isinstance(n, (ast.Global, ast.Nonlocal)):  # declared elsewhere: not a local shadow
+                imports.update({name: self._targets.get(name, (name,)) for name in n.names})
+            for name, bound in _names_bound_by(n):
+                others.setdefault(name, []).append(bound)
+            if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):  # their bodies are scopes of their own
+                stack.extend(reversed(child_nodes(n)))
+        imports.update(self._collect(import_statements, self._package))
         return imports, others
 
-    def _bindings_of(self, scope: ast.AST) -> "dict[str, Optional[str]]":
-        """``name -> qualified target`` bound in *scope*'s own body; ``None`` marks a shadowing, non-resolvable binding."""
+    def _bindings_of(self, scope: ast.AST) -> "dict[str, tuple[str, ...]]":
+        """``name -> qualified targets`` bound in *scope*'s own body; no target marks a shadowing, non-resolvable binding."""
         cached = self._scope_bindings.get(id(scope))
         if cached is not None:
             return cached
         imports, others = self._scan_scope(scope)
-        out: "dict[str, Optional[str]]" = dict(imports)  # an import beats a plain rebind (`try: import x` / `except: x = None`)
+        out: "dict[str, tuple[str, ...]]" = dict(imports)  # an import beats a plain rebind (`try: import x` / `except: x = None`)
         self._scope_bindings[id(scope)] = out  # registered before alias resolution, which may look names up in this scope
         for name, values in others.items():
             if name in imports:
                 continue
             one = values[0] if len(values) == 1 else None
-            out[name] = self._alias_of(one, name) if isinstance(one, (ast.Name, ast.Attribute)) else None
+            out[name] = self._alias_of(one, name) if isinstance(one, (ast.Name, ast.Attribute)) else ()
         return out
 
-    def _alias_of(self, value: ast.expr, own_name: str) -> Optional[str]:
+    def _alias_of(self, value: ast.expr, own_name: str) -> "tuple[str, ...]":
         """One-hop alias: ``p = pickle`` / ``L = pickle.loads`` resolve to what the right-hand side resolves to."""
-        base: ast.AST = value
-        while isinstance(base, ast.Attribute):
-            base = base.value
-        if isinstance(base, ast.Name) and base.id == own_name:
-            return None
-        attrs: "list[str]" = []
-        node: ast.AST = value
-        while isinstance(node, ast.Attribute):
-            attrs.append(node.attr)
-            node = node.value
-        if not isinstance(node, ast.Name):
-            return None
-        head = self._resolve_scoped(node)
-        return None if head is None else ".".join([head, *attrs[::-1]])
+        root, _ = _chain(value)
+        return () if root is None or root.id == own_name else self.qualified_names(value)
 
-    def _resolve_scoped(self, name: ast.Name) -> Optional[str]:
+    def _resolve_scoped(self, name: ast.Name) -> "tuple[str, ...]":
         chain = self._enclosing_scopes(name)
         if chain is None:
-            return self.mapping.get(name.id, name.id)
+            return self._targets.get(name.id, (name.id,))
         for i, scope in enumerate(chain):
             if isinstance(scope, ast.ClassDef) and i > 0:
                 continue  # a class body is invisible to the functions written inside it
             bound = self._bindings_of(scope)
             if name.id in bound:
                 return bound[name.id]
-        return name.id  # bound nowhere: a builtin (or a name from `import *`), spelled as itself
+        return (name.id,)  # bound nowhere: a builtin (or a name from `import *`), spelled as itself
 
     def is_imported(self, local_name: str) -> bool:
         return local_name in self.mapping

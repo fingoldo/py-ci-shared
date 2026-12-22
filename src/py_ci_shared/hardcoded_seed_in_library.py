@@ -260,7 +260,7 @@ def _seed_description(call: ast.Call, aliases: ImportAliases, consts: "Optional[
             for key, val in zip(keyword.value.keys, keyword.value.values):
                 if isinstance(key, ast.Constant) and key.value in _SEED_KEYWORDS and _int_value(val, known) is not None:
                     what = f"{key.value}={unparse_stable(val)}"
-    seeds_by_call = aliases.qualified_name(call) in _SEEDERS or (isinstance(call.func, ast.Attribute) and call.func.attr in _SEED_METHODS)
+    seeds_by_call = not _SEEDERS.isdisjoint(aliases.qualified_names(call)) or (isinstance(call.func, ast.Attribute) and call.func.attr in _SEED_METHODS)
     if not what and seeds_by_call and call.args and _int_value(call.args[0], known) is not None:
         what = f"{unparse_stable(call.func)}({unparse_stable(call.args[0])})"
     elif not what and seeds_by_call and call.args and isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, str):

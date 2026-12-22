@@ -3,11 +3,20 @@
 from __future__ import annotations
 
 import ast
+import sys
 from pathlib import Path
 
+import pytest
+
 from py_ci_shared._core.aliases import ImportAliases
+from py_ci_shared.hardcoded_seed_in_library import find_hardcoded_seed_in_library
+from py_ci_shared.module_reload_safety import find_unpaired_reloads
 from py_ci_shared.naive_utcnow import find_naive_utcnow
+from py_ci_shared.stdlib_json_ban import find_stdlib_json_imports
+from py_ci_shared.swallowed_exceptions import find_swallowed_exceptions
+from py_ci_shared.systemexit_in_library import find_systemexit_in_library
 from py_ci_shared.unsafe_deserialization import find_unsafe_deserialization
+from py_ci_shared.wallclock_test_waits import find_wallclock_test_waits
 
 
 def _calls(src: str, *, scoped: bool = True) -> dict[int, "str | None"]:
@@ -111,3 +120,101 @@ def test_scoped_resolution_reads_the_shared_parent_table_and_resolves_the_same_n
     private = ImportAliases.from_tree(tree, scoped=True)
     assert got == {id(n): private.qualified_name(n) for n in ast.walk(tree) if isinstance(n, ast.Call)}
     assert "pickle.dumps" in got.values() and "safe.pk.loads" in got.values()
+
+
+def _resolved(src: str) -> dict[str, "tuple[str, ...]"]:
+    """``{source of the callee: every target it can have}`` for the calls of *src*, by scope."""
+    tree = ast.parse(src)
+    aliases = ImportAliases.from_tree(tree, scoped=True)
+    return {ast.unparse(node.func): aliases.qualified_names(node) for node in ast.walk(tree) if isinstance(node, ast.Call)}
+
+
+@pytest.mark.parametrize(
+    "comprehension",
+    [
+        "[pickle.loads(b) for pickle in readers]",
+        "{pickle.loads(b) for pickle in readers}",
+        "{b: pickle.loads(b) for _, pickle in readers}",
+        "list(pickle.loads(b) for pickle in readers)",
+        "[x for pickle in readers for x in pickle.loads(b)]",
+        "[[pickle.loads(b) for b in bs] for pickle in readers]",
+        "[pickle for pickle in readers if pickle.loads(b)]",
+    ],
+)
+def test_a_comprehension_variable_shadows_the_import_inside_it_only(comprehension):
+    assert _resolved(f"import pickle\nx = {comprehension}\n")["pickle.loads"] == ()
+    assert _calls(f"import pickle\nx = {comprehension}\npickle.loads(b)\n")[3] == "pickle.loads"
+
+
+def test_the_first_iterable_and_a_walrus_belong_to_the_scope_around_a_comprehension():
+    assert _resolved("import pickle\nx = [pickle for pickle in pickle.loads(b)]\n")["pickle.loads"] == ("pickle.loads",)
+    walrus = "import pickle\ndef f(b):\n    x = [(pickle := y) for y in b]\n    return pickle.loads(b)\n"
+    assert _calls(walrus)[4] is None
+
+
+@pytest.mark.skipif(sys.version_info < (3, 10), reason="no match statement before Python 3.10")
+@pytest.mark.parametrize("pattern", ["{'p': pickle}", "[*pickle]", "{**pickle}", "int() as pickle", "pickle"])
+def test_a_case_capture_shadows_the_import(pattern):
+    src = f"import pickle\ndef f(x, b):\n    match x:\n        case {pattern}:\n            return pickle.loads(b)\n"
+    assert _calls(src)[5] is None
+
+
+_FALLBACK = "try:\n    import ujson as js\nexcept ImportError:\n    import json as js\n"
+
+
+def test_a_name_imported_twice_has_both_targets_and_the_last_one_is_the_name():
+    tree = ast.parse(_FALLBACK + "js.loads(b)\nother = js\nother.dumps(b)\n")
+    for scoped in (False, True):
+        aliases = ImportAliases.from_tree(tree, scoped=scoped)
+        call = tree.body[1].value
+        assert aliases.qualified_names(call) == ("ujson.loads", "json.loads")
+        assert aliases.qualified_name(call) == "json.loads"
+        assert aliases.mapping == {"js": "json"}  # its readers expect one string per name
+    assert ImportAliases.from_tree(tree, scoped=True).qualified_names(tree.body[3].value) == ("ujson.dumps", "json.dumps")  # through the alias
+
+
+def test_qualified_names_is_empty_where_qualified_name_is_none():
+    tree = ast.parse("import pickle\ndef f(pickle):\n    pickle.loads(b)\n    f()()\n    print(b)\n")
+    aliases = ImportAliases.from_tree(tree, scoped=True)
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+    assert {ast.unparse(node): aliases.qualified_names(node) for node in calls} == {"pickle.loads(b)": (), "f()()": (), "f()": (), "print(b)": ("print",)}
+
+
+def _swallowed(root: Path) -> list:
+    return find_swallowed_exceptions(root)[0]
+
+
+def _either(first: str, second: str) -> str:
+    return f"try:\n    {first}\nexcept ImportError:\n    {second}\n"
+
+
+@pytest.mark.parametrize("banned_first", [True, False])
+@pytest.mark.parametrize(
+    "find, banned, harmless, use, folder",
+    [
+        (find_unsafe_deserialization, "import pickle as p", "import safe as p", "def f(b):\n    return p.loads(b)\n", "."),
+        (find_unsafe_deserialization, "from pickle import Unpickler as U", "from safe import U", "def f(b):\n    return U(b).load()\n", "."),
+        (find_unsafe_deserialization, "import torch as t", "import safe as t", "def f(b):\n    return t.load(b)\n", "."),
+        (find_unsafe_deserialization, "from yaml import Loader as L", "from yaml import SafeLoader as L", "import yaml\ndef f(b):\n    return yaml.load(b, L)\n", "."),
+        (find_naive_utcnow, "from datetime import datetime as d", "import arrow as d", "def f():\n    return d.utcnow()\n", "."),
+        (find_stdlib_json_imports, "from importlib import import_module as m", "from safe import m", "J = m('json')\n", "."),
+        (find_unpaired_reloads, "from importlib import reload as r", "from safe import r", "def test_a():\n    r(x)\n", "tests"),
+        (find_wallclock_test_waits, "from time import sleep as s", "from safe import s", "def test_a():\n    s(1)\n", "tests"),
+        (find_hardcoded_seed_in_library, "from random import seed as s", "from safe import s", "def f(seed=None):\n    s(7)\n", "."),
+        (find_systemexit_in_library, "from sys import exit as leave", "from safe import leave", "def f():\n    leave(1)\n", "."),
+        (_swallowed, "from contextlib import suppress as sup", "from safe import sup", "def f():\n    with sup(Exception):\n        g()\n", "."),
+    ],
+)
+def test_a_banned_target_is_found_in_either_branch_of_a_fallback_import(tmp_path, find, banned, harmless, use, folder, banned_first):
+    """Only the last import counted, so ``try: import pickle as p`` with a harmless ``except`` branch passed."""
+    first, second = (banned, harmless) if banned_first else (harmless, banned)
+    target = tmp_path / folder / "test_m.py" if folder == "tests" else tmp_path / "m.py"
+    target.parent.mkdir(exist_ok=True)
+    target.write_text(_either(first, second) + use, encoding="utf-8")
+    assert len(find(tmp_path)) == 1
+    target.write_text(_either(harmless, harmless) + use, encoding="utf-8")  # control: no branch imports it
+    assert len(find(tmp_path)) == 0
+
+
+def test_a_comprehension_variable_named_like_a_library_is_no_finding(tmp_path):
+    assert _unsafe(tmp_path, "import pickle\n\n\ndef f(readers, b):\n    return [pickle.loads(b) for pickle in readers]\n") == []

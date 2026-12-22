@@ -253,13 +253,11 @@ def _gadget_entries(container: ast.AST) -> list[str]:
 
 def _is_unpickler_class(node: ast.ClassDef, aliases: ImportAliases) -> bool:
     for base in node.bases:
-        qualified = aliases.qualified_name(base)
-        if qualified in _UNPICKLERS or (
-            qualified is not None
-            and qualified.rsplit(".", 1)[-1] == "Unpickler"
-            and qualified.split(".", 1)[0] in ("pickle", "dill", "cloudpickle", "_pickle", "cPickle")
-        ):
-            return True
+        for qualified in aliases.qualified_names(base):
+            if qualified in _UNPICKLERS or (
+                qualified.rsplit(".", 1)[-1] == "Unpickler" and qualified.split(".", 1)[0] in ("pickle", "dill", "cloudpickle", "_pickle", "cPickle")
+            ):
+                return True
     return False
 
 
@@ -312,8 +310,9 @@ def _check_unpicklers(tree: ast.Module, aliases: ImportAliases, consts: dict[str
 def _yaml_message(node: ast.Call, qualified: str, aliases: ImportAliases) -> Optional[str]:
     """The message for a ``yaml.load``-family call without a safe Loader, else None."""
     loader = _kw(node, "Loader") or (node.args[1] if len(node.args) > 1 else None)
-    loader_name = (aliases.qualified_name(loader) or "").rsplit(".", 1)[-1] if loader is not None else ""
-    if qualified.endswith(("unsafe_load", "unsafe_load_all", "full_load", "full_load_all")) or loader_name not in _SAFE_YAML:
+    loaders = [name.rsplit(".", 1)[-1] for name in aliases.qualified_names(loader)] if loader is not None else []
+    safe = bool(loaders) and all(name in _SAFE_YAML for name in loaders)
+    if qualified.endswith(("unsafe_load", "unsafe_load_all", "full_load", "full_load_all")) or not safe:
         return f"{qualified} without a safe Loader can construct arbitrary Python objects; use yaml.safe_load"
     return None
 
@@ -338,9 +337,8 @@ def _numpy_message(node: ast.Call) -> Optional[str]:
     return None
 
 
-def _keyword_loader_message(node: ast.Call, aliases: ImportAliases) -> Optional[str]:
-    """(b)(c)(e) The message for a ``torch.load`` / ``np.load`` / ``yaml.load`` call that unpickles or constructs arbitrary objects, else None."""
-    qualified = aliases.qualified_name(node) or ""
+def _keyword_loader_message(node: ast.Call, qualified: str, aliases: ImportAliases) -> Optional[str]:
+    """(b)(c)(e) The message for a ``torch.load`` / ``np.load`` / ``yaml.load`` call (*qualified*) that unpickles or constructs arbitrary objects, else None."""
     if qualified == "torch.load":
         return _torch_message(node)
     if qualified in ("numpy.load", "np.load"):
@@ -361,7 +359,8 @@ def _check_keyword_loaders(tree: ast.Module, aliases: ImportAliases, sink: _Sink
     """(b)(c)(e) Keyword-driven loaders anywhere in the file."""
     for node in shared_walk(tree):
         if isinstance(node, ast.Call):
-            message = _keyword_loader_message(node, aliases)
+            messages = (_keyword_loader_message(node, name, aliases) for name in aliases.qualified_names(node))
+            message = next((text for text in messages if text is not None), None)
             if message is not None:
                 sink.report(node, message)
 
@@ -397,11 +396,11 @@ def _scope_calls_of(tree: ast.Module, scope: ast.AST) -> list[ast.Call]:
 def _load_target(call: ast.Call, aliases: ImportAliases) -> Optional[ast.Call]:
     """The call whose first argument is the deserialised source: *call* itself for a ``pickle.loads``-family function, the
     ``Unpickler(fh)`` constructor for ``Unpickler(fh).load()``, else None."""
-    if aliases.qualified_name(call) in _PICKLE_LOADS:
+    if not _PICKLE_LOADS.isdisjoint(aliases.qualified_names(call)):
         return call
     func = call.func
-    if isinstance(func, ast.Attribute) and func.attr == "load" and isinstance(func.value, ast.Call) and aliases.qualified_name(func.value) in _UNPICKLER_CTORS:
-        return func.value
+    if isinstance(func, ast.Attribute) and func.attr == "load" and isinstance(func.value, ast.Call):
+        return None if _UNPICKLER_CTORS.isdisjoint(aliases.qualified_names(func.value)) else func.value
     return None
 
 

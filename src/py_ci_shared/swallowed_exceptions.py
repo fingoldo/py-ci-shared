@@ -130,9 +130,9 @@ def _leaves(expr: ast.expr, consts: dict[str, ast.expr], depth: int = 0) -> list
 def _broad_or_io(exprs: Iterable[ast.expr], aliases: ImportAliases, consts: dict[str, ast.expr]) -> Optional[str]:
     for expr in exprs:
         for t in _leaves(expr, consts):
-            name = aliases.qualified_name(t) or ""
-            if name in _BROAD or name in _IO:
-                return name.replace("builtins.", "")
+            for name in aliases.qualified_names(t):
+                if name in _BROAD or name in _IO:
+                    return name.replace("builtins.", "")
     return None
 
 
@@ -323,7 +323,7 @@ class _Visitor(TreeVisitor):
         caught: Optional[str] = None
         for item in node.items:
             call = item.context_expr
-            if not (isinstance(call, ast.Call) and self.aliases.qualified_name(call) == "contextlib.suppress"):
+            if not (isinstance(call, ast.Call) and "contextlib.suppress" in self.aliases.qualified_names(call)):
                 continue
             caught = _broad_or_io(call.args, self.aliases, self.consts) or caught
             if caught is None and any(isinstance(a, ast.Starred) and self._unresolved(a) for a in call.args):

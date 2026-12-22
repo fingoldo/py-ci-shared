@@ -93,9 +93,9 @@ def _exit_kind(node: ast.AST, aliases: Optional[ImportAliases] = None) -> Option
     if isinstance(node, ast.Call):
         func = node.func
         if aliases is not None:
-            qualified = aliases.qualified_name(func)
-            if qualified in _QUALIFIED_EXITS:  # `import sys as _sys`, `from sys import exit as bye`
-                return _QUALIFIED_EXITS[qualified]
+            for qualified in aliases.qualified_names(func):
+                if qualified in _QUALIFIED_EXITS:  # `import sys as _sys`, `from sys import exit as bye`
+                    return _QUALIFIED_EXITS[qualified]
         if isinstance(func, ast.Attribute) and func.attr in _EXIT_CALLS and isinstance(func.value, ast.Name) and func.value.id in {"sys", "os", "builtins"}:
             return f"{func.value.id}.{func.attr}()"
         if isinstance(func, ast.Name) and func.id in _EXIT_CALLS:

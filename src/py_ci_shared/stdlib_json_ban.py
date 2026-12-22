@@ -38,6 +38,7 @@ __all__ = ["RULE", "REFRESH_FLAG", "find_stdlib_json_imports", "assert_no_stdlib
 RULE = "stdlib-json-import"
 REFRESH_FLAG = "--refresh-stdlib-json-baseline"
 MARKER = "stdlib-json-ok"
+_IMPORTERS = frozenset({"importlib.import_module", "__import__"})
 
 
 def _is_json(module: Optional[str]) -> bool:
@@ -53,10 +54,9 @@ def _imports(tree: ast.Module) -> list[tuple[int, str]]:
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and _is_json(node.module):
             out.append((node.lineno, f"from {node.module} import {', '.join(a.name for a in node.names)}"))
         elif isinstance(node, ast.Call) and node.args:
-            name = aliases.qualified_name(node) or ""
             arg = node.args[0]
-            if name in ("importlib.import_module", "__import__") and isinstance(arg, ast.Constant) and isinstance(arg.value, str) and _is_json(arg.value):
-                out.append((node.lineno, f"{name}({arg.value!r})"))
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and _is_json(arg.value):
+                out += [(node.lineno, f"{name}({arg.value!r})") for name in aliases.qualified_names(node) if name in _IMPORTERS]
     return sorted(out)
 
 

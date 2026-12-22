@@ -71,7 +71,7 @@ _SOURCE_HINTS = re.compile(r"reload|modules")
 
 def _is_sys_modules(node: ast.AST, aliases: Optional[ImportAliases] = None) -> bool:
     if aliases is not None:
-        return aliases.qualified_name(node) == "sys.modules"
+        return "sys.modules" in aliases.qualified_names(node)
     return isinstance(node, ast.Attribute) and node.attr == "modules" and isinstance(node.value, ast.Name) and node.value.id == "sys"
 
 
@@ -81,7 +81,7 @@ def reload_primitive(node: ast.AST, aliases: Optional[ImportAliases] = None) -> 
     if isinstance(node, ast.Call):
         func = node.func
         if aliases is not None:
-            if aliases.qualified_name(func) in _RELOADERS:
+            if not _RELOADERS.isdisjoint(aliases.qualified_names(func)):
                 return "importlib.reload"
         elif isinstance(func, ast.Attribute) and func.attr == "reload" and isinstance(func.value, ast.Name) and func.value.id == "importlib":
             return "importlib.reload"

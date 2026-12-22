@@ -79,7 +79,7 @@ def _python_sleep_lines(text: str) -> Optional[set[int]]:
     aliases = ImportAliases.from_tree(tree, scoped=True)
     lines: set[int] = set()
     for node in shared_walk(tree):
-        if isinstance(node, ast.Call) and aliases.qualified_name(node) in _SLEEPS:
+        if isinstance(node, ast.Call) and not _SLEEPS.isdisjoint(aliases.qualified_names(node)):
             first = node.args[0] if node.args else None
             if isinstance(first, ast.Constant) and first.value == 0:
                 continue  # sleep(0) yields the thread, it does not wait

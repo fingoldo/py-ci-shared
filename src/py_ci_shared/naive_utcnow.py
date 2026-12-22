@@ -65,6 +65,12 @@ def _root_name(node: ast.AST) -> str:
     return node.id if isinstance(node, ast.Name) else ""
 
 
+def _from_aware_library(node: ast.AST, aliases: ImportAliases) -> bool:
+    """Whether *node* comes from a library whose ``utcnow`` is aware, whichever of its imports ran (``try: import arrow`` / ``except: import datetime as arrow``)."""
+    names = aliases.qualified_names(node)
+    return bool(names) and all(name.split(".", 1)[0] in _AWARE_LIBRARIES for name in names) and aliases.is_imported(_root_name(node))
+
+
 def _offending_nodes(tree: ast.Module) -> list[ast.expr]:
     """Every ``<x>.utcnow`` / ``<x>.utcfromtimestamp`` REFERENCE, called or not.
 
@@ -89,16 +95,13 @@ def _offending_nodes(tree: ast.Module) -> list[ast.expr]:
             and isinstance(node.args[1], ast.Constant)
             and node.args[1].value in NAIVE_UTC_METHODS
         ):
-            owner = aliases.qualified_name(node.args[0]) or ""
-            if not (owner.split(".", 1)[0] in _AWARE_LIBRARIES and aliases.is_imported(_root_name(node.args[0]))):
+            if not _from_aware_library(node.args[0], aliases):
                 out.append(node)  # getattr(datetime.datetime, "utcnow"): the same reference, spelled with a literal name
             continue
         if not (isinstance(node, ast.Attribute) and node.attr in NAIVE_UTC_METHODS):
             continue
-        qualified = aliases.qualified_name(node)
-        if qualified is not None and qualified.split(".", 1)[0] in _AWARE_LIBRARIES and aliases.is_imported(_root_name(node)):
-            continue
-        out.append(called.get(id(node), node))
+        if not _from_aware_library(node, aliases):
+            out.append(called.get(id(node), node))
     return sorted(out, key=lambda n: (n.lineno, n.col_offset))
 
 
