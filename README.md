@@ -1069,9 +1069,16 @@ checkout-and-retry, and the uncaught error aborts the ENTIRE commit — even tho
 (mypy, tests, lint...) already ran and passed. The files actually being committed are unaffected;
 only some OTHER unstaged edit (not part of this commit) couldn't be silently restored.
 
-`py_ci_shared.safe_precommit` is a drop-in `pre-commit` replacement that patches this one failure
-mode to a warning (the un-restorable patch is preserved on disk, never silently dropped) instead
-of aborting. One-time per clone, after `pre-commit install`:
+The other half of the race is an edit that another session saves while the hooks run. When the patch
+does not apply, plain `pre-commit` runs `git checkout -- .` and tries again, which drops every such edit,
+also in files the patch never touches.
+
+`py_ci_shared.safe_precommit` is a drop-in `pre-commit` replacement for both cases. A patch that cannot
+be restored is a loud report instead of an aborted commit, and it is kept on disk. A patch that does not
+apply as a whole is restored file by file: a file outside the patch is left alone, two changes of one file
+that do not overlap are both kept, and only where they do is the stashed version put back. The version it
+replaces is copied to `.git/safe-precommit-unrestored/` first and named in the report. One-time per clone,
+after `pre-commit install`:
 
 ```bash
 python -m py_ci_shared.install_safe_hook
