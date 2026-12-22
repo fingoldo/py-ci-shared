@@ -201,3 +201,16 @@ def test_the_scaffold_passes_the_inventory_and_fails_until_filled_in(full_layout
     assert len(unfinished) == 6 and set(unfinished.values()) == {"FAILED"}, tail
     assert [outcomes.get(i) for i in canary_ids] == ["FAILED"] * 2, tail
     assert "not naming the seed" in run.stdout and "reported its clean control" in run.stdout, tail
+
+
+@pytest.mark.parametrize("rel, text", [("README.md", "# no catalogue here\n"), ("pyproject.toml", "[project]\nname = 'x'\n"), ("pyproject.toml", "not toml ["), ("tests/_gate_teeth_canaries.py", "CANARIES = []\n")])
+def test_a_file_that_cannot_be_extended_is_refused_before_anything_is_written(layout, rel, text):
+    """The refusal used to come after the module, its tests and the registry entry were written, and a second run was then refused as well."""
+    original = (layout / rel).read_bytes()
+    (layout / rel).write_text(text, encoding="utf-8")
+    before = {p.relative_to(layout).as_posix(): p.read_bytes() for p in layout.rglob("*") if p.is_file()}
+    with pytest.raises(ScaffoldError):
+        new_gate(layout, "late_refusal", summary="x")
+    assert {p.relative_to(layout).as_posix(): p.read_bytes() for p in layout.rglob("*") if p.is_file()} == before
+    (layout / rel).write_bytes(original)
+    assert new_gate(layout, "late_refusal", summary="x").created
