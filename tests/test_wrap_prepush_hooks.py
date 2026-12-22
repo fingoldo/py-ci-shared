@@ -136,3 +136,109 @@ def test_a_config_that_never_mentions_py_ci_shared_is_not_touched(tmp_path: Path
     assert wph.main([str(tmp_path), "--write"]) == 2
     assert path.read_bytes() == bare.encode("utf-8")
     assert "never mentions py_ci_shared" in capsys.readouterr().err
+
+
+_HOOK = """\
+repos:
+  - repo: local
+    hooks:
+      - id: t
+        entry: {entry}
+        language: system
+{stages}
+"""
+
+
+@pytest.mark.parametrize(
+    "stages",
+    [
+        "        stages: [pre-push]",
+        "        stages:\n          - pre-push",
+        "        stages:\n        - pre-push",
+        '        stages: ["pre-push"]',
+        "        stages: [push]",
+        "        stages: [\n          pre-push,\n          manual,\n        ]",
+        "default_stages: [pre-push]",
+        "default_stages:\n  - push",
+    ],
+)
+def test_every_yaml_spelling_of_the_stage_is_read(stages: str) -> None:
+    """Only ``stages: [pre-push]`` on one line used to count, and the meta test then passed for a heavy hook outside the lock."""
+    text = _HOOK.format(entry="pytest tests", stages=stages)
+    assert wph.find_unwrapped(text) == ["t"]
+    new, report = wph.wrap_text(text)
+    assert report == wph.Wrapped(done=["t"], skipped=[])
+    assert _entries(new) == {"t": f"{_LOCK} --label t --min-headroom-gib 30 -- pytest tests"}
+    assert wph.find_unwrapped(new) == []
+
+
+def test_all_lines_of_a_plain_entry_are_the_command() -> None:
+    """The continuation lines used to be dropped, so the gate silently ran a smaller command."""
+    text = _HOOK.format(entry="pytest tests/a\n          tests/b\n          -q  # all of it", stages="        stages: [pre-push]")
+    new, report = wph.wrap_text(text)
+    assert report.done == ["t"]
+    assert _entries(new)["t"] == f"{_LOCK} --label t --min-headroom-gib 30 -- pytest tests/a tests/b -q"
+    assert "# all of it" in new
+
+
+def test_a_trailing_comment_stays_a_comment_when_the_command_is_folded() -> None:
+    command = "pytest " + " ".join(f"tests/test_module_number_{n}.py" for n in range(14))
+    new, _ = wph.wrap_text(_HOOK.format(entry=f"{command}  # slow", stages="        stages: [pre-push]"))
+    assert _entries(new)["t"] == f"{_LOCK} --label t --min-headroom-gib 30 -- {command}"
+    assert "entry: >-  # slow\n" in new
+
+
+def test_a_blank_first_line_of_a_folded_entry_does_not_set_the_indentation() -> None:
+    new, report = wph.wrap_text(_HOOK.format(entry=">-\n\n          pytest tests/a\n          -q", stages="        stages: [pre-push]"))
+    assert report.done == ["t"]
+    assert _entries(new)["t"] == f"{_LOCK} --label t --min-headroom-gib 30 -- pytest tests/a -q"
+
+
+@pytest.mark.parametrize("stages", ["        stages: [pre-commit, pre-push]", "        stages: [push, commit-msg]", "default_install_hook_types: [pre-commit, pre-push]"])
+def test_a_heavy_hook_that_also_runs_at_commit_is_reported_not_wrapped(stages: str) -> None:
+    """``git commit`` holds the index lock while its hooks run, so a hook that queues there blocks every other session in the clone."""
+    text = _HOOK.format(entry="pytest tests", stages=stages)
+    new, report = wph.wrap_text(text)
+    assert new == text and report.done == []
+    assert len(report.skipped) == 1 and report.skipped[0].startswith("t: ") and "stages: [pre-push]" in report.skipped[0]
+    assert wph.find_unwrapped(text) == ["t"]
+
+
+def test_a_hook_without_stages_is_not_a_pre_push_hook_where_no_pre_push_hook_is_installed() -> None:
+    assert wph.find_unwrapped(_HOOK.format(entry="pytest tests", stages="")) == []
+
+
+def test_an_alias_or_anchor_is_left_for_a_hand_edit() -> None:
+    text = _HOOK.format(entry="&run pytest tests", stages="        stages: [pre-push]") + "      - id: u\n        entry: *run\n        stages: [pre-push]\n"
+    new, report = wph.wrap_text(text)
+    assert new == text and [note.split(":")[0] for note in report.skipped] == ["t", "u"]
+
+
+def test_every_line_keeps_its_own_ending() -> None:
+    long_cmd = "pytest " + " ".join(f"tests/test_module_number_{n}.py" for n in range(14))
+    text = _HOOK.format(entry="pytest tests/a  # c", stages="        stages: [pre-push]")
+    text += f"      - id: long\n        entry: {long_cmd}\n        stages: [pre-push]\n      - id: folded\n        entry: >-\n          pytest tests/b\n        stages: [pre-push]\n"
+    crlf, _ = wph.wrap_text(text.replace("\n", "\r\n"))
+    unix, report = wph.wrap_text(text)
+    assert report.done == ["t", "long", "folded"]
+    assert crlf == unix.replace("\n", "\r\n")
+    mixed = "# made on Linux\n" + text.replace("\n", "\r\n")
+    assert wph.wrap_text(mixed)[0] == "# made on Linux\n" + crlf
+
+
+def test_write_keeps_the_line_endings_of_the_file(tmp_path: Path) -> None:
+    path = tmp_path / ".pre-commit-config.yaml"
+    path.write_bytes(_CONFIG.replace("\n", "\r\n").encode("utf-8"))
+    assert wph.main([str(tmp_path), "--write"]) == 0
+    written = path.read_bytes()
+    assert b"host_gate_lock" in written and written.count(b"\n") == written.count(b"\r\n") == _CONFIG.count("\n")
+
+
+def test_a_config_that_is_not_yaml_is_an_error_not_a_pass(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    path = tmp_path / ".pre-commit-config.yaml"
+    path.write_bytes(b"repos: [py_ci_shared\n")
+    assert wph.main([str(tmp_path), "--write"]) == 2
+    assert "not valid YAML" in capsys.readouterr().err
+    assert path.read_bytes() == b"repos: [py_ci_shared\n"
+    with pytest.raises(yaml.YAMLError):
+        wph.assert_pre_push_hooks_under_lock(path)
