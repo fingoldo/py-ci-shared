@@ -1,18 +1,19 @@
 #!/usr/bin/env python
 """One-time per-clone setup: point the generated git hook(s) at ``safe_precommit`` instead of raw
-``pre_commit``, so plain ``git commit`` / ``git merge`` transparently survive the concurrent-
+``pre_commit``, so plain ``git commit`` / ``git merge`` / ``git push`` transparently survive the concurrent-
 session stash-restore race (see ``py_ci_shared.safe_precommit`` for the full explanation) without
 anyone needing to remember a wrapper command.
 
-Patches BOTH ``.git/hooks/pre-commit`` and ``.git/hooks/pre-merge-commit`` when present (the
-latter only exists once ``pre-commit install --hook-type pre-merge-commit`` has been run at least
-once in this clone -- git's ``pre-commit`` hook stage does NOT fire on ``git merge``, only on a
-direct ``git commit``, so a repo relying solely on the former has a real gap: a merge commit can
-introduce a blocking-gate violation -- e.g. an un-filtered Black reformat from one merge parent --
+Patches every hook that ``pre-commit`` installed in the clone: it takes the unstaged changes out of the working tree at each of
+its stages, ``pre-push`` included, whose gates run longest. A hook of the same name that another tool wrote (git-lfs has a
+``pre-push`` too) is left alone.
+
+git's ``pre-commit`` hook does NOT fire on ``git merge``, only on a direct ``git commit``, so a repo relying solely on it has a
+real gap: a merge commit can introduce a blocking-gate violation -- e.g. an un-filtered Black reformat from one merge parent --
 with zero local hook coverage, surfacing only once pushed to CI. Confirmed 2026-07-16 on mlframe:
 a "Merge remote-tracking branch 'origin/master' into HEAD" commit shipped a raw-Black-reformatted
 file that the repo's OWN blocking ``black-filtered-blocking`` pre-commit hook would have caught on
-a direct commit. Installing/patching the ``pre-merge-commit`` hook closes this: run once per
+a direct commit. The ``pre-merge-commit`` hook closes this: run once per
 clone, `python -m pre_commit install --hook-type pre-merge-commit` (creates the hook file) then
 this script (points it at the safe wrapper); each consuming repo's ``.pre-commit-config.yaml``
 blocking hooks also need ``pre-merge-commit`` added to their ``stages:`` list to actually fire at
@@ -33,6 +34,7 @@ Usage::
 
 from __future__ import annotations
 
+import logging
 import re
 import shutil
 import subprocess
@@ -44,9 +46,23 @@ from ._core.baseline import replace_file
 
 __all__ = ["OLD_STAGES", "hook_types_in_use", "main", "missing_hooks_problem"]
 
+logger = logging.getLogger(__name__)
+
 _TARGET = "-mpre_commit"
 _REPLACEMENT = "-m py_ci_shared.safe_precommit"
-_HOOK_NAMES = ("pre-commit", "pre-merge-commit")
+#: Every git hook that ``pre-commit`` can install, those of a commit first.
+_HOOK_NAMES = (
+    "pre-commit",
+    "pre-merge-commit",
+    "pre-push",
+    "prepare-commit-msg",
+    "commit-msg",
+    "post-checkout",
+    "post-commit",
+    "post-merge",
+    "post-rewrite",
+    "pre-rebase",
+)
 _CONFIG = ".pre-commit-config.yaml"
 #: Stage names that pre-commit renamed and still accepts.
 OLD_STAGES = {"commit": "pre-commit", "push": "pre-push", "merge-commit": "pre-merge-commit"}
@@ -113,7 +129,21 @@ def hook_types_in_use(config: Any) -> list[str]:
 def _missing_hooks(hooks_dir: Path, config: Path) -> list[str]:
     import yaml
 
-    return [name for name in hook_types_in_use(yaml.safe_load(config.read_text(encoding="utf-8"))) if not (hooks_dir / name).exists()]
+    try:
+        data = yaml.safe_load(config.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:  # pre-commit itself refuses to run any hook with it
+        logger.warning("%s cannot be read, so the hooks it needs are unknown: %s", config, exc)
+        return []
+    return [name for name in hook_types_in_use(data) if not (hooks_dir / name).exists()]
+
+
+def _missing_here(hooks_dir: Path) -> list[str]:
+    """The hooks that the repository the user is in needs and does not have."""
+    try:
+        config = Path(_git_rev_parse("--show-toplevel")) / _CONFIG
+    except subprocess.CalledProcessError:  # best-effort: a bare repository has no configuration to compare with
+        return []
+    return _missing_hooks(hooks_dir, config) if config.is_file() else []
 
 
 def _missing_message(hooks_dir: Path, missing: list[str]) -> str:
@@ -138,15 +168,23 @@ def missing_hooks_problem(repo_root: Path) -> Optional[str]:
     return _missing_message(hooks_dir, missing) if missing else None
 
 
+def _belongs_to_another_tool(hook_path: Path, data: bytes) -> bool:
+    """git-lfs and others install hooks of these names. The two hooks of a commit are always judged: there the wrapper is the point."""
+    return hook_path.name not in ("pre-commit", "pre-merge-commit") and _TARGET.encode("utf-8") not in data
+
+
 def _check_one(hook_path: Path) -> int:
-    """0 when the hook is patched (or pre-merge-commit does not exist yet), 1 when it is not (47-T4)."""
+    """0 when the hook is patched, or is not there and may be missing; 1 when it is not patched (47-T4)."""
     if not hook_path.exists():
         if hook_path.name == "pre-commit":
             print(f"{hook_path} does not exist: run `pre-commit install` first.")
             return 1
         return 0
-    if _REPLACEMENT.encode("utf-8") in hook_path.read_bytes():
+    data = hook_path.read_bytes()
+    if _REPLACEMENT.encode("utf-8") in data:
         print(f"{hook_path} is patched.")
+        return 0
+    if _belongs_to_another_tool(hook_path, data):
         return 0
     print(f"{hook_path} is NOT patched: run `python -m py_ci_shared.install_safe_hook` in this clone.")
     return 1
@@ -154,12 +192,10 @@ def _check_one(hook_path: Path) -> int:
 
 def _patch_one(hook_path: Path) -> int:
     if not hook_path.exists():
-        # pre-merge-commit is optional (only created by an explicit `--hook-type` install) -- not
-        # an error, just nothing to patch yet.
+        # The others only exist after an explicit `--hook-type` install -- not an error, just nothing to patch yet.
         if hook_path.name == "pre-commit":
             print(f"{hook_path} does not exist -- run `pre-commit install` first.", file=sys.stderr)
             return 1
-        print(f"{hook_path} does not exist (run `pre-commit install --hook-type pre-merge-commit` to add it) -- skipped.")
         return 0
 
     # Bytes, not text: the hook keeps its own encoding and line endings (a locale codec or newline translation would
@@ -167,6 +203,8 @@ def _patch_one(hook_path: Path) -> int:
     data = hook_path.read_bytes()
     if _REPLACEMENT.encode("utf-8") in data:
         print(f"{hook_path} is already patched.")
+        return 0
+    if _belongs_to_another_tool(hook_path, data):
         return 0
     if _TARGET.encode("utf-8") not in data:
         print(
@@ -192,15 +230,20 @@ def _patch_one(hook_path: Path) -> int:
 
 def _check(hooks_dir: Path) -> int:
     """Report every hook that is missing or not patched; writes nothing."""
-    try:
-        config: Optional[Path] = Path(_git_rev_parse("--show-toplevel")) / _CONFIG
-    except subprocess.CalledProcessError:  # best-effort: a bare repository has no configuration to compare with
-        config = None
-    missing = _missing_hooks(hooks_dir, config) if config is not None and config.is_file() else []
+    missing = _missing_here(hooks_dir)
     if missing:
         print(_missing_message(hooks_dir, missing))
     results = [_check_one(hooks_dir / name) for name in _HOOK_NAMES if name not in missing]
     return 1 if missing or any(results) else 0
+
+
+def _patch(hooks_dir: Path) -> int:
+    """Patch every hook that is there, and name those that the configuration uses and the clone lacks."""
+    missing = _missing_here(hooks_dir)
+    results = [_patch_one(hooks_dir / name) for name in _HOOK_NAMES if name not in missing]
+    if missing:
+        print(_missing_message(hooks_dir, missing), file=sys.stderr)
+    return 1 if "pre-commit" in missing or any(results) else 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -216,10 +259,7 @@ def main(argv: list[str] | None = None) -> int:
         print("Not inside a git repository.", file=sys.stderr)
         return 1
 
-    if check:
-        return _check(hooks_dir)
-    results = [_patch_one(hooks_dir / name) for name in _HOOK_NAMES]
-    return 1 if any(r != 0 for r in results) else 0
+    return _check(hooks_dir) if check else _patch(hooks_dir)
 
 
 if __name__ == "__main__":

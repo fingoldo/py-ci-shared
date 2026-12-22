@@ -1,14 +1,13 @@
-"""Behavioral tests for the stash-restore race patch (py_ci_shared.safe_precommit).
+"""Behavioral tests for the stash of unstaged changes in py_ci_shared.safe_precommit.
 
-Exercises the patched context manager directly against a real git repo, simulating the exact
-race: unstaged changes get stashed, something ELSE (a concurrent session) mutates the same file
-before the restore, so the restore-patch no longer applies. Unpatched pre_commit raises and would
-abort the whole commit; the patched version must instead warn and let the `with` block exit
-cleanly, leaving the patch file on disk untouched.
+They enter the patched context manager directly, in a real git repository, and play the hooks or another session inside the `with` block.
+`test_safe_precommit_end_to_end.py` has the same through a real `git commit` and `git push`.
 """
 
 from __future__ import annotations
 
+import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -85,8 +84,7 @@ def test_patch_stash_restore_survives_a_conflicting_concurrent_edit(tmp_path, mo
         # Simulate a concurrent session editing the SAME line so the later patch-reapply
         # genuinely conflicts (context mismatch), not just an unrelated independent hunk.
         _concurrent_commit(repo)
-    # No exception means the patched tail caught the un-restorable conflict and warned instead
-    # of raising -- this is the whole point of the patch.
+    # No exception: outside of a commit the hooks' own verdict stands, and the conflict is only reported.
 
     # The concurrent edit must survive (we never silently discard it either).
     assert "line_d_CONCURRENT_SESSION_COMMIT" in (repo / "tracked.py").read_text()
@@ -148,8 +146,9 @@ def test_a_failed_restore_is_loud_and_keeps_a_copy_under_the_git_dir(tmp_path, m
     with caplog.at_level(logging.INFO, logger="pre_commit"):
         with sfo.staged_files_only(str(patch_dir)):
             _concurrent_commit(repo)
-    kept = list((repo / ".git" / UNRESTORED_DIR).glob("patch*"))
+    kept = [path for path in (repo / ".git" / UNRESTORED_DIR).glob("patch*") if path.is_file()]
     assert len(kept) == 1 and "line_d_UNSTAGED_EDIT" in kept[0].read_text()
+    assert "line_d_UNSTAGED_EDIT" in (kept[0].with_name(f"{kept[0].name}-files") / "tracked.py").read_text(), "the complete file is beside the patch"
     assert any(r.levelno == logging.ERROR and "Could not restore" in r.getMessage() for r in caplog.records)
     err = capsys.readouterr().err
     assert "UNSTAGED CHANGES WERE NOT RESTORED" in err and "git apply" in err and kept[0].name in err
@@ -204,6 +203,11 @@ def stash(tmp_path, monkeypatch):
     return enter
 
 
+def _warnings(caplog) -> "list[str]":
+    """What pre-commit's own log says at WARNING level, without the line that opens every stash."""
+    return [r.getMessage() for r in caplog.records if r.name == "pre_commit" and r.levelname == "WARNING" and r.getMessage() != "Unstaged files detected."]
+
+
 def _kept(repo: Path, name: str) -> "list[bytes]":
     """The copies of *name* that were made before it was put back to its stashed version."""
     from py_ci_shared.safe_precommit import UNRESTORED_DIR
@@ -211,7 +215,7 @@ def _kept(repo: Path, name: str) -> "list[bytes]":
     return [(folder / name).read_bytes() for folder in sorted((repo / ".git" / UNRESTORED_DIR).glob("patch*-replaced"))]
 
 
-def test_an_edit_saved_while_the_hooks_run_is_kept(tmp_path, stash, capsys):
+def test_an_edit_saved_while_the_hooks_run_is_kept(tmp_path, stash, capsys, caplog):
     """Another session saves two files during the hooks: one the stash never touched, and one it did, on the same line."""
     repo = _repo_of(tmp_path, {"mine.txt": _BASE, "other.txt": _BASE})
     _write(repo / "mine.txt", _BASE.replace("line_d", "line_d MINE"))
@@ -222,12 +226,12 @@ def test_an_edit_saved_while_the_hooks_run_is_kept(tmp_path, stash, capsys):
     assert (repo / "other.txt").read_text() == _BASE + "OTHER SESSION\n"
     assert (repo / "mine.txt").read_text() == _BASE.replace("line_d", "line_d MINE")
     assert _kept(repo, "mine.txt") == [_BASE.replace("line_d", "line_d OTHER SESSION").encode()]
-    err = capsys.readouterr().err
-    assert "FILES CHANGED WHILE THE HOOKS RAN" in err and "mine.txt" in err and "-replaced" in err
-    assert "other.txt" not in err and "NOT RESTORED" not in err
+    (warning,) = _warnings(caplog)  # one line, no banner: a hook's own fix of a partly staged file ends the same way, on any day
+    assert warning.startswith("mine.txt was changed while the hooks ran") and "-replaced" in warning
+    assert capsys.readouterr().err == ""
 
 
-def test_changes_that_do_not_overlap_are_both_kept(tmp_path, stash, capsys):
+def test_changes_that_do_not_overlap_are_both_kept(tmp_path, stash, caplog):
     """One conflicting file must not cost another one the edit that does fit beside the stashed change."""
     repo = _repo_of(tmp_path, {"clash.txt": _BASE, "fits.txt": _BASE, "quiet.txt": _BASE})
     for name in ("clash.txt", "fits.txt", "quiet.txt"):
@@ -239,8 +243,8 @@ def test_changes_that_do_not_overlap_are_both_kept(tmp_path, stash, capsys):
     assert (repo / "quiet.txt").read_text() == _BASE.replace("line_b", "line_b MINE")
     assert (repo / "clash.txt").read_text() == _BASE.replace("line_b", "line_b MINE")
     assert _kept(repo, "clash.txt") == [_BASE.replace("line_b", "line_b OTHER").encode()]
-    err = capsys.readouterr().err
-    assert "clash.txt" in err and "fits.txt" not in err and "quiet.txt" not in err
+    (warning,) = _warnings(caplog)
+    assert warning.startswith("clash.txt ")
 
 
 def test_a_stashed_deletion_comes_back_over_a_file_written_again(tmp_path, stash):
@@ -253,14 +257,13 @@ def test_a_stashed_deletion_comes_back_over_a_file_written_again(tmp_path, stash
     assert _kept(repo, "gone.txt") == [b"OTHER SESSION\n"]
 
 
-def test_a_file_deleted_while_the_hooks_ran_gets_its_stashed_version_back(tmp_path, stash, capsys):
+def test_a_file_deleted_while_the_hooks_ran_gets_its_stashed_version_back(tmp_path, stash, caplog):
     repo = _repo_of(tmp_path, {"mine.txt": _BASE})
     _write(repo / "mine.txt", _BASE.replace("line_d", "line_d MINE"))
     with stash(repo):
         (repo / "mine.txt").unlink()
     assert (repo / "mine.txt").read_text() == _BASE.replace("line_d", "line_d MINE")
-    err = capsys.readouterr().err
-    assert "mine.txt" in err and "it had been deleted" in err
+    assert _warnings(caplog) == ["mine.txt was gone; its unstaged version is back."]
 
 
 def test_what_was_there_stays_when_the_stashed_version_fits_nothing(tmp_path, stash, capsys):
@@ -339,7 +342,381 @@ def test_the_patch_is_not_applied_when_an_attribute_it_calls_is_missing(monkeypa
     from py_ci_shared import safe_precommit
 
     original = sfo._unstaged_changes_cleared
-    monkeypatch.delattr(sfo, "_CHECKOUT_CMD")
+    monkeypatch.delattr(sfo, "xargs")
     assert safe_precommit.patch_stash_restore() is False
     assert sfo._unstaged_changes_cleared is original
-    assert safe_precommit._verify_patch_target(sfo) == ["_CHECKOUT_CMD"]
+    assert safe_precommit._verify_patch_target(sfo) == ["xargs"]
+
+
+@pytest.mark.parametrize("newer", ["line_h", "line_c"])
+def test_a_file_that_is_saved_again_with_more_changes_keeps_the_newest_version(tmp_path, stash, caplog, newer):
+    """An editor or an agent holds the text in memory and writes all of it: the stashed change is in there already, and one more."""
+    repo = _repo_of(tmp_path, {"mine.txt": _BASE})
+    _write(repo / "mine.txt", _BASE.replace("line_a", "line_a MINE"))
+    with stash(repo):
+        _write(repo / "mine.txt", _BASE.replace("line_a", "line_a MINE").replace(newer, f"{newer} NEWER"))
+    assert (repo / "mine.txt").read_text() == _BASE.replace("line_a", "line_a MINE").replace(newer, f"{newer} NEWER")
+    assert _warnings(caplog) == [] and not (repo / ".git" / "safe-precommit-unrestored").exists()
+
+
+def test_a_binary_file_that_is_saved_again_as_it_was_is_no_conflict(tmp_path, stash, caplog):
+    repo = _repo_of(tmp_path, {"data.bin": "x"})
+    (repo / "data.bin").write_bytes(b"\0MINE")
+    with stash(repo):
+        (repo / "data.bin").write_bytes(b"\0MINE")
+    assert (repo / "data.bin").read_bytes() == b"\0MINE" and _warnings(caplog) == []
+
+
+_ENDINGS = {
+    "lf": lambda text: text.encode(),
+    "crlf": lambda text: text.replace("\n", "\r\n").encode(),
+    "mixed": lambda text: "".join(line + ("\r\n" if i % 2 else "\n") for i, line in enumerate(text.splitlines())).encode(),
+}
+
+
+@pytest.mark.parametrize("autocrlf", ["true", "input", "false"])
+@pytest.mark.parametrize("attributes", ["", "* text=auto\n", "*.txt text eol=lf\n"])
+def test_an_untouched_file_gets_its_very_bytes_back(tmp_path, stash, autocrlf, attributes):
+    """The way through the patch turned CRLF into LF, or LF into CRLF, wherever git converts line endings."""
+    pairs = [(blob, work) for blob in _ENDINGS for work in _ENDINGS]
+    repo = _repo_of(tmp_path, {"a.py": _BASE})
+    for blob, work in pairs:
+        (repo / f"{blob}_{work}.txt").write_bytes(_ENDINGS[blob](_BASE))
+    _write(repo / ".gitattributes", attributes)
+    _git("-c", "core.safecrlf=false", "add", "-A", cwd=repo)
+    _git("commit", "-q", "-m", "all line endings", cwd=repo)
+    _git("config", "core.autocrlf", autocrlf, cwd=repo)
+    before = {}
+    for blob, work in pairs:
+        before[f"{blob}_{work}.txt"] = _ENDINGS[work](_BASE.replace("line_d", "line_d MINE"))
+        (repo / f"{blob}_{work}.txt").write_bytes(before[f"{blob}_{work}.txt"])
+    with stash(repo):
+        assert not any(b"MINE" in (repo / name).read_bytes() for name in before)
+    assert {name: (repo / name).read_bytes() for name in before} == before
+
+
+@pytest.mark.parametrize("work", ["lf", "crlf"])
+def test_both_changes_meet_across_line_endings(tmp_path, stash, caplog, work):
+    """git put the file there with LF; the other session changed that version, or saved its own with CRLF."""
+    repo = _repo_of(tmp_path, {"mine.txt": _BASE})
+    _git("config", "core.autocrlf", "input", cwd=repo)
+    (repo / "mine.txt").write_bytes(_ENDINGS["crlf"](_BASE.replace("line_a", "line_a MINE")))
+    with stash(repo):
+        assert (repo / "mine.txt").read_bytes() == _BASE.encode()
+        (repo / "mine.txt").write_bytes(_ENDINGS[work](_BASE.replace("line_h", "line_h OTHER")))
+    assert (repo / "mine.txt").read_bytes() == _ENDINGS["crlf"](_BASE.replace("line_a", "line_a MINE").replace("line_h", "line_h OTHER"))
+    assert _warnings(caplog) == []
+
+
+def test_a_change_of_the_line_endings_by_the_other_session_stays(tmp_path, stash):
+    repo = _repo_of(tmp_path, {"mine.txt": _BASE})
+    _write(repo / "mine.txt", _BASE.replace("line_a", "line_a MINE"))
+    with stash(repo):
+        (repo / "mine.txt").write_bytes(_ENDINGS["crlf"](_BASE))
+    assert (repo / "mine.txt").read_bytes() == _ENDINGS["crlf"](_BASE.replace("line_a", "line_a MINE"))
+
+
+def test_a_file_too_big_to_hold_in_memory_goes_back_by_the_patch(tmp_path, stash, monkeypatch, caplog):
+    from py_ci_shared import safe_precommit
+
+    monkeypatch.setattr(safe_precommit, "_BIGGEST", 10)
+    repo = _repo_of(tmp_path, {"quiet.txt": _BASE, "again.txt": _BASE, "clash.txt": _BASE})
+    for name in ("quiet.txt", "again.txt", "clash.txt"):
+        _write(repo / name, _BASE.replace("line_d", "line_d MINE"))
+    with stash(repo):
+        _write(repo / "again.txt", _BASE.replace("line_d", "line_d MINE") + "MORE\n")
+        _write(repo / "clash.txt", _BASE.replace("line_d", "line_d OTHER"))
+    assert (repo / "quiet.txt").read_text() == (repo / "clash.txt").read_text() == _BASE.replace("line_d", "line_d MINE")
+    assert (repo / "again.txt").read_text() == _BASE.replace("line_d", "line_d MINE") + "MORE\n"
+    (warning,) = _warnings(caplog)
+    assert warning.startswith("clash.txt ")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no executable bit and needs a privilege for links")
+def test_the_executable_bit_and_a_link_come_back(tmp_path, stash):
+    repo = _repo_of(tmp_path, {"tool.sh": _BASE, "both.sh": _BASE, "data": _BASE})
+    (repo / "tool.sh").chmod(0o755)
+    _write(repo / "both.sh", _BASE.replace("line_a", "line_a MINE"))
+    (repo / "both.sh").chmod(0o755)
+    (repo / "data").unlink()
+    (repo / "data").symlink_to("tool.sh")
+    with stash(repo):
+        assert not os.access(repo / "tool.sh", os.X_OK) and not (repo / "data").is_symlink()
+        _write(repo / "both.sh", _BASE.replace("line_h", "line_h OTHER"))
+    assert os.access(repo / "tool.sh", os.X_OK) and os.access(repo / "both.sh", os.X_OK)
+    assert (repo / "both.sh").read_text() == _BASE.replace("line_a", "line_a MINE").replace("line_h", "line_h OTHER")
+    assert os.readlink(repo / "data") == "tool.sh"
+
+
+@pytest.mark.parametrize("place", ["a directory where a file was", "a file where a directory was"])
+def test_untracked_content_in_the_way_of_the_checkout_is_not_deleted(tmp_path, stash, place):
+    """``git checkout`` clears the way for a tracked path: a directory of untracked files went without a word."""
+    from pre_commit.errors import FatalError
+
+    repo = _repo_of(tmp_path, {"data": _BASE, "pkg/sub/a.txt": _BASE, "edited.txt": _BASE})
+    _write(repo / "edited.txt", "MINE\n")
+    if place.startswith("a directory"):
+        (repo / "data").unlink()
+        precious = repo / "data" / "precious.txt"
+    else:
+        import shutil
+
+        shutil.rmtree(repo / "pkg" / "sub")
+        precious = repo / "pkg" / "sub"
+    _write(precious, "untracked\n")
+    with pytest.raises(FatalError, match="data is not what git tracks" if place.startswith("a directory") else "pkg/sub is not what git tracks"):
+        with stash(repo):
+            raise AssertionError("the hooks must not run")
+    assert precious.read_text() == "untracked\n" and (repo / "edited.txt").read_text() == "MINE\n"
+
+
+def test_a_checkout_that_stops_half_way_takes_nothing_away_and_no_hook_runs(tmp_path, stash, monkeypatch, capsys):
+    """git gives up on the second of three files, as it does when another program holds it open."""
+    import pre_commit.staged_files_only as sfo
+    from pre_commit.errors import FatalError
+
+    names = ("a.txt", "held.txt", "z.txt")
+    repo = _repo_of(tmp_path, dict.fromkeys(names, _BASE))
+    for name in names:
+        _write(repo / name, _BASE.replace("line_d", f"line_d MINE {name}"))
+    real_xargs = sfo.xargs
+
+    def stops(command, files, **kwargs):
+        assert list(files) == list(names)
+        assert real_xargs(command, ["a.txt"], **kwargs)[0] == 0
+        (repo / "z.txt").unlink()  # unlinked for the new version, which was then not written
+        monkeypatch.setattr(sfo, "xargs", real_xargs)
+        return 1, b"error: unable to unlink old 'held.txt': Invalid argument"
+
+    monkeypatch.setattr(sfo, "xargs", stops)
+    with pytest.raises(FatalError, match=r"(?s)no hook ran.*unable to unlink old 'held.txt'"):
+        with stash(repo):
+            raise AssertionError("the hooks must not run")
+    assert [(repo / name).read_text() for name in names] == [_BASE.replace("line_d", f"line_d MINE {name}") for name in names]
+    assert capsys.readouterr().err == "" and not (repo / ".git" / "safe-precommit-unrestored").exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="only Windows refuses to replace a file that a program holds open")
+def test_a_file_held_open_by_another_program_costs_no_edit(tmp_path, stash, capsys):
+    from pre_commit.errors import FatalError
+
+    repo = _repo_of(tmp_path, {"clean.txt": _BASE, "data.csv": _BASE})
+    for name in ("clean.txt", "data.csv"):
+        _write(repo / name, _BASE + "MINE\n")
+    with open(repo / "data.csv", "rb"):
+        with pytest.raises(FatalError, match="no hook ran"):
+            with stash(repo):
+                raise AssertionError("the hooks must not run")
+        assert (repo / "clean.txt").read_text() == (repo / "data.csv").read_text() == _BASE + "MINE\n"
+    assert capsys.readouterr().err == ""
+
+
+def test_the_index_moved_so_the_commit_is_refused(tmp_path, monkeypatch, caplog):
+    """The conflict used to stop the commit by accident; without it, a file that no hook saw went into HEAD."""
+    import pre_commit.staged_files_only as sfo
+    from pre_commit.errors import FatalError
+
+    from py_ci_shared.safe_precommit import _patched_unstaged_changes_cleared
+
+    def run(committing: bool, act) -> None:
+        with _patched_unstaged_changes_cleared(sfo, committing)(str(tmp_path / "cache")):
+            act()
+
+    repo = _repo_of(tmp_path, {"mine.txt": _BASE, "staged.txt": _BASE})
+    monkeypatch.chdir(repo)
+
+    def dirty() -> None:
+        _write(repo / "mine.txt", _BASE.replace("line_d", "line_d MINE"))
+
+    def stage(text: str = "OTHER") -> None:
+        _write(repo / "mine.txt", _BASE.replace("line_d", f"line_d {text}"))
+        _git("add", "mine.txt", cwd=repo)
+
+    dirty()
+    with pytest.raises(FatalError, match=r"the index was changed while the hooks ran.*no hook checked"):
+        run(True, stage)
+    _git("reset", "-q", "--hard", cwd=repo)
+    dirty()
+    run(False, stage)  # a push, or a run by hand: the index is not its business
+    _git("reset", "-q", "--hard", cwd=repo)
+    dirty()
+    with pytest.raises(FatalError, match=r"moved HEAD from \w{10} to \w{10} while the hooks ran, so git refuses this commit"):
+        run(True, lambda: _concurrent(repo))
+    _git("reset", "-q", "--hard", cwd=repo)
+    dirty()
+    run(True, lambda: _git("add", "staged.txt", cwd=repo))  # nothing conflicts, nothing is lost: as with plain pre-commit
+
+    class HookError(RuntimeError):
+        pass
+
+    def stage_and_fail() -> None:
+        stage("AGAIN")
+        raise HookError
+
+    with pytest.raises(HookError):  # the hooks' own failure is the one that is reported
+        run(True, stage_and_fail)
+
+
+def _concurrent(repo: Path) -> None:
+    _write(repo / "mine.txt", _BASE.replace("line_d", "line_d COMMITTED"))
+    _git("commit", "-q", "-a", "-m", "the other session's commit", cwd=repo)
+
+
+def _printed_commands(err: str) -> "list[list[str]]":
+    """The commands of the banner, as a shell would split them."""
+    return [shlex.split(line) for line in err.splitlines() if line.startswith("  git ")]
+
+
+def _run_printed(repo: Path, err: str) -> None:
+    for command in _printed_commands(err):  # the merge ends with exit 1 where it leaves conflict markers
+        subprocess.run(command, cwd=repo, env=git_env(), check=command[1] != "apply", capture_output=True)
+
+
+@pytest.mark.parametrize("later", ["", "LATER\n"], ids=["as committed", "edited again after the commit"])
+def test_the_printed_commands_bring_the_change_back_and_leave_the_index_alone(tmp_path, stash, capsys, later):
+    """``git apply --3way`` stages what it restores, so the next commit of any session took the unfinished edits along; and it refused altogether while
+    another file of the stash was back already, or a file was not as the index has it."""
+    repo = _repo_of(tmp_path, {"mine 1.txt": _BASE, "fits.txt": _BASE})
+    for name in ("mine 1.txt", "fits.txt"):
+        _write(repo / name, _BASE.replace("line_d", "line_d MINE"))
+    with stash(repo):
+        _write(repo / "mine 1.txt", _BASE.replace("line_d", "line_d OTHER"))
+        _git("commit", "-q", "-a", "-m", "the other session's commit", cwd=repo)
+        _write(repo / "mine 1.txt", _BASE.replace("line_d", "line_d OTHER") + later)
+    err = capsys.readouterr().err
+    assert "UNSTAGED CHANGES WERE NOT RESTORED" in err and "\n  mine 1.txt\n" in err and "fits.txt" not in err
+    assert (repo / "fits.txt").read_text() == _BASE.replace("line_d", "line_d MINE")
+    (folder,) = (repo / ".git" / "safe-precommit-unrestored").glob("patch*-files")
+    assert str(folder) in err and (folder / "mine 1.txt").read_text() == _BASE.replace("line_d", "line_d MINE")
+    _run_printed(repo, err)
+    text = (repo / "mine 1.txt").read_text()
+    assert "line_d MINE\n" in text and "line_d OTHER\n" in text and text.endswith("line_h\n" + later)
+    assert _git("diff", "--cached", "--name-only", cwd=repo) == "" and _git("ls-files", "--unmerged", cwd=repo) == ""
+
+
+def test_a_file_that_cannot_be_written_is_restored_by_the_patch_or_reported(tmp_path, stash, monkeypatch, capsys):
+    from py_ci_shared import safe_precommit
+
+    repo = _repo_of(tmp_path, {"a.txt": _BASE, "b.txt": _BASE, "gone.txt": _BASE})
+    for name in ("a.txt", "b.txt"):
+        _write(repo / name, _BASE.replace("line_d", "line_d MINE"))
+    (repo / "gone.txt").unlink()
+    real = safe_precommit._Patch.applies
+    monkeypatch.setattr(safe_precommit, "_write", lambda name, saved: False)
+    monkeypatch.setattr(safe_precommit._Patch, "applies", lambda self, names, *options: "b.txt" not in names and real(self, names, *options))
+    with stash(repo):
+        pass
+    monkeypatch.undo()
+    assert (repo / "a.txt").read_text() == _BASE.replace("line_d", "line_d MINE") and not (repo / "gone.txt").exists()
+    assert (repo / "b.txt").read_text() == _BASE
+    err = capsys.readouterr().err
+    assert "\n  b.txt\n" in err and "a.txt" not in err
+    _run_printed(repo, err)
+    assert (repo / "b.txt").read_text() == _BASE.replace("line_d", "line_d MINE") and _git("diff", "--cached", "--name-only", cwd=repo) == ""
+
+
+def test_a_deletion_that_the_other_session_overtook_is_one_line_and_blocks_no_other_file(tmp_path, stash, capsys, caplog):
+    """There is nothing to save of a deletion, and git cannot merge one: in the patch it made the printed command fail for every other file."""
+    repo = _repo_of(tmp_path, {"gone.txt": _BASE, "mine.txt": _BASE})
+    (repo / "gone.txt").unlink()
+    _write(repo / "mine.txt", _BASE.replace("line_d", "line_d MINE"))
+    with stash(repo):
+        for name in ("gone.txt", "mine.txt"):
+            _write(repo / name, _BASE.replace("line_d", "line_d OTHER"))
+        _git("commit", "-q", "-a", "-m", "the other session's commit", cwd=repo)
+    assert (repo / "gone.txt").read_text() == _BASE.replace("line_d", "line_d OTHER")
+    (warning,) = _warnings(caplog)
+    assert warning.startswith("gone.txt had been deleted and was changed while the hooks ran")
+    err = capsys.readouterr().err
+    assert "\n  mine.txt\n" in err and "gone.txt" not in err
+    _run_printed(repo, err)
+    assert "line_d MINE\n" in (repo / "mine.txt").read_text()
+
+
+def _stopped_run(repo: Path, monkeypatch, name: str = "running-patch1-99999999") -> Path:
+    """What a run that was killed leaves behind: the changes are out, and the copy names a process that is gone."""
+    from py_ci_shared import safe_precommit
+
+    folder = repo / ".git" / safe_precommit.UNRESTORED_DIR
+    folder.mkdir()
+    tree = _git("write-tree", cwd=repo).strip()
+    (folder / name).write_bytes(subprocess.run(["git", "diff-index", "--binary", tree, "--"], cwd=repo, env=git_env(), capture_output=True, check=True).stdout)
+    _git("checkout", "--", ".", cwd=repo)
+    monkeypatch.setattr(safe_precommit, "_probe_pid", lambda pid, started: pid != 99999999)
+    return folder / name
+
+
+def test_the_run_after_a_killed_one_says_what_is_missing_until_it_is_back(tmp_path, stash, monkeypatch, capsys):
+    repo = _repo_of(tmp_path, {"a.txt": _BASE, "b.txt": _BASE})
+    for name in ("a.txt", "b.txt"):
+        _write(repo / name, _BASE.replace("line_d", "line_d MINE"))
+    copy = _stopped_run(repo, monkeypatch)
+    with stash(repo):
+        pass
+    err = capsys.readouterr().err
+    assert "A RUN THAT WAS STOPPED LEFT UNSTAGED CHANGES OUT" in err and "\n  a.txt\n  b.txt\n" in err and str(copy) in err
+
+    _write(repo / "a.txt", _BASE.replace("line_d", "line_d MINE"))  # its session did that one again by hand
+    with stash(repo):
+        pass
+    err = capsys.readouterr().err
+    assert "\n  b.txt\n" in err and "a.txt" not in err
+    _run_printed(repo, err)
+    assert (repo / "b.txt").read_text() == _BASE.replace("line_d", "line_d MINE") and _git("diff", "--cached", "--name-only", cwd=repo) == ""
+    with stash(repo):
+        pass
+    assert capsys.readouterr().err == "" and not copy.exists()
+
+
+def test_the_copy_of_a_run_that_is_still_at_work_is_left_alone(tmp_path, stash, monkeypatch, capsys):
+    repo = _repo_of(tmp_path, {"a.txt": _BASE})
+    _write(repo / "a.txt", "MINE\n")
+    copy = _stopped_run(repo, monkeypatch, f"running-patch1-{os.getpid()}")
+    with stash(repo):
+        pass
+    assert copy.exists() and capsys.readouterr().err == ""
+
+
+def test_a_pid_that_a_later_process_got_counts_as_stopped(tmp_path, stash, monkeypatch, capsys):
+    from py_ci_shared import safe_precommit
+
+    repo = _repo_of(tmp_path, {"a.txt": _BASE})
+    _write(repo / "a.txt", "MINE\n")
+    copy = _stopped_run(repo, monkeypatch, f"running-patch1-{os.getpid()}")
+    monkeypatch.setattr(safe_precommit, "_process_create_time", lambda pid: copy.stat().st_mtime + 60)
+    with stash(repo):
+        pass
+    assert "A RUN THAT WAS STOPPED" in capsys.readouterr().err
+
+
+def test_every_change_is_in_a_copy_while_the_hooks_run(tmp_path, stash):
+    repo = _repo_of(tmp_path, {"a.txt": _BASE})
+    _write(repo / "a.txt", "MINE\n")
+    folder = repo / ".git" / "safe-precommit-unrestored"
+    with stash(repo):
+        (copy,) = folder.iterdir()
+        assert copy.name.startswith("running-patch") and b"+MINE" in copy.read_bytes()
+    assert not folder.exists()
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        (["hook-impl", "--config=.pre-commit-config.yaml", "--hook-type=pre-commit", "--hook-dir", "x", "--"], True),
+        (["hook-impl", "--hook-type", "pre-merge-commit", "--"], True),
+        (["hook-impl", "--hook-type=pre-push", "--hook-dir", "x", "--", "origin", "url"], False),
+        (["run", "--hook-stage", "pre-commit"], False),
+        (["install", "--hook-type", "pre-commit"], False),
+        ([], False),
+    ],
+)
+def test_only_the_hook_of_a_commit_answers_for_the_index(args, expected):
+    from py_ci_shared.safe_precommit import _is_commit_hook
+
+    assert _is_commit_hook(args) is expected
+
+
+def test_a_name_is_printed_as_one_argument():
+    from py_ci_shared.safe_precommit import _shell_word
+
+    assert [_shell_word(name) for name in ("src/a-b_1.py", "a b.txt", "[id].tsx", "$x.py")] == ["src/a-b_1.py", '"a b.txt"', '"[id].tsx"', "'$x.py'"]

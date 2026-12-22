@@ -69,7 +69,7 @@ def test_check_passes_once_the_hook_is_patched(tmp_path, monkeypatch):
 
 def test_the_wrapper_names_the_missing_pre_commit(monkeypatch, capsys):
     monkeypatch.setitem(sys.modules, "pre_commit.main", None)
-    monkeypatch.setattr(safe_precommit, "patch_stash_restore", lambda: False)
+    monkeypatch.setattr(safe_precommit, "patch_stash_restore", lambda committing=False: False)
     assert safe_precommit.main([]) == 1
     assert "pre-commit is not installed in" in capsys.readouterr().err
 
@@ -162,3 +162,50 @@ def test_run_all_warns_about_missing_hooks_except_on_ci(tmp_path: Path, monkeypa
     monkeypatch.setenv("CI", "true")
     assert cli.main(["run-all", "--repo", str(repo)]) == code, "a warning does not change the result"
     assert "--hook-type" not in capsys.readouterr().err
+
+
+def _hook_text(repo: Path, name: str) -> str:
+    return (repo / ".git" / "hooks" / name).read_text(encoding="utf-8")
+
+
+def test_every_hook_that_pre_commit_installs_is_patched_and_checked(tmp_path: Path, monkeypatch, capsys) -> None:
+    """``pre-push`` stayed on plain pre-commit, which stashes there too: a push whose gates had passed failed on another session's commit."""
+    from pre_commit.clientlib import HOOK_TYPES
+
+    assert sorted(mod._HOOK_NAMES) == sorted(HOOK_TYPES)
+    repo = _clone(tmp_path, "repos: []\n", *HOOK_TYPES)
+    monkeypatch.chdir(repo)
+    assert mod.main(["--check"]) == 1
+    out = capsys.readouterr().out
+    assert all(f"{name} is NOT patched" in out for name in HOOK_TYPES)
+    assert mod.main([]) == 0
+    assert all("-m py_ci_shared.safe_precommit" in _hook_text(repo, name) and "-mpre_commit" not in _hook_text(repo, name) for name in HOOK_TYPES)
+    assert mod.main(["--check"]) == 0
+
+
+def test_a_hook_of_another_tool_is_neither_patched_nor_reported(tmp_path: Path, monkeypatch, capsys) -> None:
+    repo = _clone(tmp_path, "repos: []\n", "pre-commit")
+    lfs = '#!/bin/sh\ngit lfs pre-push "$@"\n'
+    (repo / ".git" / "hooks" / "pre-push").write_text(lfs, encoding="utf-8")
+    monkeypatch.chdir(repo)
+    assert mod.main([]) == 0 and mod.main(["--check"]) == 0
+    assert _hook_text(repo, "pre-push") == lfs and "pre-push" not in "".join(capsys.readouterr())
+
+
+def test_patching_names_the_right_hook_that_is_still_to_be_installed(tmp_path: Path, monkeypatch, capsys) -> None:
+    """The text offered ``pre-merge-commit`` in every clone, and said nothing of the ``pre-push`` hook that the configuration uses."""
+    repo = _clone(tmp_path, _PUSH_HOOK.format(stages="[pre-push]"), "pre-commit")
+    monkeypatch.chdir(repo)
+    assert mod.main([]) == 0
+    said = "".join(capsys.readouterr())
+    assert "`python -m pre_commit install --hook-type pre-push`" in said and "pre-merge-commit" not in said
+    (repo / ".git" / "hooks" / "pre-commit").unlink()
+    assert mod.main([]) == 1
+
+
+def test_a_configuration_that_cannot_be_read_stops_neither_mode(tmp_path: Path, monkeypatch, caplog) -> None:
+    repo = _clone(tmp_path, "repos: [\n", "pre-commit")
+    monkeypatch.chdir(repo)
+    assert mod.main([]) == 0 and mod.main(["--check"]) == 0
+    assert mod.missing_hooks_problem(repo) is None
+    assert ".pre-commit-config.yaml cannot be read" in caplog.text

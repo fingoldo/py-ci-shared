@@ -305,7 +305,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`import_time_global_side_effects`](src/py_ci_shared/import_time_global_side_effects.py) | gate | 1.22.13 | `assert_import_time_global_side_effects` | Module-level statements that change process-global state on import (logging.disable, root-logger surgery, blanket warnings filters, sys.stdout assignment, chdir, setlocale, signal) (opt-in) |
 | [`index_coverage`](src/py_ci_shared/index_coverage.py) | library | 1.4.0 |  | Is an expected index already served by a live one under a different name? |
 | [`inert_patch_targets`](src/py_ci_shared/inert_patch_targets.py) | library | 1.4.0 |  | Find test fixtures that RESET a module attribute the module does not have |
-| [`install_safe_hook`](src/py_ci_shared/install_safe_hook.py) | cli | 1.1.0 | `main` | Point the generated git hook(s) at ``safe_precommit`` instead of raw ``pre_commit``, so plain ``git commit`` / ``git merge`` transparently survive |
+| [`install_safe_hook`](src/py_ci_shared/install_safe_hook.py) | cli | 1.1.0 | `main` | Point the generated git hook(s) at ``safe_precommit`` instead of raw ``pre_commit``, so a plain ``git commit``, ``git merge`` or ``git push`` survives another session's changes |
 | [`instance_clear_leaves_module_cache`](src/py_ci_shared/instance_clear_leaves_module_cache.py) | gate | 1.23.10 | `assert_instance_clear_leaves_module_cache` | A clear/reset/release method touches only self state while sibling methods use a module-level cache container |
 | [`ktc_sweep_tolerances`](src/py_ci_shared/ktc_sweep_tolerances.py) | gate | 1.23.17 | `assert_ktc_sweep_tolerances` | A kernel-tuning equivalence sweep must not carry a tolerance far looser than its own claim |
 | [`kwarg_forwarding`](src/py_ci_shared/kwarg_forwarding.py) | library | 1.17.0 |  | Optional arguments a wrapper, a caller or a same-class delegate drops on the way to the function it reaches |
@@ -1060,36 +1060,43 @@ def test_user_prompt_version_bumped_when_prompt_builder_changes():
 
 ## Surviving concurrent-session commits (`safe_precommit`)
 
-`pre-commit` stashes a repo's unstaged tracked-file changes to a patch file before running hooks
-(so hooks see only staged content), then tries to restore that patch afterward. When multiple git
-sessions share one working copy (parallel agents, multiple terminals), another session's commit
-can advance `HEAD` while ours is stashed; the restore-patch was computed against the OLD `HEAD`
-blob and no longer matches the new one, so `git apply` fails even after pre-commit's own
-checkout-and-retry, and the uncaught error aborts the ENTIRE commit — even though every real hook
-(mypy, tests, lint...) already ran and passed. The files actually being committed are unaffected;
-only some OTHER unstaged edit (not part of this commit) couldn't be silently restored.
+Before its hooks run, `pre-commit` takes a repo's unstaged changes out of the working tree (so hooks see
+only staged content), and puts them back afterwards: a patch file, `git checkout -- .`, the hooks, `git apply`.
+When several git sessions share one working copy (parallel agents, multiple terminals), that loses work:
 
-The other half of the race is an edit that another session saves while the hooks run. When the patch
-does not apply, plain `pre-commit` runs `git checkout -- .` and tries again, which drops every such edit,
-also in files the patch never touches.
+- Another session saves a file while the hooks run. If the patch then does not apply, `pre-commit` runs
+  `git checkout -- .` and tries again, which drops every such edit, also in files the patch never touches.
+- Another session commits or stages a file that has unstaged changes. The patch does not apply at all, every
+  unstaged change stays out of the working tree, and a `git push` whose hooks passed fails.
+- The run is killed, by the timeout of a tool for example, or a program holds one of the files open (Windows).
 
-`py_ci_shared.safe_precommit` is a drop-in `pre-commit` replacement for both cases. A patch that cannot
-be restored is a loud report instead of an aborted commit, and it is kept on disk. A patch that does not
-apply as a whole is restored file by file: a file outside the patch is left alone, two changes of one file
-that do not overlap are both kept, and only where they do is the stashed version put back. The version it
-replaces is copied to `.git/safe-precommit-unrestored/` first and named in the report. One-time per clone,
-after `pre-commit install`:
+`py_ci_shared.safe_precommit` is a drop-in `pre-commit` replacement that keeps all of it:
+
+- A file nobody touched gets the bytes it had, line endings included. In a file that was changed meanwhile both
+  changes are kept. Where they overlap, the unstaged version is put back and the other one is copied to
+  `.git/safe-precommit-unrestored/` and named in a warning.
+- A change that fits nothing any more is kept in that directory, and a banner prints the commands that put it back.
+- That directory also holds a copy of all the changes while the hooks run. After a killed run, every following run
+  names what is missing until it is back or the copy is deleted.
+
+The commit or push then goes on as its hooks decided, with one exception: when a change could not be put back
+because HEAD or the index moved, the commit fails and says why. After another session's commit git refuses it anyway
+(`cannot lock ref 'HEAD'`), so run it again; after another session's `git add` it would contain a file that no hook
+checked. As long as nothing conflicts, git adds to your commit whatever another session stages during the hooks, with
+or without this wrapper; sessions that need to be safe from that need a worktree each.
+
+One-time per clone, after `pre-commit install`:
 
 ```bash
 python -m py_ci_shared.install_safe_hook
 ```
 
-This rewrites the generated `.git/hooks/pre-commit` to invoke `python -m
-py_ci_shared.safe_precommit hook-impl ...` instead of `python -mpre_commit hook-impl ...`, so plain
-`git commit` gets the patched behavior automatically — no wrapper command to remember, and it
+This rewrites the hooks that `pre-commit` generated under `.git/hooks` (`pre-commit`, `pre-push` and every other
+stage) to invoke `python -m py_ci_shared.safe_precommit hook-impl ...` instead of `python -mpre_commit hook-impl ...`,
+so plain `git commit` and `git push` get the patched behavior automatically, with no wrapper command to remember, and it
 works on any machine as soon as `pip install -e ".[dev]"` (or however the consuming repo installs
 this package) makes `py_ci_shared` importable in that Python. Idempotent; safe to re-run any time,
-including after `pre-commit install` regenerates the hook file (which resets this override).
+including after `pre-commit install` regenerates the hook files (which resets this override).
 
 Re-running `python -m py_ci_shared.install_safe_hook` after each `pre-commit install` (or `pre-commit autoupdate`) is the only maintenance this needs.
 

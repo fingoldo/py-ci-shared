@@ -1045,7 +1045,7 @@ name = "install_safe_hook"
 kind = "cli"
 since = "1.1.0"
 cli = true
-summary = "Point the generated git hook(s) at ``safe_precommit`` instead of raw ``pre_commit``, so plain ``git commit`` / ``git merge`` transparently survive"
+summary = "Point the generated git hook(s) at ``safe_precommit`` instead of raw ``pre_commit``, so a plain ``git commit``, ``git merge`` or ``git push`` survives another session's changes"
 
 [[gate]]
 name = "instance_clear_leaves_module_cache"
