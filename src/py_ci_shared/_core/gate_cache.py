@@ -1,8 +1,8 @@
 """A gate's PASSED result, remembered on disk until something it depends on changes.
 
 A gate reads files of the repository it was pointed at, and a re-run on an unchanged tree gives the same verdict. The cache key is therefore everything
-that decides a gate's verdict: the gate's module and entry, its keyword arguments and budget, this package's version and settings, the interpreter and
-its installed packages, the digest of every file under the repository root (the ``.git`` directory and cache directories excluded), and which of those
+that decides a gate's verdict: the gate's module and entry, its keyword arguments and budget, this package's version, files and settings, the interpreter
+and its installed packages, the digest of every file under the repository root (the ``.git`` directory and cache directories excluded), and which of those
 files git lists.
 
 Some gates also read the index, the history, the refs or today's date, which no file shows. They are not in the key, because a commit would then re-run
@@ -11,7 +11,7 @@ every gate; :mod:`py_ci_shared._core.inputs` notes what a gate asked for while i
 Only PASSED is stored. A FAILED or ERROR result is always recomputed, and so is any run with ``refresh`` (it rewrites a baseline on purpose), a gate that
 uses the network (its answer can change without a file changing), and one whose arguments name a path outside the repository (its content is not in the
 digest). ``PY_CI_SHARED_NO_CACHE=1`` disables the cache; that is also the way to judge again after a change in code outside the repository that a gate
-runs without naming it: a sibling checkout installed in editable mode, or a program such as ``clang-tidy``. Neither is in the key.
+runs without naming it: another package installed in editable mode, or a program such as ``clang-tidy``. Neither is in the key.
 
 The cache lives under ``~/.cache/py_ci_shared``, one file per repository (keyed by its resolved path), never in the repository itself: when the home
 directory is a folder of the repository, nothing is remembered.
@@ -19,6 +19,7 @@ directory is a folder of the repository, nothing is remembered.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
@@ -217,6 +218,14 @@ def _tool_identity() -> dict[str, Optional[str]]:
     return {name: _installed_version(name) for name in _TOOLS}
 
 
+@functools.cache
+def _package_identity() -> str:
+    """This package: its version, and the size and time of each of its files. An editable install changes without a new version and without a new
+    ``site-packages`` directory, so a repaired gate went on replaying what the broken one had passed."""
+    files = repr(_stat_signature(Path(__file__).resolve().parents[1]))
+    return f"{package_version} {hashlib.sha256(files.encode('utf-8', 'surrogatepass')).hexdigest()}"
+
+
 def _describes_itself(repo_root: Path) -> bool:
     """Whether the cache would lie in the tree that it describes, as with ``HOME=<repository>/.home``: every record would change the next digest."""
     try:
@@ -235,7 +244,7 @@ def key_for(repo_root: Path, module: str, entry: Optional[str], kwargs: dict[str
             "entry": entry,
             "kwargs": _canonical(kwargs),
             "budget": budget,
-            "package": package_version,
+            "package": _package_identity(),
             "interpreter": _interpreter_identity(),
             "environment": environment_identity(),
             "tools": _tool_identity(),

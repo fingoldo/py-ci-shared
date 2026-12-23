@@ -110,6 +110,35 @@ def test_a_verdict_from_another_interpreter_is_not_replayed(tmp_path, monkeypatc
     assert old is not None and new is not None and old != new
 
 
+def test_a_verdict_of_this_package_as_it_was_is_not_replayed(repo, monkeypatch, tmp_path):
+    """An editable install changes without a new version: the repaired gate went on replaying the PASS of the broken one."""
+    config, run, calls, _ = repo
+    package = tmp_path / "py_ci_shared"
+    for name in ("_core/gate_cache.py", "a_gate.py", "__pycache__/a_gate.cpython-311.pyc"):
+        (package / name).parent.mkdir(parents=True, exist_ok=True)
+        (package / name).write_text("X = 1\n", encoding="utf-8")
+    monkeypatch.setattr(gate_cache, "__file__", str(package / "_core" / "gate_cache.py"))
+
+    def judged_again() -> bool:
+        before = len(calls)
+        gate_cache._package_identity.cache_clear()  # as in the next process
+        runner.run_gate(config, run)
+        return len(calls) > before
+
+    try:
+        assert judged_again() and not judged_again()
+        (package / "a_gate.py").write_text("X = 1  # repaired\n", encoding="utf-8")
+        assert judged_again() and not judged_again()
+        (package / "__pycache__" / "a_gate.cpython-311.pyc").write_text("compiled again", encoding="utf-8")
+        assert not judged_again()
+    finally:
+        gate_cache._package_identity.cache_clear()
+
+
+def test_the_suite_does_not_use_the_cache_of_the_user():
+    assert not gate_cache.enabled()
+
+
 def test_a_network_gate_whose_network_flag_is_only_a_signature_default_is_never_cached(repo, monkeypatch):
     """40-F1: a config table that omits ``network`` left the run cacheable, so a PASS that needed the network was replayed."""
     config, _, calls, _ = repo
