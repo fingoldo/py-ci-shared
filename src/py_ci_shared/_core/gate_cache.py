@@ -13,7 +13,7 @@ uses the network (its answer can change without a file changing), and one whose 
 digest). ``PY_CI_SHARED_NO_CACHE=1`` disables the cache; that is also the way to judge again after a change in code outside the repository that a gate
 runs without naming it: a sibling checkout installed in editable mode, or a program such as ``clang-tidy``. Neither is in the key.
 
-The cache lives in the temporary directory, one file per repository (keyed by its resolved path), never in the repository itself.
+The cache lives under ``~/.cache/py_ci_shared``, one file per repository (keyed by its resolved path), never in the repository itself.
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .. import __version__ as package_version
+from .cache_files import read_cache_json, user_cache_dir, write_cache_json
 from .corpus import git_listing
 from .errors import CoreError
 from .git import GitError, run_git
@@ -237,13 +238,8 @@ def key_for(repo_root: Path, module: str, entry: Optional[str], kwargs: dict[str
 
 
 def _store_dir() -> Path:
-    """The per-user cache directory. Under the home directory, not the shared temp directory: another local user must not be
-    able to pre-create or plant an entry there (the predictable-temp-path defect class)."""
-    path = Path.home() / ".cache" / "py_ci_shared" / "gate_cache"
-    path.mkdir(parents=True, exist_ok=True)
-    if os.name == "posix":
-        os.chmod(path, 0o700)
-    return path
+    """The per-user cache directory."""
+    return user_cache_dir("py_ci_shared", "gate_cache")
 
 
 def _store_path(repo_root: Path) -> Path:
@@ -257,7 +253,7 @@ _KEPT = 500
 def _load(repo_root: Path) -> "dict[str, dict[str, str]]":
     """``{key: {input: its state when the gate passed}}``. An unreadable file and the layout of an older version (a list of keys) read as empty."""
     try:
-        data = json.loads(_store_path(repo_root).read_text(encoding="utf-8"))
+        data = read_cache_json(_store_path(repo_root))
     except (OSError, ValueError) as exc:
         logger.debug("gate cache not readable, treated as empty: %s", type(exc).__name__)
         return {}
@@ -285,8 +281,6 @@ def record(repo_root: Path, key: str, inputs: Iterable[str] = ()) -> None:
     passed.pop(key, None)  # to the end: the oldest entries are the ones dropped
     passed[key] = states
     try:
-        path = _store_path(repo_root)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"passed": passed}), encoding="utf-8")
+        write_cache_json(_store_path(repo_root), {"passed": passed})
     except OSError as exc:
         logger.debug("gate cache not written: %s", type(exc).__name__)

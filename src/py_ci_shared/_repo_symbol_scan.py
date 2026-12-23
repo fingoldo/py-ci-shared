@@ -12,16 +12,13 @@ what is collected (or of the file layout) bumps it and every older entry is igno
 from __future__ import annotations
 
 import ast
-import json
 import logging
 import os
-import tempfile
 import time
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Optional
 
-from ._core.baseline import replace_file
+from ._core.cache_files import read_cache_json, write_cache_json
 from ._core.errors import SourceError
 from ._core.node_index import _walk
 from ._core.source import parse_source
@@ -62,8 +59,7 @@ def tree_names(tree: ast.AST) -> "set[str]":
 
 def _load(directory: Path) -> "dict[str, list]":
     try:
-        with open(directory / _STORE_FILE, "r", encoding="utf-8") as handle:
-            document = json.load(handle)
+        document = read_cache_json(directory / _STORE_FILE)
     except (OSError, ValueError):  # best-effort: a missing or damaged memo only costs the parse it was saving
         return {}
     if not isinstance(document, dict) or document.get("version") != SCAN_VERSION or not isinstance(document.get("files"), dict):
@@ -72,27 +68,14 @@ def _load(directory: Path) -> "dict[str, list]":
 
 
 def _save(directory: Path, entries: "dict[str, list]") -> None:
-    """Merge *entries* into the memo on disk and replace it atomically (temp file in the same directory, fsync, replace); a failure only costs the next run its parse."""
-    tmp: Optional[str] = None
+    """Merge *entries* into the memo on disk and replace it atomically; a failure only costs the next run its parse."""
     try:
         directory.mkdir(parents=True, exist_ok=True)
         merged = _load(directory)  # another worker may have written meanwhile: keep its entries
         merged.update(entries)
-        fd, tmp = tempfile.mkstemp(prefix=f".{_STORE_FILE}.", suffix=".tmp", dir=str(directory))
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump({"version": SCAN_VERSION, "files": merged}, handle, separators=(",", ":"))
-            handle.flush()
-            os.fsync(handle.fileno())
-        replace_file(tmp, directory / _STORE_FILE)
-        tmp = None
+        write_cache_json(directory / _STORE_FILE, {"version": SCAN_VERSION, "files": merged})
     except (OSError, ValueError) as exc:
         logger.warning("repo-symbols memo not written (%s); the next run parses again", exc)
-    finally:
-        if tmp is not None:
-            try:
-                os.unlink(tmp)
-            except OSError:  # swallow-ok: the temp file is already gone
-                pass
 
 
 def scan_symbols(py_files: "Iterable[Path]") -> "tuple[frozenset[str], list[str]]":

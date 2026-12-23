@@ -43,14 +43,3 @@ def test_a_worker_that_is_writing_the_same_entry_does_not_lose_ours(cache):
     with open(shared_name, "w", encoding="utf-8"):  # the name every worker used to write to
         _scan_cache.store(digest, signature, [FINDING], {})
     assert _scan_cache.load(digest, signature) == ([FINDING], {})
-
-
-def test_the_temporary_name_belongs_to_the_process(cache, monkeypatch):
-    seen: list[str] = []
-    real = _scan_cache.replace_file
-    monkeypatch.setattr(_scan_cache, "replace_file", lambda source, target: seen.append(Path(source).name) or real(source, target))
-    digest, signature = _scan_cache.cache_key(cache, ["unparsable"], frozenset())
-    seen.clear()
-    monkeypatch.setattr(_scan_cache.os, "getpid", lambda: 4711)
-    _scan_cache.store(digest, signature, [], {})
-    assert seen == [f"{digest}.4711.tmp"]

@@ -15,7 +15,6 @@ entry there (the predictable-temp-path class of defect).
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 import os
 import time
@@ -23,7 +22,7 @@ from pathlib import Path
 from typing import Optional
 from collections.abc import Iterable
 
-from .._core.baseline import replace_file
+from .._core.cache_files import drop_old_entries, read_cache_json, user_cache_dir, write_cache_json
 from .._core.inputs import interpreter_identity
 from .._core.source import read_bytes_cached
 from ._base import Finding
@@ -59,8 +58,7 @@ def _load_store() -> None:
     _store, _store_dir, _store_dirty = {}, directory, False
     _used.clear()
     try:
-        with open(directory / _STORE_FILE, "r", encoding="utf-8") as handle:
-            document = json.load(handle)
+        document = read_cache_json(directory / _STORE_FILE)
         if isinstance(document, dict):
             _store = {path: entry for path, entry in document.items() if isinstance(entry, list) and len(entry) == 3}
     except (OSError, ValueError):  # best-effort: a missing or damaged file only costs the hashing it was saving
@@ -74,12 +72,8 @@ def _save_store() -> None:
         return
     if len(_store) > _STORE_MAX_ENTRIES:
         _store = {path: entry for path, entry in _store.items() if path in _used}
-    target = _store_dir / _STORE_FILE
     try:
-        tmp = target.with_suffix(f".{os.getpid()}.tmp")
-        with open(tmp, "w", encoding="utf-8") as handle:
-            json.dump(_store, handle)
-        replace_file(tmp, target)
+        write_cache_json(_store_dir / _STORE_FILE, _store)
         _store_dirty = False
     except OSError as exc:
         logger.warning("code-audit digest memo not written (%s); the next run hashes again", exc)
@@ -170,18 +164,13 @@ def cache_key(root: Path, selected: Iterable[str], exclude_dirs: frozenset[str],
 
 def _cache_dir() -> Path:
     """The per-user memo directory, created on first use and private to its owner on POSIX."""
-    path = Path.home() / ".cache" / "pyutilz-code-audit"
-    path.mkdir(parents=True, exist_ok=True)
-    if os.name == "posix":
-        os.chmod(path, 0o700)
-    return path
+    return user_cache_dir("pyutilz-code-audit")
 
 
 def load(digest: str, signature: tuple) -> Optional[tuple[list[Finding], dict[str, str]]]:
     """The stored ``(findings, failed)`` for *digest* when its signature still matches, else None."""
     try:
-        with open(_cache_dir() / f"{digest}.json", "r", encoding="utf-8") as handle:
-            document = json.load(handle)
+        document = read_cache_json(_cache_dir() / f"{digest}.json")
         if document["signature"] != _as_json(signature):
             return None
         findings = [Finding(**entry) for entry in document["findings"]]
@@ -199,11 +188,9 @@ def store(digest: str, signature: tuple, findings: list[Finding], failed: dict[s
         "failed": dict(failed),
     }
     try:
-        target = _cache_dir() / f"{digest}.json"
-        tmp = target.with_suffix(f".{os.getpid()}.tmp")  # workers that scan one tree write the same digest at the same time
-        with open(tmp, "w", encoding="utf-8") as handle:
-            json.dump(document, handle)
-        replace_file(tmp, target)
+        directory = _cache_dir()
+        drop_old_entries(directory)
+        write_cache_json(directory / f"{digest}.json", document)
     except OSError as exc:
         logger.warning("code-audit scan cache not written (%s); the next run scans again", exc)
 

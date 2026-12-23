@@ -39,7 +39,6 @@ import ast
 import functools
 import hashlib
 import importlib.metadata
-import json
 import logging
 import os
 import re
@@ -49,8 +48,10 @@ from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, CorpusError, Finding, ImportAliases, ParsedFile, nodes_of, read_source, replace_file, scan_python
+from ._core import Baseline, CorpusError, Finding, ImportAliases, ParsedFile, nodes_of, read_source, scan_python
+from ._core.cache_files import drop_old_entries, read_cache_json, user_cache_dir, write_cache_json
 from ._core import walk as shared_walk
+from ._core.shared_helpers import leaves
 from ._core.source import read_bytes_cached, resolve_cached
 from ._toml_compat import tomllib
 
@@ -64,8 +65,6 @@ RULE_UNAVAILABLE = "api-floor-unavailable"
 PathLike = Union[str, Path]
 _GUARD_EXCEPTIONS = frozenset({"ImportError", "ModuleNotFoundError", "AttributeError", "TypeError", "Exception", "BaseException"})
 _GUARD_CALLS = frozenset({"hasattr", "getattr"})
-_LEAVING = (ast.Return, ast.Raise, ast.Continue, ast.Break)
-_LEAVING_CALLS = frozenset({"skip", "skipTest", "exit"})  # pytest.skip, unittest's self.skipTest, sys.exit
 #: method -> (the argument that is new and its position, or None for the method itself; the Python that has it; vermin's name for it), for a receiver
 #: vermin cannot type (a variable, a parameter, an attribute).
 _METHODS: "dict[str, tuple[Optional[tuple[str, int]], str, str]]" = {
@@ -115,14 +114,6 @@ def _handler_names(handler: ast.ExceptHandler) -> set[str]:
     return {t.attr if isinstance(t, ast.Attribute) else t.id if isinstance(t, ast.Name) else "" for t in types}
 
 
-def _leaves(block: "list[ast.stmt]", aliases: ImportAliases) -> bool:
-    """The last statement of *block* never lets the statement after the ``if`` run."""
-    last = block[-1] if block else None
-    if isinstance(last, ast.Expr) and isinstance(last.value, ast.Call):
-        return aliases.called(last.value) in _LEAVING_CALLS
-    return isinstance(last, _LEAVING)
-
-
 def _known_when_false(test: ast.AST, aliases: ImportAliases) -> "set[str]":
     """What the code behind an exit on *test* can rely on: everything (``"*"``) once ``sys.version_info < (3, 10)`` was false, the attribute itself once
     ``not hasattr(sys, "name")`` was. Nothing for the opposite tests: behind ``if sys.version_info >= (3, 10): return new()`` stands the code for the
@@ -149,7 +140,7 @@ def _behind_exits(tree: ast.Module, aliases: ImportAliases) -> "Iterator[tuple[a
             value = getattr(holder, field, None)
             block = value if isinstance(value, list) else []
             for i, stmt in enumerate(block):
-                if isinstance(stmt, ast.If) and _leaves(stmt.body, aliases):
+                if isinstance(stmt, ast.If) and leaves(stmt.body, aliases):
                     yield stmt.test, block[i + 1 :]
 
 
@@ -258,17 +249,14 @@ def _result_dir() -> Path:
 
 @functools.lru_cache(maxsize=4)
 def _result_dir_of(home: str) -> Path:
-    path = Path(home) / ".cache" / "py_ci_shared" / "vermin"
-    path.mkdir(parents=True, exist_ok=True)
-    if os.name == "posix":
-        os.chmod(path, 0o700)
-    return path
+    directory = user_cache_dir("py_ci_shared", "vermin", home=Path(home))
+    drop_old_entries(directory)
+    return directory
 
 
 def _load_result(key: str) -> Optional[list[str]]:
     try:
-        with open(_result_dir() / f"{key}.json", encoding="utf-8") as handle:
-            lines = json.load(handle)
+        lines = read_cache_json(_result_dir() / f"{key}.json")
     except (OSError, ValueError):  # swallow-ok: an unreadable entry is a miss; the file is analysed again  # best-effort: a miss only costs a re-analysis
         return None
     return lines if isinstance(lines, list) and all(isinstance(line, str) for line in lines) else None
@@ -278,11 +266,7 @@ def _store_result(key: str, lines: list[str]) -> None:
     """Keep each line without its path: the key is the file's bytes, so another file with the same bytes must get its own path."""
     tails = [":".join(line.rsplit(":", 5)[1:]) for line in lines]
     try:
-        target = _result_dir() / f"{key}.json"
-        staged = target.with_suffix(".tmp")
-        with open(staged, "w", encoding="utf-8") as handle:
-            json.dump(tails, handle)
-        replace_file(staged, target)
+        write_cache_json(_result_dir() / f"{key}.json", tails)
     except OSError as exc:
         logger.warning("vermin result cache not written (%s); the next run analyses these files again", exc)
 

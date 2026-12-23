@@ -25,6 +25,7 @@ _CLOCKS = frozenset(
     }
 )
 EXEMPT = {
+    "_core/cache_files.py": "ages of cache files, which only decide whether one is kept",
     "_core/inputs.py": "the door itself",
     "_core/source.py": "compares a file's age with the clock to decide whether its stat can be trusted; no verdict depends on the date",
     "_repo_symbol_scan.py": "as _core/source.py",

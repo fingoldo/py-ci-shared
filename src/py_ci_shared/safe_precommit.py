@@ -61,6 +61,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import NamedTuple
 
+from ._core.baseline import replace_file
 from ._core.console import write_text
 from .host_gate_lock import _probe_pid, _process_create_time
 
@@ -215,7 +216,7 @@ class _Stash:
         try:
             self.folder.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(self.patch.path, unfinished)
-            os.replace(unfinished, copy)
+            replace_file(unfinished, copy)
         except OSError as exc:
             logger.warning("no copy of the unstaged changes besides %s: %s", self.patch.path, exc)
             return None
