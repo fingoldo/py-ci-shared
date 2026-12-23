@@ -147,6 +147,15 @@ def test_an_unparsable_lock_fails_by_name_unless_allowed(tmp_path):
     assert _find(root, allow_unparsed=True) == []
 
 
+def test_each_broken_file_is_named_by_its_own_path(tmp_path):
+    with pytest.raises(UnparsedFilesError) as broken:
+        _find(_repo(tmp_path, pyproject="[project\n"))
+    assert "pyproject.toml: " in str(broken.value) and "uv.lock: " not in str(broken.value)
+    with pytest.raises(UnparsedFilesError, match=r"2 file\(s\)") as both:
+        _find(_repo(tmp_path, pyproject="[project\n", lock="not = = toml [\n"))
+    assert "pyproject.toml: " in str(both.value) and "uv.lock: " in str(both.value)
+
+
 def test_no_lock_file_fails_the_floor(tmp_path):
     with pytest.raises(EmptyScanError):
         _find(tmp_path, min_files=1)
