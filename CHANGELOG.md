@@ -29,6 +29,7 @@ v1.23.27 was tagged but never published (its Release run failed on lint and type
 - **Behaviour change**: a word in a comment or a docstring is no evidence that the code is right; `# ties are not averaged` switched `ordinal_rank_scatter` off for the whole function. The same held for `oof_buffer_zero_init`, `clock_day_boundary`, `git_child_env`, `ml_api_contracts`, `predictable_tmp_path`, `unpruned_tree_walk`, `cuda_tree_reduction_block`, `find_unguarded_numeric_gates` and the partial-fix scanners of the code audit. What to do: fix the named place, or mark it with the gate's own comment.
 - A gate no longer skips a file in which the word it looks for is written in escapes (`"\x2ftmp"`) or in letters that Python reads as plain ones. Nothing to do.
 - **Behaviour change**: `thread_lifecycle` also judges `threading.Timer`, classes of the module that derive from `Thread`, and a thread bound to a name of the module. Threads that are kept in a list or a dict and joined in a loop, threads assigned with a type annotation and threads of a `with` statement are no longer reported. What to do: join or cancel the named thread, make it a daemon, or mark it `# thread-ok: <reason>`.
+- **Behaviour change**: `unpruned_tree_walk` follows the repository root through `Path(root)`, `root.resolve()` and a name assigned once, and knows a root that a numpy-style docstring describes. A `glob` that cannot reach the worktrees (`root.glob("*.toml")`) and a walk that leaves out `.claude` are no longer reported. What to do: prune the named walk with `iter_files_pruned`.
 
 ## 1.23.27
 

@@ -105,3 +105,65 @@ def test_a_test_module_is_not_scanned_by_default(tmp_path):
 def test_an_empty_tree_fails_the_floor(tmp_path):
     with pytest.raises(EmptyScanError):
         assert_unpruned_tree_walk(tmp_path, use_git=False)
+
+
+def _function(*body: str, doc: str = "repo_root: the repo root.", head: str = "def scan(repo_root):", imports: str = "import os, glob; from pathlib import Path") -> list:
+    return [imports, "", head, f'    """{doc}"""', *(f"    {line}" for line in body)]
+
+
+ENTERS = {
+    "a name for the root": ["base = repo_root", 'return list(base.rglob("*.py"))'],
+    "a converted name": ["base = Path(repo_root).resolve()", 'return list(base.rglob("*.py"))'],
+    "a conversion in place": ['return list(Path(os.fspath(repo_root)).absolute().rglob("*.py"))'],
+    "a recursive glob": ['return list(repo_root.glob("**/*.py"))'],
+    "a recursive glob by keyword": ['return list(repo_root.glob(pattern="**/*.py"))'],
+    "Path.walk": ["return list(repo_root.walk())"],
+    "os.walk by keyword": ["return list(os.walk(top=repo_root))"],
+    "the word in a comment": ["# worktrees are not relevant here", 'return list(repo_root.rglob("*.py"))'],
+}
+STAYS_OUT = {
+    "a flat glob": ['return list(repo_root.glob("*.toml"))'],
+    "a glob below one directory": ['return list(repo_root.glob("src/**/*.py"))'],
+    "a walk of a subdirectory": ['return list((repo_root / "src").rglob("*.py"))'],
+    "a filter on .claude": ['return [p for p in repo_root.rglob("*.py") if ".claude" not in p.parts]'],
+    "a helper that knows worktrees": ['return [p for p in repo_root.rglob("*.py") if not in_worktrees(p)]'],
+    "a name bound twice": ["base = repo_root", 'base = base / "src"', 'return list(base.rglob("*.py"))'],
+}
+
+
+@pytest.mark.parametrize("body", ENTERS.values(), ids=ENTERS)
+def test_every_spelling_of_a_whole_tree_walk_is_reported(tmp_path, body):
+    assert [f.line for f in _find(tmp_path, _function(*body))] == [4 + len(body)]
+
+
+@pytest.mark.parametrize("body", STAYS_OUT.values(), ids=STAYS_OUT)
+def test_a_walk_that_cannot_enter_the_worktrees_is_clean(tmp_path, body):
+    assert _find(tmp_path, _function(*body)) == []
+
+
+def test_a_docstring_that_mentions_worktrees_prunes_nothing(tmp_path):
+    assert len(_find(tmp_path, _function('return list(repo_root.rglob("*.py"))', doc="repo_root is the repo root. Ignores worktrees."))) == 1
+
+
+@pytest.mark.parametrize(
+    "doc",
+    [
+        "Files.\n\n    Parameters\n    ----------\n    repo_root : Path\n        The repository root.\n    ",
+        "Files.\n\n    Args:\n        repo_root (Path): where to start,\n            normally the project root.\n    ",
+        "Files.\n\n    :param repo_root: the repo root\n    ",
+    ],
+    ids=["numpy", "google", "sphinx"],
+)
+def test_the_root_is_known_from_any_docstring_style(tmp_path, doc):
+    assert len(_find(tmp_path, _function('return list(repo_root.rglob("*.py"))', doc=doc))) == 1
+
+
+def test_the_description_of_another_parameter_does_not_make_a_root(tmp_path):
+    doc = "Files.\n\n    Args:\n        directory: where to look\n        repo_root: the repo root\n    "
+    lines = _function('return list(directory.rglob("*.py"))', doc=doc, head="def scan(directory, repo_root):")
+    assert _find(tmp_path, lines) == []
+
+
+def test_a_positional_only_root_and_a_renamed_path_are_seen(tmp_path):
+    lines = _function('return list(P(repo_root).rglob("*.py"))', head="def scan(repo_root, /):", imports="from pathlib import Path as P")
+    assert len(_find(tmp_path, lines)) == 1
