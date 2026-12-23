@@ -394,6 +394,18 @@ class TestEnclosingSemantics:
         files, read = _reader({"lib/a.dart": src})
         assert scan_tappable_semantics(files, read) == {}
 
+    def test_a_projects_own_semantics_widget_announces_the_role(self):
+        tap = "MinTapTargetBox(child: GestureDetector(onTap: x, child: c))"
+        for around in ("ControlSemantics(button: true, child: {})", "ControlSemantics.replacing(selected: on, onTap: x, label: l, child: {})"):
+            files, read = _reader({"lib/a.dart": around.format(tap)})
+            assert scan_tappable_semantics(files, read) == {}, around
+
+    def test_a_semantics_widget_that_takes_no_role_does_not(self):
+        for name in ("MergeSemantics", "ExcludeSemantics", "BlockSemantics", "ControlSemantics"):
+            files, read = _reader({"lib/a.dart": f"{name}(child: MinTapTargetBox(child: GestureDetector(onTap: x, child: c)))"})
+            problems = scan_tappable_semantics(files, read)
+            assert sum(1 for v in problems.values() if "announced role" in v) == 1, name
+
     def test_gesture_detector_under_a_distant_enclosing_button_semantics_passes(self):
         src = (
             "Semantics(button: true, child: Padding("
