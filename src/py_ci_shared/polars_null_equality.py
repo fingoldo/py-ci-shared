@@ -41,6 +41,7 @@ from typing import Any, Optional, Union
 from ._core import Finding, ImportAliases, ParsedFile, ScanResult, child_nodes
 from ._core.node_index import walk as _fast_walk
 from ._core.markers import has_marker, own_lines
+from ._core.shared_helpers import name_bindings
 from ._gate_report import enclosing_functions, report, scan_tree, skip_set
 
 __all__ = [
@@ -172,9 +173,8 @@ def _single_assignments(tree: ast.Module) -> dict[int, dict[str, ast.expr]]:
         if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         seen: dict[str, list[ast.expr]] = {}
-        for n in _fast_walk(func):
-            if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
-                seen.setdefault(n.targets[0].id, []).append(n.value)
+        for name, value in name_bindings(func):
+            seen.setdefault(name, []).append(value)
         out[id(func)] = {k: v[0] for k, v in seen.items() if len(v) == 1}
     return out
 

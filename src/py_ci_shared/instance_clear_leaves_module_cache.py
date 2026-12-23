@@ -28,6 +28,7 @@ from typing import Optional, Union
 
 from ._core import Baseline, Finding, scan_python, walk
 from ._core.markers import has_marker, own_lines
+from ._core.shared_helpers import assigned_names
 
 __all__ = [
     "MARKER",
@@ -57,16 +58,8 @@ def _is_container(value: ast.AST) -> bool:
 
 
 def _module_caches(tree: ast.Module) -> "set[str]":
-    out: "set[str]" = set()
-    for node in tree.body:
-        targets, value = [], None
-        if isinstance(node, ast.Assign):
-            targets, value = node.targets, node.value
-        elif isinstance(node, ast.AnnAssign) and node.value is not None:
-            targets, value = [node.target], node.value
-        if value is not None and _is_container(value):
-            out |= {t.id for t in targets if isinstance(t, ast.Name) and set(t.id.lower().strip("_").split("_")) & _CACHE_TOKENS}
-    return out
+    pairs = [pair for node in tree.body for pair in assigned_names(node)]
+    return {name for name, value in pairs if _is_container(value) and set(name.lower().strip("_").split("_")) & _CACHE_TOKENS}
 
 
 def _verb_rule(name: str) -> Optional[str]:

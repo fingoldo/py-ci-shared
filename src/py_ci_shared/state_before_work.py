@@ -33,8 +33,9 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, child_nodes, scan_python, walk
+from ._core import Baseline, Finding, ImportAliases, child_nodes, scan_python, walk
 from ._core.markers import has_marker, own_lines
+from ._core.shared_helpers import assigned
 from ._core.shared_helpers import final_name as _final
 
 __all__ = ["RULE", "assert_state_before_work", "find_state_before_work"]
@@ -56,8 +57,8 @@ def _target_name(node: ast.AST) -> Optional[str]:
     return None
 
 
-def _is_clock_value(value: ast.AST) -> bool:
-    return any(isinstance(n, ast.Call) and _final(n.func) in _CLOCKS for n in walk(value))
+def _is_clock_value(value: ast.AST, aliases: ImportAliases) -> bool:
+    return any(isinstance(n, ast.Call) and aliases.called(n) in _CLOCKS for n in walk(value))
 
 
 def _calls(stmt: ast.stmt) -> list:
@@ -102,10 +103,11 @@ def _statement_lists(tree: ast.Module) -> Iterable:
             stack.extend(c for c in child_nodes(node) if isinstance(c, ast.stmt) and not isinstance(c, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)))
 
 
-def _classify(cur: ast.stmt, stamp: "re.Pattern[str]", counter: "re.Pattern[str]") -> tuple:
-    if isinstance(cur, ast.Assign) and len(cur.targets) == 1 and _is_clock_value(cur.value):
-        name = _target_name(cur.targets[0])
-        return ("stamp", name) if name and stamp.search(name) else (None, None)
+def _classify(cur: ast.stmt, stamp: "re.Pattern[str]", counter: "re.Pattern[str]", aliases: ImportAliases) -> tuple:
+    for target, value in assigned(cur):
+        name = _target_name(target)
+        if name and stamp.search(name) and _is_clock_value(value, aliases):
+            return "stamp", name
     if isinstance(cur, ast.AugAssign) and isinstance(cur.op, ast.Add):
         name = _target_name(cur.target)
         return ("counter", name) if name and counter.search(name) else (None, None)
@@ -115,16 +117,17 @@ def _classify(cur: ast.stmt, stamp: "re.Pattern[str]", counter: "re.Pattern[str]
 def _findings_in(parsed_tree: ast.Module, rel: str, lines: list, stamp: "re.Pattern[str]", counter: "re.Pattern[str]", work: frozenset) -> list:
     out: list = []
     seen: set = set()
+    aliases = ImportAliases.from_tree(parsed_tree)
     for fn, block in _statement_lists(parsed_tree):
         for cur, nxt in zip(block, block[1:]):
             if id(cur) in seen:
                 continue
-            kind, name = _classify(cur, stamp, counter)
+            kind, name = _classify(cur, stamp, counter, aliases)
             if kind is None or name is None:
                 continue
             nxt_calls = _calls(nxt)
             if kind == "stamp":
-                risky = [c for c in nxt_calls if _final(c.func) not in _CLOCKS and _final(c.func) not in _NOISE]
+                risky = [c for c in nxt_calls if aliases.called(c) not in _CLOCKS and aliases.called(c) not in _NOISE]
                 if not risky or _restored(fn, name):
                     continue
                 what = f"{_final(risky[0].func)}(...)"

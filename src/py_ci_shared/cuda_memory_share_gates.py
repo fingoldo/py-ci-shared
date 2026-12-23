@@ -32,6 +32,7 @@ from typing import Any, Optional, Union
 from ._core import Baseline, Finding, refresh_requested, nodes_of, scan_python, walk
 from ._core.markers import has_marker
 from ._core.ast_try import TRY_NODES
+from ._core.shared_helpers import assigned_names
 
 __all__ = ["DEFAULT_NOTE", "REFRESH_FLAG", "MARKER", "RULE", "assert_cuda_memory_share_gates", "find_cuda_memory_share_gates"]
 
@@ -85,10 +86,9 @@ def _statement_spans(tree: ast.Module) -> "dict[int, tuple[int, int]]":
 def _share_constants(tree: ast.Module) -> "dict[str, float]":
     constants: "dict[str, float]" = {}
     for stmt in tree.body:
-        if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, float) and 0.0 < stmt.value.value < 1.0:
-            for target in stmt.targets:
-                if isinstance(target, ast.Name) and _CONST_NAME.search(target.id):
-                    constants[target.id] = stmt.value.value
+        for name, value in assigned_names(stmt):
+            if isinstance(value, ast.Constant) and isinstance(value.value, float) and 0.0 < value.value < 1.0 and _CONST_NAME.search(name):
+                constants[name] = value.value
     return constants
 
 

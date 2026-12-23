@@ -56,6 +56,8 @@ from typing import Any, Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, child_nodes, scan_python
 from ._core.node_index import parent_map
+from ._core.shared_helpers import assigned_names
+from ._core.source import spelled_out
 
 logger = logging.getLogger(__name__)
 
@@ -332,8 +334,9 @@ def _flatten(body: Iterable[ast.stmt]) -> list[ast.stmt]:
 def _lambda_bound(body: Iterable[ast.stmt], name: str) -> Optional[ast.Lambda]:
     found = None
     for node in body:
-        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Lambda) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
-            found = node.value
+        value = dict(assigned_names(node)).get(name)
+        if isinstance(value, ast.Lambda):
+            found = value
     return found
 
 
@@ -412,7 +415,8 @@ def find_stub_signature_parity(
     patchers = frozenset(patcher_names)
     out: list[Finding] = []
     for p in parsed:
-        if "setattr" not in p.source and "patch" not in p.source:
+        text = spelled_out(p.source)
+        if "setattr" not in text and "patch" not in text:
             continue  # a patch site is `<patcher>.setattr(...)` or a `patch` / `patch.object` call: a file spelling neither has none
         out.extend(_findings_in(p.tree, p.rel, index, patchers))
     return sorted(out, key=lambda f: (f.path, f.line))

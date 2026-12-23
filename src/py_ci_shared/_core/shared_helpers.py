@@ -11,10 +11,96 @@ import ast
 import logging
 import re
 import shlex
+from collections import Counter
 from collections.abc import Iterable, Iterator
 from typing import Optional
 
+from .node_index import nodes_of, tree_memo, walk
+
 logger = logging.getLogger(__name__)
+
+#: The nodes that give a target a value: ``x = v``, ``x: T = v`` and ``(x := v)``. An augmented assignment changes a value and is none of them.
+ASSIGNMENTS = (ast.Assign, ast.AnnAssign, ast.NamedExpr)
+
+
+def _unpacked(target: ast.expr, value: ast.expr) -> list[tuple[ast.expr, ast.expr]]:
+    """``a, b = v, w`` as ``(a, v)`` and ``(b, w)``; the pair itself when the two sides do not match element by element."""
+    if not (isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts)):
+        return [(target, value)]
+    if any(isinstance(item, ast.Starred) for item in (*target.elts, *value.elts)):
+        return [(target, value)]
+    return [pair for item, its_value in zip(target.elts, value.elts) for pair in _unpacked(item, its_value)]
+
+
+def assigned(node: ast.AST) -> list[tuple[ast.expr, ast.expr]]:
+    """``(target, value)`` for each target *node* gives a value: two for ``a = b = v`` and for ``a, b = v, w``, one for ``x: T = v`` and
+    ``(x := v)``, none for ``x: T`` and for a node that is no assignment. ``a, b = f()`` is one pair with the tuple as its target.
+
+    A rule that asks for ``ast.Assign`` alone goes blind, or reports correct code, as soon as somebody annotates the variable."""
+    if isinstance(node, ast.Assign):
+        return [pair for target in node.targets for pair in _unpacked(target, node.value)]
+    if isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
+        return [(node.target, node.value)]
+    return []
+
+
+def _opened(target: ast.expr) -> list[ast.expr]:
+    """*target* itself, or what a tuple, a list or a star in it holds."""
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return [part for item in target.elts for part in _opened(item)]
+    return _opened(target.value) if isinstance(target, ast.Starred) else [target]
+
+
+def stored_targets(node: ast.AST) -> list[ast.expr]:
+    """Every name, attribute and subscript that *node* writes, ``+=`` and unpacking included: ``a`` and ``d[k]`` for ``a, d[k] = f()``; none for ``x: T``.
+
+    For a rule that asks WHERE something is written; :func:`assigned` pairs each target with its value."""
+    targets = [node.target] if isinstance(node, ast.AugAssign) else [target for target, _ in assigned(node)]
+    return [part for target in targets for part in _opened(target)]
+
+
+def assigned_names(node: ast.AST) -> list[tuple[str, ast.expr]]:
+    """The ``(name, value)`` pairs among :func:`assigned`; an attribute, a subscript and an unpacked tuple are left out."""
+    return [(target.id, value) for target, value in assigned(node) if isinstance(target, ast.Name)]
+
+
+def exported_by(node: ast.AST) -> Optional[ast.expr]:
+    """What *node* assigns or adds to ``__all__`` (``__all__ = [...]``, ``__all__: list[str] = [...]``, ``__all__ += [...]``), else ``None``."""
+    if isinstance(node, ast.AugAssign):
+        return node.value if isinstance(node.target, ast.Name) and node.target.id == "__all__" else None
+    return dict(assigned_names(node)).get("__all__")
+
+
+def name_bindings(tree: ast.AST) -> Iterator[tuple[str, ast.expr]]:
+    """``(name, value)`` of every assignment to a plain name anywhere in *tree*, in walk order."""
+    for node in walk(tree):
+        if isinstance(node, ASSIGNMENTS):
+            yield from assigned_names(node)
+
+
+def argument(call: ast.Call, position: int, *names: str) -> Optional[ast.expr]:
+    """What *call* passes at *position* or by keyword under one of *names*: ``os.replace(tmp, path)`` and ``os.replace(src=tmp, dst=path)`` are the same call.
+    ``None`` when it passes neither."""
+    if len(call.args) > position:
+        return call.args[position]
+    return next((keyword.value for keyword in call.keywords if keyword.arg in names), None)
+
+
+def _constants_bound_once(tree: ast.AST) -> dict[str, ast.Constant]:
+    """The names *tree* binds in exactly one place, by assigning a constant."""
+    bound = Counter(node.id for node in nodes_of(tree, ast.Name) if not isinstance(node.ctx, ast.Load))
+    bound.update(node.arg for node in nodes_of(tree, ast.arg))
+    bound.update(node.name for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler) if node.name)
+    bound.update(alias.asname or alias.name for alias in nodes_of(tree, ast.alias))
+    return {name: value for name, value in name_bindings(tree) if bound[name] == 1 and isinstance(value, ast.Constant)}
+
+
+def constant_of(node: Optional[ast.AST], tree: ast.AST) -> Optional[ast.Constant]:
+    """The constant *node* is, or the one it names when *tree* binds that name in one place only (``daemon = True`` above ``Thread(daemon=daemon)``),
+    else ``None``."""
+    if isinstance(node, ast.Name):
+        return tree_memo(tree, "shared_helpers.constants_bound_once", lambda: _constants_bound_once(tree)).get(node.id)
+    return node if isinstance(node, ast.Constant) else None
 
 
 def final_name(func: ast.AST) -> Optional[str]:

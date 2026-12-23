@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from .._core.shared_helpers import assigned_names
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _own_nodes, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["scan_readonly_to_numpy_mutation"]
@@ -49,10 +50,7 @@ def _risky_to_numpy_names(func_node: ast.AST) -> set[str]:
     """Names assigned directly from an uncopied ``.to_numpy()`` call within this function's own scope."""
     risky_names: set[str] = set()
     for node in _own_nodes(func_node):
-        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call) and _is_to_numpy_call_without_copy(node.value):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    risky_names.add(target.id)
+        risky_names.update(name for name, value in assigned_names(node) if isinstance(value, ast.Call) and _is_to_numpy_call_without_copy(value))
     return risky_names
 
 

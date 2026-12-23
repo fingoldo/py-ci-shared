@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 from .._core.ast_try import TRY_NODES
+from .._core.shared_helpers import ASSIGNMENTS, assigned_names, name_bindings
 from pathlib import Path
 
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
@@ -30,14 +31,12 @@ def _parameter_set_names(fn: ast.AST) -> set[str]:
     """Local names bound to a signature's parameter names inside *fn*."""
     out: set[str] = set()
     for node in walk_nodes(fn):
-        if isinstance(node, ast.Assign) and _signature_parameter_names(node.value):
-            out |= {t.id for t in node.targets if isinstance(t, ast.Name)}
+        if isinstance(node, ASSIGNMENTS):
+            out |= {name for name, value in assigned_names(node) if _signature_parameter_names(value)}
         elif isinstance(node, TRY_NODES):
             # `try: params = set(signature(x).parameters)  except (ValueError, TypeError): params = set()`
             for handler in node.handlers:
-                for sub in walk_nodes(handler):
-                    if isinstance(sub, ast.Assign):
-                        out |= {t.id for t in sub.targets if isinstance(t, ast.Name) and t.id in out}
+                out |= {name for name, _ in name_bindings(handler) if name in out}
     return out
 
 
@@ -62,7 +61,7 @@ def _passes_the_value_on(body: list[ast.stmt], name: str) -> bool:
             return True
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("update", "setdefault", "append"):
             return True
-        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
+        if any(bound == name for bound, _ in assigned_names(node)):
             return True
     return False
 

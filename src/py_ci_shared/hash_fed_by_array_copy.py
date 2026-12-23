@@ -42,6 +42,7 @@ from typing import Optional
 
 from ._core.scan import scan_roots_excluding
 from ._core import ImportAliases, nodes_of, ScanResult, unparsed_listing
+from ._core.shared_helpers import name_bindings
 
 logger = logging.getLogger(__name__)
 
@@ -129,12 +130,10 @@ def _copy_names(tree: ast.Module) -> frozenset[str]:
     """Names assigned exactly once, to ``<array>.tobytes()`` (``b = a.tobytes(); sha256(b)`` is the same copy in two steps)."""
     counts: dict[str, int] = {}
     copies: set[str] = set()
-    for node in nodes_of(tree, ast.Assign):
-        for target in node.targets:
-            if isinstance(target, ast.Name):
-                counts[target.id] = counts.get(target.id, 0) + 1
-                if _is_tobytes_call(node.value):
-                    copies.add(target.id)
+    for name, value in name_bindings(tree):
+        counts[name] = counts.get(name, 0) + 1
+        if _is_tobytes_call(value):
+            copies.add(name)
     return frozenset(n for n in copies if counts[n] == 1)
 
 

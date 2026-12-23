@@ -36,6 +36,7 @@ from ._core import Baseline, Finding, ImportAliases, child_nodes, nodes_of, scan
 from ._core.markers import has_marker, own_lines
 from ._core.scopes import SCOPE_TYPES, iter_scopes
 from ._core.shared_helpers import is_test_path as _is_test_path
+from ._core.source import spelled_out
 
 __all__ = ["RULE", "assert_no_systemexit_in_library", "find_systemexit_in_library"]
 
@@ -179,7 +180,7 @@ def find_systemexit_in_library(
     out: list[Finding] = []
     for parsed in parsed_files:
         # Every exit spells exit, quit, abort or SystemExit, under whatever alias it was imported: a file without them has none.
-        if (not include_tests and _is_test_path(parsed.rel)) or not _EXIT_WORDS.search(parsed.source):
+        if (not include_tests and _is_test_path(parsed.rel)) or not _EXIT_WORDS.search(spelled_out(parsed.source)):
             continue
         guarded = _has_main_guard(parsed.tree)
         aliases = ImportAliases.from_tree(parsed.tree, scoped=True)

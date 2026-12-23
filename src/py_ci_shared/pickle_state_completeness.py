@@ -39,6 +39,7 @@ from typing import Any, Callable, Optional, Union
 from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ScanResult, scan_python
 from ._core.node_index import walk as _fast_walk
 from ._core.markers import has_marker
+from ._core.shared_helpers import assigned, assigned_names
 from ._gate_run import enforce_findings
 
 __all__ = [
@@ -174,15 +175,10 @@ def assert_pickle_round_trips(
 def _self_attr_targets(node: ast.AST) -> Iterable[tuple[str, ast.expr, int]]:
     """``(name, value, line)`` for each ``self.<name> = value`` (plain, annotated or augmented) under *node*."""
     for n in _fast_walk(node):
-        if isinstance(n, ast.Assign):
-            targets, value = n.targets, n.value
-        elif isinstance(n, (ast.AnnAssign, ast.AugAssign)) and n.value is not None:
-            targets, value = [n.target], n.value
-        else:
-            continue
-        for t in targets:
+        pairs = [(n.target, n.value)] if isinstance(n, ast.AugAssign) else assigned(n)
+        for t, value in pairs:
             if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self":
-                yield t.attr, value, n.lineno
+                yield t.attr, value, getattr(n, "lineno", 0)
 
 
 def _is_copy_form(getstate: ast.FunctionDef) -> bool:
@@ -200,15 +196,13 @@ def _string_collections(body: Iterable[ast.stmt]) -> dict[str, set[str]]:
     """``NAME = ("a", "b")`` (tuple/list/set/frozenset of strings, or a ``+``/``|`` of such names) at one scope level."""
     out: dict[str, set[str]] = {}
     for stmt in body:
-        target = stmt.targets[0] if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 else getattr(stmt, "target", None)
-        value = getattr(stmt, "value", None)
-        if isinstance(target, ast.Name) and value is not None and not isinstance(stmt, ast.AugAssign):
+        for name, value in assigned_names(stmt):
             strings = {n.value for n in _fast_walk(value) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
             for ref in _fast_walk(value):
                 if isinstance(ref, ast.Name) and ref.id in out:
                     strings |= out[ref.id]
             if strings:
-                out[target.id] = strings
+                out[name] = strings
     return out
 
 

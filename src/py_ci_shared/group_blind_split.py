@@ -31,9 +31,8 @@ from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, child_nodes, scan_python
+from ._core import Baseline, Finding, ImportAliases, child_nodes, scan_python
 from ._core import walk as shared_walk
-from ._core.call_names import call_name_or_none as _call_name
 from ._core.markers import has_marker, own_lines
 
 __all__ = ["DEFAULT_GROUP_PARAMS", "DEFAULT_SPLITTERS", "RULE", "SUPPRESSION", "assert_group_blind_split", "find_group_blind_split"]
@@ -79,13 +78,14 @@ def _findings_in(
 ) -> list[Finding]:
     out: list[Finding] = []
     seen: set[int] = set()
+    aliases = ImportAliases.from_tree(tree)
     for func in (n for n in shared_walk(tree) if isinstance(n, _FUNCTIONS)):
         mine = [p for p in _params(func) if p in group_params]
         if not mine or f"{rel}::{func.name}" in allowed:
             continue
         parents = {id(c): p for p in shared_walk(func) for c in child_nodes(p)}
         for call in (n for n in shared_walk(func) if isinstance(n, ast.Call)):
-            name = _call_name(call)
+            name = aliases.called(call)
             if name not in splitters or call.lineno in seen:
                 continue
             if any(kw.arg == "groups" for kw in call.keywords) or _mentions(call, mine):

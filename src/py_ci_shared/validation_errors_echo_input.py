@@ -199,25 +199,25 @@ def _helper_seeds(fn: _FuncDef, args: tuple[set[int], set[str]]) -> set[str]:
 # --- shape 2: the RequestValidationError handler ---------------------------------------------------------------------
 
 
-def _is_rve(node: ast.AST) -> bool:
-    return _final_name(node) == "RequestValidationError"
+def _is_rve(node: ast.AST, aliases: ImportAliases) -> bool:
+    return aliases.called(node) == "RequestValidationError"
 
 
-def _handlers(tree: ast.Module) -> set[str]:
+def _handlers(tree: ast.Module, aliases: ImportAliases) -> set[str]:
     """Names of functions registered for RequestValidationError in this file."""
     out: set[str] = set()
     for node in shared_walk(tree):
-        if isinstance(node, ast.Call) and _final_name(node.func) == "add_exception_handler" and len(node.args) >= 2 and _is_rve(node.args[0]):
+        if isinstance(node, ast.Call) and _final_name(node.func) == "add_exception_handler" and len(node.args) >= 2 and _is_rve(node.args[0], aliases):
             name = _final_name(node.args[1])
             if name:
                 out.add(name)
     return out
 
 
-def _registered(fn: _FuncDef, added: set[str]) -> bool:
+def _registered(fn: _FuncDef, added: set[str], aliases: ImportAliases) -> bool:
     if fn.name in added:
         return True
-    return any(isinstance(d, ast.Call) and _final_name(d.func) == "exception_handler" and d.args and _is_rve(d.args[0]) for d in fn.decorator_list)
+    return any(isinstance(d, ast.Call) and _final_name(d.func) == "exception_handler" and d.args and _is_rve(d.args[0], aliases) for d in fn.decorator_list)
 
 
 def _is_input(node: ast.AST) -> bool:
@@ -325,11 +325,11 @@ def _seed_helpers(per_file: _PerFile, helpers: _HelperArgs) -> _Seeded:
     return seeded
 
 
-def _settings_methods(tree: ast.Module) -> set[int]:
+def _settings_methods(tree: ast.Module, aliases: ImportAliases) -> set[int]:
     """ids of the methods of a BaseSettings class (or a class named *Settings): read from the environment at startup, not per request."""
     out: set[int] = set()
     for node in shared_walk(tree):
-        if isinstance(node, ast.ClassDef) and any(_final_name(b) == "BaseSettings" or (_final_name(b) or "").endswith("Settings") for b in node.bases):
+        if isinstance(node, ast.ClassDef) and any((aliases.called(b) or "").endswith("Settings") for b in node.bases):
             out.update(id(m) for m in node.body if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)))
     return out
 
@@ -339,10 +339,10 @@ def _collect(files: list[ParsedFile]) -> list[Finding]:
     per_file: _PerFile = [(p, ImportAliases.from_tree(p.tree), list(qualified_functions(p.tree, locals_marker=False))) for p in files]
     helpers: _HelperArgs = {}
     for parsed, aliases, functions in per_file:
-        added = _handlers(parsed.tree)
-        settings = _settings_methods(parsed.tree)
+        added = _handlers(parsed.tree, aliases)
+        settings = _settings_methods(parsed.tree, aliases)
         for where, fn in functions:
-            problem = _handler_problem(fn) if _registered(fn, added) else None
+            problem = _handler_problem(fn) if _registered(fn, added, aliases) else None
             if problem is not None:
                 out.append(_finding(parsed.rel, fn.lineno, where, SHAPE_HANDLER, f"RequestValidationError handler {problem}"))
             value = None if id(fn) in settings else _validator_value(fn, aliases)

@@ -6,6 +6,7 @@ import ast
 import re
 from pathlib import Path
 
+from .._core.shared_helpers import assigned_names
 from ._base import (
     walk_tree,
     Finding,
@@ -141,8 +142,7 @@ def _row_names_of_query(func: ast.AST, cursor_names: set[str]) -> set[str]:
     # unrelated `lo, hi = compute()` was reported as "this query fetches `name`".
     row_names: set[str] = set()
     for node in walk_nodes(func):
-        if isinstance(node, ast.Assign) and node.targets and isinstance(node.targets[0], ast.Name) and _from_cursor(node.value, cursor_names):
-            row_names.add(node.targets[0].id)
+        row_names.update(name for name, value in assigned_names(node) if _from_cursor(value, cursor_names))
     return row_names
 
 

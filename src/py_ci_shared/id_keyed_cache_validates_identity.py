@@ -52,7 +52,8 @@ from ._core import Baseline, Finding, ImportAliases, child_nodes, scan_python
 from ._core.node_index import walk as _fast_walk
 from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import module_statements as _module_statements
-from ._core.source import text_lines
+from ._core.source import spelled_out, text_lines
+from ._core.shared_helpers import assigned_names, stored_targets
 
 __all__ = ["RULE", "MARKER", "assert_id_keyed_cache_validates_identity", "find_id_keyed_cache_validates_identity"]
 
@@ -77,16 +78,9 @@ def _module_caches(tree: ast.Module, aliases: ImportAliases) -> dict[str, tuple[
     """Each dict-like module-level name with the lines of its definition."""
     out: dict[str, tuple[int, int]] = {}
     for node in _module_statements(tree.body):
-        if isinstance(node, ast.Assign):
-            targets, value = node.targets, node.value
-        elif isinstance(node, ast.AnnAssign) and node.value is not None:
-            targets, value = [node.target], node.value
-        else:
-            continue
-        if _is_dict_value(value, aliases):
-            for target in targets:
-                if isinstance(target, ast.Name):
-                    out.setdefault(target.id, own_lines(node))
+        for name, value in assigned_names(node):
+            if _is_dict_value(value, aliases):
+                out.setdefault(name, own_lines(node))
     return out
 
 
@@ -132,13 +126,17 @@ def _id_helpers(tree: ast.Module) -> set[str]:
     return out
 
 
+def _names_stored(node: ast.AST) -> list[str]:
+    """The plain names among the targets of an assignment, unpacked ones too (``+=`` rebinds nothing new)."""
+    return [t.id for t in stored_targets(node) if isinstance(t, ast.Name)] if not isinstance(node, ast.AugAssign) else []
+
+
 def _module_names(tree: ast.Module) -> set[str]:
     """Names bound at module scope by assignment, def, class or import: objects that live as long as the process."""
     names: set[str] = set()
     for node in _module_statements(tree.body):
-        if isinstance(node, ast.Assign):
-            names.update(t.id for t in node.targets if isinstance(t, ast.Name))
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+        names.update(_names_stored(node))
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
             names.add(node.target.id)
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             names.add(node.name)
@@ -154,9 +152,8 @@ def _local_names(scope: ast.AST) -> set[str]:
     args = scope.args
     bound = {a.arg for a in [*args.posonlyargs, *args.args, *args.kwonlyargs, *(a for a in (args.vararg, args.kwarg) if a is not None)]}
     for node in own_nodes(child_nodes(scope), (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-        if isinstance(node, ast.Assign):
-            bound.update(t.id for t in node.targets if isinstance(t, ast.Name))
-        elif isinstance(node, (ast.For, ast.comprehension)) and isinstance(node.target, ast.Name):
+        bound.update(_names_stored(node))
+        if isinstance(node, (ast.For, ast.comprehension)) and isinstance(node.target, ast.Name):
             bound.add(node.target.id)
     return bound
 
@@ -164,20 +161,14 @@ def _local_names(scope: ast.AST) -> set[str]:
 def _id_names(scope: ast.AST, id_helpers: set[str], fixed: frozenset[str]) -> set[str]:
     """Local names bound from an expression containing ``id(...)`` (``key = (id(a), b)``), to a fixed point."""
     names: set[str] = set()
-    assigns = [
-        n
-        for n in own_nodes(child_nodes(scope), (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda))
-        if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)
-    ]
+    own = own_nodes(child_nodes(scope), (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda))
+    pairs = [pair for node in own for pair in assigned_names(node)]
     changed = True
     while changed:
         changed = False
-        for node in assigns:
-            target = node.targets[0]
-            if not isinstance(target, ast.Name):
-                raise TypeError("only simple-name assignments are collected here")
-            if target.id not in names and _has_id_call(node.value, id_helpers, names, fixed):
-                names.add(target.id)
+        for name, value in pairs:
+            if name not in names and _has_id_call(value, id_helpers, names, fixed):
+                names.add(name)
                 changed = True
     return names
 
@@ -218,13 +209,8 @@ def _shadowed(scope: ast.AST, caches: Iterable[str]) -> set[str]:
     }
     args = scope.args
     bound = {a.arg for a in [*args.posonlyargs, *args.args, *args.kwonlyargs]}
-    bound |= {
-        t.id
-        for node in own_nodes(child_nodes(scope), (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda))
-        if isinstance(node, ast.Assign)
-        for t in node.targets
-        if isinstance(t, ast.Name)
-    }
+    own = own_nodes(child_nodes(scope), (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda))
+    bound |= {name for node in own for name in _names_stored(node)}
     return (bound & set(caches)) - declared
 
 
@@ -291,7 +277,7 @@ def find_id_keyed_cache_validates_identity(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: list[Finding] = []
     for parsed in scan:
-        if "id" not in parsed.source or _ID_CALL.search(parsed.source) is None:
+        if _ID_CALL.search(spelled_out(parsed.source)) is None:
             continue  # every key the gate judges holds a call of the builtin id
         out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.source))
     return sorted(out, key=lambda f: (f.path, f.line))

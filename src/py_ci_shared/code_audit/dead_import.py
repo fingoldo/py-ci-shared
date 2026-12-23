@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 from collections.abc import Iterable
 
+from .._core.shared_helpers import exported_by
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_possibly_dead_import"]
@@ -149,9 +150,10 @@ def _string_spelled_references(tree: ast.Module) -> set[str]:
     string literal (a dict key, a log message, a label) is NOT a reference to an import of the same name."""
     names: set[str] = set()
     for node in tree.body:
-        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets):
+        exports = exported_by(node)
+        if exports is not None:
             # Any expression, not just a literal: ``__all__ = sorted({"a", "b"})`` names the same re-exports.
-            for elt in walk_nodes(node.value):
+            for elt in walk_nodes(exports):
                 if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
                     names.add(elt.value)
     for call in walk_tree(tree):

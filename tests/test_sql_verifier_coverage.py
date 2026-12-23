@@ -120,3 +120,22 @@ def test_an_empty_exclusion_reason_stays_empty_and_is_not_replaced_by_its_source
     verifier = tmp_path / "verify.py"
     verifier.write_text('STATEMENTS = []\nEXCLUDED = {"m.Q": ""}\n', encoding="utf-8")
     assert verifier_lists(verifier) == (set(), {"m.Q": ""})
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'STATEMENTS = [("m", ("Q",))]\nSTATEMENTS += [("m", ("R",))]\nEXCLUDED = {"m.S": "why"}\n',
+        'STATEMENTS, EXCLUDED = [("m", ("Q", "R"))], {"m.S": "why"}\n',
+        'STATEMENTS: list = [("m", ("Q", "R"))]\nEXCLUDED: dict = {"m.S": "why"}\n',
+        'STATEMENTS = LISTED = [("m", ("Q", "R"))]\nIGNORED = EXCLUDED = {"m.S": "why"}\n',
+    ],
+    ids=["added-to", "unpacked", "annotated", "chained"],
+)
+def test_the_lists_are_read_however_they_are_assigned(tmp_path: Path, text: str):
+    assert verifier_lists(_write(tmp_path, "verify.py", text)) == ({"m.Q", "m.R"}, {"m.S": "why"})
+
+
+def test_unpacked_constants_are_statements(tmp_path: Path):
+    _write(tmp_path, "m.py", 'A, B = "SELECT 1", "not a statement"\n(C, D) = ("SELECT 2", "SELECT 3")\n')
+    assert sql_constants(tmp_path, exclude_top_dirs=()) == {"m.A", "m.C", "m.D"}

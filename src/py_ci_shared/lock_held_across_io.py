@@ -37,9 +37,9 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Finding, ImportAliases, ParsedFile, child_nodes, scan_python
-from ._core import walk as shared_walk
 from ._core.node_index import nodes_of, parent_map, tree_memo
 from ._core.markers import has_marker, own_lines
+from ._core.shared_helpers import ASSIGNMENTS, assigned
 
 __all__ = ["RULE", "assert_no_lock_held_across_io", "find_lock_held_across_io", "is_lock_like", "module_lock_names"]
 
@@ -92,9 +92,10 @@ def _module_lock_names(tree: ast.Module) -> frozenset[str]:
     names of guard helpers: a function whose body takes such a lock in a ``with``, so ``with self._guard():`` holds it."""
     names: set[str] = set()
     aliases = ImportAliases.from_tree(tree)
-    for node in nodes_of(tree, ast.Assign):
-        if isinstance(node.value, ast.Call) and _constructor_name(node.value, aliases) in LOCK_CONSTRUCTORS:
-            names.update(_last_segment(t) for t in node.targets if _last_segment(t))
+    for node in nodes_of(tree, *ASSIGNMENTS):
+        for target, value in assigned(node):
+            if isinstance(value, ast.Call) and _constructor_name(value, aliases) in LOCK_CONSTRUCTORS and _last_segment(target):
+                names.add(_last_segment(target))
     # The with-statements under each function (nested ones under every enclosing function), from one climb of the parent table per
     # with-statement instead of a walk of every function's subtree; the functions are still judged in walk order against the growing name set.
     parents = parent_map(tree)
@@ -188,11 +189,10 @@ _REVIEWED_MARKER = "lock-io-ok"
 def _asyncio_bound_names(tree: ast.Module, aliases: ImportAliases) -> frozenset[str]:
     """Names (attributes or variables) bound in the module to an ``asyncio.*`` constructor, e.g. ``self.semaphore = asyncio.Semaphore(4)``."""
     names: set[str] = set()
-    for node in shared_walk(tree):
-        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
-            qualified = aliases.qualified_name(node.value.func) or ""
-            if qualified.split(".", 1)[0] == "asyncio":
-                names.update(_last_segment(t) for t in node.targets if _last_segment(t))
+    for node in nodes_of(tree, *ASSIGNMENTS):
+        for target, value in assigned(node):
+            if isinstance(value, ast.Call) and (aliases.qualified_name(value.func) or "").split(".", 1)[0] == "asyncio" and _last_segment(target):
+                names.add(_last_segment(target))
     return frozenset(names)
 
 

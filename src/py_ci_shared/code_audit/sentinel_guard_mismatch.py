@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from .._core.shared_helpers import ASSIGNMENTS, assigned
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt, walk_nodes
 
 __all__ = ["scan_sentinel_guard_mismatch"]
@@ -100,17 +101,12 @@ def _assigned_from_call(tree: ast.AST) -> dict[str, set[str]]:
     """{callee name: names it was assigned to} -- `pages = fetch_pages()` -> {"fetch_pages": {"pages"}}."""
     out: dict[str, set[str]] = {}
     for node in walk_tree(tree):
-        if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Call):
-            continue
-        callee = node.value.func
-        name = callee.attr if isinstance(callee, ast.Attribute) else getattr(callee, "id", None)
-        if not name:
-            continue
-        for target in node.targets:
-            if isinstance(target, ast.Name):
-                out.setdefault(name, set()).add(target.id)
-            elif isinstance(target, ast.Attribute):
-                out.setdefault(name, set()).add(target.attr)
+        for target, value in assigned(node) if isinstance(node, ASSIGNMENTS) else ():
+            callee = value.func if isinstance(value, ast.Call) else None
+            name = callee.attr if isinstance(callee, ast.Attribute) else getattr(callee, "id", None)
+            bound = getattr(target, "attr", getattr(target, "id", None))
+            if name and bound:
+                out.setdefault(name, set()).add(bound)
     return out
 
 

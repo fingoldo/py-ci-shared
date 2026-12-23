@@ -33,6 +33,7 @@ from typing import Optional, Union
 from ._core.scan import scan_roots_excluding
 from ._core import child_nodes, ImportAliases, qualified_functions, ScanResult, unparsed_listing
 from ._core.node_index import walk as _fast_walk
+from ._core.shared_helpers import assigned
 
 __all__ = [
     "Finding",
@@ -123,11 +124,8 @@ def _own_scope(function: _FunctionNode) -> Iterator[ast.AST]:
 
 
 def _bool_targets(stmt: ast.AST) -> list[ast.Name]:
-    if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, bool):
-        return [t for t in stmt.targets if isinstance(t, ast.Name)]
-    if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, bool) and isinstance(stmt.target, ast.Name):
-        return [stmt.target]
-    return []
+    pairs = assigned(stmt)
+    return [target for target, value in pairs if isinstance(target, ast.Name) and isinstance(value, ast.Constant) and isinstance(value.value, bool)]
 
 
 def _handler_statements(handler: ast.ExceptHandler) -> Iterator[ast.AST]:

@@ -31,6 +31,8 @@ from typing import Any, Optional, TypeVar, Union, overload
 T = TypeVar("T")
 _A = TypeVar("_A", bound=ast.AST)
 _B = TypeVar("_B", bound=ast.AST)
+_C = TypeVar("_C", bound=ast.AST)
+_D = TypeVar("_D", bound=ast.AST)
 
 # tree -> {node type: (walk positions, [nodes])}, the root itself left out (position 0, see nodes_of). The positions are an unsigned 32-bit array: a list of ints costs 36 bytes a node (the int object and its slot), an array 4.
 _INDEX: "weakref.WeakKeyDictionary[ast.AST, dict[type, tuple[Sequence[int], list[ast.AST]]]]" = weakref.WeakKeyDictionary()
@@ -202,6 +204,16 @@ def nodes_of(tree: ast.AST, node_type: "type[_A]", /) -> "list[_A]": ...
 
 @overload
 def nodes_of(tree: ast.AST, node_type: "type[_A]", other_type: "type[_B]", /) -> "list[Union[_A, _B]]": ...
+
+
+@overload
+def nodes_of(tree: ast.AST, node_type: "type[_A]", other_type: "type[_B]", third_type: "type[_C]", /) -> "list[Union[_A, _B, _C]]": ...
+
+
+@overload
+def nodes_of(
+    tree: ast.AST, node_type: "type[_A]", other_type: "type[_B]", third_type: "type[_C]", fourth_type: "type[_D]", /
+) -> "list[Union[_A, _B, _C, _D]]": ...
 
 
 @overload

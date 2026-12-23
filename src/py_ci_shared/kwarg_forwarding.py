@@ -30,6 +30,7 @@ from typing import Union
 
 from ._core import scan_python
 from ._core.node_index import walk as _fast_walk
+from ._core.shared_helpers import assigned, name_bindings
 
 __all__ = ["ForwardingFinding", "find_available_but_not_passed", "find_delegate_state_loss", "find_dropped_variant_params"]
 
@@ -290,16 +291,11 @@ class _Index:
         """``(Cls.m, def)`` for every module-level ``Cls.m = f``."""
         for t in self.trees.values():
             for node in t.body:
-                if (
-                    isinstance(node, ast.Assign)
-                    and len(node.targets) == 1
-                    and isinstance(node.targets[0], ast.Attribute)
-                    and isinstance(node.targets[0].value, ast.Name)
-                    and isinstance(node.value, ast.Name)
-                ):
-                    fn = self.unique(node.value.id)
-                    if fn is not None:
-                        yield f"{node.targets[0].value.id}.{node.targets[0].attr}", fn
+                for target, value in assigned(node):
+                    if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and isinstance(value, ast.Name):
+                        fn = self.unique(value.id)
+                        if fn is not None:
+                            yield f"{target.value.id}.{target.attr}", fn
 
     def _injected(self) -> set[str]:
         """Private attribute names assigned on some object other than ``self``."""
@@ -382,15 +378,7 @@ def _loop_constants(fn: _Func) -> dict[str, set[str]]:
 def _delegate_vars(fn: _Func, cls: str) -> list[str]:
     """Local names bound to a new instance of ``cls`` (directly or through an import alias) inside ``fn``."""
     names = {cls} | {a.asname for n in _fast_walk(fn) if isinstance(n, ast.ImportFrom) for a in n.names if a.name == cls and a.asname}
-    return [
-        n.targets[0].id
-        for n in _fast_walk(fn)
-        if isinstance(n, ast.Assign)
-        and len(n.targets) == 1
-        and isinstance(n.targets[0], ast.Name)
-        and isinstance(n.value, ast.Call)
-        and getattr(n.value.func, "id", None) in names
-    ]
+    return [name for name, value in name_bindings(fn) if isinstance(value, ast.Call) and getattr(value.func, "id", None) in names]
 
 
 def _set_on(fn: _Func, var: str) -> set[str]:

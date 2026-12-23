@@ -29,6 +29,8 @@ from typing import Any, Optional, Union
 from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ParsedFile, ScanResult, child_nodes, scan_python
 from ._core.node_index import walk as _fast_walk
 from ._core.markers import has_marker, own_lines
+from ._core.source import spelled_out
+from ._core.shared_helpers import argument, assigned_names
 from ._gate_run import enforce_findings
 
 __all__ = ["REFRESH_FLAG", "assert_atomic_write_staging", "find_atomic_write_staging"]
@@ -95,11 +97,8 @@ def _assignments(nodes: list[ast.AST]) -> tuple[dict[str, ast.expr], set[str]]:
     assigned: dict[str, ast.expr] = {}
     handles: set[str] = set()
     for node in sorted((n for n in nodes if hasattr(n, "lineno")), key=lambda n: (n.lineno, n.col_offset)):  # type: ignore[attr-defined]
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            assigned[node.targets[0].id] = node.value
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
-            assigned[node.target.id] = node.value
-        elif isinstance(node, (ast.With, ast.AsyncWith)):
+        assigned.update(assigned_names(node))
+        if isinstance(node, (ast.With, ast.AsyncWith)):
             for item in node.items:
                 if isinstance(item.optional_vars, ast.Name):
                     handles.add(item.optional_vars.id)
@@ -111,8 +110,9 @@ def _renamed_sources(nodes: list[ast.AST], aliases: ImportAliases) -> set[str]:
     for n in nodes:
         if not isinstance(n, ast.Call):
             continue
-        if aliases.qualified_name(n.func) in _RENAMERS and n.args:
-            out.add(unparse_stable(n.args[0]))
+        source = argument(n, 0, "src") if aliases.qualified_name(n.func) in _RENAMERS else None
+        if source is not None:
+            out.add(unparse_stable(source))
         elif isinstance(n.func, ast.Attribute) and n.func.attr in _RENAME_METHODS and n.args and not isinstance(n.func.value, ast.Constant):
             out.add(unparse_stable(n.func.value))
     return out
@@ -123,11 +123,11 @@ def _npsave_findings(f: ParsedFile, fn: _FunctionNode, nodes: list[ast.AST], ali
     renamed = _renamed_sources(nodes, aliases)
     out: list[Finding] = []
     for n in nodes:
-        if not (isinstance(n, ast.Call) and n.args):
+        if not isinstance(n, ast.Call):
             continue
         want = _SAVERS.get(aliases.qualified_name(n.func) or "")
-        target = n.args[0]
-        if want is None or unparse_stable(target) not in renamed:
+        target = argument(n, 0, "file")
+        if want is None or target is None or unparse_stable(target) not in renamed:
             continue
         if isinstance(target, ast.Name) and (target.id in handles or _is_open_call(assigned.get(target.id))):
             continue
@@ -148,10 +148,10 @@ def _write_target(call: ast.Call) -> Optional[ast.expr]:
     func = call.func
     if isinstance(func, ast.Attribute) and func.attr in ("write_text", "write_bytes"):
         return func.value
-    if _call_is(call, ("open", "io.open")) and call.args:
-        mode = call.args[1] if len(call.args) > 1 else next((k.value for k in call.keywords if k.arg == "mode"), None)
+    if _call_is(call, ("open", "io.open")):
+        mode = argument(call, 1, "mode")
         if isinstance(mode, ast.Constant) and isinstance(mode.value, str) and "w" in mode.value:
-            return call.args[0]
+            return argument(call, 0, "file")
     return None
 
 
@@ -201,7 +201,7 @@ def find_atomic_write_staging(
     scan = scan_python(root, exclude=DEFAULT_EXCLUDE | frozenset(exclude_parts), use_git=use_git)
     findings: list[Finding] = []
     for f in scan:
-        if not _can_fire(f.source):
+        if not _can_fire(spelled_out(f.source)):
             continue
         aliases = ImportAliases.from_tree(f.tree)
         lines = f.lines

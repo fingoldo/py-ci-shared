@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import nodes_of, parse_file, scan_python
+from ._core.source import spelled_out
 
 __all__ = ["find_cuda_kernel_sources", "module_str_constant"]
 
@@ -176,7 +177,7 @@ def find_cuda_kernel_sources(
     skip = tuple(exclude)
     found: "dict[str, str]" = {}
     for parsed in scan:
-        if _MARK not in parsed.source or any(part in parsed.rel.split("/") for part in skip):
+        if _MARK not in spelled_out(parsed.source) or any(part in parsed.rel.split("/") for part in skip):
             continue
         shown = (Path(root) / parsed.rel).resolve().relative_to(base.resolve()).as_posix()
         for key, literal in _tree_sources(parsed.tree, shown).items():

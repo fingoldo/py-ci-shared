@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Baseline, Finding, scan_python
+from ._core.source import spelled_out
 
 __all__ = ["RULE", "assert_cuda_kernel_names", "find_cuda_kernel_names"]
 
@@ -74,11 +75,12 @@ def find_cuda_kernel_names(
     have_by_file = {path: _compiled_names(sources) for path, sources in compiled.items()}
     out: "list[Finding]" = []
     for parsed in scan:
-        if "__global__" not in parsed.source or any(part in parsed.rel.split("/") for part in skip):
+        text = spelled_out(parsed.source)
+        if "__global__" not in text or any(part in parsed.rel.split("/") for part in skip):
             continue
         have = have_by_file.get(parsed.rel, set())
         lines = parsed.lines
-        for name in sorted(set(_NAME.findall(parsed.source)) - {"void"}):
+        for name in sorted(set(_NAME.findall(text)) - {"void"}):
             if _covered(name, have):
                 continue
             line = next(

@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from ._core import Finding, SourceError, read_source
+from ._core.shared_helpers import assigned_names
 from ._toml_compat import tomllib
 
 logger = logging.getLogger(__name__)
@@ -644,8 +645,9 @@ class _ImportVisitor:
             names = [a.name for a in node.names]
         elif isinstance(node, ast.ImportFrom):
             names = [node.module] if node.level == 0 and node.module else []
-        elif isinstance(node, ast.Assign) and not in_hook and any(isinstance(t, ast.Name) and t.id == "pytest_plugins" for t in node.targets):
-            values = node.value.elts if isinstance(node.value, (ast.List, ast.Tuple)) else [node.value]
+        elif not in_hook and "pytest_plugins" in (bound := dict(assigned_names(node))):
+            plugins = bound["pytest_plugins"]
+            values = plugins.elts if isinstance(plugins, (ast.List, ast.Tuple)) else [plugins]
             names = [v.value for v in values if isinstance(v, ast.Constant) and isinstance(v.value, str) and v.value]
         else:
             return False

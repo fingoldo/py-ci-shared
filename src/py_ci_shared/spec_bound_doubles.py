@@ -51,6 +51,7 @@ from typing import Optional
 
 from ._core import ImportAliases, SourceError, child_nodes, parse_file, read_source, relative_posix
 from ._core.node_index import walk as _fast_walk
+from ._core.source import spelled_out
 
 __all__ = ["DEFAULT_MOCK_NAMES", "assert_doubles_are_spec_bound", "files_driving", "find_unbound_doubles", "is_bare_mock"]
 
@@ -221,7 +222,8 @@ def files_driving(files: Iterable[Path], entry_points: Iterable[str]) -> list[Pa
     out = []
     for path in files:
         text = _text_or_none(path)
-        if text is None or any(name in text for name in wanted):
+        spelled = spelled_out(text or "")
+        if text is None or any(name in spelled for name in wanted):
             out.append(path)
     return out
 

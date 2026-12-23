@@ -64,6 +64,7 @@ from ._core import child_nodes, load_json, nodes_of, relative_posix, scan_python
 from ._core.source import resolve_cached
 from ._core.node_index import walk as _fast_walk
 from ._core.scopes import iter_scopes
+from ._core.shared_helpers import assigned_names
 
 logger = logging.getLogger(__name__)
 
@@ -236,8 +237,8 @@ def _assignments(fn: _FuncDef) -> "dict[str, list[ast.expr]]":
     """Values bound to each plain name in *fn*'s own body (``lines = src.splitlines()``)."""
     out: dict[str, list[ast.expr]] = {}
     for node in _own_nodes(fn):
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            out.setdefault(node.targets[0].id, []).append(node.value)
+        for name, value in assigned_names(node):
+            out.setdefault(name, []).append(value)
     return out
 
 

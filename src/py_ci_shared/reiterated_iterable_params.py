@@ -35,6 +35,7 @@ from typing import Any, Optional, Union
 from ._core import Finding, ImportAliases, ParsedFile, child_nodes
 from ._core.node_index import walk as _fast_walk
 from ._core.markers import has_marker, own_lines
+from ._core.source import spelled_out
 from ._gate_report import collect_findings, enclosing_functions, report
 
 logger = logging.getLogger(__name__)
@@ -182,7 +183,8 @@ def _rebound(func: _FunctionNode, name: str) -> bool:
 
 
 def _file_findings(parsed: ParsedFile) -> list[Finding]:
-    if not any(word in parsed.source for word in _ONE_SHOT_WORDS):
+    text = spelled_out(parsed.source)
+    if not any(word in text for word in _ONE_SHOT_WORDS):
         return []  # a finding is a parameter annotated with one of ONE_SHOT_TYPES (any alias, or a string annotation): each spells one of these words
     aliases = ImportAliases.from_tree(parsed.tree)
     lines = parsed.lines

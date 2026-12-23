@@ -56,7 +56,7 @@ from ._core.outcome import refreshed_skip
 from ._core import Baseline, BaselineError, ImportAliases, SourceError, child_nodes, parse_source, read_source, relative_posix
 from ._core.node_index import walk as _fast_walk
 from ._core.call_names import call_name as _call_name
-from ._core.source import text_lines
+from ._core.source import spelled_out, text_lines
 
 __all__ = [
     "DEFAULT_READERS",
@@ -811,7 +811,8 @@ def find_source_text_claims(
     # Every claim needs a reader, an import of one, or a file read somewhere in the file, so a file naming none of
     # them is skipped unparsed: on mlframe's 3,597 test files that is the difference between a scan measured in
     # minutes and one that fits a pre-commit hook. That skip is sound: such a file cannot hold a claim.
-    if not any(token in text for token in (*reader_names, *_TRIGGER_TOKENS, "inspect", "import dis", "from dis")):
+    spelled = spelled_out(text)
+    if not any(token in spelled for token in (*reader_names, *_TRIGGER_TOKENS, "inspect", "import dis", "from dis")):
         return []
     _, tree = parse_source(path)
     det = _Detector(tree, readers=reader_names, treat_sql_as_source=treat_sql_as_source, follow_helpers=follow_helpers)

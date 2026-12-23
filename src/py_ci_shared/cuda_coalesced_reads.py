@@ -36,6 +36,7 @@ from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, scan_python
 from ._core.markers import marker_reason
+from ._core.source import spelled_out
 from .cuda_kernel_integer_width import _units
 
 __all__ = ["MARKER", "RULE_INDIRECT", "RULE_STRIDED", "assert_cuda_coalesced_reads", "find_cuda_coalesced_reads", "uncoalesced_kernels"]
@@ -286,7 +287,7 @@ def find_cuda_coalesced_reads(
     skip = tuple(exclude)
     out: "list[Finding]" = []
     for parsed in scan:
-        if "__global__" not in parsed.source or any(part in parsed.rel.split("/") for part in skip):
+        if "__global__" not in spelled_out(parsed.source) or any(part in parsed.rel.split("/") for part in skip):
             continue
         # the kernel strings of the AST, not the raw file text: a comment or a docstring holding a kernel is not a kernel, and the line is the string's own (53-T5)
         hits = sorted(

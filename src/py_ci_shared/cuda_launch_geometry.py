@@ -30,11 +30,13 @@ Usage in a consumer's meta test::
 from __future__ import annotations
 
 import ast
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, nodes_of, scan_python
 from ._core.markers import has_marker, own_lines
+from ._core.shared_helpers import ASSIGNMENTS, assigned_names
 
 __all__ = ["MARKER", "RULE", "assert_cuda_launch_geometry", "find_cuda_launch_geometry"]
 
@@ -62,14 +64,13 @@ def _int_literal(node: ast.AST) -> Optional[int]:
     return None
 
 
-def _bindings(body_nodes: "list[ast.Assign]") -> "dict[str, Optional[int]]":
-    """``{name: integer literal}`` for every name bound exactly once, by a plain assignment to an integer literal; a name bound any other way maps to ``None``."""
+def _bindings(nodes: "Iterable[ast.AST]") -> "dict[str, Optional[int]]":
+    """``{name: integer literal}`` for every name that the assignments among *nodes* bind exactly once, to an integer literal; a name bound twice, or
+    to anything else, maps to ``None``."""
     seen: "dict[str, list[Optional[int]]]" = {}
-    for node in body_nodes:
-        value = _int_literal(node.value)
-        for target in node.targets:
-            if isinstance(target, ast.Name):
-                seen.setdefault(target.id, []).append(value)
+    for node in nodes:
+        for name, value in assigned_names(node):
+            seen.setdefault(name, []).append(_int_literal(value))
     return {name: (values[0] if len(values) == 1 else None) for name, values in seen.items()}
 
 
@@ -158,7 +159,7 @@ def _findings_in(
     aliases: "Optional[ImportAliases]" = None,
     corpus_scopes: "Optional[dict[str, dict[str, Optional[int]]]] " = None,
 ) -> "list[Finding]":
-    module_scope = _bindings([n for n in tree.body if isinstance(n, ast.Assign)])
+    module_scope = _bindings(tree.body)
     out: "list[Finding]" = []
     reported: "set[int]" = set()
 
@@ -178,7 +179,7 @@ def _findings_in(
             )
 
     for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
-        local = _bindings([n for n in nodes_of(fn, ast.Assign)])
+        local = _bindings(nodes_of(fn, *ASSIGNMENTS))
         for call in nodes_of(fn, ast.Call):
             check(call, [local, module_scope])
     for call in nodes_of(tree, ast.Call):
@@ -206,7 +207,7 @@ def find_cuda_launch_geometry(
     for parsed in scan:
         dotted = "." + parsed.rel[:-3].replace("/", ".").rsplit(".", 1)[-1] if parsed.rel.endswith(".py") else None
         if dotted:
-            corpus_scopes[dotted] = _bindings([n for n in parsed.tree.body if isinstance(n, ast.Assign)])
+            corpus_scopes[dotted] = _bindings(parsed.tree.body)
     out: "list[Finding]" = []
     for parsed in scan:
         aliases = ImportAliases.from_tree(parsed.tree)

@@ -56,6 +56,7 @@ from typing import Optional
 from ._core.node_index import names_read
 from ._core import DEFAULT_EXCLUDE, child_nodes, iter_files, nodes_of, relative_posix, scan_python
 from ._core.node_index import walk as _fast_walk
+from ._core.source import spelled_out
 
 __all__ = ["Finding", "ModuleFacts", "module_index", "scan"]
 
@@ -397,7 +398,7 @@ def scan(test_paths: "list[Path]", index: "dict[str, ModuleFacts]") -> "list[Fin
         path, tree = parsed.path, parsed.tree
 
         _FILE_SENTINELS.clear()
-        for node in _fast_walk(tree) if "getattr" in parsed.source else ():  # the sentinels come from `getattr(obj, "name", default)` only
+        for node in _fast_walk(tree) if "getattr" in spelled_out(parsed.source) else ():  # the sentinels come from `getattr(obj, "name", default)` only
             if not (isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)):
                 continue
             call = node.value

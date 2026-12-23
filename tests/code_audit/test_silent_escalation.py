@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from py_ci_shared.code_audit import (
     scan_log_only_except,
 )
@@ -205,3 +207,33 @@ def save(result):
 """)
     findings = scan_log_only_except(tmp_path)
     assert findings, "handler with no escalation path at all must still be flagged"
+
+
+@pytest.mark.parametrize(
+    "bound, collects",
+    [
+        ("errors: dict[str, str] = {}", True),
+        ("errors, seen = [], set()", True),
+        ("errors = validate(row) or []", True),
+        ("errors = first_errors + second_errors", True),
+        ("errors = [] if strict else None", True),
+        ('minutes, errors = row.get("minutes") or 0.0, row.get("errors") or 0', False),
+        ("errors: object = None", False),
+        ('errors = row["errors"] if row else 0', False),
+        ("errors = f'{count} errors'", False),
+        ("errors = count > 3", False),
+    ],
+)
+def test_the_file_collects_errors_only_when_the_name_can_hold_some(tmp_path: Path, bound: str, collects: bool):
+    _write(tmp_path, "mod.py", f"""
+import logging
+logger = logging.getLogger(__name__)
+
+def save(row):
+    {bound}
+    try:
+        do_write()
+    except Exception as e:
+        logger.warning("write failed: %s", e)
+""")
+    assert len(scan_log_only_except(tmp_path)) == collects

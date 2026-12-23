@@ -52,6 +52,7 @@ from typing import Optional, Union
 from ._core import Baseline, Finding, ImportAliases, ParsedFile, child_nodes, scan_python
 from ._core import walk as shared_walk
 from ._core.shared_helpers import head_name as _head
+from ._core.source import spelled_out
 
 __all__ = ["RULE", "assert_patch_target_read_at_call", "find_inert_patches"]
 
@@ -274,7 +275,7 @@ def _index(package_roots: Iterable[Union[str, Path]], *, allow_unparsed: bool, u
 def _findings_in(parsed: ParsedFile, modules: dict[str, _Module], facts: Mapping[str, _Facts]) -> list[Finding]:
     from .code_audit import is_line_exempt
 
-    if "patch" not in parsed.source:
+    if "patch" not in spelled_out(parsed.source):
         return []  # a patch call is `monkeypatch.setattr` or `unittest.mock.patch[.object]`: each spells "patch", whatever alias it came through
 
     out: list[Finding] = []

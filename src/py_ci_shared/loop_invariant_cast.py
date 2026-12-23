@@ -59,6 +59,7 @@ from typing import Optional, Union
 from ._core import Baseline, Finding, ImportAliases, child_nodes, scan_python
 from ._core import nodes_of, walk as shared_walk
 from ._core.markers import has_marker, own_lines
+from ._core.shared_helpers import ASSIGNMENTS, assigned_names
 
 __all__ = ["DEFAULT_HEAVY_FUNCS", "HEAVY_RULE", "RULE", "assert_loop_invariant_cast", "find_loop_invariant_cast"]
 
@@ -212,13 +213,11 @@ def _function_findings(func: Union[ast.FunctionDef, ast.AsyncFunctionDef], rel: 
     reassigned: set[str] = set()
     out: list[Finding] = []
     for node in shared_walk(func):
-        if not isinstance(node, ast.Assign) or len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
+        if not isinstance(node, ASSIGNMENTS):
             continue
-        call = node.value
-        if not isinstance(call, ast.Call):
-            continue
-        arg = _cast_argument(call, aliases)
-        if arg is None:
+        name, call = next(iter(assigned_names(node)), ("", None))
+        arg = _cast_argument(call, aliases) if isinstance(call, ast.Call) else None
+        if arg is None or call is None:
             continue
         if parents is None:
             parents = _parent_table(func)
@@ -226,9 +225,7 @@ def _function_findings(func: Union[ast.FunctionDef, ast.AsyncFunctionDef], rel: 
         if arg.id in reassigned:
             continue
         loop = _enclosing_loop(node, parents, id(func))
-        if loop is None:
-            continue
-        if _mutated_in_loop(node.targets[0].id, loop):
+        if loop is None or _mutated_in_loop(name, loop):
             continue
         if has_marker(lines, SUPPRESSION, *own_lines(node)):
             continue

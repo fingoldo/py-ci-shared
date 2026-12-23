@@ -100,3 +100,33 @@ def test_assert_names_the_fix(tmp_path: Path):
     (tmp_path / "m.py").write_bytes(_module("block_size_for(kernel, work_items=n)"))
     with pytest.raises(AssertionError, match=r"rowsum.*pow2=True"):
         assert_cuda_tree_reduction_block(tmp_path, use_git=False)
+
+
+def test_a_contract_in_a_comment_checks_nothing(tmp_path):
+    noted = TREE.replace("  int tid", "  // the host keeps blockDim.x & (blockDim.x - 1) == 0, no __trap() here\n  int tid")
+    assert len(_found(tmp_path, "block_size_for(kernel, work_items=n)", src=noted)) == 1
+    halved = TREE.replace("  for (int s", "  /* for (int s = 32 >> 1; s > 0; s >>= 1) { } */\n  for (int s")
+    assert len(_found(tmp_path, "block_size_for(kernel, work_items=n)", src=halved)) == 1
+
+
+def test_a_renamed_helper_is_the_helper(tmp_path):
+    text = _module("width_of(kernel, work_items=n)").replace(b"import block_size_for", b"import block_size_for as width_of")
+    (tmp_path / "m.py").write_bytes(text)
+    assert [f.line for f in _find(tmp_path)] == [14]
+
+
+@pytest.mark.parametrize("stored", [b"threads: int = ", b"threads, spare = "], ids=["annotated", "unpacked"])
+def test_the_width_is_judged_however_it_is_stored(tmp_path, stored):
+    value = b"block_size_for(kernel, work_items=n), 1\n" if b"," in stored else b"block_size_for(kernel, work_items=n)\n"
+    text = _module("@")
+    assert text.count(b"threads = @\n") == 1
+    (tmp_path / "m.py").write_bytes(text.replace(b"threads = @\n", stored + value))
+    assert [f.line for f in _find(tmp_path)] == [14]
+
+
+@pytest.mark.parametrize("stored", ["kernel: object = ", "kernel, spare = "], ids=["annotated", "unpacked"])
+def test_the_kernel_is_found_however_it_is_stored(tmp_path, stored):
+    value = 'cp.RawKernel(_SRC, "rowsum")' + (", 1" if "," in stored else "")
+    text = _module("block_size_for(kernel, work_items=n)").replace(b'kernel = cp.RawKernel(_SRC, "rowsum")', (stored + value).encode())
+    (tmp_path / "m.py").write_bytes(text)
+    assert [f.line for f in _find(tmp_path)] == [14]

@@ -200,6 +200,16 @@ class ImportAliases:
         heads = self._resolve_scoped(root)
         return heads[-1] + tail if heads else None
 
+    def called(self, node: ast.AST) -> Optional[str]:
+        """The last name of a callee (or of its ``Call``) as the module it comes from spells it: ``_njit`` is ``njit`` after
+        ``from numba import njit as _njit``, ``np.sort`` is ``sort``. ``None`` for a subscript or a call result.
+
+        For a rule that knows a function by its name wherever it comes from. The name a function has in THIS file is ``call_names.func_name``."""
+        func = node.func if isinstance(node, ast.Call) else node
+        if isinstance(func, ast.Name):
+            return self.mapping.get(func.id, func.id).rpartition(".")[2]
+        return func.attr if isinstance(func, ast.Attribute) else None
+
     def qualified_names(self, node: ast.AST) -> "tuple[str, ...]":
         """Every dotted target the chain can have, in source order: more than one when the name is imported more than once where it is bound.
         Empty where :meth:`qualified_name` gives ``None``."""

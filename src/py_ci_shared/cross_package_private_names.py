@@ -54,6 +54,7 @@ from ._core.errors import SourceError
 from ._core.gate_contract import check_scan
 from ._core.shared_helpers import head_name as _head
 from ._core.shared_helpers import is_test_path
+from ._core.source import spelled_out
 
 __all__ = ["AMBIGUOUS_RULE", "RULE", "assert_cross_package_private_names", "find_cross_package_private_names"]
 
@@ -225,7 +226,7 @@ def _candidate_nodes(parsed: ParsedFile) -> "list[ast.AST]":
     """The nodes a reach can come from, in an order the verdict does not depend on: every import, and every attribute that names something private.
 
     A module with no ``TYPE_CHECKING`` has all its nodes at runtime, so the type index answers (no walk of every node); one that has it keeps the walk that skips the guarded body."""
-    if "TYPE_CHECKING" in parsed.source:
+    if "TYPE_CHECKING" in spelled_out(parsed.source):
         return list(_runtime_nodes(parsed.tree))
     return [*import_statements(parsed.tree), *(n for n in nodes_of(parsed.tree, ast.Attribute) if _is_private(n.attr))]
 

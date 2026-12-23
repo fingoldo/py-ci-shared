@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 from .._core.ast_try import TRY_NODES
+from .._core.shared_helpers import assigned
 from pathlib import Path
 from typing import Optional
 
@@ -72,7 +73,7 @@ def _returns_or_assigns_default(stmts: list[ast.stmt]) -> bool:
         for n in walk_nodes(s):
             if isinstance(n, ast.Return) and _is_default_literal(n.value):
                 return True
-        if isinstance(s, ast.Assign) and _is_default_literal(s.value):
+        if any(_is_default_literal(value) for _, value in assigned(s)):
             return True
     return False
 
@@ -94,9 +95,7 @@ def _is_tolerated_stmt(s: ast.stmt, debug_only: bool) -> bool:
         return False
     if _is_debug_log_stmt(s):
         return True
-    if isinstance(s, ast.Assign):
-        return _is_default_literal(s.value)
-    return isinstance(s, ast.Return) and _is_default_literal(s.value)
+    return isinstance(s, (ast.Assign, ast.AnnAssign, ast.Return)) and _is_default_literal(s.value)
 
 
 def _is_silent_swallow(handler: ast.ExceptHandler) -> bool:

@@ -40,6 +40,8 @@ from typing import Optional, Union
 from ._core import Baseline, Finding, scan_python, walk
 from ._core.markers import has_marker
 from ._core.unparse import unparse_stable
+from ._core.source import spelled_out
+from ._core.shared_helpers import assigned_names
 from .cuda_launch_geometry import _int_literal
 
 __all__ = [
@@ -131,32 +133,24 @@ def _units(tree: ast.Module) -> "Iterator[tuple[int, int, ast.AST]]":
         yield stmt.lineno, getattr(stmt, "end_lineno", None) or stmt.lineno, stmt
 
 
-def _targets(stmt: ast.AST) -> "list[str]":
-    if isinstance(stmt, ast.Assign):
-        return [t.id for t in stmt.targets if isinstance(t, ast.Name)]
-    if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
-        return [stmt.target.id]
-    return []
-
-
-def _assigned_value(stmt: ast.AST) -> "Optional[ast.AST]":
-    return stmt.value if isinstance(stmt, (ast.Assign, ast.AnnAssign)) else None
-
-
 def _literal_operands(root: ast.AST) -> "set[int]":
     """Ids of the factors of every literal-only product: ``48 * 1024`` inside ``48 * 1024 * 1024`` scales to a 48 MB size, not the 48 KB limit
     (an offset or a share of the limit, ``49152 - 2048`` or ``49152 // 4``, still derives from it)."""
     return {id(part) for sub in walk(root) if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.Mult) and _int_literal(sub) is not None for part in (sub.left, sub.right)}
 
 
+def _named_values(root: ast.AST) -> "list[tuple[str, ast.expr, int]]":
+    """``(name, value, line)`` for each plain name the statement *root* assigns; none for an expression, whose ``:=`` is judged with its statement."""
+    return [(name, value, root.lineno) for name, value in assigned_names(root)] if isinstance(root, ast.stmt) else []
+
+
 def _shared_findings(root: ast.AST, rel: str) -> "list[Finding]":
     out: "list[Finding]" = []
-    value = _assigned_value(root)
-    names = [n for n in _targets(root) if _SHARED_NAME.search(n)]
-    folded = _int_literal(value) if value is not None else None
-    if isinstance(root, ast.stmt) and names and folded is not None and _MIN_SHARED_BYTES <= folded <= _MAX_SHARED_BYTES:
-        out.append(Finding(rel, root.lineno, RULE_SHARED, f"{names[0]} = {folded} sizes shared memory (bytes, cells or values) for one card: derive it from MaxSharedMemoryPerBlockOptin"))
-        return out
+    for name, value, line in _named_values(root):
+        folded = _int_literal(value) if _SHARED_NAME.search(name) else None
+        if folded is not None and _MIN_SHARED_BYTES <= folded <= _MAX_SHARED_BYTES:
+            message = f"{name} = {folded} sizes shared memory (bytes, cells or values) for one card: derive it from MaxSharedMemoryPerBlockOptin"
+            return [Finding(rel, line, RULE_SHARED, message)]
     inner = _literal_operands(root)
     for sub in walk(root):
         if isinstance(sub, (ast.BinOp, ast.Constant)) and id(sub) not in inner and _int_literal(sub) == _STATIC_SHARED_LIMIT:
@@ -216,11 +210,11 @@ def _append_default_key(call: ast.Call) -> "Optional[str]":
 
 def _assumed_findings(root: ast.AST, rel: str) -> "list[Finding]":
     out: "list[Finding]" = []
-    value = _assigned_value(root)
-    hw_targets = [n for n in _targets(root) if _hw_name(n)]
-    folded = _number(value) if value is not None else None
-    if isinstance(root, ast.stmt) and value is not None and hw_targets and folded is not None and folded == int(folded) and folded not in (0.0, 1.0):
-        out.append(Finding(rel, root.lineno, RULE_ASSUMED, f"{hw_targets[0]} = {unparse_stable(value)} assumes a card: read the device, or fall back to 0 / 1 and log it"))
+    for name, value, line in _named_values(root):
+        folded = _number(value) if _hw_name(name) else None
+        if folded is not None and folded == int(folded) and folded not in (0.0, 1.0):
+            out.append(Finding(rel, line, RULE_ASSUMED, f"{name} = {unparse_stable(value)} assumes a card: read the device, or fall back to 0 / 1 and log it"))
+            break
     for sub in walk(root):
         if isinstance(sub, ast.Call):
             key = _lookup_default_key(sub) or _append_default_key(sub)
@@ -272,12 +266,10 @@ def _findings_in(tree: ast.Module, rel: str, lines: "list[str]") -> "list[Findin
     ratio_consts: "dict[str, float]" = {}
     const_lines: "dict[str, int]" = {}
     for stmt in tree.body:
-        value = _assigned_value(stmt)
-        if value is None or _number(value) is None:
-            continue
-        for name in _targets(stmt):
-            if _RATIO_CONST.search(name):
-                ratio_consts[name] = float(_number(value) or 0.0)
+        for name, value in assigned_names(stmt):
+            number = _number(value) if _RATIO_CONST.search(name) else None
+            if number is not None:
+                ratio_consts[name] = float(number)
                 const_lines[name] = stmt.lineno
     found: "list[Finding]" = []
     used: "set[str]" = set()
@@ -315,8 +307,7 @@ def find_cuda_hw_tuned_literals(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: "list[Finding]" = []
     for parsed in scan:
-        source = parsed.source
-        if not _CUDA_TEXT.search(source):
+        if not _CUDA_TEXT.search(spelled_out(parsed.source)):
             continue
         out.extend(_findings_in(parsed.tree, parsed.rel, parsed.lines))
     return sorted(out, key=lambda f: (f.path, f.line, f.rule))

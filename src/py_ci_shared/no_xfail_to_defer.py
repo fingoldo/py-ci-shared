@@ -47,6 +47,8 @@ from typing import Any, Optional, Union
 
 from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ScanResult, child_nodes, scan_python
 from ._core.node_index import walk as _fast_walk
+from ._core.shared_helpers import argument, constant_of, name_bindings
+from ._core.source import spelled_out
 from ._gate_run import enforce_findings
 from ._toml_compat import tomllib
 
@@ -151,10 +153,9 @@ def _constant_value(node: ast.expr) -> tuple[bool, object]:
 
 
 def _constant_truth(call: ast.Call) -> bool:
-    """True when the first positional argument (the skipif condition) is a constant that evaluates truthy."""
-    if not call.args:
-        return False
-    ok, value = _constant_value(call.args[0])
+    """True when the skipif condition is a constant that evaluates truthy."""
+    condition = argument(call, 0, "condition")
+    ok, value = _constant_value(condition) if condition is not None else (False, None)
     return ok and bool(value)
 
 
@@ -237,21 +238,13 @@ def _is_known_gap(qualified: str, modules: frozenset[str]) -> bool:
     return any(m == module or m.endswith("." + module) for m in modules)
 
 
-def _gap_argument(call: ast.Call) -> Optional[ast.expr]:
-    """The ``gap_closed`` argument: ``gap_closed=`` or the second positional."""
-    for kw in call.keywords:
-        if kw.arg == "gap_closed":
-            return kw.value
-    return call.args[1] if len(call.args) > 1 else None
-
-
-def _known_gap_findings(call: ast.Call, parents: dict[int, ast.AST], repo_strict: bool, external: frozenset[str]) -> list[tuple[str, str]]:
+def _known_gap_findings(call: ast.Call, tree: ast.AST, parents: dict[int, ast.AST], repo_strict: bool, external: frozenset[str]) -> list[tuple[str, str]]:
     """The reason is judged as an xfail's. A falsy literal verdict is reported only when nothing guards the call: inside an
     ``if``/``except`` the branch IS the measurement (``if not wired: known_gap(..., gap_closed=False)``), and a closed gap
     simply never reaches the call, so the verdict cannot be wrong."""
     out = _judge_xfail(call, imperative=True, repo_strict=repo_strict, external=external)
-    verdict = _gap_argument(call)
-    if isinstance(verdict, ast.Constant) and not verdict.value and not _is_conditional(call, parents):
+    verdict = constant_of(argument(call, 1, "gap_closed"), tree)
+    if verdict is not None and not verdict.value and not _is_conditional(call, parents):
         out.append((RULE_GAP_NEVER_CLOSES, f"known_gap(gap_closed={verdict.value!r}) can never close, so it can never fail: it is a plain xfail"))
     return out
 
@@ -279,9 +272,7 @@ def _conditional_marker_calls(tree: ast.Module) -> set[int]:
         nodes = list(_fast_walk(scope))
         if not any(isinstance(n, ast.If) and _RUNTIME_CONDITION.search(unparse_stable(n.test)) for n in nodes):
             continue
-        for n in nodes:
-            if isinstance(n, ast.Assign) and isinstance(n.value, ast.Call) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
-                out.add(id(n.value))
+        out.update(id(value) for _, value in name_bindings(scope) if isinstance(value, ast.Call))
     return out
 
 
@@ -308,7 +299,8 @@ def find_xfail_to_defer(
     scan = scan_python(tests_root, exclude=DEFAULT_EXCLUDE | frozenset(exclude_parts), use_git=use_git)
     findings: list[Finding] = []
     for f in scan:
-        if not any(word in f.source for word in _JUDGED_WORDS):
+        text = spelled_out(f.source)
+        if not any(word in text for word in _JUDGED_WORDS):
             continue  # every judged construct (xfail, a skip, a known_gap call) spells one of these, under any import alias
         aliases = ImportAliases.from_tree(f.tree)
         parents = {id(c): n for n in _fast_walk(f.tree) for c in child_nodes(n)}
@@ -316,7 +308,7 @@ def find_xfail_to_defer(
         for node in _fast_walk(f.tree):
             if isinstance(node, ast.Call) and isinstance(parents.get(id(node)), ast.Attribute):
                 continue  # ``pytest.mark.xfail(...).with_args`` and similar: the outer call is judged
-            results = _node_findings(node, aliases, parents, xfail_strict, ext, gap_modules)
+            results = _node_findings(node, f.tree, aliases, parents, xfail_strict, ext, gap_modules)
             if id(node) in conditional:
                 results = [r for r in results if r[0] != RULE_UNTRACKED]  # attached only under a runtime condition
             findings.extend(Finding(f.rel, getattr(node, "lineno", 1), rule, message) for rule, message in results)
@@ -336,6 +328,7 @@ def _judge_skip(call: Optional[ast.Call], label: str, external: frozenset[str]) 
 
 def _node_findings(
     node: ast.AST,
+    tree: ast.AST,
     aliases: ImportAliases,
     parents: dict[int, ast.AST],
     repo_strict: bool,
@@ -345,7 +338,7 @@ def _node_findings(
     if isinstance(node, ast.Call):
         name = aliases.qualified_name(node.func) or ""
         if _is_known_gap(name, gap_modules):
-            return _known_gap_findings(node, parents, repo_strict, ext)
+            return _known_gap_findings(node, tree, parents, repo_strict, ext)
         if name == "pytest.xfail":
             return _judge_xfail(node, imperative=True, repo_strict=repo_strict, external=ext)
         if name == "pytest.skip" and not _is_conditional(node, parents):

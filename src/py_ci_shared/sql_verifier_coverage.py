@@ -26,6 +26,7 @@ from typing import NamedTuple
 
 from ._core import DEFAULT_EXCLUDE, ScanResult, parse_file, scan_python
 from ._core.node_index import binop_operands
+from ._core.shared_helpers import assigned_names
 
 __all__ = [
     "DEFAULT_STATEMENT_STARTS",
@@ -151,26 +152,20 @@ def statement_constants(scan: ScanResult, starts: tuple[str, ...], *, include_dy
         module = _module_name(parsed.rel)
         bound: dict[str, str] = {}  # module-level names bound to strings so far, in source order: what a `+` chain may name
         known: dict[str, str] = {}  # the subset whose text is complete
-        for node in parsed.tree.body:
-            if not isinstance(node, (ast.Assign, ast.AnnAssign)):
-                continue
-            text = _string_value(node.value, bound)
+        for lineno, name, value in ((node.lineno, *pair) for node in parsed.tree.body for pair in assigned_names(node)):
+            text = _string_value(value, bound)
             if text is None and include_dynamic:
-                text = _dynamic_head(node.value)
+                text = _dynamic_head(value)
             if text is None:
                 continue
-            whole = _literal(node.value, known)
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            names = [t.id for t in targets if isinstance(t, ast.Name)]
-            bound.update({n: text for n in names})
-            for n in names:
-                known.pop(n, None)
-                if whole is not None:
-                    known[n] = whole
+            whole = _literal(value, known)
+            bound[name] = text
+            known.pop(name, None)
+            if whole is not None:
+                known[name] = whole
             if _starts_statement(text, starts):
-                single = isinstance(node.value, ast.Constant)
                 shown = whole if whole is not None else text
-                found.extend(StatementConstant(f"{module}.{n}", parsed.rel, node.lineno, shown, whole is not None, single) for n in names)
+                found.append(StatementConstant(f"{module}.{name}", parsed.rel, lineno, shown, whole is not None, isinstance(value, ast.Constant)))
     return found
 
 
@@ -196,18 +191,20 @@ def sql_constants(
     return _constants(scan, tuple(s.upper() for s in statement_starts))
 
 
+def _module_values(tree: ast.Module) -> list[tuple[str, ast.expr]]:
+    """``(name, value)`` for every value the module gives a name at its top level, ``STATEMENTS += [...]`` included."""
+    added = [(node.target.id, node.value) for node in tree.body if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name)]
+    return [pair for node in tree.body for pair in assigned_names(node)] + added
+
+
 def verifier_lists(verifier: Path, *, listed_name: str = "STATEMENTS", excluded_name: str = "EXCLUDED") -> tuple[set[str], dict[str, str]]:
     """``(listed, {excluded: reason})`` parsed from *verifier*.
 
     ``STATEMENTS`` is a sequence of ``(module, (NAME, ...))`` pairs; ``EXCLUDED`` a ``{"module.NAME": reason}`` dict.
     """
-    tree = parse_file(verifier)
     listed: set[str] = set()
     excluded: dict[str, str] = {}
-    for node in tree.body:
-        target = node.targets[0] if isinstance(node, ast.Assign) else getattr(node, "target", None)
-        name = getattr(target, "id", None)
-        value = getattr(node, "value", None)
+    for name, value in _module_values(parse_file(verifier)):
         if name == listed_name and isinstance(value, (ast.List, ast.Tuple)):
             for entry in value.elts:
                 if isinstance(entry, (ast.Tuple, ast.List)) and len(entry.elts) == 2:

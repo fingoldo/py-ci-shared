@@ -14,7 +14,7 @@ import pytest
 
 import py_ci_shared
 from py_ci_shared._core import parse_source, scan_python
-from py_ci_shared._core.source import code_lines, code_text, comment_tokens, source_lines, text_lines
+from py_ci_shared._core.source import code_lines, code_text, comment_tokens, source_lines, spelled_out, text_lines
 
 SRC = Path(py_ci_shared.__file__).resolve().parent
 ODD = ["\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"]
@@ -109,3 +109,22 @@ def test_no_gate_cuts_python_source_with_str_splitlines():
 @pytest.mark.parametrize("code, found", [("parsed.source.splitlines()", 1), ("src.splitlines(keepends=True)", 1), ("out.splitlines()", 0), ("p.read_text().splitlines()", 1)])
 def test_the_ban_sees_the_call(code, found):
     assert len(_split_by_str(ast.parse(code), scanner=True)) == found
+
+
+@pytest.mark.parametrize(
+    "literal, read",
+    [
+        (r'"\x2ftmp"', '"/tmp"'),
+        (r'"\u002ftmp"', '"/tmp"'),
+        (r'"\U0000002ftmp"', '"/tmp"'),
+        (r'"\57tmp"', '"/tmp"'),
+        (r'"\N{SOLIDUS}tmp"', '"/tmp"'),
+        (r'"\\x2ftmp"', r'"\\x2ftmp"'),
+        ('"/t\\\nmp"', '"/tmp"'),
+        ("\uff45nviron", "environ"),
+        ('"/t" "mp"', '"/t" "mp"'),
+        ("plain = 1", "plain = 1"),
+    ],
+)
+def test_spelled_out_reads_a_literal_and_a_name_as_python_does(literal, read):
+    assert spelled_out(literal) == read

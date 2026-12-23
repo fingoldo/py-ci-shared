@@ -93,9 +93,12 @@ def _is_self_comparison(node: ast.Compare) -> bool:
     return isinstance(left, ast.Name) and isinstance(right, ast.Name) and left.id == right.id
 
 
-def _nan_mention(func: ast.AST) -> Optional[ast.AST]:
+def _nan_mention(func: ast.AST, aliases: ImportAliases) -> Optional[ast.AST]:
     for node in shared_walk(func):
         if isinstance(node, ast.Attribute) and node.attr in _NAN_TESTS:
+            return node
+        # `from numpy import isnan`; a local `inf` is a name like any other.
+        if isinstance(node, ast.Name) and aliases.is_imported(node.id) and aliases.called(node) in _NAN_TESTS:
             return node
         if isinstance(node, ast.Compare) and _is_self_comparison(node):
             return node
@@ -115,7 +118,7 @@ def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, lines: list
             flag = next((kw.value for kw in call.keywords if kw.arg == "fastmath"), None)
             if flag is None or not _is_full_fastmath(flag, constants):
                 continue
-            hit = _nan_mention(func)
+            hit = _nan_mention(func, aliases)
             if hit is None:
                 continue
             if has_marker(lines, SUPPRESSION, *own_lines(func)):

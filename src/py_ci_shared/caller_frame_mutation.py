@@ -45,6 +45,7 @@ from typing import Optional, Union
 from ._core import Baseline, Finding, scan_python
 from ._core import walk as shared_walk
 from ._core.markers import has_marker
+from ._core.shared_helpers import stored_targets
 
 __all__ = [
     "DEFAULT_DOCSTRING_PHRASES",
@@ -99,17 +100,12 @@ def _mutations(node: ast.AST) -> list[tuple[str, int, str]]:
     """``(parameter, line, shape)`` for each mutation the single node performs."""
     out: list[tuple[str, int, str]] = []
     line: int = getattr(node, "lineno", 0)
-    targets: list[ast.expr] = []
-    if isinstance(node, ast.Assign):
-        targets = list(node.targets)
-    elif isinstance(node, (ast.AugAssign, ast.AnnAssign)):
-        targets = [node.target]
-    elif isinstance(node, ast.Delete):
+    if isinstance(node, ast.Delete):
         for t in node.targets:
             name = _stored_subscript_base(t)
             if name is not None:
                 out.append((name, line, "del"))
-    for target in targets:
+    for target in stored_targets(node):
         out.extend(_target_mutation(target, line))
     if isinstance(node, ast.Call):
         out.extend(_inplace_mutation(node, line))

@@ -53,6 +53,7 @@ from ._core.scan import scan_roots_excluding
 from ._core import nodes_of, ScanResult, unparsed_listing
 from ._core.node_index import parent_map, tree_memo, walk
 from ._core.scopes import iter_scopes
+from ._core.source import spelled_out
 
 __all__ = [
     "Finding",
@@ -284,7 +285,8 @@ def _module_findings(path: Path, tree: ast.Module) -> list[Finding]:
 def _findings(scan: ScanResult) -> list[Finding]:
     findings: list[Finding] = []
     for parsed in scan:
-        if not any(stream in parsed.source for stream in _STREAMS):
+        text = spelled_out(parsed.source)
+        if not any(stream in text for stream in _STREAMS):
             continue  # a swap, a `setattr` and a `redirect_*` call each spell `stdout` or `stderr`
         findings.extend(_module_findings(parsed.path, parsed.tree))
     return findings

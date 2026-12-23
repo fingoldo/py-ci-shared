@@ -6,6 +6,7 @@ import ast
 from pathlib import Path
 from typing import Optional
 
+from .._core.shared_helpers import assigned_names
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt, walk_nodes, child_nodes
 
 __all__ = ["scan_resource_handle_safety"]
@@ -91,7 +92,7 @@ def _names_closed_by_atexit(tree: ast.AST) -> set[str]:
 def _is_bound_to_closed_at_exit(call: ast.Call, parent_map: dict, closed_at_exit: set[str]) -> bool:
     """True when the call is the value of ``X = open(...)`` and ``X`` is closed by ``atexit`` in this module."""
     parent = parent_map.get(id(call))
-    return isinstance(parent, ast.Assign) and len(parent.targets) == 1 and isinstance(parent.targets[0], ast.Name) and parent.targets[0].id in closed_at_exit
+    return parent is not None and any(name in closed_at_exit for name, _ in assigned_names(parent))
 
 
 def scan_resource_handle_safety(

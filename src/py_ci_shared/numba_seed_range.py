@@ -39,6 +39,8 @@ from typing import Any, Optional, Union
 from ._core import Finding, ImportAliases, ParsedFile, child_nodes, tree_cached
 from ._core.node_index import nodes_of, parent_map
 from ._core.markers import has_marker, own_lines
+from ._core.source import spelled_out
+from ._core.shared_helpers import assigned_names
 from ._gate_report import collect_findings, enclosing_functions, report
 
 __all__ = ["RULE", "REFRESH_FLAG", "find_wide_numba_seeds", "assert_numba_seeds_fit_int64"]
@@ -171,11 +173,8 @@ def _assigned(tree: ast.Module) -> dict[int, dict[str, list[ast.expr]]]:
         if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
             pending.extend((grandchild, id(child)) for grandchild in reversed(child_nodes(child)))
             continue
-        if isinstance(child, (ast.Assign, ast.AnnAssign)) and child.value is not None:
-            targets = child.targets if isinstance(child, ast.Assign) else [child.target]
-            for t in targets:
-                if isinstance(t, ast.Name):
-                    out.setdefault(scope, {}).setdefault(t.id, []).append(child.value)
+        for name, value in assigned_names(child):
+            out.setdefault(scope, {}).setdefault(name, []).append(value)
         pending.extend((grandchild, scope) for grandchild in reversed(child_nodes(child)))
     return out
 
@@ -246,7 +245,7 @@ class _FileCheck:
 
 
 def _file_findings(parsed: ParsedFile) -> list[Finding]:
-    if not _SINK_NAME.search(parsed.source):
+    if not _SINK_NAME.search(spelled_out(parsed.source)):
         return []  # a sink is named like a seed, directly or through the import it was aliased from: a file that never says `seed` has none
     return _FileCheck(parsed).run()
 

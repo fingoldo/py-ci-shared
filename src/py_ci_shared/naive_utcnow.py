@@ -43,6 +43,7 @@ from typing import Optional
 
 from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ScanResult, scan_python
 from ._core.node_index import walk as _fast_walk
+from ._core.source import spelled_out
 
 __all__ = ["NAIVE_UTC_METHODS", "RULE", "assert_no_naive_utcnow", "collect_naive_utcnow", "find_naive_utcnow"]
 
@@ -112,7 +113,7 @@ def collect_naive_utcnow(root: Path, *, skip_dir_names: Iterable[str] = (), use_
     findings = [
         Finding(f.rel, node.lineno, RULE, unparse_stable(node))
         for f in scan
-        if any(name in f.source for name in NAIVE_UTC_METHODS)
+        if any(name in spelled_out(f.source) for name in NAIVE_UTC_METHODS)
         for node in _offending_nodes(f.tree)
     ]
     return findings, scan

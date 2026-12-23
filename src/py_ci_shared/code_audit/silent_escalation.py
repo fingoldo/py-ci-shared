@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 from .._core.ast_try import TRY_NODES
+from .._core.shared_helpers import assigned
 from pathlib import Path
 
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _safe_parse, split_src_lines, walk_nodes
@@ -61,6 +62,21 @@ def _looks_like_error_target(node: ast.AST) -> bool:
     return name is not None and "error" in name.lower()
 
 
+def _may_be_a_collection(value: ast.expr) -> bool:
+    """False for a value that is plainly a number, a text or nothing: ``errors = row.get("errors") or 0`` reads a count that somebody else keeps."""
+    parts: list[ast.expr] = []
+    if isinstance(value, ast.BoolOp):
+        parts = value.values
+    elif isinstance(value, ast.IfExp):
+        parts = [value.body, value.orelse]
+    elif isinstance(value, ast.BinOp):
+        parts = [value.left, value.right]
+    if parts:
+        known = [part for part in parts if not (isinstance(part, ast.Constant) and part.value is None)]
+        return bool(known) and all(map(_may_be_a_collection, known))
+    return not isinstance(value, (ast.Constant, ast.JoinedStr, ast.Compare))
+
+
 def _file_uses_escalation_convention(tree: ast.Module, escalation_attrs: frozenset[str]) -> bool:
     """True if the file genuinely uses one of ``escalation_attrs`` as a collection being
     appended/extended/incremented to somewhere -- as opposed to a raw substring match on the
@@ -80,7 +96,7 @@ def _file_uses_escalation_convention(tree: ast.Module, escalation_attrs: frozens
                 return True
         elif isinstance(node, ast.AugAssign) and _target_name(node.target) in escalation_attrs:
             return True
-        elif isinstance(node, ast.Assign) and any(_target_name(t) in escalation_attrs for t in node.targets):
+        elif any(_target_name(target) in escalation_attrs and _may_be_a_collection(value) for target, value in assigned(node)):
             return True
     return False
 
@@ -113,11 +129,9 @@ def _node_escalates(node: ast.AST, escalation_attrs: frozenset[str]) -> bool:
         return _call_escalates(node, escalation_attrs)
     if isinstance(node, ast.AugAssign):
         return _looks_like_error_target(node.target)
-    if isinstance(node, ast.Assign):
-        return any(_looks_like_error_target(t) for t in node.targets)
     if isinstance(node, ast.Return) and node.value is not None:
         return _returns_failure_marker(node.value)
-    return False
+    return any(_looks_like_error_target(target) for target, _ in assigned(node))
 
 
 def _call_escalates(node: ast.Call, escalation_attrs: frozenset[str]) -> bool:

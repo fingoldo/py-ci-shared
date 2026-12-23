@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 from .._core.unparse import unparse_stable
+from .._core.shared_helpers import assigned, assigned_names
 import re
 from pathlib import Path
 from typing import Union
@@ -74,10 +75,10 @@ def _derived(stmts: list[ast.stmt], names: set[str]) -> set[str]:
     bindings: list[tuple[str, ast.AST]] = []
     for stmt in stmts:
         for node in walk_nodes(stmt):
-            if isinstance(node, ast.Assign):
-                bindings += [(t.id, node.value) for t in node.targets if isinstance(t, ast.Name)]
-            elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)) and isinstance(node.target, ast.Name):
+            if isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)) and isinstance(node.target, ast.Name):
                 bindings.append((node.target.id, node.iter))
+            else:
+                bindings += assigned_names(node)
     out = set(names)
     grew = True
     while grew:
@@ -205,16 +206,11 @@ def _measured_names(value: ast.expr) -> list[str]:
 def _counter_assignments(stmts: list[ast.stmt]) -> list[tuple[ast.stmt, ast.expr, str]]:
     """``(statement, target, measured name)`` for each ``counter = len(x)`` / ``counter += len(x)``."""
     out: list[tuple[ast.stmt, ast.expr, str]] = []
-    targets: list[ast.expr]
     for stmt in stmts:
         for node in walk_nodes(stmt):
-            if isinstance(node, ast.Assign):
-                targets, value = node.targets, node.value
-            elif isinstance(node, ast.AugAssign) and isinstance(node.op, ast.Add):
-                targets, value = [node.target], node.value
-            else:
+            if not isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)) or (isinstance(node, ast.AugAssign) and not isinstance(node.op, ast.Add)):
                 continue
-            for target in targets:
+            for target, value in [(node.target, node.value)] if isinstance(node, ast.AugAssign) else assigned(node):
                 if _is_write_counter(target):
                     out += [(node, target, name) for name in _measured_names(value)]
     return out

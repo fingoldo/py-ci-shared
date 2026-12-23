@@ -35,6 +35,7 @@ from typing import Optional, Union
 
 from ._core import Baseline, Finding, nodes_of, scan_python, walk
 from ._core.markers import has_marker, own_lines
+from ._core.shared_helpers import ASSIGNMENTS, assigned_names
 from .cuda_launch_geometry import _bindings, _int_literal, _launch_block
 
 __all__ = ["MARKER", "RULE", "assert_cuda_grid_caps", "find_cuda_grid_caps"]
@@ -95,11 +96,10 @@ class _Function:
     """The assignments of one function body: name -> the (value expression, statement) pairs that bind it."""
 
     def __init__(self, fn: ast.AST) -> None:
-        self.assigns: "dict[str, list[tuple[ast.AST, ast.stmt]]]" = {}
-        for stmt in nodes_of(fn, ast.Assign):
-            for target in stmt.targets:
-                if isinstance(target, ast.Name):
-                    self.assigns.setdefault(target.id, []).append((stmt.value, stmt))
+        self.assigns: "dict[str, list[tuple[ast.AST, ast.AST]]]" = {}
+        for node in nodes_of(fn, *ASSIGNMENTS):
+            for name, value in assigned_names(node):
+                self.assigns.setdefault(name, []).append((value, node))
 
     def expand(self, expr: ast.AST, owner: ast.AST, skip: "set[str]") -> "list[tuple[ast.AST, ast.AST]]":
         """*expr* and, up to ``_HOPS`` assignments deep, the values of the local names in it; each paired with the statement or call that owns it."""
@@ -153,22 +153,22 @@ def _cap_findings(
     return out
 
 
-def _constant_findings(module_assigns: "list[ast.Assign]", module_scope: "dict[str, Optional[int]]", referenced: "set[str]", lines: "list[str]", rel: str) -> "list[Finding]":
+def _constant_findings(body: "list[ast.stmt]", module_scope: "dict[str, Optional[int]]", referenced: "set[str]", lines: "list[str]", rel: str) -> "list[Finding]":
     out: "list[Finding]" = []
-    for stmt in module_assigns:
-        value = _int_literal(stmt.value)
-        if value is None or not (_MIN_CAP <= value <= _MAX_CAP) or has_marker(lines, MARKER, *own_lines(stmt)):
-            continue
-        for target in stmt.targets:
-            if isinstance(target, ast.Name) and _CONST_NAME.search(target.id) and target.id in referenced and module_scope.get(target.id) is not None:
-                message = f"the module constant {target.id} = {value} is a launch grid size: derive it from the device (multiProcessorCount x resident blocks x waves) or mark `# grid-ok: <reason>`"
-                out.append(Finding(rel, stmt.lineno, RULE, message))
+    for stmt in body:
+        for name, _ in assigned_names(stmt):
+            value = module_scope.get(name)  # None for a name bound twice, or to anything but an integer literal
+            if value is None or not (_MIN_CAP <= value <= _MAX_CAP) or name not in referenced or not _CONST_NAME.search(name):
+                continue
+            if has_marker(lines, MARKER, *own_lines(stmt)):
+                continue
+            message = f"the module constant {name} = {value} is a launch grid size: derive it from the device (multiProcessorCount x resident blocks x waves) or mark `# grid-ok: <reason>`"
+            out.append(Finding(rel, stmt.lineno, RULE, message))
     return out
 
 
 def _findings_in(tree: ast.Module, rel: str, lines: "list[str]") -> "list[Finding]":
-    module_assigns = [n for n in tree.body if isinstance(n, ast.Assign)]
-    module_scope = _bindings(module_assigns)
+    module_scope = _bindings(tree.body)
     found: "list[Finding]" = []
     referenced: "set[str]" = set()
     seen_calls: "set[int]" = set()
@@ -181,7 +181,7 @@ def _findings_in(tree: ast.Module, rel: str, lines: "list[str]") -> "list[Findin
     for call in nodes_of(tree, ast.Call):
         if id(call) not in seen_calls:
             found.extend(_cap_findings(call, None, None, module_scope, lines, rel, referenced))
-    found.extend(_constant_findings(module_assigns, module_scope, referenced, lines, rel))
+    found.extend(_constant_findings(tree.body, module_scope, referenced, lines, rel))
     unique: "dict[int, Finding]" = {}
     for finding in found:
         unique.setdefault(finding.line, finding)

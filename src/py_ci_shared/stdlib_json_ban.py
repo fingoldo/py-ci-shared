@@ -32,6 +32,7 @@ from typing import Any, Optional, Union
 from ._core import Finding, ImportAliases, ParsedFile, ScanResult
 from ._core.node_index import walk as _fast_walk
 from ._core.markers import has_marker
+from ._core.source import spelled_out
 from ._gate_report import report, scan_tree, skip_set
 
 __all__ = ["RULE", "REFRESH_FLAG", "find_stdlib_json_imports", "assert_no_stdlib_json"]
@@ -79,7 +80,7 @@ def _scan_findings(scan: ScanResult, allow: Mapping[str, str]) -> tuple[list[Fin
 
 
 def _file_hits(parsed: ParsedFile) -> list[tuple[int, str]]:
-    if "json" not in parsed.source:
+    if "json" not in spelled_out(parsed.source):
         return []  # an import and an import_module("json") literal both spell the module's name
     lines = parsed.lines
     return [(line, text) for line, text in _imports(parsed.tree) if not has_marker(lines, MARKER, line, bare=True)]

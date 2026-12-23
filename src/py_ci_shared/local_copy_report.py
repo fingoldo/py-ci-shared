@@ -30,12 +30,13 @@ Usage::
 
 from __future__ import annotations
 
+import ast
 import re
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ParsedFile, ScanResult, scan_python
+from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ParsedFile, ScanResult, nodes_of, scan_python
 from ._gate_run import enforce_findings
 
 __all__ = [
@@ -65,7 +66,16 @@ _MIN_NAME_TOKENS = 2
 _MIN_NAME_OVERLAP = 0.8
 #: A copy of a gate WALKS a corpus; a per-site regression test named after the rule (``test_default_via_or_trap_gpu``)
 #: calls the fixed function and walks nothing, so a name match also needs one of these.
-_SCANS_A_CORPUS = re.compile(r"\bast\.(walk|parse)\(|\bNodeVisitor\b|\btokenize\.|\.rglob\(|\.glob\(|\bos\.walk\(")
+#: What a test that scans source files uses, by its last name or by its full one.
+_CORPUS_METHODS = frozenset({"glob", "rglob", "NodeVisitor"})
+_CORPUS_CALLS = frozenset({"ast.walk", "ast.parse", "os.walk"})
+
+
+def _scans_a_corpus(f: ParsedFile) -> bool:
+    """Whether the file walks a tree of files or of syntax nodes itself, whatever the import is called."""
+    aliases = ImportAliases.from_tree(f.tree)
+    names = [name for node in nodes_of(f.tree, ast.Name, ast.Attribute) for name in (*aliases.qualified_names(node), getattr(node, "attr", ""))]
+    return any(name in _CORPUS_CALLS or name.startswith("tokenize.") or name.rpartition(".")[2] in _CORPUS_METHODS for name in names)
 
 #: pyutilz code_audit scanners a consumer runs through ``code_audit_meta``: a local copy of one is as redundant as a copy
 #: of a py_ci_shared module. Name -> the central target to report.
@@ -197,7 +207,9 @@ def find_local_copies(
                 continue
             if _imports_central(f):
                 continue
-            by_name = _name_matches(f.path.stem, catalogue) if _SCANS_A_CORPUS.search(f.source) else []
+            by_name = _name_matches(f.path.stem, catalogue)
+            if by_name and not _scans_a_corpus(f):
+                by_name = []
             by_content = [t for t in _content_matches(f.source, sigs) if t not in by_name]
             for target, how in [*((t, "name") for t in by_name), *((t, "content") for t in by_content)]:
                 findings.append(Finding(f.rel, 1, RULE, f"duplicates central `{target}` (matched by {how}); it does not import py_ci_shared"))

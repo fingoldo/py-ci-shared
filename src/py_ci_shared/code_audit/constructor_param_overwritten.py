@@ -130,7 +130,7 @@ def _param_backed_attributes(init: ast.FunctionDef | ast.AsyncFunctionDef) -> di
 
     for stmt in walk_nodes(init):
 
-        if not isinstance(stmt, ast.Assign):
+        if not isinstance(stmt, (ast.Assign, ast.AnnAssign)):
 
             continue
 
@@ -167,7 +167,7 @@ def _assigns_by_method(methods: list, init: ast.AST, bound: dict) -> "dict[str, 
 
         for stmt in walk_nodes(method):
 
-            if not isinstance(stmt, (ast.Assign, ast.AugAssign)):
+            if not isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)) or stmt.value is None:
 
                 continue
 
@@ -204,7 +204,7 @@ def _direct_config_overwrites(method: Any, bound: dict) -> "list[tuple[str, str,
     """Overwrites inside ``method`` whose assigned expression itself reads config."""
     out: "list[tuple[str, str, str, int]]" = []
     for stmt in walk_nodes(method):
-        if not isinstance(stmt, (ast.Assign, ast.AugAssign)):
+        if not isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
             continue
         if stmt.value is None or not _reads_config(stmt.value):
             continue

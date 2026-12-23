@@ -316,7 +316,8 @@ def find_unguarded_numeric_gates(workflows_dir: Path) -> list[str]:
         return problems
     for path in sorted(workflows_dir.glob("*.y*ml")):
         text = path.read_text(encoding="utf-8", errors="replace")
-        lines = text.splitlines()
+        # a commented-out line neither compares nor guards anything
+        lines = ["" if line.lstrip().startswith("#") else line for line in text.splitlines()]
         for i, line in enumerate(lines, start=1):
             m = _NUMERIC_COMPARE_RE.search(line)
             if not m:

@@ -172,7 +172,7 @@ def _closure_escapes_iteration(closure_node: ast.AST, loop_body: list[ast.stmt])
         if enclosing_call is not None:
             return _call_escape_verdict(enclosing_call, kw_name)
         # No enclosing Call: look at the enclosing statement type.
-        if isinstance(stmt, ast.Assign):
+        if isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
             return True
         if isinstance(stmt, (ast.Return, ast.Yield, ast.YieldFrom)):
             return True

@@ -229,3 +229,15 @@ def test_a_variable_built_skip_after_a_fast_mode_return_guard_is_not_untracked(t
 def test_a_variable_built_skip_with_no_runtime_condition_is_still_untracked(tmp_path):
     body = 'import pytest\n\ndef pytest_collection_modifyitems(config, items):\n    skip_bug = pytest.mark.skip(reason="broken, fix later")\n    for item in items:\n        if "bad" in item.keywords:\n            item.add_marker(skip_bug)\n'
     assert _found(tmp_path, body) == [(RULE_UNTRACKED, 4)]
+
+
+@pytest.mark.parametrize("condition", ["True", "condition=True", "condition=1"])
+def test_a_skipif_that_is_always_true_is_judged_by_keyword_too(tmp_path, condition):
+    body = f'import pytest\n@pytest.mark.skipif({condition}, reason="PROD GAP: the selector keeps the column")\ndef test_a():\n    pass\n'
+    assert [line for _, line in _found(tmp_path, body)] == [2]
+
+
+@pytest.mark.parametrize("condition", ["sys.platform == 'win32'", "condition=sys.platform == 'win32'", "condition=False"])
+def test_a_skipif_that_depends_on_something_is_not_a_deferral(tmp_path, condition):
+    body = f'import sys\nimport pytest\n@pytest.mark.skipif({condition}, reason="PROD GAP: the selector keeps the column")\ndef test_a():\n    pass\n'
+    assert _found(tmp_path, body) == []

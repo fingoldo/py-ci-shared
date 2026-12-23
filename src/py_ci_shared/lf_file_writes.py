@@ -38,6 +38,7 @@ from typing import Any, Optional, Union
 from ._core import Finding, ImportAliases, ParsedFile, ScanResult, child_nodes, tree_cached
 from ._core.node_index import nodes_of, walk as _fast_walk
 from ._core.markers import has_marker, own_lines
+from ._core.source import spelled_out
 from ._gate_report import enclosing_functions, report, scan_tree, skip_set
 
 __all__ = ["DEFAULT_LF_SUFFIXES", "RULE", "REFRESH_FLAG", "find_crlf_writes", "assert_no_crlf_writes"]
@@ -184,7 +185,8 @@ def _target(call: ast.Call, aliases: ImportAliases) -> Optional[ast.expr]:
 
 
 def _file_findings(parsed: ParsedFile, suffixes: Sequence[str], name_pattern: Optional[str]) -> list[Finding]:
-    if "write_text" not in parsed.source and "open" not in parsed.source:
+    text = spelled_out(parsed.source)
+    if "write_text" not in text and "open" not in text:
         return []  # a flagged call is Path.write_text or one of the open spellings (builtins, io, codecs, Path.open), under any import alias
     tree = parsed.tree
     aliases = ImportAliases.from_tree(tree)

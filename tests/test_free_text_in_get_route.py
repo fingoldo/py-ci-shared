@@ -285,3 +285,23 @@ def test_without_a_baseline_any_finding_fails_with_the_fix(tmp_path):
     root = _corpus(tmp_path, {"seed.py": VIOLATION})
     with pytest.raises(AssertionError, match=r"3 free-text-in-get-route finding.*POST body"):
         assert_free_text_in_get_route(root, use_git=False)
+
+
+@pytest.mark.parametrize(
+    "parameter",
+    ["phrase: Opt[str] = Q(default=None, max_length=300)", "phrase: Annot[str, Q(max_length=300)]", "phrase: Annot[Opt[str], Q(max_length=300)] = None"],
+)
+def test_renamed_imports_are_the_same_names(tmp_path, parameter):
+    source = f"""from typing import Annotated as Annot, Optional as Opt
+
+from fastapi import FastAPI, Header as H, Query as Q
+
+app = FastAPI()
+
+
+@app.get("/a")
+def a({parameter}, message: str = H(default="")):
+    return {{}}
+"""
+    (finding,) = _found(tmp_path, source)
+    assert "'phrase' accepts up to 300 characters" in finding.message

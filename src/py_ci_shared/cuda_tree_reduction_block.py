@@ -31,12 +31,15 @@ from __future__ import annotations
 
 import ast
 import re
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Finding, nodes_of, scan_python, walk
+from ._core import Finding, ImportAliases, nodes_of, scan_python, walk
 from ._core.markers import has_marker, own_lines
 from ._core.source import text_lines
+from ._core.shared_helpers import ASSIGNMENTS, assigned_names, name_bindings
+from .cuda_kernel_integer_width import _strip_comments
 
 __all__ = ["MARKER", "RULE", "assert_cuda_tree_reduction_block", "find_cuda_tree_reduction_block"]
 
@@ -48,16 +51,16 @@ _HALVING = re.compile(r"for\s*\(\s*(?:unsigned\s+|int\s+|uint\w*\s+)?\w+\s*=\s*(
 _CONTRACT = re.compile(r"&\s*\(\s*\w+(?:\.\w+)?\s*-\s*1\s*\)|__trap\s*\(")
 
 
-def _kernel_spans(text: str) -> "dict[str, tuple[int, int, int]]":
-    """Kernel name -> where its declaration, its body and what follows it start."""
+def _kernel_spans(code: str) -> "dict[str, tuple[int, int, int]]":
+    """Kernel name -> where its declaration, its body and what follows it start in *code*, a source without its comments."""
     out: "dict[str, tuple[int, int, int]]" = {}
-    for match in _KERNEL.finditer(text):
-        start = text.find("{", match.end())
+    for match in _KERNEL.finditer(code):
+        start = code.find("{", match.end())
         if start < 0:
             continue
         depth, i = 0, start
-        while i < len(text):
-            depth += (text[i] == "{") - (text[i] == "}")
+        while i < len(code):
+            depth += (code[i] == "{") - (code[i] == "}")
             if depth == 0:
                 break
             i += 1
@@ -65,19 +68,21 @@ def _kernel_spans(text: str) -> "dict[str, tuple[int, int, int]]":
     return out
 
 
-def _needs_pow2(text: str, head: int, start: int, end: int) -> bool:
-    """The kernel halves a width that is no literal, and neither its code nor a reviewer says that the width is a power of two."""
-    body = text[start:end]
+def _needs_pow2(text: str, code: str, head: int, start: int, end: int) -> bool:
+    """The kernel halves a width that is no literal, and neither its code nor a reviewer says that the width is a power of two. *code* is *text*
+    without its comments, line for line."""
+    body = code[start:end]
     if all(m.group(1).strip().isdigit() for m in _HALVING.finditer(body)) or _CONTRACT.search(body):
         return False
-    return not has_marker(text_lines(text), MARKER, text.count("\n", 0, head) + 1, text.count("\n", 0, end) + 1, comment="//")
+    return not has_marker(text_lines(text), MARKER, code.count("\n", 0, head) + 1, code.count("\n", 0, end) + 1, comment="//")
 
 
 def _tree_kernels(tree: ast.Module) -> "set[str]":
     names: "set[str]" = set()
     for node in nodes_of(tree, ast.Constant):
         if isinstance(node.value, str) and "__global__" in node.value:
-            names.update(name for name, span in _kernel_spans(node.value).items() if _needs_pow2(node.value, *span))
+            code = _strip_comments(node.value)
+            names.update(name for name, span in _kernel_spans(code).items() if _needs_pow2(node.value, code, *span))
     return names
 
 
@@ -95,30 +100,18 @@ def _pow2_arg(call: ast.Call) -> bool:
     return False
 
 
-def _helper_call(node: ast.AST) -> "Optional[ast.Call]":
-    if isinstance(node, ast.Call):
-        func = node.func
-        if (isinstance(func, ast.Name) and func.id == _HELPER) or (isinstance(func, ast.Attribute) and func.attr == _HELPER):
-            return node
-    return None
-
-
 def _assigns(body: ast.AST) -> "dict[str, list[ast.AST]]":
     out: "dict[str, list[ast.AST]]" = {}
-    for stmt in nodes_of(body, ast.Assign):
-        for target in stmt.targets:
-            if isinstance(target, ast.Name):
-                out.setdefault(target.id, []).append(stmt.value)
+    for name, value in name_bindings(body):
+        out.setdefault(name, []).append(value)
     return out
 
 
 def _module_assigns(tree: ast.Module) -> "dict[str, list[ast.AST]]":
     out: "dict[str, list[ast.AST]]" = {}
     for stmt in tree.body:
-        if isinstance(stmt, ast.Assign):
-            for target in stmt.targets:
-                if isinstance(target, ast.Name):
-                    out.setdefault(target.id, []).append(stmt.value)
+        for name, value in assigned_names(stmt):
+            out.setdefault(name, []).append(value)
     return out
 
 
@@ -133,15 +126,18 @@ def _bound_kernels(values: "list[ast.AST]", functions: "dict[str, ast.AST]", tre
     return names & trees
 
 
-def _unchecked_call(stmt: ast.Assign, local: "dict[str, list[ast.AST]]", lines: "list[str]") -> "Optional[ast.Call]":
-    """The ``block_size_for`` call a plain assignment stores unchanged and unmarked, or ``None``."""
-    call = _helper_call(stmt.value)  # the result is used as is; a wrapper (bit rounding, a min with a cap) is the caller's own adjustment
-    if call is None or not call.args or _pow2_arg(call) or has_marker(lines, MARKER, *own_lines(call)):
-        return None
-    targets = [t.id for t in stmt.targets if isinstance(t, ast.Name)]
-    if not targets or any(len(local.get(t, [])) != 1 for t in targets):
-        return None
-    return call
+def _unchecked_calls(node: ast.AST, local: "dict[str, list[ast.AST]]", lines: "list[str]", aliases: ImportAliases) -> "Iterator[ast.Call]":
+    """The ``block_size_for`` calls an assignment stores unchanged and unmarked, each once."""
+    names: "dict[int, list[str]]" = {}
+    stored: "dict[int, ast.Call]" = {}
+    for name, value in assigned_names(node):
+        # The result is used as is; a wrapper (bit rounding, a min with a cap) is the caller's own adjustment.
+        if isinstance(value, ast.Call) and aliases.called(value) == _HELPER:
+            stored[id(value)] = value
+            names.setdefault(id(value), []).append(name)
+    for key, call in stored.items():
+        if call.args and not _pow2_arg(call) and all(len(local.get(name, [])) == 1 for name in names[key]) and not has_marker(lines, MARKER, *own_lines(call)):
+            yield call
 
 
 def _findings_in(tree: ast.Module, rel: str, lines: "list[str]") -> "list[Finding]":
@@ -149,13 +145,12 @@ def _findings_in(tree: ast.Module, rel: str, lines: "list[str]") -> "list[Findin
     if not trees:
         return []
     functions: "dict[str, ast.AST]" = {fn.name: fn for fn in tree.body if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))}
-    module_assigns = _module_assigns(tree)
+    module_assigns, aliases = _module_assigns(tree), ImportAliases.from_tree(tree)
     out: "list[Finding]" = []
     for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
         local = _assigns(fn)
-        for stmt in nodes_of(fn, ast.Assign):
-            call = _unchecked_call(stmt, local, lines)
-            if call is None or not isinstance(call.args[0], ast.Name):
+        for call in (call for node in nodes_of(fn, *ASSIGNMENTS) for call in _unchecked_calls(node, local, lines, aliases)):
+            if not isinstance(call.args[0], ast.Name):
                 continue
             first = call.args[0].id
             bound = _bound_kernels(local.get(first) or module_assigns.get(first) or [], functions, trees)

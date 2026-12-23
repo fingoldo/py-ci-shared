@@ -177,3 +177,25 @@ class TestAListOfDirectories:
         assert [(f.path, f.rule, f.line) for f in together] == [("a.py", RULE_REWRITE, 2), ("b.py", RULE_REWRITE, 2)]
         assert [(f.path, f.rule, f.line) for f in apart] == [(f.path, f.rule, f.line) for f in together]
         assert len(scan.files) == 2
+
+
+class TestArgumentsByKeyword:
+    """`os.replace(src=tmp, dst=path)`, `np.save(file=tmp, arr=a)` and `open(file=path, mode="w")` do what the positional calls do."""
+
+    def test_the_staged_save(self, tmp_path):
+        body = "import os\nimport numpy as np\ndef save(path, a):\n    tmp = str(path) + '.tmp'\n    np.save(file=tmp, arr=a)\n    os.replace(src=tmp, dst=path)\n"
+        assert _found(tmp_path, body) == [(RULE_NPSAVE, 5)]
+        assert _found(tmp_path, body.replace("'.tmp'", "'.tmp.npy'")) == []
+
+    def test_the_rewrite_in_place(self, tmp_path):
+        positional = "import json\ndef save(cache_path, a):\n    with open(cache_path, 'w') as f:\n        json.dump(a, f)\n"
+        found = _found(tmp_path, positional)
+        assert [rule for rule, _ in found] == [RULE_REWRITE]
+        assert _found(tmp_path, positional.replace("open(cache_path, 'w')", "open(file=cache_path, mode='w')")) == found
+
+
+@pytest.mark.parametrize("binding", ["tmp: str = str(path) + '.tmp'", "tmp, keep = str(path) + '.tmp', True"], ids=["annotated", "unpacked"])
+def test_the_staging_name_is_judged_however_it_is_assigned(tmp_path, binding):
+    body = f"import os\nimport numpy as np\ndef save(path, a):\n    {binding}\n    np.save(tmp, a)\n    os.replace(tmp, path)\n"
+    assert _found(tmp_path, body) == [(RULE_NPSAVE, 5)]
+    assert _found(tmp_path, body.replace("'.tmp'", "'.tmp.npy'")) == []

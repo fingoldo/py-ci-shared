@@ -25,6 +25,7 @@ from pathlib import Path
 
 from ._core import nodes_of, relative_posix, scan_python
 from ._core.node_index import walk as _fast_walk
+from ._core.shared_helpers import assigned
 
 __all__ = ["UnreadParam", "find_unread_init_params", "assert_no_unread_init_params"]
 
@@ -71,17 +72,10 @@ def _store_targets(init: ast.FunctionDef, param: str) -> set[str] | None:
     stored: set[str] = set()
     plain_stores = 0
     for node in _fast_walk(init):
-        if isinstance(node, ast.Assign):
-            targets, value = node.targets, node.value
-        elif isinstance(node, ast.AnnAssign) and node.value is not None:
-            targets, value = [node.target], node.value
-        else:
-            continue
-        if not (isinstance(value, ast.Name) and value.id == param):
-            continue
-        if all(isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id in _SELF_NAMES for t in targets):
-            stored.update(t.attr for t in targets if isinstance(t, ast.Attribute))  # `self.a = self.b = p` stores twice
-            plain_stores += 1
+        pairs = [(target, value) for target, value in assigned(node) if isinstance(value, ast.Name) and value.id == param]
+        if pairs and all(isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id in _SELF_NAMES for t, _ in pairs):
+            stored.update(t.attr for t, _ in pairs if isinstance(t, ast.Attribute))  # `self.a = self.b = p` stores one read twice
+            plain_stores += len({id(value) for _, value in pairs})
     return stored if uses and uses == plain_stores else None
 
 

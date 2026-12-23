@@ -33,6 +33,20 @@ class TestFindTruthinessTests:
         assert len(findings) == 1
         assert "`limit`" in findings[0]
 
+    @pytest.mark.parametrize(
+        ("line", "annotation"),
+        [
+            ("from typing import Optional as _Optional", "_Optional[int]"),
+            ("from typing import Union as U", "U[int, None]"),
+            ("import typing as t", "t.Optional[float]"),
+            ("from decimal import Decimal as D", "D | None"),
+            ("from typing import Optional as Maybe", "'Maybe[int]'"),
+        ],
+    )
+    def test_a_renamed_import_is_the_same_type(self, tmp_path, line, annotation):
+        path = _module(tmp_path, f"{line}\ndef read(limit: {annotation} = None):\n    if limit:\n        return\n")
+        assert len(find_truthiness_tests(path)) == 1
+
     def test_is_not_none_is_accepted(self, tmp_path):
         path = _module(
             tmp_path,
@@ -336,6 +350,28 @@ class TestAttributeTruthiness:
     def test_a_budget_stored_on_self_and_tested_for_truth_is_reported(self, tmp_path):
         """mlframe _cb_gpu_monitor.py:391; `total_iterations` is not a budget name and stays out (BOUND_NAMES)."""
         assert _attr(tmp_path, {"m.py": MONITOR}) == [("m.py:10", "self.time_budget_s")]
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "self.time_budget_s, self.other = time_budget_s, other",
+            "self.time_budget_s = self.other = time_budget_s",
+            "self.time_budget_s: _Optional[float] = time_budget_s",
+        ],
+    )
+    def test_every_spelling_that_stores_the_budget_is_read(self, tmp_path, body):
+        source = f"""
+            from typing import Optional as _Optional
+
+            class Monitor:
+                def __init__(self, time_budget_s: _Optional[float] = None, other: str = ""):
+                    {body}
+
+                def check(self, elapsed):
+                    if self.time_budget_s and elapsed > self.time_budget_s:
+                        return "stop"
+        """
+        assert _attr(tmp_path, {"m.py": source}) == [("m.py:9", "self.time_budget_s")]
 
     def test_a_custom_name_pattern_widens_it(self, tmp_path):
         found = _attr(tmp_path, {"m.py": MONITOR}, bound_names=r"total|budget")

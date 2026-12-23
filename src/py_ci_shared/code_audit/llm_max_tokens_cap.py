@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from .._core.shared_helpers import name_bindings
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_llm_call_missing_max_tokens_cap"]
@@ -32,17 +33,11 @@ def _provider_var_names(tree: ast.AST) -> set[str]:
     in autopsia, where wrapping nine call sites for an attempt archive silently retired a live finding: the
     baselined uncapped call in ``parse.py`` stopped being reported, and nothing about the call had changed.
     """
-    names: set[str] = set()
-    for node in walk_tree(tree):
-        if not isinstance(node, ast.Assign):
-            continue
-        value = node.value
-        if not any(isinstance(inner, ast.Call) and isinstance(inner.func, ast.Name) and inner.func.id == "get_llm_provider" for inner in walk_nodes(value)):
-            continue
-        for target in node.targets:
-            if isinstance(target, ast.Name):
-                names.add(target.id)
-    return names
+    return {
+        name
+        for name, value in name_bindings(tree)
+        if any(isinstance(inner, ast.Call) and isinstance(inner.func, ast.Name) and inner.func.id == "get_llm_provider" for inner in walk_nodes(value))
+    }
 
 
 def scan_llm_call_missing_max_tokens_cap(

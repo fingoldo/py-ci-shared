@@ -74,17 +74,6 @@ _NOT_URL_PARAMS = frozenset({"Depends", "Body", "Header", "Cookie", "Form", "Fil
 _BOUND_FACTORIES = frozenset({"Query", "Path"})
 
 
-def _callee_name(node: ast.AST) -> str:
-    """``Query`` for ``Query(...)`` and ``fastapi.Query(...)``; empty for anything that is not a plain call target."""
-    if isinstance(node, ast.Call):
-        node = node.func
-    if isinstance(node, ast.Attribute):
-        return node.attr
-    if isinstance(node, ast.Name):
-        return node.id
-    return ""
-
-
 def _route_path(decorator: ast.AST) -> Optional[str]:
     """The literal path of ``@x.get("/path", ...)`` / ``@x.get(path="/path")``; ``None`` for any other decorator."""
     if not (isinstance(decorator, ast.Call) and isinstance(decorator.func, ast.Attribute) and decorator.func.attr == "get"):
@@ -96,23 +85,21 @@ def _route_path(decorator: ast.AST) -> Optional[str]:
     return None
 
 
-def _is_text_annotation(annotation: Optional[ast.AST]) -> bool:
+def _is_text_annotation(annotation: Optional[ast.AST], aliases: ImportAliases) -> bool:
     """``str``, ``Optional[str]``, ``str | None`` and ``Annotated[str, ...]``; no annotation means FastAPI's default, ``str``."""
     if annotation is None:
         return True
     if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
         return annotation.value.replace(" ", "") in {"str", "Optional[str]", "str|None", "None|str"}
-    text = unparse_stable(annotation).replace(" ", "")
-    if text in {"str", "Optional[str]", "typing.Optional[str]", "str|None", "None|str"}:
-        return True
-    if text.startswith(("Annotated[", "typing.Annotated[", "typing_extensions.Annotated[")) and isinstance(annotation, ast.Subscript):
-        inner = annotation.slice
-        first = inner.elts[0] if isinstance(inner, ast.Tuple) and inner.elts else inner
-        return _is_text_annotation(first)
-    return False
+    if isinstance(annotation, ast.Subscript):
+        wrapper, inner = aliases.called(annotation.value), annotation.slice
+        if wrapper == "Annotated":
+            return _is_text_annotation(inner.elts[0] if isinstance(inner, ast.Tuple) and inner.elts else inner, aliases)
+        return wrapper == "Optional" and isinstance(inner, ast.Name) and inner.id == "str"
+    return unparse_stable(annotation).replace(" ", "") in {"str", "str|None", "None|str"}
 
 
-def _max_length(annotation: Optional[ast.AST], default: Optional[ast.AST]) -> Optional[int]:
+def _max_length(annotation: Optional[ast.AST], default: Optional[ast.AST], aliases: ImportAliases) -> Optional[int]:
     """A ``max_length=N`` given to ``Query``/``Path`` as the default or inside ``Annotated[...]``."""
     nodes = []
     if default is not None:
@@ -120,19 +107,19 @@ def _max_length(annotation: Optional[ast.AST], default: Optional[ast.AST]) -> Op
     if annotation is not None:
         nodes.extend(n for n in shared_walk(annotation) if isinstance(n, ast.Call))
     for node in nodes:
-        if isinstance(node, ast.Call) and _callee_name(node) in _BOUND_FACTORIES:
+        if isinstance(node, ast.Call) and aliases.called(node) in _BOUND_FACTORIES:
             for kw in node.keywords:
                 if kw.arg == "max_length" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, int):
                     return int(kw.value.value)
     return None
 
 
-def _is_non_url_source(annotation: Optional[ast.AST], default: Optional[ast.AST]) -> bool:
+def _is_non_url_source(annotation: Optional[ast.AST], default: Optional[ast.AST], aliases: ImportAliases) -> bool:
     """A parameter FastAPI reads from the body, a header, a cookie or a dependency is not text in the URL."""
-    if default is not None and _callee_name(default) in _NOT_URL_PARAMS:
+    if default is not None and aliases.called(default) in _NOT_URL_PARAMS:
         return True
     if annotation is not None:
-        return any(isinstance(n, ast.Call) and _callee_name(n) in _NOT_URL_PARAMS for n in shared_walk(annotation))
+        return any(isinstance(n, ast.Call) and aliases.called(n) in _NOT_URL_PARAMS for n in shared_walk(annotation))
     return False
 
 
@@ -147,8 +134,8 @@ def _parameters(func: Union[ast.FunctionDef, ast.AsyncFunctionDef]) -> list[tupl
 
 
 def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, names: frozenset[str], min_length: int) -> list[Finding]:
-    """The free-text parameters of every GET route in one parsed file."""
-    del aliases  # route decorators are matched by shape (``<x>.get("/path")``), not by an imported name
+    """The free-text parameters of every GET route in one parsed file. A route decorator is matched by its shape (``<x>.get("/path")``), not by an
+    imported name."""
     out: list[Finding] = []
     for node in shared_walk(tree):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -161,11 +148,11 @@ def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, names: froz
             in_path = set(_PATH_PARAM.findall(path))
             seen: set[str] = set()
             for name, annotation, default in _parameters(node):
-                if name in seen or _is_non_url_source(annotation, default):
+                if name in seen or _is_non_url_source(annotation, default, aliases):
                     continue
-                if not (_is_text_annotation(annotation) or name in in_path):
+                if not (_is_text_annotation(annotation, aliases) or name in in_path):
                     continue
-                bound = _max_length(annotation, default)
+                bound = _max_length(annotation, default, aliases)
                 by_name = name.lower() in names
                 by_bound = bound is not None and bound >= min_length and not _IDENTIFIER_NAME.search(name)
                 if not (by_name or by_bound):

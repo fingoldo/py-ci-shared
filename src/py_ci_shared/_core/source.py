@@ -22,9 +22,11 @@ import hashlib
 import io
 import os
 import re
+import sys
 import threading
 import time
 import tokenize
+import unicodedata
 from pathlib import Path
 from typing import Optional, Union
 
@@ -165,13 +167,42 @@ def _blank(lines: "list[str]", node: ast.expr) -> None:
 
 
 def code_text(source: str, *nodes: ast.AST) -> str:
-    """The source of *nodes* without comments and docstrings: where a rule may look for a word that clears the code (see :func:`code_lines`)."""
+    """The source of *nodes* without comments and docstrings, spelled out: where a rule may look for a word that clears the code (see :func:`code_lines`
+    and :func:`spelled_out`)."""
     lines = list(code_lines(source))
     for node in nodes:
         for statement in nodes_of(node, ast.Expr):
             if isinstance(statement.value, ast.Constant) and isinstance(statement.value.value, str):
                 _blank(lines, statement.value)
-    return "\n".join(segment(lines, node) or "" for node in nodes)
+    return spelled_out("\n".join(segment(lines, node) or "" for node in nodes))
+
+
+_ESCAPED = re.compile(r"\\\\|\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|([0-7]{1,3})|N\{([^}\n]+)\}|\r?\n)")
+_BEYOND_ASCII = re.compile(r"[^\x00-\x7f]+")
+
+
+def _unescaped(match: "re.Match[str]") -> str:
+    """What one escape of a string literal stands for; an escaped backslash stays as it is, a line continued inside the literal joins."""
+    two, four, eight, octal, name = match.groups()
+    if name:
+        try:
+            return unicodedata.lookup(name)
+        except KeyError:  # best-effort: no such character, so the text is no literal Python would accept
+            return ""
+    digits = two or four or eight
+    if digits or octal:
+        code = int(digits, 16) if digits else int(octal, 8)
+        return chr(code) if code <= sys.maxunicode else ""
+    return match.group() if match.group() == "\\\\" else ""
+
+
+def spelled_out(source: str) -> str:
+    """*source* with the escapes decoded and the letters of its names as Python reads them (NFKC): the text in which to look a word up.
+
+    For a gate that skips a file because its text does not hold a word: ``"\\x2ftmp"`` is ``/tmp`` and ``ｅnviron`` is ``environ``, and the raw text holds
+    neither. Positions move, so nothing else may be read from the result. A word split over two adjacent literals (``"/t" "mp"``) stays split."""
+    text = _ESCAPED.sub(_unescaped, source) if "\\" in source else source
+    return text if text.isascii() else _BEYOND_ASCII.sub(lambda run: unicodedata.normalize("NFKC", run.group()), text)
 
 
 def read_bytes_cached(path: PathLike) -> bytes:

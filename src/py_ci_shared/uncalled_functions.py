@@ -59,6 +59,7 @@ from ._core import Baseline, UnparsedFilesError, child_nodes, refresh_requested,
 from ._core import walk as shared_walk
 from ._core.scopes import iter_scopes, scope_bodies
 from ._core.node_index import tree_memo
+from ._core.shared_helpers import exported_by
 
 __all__ = [
     "CATEGORIES",
@@ -340,16 +341,12 @@ def _facade_exports(tree: ast.Module, module: str) -> Iterator[tuple[str, str]]:
             for alias in node.names:
                 if alias.name != "*":
                     yield alias.asname or alias.name, f"re-exported by {module}"
-        elif isinstance(node, ast.Assign) and _binds_all(node):
-            for elt in _string_items(node.value):
+        else:
+            for elt in _string_items(exported_by(node)):
                 yield elt, f"listed in __all__ of {module}"
 
 
-def _binds_all(node: ast.Assign) -> bool:
-    return any(isinstance(target, ast.Name) and target.id == "__all__" for target in node.targets)
-
-
-def _string_items(value: ast.expr) -> Iterator[str]:
+def _string_items(value: Optional[ast.expr]) -> Iterator[str]:
     if isinstance(value, (ast.List, ast.Tuple)):
         for elt in value.elts:
             if isinstance(elt, ast.Constant) and isinstance(elt.value, str):

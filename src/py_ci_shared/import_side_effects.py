@@ -50,6 +50,8 @@ from ._core import (
     scan_python,
     write_ratchet,
 )
+from ._core.shared_helpers import assigned
+from ._core.source import spelled_out
 
 logger = logging.getLogger(__name__)
 
@@ -111,8 +113,8 @@ def import_time_env_mutations(tree: ast.Module) -> list[tuple[int, str]]:
     out: list[tuple[int, str]] = []
     for node in _import_time_nodes(tree):
         hit = False
-        if isinstance(node, (ast.Assign, ast.AugAssign)):
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            targets = [node.target] if isinstance(node, ast.AugAssign) else [target for target, _ in assigned(node)]
             hit = any(
                 (isinstance(t, ast.Subscript) and _is_environ(t.value, aliases)) or (isinstance(node, ast.AugAssign) and _is_environ(t, aliases))
                 for t in targets
@@ -139,7 +141,8 @@ def _scan_env(root: Path, pattern: str) -> tuple[int, list[str], list[str]]:
     scan = scan_python(files, root=root)
     keys: list[str] = []
     for parsed in scan:
-        if not any(word in parsed.source for word in _ENV_WORDS):
+        spelled = spelled_out(parsed.source)
+        if not any(word in spelled for word in _ENV_WORDS):
             continue  # a write, del or putenv names `environ`, `putenv` or `unsetenv` (under any import alias): a file spelling none of them has none
         seen: Counter[str] = Counter()
         for _line, text in import_time_env_mutations(parsed.tree):

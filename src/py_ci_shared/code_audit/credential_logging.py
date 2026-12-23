@@ -98,7 +98,8 @@ def _str_constant(node: ast.AST | None) -> str | None:
 
 def _redacting_assign_lines(tree: ast.AST) -> set[int]:
     """Line numbers of assignments whose value is a redaction call or split (code, never comments)."""
-    return {node.lineno for node in walk_tree(tree) if isinstance(node, ast.Assign) and _REDACT_HINT_RE.search(unparse_stable(node.value))}
+    assignments = (node for node in walk_tree(tree) if isinstance(node, (ast.Assign, ast.AnnAssign)))
+    return {node.lineno for node in assignments if node.value is not None and _REDACT_HINT_RE.search(unparse_stable(node.value))}
 
 
 def _has_redaction_hint(call: ast.Call, redacting_lines: set[int]) -> bool:

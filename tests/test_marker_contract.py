@@ -145,7 +145,7 @@ def _mark(gate: str, root: Path, places: "dict[Path, set[int]]", use: Use, names
             if marked is None:
                 return False
             lines = marked
-        path.write_text("\n".join(lines), encoding="utf-8", newline="")
+        path.write_bytes("\n".join(lines).encode("utf-8"))
     return True
 
 

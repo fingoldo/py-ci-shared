@@ -56,7 +56,7 @@ logger = logging.getLogger(__name__)
 
 @corpus_index(merge_sets)
 def _defined_names(root: Path, exclude_dirs: frozenset[str]) -> set[str]:
-    """Every function, class, and method name defined anywhere in the tree, plus imported names."""
+    """Every function, class, and method name defined anywhere in the tree, plus imported names and assigned variables."""
     names: set[str] = set()
     for py in _iter_py_files(root, exclude_dirs):
         tree = _safe_parse(py)
@@ -69,8 +69,8 @@ def _defined_names(root: Path, exclude_dirs: frozenset[str]) -> set[str]:
                 names.update(a.asname or a.name for a in node.names)
             elif isinstance(node, ast.Import):
                 names.update((a.asname or a.name).split(".")[-1] for a in node.names)
-            elif isinstance(node, ast.Assign):
-                names.update(t.id for t in node.targets if isinstance(t, ast.Name))
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                names.add(node.id)
     return names
 
 

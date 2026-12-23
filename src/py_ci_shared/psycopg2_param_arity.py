@@ -35,6 +35,7 @@ from typing import Optional, Union
 from ._core import Baseline, Finding, scan_python
 from ._core import walk as shared_walk
 from ._core.node_index import binop_operands
+from ._core.shared_helpers import assigned_names, stored_targets
 
 __all__ = ["DEFAULT_SQL_CALLS", "RULE", "assert_psycopg2_param_arity", "find_psycopg2_param_arity", "placeholders"]
 
@@ -71,17 +72,15 @@ def _text(node: ast.expr | None, names: Mapping[str, str]) -> str | None:
 
 def _bindings(tree: ast.Module) -> dict[str, list[ast.expr | None]]:
     """Every module-level binding of each name; ``None`` stands for a binding that is not a plain assignment (``+=``)."""
-    assigned: dict[str, list[ast.expr | None]] = {}
+    bound: dict[str, list[ast.expr | None]] = {}
     for stmt in tree.body:
-        if isinstance(stmt, ast.Assign):
-            for target in stmt.targets:
-                if isinstance(target, ast.Name):
-                    assigned.setdefault(target.id, []).append(stmt.value)
-        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
-            assigned.setdefault(stmt.target.id, []).append(stmt.value)
-        elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
-            assigned.setdefault(stmt.target.id, []).append(None)
-    return assigned
+        plain = assigned_names(stmt)
+        for name, value in plain:
+            bound.setdefault(name, []).append(value)
+        for target in stored_targets(stmt):
+            if isinstance(target, ast.Name) and target.id not in dict(plain):
+                bound.setdefault(target.id, []).append(None)
+    return bound
 
 
 def _module_texts(tree: ast.Module) -> dict[str, str]:

@@ -45,6 +45,7 @@ from typing import Optional, Union
 from ._core import DEFAULT_EXCLUDE, UNJUSTIFIED_MARKER, Baseline, EmptyScanError, Finding, ParsedFile, scan_python
 from ._core import walk as shared_walk
 from ._core.scan import ScanResult
+from ._core.shared_helpers import assigned_names
 from .sql_verifier_coverage import DEFAULT_STATEMENT_STARTS, _module_name, _scan, sql_constants
 
 __all__ = ["RULE", "assert_every_statement_has_an_engine_test", "find_statements_without_engine_test"]
@@ -77,12 +78,10 @@ def _is_marker(expr: ast.expr, markers: frozenset[str]) -> bool:
 
 def _module_marked(tree: ast.Module, markers: frozenset[str]) -> bool:
     for node in tree.body:
-        if isinstance(node, (ast.Assign, ast.AnnAssign)):
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            if any(isinstance(t, ast.Name) and t.id == "pytestmark" for t in targets) and node.value is not None:
-                values = node.value.elts if isinstance(node.value, (ast.List, ast.Tuple)) else [node.value]
-                if any(_is_marker(v, markers) for v in values):
-                    return True
+        marks = dict(assigned_names(node)).get("pytestmark")
+        values = marks.elts if isinstance(marks, (ast.List, ast.Tuple)) else [marks]
+        if any(value is not None and _is_marker(value, markers) for value in values):
+            return True
     return False
 
 
@@ -158,10 +157,8 @@ def _lines(scan: ScanResult) -> dict[str, tuple[str, int]]:
     for parsed in scan:
         module = _module_name(parsed.rel)
         for node in parsed.tree.body:
-            if isinstance(node, (ast.Assign, ast.AnnAssign)):
-                for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
-                    if isinstance(target, ast.Name):
-                        out.setdefault(f"{module}.{target.id}", (parsed.rel, node.lineno))
+            for name, _ in assigned_names(node):
+                out.setdefault(f"{module}.{name}", (parsed.rel, node.lineno))
     return out
 
 

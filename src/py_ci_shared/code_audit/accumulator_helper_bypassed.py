@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from .._core.shared_helpers import assigned_names
 from ._base import (
     walk_tree,
     Finding,
@@ -85,7 +86,7 @@ def _module_assigned_names(tree: ast.Module) -> frozenset[str]:
     Narrower on purpose than ``_base.module_level_names``, which also counts imports and def/class
     names: a function name is not a structure this rule can be written around.
     """
-    return frozenset(target.id for stmt in tree.body if isinstance(stmt, ast.Assign) for target in stmt.targets if isinstance(target, ast.Name))
+    return frozenset(name for stmt in tree.body for name, _ in assigned_names(stmt))
 
 
 def _called_names(tree: ast.Module) -> set[str]:

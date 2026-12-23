@@ -240,6 +240,7 @@ def test_guard_helpers_are_found_without_a_walk_of_every_function(monkeypatch):
     import ast
 
     from py_ci_shared import lock_held_across_io as module
+    from py_ci_shared._core import node_index
 
     source = (
         "import threading\n\n_state_lock = threading.Lock()\n\n\ndef guard():\n    with _state_lock:\n        return 1\n\n\ndef outer():\n    def inner():\n        with guard():\n            return 2\n    return inner\n\n\n"
@@ -250,5 +251,6 @@ def test_guard_helpers_are_found_without_a_walk_of_every_function(monkeypatch):
     def refuse(*args, **kwargs):
         raise AssertionError("walk of a function subtree")
 
-    monkeypatch.setattr(module, "shared_walk", refuse)
+    assert not {"walk", "shared_walk"} & set(vars(module)), "the module walks trees again: refuse its walk here too"
+    monkeypatch.setattr(node_index, "walk", refuse)
     assert module._module_lock_names(tree) == frozenset({"_state_lock", "guard", "outer", "inner", "m"})

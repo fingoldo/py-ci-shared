@@ -218,3 +218,22 @@ def test_a_banned_target_is_found_in_either_branch_of_a_fallback_import(tmp_path
 
 def test_a_comprehension_variable_named_like_a_library_is_no_finding(tmp_path):
     assert _unsafe(tmp_path, "import pickle\n\n\ndef f(readers, b):\n    return [pickle.loads(b) for pickle in readers]\n") == []
+
+
+@pytest.mark.parametrize(
+    "source, last",
+    [
+        ("from numba import njit as _njit\n_njit(f)\n", "njit"),
+        ("from numba import njit\nnjit(f)\n", "njit"),
+        ("import numpy as np\nnp.sort(x)\n", "sort"),
+        ("import numpy.linalg as la\nla.norm(x)\n", "norm"),
+        ("def local(x): ...\nlocal(1)\n", "local"),
+        ("table[0](1)\n", None),
+        ("make()(1)\n", None),
+    ],
+)
+def test_called_is_the_last_name_as_the_module_spells_it(source, last):
+    tree = ast.parse(source)
+    call = next(node.value for node in tree.body if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call))
+    aliases = ImportAliases.from_tree(tree)
+    assert aliases.called(call) == aliases.called(call.func if last else call) == last

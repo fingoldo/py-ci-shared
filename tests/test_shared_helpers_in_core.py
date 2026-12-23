@@ -5,9 +5,12 @@ private name. The identity check fails while a scanner still carries its own cop
 
 from __future__ import annotations
 
+import ast
 import importlib
 
 import pytest
+
+from py_ci_shared._core.shared_helpers import argument, assigned, assigned_names, constant_of, exported_by, name_bindings, stored_targets
 
 CORE = "py_ci_shared._core.shared_helpers"
 
@@ -72,3 +75,83 @@ def test_what_a_test_path_is(rel: str, expected: bool):
 
     assert is_test_path(rel) is expected
     assert is_test_file(rel) is expected
+
+
+def _node(text: str) -> ast.AST:
+    """The statement *text* is; for a bare expression, the expression itself."""
+    statement = ast.parse(text).body[0]
+    return statement.value if isinstance(statement, ast.Expr) else statement
+
+
+def _shown(nodes) -> list:
+    return [ast.unparse(node) for node in nodes]
+
+
+#: statement -> (the ``target = value`` pairs, every place it writes)
+ASSIGNED = {
+    "x = v": (["x = v"], ["x"]),
+    "x: T = v": (["x = v"], ["x"]),
+    "x: T": ([], []),
+    "(x := v)": (["x = v"], ["x"]),
+    "a = b = v": (["a = v", "b = v"], ["a", "b"]),
+    "a, b = v, w": (["a = v", "b = w"], ["a", "b"]),
+    "a, (b, c) = v, (w, x)": (["a = v", "b = w", "c = x"], ["a", "b", "c"]),
+    "a, b = f()": (["(a, b) = f()"], ["a", "b"]),
+    "a, *b = v, w": (["(a, *b) = (v, w)"], ["a", "b"]),
+    "o.a, d[k] = v, w": (["o.a = v", "d[k] = w"], ["o.a", "d[k]"]),
+    "x += v": ([], ["x"]),
+    "f(x)": ([], []),
+}
+
+
+@pytest.mark.parametrize("statement", ASSIGNED)
+def test_what_a_statement_assigns_and_where_it_writes(statement):
+    pairs, written = ASSIGNED[statement]
+    node = _node(statement)
+    assert [f"{target} = {value}" for target, value in zip(_shown(t for t, _ in assigned(node)), _shown(v for _, v in assigned(node)))] == pairs
+    assert _shown(stored_targets(node)) == written
+
+
+def test_only_plain_names_are_assigned_names():
+    assert [name for name, _ in assigned_names(_node("a, o.b, d[k] = 1, 2, 3"))] == ["a"]
+    assert sorted(name for name, _ in name_bindings(ast.parse("a = 1\ndef f():\n    b: int = 2\n    if (c := 3):\n        d = e = 4\n"))) == ["a", "b", "c", "d", "e"]
+
+
+@pytest.mark.parametrize("statement", ["__all__ = [a]", "__all__: list[str] = [a]", "__all__ += [a]", "x, __all__ = 1, [a]"])
+def test_every_way_to_fill_all_is_an_export(statement):
+    value = exported_by(_node(statement))
+    assert value is not None and ast.unparse(value) == "[a]"
+
+
+@pytest.mark.parametrize("statement", ["all_ = [a]", "x += [a]", "__all__: list[str]", "m.__all__ = [a]"])
+def test_nothing_else_is_an_export(statement):
+    assert exported_by(_node(statement)) is None
+
+
+@pytest.mark.parametrize(("call", "found"), [("f(a, b)", "b"), ("f(a, dst=b)", "b"), ("f(a, target=b)", "b"), ("f(a)", None), ("f(a, other=b)", None)])
+def test_an_argument_is_found_by_position_and_by_name(call, found):
+    value = argument(_node(call), 1, "dst", "target")
+    assert (None if value is None else ast.unparse(value)) == found
+
+
+CONSTANTS = {
+    "daemon = True\nuse(daemon)": True,
+    "daemon: bool = True\nuse(daemon)": True,
+    "daemon, name = True, 'x'\nuse(daemon)": True,
+    "use(True)": True,
+    "daemon = True\ndaemon = f()\nuse(daemon)": None,
+    "daemon = True\ndaemon |= x\nuse(daemon)": None,
+    "daemon = True\ndef g(daemon): use(daemon)": None,
+    "daemon = True\nfor daemon in x: pass\nuse(daemon)": None,
+    "daemon = True\nfrom m import daemon\nuse(daemon)": None,
+    "daemon = f()\nuse(daemon)": None,
+    "use(daemon)": None,
+}
+
+
+@pytest.mark.parametrize("source", CONSTANTS)
+def test_a_name_stands_for_a_constant_only_when_one_place_binds_it(source):
+    tree = ast.parse(source)
+    passed = next(node.args[0] for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "use")
+    known = constant_of(passed, tree)
+    assert (None if known is None else known.value) == CONSTANTS[source]

@@ -124,3 +124,9 @@ def test_text_mode_sees_async_sleeps_in_a_file_that_does_not_parse(tmp_path, cal
 @pytest.mark.parametrize("call", ["asyncio.sleep(0)", "asyncio.sleep()", "trio.sleep( 0 )"])
 def test_text_mode_exempts_the_zero_and_no_argument_yield(tmp_path, call):
     assert _waits(tmp_path, "tests/test_a.py", f"async def t(:\n    await {call}\n", mode="text") == []
+
+
+@pytest.mark.parametrize("call, waits", [("asyncio.sleep(delay=0)", False), ("asyncio.sleep(0)", False), ("asyncio.sleep(delay=0.5)", True), ("asyncio.sleep(delay=pause)", True)])
+def test_a_sleep_of_zero_by_keyword_only_yields(tmp_path: Path, call: str, waits: bool) -> None:
+    _tree(tmp_path, "tests/test_poll.py", f"import asyncio\n\n\nasync def test_x(pause):\n    await {call}\n")
+    assert bool(find_wallclock_test_waits(tmp_path)) is waits

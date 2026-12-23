@@ -61,6 +61,7 @@ from typing import Optional, Union
 from ._core import Baseline, Finding, ImportAliases, ParsedFile, child_nodes, scan_python
 from ._core import walk as shared_walk
 from ._core.aliases import resolve_relative
+from ._core.shared_helpers import argument
 
 __all__ = ["RULE", "assert_import_time_global_side_effects", "find_import_time_global_side_effects"]
 
@@ -131,15 +132,6 @@ def _walk(node: ast.AST) -> Iterator[ast.AST]:
         stack.extend(c for c in child_nodes(current) if not isinstance(c, ast.Lambda))
 
 
-def _arg(call: ast.Call, index: int, name: str) -> Optional[ast.AST]:
-    if index < len(call.args):
-        return call.args[index]
-    for kw in call.keywords:
-        if kw.arg == name:
-            return kw.value
-    return None
-
-
 def _is_str(node: Optional[ast.AST], value: str) -> bool:
     return isinstance(node, ast.Constant) and node.value == value
 
@@ -147,13 +139,13 @@ def _is_str(node: Optional[ast.AST], value: str) -> bool:
 def _blanket_warnings(call: ast.Call, qualified: str, aliases: ImportAliases) -> bool:
     """``filterwarnings("ignore")`` / ``simplefilter("ignore")`` with nothing narrowing it."""
     simple = qualified == "warnings.simplefilter"
-    if not _is_str(_arg(call, 0, "action"), "ignore"):
+    if not _is_str(argument(call, 0, "action"), "ignore"):
         return False
     if simple:
-        category, narrowing = _arg(call, 1, "category"), [_arg(call, 2, "lineno")]
+        category, narrowing = argument(call, 1, "category"), [argument(call, 2, "lineno")]
     else:
-        category = _arg(call, 2, "category")
-        narrowing = [_arg(call, 1, "message"), _arg(call, 3, "module"), _arg(call, 4, "lineno")]
+        category = argument(call, 2, "category")
+        narrowing = [argument(call, 1, "message"), argument(call, 3, "module"), argument(call, 4, "lineno")]
     for extra in narrowing:
         if extra is None or _is_str(extra, "") or (isinstance(extra, ast.Constant) and extra.value == 0):
             continue
@@ -167,7 +159,7 @@ def _is_root_logger(node: ast.AST, aliases: ImportAliases, bound: set[str]) -> b
     if isinstance(node, ast.Name):
         return node.id in bound
     if isinstance(node, ast.Call) and aliases.qualified_name(node) == "logging.getLogger":
-        arg = _arg(node, 0, "name")
+        arg = argument(node, 0, "name")
         return arg is None or (isinstance(arg, ast.Constant) and arg.value in (None, "", "root"))
     return aliases.qualified_name(node) == "logging.root"
 

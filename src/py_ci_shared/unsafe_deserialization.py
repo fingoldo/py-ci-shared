@@ -48,6 +48,8 @@ from ._core import walk as shared_walk
 from ._core.node_index import tree_memo
 from ._core.markers import has_marker, own_lines
 from ._core.scopes import iter_scopes
+from ._core.source import spelled_out
+from ._core.shared_helpers import constant_of
 
 logger = logging.getLogger(__name__)
 
@@ -312,37 +314,37 @@ def _yaml_message(node: ast.Call, qualified: str, aliases: ImportAliases) -> Opt
     return None
 
 
-def _flag_is(node: ast.Call, name: str, value: object) -> bool:
-    flag = _kw(node, name)
-    return isinstance(flag, ast.Constant) and flag.value is value
+def _flag_is(node: ast.Call, name: str, value: object, tree: ast.Module) -> bool:
+    flag = constant_of(_kw(node, name), tree)
+    return flag is not None and flag.value is value
 
 
-def _torch_message(node: ast.Call) -> Optional[str]:
-    if not _flag_is(node, "weights_only", True):
+def _torch_message(node: ast.Call, tree: ast.Module) -> Optional[str]:
+    if not _flag_is(node, "weights_only", True, tree):
         return "torch.load without weights_only=True unpickles the checkpoint, which executes code"
     return None
 
 
-def _numpy_message(node: ast.Call) -> Optional[str]:
-    flag = _kw(node, "allow_pickle")
-    if isinstance(flag, ast.Constant) and flag.value is True:
+def _numpy_message(node: ast.Call, tree: ast.Module) -> Optional[str]:
+    if _flag_is(node, "allow_pickle", True, tree):
         return "np.load(allow_pickle=True) unpickles object arrays, which executes code"
-    if flag is not None and not isinstance(flag, ast.Constant):
+    flag = _kw(node, "allow_pickle")
+    if flag is not None and constant_of(flag, tree) is None:
         return "np.load(allow_pickle=<variable>) may unpickle object arrays, which executes code; pass the literal False"
     return None
 
 
-def _keyword_loader_message(node: ast.Call, qualified: str, aliases: ImportAliases) -> Optional[str]:
+def _keyword_loader_message(node: ast.Call, qualified: str, aliases: ImportAliases, tree: ast.Module) -> Optional[str]:
     """(b)(c)(e) The message for a ``torch.load`` / ``np.load`` / ``yaml.load`` call (*qualified*) that unpickles or constructs arbitrary objects, else None."""
     if qualified == "torch.load":
-        return _torch_message(node)
+        return _torch_message(node, tree)
     if qualified in ("numpy.load", "np.load"):
-        return _numpy_message(node)
+        return _numpy_message(node, tree)
     if qualified in _KERAS_LOADERS:
-        return "load_model(safe_mode=False) deserialises Lambda layers and custom code, which executes it" if _flag_is(node, "safe_mode", False) else None
+        return "load_model(safe_mode=False) deserialises Lambda layers and custom code, which executes it" if _flag_is(node, "safe_mode", False, tree) else None
     if qualified in ("ruamel.yaml.YAML", "ruamel.yaml.main.YAML"):
-        typ = _kw(node, "typ")
-        if isinstance(typ, ast.Constant) and typ.value == "unsafe":
+        typ = constant_of(_kw(node, "typ"), tree)
+        if typ is not None and typ.value == "unsafe":
             return "ruamel YAML(typ='unsafe') can construct arbitrary Python objects; use typ='safe'"
         return None
     if qualified in ("yaml.load", "yaml.load_all", "yaml.unsafe_load", "yaml.unsafe_load_all", "yaml.full_load", "yaml.full_load_all"):
@@ -354,7 +356,7 @@ def _check_keyword_loaders(tree: ast.Module, aliases: ImportAliases, sink: _Sink
     """(b)(c)(e) Keyword-driven loaders anywhere in the file."""
     for node in shared_walk(tree):
         if isinstance(node, ast.Call):
-            messages = (_keyword_loader_message(node, name, aliases) for name in aliases.qualified_names(node))
+            messages = (_keyword_loader_message(node, name, aliases, tree) for name in aliases.qualified_names(node))
             message = next((text for text in messages if text is not None), None)
             if message is not None:
                 sink.report(node, message)
@@ -594,7 +596,8 @@ def find_unsafe_deserialization(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: list[Finding] = []
     for parsed in scan:
-        if any(fragment in parsed.rel for fragment in skipped) or not any(word in parsed.source for word in _SINK_WORDS):
+        text = spelled_out(parsed.source)
+        if any(fragment in parsed.rel for fragment in skipped) or not any(word in text for word in _SINK_WORDS):
             continue  # every sink spells load, pickle, shelve or yaml/YAML (marshal and joblib loads, read_pickle, jsonpickle, ruamel YAML included)
         out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree, scoped=True), parsed.lines))
     return sorted(out, key=lambda f: (f.path, f.line))

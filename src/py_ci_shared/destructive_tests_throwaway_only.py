@@ -198,11 +198,6 @@ def _marker_names(node: ast.AST, aliases: ImportAliases) -> Optional[str]:
     return None
 
 
-def _callee_name(call: ast.Call) -> str:
-    func = call.func
-    return func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
-
-
 def _env_key(node: ast.AST, aliases: ImportAliases) -> Optional[tuple[int, str]]:
     """``(line, key)`` when *node* reads an environment-style mapping with a constant string key: ``environ["K"]``,
     ``environ.get("K")``, ``getenv("K")``, or the same on any other mapping (a dotenv dict). A store is not a read."""
@@ -250,7 +245,7 @@ def _facts(
 def _call_facts(
     node: ast.Call, aliases: ImportAliases, facts: _Facts, *, accessors: frozenset[str], forbidden: frozenset[str], connects: frozenset[str]
 ) -> None:
-    name = _callee_name(node)
+    name = aliases.called(node) or ""
     if (aliases.qualified_name(node) or "") in connects:
         facts.connects = True
     if name in accessors or (name == "usefixtures" and any(isinstance(a, ast.Constant) and a.value in accessors for a in node.args)):
@@ -350,10 +345,11 @@ def _guarded_dirs(roots: Sequence[Path], repo_root: Path, guards: frozenset[str]
             if conftest.name != "conftest.py":
                 continue
             tree = parse_file(conftest)
+            aliases = ImportAliases.from_tree(tree)
             for node in shared_walk(tree):
                 if not (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("pytest_")):
                     continue
-                if any(isinstance(c, ast.Call) and _callee_name(c) in guards for c in shared_walk(node)):
+                if any(isinstance(c, ast.Call) and aliases.called(c) in guards for c in shared_walk(node)):
                     rel = conftest.resolve().relative_to(repo_root.resolve()).as_posix()
                     dirs.add(posixpath.dirname(rel))
     return dirs

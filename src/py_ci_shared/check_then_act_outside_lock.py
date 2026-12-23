@@ -36,6 +36,7 @@ from typing import Optional, Union
 
 from ._core.node_index import nodes_of, parent_map, tree_memo
 from ._core import Finding, ParsedFile, child_nodes, scan_python
+from ._core.shared_helpers import assigned_names, stored_targets
 from .lock_held_across_io import is_lock_like, module_lock_names
 
 __all__ = ["RULE", "assert_no_check_then_act_outside_lock", "find_check_then_act_outside_lock"]
@@ -70,13 +71,7 @@ def _is_dict_value(value: ast.AST) -> bool:
 
 
 def _module_dicts(tree: ast.Module) -> frozenset[str]:
-    names: set[str] = set()
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and _is_dict_value(node.value):
-            names.update(t.id for t in node.targets if isinstance(t, ast.Name))
-        elif isinstance(node, ast.AnnAssign) and node.value is not None and _is_dict_value(node.value) and isinstance(node.target, ast.Name):
-            names.add(node.target.id)
-    return frozenset(names)
+    return frozenset(name for node in tree.body for name, value in assigned_names(node) if _is_dict_value(value))
 
 
 def _key_of(node: ast.AST, module_dicts: frozenset[str]) -> Optional[_Key]:
@@ -121,8 +116,7 @@ def _record_write(
         keys = (_key_of(t.value, module_dicts) for t in node.targets if isinstance(t, ast.Subscript))
         acts.extend(_Access(key, node.lineno, locks, guarded and bool(locks)) for key in keys if key is not None)
         return
-    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-    for target in targets:
+    for target in stored_targets(node):
         if isinstance(target, ast.Subscript):
             key = _key_of(target.value, module_dicts)
             if key is not None:

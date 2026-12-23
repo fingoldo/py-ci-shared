@@ -31,6 +31,7 @@ from typing import Any, Optional, Union
 from ._core import ImportAliases, ScanResult, scan_python
 from ._core.node_index import walk as _fast_walk
 from ._core.node_index import dotted_chain
+from ._core.shared_helpers import argument, assigned_names
 
 __all__ = [
     "DEFAULT_EXCLUDED_PREFIXES",
@@ -72,15 +73,11 @@ def _is_patch_call(call: ast.Call, aliases: ImportAliases) -> bool:
 
 def _target(call: ast.Call) -> str:
     """The full dotted symbol a patch call replaces: ``"a.b.insert"``, or ``<object>.<attr>`` for ``patch.object``."""
-    if not call.args:
-        return ""
-    first = call.args[0]
+    first, second = argument(call, 0, "target"), argument(call, 1, "attribute", "name")
     if isinstance(first, ast.Constant) and isinstance(first.value, str):
         return first.value
-    if len(call.args) > 1:
-        second = call.args[1]
-        if isinstance(second, ast.Constant) and isinstance(second.value, str):
-            return f"{dotted_chain(first) or '<object>'}.{second.value}"
+    if first is not None and isinstance(second, ast.Constant) and isinstance(second.value, str):
+        return f"{dotted_chain(first) or '<object>'}.{second.value}"
     return ""
 
 
@@ -124,11 +121,8 @@ def _is_routing_mark(node: ast.expr) -> bool:
 def _pytestmark_is_routing(body: list[ast.stmt]) -> bool:
     """``pytestmark = pytest.mark.routing`` (or a list/tuple holding it) in a module or class body."""
     for stmt in body:
-        if isinstance(stmt, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "pytestmark" for t in stmt.targets):
-            value: ast.expr = stmt.value
-        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id == "pytestmark" and stmt.value is not None:
-            value = stmt.value
-        else:
+        value = dict(assigned_names(stmt)).get("pytestmark")
+        if value is None:
             continue
         items = value.elts if isinstance(value, (ast.List, ast.Tuple)) else [value]
         if any(_is_routing_mark(item) for item in items):

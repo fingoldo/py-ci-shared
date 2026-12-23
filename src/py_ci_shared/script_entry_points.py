@@ -48,6 +48,7 @@ from typing import Optional, Union
 from ._core import Finding, ImportAliases, ParsedFile, ScanResult, scan_python
 from ._core import walk as shared_walk
 from ._core.gate_contract import check_scan
+from ._core.shared_helpers import name_bindings
 
 logger = logging.getLogger(__name__)
 
@@ -125,12 +126,10 @@ def _names_where(tree: ast.AST, tainted: Callable[[ast.expr, set[str]], bool]) -
     changed = True
     while changed:
         changed = False
-        for node in shared_walk(tree):
-            if isinstance(node, ast.Assign) and tainted(node.value, names):
-                for target in node.targets:
-                    if isinstance(target, ast.Name) and target.id not in names:
-                        names.add(target.id)
-                        changed = True
+        for name, value in name_bindings(tree):
+            if name not in names and tainted(value, names):
+                names.add(name)
+                changed = True
     return names
 
 

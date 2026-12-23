@@ -26,7 +26,7 @@ import ast
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import Baseline, Finding, refresh_requested, nodes_of, scan_python
+from ._core import Baseline, Finding, ImportAliases, refresh_requested, nodes_of, scan_python
 from ._core.markers import has_marker, own_lines
 
 __all__ = ["DEFAULT_NOTE", "REFRESH_FLAG", "BLOCK_SIZERS", "MARKER", "RULE", "SORTS", "assert_cuda_block_slack_declared", "find_cuda_block_slack_declared"]
@@ -39,23 +39,15 @@ BLOCK_SIZERS = frozenset({"fit_items", "pool_column_block", "max_items"})
 SORTS = frozenset({"sort", "argsort", "lexsort", "device_sort", "device_argsort", "unique"})
 
 
-def _call_name(call: ast.Call) -> str:
-    func = call.func
-    if isinstance(func, ast.Name):
-        return func.id
-    if isinstance(func, ast.Attribute):
-        return func.attr
-    return ""
-
-
 def _findings_in(tree: ast.Module, rel: str, lines: "list[str]") -> "list[Finding]":
     found: "dict[int, Finding]" = {}
+    aliases = ImportAliases.from_tree(tree)
     for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
         calls = list(nodes_of(fn, ast.Call))
-        if not any(_call_name(c) in SORTS for c in calls):
+        if not any(aliases.called(c) in SORTS for c in calls):
             continue
         for call in calls:
-            name = _call_name(call)
+            name = aliases.called(call)
             if name not in BLOCK_SIZERS or any(kw.arg == "slack" for kw in call.keywords):
                 continue
             if has_marker(lines, MARKER, *own_lines(call)):

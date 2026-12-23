@@ -49,7 +49,8 @@ from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, child_nodes, scan_python
 from ._core import nodes_of, walk as shared_walk
-from ._core.source import source_lines
+from ._core.source import source_lines, spelled_out
+from ._core.shared_helpers import assigned_names
 
 __all__ = [
     "RULE",
@@ -356,8 +357,7 @@ def _timed_positions(own: list[ast.AST], aliases: ImportAliases, timers: frozens
     names: set[str] = set()
     for _ in range(3):
         for n in own:
-            if isinstance(n, ast.Assign) and mentions(n.value, names):
-                names.update(t.id for t in n.targets if isinstance(t, ast.Name))
+            names.update(name for name, value in assigned_names(n) if mentions(value, names))
     positions: set[int] = set()
     for n in own:
         if isinstance(n, ast.Return) and n.value is not None:
@@ -397,9 +397,9 @@ def _marked(node: ast.AST, markers: frozenset[str]) -> bool:
 
 def _module_marked(tree: ast.Module, markers: frozenset[str]) -> bool:
     for node in tree.body:
-        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "pytestmark" for t in node.targets):
-            if any(isinstance(n, ast.Attribute) and n.attr in markers for n in shared_walk(node.value)):
-                return True
+        marks = dict(assigned_names(node)).get("pytestmark")
+        if marks is not None and any(isinstance(n, ast.Attribute) and n.attr in markers for n in shared_walk(marks)):
+            return True
     return False
 
 
@@ -461,8 +461,9 @@ def _findings_in(
     lines = source_lines(source) if source is not None else None
     needle = _measurement_words(timers - _TIMERS, [*helpers, *_timer_bindings(tree, timers)]) if lines is not None else None
     for qualname, func in _test_functions(tree, markers):
-        if lines is not None and needle is not None and func.end_lineno is not None and not needle.search("".join(lines[func.lineno - 1 : func.end_lineno])):  # type: ignore[attr-defined]
-            continue  # no measurement is spelled in the function's own text: nothing in it can carry a duration
+        if lines is not None and needle is not None and func.end_lineno is not None:  # type: ignore[attr-defined]
+            if not needle.search(spelled_out("".join(lines[func.lineno - 1 : func.end_lineno]))):  # type: ignore[attr-defined]
+                continue  # no measurement is spelled in the function's own text: nothing in it can carry a duration
         loops = [(n.lineno, n.end_lineno or n.lineno) for n in _own_nodes(func) if isinstance(n, (ast.For, ast.AsyncFor, ast.While))]
         analysis = _Analysis(aliases, helpers, timers, loops)
         analysis.run(func.body, False)  # type: ignore[attr-defined]
@@ -519,7 +520,7 @@ def find_single_shot_timing_assertion(
     out: list[Finding] = []
     needle = _measurement_words(timers - _TIMERS, extra)
     for parsed in scan:
-        if not needle.search(parsed.source):
+        if not needle.search(spelled_out(parsed.source)):
             continue  # nothing in the file can be a measurement: no timer, timeit, best-of or repeat helper, helper name or ``*_seconds`` value
         out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), markers, timers, extra, parsed.source))
     return sorted(out, key=lambda f: (f.path, f.line))

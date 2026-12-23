@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 from .._core.ast_try import TRY_NODES
+from .._core.shared_helpers import assigned_names
 from pathlib import Path
 from typing import Optional
 from collections.abc import Iterator
@@ -318,11 +319,12 @@ def _track_param_alias(
     node_path: tuple[tuple[int, int], ...],
 ) -> bool:
     """Update the alias maps for a ``local = ...`` statement; True when the node was an assignment and needs no mutation check."""
-    if not (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)):
+    pairs = assigned_names(node) if isinstance(node, (ast.Assign, ast.AnnAssign)) else []
+    if len(pairs) != 1:
         return False
-    local_name = node.targets[0].id
-    if isinstance(node.value, ast.Name) and node.value.id in param_names:
-        aliases[local_name] = node.value.id
+    [(local_name, value)] = pairs
+    if isinstance(value, ast.Name) and value.id in param_names:
+        aliases[local_name] = value.id
         alias_paths[local_name] = node_path
         return True
     if local_name in aliases:

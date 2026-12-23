@@ -459,3 +459,46 @@ def test_marker_without_a_reason_does_not_suppress(tmp_path: Path) -> None:
     assert _timed(tmp_path, "", "cp.matmul(x, x)  # gpu-timing-async-intentional") == ["direct-gpu-call"]
     assert _timed(tmp_path, "", "cp.matmul(x, x)  # gpu-timing-async-intentional:") == ["direct-gpu-call"]
     assert _timed(tmp_path, "", "cp.matmul(x, x)  # gpu-timing-async-intentional: measuring launch latency") == []
+
+
+_MEASURED = """
+import time
+{imports}
+
+
+def measure(a, b):
+    {start}
+    {work}
+    {wait}
+    return time.perf_counter() - t0
+"""
+
+
+def _details(tmp_path: Path, imports: str, work: str, wait: str = "pass", start: str = "t0 = time.perf_counter()") -> list[str]:
+    path = _write(tmp_path, "kern.py", _MEASURED.format(imports=imports, work=work, wait=wait, start=start))
+    return [f.detail for f in find_unsynchronized_gpu_timings([path])]
+
+
+@pytest.mark.parametrize("imports, work", [("from cupy import matmul", "matmul(a, b)"), ("from cupy import matmul as mm", "mm(a, b)"), ("import cupy as gpu", "gpu.matmul(a, b)")])
+def test_device_work_is_known_by_where_the_name_comes_from(tmp_path: Path, imports: str, work: str) -> None:
+    (detail,) = _details(tmp_path, imports, work)
+    assert work.split("(")[0] in detail
+    assert _details(tmp_path, imports.replace("cupy", "numpy"), work) == []
+
+
+@pytest.mark.parametrize(
+    "imports, wait",
+    [("from cupy import asnumpy as to_host", "to_host(b)"), ("from torch.cuda import synchronize as wait_for_device", "wait_for_device()")],
+)
+def test_a_renamed_wait_is_a_wait(tmp_path: Path, imports: str, wait: str) -> None:
+    assert _details(tmp_path, f"import cupy as cp\n{imports}", "cp.matmul(a, b)", wait) == []
+
+
+@pytest.mark.parametrize("start", ["t0: float = time.perf_counter()", "t0, runs = time.perf_counter(), 1"], ids=["annotated", "unpacked"])
+def test_a_timer_starts_however_its_reading_is_stored(tmp_path: Path, start: str) -> None:
+    assert len(_details(tmp_path, "import cupy as cp", "cp.matmul(a, b)", start=start)) == 1
+
+
+@pytest.mark.parametrize("bound", ["kernel = cp.RawKernel(SRC, 'k')", "kernel: object = Raw(SRC, 'k')", "kernel, size = Raw(SRC, 'k'), 1"], ids=["plain", "annotated-renamed", "unpacked"])
+def test_a_kernel_object_is_known_however_it_is_bound(tmp_path: Path, bound: str) -> None:
+    assert len(_details(tmp_path, f"import cupy as cp\nfrom cupy import RawKernel as Raw\n\n{bound}", "kernel(a, b)")) == 1

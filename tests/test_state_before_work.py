@@ -64,7 +64,8 @@ def test_non_matching_names_and_non_clock_values_are_clean(tmp_path):
 def test_marker_aliases_and_custom_names(tmp_path):
     marked = STAMP_FIRST.replace("        self.last_full_sweep", "        # stamp-first-ok: the query is idempotent\n        self.last_full_sweep")
     assert _find(tmp_path, marked) == []
-    assert [f.line for f in _find(tmp_path, "from time import monotonic as clock\ndef f(self):\n    self.next_scan = clock()\n    self.work()\n")] == []
+    assert [f.line for f in _find(tmp_path, "from time import monotonic as clock\ndef f(self):\n    self.next_scan = clock()\n    self.work()\n")] == [3]
+    assert [f.line for f in _find(tmp_path, "from mylib import clock\ndef f(self):\n    self.next_scan = clock()\n    self.work()\n")] == []
     assert [f.line for f in _find(tmp_path, "import time\ndef f(self):\n    self.heartbeat = time.time()\n    self.work()\n", stamp_regex="heartbeat")] == [3]
 
 

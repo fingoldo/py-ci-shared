@@ -53,6 +53,7 @@ from ._core.node_index import docstring_ids, nodes_of
 from ._core import UNJUSTIFIED_MARKER, Baseline, Finding, ParsedFile, ScanResult, refresh_requested
 from ._core import walk as shared_walk
 from ._core.markers import has_marker
+from ._core.shared_helpers import assigned, assigned_names
 from ._gate_report import report, scan_tree, skip_set
 
 __all__ = [
@@ -228,14 +229,20 @@ def _kept(values: Optional[list[float]], ignore: frozenset[float]) -> Optional[f
     return kept if len(kept) >= 2 else None
 
 
+def _named_values(node: ast.AST) -> Iterator[tuple[str, ast.expr]]:
+    """``(name, value)`` of an assignment: the whole value under all its targets, and for ``A, B = (1, 2), (3, 4)`` one more per name."""
+    if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+        yield ",".join(_target_name(t) for t in (node.targets if isinstance(node, ast.Assign) else [node.target])), node.value
+        yield from ((_target_name(target), value) for target, value in assigned(node) if value is not node.value)
+
+
 def _collection_site(node: ast.AST, rel: str, ignore: frozenset[float]) -> Iterator[LiteralSite]:
     """A tuple/list/set literal bound to a name, compared against, or used as a parameter default."""
-    if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
-        name = ",".join(_target_name(t) for t in (node.targets if isinstance(node, ast.Assign) else [node.target]))
-        kept = _kept(_numeric_collection(node.value), ignore)
+    for name, value in _named_values(node):
+        kept = _kept(_numeric_collection(value), ignore)
         if kept is not None and not _VERSION_NAME.search(name):
-            yield LiteralSite(rel, node.lineno, "tuple", kept, name)
-    elif isinstance(node, ast.Compare) and not _versionish(node):
+            yield LiteralSite(rel, getattr(node, "lineno", 0), "tuple", kept, name)
+    if isinstance(node, ast.Compare) and not _versionish(node):
         for operand in node.comparators:
             kept = _kept(_numeric_collection(operand), ignore)
             if kept is not None:
@@ -282,12 +289,10 @@ def _sites(parsed: ParsedFile, ignore: frozenset[float]) -> Iterator[LiteralSite
 
 def _constants(parsed: ParsedFile, ignore: frozenset[float]) -> Iterator[LiteralSite]:
     for node in parsed.tree.body:
-        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            value = _number(node.value)
-            for target in targets:
-                if value is not None and value not in ignore and isinstance(target, ast.Name) and target.id.lstrip("_").isupper():
-                    yield LiteralSite(parsed.rel, node.lineno, "constant", frozenset({value}), target.id)
+        for name, expr in assigned_names(node):
+            value = _number(expr) if name.lstrip("_").isupper() else None
+            if value is not None and value not in ignore:
+                yield LiteralSite(parsed.rel, node.lineno, "constant", frozenset({value}), name)
 
 
 def _comparisons(parsed: ParsedFile, ignore: frozenset[float]) -> Iterator[LiteralSite]:

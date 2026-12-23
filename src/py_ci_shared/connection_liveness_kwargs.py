@@ -51,6 +51,7 @@ from ._core import Baseline, Finding, ImportAliases, ParsedFile, ScanResult
 from ._core import walk as shared_walk
 from ._core.gate_contract import check_scan
 from ._core.markers import marker_hint, marker_reason, own_lines
+from ._core.shared_helpers import assigned_names, name_bindings
 from ._gate_report import enclosing_functions, scan_tree, skip_set
 
 __all__ = [
@@ -125,11 +126,10 @@ def _text_parts(node: ast.AST) -> Iterable[str]:
 def _module_strings(tree: ast.Module) -> dict[str, str]:
     """``NAME = "literal text"`` at module level, so ``DSN = "host=h keepalives=1 ..."; connect(DSN)`` is read."""
     out: dict[str, str] = {}
-    for stmt in tree.body:
-        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
-            text = "".join(_text_parts(stmt.value))
-            if text:
-                out[stmt.targets[0].id] = text
+    for name, value in (pair for stmt in tree.body for pair in assigned_names(stmt)):
+        text = "".join(_text_parts(value))
+        if text:
+            out[name] = text
     return out
 
 
@@ -162,16 +162,11 @@ def _definitions(scan: ScanResult, names: frozenset[str]) -> _Definitions:
             if isinstance(stmt, ast.If) or isinstance(stmt, TRY_NODES):
                 stack.extend(stmt.body + stmt.orelse + (stmt.finalbody if isinstance(stmt, TRY_NODES) else []))
                 continue
-            target: Optional[ast.AST] = None
-            value: Optional[ast.AST] = None
-            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
-                target, value = stmt.targets[0], stmt.value
-            elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
-                target, value = stmt.target, stmt.value
-            if isinstance(target, ast.Name) and target.id in names and value is not None:
-                literal = _literal_mapping(value)
-                keys, off = literal if literal is not None else (set(), False)
-                out.setdefault(target.id, []).append((parsed.rel, keys, off))
+            for name, value in assigned_names(stmt):
+                if name in names:
+                    literal = _literal_mapping(value)
+                    keys, off = literal if literal is not None else (set(), False)
+                    out.setdefault(name, []).append((parsed.rel, keys, off))
     return out
 
 
@@ -289,7 +284,7 @@ class _Gate:
 def _rebound(tree: ast.Module, aliases: ImportAliases, openers: frozenset[str]) -> dict[str, str]:
     """``connect = psycopg2.connect`` (any scope): the bare name now opens a connection. Two passes reach a chain."""
     out: dict[str, str] = {}
-    pairs = [(n.targets[0].id, n.value) for n in shared_walk(tree) if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)]
+    pairs = list(name_bindings(tree))
     for _ in range(2):
         for name, value in pairs:
             if not isinstance(value, (ast.Name, ast.Attribute)):

@@ -46,7 +46,8 @@ from typing import Optional, Union
 from ._core import Baseline, Finding, ImportAliases, child_nodes, scan_python
 from ._core import walk as shared_walk
 from ._core.markers import has_marker
-from ._core.source import text_lines
+from ._core.source import spelled_out, text_lines
+from ._core.shared_helpers import assigned_names
 
 __all__ = ["RULE_LONG", "RULE_PRODUCT", "MARKER", "assert_cuda_kernel_integer_width", "find_cuda_kernel_integer_width"]
 
@@ -107,11 +108,7 @@ def _static_text(node: ast.AST, constants: dict[str, ast.AST]) -> Optional[str]:
 
 
 def _module_constants(tree: ast.Module) -> dict[str, ast.AST]:
-    out: dict[str, ast.AST] = {}
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            out[node.targets[0].id] = node.value
-    return out
+    return {name: value for node in tree.body for name, value in assigned_names(node)}
 
 
 def _kernel_class_call(node: ast.AST, aliases: ImportAliases) -> bool:
@@ -134,8 +131,9 @@ class _Unit:
 
 def _declared_sources(node: ast.AST, aliases: ImportAliases) -> Iterator[tuple[ast.expr, bool]]:
     """``(expression, is_certainly_kernel_source)`` for a ``*_SRC``-style assignment and for every argument of a cupy kernel class."""
-    if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id.upper().endswith(_NAME_SUFFIXES) for t in node.targets):
-        yield node.value, False
+    source = next((value for name, value in assigned_names(node) if name.upper().endswith(_NAME_SUFFIXES)), None)
+    if source is not None:
+        yield source, False
     if isinstance(node, ast.Call) and _kernel_class_call(node, aliases):
         for arg in [*node.args, *(k.value for k in node.keywords)]:
             yield arg, True
@@ -366,7 +364,8 @@ def find_cuda_kernel_integer_width(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: list[Finding] = []
     for parsed in scan:
-        if not any(word in parsed.source for word in _KERNEL_WORDS):
+        text = spelled_out(parsed.source)
+        if not any(word in text for word in _KERNEL_WORDS):
             continue  # a unit is an argument of a cupy kernel class or a string holding __global__: one of these words is in the text
         out.extend(_findings_in(parsed.tree, parsed.source, parsed.rel, ImportAliases.from_tree(parsed.tree)))
     return sorted(out, key=lambda f: (f.path, f.line, f.rule))

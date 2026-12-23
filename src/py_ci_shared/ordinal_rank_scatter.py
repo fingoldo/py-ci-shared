@@ -8,9 +8,9 @@ every unit test with continuous random data. mlframe hand-fixed the family in 83
 
 What is reported: an assignment ``<rank-like>[<order>] = <expression containing arange/range>`` where the target
 name contains ``rank`` (or is ``r``/``rk``), and ``<order>`` is a name assigned from ``argsort``/``lexsort``/
-``argpartition`` in the same function or a direct call of one of them. A function that also uses tie vocabulary
+``argpartition`` in the same function or a direct call of one of them. A function whose code also uses tie vocabulary
 (``rankdata``, ``searchsorted``, ``bincount``, ``unique``, ``cumsum``, ``average``, ``tie``) is taken to handle
-ties already and is not reported. An ordinal tiebreak chosen on purpose is marked
+ties already and is not reported; the word in a comment or a docstring does not count. An ordinal tiebreak chosen on purpose is marked
 ``# ordinal-rank-ok: <reason>`` on the assignment line.
 
 Usage in a consumer's meta test::
@@ -27,14 +27,15 @@ from __future__ import annotations
 
 import ast
 import re
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, scan_python
+from ._core import Baseline, Finding, ImportAliases, nodes_of, scan_python
 from ._core import walk as shared_walk
-from ._core.source import source_segment
-from ._core.call_names import call_name_or_none as _call_name
+from ._core.source import code_text, spelled_out
 from ._core.markers import has_marker, own_lines
+from ._core.shared_helpers import assigned, name_bindings
 
 __all__ = ["RULE", "SUPPRESSION", "assert_ordinal_rank_scatter", "find_ordinal_rank_scatter"]
 
@@ -51,42 +52,36 @@ def _rank_like(name: str) -> bool:
     return "rank" in name.lower() or name in {"r", "rk"}
 
 
-def _is_order_call(node: ast.AST) -> bool:
-    return _call_name(node) in _ORDER_CALLS
+def _is_order_call(node: ast.AST, aliases: ImportAliases) -> bool:
+    return isinstance(node, ast.Call) and aliases.called(node) in _ORDER_CALLS
 
 
-def _has_range(node: ast.AST) -> bool:
-    return any(_call_name(n) in _RANGE_CALLS for n in shared_walk(node))
+def _has_range(node: ast.AST, aliases: ImportAliases) -> bool:
+    return any(isinstance(n, ast.Call) and aliases.called(n) in _RANGE_CALLS for n in shared_walk(node))
 
 
-def _order_names(func: ast.AST) -> set[str]:
-    names: set[str] = set()
-    for node in shared_walk(func):
-        if isinstance(node, ast.Assign) and _is_order_call(node.value):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    names.add(target.id)
-    return names
+def _scattered(func: ast.AST, aliases: ImportAliases) -> Iterator[tuple[ast.stmt, str]]:
+    """``(statement, buffer name)`` of every ``<rank-like>[<order>] = <expression with arange>`` in *func*."""
+    orders = {name for name, value in name_bindings(func) if _is_order_call(value, aliases)}
+    for node in nodes_of(func, ast.Assign, ast.AnnAssign):
+        for target, value in assigned(node):
+            if not isinstance(target, ast.Subscript):
+                continue
+            buffer, index = target.value, target.slice
+            via_order = (isinstance(index, ast.Name) and index.id in orders) or _is_order_call(index, aliases)
+            if via_order and isinstance(buffer, ast.Name) and _rank_like(buffer.id) and _has_range(value, aliases):
+                yield node, buffer.id
 
 
 def _findings_in(tree: ast.Module, rel: str, source: str, lines: list[str]) -> list[Finding]:
     out: list[Finding] = []
     seen: set[int] = set()
+    aliases = ImportAliases.from_tree(tree)
     for func in (n for n in shared_walk(tree) if isinstance(n, _FUNCTIONS)):
-        segment = source_segment(source, func) or ""
-        if _TIE_WORDS.search(segment):
+        scattered = list(_scattered(func, aliases))
+        if not scattered or _TIE_WORDS.search(code_text(source, func)):
             continue
-        orders = _order_names(func)
-        for node in shared_walk(func):
-            if not isinstance(node, ast.Assign) or len(node.targets) != 1 or not isinstance(node.targets[0], ast.Subscript):
-                continue
-            target = node.targets[0]
-            if not (isinstance(target.value, ast.Name) and _rank_like(target.value.id)):
-                continue
-            index = target.slice
-            via_order = (isinstance(index, ast.Name) and index.id in orders) or _is_order_call(index)
-            if not via_order or not _has_range(node.value):
-                continue
+        for node, buffer in scattered:
             if node.lineno in seen:
                 continue
             seen.add(node.lineno)
@@ -97,7 +92,7 @@ def _findings_in(tree: ast.Module, rel: str, source: str, lines: list[str]) -> l
                     rel,
                     node.lineno,
                     RULE,
-                    f"'{target.value.id}' is filled by scattering arange through an argsort in '{func.name}': tied values get different ranks "
+                    f"'{buffer}' is filled by scattering arange through an argsort in '{func.name}': tied values get different ranks "
                     "and NaN ranks highest; use scipy.stats.rankdata (average) or mark `# ordinal-rank-ok: <reason>`",
                 )
             )
@@ -120,7 +115,8 @@ def find_ordinal_rank_scatter(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: list[Finding] = []
     for parsed in scan:
-        if not any(word in parsed.source for word in _ORDER_CALLS):
+        text = spelled_out(parsed.source)
+        if not any(word in text for word in _ORDER_CALLS):
             continue  # a finding scatters through an order call (`_is_order_call`): a file that never spells one has none
         out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source, parsed.lines))
     return sorted(out, key=lambda f: (f.path, f.line))

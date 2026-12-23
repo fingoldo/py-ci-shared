@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from .._core.shared_helpers import assigned
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_table_header_row_drift"]
@@ -68,7 +69,7 @@ def _fieldnames_literal(ctor: ast.Call) -> set[str] | None:
 def _collect_assigned_dictwriters(fn: ast.AST, writers: "dict[str, tuple[set[str], int]]", anonymous: "list[tuple[set[str], int]]") -> None:
     """Record DictWriter headers bound by an assignment: a plain name into ``writers``, anything else into ``anonymous``."""
     for stmt in walk_nodes(fn):
-        if not isinstance(stmt, ast.Assign) or not isinstance(stmt.value, ast.Call):
+        if not isinstance(stmt, (ast.Assign, ast.AnnAssign)) or not isinstance(stmt.value, ast.Call):
             continue
         ctor = stmt.value
         if not (isinstance(ctor.func, ast.Attribute) and ctor.func.attr == "DictWriter"):
@@ -76,7 +77,7 @@ def _collect_assigned_dictwriters(fn: ast.AST, writers: "dict[str, tuple[set[str
         literal = _fieldnames_literal(ctor)
         if literal is None:
             continue
-        target = stmt.targets[0] if stmt.targets else None
+        target, _ = assigned(stmt)[0]
         if isinstance(target, ast.Name):
             writers[target.id] = (literal, ctor.lineno)
         else:

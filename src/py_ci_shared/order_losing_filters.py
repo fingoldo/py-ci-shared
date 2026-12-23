@@ -33,6 +33,8 @@ from pathlib import Path
 from ._core.node_index import names_read
 from ._core import child_nodes, scan_python
 from ._core.node_index import walk as _fast_walk
+from ._core.shared_helpers import assigned, name_bindings
+from ._core.source import spelled_out
 
 __all__ = ["OrderLosingFilter", "assert_no_order_losing_filters", "find_order_losing_filters"]
 
@@ -61,18 +63,15 @@ def _index_masks(func: ast.AST) -> dict[str, set[str]]:
     """``{mask name: the index names it was built from}`` for boolean masks built from an index array inside ``func``."""
     masks: dict[str, set[str]] = {}
     for node in _fast_walk(func):
-        if not isinstance(node, ast.Assign):
-            continue
-        # m[idx] = True
-        if isinstance(node.value, ast.Constant) and node.value.value is True:
-            for t in node.targets:
-                if isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name) and not isinstance(t.slice, (ast.Constant, ast.Slice)):
-                    masks.setdefault(t.value.id, set()).update(names_read(t.slice))
-        # m = np.isin(x, idx) / m = col.is_in(idx) / m = np.in1d(x, idx)
-        if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name) and isinstance(node.value, ast.Call):
-            call = node.value
-            if (getattr(call.func, "attr", None) or getattr(call.func, "id", None)) in _MEMBERSHIP_CALLS and call.args:
-                masks.setdefault(node.targets[0].id, set()).update(names_read(call.args[-1]))
+        for t, value in assigned(node):  # m[idx] = True
+            if not (isinstance(value, ast.Constant) and value.value is True):
+                continue
+            if isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name) and not isinstance(t.slice, (ast.Constant, ast.Slice)):
+                masks.setdefault(t.value.id, set()).update(names_read(t.slice))
+    # m = np.isin(x, idx) / m = col.is_in(idx) / m = np.in1d(x, idx)
+    for name, call in name_bindings(func):
+        if isinstance(call, ast.Call) and call.args and (getattr(call.func, "attr", None) or getattr(call.func, "id", None)) in _MEMBERSHIP_CALLS:
+            masks.setdefault(name, set()).update(names_read(call.args[-1]))
     return masks
 
 
@@ -131,7 +130,8 @@ def find_order_losing_filters(files: Iterable[Path], repo_root: Path, *, min_fil
     result.assert_ok(allow_unparsed=allow_unparsed)
     out: list[OrderLosingFilter] = []
     for parsed in result.files:
-        if not any(word in parsed.source for word in _POSITIONAL_WORDS):
+        text = spelled_out(parsed.source)
+        if not any(word in text for word in _POSITIONAL_WORDS):
             continue  # a finding needs a positional selection (``.iloc[...]``, ``.take(...)``, ``.gather(...)``), whose attribute name is spelled in the text
         tree, rel = parsed.tree, parsed.rel
         seen: set[tuple[str, str]] = set()

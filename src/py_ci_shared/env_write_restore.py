@@ -43,6 +43,8 @@ from typing import Any, Optional, Union
 from ._core import Baseline, Finding, ImportAliases, child_nodes, refresh_requested, scan_python
 from ._core import walk as shared_walk
 from ._core.markers import has_marker
+from ._core.shared_helpers import assigned
+from ._core.source import spelled_out
 from .import_side_effects import _ENV_WRITERS, _MUTATING_METHODS, _is_environ
 
 logger = logging.getLogger(__name__)
@@ -81,8 +83,8 @@ def _own_nodes(fn: ast.AST) -> Iterator[ast.AST]:
 
 def _env_write_text(node: ast.AST, aliases: ImportAliases) -> Optional[str]:
     """The text of the statement when *node* writes ``os.environ`` (assignment, ``del``, a mutating method, ``putenv``/``unsetenv``)."""
-    if isinstance(node, (ast.Assign, ast.AugAssign)):
-        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+    if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+        targets = [node.target] if isinstance(node, ast.AugAssign) else [target for target, _ in assigned(node)]
         if any(isinstance(t, ast.Subscript) and _is_environ(t.value, aliases) for t in targets):
             return unparse_stable(node)[:_MAX_TEXT]
     elif isinstance(node, ast.Delete):
@@ -212,7 +214,8 @@ def find_env_write_restore(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: list[Finding] = []
     for parsed in scan:
-        if not any(word in parsed.source for word in _WRITE_WORDS):
+        text = spelled_out(parsed.source)
+        if not any(word in text for word in _WRITE_WORDS):
             continue  # a write names environ, putenv or unsetenv, under any import alias
         out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.lines))
     return sorted(out, key=lambda f: (f.path, f.line))

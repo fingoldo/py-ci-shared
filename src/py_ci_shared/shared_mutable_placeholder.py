@@ -39,6 +39,7 @@ from ._core import Finding, ParsedFile, scan_python
 from ._core.markers import has_marker, own_lines
 from ._core.node_index import nodes_of
 from ._core.scopes import iter_scopes
+from ._core.shared_helpers import assigned_names
 
 __all__ = ["RULE", "assert_no_shared_mutable_placeholders", "find_shared_mutable_placeholders"]
 
@@ -79,13 +80,8 @@ def is_placeholder_value(value: ast.AST) -> bool:
 def _placeholders_in(direct: list[ast.AST], lines: list[str]) -> frozenset[str]:
     names: set[str] = set()
     for node in direct:
-        if isinstance(node, ast.Assign) and is_placeholder_value(node.value):
-            found = [t.id for t in node.targets if isinstance(t, ast.Name)]
-        elif isinstance(node, ast.AnnAssign) and node.value is not None and is_placeholder_value(node.value) and isinstance(node.target, ast.Name):
-            found = [node.target.id]
-        else:
-            continue
-        if not has_marker(lines, MARKER, *own_lines(node)):
+        found = [name for name, value in assigned_names(node) if is_placeholder_value(value)]
+        if found and not has_marker(lines, MARKER, *own_lines(node)):
             names.update(found)
     return frozenset(names)
 

@@ -39,6 +39,7 @@ from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, nodes_of, scan_python
 from ._core.markers import has_marker, own_lines
+from ._core.source import spelled_out
 from .cuda_kernel_integer_width import _Unit, _strip_comments, _units, kernel_marked
 
 __all__ = ["MARKER", "RULE_DOUBLE", "RULE_FLOAT", "RULE_PROBE", "assert_cuda_kernel_pointer_types", "find_cuda_kernel_pointer_types"]
@@ -160,11 +161,12 @@ def find_cuda_kernel_pointer_types(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: list[Finding] = []
     for parsed in scan:
-        if not _can_find(parsed.source):
+        text = spelled_out(parsed.source)
+        if not _can_find(text):
             continue
         py_lines = parsed.lines
         aliases = ImportAliases.from_tree(parsed.tree)
-        float32_module = "float32" in parsed.source  # the module says it deals in float32 buffers: its `float*` kernels are deliberate (53-T13)
+        float32_module = "float32" in text  # the module says it deals in float32 buffers: its `float*` kernels are deliberate (53-T13)
         for unit in _units(parsed.tree, aliases):
             out.extend(_unit_findings(unit, parsed.rel, py_lines, include_advisory, float32_module))
         out.extend(_probe_findings(parsed.tree, parsed.rel, py_lines))

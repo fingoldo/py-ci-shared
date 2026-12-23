@@ -10,7 +10,8 @@ Flagged, one finding per call:
 * Python: ``subprocess.run``/``Popen``/``check_output``/``check_call``/``call`` whose first argument is a list starting
   with ``"git"`` (or a string starting with ``git ``) and that either passes no ``env=`` or passes one that does not
   mention ``GIT_`` nor a helper named like ``git_env``, ``clean_env``, ``scrub`` or ``strip``. A bare name passed as ``env=``
-  is judged by the values assigned to that name in the module.
+  is judged by the values assigned to that name in the module, a call of a function of the module by the code of that
+  function. A comment or a docstring that names ``GIT_DIR`` drops nothing and does not count.
 * Dart: ``Process.run``/``runSync``/``start`` of ``'git'`` with no ``environment:`` argument, one that does not
   mention ``GIT_`` nor such a helper, or a scrubbed one without ``includeParentEnvironment: false`` (Dart merges
   ``environment:`` into the parent's environment otherwise, so the hook's ``GIT_*`` reach the child anyway).
@@ -38,7 +39,8 @@ from typing import Optional, Union
 
 from ._core import walk as shared_walk
 from ._core.errors import SourceParseError, SourceReadError
-from ._core.source import parse_source, segment, source_lines, text_lines
+from ._core.shared_helpers import name_bindings
+from ._core.source import code_lines, code_text, parse_source, segment, spelled_out, text_lines
 from ._text_ratchet import DEFAULT_BASELINE_DIR, enforce_findings, is_test_path, normalize_line, record_finding, require_text_floor, text_scan
 
 __all__ = ["find_unscrubbed_git_spawns", "assert_no_new_unscrubbed_git_spawns"]
@@ -47,7 +49,8 @@ _SUBPROCESS_CALLS = frozenset({"run", "Popen", "check_output", "check_call", "ca
 _DART_SPAWN = re.compile(r"Process\.(?:run|runSync|start)\(\s*['\"]git['\"]")
 # GIT_ is case-sensitive (an environment variable name); the helper names are not, so _cleanEnv and clean_env both count.
 _NO_PARENT_ENV = re.compile(r"\bincludeParentEnvironment\s*:\s*false\b")
-_SCRUBBER = re.compile(r"GIT_|(?i:git_?env|clean_?env|scrub|strip|without_?git|git_?hook_?env)")
+# "GIT" as a whole literal is a prefix too: `if not name.startswith("GIT")`.
+_SCRUBBER = re.compile(r"""GIT_|(['"])GIT\1|(?i:git_?env|clean_?env|scrub|strip|without_?git|git_?hook_?env)""")
 
 
 def _is_git_argv(node: ast.expr) -> bool:
@@ -57,34 +60,20 @@ def _is_git_argv(node: ast.expr) -> bool:
     return isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.startswith("git ")
 
 
-_SOURCE_LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
-
-
 def _assigned_sources(lines: tuple[str, ...], tree: ast.Module) -> dict[str, list[str]]:
     """``{name: [source of each value assigned to it]}``, so ``env=env`` is judged by what ``env`` was built from."""
     assigned: dict[str, list[str]] = {}
-    for node in shared_walk(tree):
-        if isinstance(node, ast.Assign):
-            targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
-            targets = [node.target.id]
-        else:
-            continue
-        value = node.value
-        if value is None:
-            continue
-        for name in targets:
-            assigned.setdefault(name, []).append(segment(lines, value) or "")
+    for name, value in name_bindings(tree):
+        assigned.setdefault(name, []).append(spelled_out(segment(lines, value) or ""))
     return assigned
 
 
-def _env_scrubs(env: ast.expr, lines: tuple[str, ...], assigned: dict[str, list[str]], functions: dict[str, str]) -> bool:
+def _env_scrubs(env: ast.expr, source: str, assigned: dict[str, list[str]], functions: dict[str, ast.FunctionDef]) -> bool:
     if isinstance(env, ast.Name):
         return any(_SCRUBBER.search(text) for text in assigned.get(env.id, []))
-    if isinstance(env, ast.Call) and isinstance(env.func, ast.Name) and env.func.id in functions:
-        # a helper judged by the environment it builds: its body names GIT_* (audit 37-F27)
-        return "GIT_" in functions[env.func.id] or bool(_SCRUBBER.search(functions[env.func.id]))
-    return bool(_SCRUBBER.search(segment(lines, env) or ""))
+    # a helper of this module is judged by the environment it builds: its code names GIT_* (audit 37-F27)
+    helper = functions.get(getattr(env.func, "id", "")) if isinstance(env, ast.Call) else None
+    return bool(_SCRUBBER.search(code_text(source, helper or env)))
 
 
 def _python_spawns(rel: str, path: Path, found: dict[str, str]) -> None:
@@ -94,9 +83,8 @@ def _python_spawns(rel: str, path: Path, found: dict[str, str]) -> None:
         record_finding(found, f"{rel}: unparsable", f"cannot be parsed, so its git spawns cannot be checked: {exc}")
         return
     lines = text_lines(source)
-    segment_lines = source_lines(source)
-    assigned = _assigned_sources(segment_lines, tree)
-    functions = {n.name: segment(segment_lines, n) or "" for n in tree.body if isinstance(n, ast.FunctionDef)}
+    assigned = _assigned_sources(code_lines(source), tree)
+    functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
     calls = sorted((n for n in shared_walk(tree) if isinstance(n, ast.Call)), key=lambda n: (n.lineno, n.col_offset))
     for node in calls:
         func = node.func
@@ -105,7 +93,7 @@ def _python_spawns(rel: str, path: Path, found: dict[str, str]) -> None:
         if not node.args or not _is_git_argv(node.args[0]):
             continue
         env = next((kw.value for kw in node.keywords if kw.arg == "env"), None)
-        if env is not None and _env_scrubs(env, segment_lines, assigned, functions):
+        if env is not None and _env_scrubs(env, source, assigned, functions):
             continue
         line = lines[node.lineno - 1]
         why = "passes no env=" if env is None else "passes an env that neither drops GIT_* nor calls a scrubbing helper"

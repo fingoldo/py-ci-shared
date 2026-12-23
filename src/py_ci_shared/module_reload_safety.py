@@ -38,7 +38,7 @@ from typing import Optional, Union
 
 from ._core import DEFAULT_EXCLUDE, ImportAliases, child_nodes, relative_posix, scan_python
 from ._core.node_index import nodes_of, walk as _fast_walk
-from ._core.source import source_segment
+from ._core.source import source_segment, spelled_out
 from ._text_ratchet import is_test_path
 
 __all__ = [
@@ -385,14 +385,15 @@ def find_unpaired_reloads(
         rel = parsed.rel
         if rel in exempt:
             continue
-        if not _SOURCE_HINTS.search(parsed.source):
+        text = spelled_out(parsed.source)
+        if not _SOURCE_HINTS.search(text):
             continue  # every primitive spells `reload` or `modules`, whatever the alias
         tree, aliases = parsed_by_path.get(parsed.path) or (parsed.tree, ImportAliases.from_tree(parsed.tree, scoped=True))
         sites = [(node, prim) for node in _fast_walk(tree) for prim in [reload_primitive(node, aliases)] if prim is not None]
         if not sites:
             continue
         ctx = _file_context(parsed.path, root, conftests, tree, aliases)
-        singleton = any(m in parsed.source for m in singletons)
+        singleton = any(m in text for m in singletons)
         for node, prim in sites:
             if not _site_is_paired(node, ctx):
                 out.append(ReloadSite(rel, getattr(node, "lineno", 0), prim, singleton, _statement_text(parsed.source, node)))
@@ -429,7 +430,7 @@ def _reloads_in_code(
             if is_test_path(rel):  # a test module reloading its own stubs is judged by find_unpaired_reloads, not as production code
                 continue
             parsed_count += 1
-            if not _SOURCE_HINTS.search(parsed.source):
+            if not _SOURCE_HINTS.search(spelled_out(parsed.source)):
                 continue  # every primitive spells `reload` or `modules`, whatever the alias (the test-side scan below already relies on it)
             aliases = ImportAliases.from_tree(parsed.tree, scoped=True)
             for node in nodes_of(parsed.tree, ast.Call, ast.Assign, ast.Delete):  # the only node types a primitive is
