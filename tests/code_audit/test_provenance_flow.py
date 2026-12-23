@@ -116,7 +116,7 @@ _GIVES_IT = {
     "a column of a query": "SQL = 'SELECT title, count(*) AS modality_sources FROM jobs GROUP BY title'\n",
     "a query of GraphQL": "QUERY = '{ job { title modality_sources } }'\n",
     "a query of GraphQL in an f-string": "def query(uid):\n    return f'query {{ job(id: \"{uid}\") {{ title modality_sources }} }}'\n",
-    "a sample of the answer": "PROMPT = 'Answer with JSON: {\"title\": \"...\", \"modality_sources\": []}'\n",
+    "a sample of the answer": 'PROMPT = \'Answer with JSON: {"title": "...", "modality_sources": []}\'\n',
     "a read that raises without it": "def use(row):\n    return row['modality_sources']\n",
 }
 
@@ -145,11 +145,15 @@ def test_record_field_flow_compares_a_key_with_keys_and_an_attribute_with_attrib
     assert scan_record_field_flow(tmp_path) == []
 
 
-@pytest.mark.parametrize("mapping", ["os.environ", "environ", "surroundings", "ENV", "request.headers", "response.cookies", "headers"])
+@pytest.mark.parametrize(
+    "mapping",
+    ["os.environ", "environ", "surroundings", "ENV", "request.headers", "response.cookies", "headers", "dict(ENV)", "ENV.copy()", "(request.headers or {})"],
+)
 def test_record_field_flow_leaves_out_what_somebody_else_fills(tmp_path: Path, mapping: str):
     """The user of a program sets its environment, not the program."""
     start = "import os\nfrom os import environ\nfrom os import environ as surroundings\n\nENV = os.environ\nOTHER = {'PKG_MODES': 1}\n\n\n"
     _write(tmp_path, "a.py", f"{start}def mode(request, response, row):\n    headers = dict(response.headers)\n    return {mapping}.get('PKG_MODE', '')\n")
     assert scan_record_field_flow(tmp_path) == []
-    _write(tmp_path, "a.py", f"{start}def mode(request, response, row):\n    return row.get('PKG_MODE', '')\n")
-    assert len(scan_record_field_flow(tmp_path)) == 1
+    for own in ("row", "dict(row)", "row.copy()", "(row or {})"):
+        _write(tmp_path, "a.py", f"{start}def mode(request, response, row):\n    return {own}.get('PKG_MODE', '')\n")
+        assert len(scan_record_field_flow(tmp_path)) == 1, own

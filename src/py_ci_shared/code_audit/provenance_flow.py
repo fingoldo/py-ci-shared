@@ -78,6 +78,18 @@ def _note(store: dict[str, int], node: "ast.expr | None", tree: ast.Module, line
     return key
 
 
+def _filled_outside(mapping: ast.expr, tree: ast.Module) -> bool:
+    """Whether somebody else gives *mapping* its keys: by its own name, by what the name stands for, or by what that copies (``dict(response.headers)``)."""
+    aliases, value = ImportAliases.from_tree(tree), value_behind(mapping, tree)
+    seen = [mapping, value]
+    if isinstance(value, ast.BoolOp):  # response.headers or {}
+        seen += value.values
+    elif isinstance(value, ast.Call) and aliases.called(value) in {"dict", "copy"}:
+        copied = argument(value, 0) or (value.func.value if isinstance(value.func, ast.Attribute) else value)
+        seen += [copied, value_behind(copied, tree)]
+    return any(aliases.called(node) in _FILLED_OUTSIDE for node in seen)
+
+
 def _asked_for(call: ast.Call, found: _Fields, tree: ast.Module) -> "ast.Constant | None":
     """Record the field that *call* reads with a default; the name that it asks for with or without one, which is no sign that the field is there."""
     first, second = argument(call, 0), argument(call, 1)
@@ -85,9 +97,8 @@ def _asked_for(call: ast.Call, found: _Fields, tree: ast.Module) -> "ast.Constan
         return _note(found.attributes if len(call.args) == 3 else {}, second, tree, call.lineno)
     if not isinstance(call.func, ast.Attribute) or call.func.attr not in {"get", "pop"}:
         return None
-    aliases, mapping = ImportAliases.from_tree(tree), call.func.value
-    outside = {aliases.called(mapping), aliases.called(value_behind(mapping, tree))} & _FILLED_OUTSIDE
-    return _note(found.keys if call.func.attr == "get" and len(call.args) == 2 and not outside else {}, first, tree, call.lineno)
+    judged = call.func.attr == "get" and len(call.args) == 2 and not _filled_outside(call.func.value, tree)
+    return _note(found.keys if judged else {}, first, tree, call.lineno)
 
 
 def _collect(tree: ast.Module) -> _Fields:
