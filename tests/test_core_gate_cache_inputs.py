@@ -143,6 +143,24 @@ def test_another_day_re_runs_a_gate_that_reads_the_clock_and_no_other(repo, monk
     assert repo.is_replayed(reads_files)
 
 
+def test_a_variable_that_a_file_refers_to_re_runs_the_gate(repo, monkeypatch):
+    """``-r ${SEED_SET}.txt``: which file a gate reads is decided by the environment."""
+
+    def reads_requirements(repo_root):
+        inputs.environment_value("SEED_SET")
+
+    monkeypatch.delenv("SEED_SET", raising=False)
+    repo.run(reads_requirements)
+    repo.run(reads_files)
+    assert repo.is_replayed(reads_requirements)
+    monkeypatch.setenv("SEED_SET", "a-secret-value")
+    assert not repo.is_replayed(reads_requirements)
+    assert repo.is_replayed(reads_requirements)
+    assert repo.is_replayed(reads_files)
+    stored = [path.read_text(encoding="utf-8") for path in gate_cache._store_dir().iterdir()]
+    assert any("env:SEED_SET" in text for text in stored) and not any("a-secret-value" in text for text in stored)
+
+
 def test_an_expired_fact_table_and_a_trailer_added_by_an_amend_are_found(repo, monkeypatch):
     """The two real gates the defect was found with."""
     source = "# Source: https://example.com/prices (verified 2026-12-20)\n_PRICING = {'a': 1.0, 'b': 2.0, 'c': 3.0}\n"

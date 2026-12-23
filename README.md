@@ -818,9 +818,11 @@ same as `code_audit_meta`'s flag above.
 
 ## Git-dependency pin check (`git_dependency_pins`)
 
-Fails if any `pyproject.toml` git-URL dependency (`name @ git+https://host/path@ref`) isn't pinned
-to a full 40-hex-character commit SHA — a branch name, tag, or short SHA all mean a fresh install
-can silently resolve to a different commit than the one actually developed/tested against. No
+Fails if any git-URL dependency (`name @ git+https://host/path@ref`) of a `pyproject.toml` or a
+requirements file isn't pinned to a full 40-hex-character commit SHA — a branch name, tag, or short
+SHA all mean a fresh install can silently resolve to a different commit than the one actually
+developed/tested against. In a `pyproject.toml` that covers every array of requirements and the
+source tables of uv, poetry and pixi, in a requirements file every spelling of `-e` and `-r`. No
 baseline/refresh mechanism: for a **third-party** git dependency the SHA pin is the only defence,
 so there's no legitimate grandfathered case.
 
@@ -847,6 +849,13 @@ hand-copying a 40-hex string into every satellite:
 
 Only exempt a URL that a lockfile actually covers, and only for first-party upstreams; the
 allowlist defaults to empty, so third-party deps keep the strict behaviour.
+
+**One commit in every file** (`assert_pins_agree`): fails unless every pin of one dependency in the
+given files names the same commit. It reads git URLs, the `rev` of a source table, the locks of uv,
+poetry and pdm and `pylock.toml`, and in workflows `<name>-ref:`, variables such as `<NAME>_REF`,
+`git -C <name> checkout`, and the `ref:` beside `repository: <owner>/<name>`. A commit in a comment
+counts too, so a note that names an old one has to go. `uses: <owner>/<name>/...@<sha>` is no pin of
+the package.
 
 ## CI continue-on-error gate check (`ci_workflow_gate`)
 

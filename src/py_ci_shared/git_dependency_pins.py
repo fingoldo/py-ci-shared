@@ -19,8 +19,10 @@ Usage (in a consuming repo's test suite)::
     def test_all_git_dependencies_pinned():
         assert_all_git_dependencies_pinned(Path(__file__).resolve().parents[2] / "pyproject.toml")
 
+A requirements file can be given instead; the files that it includes are read with it.
+
 Two further checks live here too. :func:`assert_pins_agree` fails unless every pin of one dependency across a
-set of files (requirements, pyproject, uv.lock, CI workflows) names the same commit, and
+set of files (requirements, pyproject, the locks of uv, poetry and pdm, CI workflows) names the same commit, and
 :func:`assert_installed_includes_pin` fails when the installed copy -- an editable checkout, or a git install
 recorded in ``direct_url.json`` -- does not include the pinned commit.
 
@@ -32,13 +34,16 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
+from ._core.inputs import environment_value
 from ._core.paths import display_root
+from ._core.shared_helpers import normalize_distribution_name, shell_tokens
 from ._core import SourceParseError, SourceReadError, read_source, relative_posix
+from ._shell_blocks import same_mapping
 
 __all__ = [
     "PyprojectParseError",
@@ -57,7 +62,7 @@ logger = logging.getLogger(__name__)
 # _extract_ref, since a regex alone can't reliably tell an auth '@' (`git+https://user@host/...`)
 # apart from a ref '@' (`git+https://host/...@ref`) when only ONE '@' is present in the blob.
 # The name may carry extras (`foo[cli] @ git+...`).
-_GIT_DEP_RE = re.compile(r"^\s*[\"']?[\w.-]+(?:\s*\[[^\]]*\])?\s*@\s*(git\+[^\s\"'#]+)", re.MULTILINE)
+_GIT_DEP_RE = re.compile(r"^\s*[\"']?[\w.-]+(?:\s*\[[^\]]*\])?\s*@\s*((?i:git)\+[^\s\"'#]+)", re.MULTILINE)
 # Git accepts a SHA in either case; an uppercase one is still a full pin.
 _FULL_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
@@ -152,7 +157,9 @@ def _find_violations(pyproject_path: Path, *, allow_unpinned_url_prefixes: Seque
         requirements = _requirement_lines(path, set())
     else:
         data = _load_toml(path)
-        requirements = _strings(data)
+        tool = data.get("tool")
+        others = {key: value for key, value in tool.items() if key != "py_ci_shared"} if isinstance(tool, dict) else tool
+        requirements = list(_strings({**data, "tool": others}))  # the settings of these checks hold URLs that nothing installs
     violations: list[_Violation] = []
     for requirement in requirements:
         m = _GIT_DEP_RE.match(requirement)
@@ -195,7 +202,40 @@ def _is_requirements_file(path: Path) -> bool:
     return False
 
 
-_INCLUDE_RE = re.compile(r"^(?:-r|--requirement|-c|--constraint)(?:\s+|=)(\S+)")
+#: The options of a requirements file that name a requirement or another file, each with the short form of its kind.
+_OPTIONS = {"-e": "-e", "--editable": "-e", "-r": "-r", "--requirement": "-r", "-c": "-r", "--constraint": "-r"}
+
+
+def _option(line: str) -> "tuple[str, str]":
+    """``("-e", target)`` or ``("-r", file)`` for such a line, however pip lets it be written (``-rfile``, ``--editable=url``); ``("", line)`` for any other."""
+    if not line.startswith("-"):
+        return "", line
+    first, *rest = shell_tokens(line)
+    name, value = (first.partition("=")[0], first.partition("=")[2]) if first.startswith("--") else (first[:2], first[2:])
+    if name not in _OPTIONS:
+        return "", line
+    return _OPTIONS[name], value or " ".join(rest[:1])
+
+
+def _expanded(name: str) -> str:
+    """*name* with each ``${NAME}`` that the environment sets replaced, as pip does it in a requirements file."""
+    return re.sub(r"\$\{([A-Z0-9_]+)\}", lambda m: environment_value(m.group(1)) or m.group(0), name)
+
+
+def _named(requirement: str) -> str:
+    """A bare URL (``git+https://...@sha#egg=name``) as ``name @ URL``, with the name of the fragment or else of the repository."""
+    if not requirement.lower().startswith("git+"):
+        return requirement
+    egg = re.search(r"[#&]egg=([\w.-]+)", requirement)
+    return f"{egg.group(1) if egg else _repository_name(requirement) or '_'} @ {requirement}"
+
+
+def _repository_name(url: str) -> str:
+    """``m`` of ``git+https://host/o/m.git@ref#egg=x`` and of ``https://host/o/m?branch=main#sha``."""
+    url = re.split(r"[\s#?]", url, maxsplit=1)[0]
+    ref = _extract_ref(url)
+    last = re.split(r"[/:]", (url if ref is None else url[: -len(ref) - 1]).rstrip("/"))[-1]
+    return last[:-4] if last.endswith(".git") else last
 
 
 def _requirement_lines(path: Path, seen: set[Path]) -> list[str]:
@@ -212,14 +252,11 @@ def _requirement_lines(path: Path, seen: set[Path]) -> list[str]:
         line = re.sub(r"(^|\s)#.*$", "", raw).strip()
         if not line:
             continue
-        include = _INCLUDE_RE.match(line)
-        if include:
-            out.extend(_requirement_lines(path.parent / include.group(1), seen))
-            continue
-        if line.startswith("-e ") or line.startswith("--editable "):
-            line = line.split(None, 1)[1]
-        # A bare URL line (`git+https://...@sha#egg=name`) names its project in the fragment; read it as `name @ URL`.
-        out.append(f"_ @ {line}" if line.startswith("git+") else line)
+        kind, value = _option(line)
+        if kind == "-r":
+            out.extend(_requirement_lines(path.parent / _expanded(value), seen))
+        else:
+            out.append(_named(value))
     return out
 
 
@@ -238,43 +275,47 @@ def _load_toml(path: Path) -> dict[str, Any]:
     return data
 
 
-def _strings(node: object) -> list[str]:
+def _strings(node: object, in_array: bool = False) -> Iterator[str]:
     """Every string anywhere in a parsed TOML document, in document order: dependency arrays of any shape and
-    location (``[project]``, optional dependencies, dependency groups, build requires, tool tables)."""
+    location (``[project]``, optional dependencies, dependency groups, build requires, tool tables). In an array a
+    bare URL and ``-e URL`` (pdm, tox) are requirements too."""
     if isinstance(node, str):
-        return [node]
-    if isinstance(node, dict):
-        return [s for value in node.values() for s in _strings(value)]
-    if isinstance(node, list):
-        return [s for value in node for s in _strings(value)]
-    return []
+        kind, value = _option(node.strip()) if in_array else ("", node)
+        yield _named(value if kind == "-e" else node.strip()) if in_array else node
+    elif isinstance(node, dict):
+        for value in node.values():
+            yield from _strings(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _strings(value, in_array=True)
+
+
+def _git_sources(node: "dict[str, Any]", of_dependencies: bool = False) -> "Iterator[tuple[str, dict[str, Any]]]":
+    """``(name, table)`` of each dependency that a table with a ``git`` key describes: in ``[tool.uv.sources]`` and in every
+    ``...dependencies`` table (poetry, pixi), whatever group, feature or target that stands in."""
+    for key, value in node.items():
+        for entry in value if isinstance(value, list) else [value]:
+            if not isinstance(entry, dict):
+                continue
+            if of_dependencies and "git" in entry:
+                yield key, entry
+            else:
+                yield from _git_sources(entry, of_dependencies=key == "sources" or key.endswith("dependencies"))
 
 
 def _source_table_violations(data: dict[str, Any], allow_unpinned_url_prefixes: Sequence[str]) -> list[_Violation]:
-    """Git sources declared as tables: ``[tool.uv.sources] foo = { git = "...", rev = "..." }`` and poetry's
-    ``foo = { git = "...", branch/tag/rev = "..." }`` in ``[tool.poetry.*dependencies]`` / group dependencies. Only a
-    full-SHA ``rev`` pins; ``branch``/``tag`` or nothing is reported as ``name: branch=main``."""
-    tool = data.get("tool", {}) if isinstance(data, dict) else {}
-    tables: list[Any] = [tool.get("uv", {}).get("sources", {})]
-    poetry = tool.get("poetry", {})
-    tables += [poetry.get("dependencies", {}), poetry.get("dev-dependencies", {})]
-    tables += [group.get("dependencies", {}) for group in (poetry.get("group", {}) or {}).values() if isinstance(group, dict)]
+    """Git sources declared as tables, ``foo = { git = "...", branch/tag/rev = "..." }``. Only a full-SHA ``rev`` pins;
+    ``branch``/``tag`` or nothing is reported as ``name: branch=main``."""
     out: list[_Violation] = []
-    for table in tables:
-        if not isinstance(table, dict):
+    for name, entry in _git_sources(data):
+        url = str(entry["git"])
+        if any(url.startswith(prefix) or f"git+{url}".startswith(prefix) for prefix in allow_unpinned_url_prefixes):
             continue
-        for name, spec in table.items():
-            for entry in spec if isinstance(spec, list) else [spec]:
-                if not (isinstance(entry, dict) and "git" in entry):
-                    continue
-                url = str(entry["git"])
-                if any(url.startswith(prefix) or f"git+{url}".startswith(prefix) for prefix in allow_unpinned_url_prefixes):
-                    continue
-                rev = entry.get("rev")
-                if isinstance(rev, str) and _FULL_SHA_RE.match(rev):
-                    continue
-                how = next((f"{key}={entry[key]}" for key in ("rev", "branch", "tag") if key in entry), "<no ref>")
-                out.append(_Violation(f"{name}: {how}", str(name), how, url))
+        rev = entry.get("rev")
+        if isinstance(rev, str) and _FULL_SHA_RE.match(rev):
+            continue
+        how = next((f"{key}={entry[key]}" for key in ("rev", "branch", "tag") if key in entry), "<no ref>")
+        out.append(_Violation(f"{name}: {how}", str(name), how, url))
     return out
 
 
@@ -341,18 +382,74 @@ _SHA40 = r"([0-9a-fA-F]{40})(?![0-9a-fA-F])"
 def _pin_patterns(name: str) -> list[re.Pattern[str]]:
     # The name must start where a name starts: `notpyutilz.git@<sha>` is not a pin of `pyutilz`.
     n = r"(?<![\w.-])" + re.escape(name)
+    words = r"(?<![\w.-])" + "[-_.]".join(map(re.escape, re.split(r"[-_.]+", name)))
+    folder = rf"['\"]?(?:[^\s'\"]*/)?{re.escape(name)}/?['\"]?"
+    checkout = rf"checkout\s+(?:-\S+\s+)*['\"]?{_SHA40}"
+    asked = r"(?:\?[^#\s\"']*)?"  # uv writes what was asked for between the URL and the commit: `.git?branch=master#<sha>`
     return [
-        re.compile(rf"{n}\.git@{_SHA40}"),
-        re.compile(rf"{n}\.git#{_SHA40}"),
-        re.compile(rf"{n}-ref:\s*['\"]?{_SHA40}"),
-        re.compile(rf"git\s+-C\s+{n}\s+checkout\s+{_SHA40}"),
+        re.compile(rf"{n}\.git{asked}[@#]{_SHA40}"),
+        re.compile(rf"://[^\s\"'?#]*/{re.escape(name)}{asked}[@#]{_SHA40}"),
+        re.compile(rf"(?i){words}[-_](?:ref|rev|sha|commit)\s*[:=]\s*['\"]?{_SHA40}"),
+        re.compile(rf"\bgit\s+-C\s+{folder}\s+{checkout}"),
+        re.compile(rf"\bcd\s+{folder}\s*(?:&&|;)\s*git\s+{checkout}"),
     ]
 
 
+#: Lock files in TOML. Every other lock is read line by line only.
+_TOML_LOCKS = frozenset({"uv.lock", "poetry.lock", "pdm.lock"})
+
+
+def _commit_of(source: "dict[str, Any]") -> Optional[str]:
+    """The commit that a table names: ``rev`` of a source, or what uv (behind the ``#`` of the URL), poetry, pdm or a ``pylock.toml`` resolved it to."""
+    resolved = (source.get(key) for key in ("rev", "resolved_reference", "revision", "commit-id"))
+    return next((str(value) for value in (*resolved, str(source.get("git", "")).rpartition("#")[2]) if _FULL_SHA_RE.match(str(value))), None)
+
+
+def _locked_from_git(data: "dict[str, Any]") -> "Iterator[tuple[str, dict[str, Any]]]":
+    """``(name, table with its commit)`` of each package that a lock file takes from git."""
+    for package in (entry for key in ("package", "packages") for entry in data.get(key) or () if isinstance(entry, dict)):
+        for source in (package.get("source"), package.get("vcs"), package):
+            if isinstance(source, dict) and ("git" in source or source.get("type") == "git"):
+                yield str(package.get("name")), source
+
+
+def _table_pins(path: Path, name: str) -> "tuple[set[str], str]":
+    """The commits that the tables of a TOML file give for *name*, and what is wrong with the file ("" when all of them could be read)."""
+    if path.suffix.lower() != ".toml" and path.name not in _TOML_LOCKS:
+        return set(), ""
+    try:
+        data = _load_toml(path)
+    except PyprojectParseError as exc:
+        return set(), exc.message
+    wanted = normalize_distribution_name(name)
+
+    def is_it(key: str, source: "dict[str, Any]") -> bool:
+        return wanted in (normalize_distribution_name(key), normalize_distribution_name(_repository_name(str(source.get("git") or source.get("url") or ""))))
+
+    asked = [_commit_of(source) for key, source in _git_sources(data) if is_it(key, source)]
+    locked = [_commit_of(source) for key, source in _locked_from_git(data) if is_it(key, source)]
+    return {commit.lower() for commit in (*asked, *locked) if commit}, f"{name} comes from git, and this check finds no commit there" if None in locked else ""
+
+
+def _step_pins(lines: Sequence[str], name: str) -> Iterator[tuple[int, str]]:
+    """``(line, commit)`` of each ``ref:`` beside a ``repository: <owner>/<name>``, the two inputs of ``actions/checkout``."""
+    repository = re.compile(rf"\brepository:\s*['\"]?[\w.-]+/{re.escape(name)}['\"]?\s*(?:\s#.*)?$")
+    for index in (index for index, line in enumerate(lines) if repository.search(line)):
+        for at, key in same_mapping(lines, index):
+            if key["key"] == "ref" and _FULL_SHA_RE.match(key["value"]):
+                yield at + 1, key["value"].lower()
+
+
 def pinned_shas(files: Sequence[Path], name: str, *, root: Path | None = None, unreadable: Optional[list[str]] = None) -> dict[str, list[str]]:
-    """``{sha: ["file:line", ...]}`` for every pin of *name* in *files*: ``<name>.git@<sha>``, ``<name>.git#<sha>``
-    (a uv.lock source), ``<name>-ref: <sha>`` (an action input) and ``git -C <name> checkout <sha>``. SHAs are
-    lower-cased so one commit in two spellings is one pin. A file that cannot be read is appended to *unreadable*
+    """``{sha: ["file:line", ...]}`` for every pin of *name*, a repository or a distribution, in *files*:
+
+    * a URL ``<name>.git@<sha>`` or ``<name>.git#<sha>``, also without ``.git`` and with uv's ``?branch=...`` before the commit;
+    * ``rev = "<sha>"`` of a uv, poetry or pixi source, and the commit in ``uv.lock``, ``poetry.lock``, ``pdm.lock`` and ``pylock.toml``;
+    * ``<name>-ref: <sha>`` (an action input) and a variable such as ``<NAME>_REF`` or ``<NAME>_SHA``;
+    * ``git -C <name> checkout <sha>``, ``cd <name> && git checkout <sha>``, and ``ref:`` beside ``repository: <owner>/<name>``.
+
+    ``uses: <owner>/<name>/...@<sha>`` is no pin of the package. SHAs are lower-cased so one commit in two spellings is one
+    pin. A file that cannot be read, or a lock that takes *name* from git without a commit, is appended to *unreadable*
     (``path: why``) when given; it is never silently treated as holding no pins by the assert."""
     found: dict[str, list[str]] = {}
     patterns = _pin_patterns(name)
@@ -364,10 +461,15 @@ def pinned_shas(files: Sequence[Path], name: str, *, root: Path | None = None, u
             if unreadable is not None:
                 unreadable.append(f"{rel}: {exc.message}")
             continue
-        for lineno, line in enumerate(text.splitlines(), 1):
-            for pattern in patterns:
-                for sha in pattern.findall(line):
-                    found.setdefault(sha.lower(), []).append(f"{rel}:{lineno}")
+        lines = text.splitlines()
+        pins = [(number, sha.lower()) for number, line in enumerate(lines, 1) for pattern in patterns for sha in pattern.findall(line)]
+        commits, gap = _table_pins(Path(path), name)
+        if gap and unreadable is not None:
+            unreadable.append(f"{rel}: {gap}")
+        others = [(number, sha) for number, line in enumerate(lines, 1) for sha in commits if sha in line.lower()]
+        others += _step_pins(lines, name) if Path(path).suffix in (".yml", ".yaml") else []
+        for number, sha in sorted([*pins, *(set(others) - set(pins))]):
+            found.setdefault(sha, []).append(f"{rel}:{number}")
     return found
 
 
@@ -468,7 +570,7 @@ def installed_pin_problem(package: str, pinned_sha: str, *, dist: str | None = N
     commit = _direct_url_commit(dist or package)
     if commit is None:
         return None, f"{package} is installed from a plain directory ({location.parent}); it records no commit to compare with the pin"
-    if commit != pinned_sha:
+    if commit.lower() != pinned_sha.lower():
         return f"{package} was installed from commit {commit[:12]}, but the pin is {pinned_sha[:12]}; Reinstall it at the pin", None
     return None, None
 

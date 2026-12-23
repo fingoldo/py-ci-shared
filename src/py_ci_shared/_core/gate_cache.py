@@ -33,7 +33,7 @@ from .corpus import git_listing
 from .env_values import env_flag
 from .errors import CoreError
 from .git import GitError, run_git
-from .inputs import CLOCK, environment_identity, git_repository, utc_now
+from .inputs import CLOCK, environment_identity, environment_state, git_repository, utc_now
 from .inputs import interpreter_identity as _interpreter_identity
 from .source import read_bytes_cached
 
@@ -154,7 +154,7 @@ def _input_state(name: str) -> Optional[str]:
     if name == CLOCK:
         return utc_now().date().isoformat()
     repo = git_repository(name)
-    return None if repo is None else git_state(repo)
+    return environment_state(name) if repo is None else git_state(repo)
 
 
 def forget_tree_digests() -> None:

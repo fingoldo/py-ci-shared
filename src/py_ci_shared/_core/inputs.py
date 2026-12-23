@@ -1,7 +1,8 @@
 """What a gate's verdict depends on besides the files of the repository: the interpreter and its packages, the state of git, the day, the network.
 
 ``gate_cache`` remembers a PASSED result while the tree is unchanged, and the tree says nothing about a staged file, an amended commit, a moved tag or a
-review date that has passed since. The two doors through which such facts enter note it here: :func:`py_ci_shared._core.git.run_git` and :func:`utc_now`.
+review date that has passed since. The doors through which such facts enter note it here: :func:`py_ci_shared._core.git.run_git`, :func:`utc_now` and
+:func:`environment_value`.
 The remembered PASS then also carries the state it was reached in, and only the gates that read git or the clock run again when that state changes.
 
 A gate that keeps an answer of git or of the clock for the process (an ``lru_cache``) must call :func:`note_input` where it hands the answer out: the
@@ -10,6 +11,7 @@ second gate that asks makes no call of its own.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import platform
 import sys
@@ -18,11 +20,24 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
-__all__ = ["CLOCK", "NETWORK", "collect_inputs", "environment_identity", "git_input", "git_repository", "interpreter_identity", "note_input", "utc_now"]
+__all__ = [
+    "CLOCK",
+    "NETWORK",
+    "collect_inputs",
+    "environment_identity",
+    "environment_state",
+    "environment_value",
+    "git_input",
+    "git_repository",
+    "interpreter_identity",
+    "note_input",
+    "utc_now",
+]
 
 CLOCK = "clock"
 NETWORK = "network"
 _GIT = "git:"
+_VARIABLE = "env:"
 
 _LOCK = threading.Lock()
 #: One set per running gate. Not a context variable: a gate may ask git from worker threads, which do not inherit the context.
@@ -64,6 +79,19 @@ def utc_now() -> datetime:
     """The current time, noted as an input. A gate whose verdict depends on the date asks here, never ``datetime.now`` or ``time.time``."""
     note_input(CLOCK)
     return datetime.now(timezone.utc)
+
+
+def environment_value(name: str) -> "str | None":
+    """The environment variable *name*, which a file of the repository refers to (``-r ${NAME}.txt``), noted as an input."""
+    note_input(_VARIABLE + name)
+    return os.environ.get(name)
+
+
+def environment_state(name: str) -> "str | None":
+    """What the variable behind an input of :func:`environment_value` says now, as a digest (it may be a secret); None for any other input."""
+    if not name.startswith(_VARIABLE):
+        return None
+    return hashlib.sha256(repr(os.environ.get(name[len(_VARIABLE) :])).encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def interpreter_identity() -> str:
