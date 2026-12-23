@@ -98,7 +98,8 @@ def test_count_then_fetch_dedupes_and_reads_both_orders_and_outer_pagination(tmp
     _write(tmp_path, "n.py", "def f(cur):\n    cur.execute('SELECT id FROM jobs')\n    cur.execute('SELECT COUNT(*) FROM jobs')\n")
     assert len(scan_count_then_fetch_same_table(tmp_path)) == 1
 
-    _write(tmp_path, "n.py", "def f(cur):\n    cur.execute('SELECT COUNT(*) FROM t')\n    cur.execute('SELECT * FROM (SELECT id FROM t LIMIT 10) x')\n")
+    page = "FROM (SELECT id FROM t LIMIT 10) x"
+    _write(tmp_path, "n.py", f"def f(cur):\n    cur.execute('SELECT COUNT(*) {page}')\n    cur.execute('SELECT * {page}')\n")
     assert len(scan_count_then_fetch_same_table(tmp_path)) == 1
 
     _write(tmp_path, "n.py", "def f(cur):\n    cur.execute('SELECT COUNT(*) FROM t')\n    cur.execute('SELECT id FROM t LIMIT 10')\n")
