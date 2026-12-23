@@ -6,18 +6,22 @@ constant, and failed on master for a week. mypy reports it as ``attr-defined``, 
 tolerated-error ratchet, so nothing is red when a name disappears.
 
 Module aliases come from ``import a.b``, ``import a.b as x`` and ``from pkg import submodule [as x]`` (when ``submodule`` is a
-module file or package that ``pkg`` does not itself bind as a name), at module scope and inside functions. The target is
-resolved to a source file under the scanned roots, the sibling directories and the extra ``resolve_roots`` (a monorepo reaches
-sibling packages through ``sys.path`` edits, so bare module names are looked up in each of those directories), then PARSED,
-never imported. A bare name found in several directories is defined when ANY candidate defines it.
+module file or package that ``pkg`` binds to nothing else), at module scope and inside functions. The target is resolved to a
+source file under the scanned roots, the folder that a scanned package is imported from, the ``src`` folder of a root, the
+sibling directories and the extra ``resolve_roots`` (a monorepo reaches sibling packages through ``sys.path`` edits, so bare
+module names are looked up in each of those directories), then PARSED, never imported. A bare name found in several
+directories is defined when ANY candidate defines it.
 
 Not judged, and recorded in the report's ``skipped`` list so "checked and clean" differs from "not checked": a target that
-defines a module ``__getattr__``, builds names through ``globals()[...] =``/``exec``, star-imports something unresolvable, cannot
-be parsed or is a namespace package; and an alias bound twice in one scope (``try: import m / except ImportError: m = None``).
-Never reported: dunder attributes, a name tested with ``hasattr(alias, "NAME")`` in the alias's scope, a name assigned or
-patched through the alias in the same file (``alias.NAME = ..``, ``setattr``/``monkeypatch.setattr``/``patch.object``) and a
-read under ``try/except AttributeError`` or ``pytest.raises(AttributeError)``. ``getattr(alias, "NAME", default)`` is not an
-attribute read. Only the first level of ``alias.NAME.other`` is checked.
+binds a module ``__getattr__``, builds names through ``globals()[...] =``/``exec``/``sys.modules[__name__]``, star-imports
+something unresolvable, cannot be parsed or is a namespace package; an alias bound twice in one scope (``try: import m / except
+ImportError: m = None``); a submodule whose package binds the same name to something else; and a scanned module that no searched
+folder leads to (name its folder in ``resolve_roots``).
+Never reported: dunder attributes; a name that the alias's scope asks for (``hasattr(alias, "NAME")``, ``"NAME" in dir(alias)``);
+a name that the file gives to the module itself, through any alias (``alias.NAME = ..``, ``vars(alias)["NAME"] = ..``,
+``setattr``, ``monkeypatch.setattr``, ``patch``, ``patch.object``, ``patch.multiple``, also as ``"module.NAME"``); and a read under
+``try/except AttributeError``, ``pytest.raises(AttributeError)``, ``assertRaises`` or ``contextlib.suppress``.
+``getattr(alias, "NAME", default)`` is not an attribute read. Only the first level of ``alias.NAME.other`` is checked.
 
 Usage in a consumer's meta test::
 
@@ -30,6 +34,7 @@ Usage in a consumer's meta test::
 from __future__ import annotations
 
 import ast
+import functools
 import logging
 import os
 from collections.abc import Iterable, Iterator, Sequence
@@ -37,11 +42,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional, Union
 
-from ._core import Baseline, Finding, SourceError, child_nodes, nodes_of, parse_source, scan_python
+from ._core import Baseline, Finding, ImportAliases, SourceError, child_nodes, nodes_of, parse_source, scan_python
 from ._core import walk as shared_walk
+from ._core.ast_try import TRY_NODES
 from ._core.gate_contract import check_scan
+from ._core.shared_helpers import argument, constant_of, text_of
 from ._core.source import resolve_cached
-from .unresolved_imports import _bound_names, _is_dynamic_module, _literal_dunder_all, _module_level_nodes, _names_bound_by, _names_in
+from ._phantom_vocabulary import stdlib_names
+from .unresolved_imports import _expected_errors, _is_dynamic_module, _literal_dunder_all, _module_level_nodes, _module_names, _names_bound_by, _names_in
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +68,9 @@ PathLike = Union[str, "os.PathLike[str]"]
 _SCOPE_TYPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
 _COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)
 #: ``setattr(m, "X", v)``, ``delattr(m, "X")``, ``monkeypatch.setattr(m, "X", v)``, ``patch.object(m, "X")`` define or remove X on purpose
-_PATCH_CALLS = frozenset({"setattr", "delattr", "object"})
+_PATCH_CALLS = frozenset({"setattr", "delattr", "object", "patch", "multiple"})
+#: What ``patch.multiple(m, X=1, create=True)`` takes for itself; every other keyword is a name of *m*.
+_PATCH_OPTIONS = frozenset({"target", "spec", "create", "spec_set", "autospec", "new_callable"})
 _SUFFIXES = (".py", ".pyd", ".so")
 
 
@@ -91,14 +101,22 @@ class AttributeReport:
 @dataclass(frozen=True)
 class _Candidate:
     path: Path
-    kind: str  # "module", "package" or "namespace"
+    kind: str  # "module", "package", or one of _NOT_JUDGED
+
+
+#: Kinds of a candidate whose names stay unknown, with the reason that the report gives.
+_NOT_JUDGED = {
+    "namespace": "namespace package (may be extended from other directories)",
+    "shadowed": "its package binds that name to something else, beside the module {}",
+    "elsewhere": "found only below the folder '{}', which is not searched: name it in resolve_roots",
+}
 
 
 @dataclass
 class _ModuleInfo:
     names: "Optional[set[str]]"
     skip_reason: str = ""
-    #: the names the module's own code binds, without the submodule files a package directory adds
+    #: the names the module's own code binds, without the submodule files a package directory adds and without the submodules that a package merely imports
     bound: "set[str]" = field(default_factory=set)
 
 
@@ -113,7 +131,7 @@ class _Binding:
 
 def _own_nodes(scope: ast.AST) -> Iterator["tuple[ast.AST, frozenset[str]]"]:
     """Every node of one scope with the comprehension variables shadowing names at that node. A nested def/class/lambda is yielded
-    but not entered, except for its decorators, defaults and bases, which run in this scope."""
+    but not entered, except for its decorators, defaults, annotations and bases, which run in this scope."""
     if isinstance(scope, ast.Lambda):
         stack: "list[tuple[ast.AST, frozenset[str]]]" = [(scope.body, frozenset())]
     else:
@@ -122,11 +140,11 @@ def _own_nodes(scope: ast.AST) -> Iterator["tuple[ast.AST, frozenset[str]]"]:
         node, shadow = stack.pop()
         yield node, shadow
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            stack.extend((n, shadow) for n in [*node.decorator_list, *node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)])
+            stack.extend((n, shadow) for n in [*node.decorator_list, node.args, *([node.returns] if node.returns else [])])
         elif isinstance(node, ast.ClassDef):
             stack.extend((n, shadow) for n in [*node.decorator_list, *node.bases, *(k.value for k in node.keywords)])
         elif isinstance(node, ast.Lambda):
-            stack.extend((n, shadow) for n in node.args.defaults)
+            stack.append((node.args, shadow))
         elif isinstance(node, _COMPREHENSIONS):
             bound = frozenset(n.id for g in node.generators for n in shared_walk(g.target) if isinstance(n, ast.Name))
             inner = shadow | bound
@@ -264,6 +282,8 @@ class _Resolver:
         self._active: set[Path] = set()
         # Filled by _alias_candidates. Keyed on the importing directory, which fixes the search directories for one scan.
         self.alias_memo: dict[tuple, tuple[str, list[_Candidate]]] = {}
+        #: top-level name of every scanned module or package -> the folder it is imported from
+        self.scanned: dict[str, Path] = {}
 
     @staticmethod
     def candidates_in(dirs: Iterable[Path], dotted: str) -> list[_Candidate]:
@@ -286,9 +306,17 @@ class _Resolver:
                     out.append(found)
         return out
 
+    def out_of_reach(self, dotted: str, dirs: Sequence[Path]) -> list[_Candidate]:
+        """For a module that was not found: the scanned one of that name which no folder in *dirs* leads to, as a candidate that is not judged."""
+        top = dotted.partition(".")[0]
+        folder = self.scanned.get(top)
+        if folder is None or folder in dirs or top in stdlib_names() or not self.candidates_in([folder], dotted):
+            return []
+        return [_Candidate(folder, "elsewhere")]
+
     def info(self, cand: _Candidate, dirs: Sequence[Path]) -> _ModuleInfo:
-        if cand.kind == "namespace":
-            return _ModuleInfo(None, "namespace package (may be extended from other directories)")
+        if cand.kind in _NOT_JUDGED:
+            return _ModuleInfo(None, _NOT_JUDGED[cand.kind].format(cand.path.name))
         key = cand.path.resolve()
         cached = self._infos.get(key)
         if cached is not None:
@@ -310,28 +338,39 @@ class _Resolver:
             logger.debug("target could not be parsed: %s", type(exc).__name__)
             return _ModuleInfo(None, f"target cannot be parsed ({exc.kind})")
         if _is_dynamic_module(tree) or _swaps_module_class(tree):
-            return _ModuleInfo(None, "target builds names dynamically (module __getattr__, __class__ swap, globals()[...], exec or setattr on sys.modules)")
-        names = set(_bound_names(tree)) - {"*"}
-        literal = _literal_dunder_all(tree)
-        if literal:
-            names |= literal
+            return _ModuleInfo(None, "target builds names dynamically (module __getattr__, __class__ swap, globals()[...], exec or a write to sys.modules)")
+        bound = (_module_names(tree) - {"*"}) | (_literal_dunder_all(tree) or set())
+        starred: set[str] = set()
         for node in _module_level_nodes(tree.body):
             if not (isinstance(node, ast.ImportFrom) and any(a.name == "*" for a in node.names)):
                 continue
             star = self._star_names(cand, node, dirs)
             if star is None:
                 return _ModuleInfo(None, f"target star-imports an unresolvable or dynamic module ({'.' * node.level}{node.module or ''})")
-            names |= star
-        bound = set(names)
-        if cand.kind == "package":
-            names |= _submodule_names(cand.path.parent)
-        return _ModuleInfo(names, bound=bound)
+            starred |= star
+        bound |= starred
+        if cand.kind != "package":
+            return _ModuleInfo(bound, bound=bound)
+        submodules = _submodule_names(cand.path.parent)
+        return _ModuleInfo(bound | submodules, bound=bound - self._only_imported(cand.path.parent, tree, (bound & submodules) - starred, dirs))
+
+    def _only_imported(self, package: Path, tree: ast.Module, names: "set[str]", dirs: Sequence[Path]) -> "set[str]":
+        """Those of *names* that a package's ``__init__`` binds to nothing but its own submodule: ``from . import helpers``, ``import pkg.helpers as helpers``,
+        or a mere entry in ``__all__``."""
+        bindings = _build_scope(tree, None).bindings if names else {}
+        rebound = {name for node in nodes_of(tree, ast.Global) for name in node.names}  # type: ignore[attr-defined]
+
+        def is_the_submodule(binding: "Optional[_Binding]", name: str) -> bool:
+            if binding is None:
+                return False
+            dotted = ".".join(part for part in (binding.module, binding.member) if part)
+            return self.candidates_in([_climb(package, binding.level)] if binding.level else dirs, dotted) == self.candidates_in([package], name) != []
+
+        return {name for name in names - rebound if all(is_the_submodule(binding, name) for binding in bindings.get(name, ()))}
 
     def _star_names(self, importer: _Candidate, node: ast.ImportFrom, dirs: Sequence[Path]) -> "Optional[set[str]]":
         if node.level:
-            base = importer.path.parent
-            for _ in range(node.level - 1):
-                base = base.parent
+            base = _climb(importer.path.parent, node.level)
             found = self.candidates_in([base], node.module or "") if node.module else [_Candidate(base / "__init__.py", "package")]
             if not node.module and not found[0].path.is_file():
                 return None
@@ -347,6 +386,13 @@ class _Resolver:
             literal = _tree_all(cand)
             out |= literal if literal is not None else {n for n in info.names if not n.startswith("_")}
         return out
+
+
+def _climb(folder: Path, level: int) -> Path:
+    """The folder that a relative import with *level* dots starts from, in a file of *folder*."""
+    for _ in range(level - 1):
+        folder = folder.parent
+    return folder
 
 
 def _swaps_module_class(tree: ast.Module) -> bool:
@@ -393,46 +439,81 @@ def _anchor(path: Path, is_package: "Optional[Callable[[Path], bool]]" = None) -
     return current
 
 
-def _attribute_guards(tree: ast.Module) -> "tuple[set[int], dict[str, set[str]]]":
-    """``(ids of Attribute nodes under try/except AttributeError or pytest.raises(AttributeError), name -> attributes it is given on purpose)``."""
-    return _guarded_ids(tree), _given_names(tree)
-
-
 def _guarded_ids(tree: ast.Module) -> "set[int]":
-    guarded: set[int] = set()
-    for node in nodes_of(tree, ast.Try, *((ast.TryStar,) if hasattr(ast, "TryStar") else ())):
-        if any("AttributeError" in _names_in(h.type) for h in node.handlers):  # type: ignore[attr-defined]
-            guarded.update(id(n) for stmt in node.body for n in shared_walk(stmt))  # type: ignore[attr-defined]
+    """The nodes whose ``AttributeError`` is expected: under ``try``/``except AttributeError``, in a block of ``pytest.raises``, ``assertRaises`` or
+    ``contextlib.suppress``, or in the function that one of them is given."""
+    expected: "list[ast.AST]" = []
+    for node in nodes_of(tree, *TRY_NODES):
+        if any("AttributeError" in _names_in(handler.type) for handler in node.handlers):  # type: ignore[attr-defined]
+            expected.extend(node.body)  # type: ignore[attr-defined]
     for node in nodes_of(tree, ast.With, ast.AsyncWith):
-        for item in node.items:  # type: ignore[attr-defined]
-            call = item.context_expr
-            if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "raises":
-                if any("AttributeError" in _names_in(a) for a in call.args):
-                    guarded.update(id(n) for stmt in node.body for n in shared_walk(stmt))  # type: ignore[attr-defined]
-    return guarded
+        if any("AttributeError" in _expected_errors(item.context_expr, tree)[1] for item in node.items):  # type: ignore[attr-defined]
+            expected.extend(node.body)  # type: ignore[attr-defined]
+    expected.extend(node for node in nodes_of(tree, ast.Call) if "AttributeError" in _expected_errors(node, tree)[1])  # type: ignore[arg-type]
+    return {id(inner) for top in expected for inner in shared_walk(top)}
 
 
-def _given_names(tree: ast.Module) -> "dict[str, set[str]]":
-    given: dict[str, set[str]] = {}
+def _listed_module(node: ast.expr) -> "Optional[ast.expr]":
+    """``m`` for ``dir(m)``, ``vars(m)`` and ``m.__dict__``, which list or hold the names of *m*."""
+    if isinstance(node, ast.Attribute) and node.attr == "__dict__":
+        return node.value
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("dir", "vars") and len(node.args) == 1:
+        return node.args[0]
+    return None
+
+
+def _given_names(tree: ast.Module) -> "Iterator[tuple[Union[ast.expr, str], str]]":
+    """``(module, name)`` for each name that the file gives to a module or takes from it: the module as it is written there, or its dotted name from the text of
+    ``patch("pkg.helpers.NAME")``."""
+    aliases = ImportAliases.from_tree(tree)
     for node in shared_walk(tree):
-        if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)) and isinstance(node.value, ast.Name):
-            given.setdefault(node.value.id, set()).add(node.attr)
-        elif isinstance(node, ast.Call) and len(node.args) >= 2 and isinstance(node.args[0], ast.Name):
-            func = node.func
-            fname = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
-            second = node.args[1]
-            if fname in _PATCH_CALLS and isinstance(second, ast.Constant) and isinstance(second.value, str):
-                given.setdefault(node.args[0].id, set()).add(second.value)
-    return given
+        if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            yield node.value, node.attr
+        elif isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            module, key = _listed_module(node.value), constant_of(node.slice, tree)
+            if module is not None and key is not None:
+                yield module, str(key.value)
+        elif isinstance(node, ast.Call) and aliases.called(node) in _PATCH_CALLS:
+            yield from _patched_names(node, tree, aliases.called(node) or "")
+
+
+def _patched_names(call: ast.Call, tree: ast.Module, function: str) -> "Iterator[tuple[Union[ast.expr, str], str]]":
+    """What :func:`_given_names` yields for one call of ``setattr``, ``delattr``, ``patch``, ``patch.object`` or ``patch.multiple``."""
+    target = argument(call, 0, "target")
+    if target is None:
+        return
+    text = text_of(target, tree)
+    if function == "multiple":
+        yield from ((text or target, keyword.arg) for keyword in call.keywords if keyword.arg and keyword.arg not in _PATCH_OPTIONS)
+    elif text is not None:
+        module, _, name = text.rpartition(".")
+        yield module, name
+    else:
+        name_given = text_of(argument(call, 1, "name", "attribute"), tree)
+        if name_given is not None:
+            yield target, name_given
 
 
 _SCOPE_NODES = (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
 
 
-def _hasattr_by_scope(tree: ast.Module) -> "dict[int, dict[str, set[str]]]":
-    """``id(scope node) -> alias -> names`` tested with ``hasattr(alias, "NAME")`` anywhere inside that scope's subtree.
+def _asked_for(node: ast.AST, tree: ast.Module) -> "Optional[tuple[str, str]]":
+    """``(alias, name)`` for a question whether the module has the name: ``hasattr(m, "X")``, ``"X" in dir(m)``, ``"X" in vars(m)``, ``"X" in m.__dict__``."""
+    module: "Optional[ast.expr]" = None
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "hasattr" and len(node.args) == 2:
+        module, name = node.args
+    elif isinstance(node, ast.Compare) and isinstance(node.ops[0], (ast.In, ast.NotIn)):
+        module, name = _listed_module(node.comparators[0]), node.left
+    if not isinstance(module, ast.Name):
+        return None
+    text = text_of(name, tree)
+    return None if text is None else (module.id, text)
 
-    One pass over the file: each ``hasattr`` call is recorded under every scope that encloses it, so a scope's answer does not need its own walk.
+
+def _asked_by_scope(tree: ast.Module) -> "dict[int, dict[str, set[str]]]":
+    """``id(scope node) -> alias -> names`` that :func:`_asked_for` finds anywhere inside that scope's subtree.
+
+    One pass over the file: each question is recorded under every scope that encloses it, so a scope's answer does not need its own walk.
     """
     out: dict[int, dict[str, set[str]]] = {}
     stack: "list[tuple[ast.AST, tuple[int, ...]]]" = [(tree, ())]
@@ -440,11 +521,10 @@ def _hasattr_by_scope(tree: ast.Module) -> "dict[int, dict[str, set[str]]]":
         node, scopes = stack.pop()
         if isinstance(node, _SCOPE_NODES):
             scopes = (*scopes, id(node))
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "hasattr" and len(node.args) == 2:
-            first, second = node.args
-            if isinstance(first, ast.Name) and isinstance(second, ast.Constant) and isinstance(second.value, str):
-                for scope_id in scopes:
-                    out.setdefault(scope_id, {}).setdefault(first.id, set()).add(second.value)
+        asked = _asked_for(node, tree)
+        if asked is not None:
+            for scope_id in scopes:
+                out.setdefault(scope_id, {}).setdefault(asked[0], set()).add(asked[1])
         for child in child_nodes(node):
             stack.append((child, scopes))
     return out
@@ -464,21 +544,10 @@ def _alias_candidates(binding: _Binding, file: Path, dirs: Sequence[Path], resol
 
 
 def _alias_candidates_uncached(binding: _Binding, file: Path, dirs: Sequence[Path], resolver: _Resolver) -> "tuple[str, list[_Candidate]]":
-    if binding.level:
-        base = file.parent
-        for _ in range(binding.level - 1):
-            base = base.parent
-        bases = [base]
-        prefix = "." * binding.level
-    else:
-        bases = list(dirs)
-        prefix = ""
-        # A bare name the importer's own (non-package) directory defines is that module, not a same-named sibling's.
-        own = [] if (file.parent / "__init__.py").is_file() else [file.parent]
-        if own and resolver.candidates_in(own, binding.module or binding.member):
-            bases = own
+    prefix = "." * binding.level
+    bases = [_climb(file.parent, binding.level)] if binding.level else _search_folders(binding, file, dirs, resolver)
     if not binding.member:
-        return prefix + binding.module, resolver.candidates_in(bases, binding.module)
+        return prefix + binding.module, resolver.candidates_in(bases, binding.module) or resolver.out_of_reach(binding.module, dirs)
     dotted = f"{binding.module}.{binding.member}" if binding.module else binding.member
     # `from pkg import name`: a name the package binds wins over a same-named submodule file.
     holders = (
@@ -489,8 +558,21 @@ def _alias_candidates_uncached(binding: _Binding, file: Path, dirs: Sequence[Pat
     for holder in holders:
         info = resolver.info(holder, dirs)
         if info.names is not None and binding.member in info.bound:
-            return prefix + dotted, []
-    return prefix + dotted, resolver.candidates_in(bases, dotted)
+            beside = resolver.candidates_in([holder.path.parent], binding.member) if holder.kind == "package" else []
+            return prefix + dotted, [_Candidate(found.path, "shadowed") for found in beside]
+    found = resolver.candidates_in(bases, dotted)
+    return prefix + dotted, found if found or holders or binding.level else resolver.out_of_reach(binding.module, dirs)
+
+
+def _search_folders(binding: _Binding, file: Path, dirs: Sequence[Path], resolver: _Resolver) -> "list[Path]":
+    """Where a module that is imported by its absolute name is looked for."""
+    # A bare name the importer's own (non-package) directory defines is that module, not a same-named sibling's.
+    own = [] if (file.parent / "__init__.py").is_file() else [file.parent]
+    if own and resolver.candidates_in(own, binding.module):
+        return own
+    if binding.module.partition(".")[0] in stdlib_names():  # `import io` is the standard library's, whatever a scanned package calls its modules
+        return [folder for folder in dirs if not (folder / "__init__.py").is_file()]
+    return list(dirs)
 
 
 def _single_binding(bindings: "list[Optional[_Binding]]") -> "tuple[Optional[_Binding], bool]":
@@ -501,62 +583,88 @@ def _single_binding(bindings: "list[Optional[_Binding]]") -> "tuple[Optional[_Bi
     return None, bool(imports)
 
 
-def _judge_read(node: ast.Attribute, binding: _Binding, exempt: "set[str]", ctx: tuple) -> None:
-    """Compare one ``alias.NAME`` read with the names its module defines; *ctx* is the scan state of the file."""
-    rel, path, dirs, resolver, report, skipped_seen = ctx
-    name = node.value.id  # type: ignore[attr-defined]
-    attr = node.attr
-    dotted, cands = _alias_candidates(binding, path, dirs, resolver)
-    if not cands:
-        report.external_reads += 1
-        return
-    if attr in exempt:
-        return
-    infos = [resolver.info(c, dirs) for c in cands]
-    reasons = [i.skip_reason for i in infos if i.names is None]
-    if reasons:
-        _skip(report, skipped_seen, rel, node.lineno, name, dotted, reasons[0])
-        return
-    report.checked_reads += 1
-    if not any(attr in (i.names or ()) for i in infos):
-        where = ", ".join(sorted({_display(c.path, dirs) for c in cands}))
-        report.findings.append(Finding(rel, node.lineno, RULE, f"'{name}.{attr}': module '{dotted}' ({where}) does not define '{attr}'"))
+class _File:
+    """One file while it is judged."""
+
+    def __init__(self, tree: ast.Module, rel: str, path: Path, dirs: Sequence[Path], resolver: _Resolver, report: AttributeReport) -> None:
+        self.tree, self.rel, self.path, self.dirs, self.resolver, self.report = tree, rel, path, dirs, resolver, report
+        self.scopes = list(_scopes_of(tree))
+        self.skipped: "set[tuple[str, str, str]]" = set()
+
+    def candidates(self, binding: _Binding) -> "tuple[str, list[_Candidate]]":
+        return _alias_candidates(binding, self.path, self.dirs, self.resolver)
+
+    # What the file does on purpose is worked out when a read is about to be reported or skipped, which most files never see.
+    guarded = functools.cached_property(lambda self: _guarded_ids(self.tree))
+    asked = functools.cached_property(lambda self: _asked_by_scope(self.tree))
+    given = functools.cached_property(lambda self: list(_given_names(self.tree)))
+
+    def on_purpose(self, node: ast.Attribute, owner: _Scope, modules: "Iterable[_Candidate]" = ()) -> bool:
+        """Whether this file expects that the name is missing, asks for it, or gives it to the module (one of *modules*) itself."""
+        name: str = node.value.id  # type: ignore[attr-defined]
+        if id(node) in self.guarded or node.attr in self.asked.get(id(owner.node), {}).get(name, ()):
+            return True
+        paths = {found.path for found in modules}
+        for module, attr in self.given:
+            if attr == node.attr and (getattr(module, "id", "") == name or any(paths & {c.path for c in self.candidates(b)[1]} for b in self.modules(module))):
+                return True
+        return False
+
+    def modules(self, written: "Union[ast.expr, str]") -> "Iterator[_Binding]":
+        """What a dotted text, a name of this file or a chain below one can be."""
+        chain: "list[str]" = []
+        while isinstance(written, ast.Attribute):
+            chain.insert(0, written.attr)
+            written = written.value
+        if isinstance(written, str):
+            yield _Binding(written)
+        for scope in self.scopes if isinstance(written, ast.Name) else ():
+            for binding in scope.bindings.get(written.id, ()):  # type: ignore[union-attr]
+                if binding is not None:
+                    parts = [part for part in (binding.module, binding.member, *chain) if part]
+                    yield _Binding(".".join(parts[:-1]), binding.level, parts[-1]) if chain else binding
+
+    def skip(self, line: int, alias: str, module: str, reason: str) -> None:
+        if (alias, module, reason) not in self.skipped:
+            self.skipped.add((alias, module, reason))
+            self.report.skipped.append(SkippedAlias(self.rel, line, alias, module, reason))
+
+    def judge(self, node: ast.Attribute, binding: _Binding, owner: _Scope) -> None:
+        """Compare one ``alias.NAME`` read with the names its module defines."""
+        name: str = node.value.id  # type: ignore[attr-defined]
+        dotted, cands = self.candidates(binding)
+        if not cands:
+            self.report.external_reads += 1
+            return
+        infos = [self.resolver.info(cand, self.dirs) for cand in cands]
+        reasons = [info.skip_reason for info in infos if info.names is None]
+        if not reasons:
+            self.report.checked_reads += 1
+            if any(node.attr in (info.names or ()) for info in infos):
+                return
+        if self.on_purpose(node, owner, cands):
+            return
+        if reasons:
+            self.skip(node.lineno, name, dotted, reasons[0])
+            return
+        where = ", ".join(sorted({_display(cand.path, self.dirs) for cand in cands}))
+        message = f"'{name}.{node.attr}': module '{dotted}' ({where}) does not define '{node.attr}'"
+        self.report.findings.append(Finding(self.rel, node.lineno, RULE, message))
 
 
-def _scan_file(tree: ast.Module, rel: str, path: Path, dirs: Sequence[Path], resolver: _Resolver, report: AttributeReport) -> None:
-    guarded, given = _attribute_guards(tree)
-    scopes = list(_scopes_of(tree))
-    # Every node of the file is in some scope's `own` list, so the list answers "is there a hasattr call at all" without a second walk of the tree.
-    calls_hasattr = any(
-        isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id == "hasattr" for scope in scopes for sub, _shadow in scope.own
-    )
-    hasattr_tested = _hasattr_by_scope(tree) if calls_hasattr else {}
-    skipped_seen: set[tuple[str, str, str]] = set()
-    for scope in scopes:
+def _scan_file(file: _File) -> None:
+    for scope in file.scopes:
         for node, shadow in scope.own:
-            if not (isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load) and isinstance(node.value, ast.Name)):
+            if not (isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load) and isinstance(node.value, ast.Name)) or node.attr.startswith("__"):
                 continue
-            name = node.value.id
-            attr = node.attr
-            if attr.startswith("__") or id(node) in guarded:
-                continue
-            owner = _binder(scope, name, shadow)
+            owner = _binder(scope, node.value.id, shadow)
             if owner is None:
                 continue
-            binding, rebound = _single_binding(owner.bindings[name])
-            if rebound:
-                _skip(report, skipped_seen, rel, node.lineno, name, "?", "alias rebound in the same scope")
-            if binding is None:
-                continue
-            exempt = hasattr_tested.get(id(owner.node), {}).get(name, set()) | given.get(name, set())
-            _judge_read(node, binding, exempt, (rel, path, dirs, resolver, report, skipped_seen))
-
-
-def _skip(report: AttributeReport, seen: "set[tuple[str, str, str]]", rel: str, line: int, alias: str, module: str, reason: str) -> None:
-    key = (alias, module, reason)
-    if key not in seen:
-        seen.add(key)
-        report.skipped.append(SkippedAlias(rel, line, alias, module, reason))
+            binding, rebound = _single_binding(owner.bindings[node.value.id])
+            if binding is not None:
+                file.judge(node, binding, owner)
+            elif rebound and not file.on_purpose(node, owner):
+                file.skip(node.lineno, node.value.id, "?", "alias rebound in the same scope")
 
 
 def _display(path: Path, dirs: Sequence[Path]) -> str:
@@ -591,8 +699,9 @@ def scan_module_attributes(
     """Findings, skipped aliases and counters for every Python file under *roots*.
 
     *resolve_roots* are the directories where a bare module name is found (the ones a test puts on ``sys.path``); the scanned
-    roots and each file's own import directory are always searched. Raises ``EmptyScanError`` below *min_files* parsed files
-    and ``UnparsedFilesError`` for a file that cannot be parsed (unless *allow_unparsed*).
+    roots, the folder that a root is imported from when it is a package, the ``src`` below a root and each file's own import
+    directory are always searched. Raises ``EmptyScanError`` below *min_files* parsed files and ``UnparsedFilesError`` for a file
+    that cannot be parsed (unless *allow_unparsed*).
     """
     root_list = [roots] if isinstance(roots, (str, os.PathLike)) else list(roots)
     extra = [Path(r) for r in resolve_roots]
@@ -602,7 +711,6 @@ def scan_module_attributes(
     check_scan(scan, min_files=min_files, allow_unparsed=allow_unparsed)
     resolver = _Resolver()
     report = AttributeReport()
-    scan_dirs = [Path(r) for r in root_list if Path(r).is_dir()]
     init_files: dict[Path, bool] = {}
 
     def is_package(directory: Path) -> bool:
@@ -610,13 +718,17 @@ def scan_module_attributes(
             init_files[directory] = (directory / "__init__.py").is_file()
         return init_files[directory]
 
-    for parsed in scan:
+    scan_dirs = [Path(r) for r in root_list if Path(r).is_dir()]
+    # Behind the roots themselves, so that a module found below one of them is named in a message as before.
+    scan_dirs += [folder for root in scan_dirs for folder in (_anchor(resolve_cached(root) / "__init__.py", is_package), root / "src") if folder.is_dir()]
+    anchors = [_anchor(resolve_cached(parsed.path), is_package) for parsed in scan]
+    for parsed, anchor in zip(scan, anchors):
+        resolver.scanned.setdefault(resolve_cached(parsed.path).relative_to(anchor).parts[0].removesuffix(".py"), anchor)
+    for parsed, anchor in zip(scan, anchors):
         resolved = resolve_cached(parsed.path)
-        own_dir = resolved.parent
         # A file inside a package is never a bare-name source for its own directory: `import io` in mlframe/training/ means the stdlib module.
-        pkg_dirs = [] if is_package(own_dir) else [parsed.path.parent]
-        dirs = _dedupe([_anchor(resolved, is_package), *pkg_dirs, *extra, *scan_dirs])
-        _scan_file(parsed.tree, parsed.rel, resolved, dirs, resolver, report)
+        pkg_dirs = [] if is_package(resolved.parent) else [parsed.path.parent]
+        _scan_file(_File(parsed.tree, parsed.rel, resolved, _dedupe([anchor, *pkg_dirs, *extra, *scan_dirs]), resolver, report))
     report.findings.sort(key=lambda f: (f.path, f.line))
     return report
 
