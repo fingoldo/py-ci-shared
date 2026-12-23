@@ -142,7 +142,7 @@ def pytest_configure(config):
 glossum, pyutilz and mlframe each carry an older copy of this fix in their `conftest.py` (a wrapper around
 `thinc.api.fix_random_seed`); they work, and can be replaced by the call above.
 
-`format_warn.py` is already fully generic. `bandit_warn.py` and `vulture_warn.py` take `--src-path src/mlframe` (required; the `PY_CI_SHARED_SRC_PATH` environment variable is the fallback), and `vulture_warn.py` also takes `--whitelist scripts/vulture_whitelist.py` (optional; `PY_CI_SHARED_VULTURE_WHITELIST` is its fallback). Pass them as the hook's `args:` in `.pre-commit-config.yaml`: pre-commit has no per-hook `env:` key, so the environment variables only help when the caller's shell exports them. `vulture_warn` does nothing at import and exits 2 on a bad command line.
+`format_warn.py` is already fully generic. `bandit_warn.py` and `vulture_warn.py` take `--src-path src/mlframe` (required; the `PY_CI_SHARED_SRC_PATH` environment variable is the fallback), and `vulture_warn.py` also takes `--whitelist scripts/vulture_whitelist.py` (optional; `PY_CI_SHARED_VULTURE_WHITELIST` is its fallback). Pass them as the hook's `args:` in `.pre-commit-config.yaml`: pre-commit has no per-hook `env:` key, so the environment variables only help when the caller's shell exports them. Each of the three, and `advisory_warn`, exits 0 whatever it finds and 2 on a command line it cannot use, such as a misspelled `--src-path`: it would scan nothing, and pre-commit does not show the output of a hook that exits 0.
 
 ## Gate catalogue
 
@@ -372,7 +372,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`pytest_defaults_declared`](src/py_ci_shared/pytest_defaults_declared.py) | gate | 1.23.17 | `assert_pytest_defaults_declared` | A consumer pytest addopts must carry the mandatory flags, so a bare pytest run gets them too |
 | [`pytest_known_gap`](src/py_ci_shared/pytest_known_gap.py) | library | 1.22.3 |  | ``known_gap(reason, gap_closed)`` records an open external limit as an expected failure that turns red the day the measurement shows it closed |
 | [`pytest_markers`](src/py_ci_shared/pytest_markers.py) | gate | 1.7.0 | `assert_markers_registered` | Every pytest marker a test suite uses is registered |
-| [`pytest_run`](src/py_ci_shared/pytest_run.py) | cli | 1.23.8 | `main` | Runs pytest with the mandatory developer flags (unbuffered, -s, --durations=200, no coverage, one process) and writes the whole output to a file |
+| [`pytest_run`](src/py_ci_shared/pytest_run.py) | cli | 1.23.8 | `main` | Runs pytest with the mandatory developer flags (unbuffered, -s, --durations=200, no coverage) and writes the whole output to a file |
 | [`randomly_seed_guard`](src/py_ci_shared/randomly_seed_guard.py) | library | 1.17.0 |  | Runtime helper: bounds pytest-randomly's per-test seed to 32 bits before third-party reseeders see it |
 | [`raw_write_row_count`](src/py_ci_shared/raw_write_row_count.py) | gate | 1.23.10 | `assert_raw_write_row_count` | Raw UPDATE or DELETE statements that run without a row-count check (report only; a shrink-only baseline) |
 | [`readme_env_var_parity`](src/py_ci_shared/readme_env_var_parity.py) | gate | 1.3.0 | `assert_readme_documents_every_env_var` (+1) | Every environment variable production code reads via ``os.environ.get(...)``/``os.getenv(...)``/``os.environ[...]`` is documented in the project's |
@@ -582,8 +582,9 @@ module of another package is unaffected.
 `py-ci-shared tool pytest_run OUTFILE <paths and pytest options>` runs pytest with the flags a developer machine needs and writes everything to `OUTFILE`; read the file after the run. Set by hand, each of them
 has cost a run: `PYTHONUNBUFFERED=1` and `-s` (pytest captures stdout and prints the tracebacks only when the session ends, so a run killed by a timeout leaves nothing to read), `--durations=200`,
 no `-q` (it buffers the progress), no `| tail` / `| grep` on a live run (a pipe holds every line until the process exits), `--no-cov` (the coverage teardown dies with `PermissionError` on a locked
-`.coverage` file on Windows), `-n 0` (xdist workers exhaust the RAM of a small machine) and `-p no:cacheprovider`. `--no-cov` and `-n 0` are added only when the plugin is installed, an option of your own
-(`-n 3`, `--durations=20`, `-x`) replaces its default, and `-q` is refused. The command prints the exit code, pytest's summary line and the file's path; the file ends with `exit=<code>`.
+`.coverage` file on Windows) and `-p no:cacheprovider`. `--no-cov` is added only when the plugin is installed, an option of your own (`-n 3`, `--durations=20`, `-x`) replaces its default, and `-q` is refused.
+There is no `-n` among them: the `py_ci_shared` pytest plugin picks the number of workers by the free RAM, and `-n 0` runs in one process. OUTFILE cannot be left out: a test, an option or a directory in its place is
+refused. The command prints the exit code, pytest's summary line and the file's path; the file ends with `exit=<code>`.
 
 ```bash
 py-ci-shared tool pytest_run /tmp/run.txt tests/test_a.py tests/test_b.py -k name

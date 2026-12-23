@@ -25,7 +25,7 @@
 
 ## Running tests
 
-- Run pytest through `py-ci-shared tool pytest_run OUTFILE <paths>` (README, "Running pytest on a developer machine"): unbuffered, `-s`, `--durations=200`, no coverage, one process, the whole output in a file that you read after the run. Do not use `-q`, and do not pipe a live run through `tail` or `grep`: the file stays empty until the process ends.
+- Run pytest through `py-ci-shared tool pytest_run OUTFILE <paths>` (README, "Running pytest on a developer machine"): unbuffered, `-s`, `--durations=200`, no coverage, the whole output in a file that you read after the run. Do not use `-q`, and do not pipe a live run through `tail` or `grep`: the file stays empty until the process ends.
 - Run the tests of what you changed, not a whole directory.
 
 ## Before pushing

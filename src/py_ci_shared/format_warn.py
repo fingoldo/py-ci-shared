@@ -2,9 +2,9 @@
 """Warn-only formatting / lint check for the pre-commit hook.
 
 Runs ``ruff format --check --diff`` and ``ruff check`` (lint) over the staged
-Python files in CHECK mode. It NEVER rewrites files and ALWAYS exits 0, so it
-surfaces formatting / lint differences as WARNINGS without auto-reformatting and
-without blocking the commit.
+Python files in CHECK mode. It NEVER rewrites files and exits 0 whatever it finds,
+so it surfaces formatting / lint differences as WARNINGS without auto-reformatting
+and without blocking the commit. It has no options; one it is given exits 2.
 
 Auto-reformat is intentionally disabled (project policy): the formatters churn
 large diffs that collide with concurrent work. To actually apply changes, run
@@ -13,10 +13,15 @@ large diffs that collide with concurrent work. To actually apply changes, run
 Shared across projects via the py-ci-shared package.
 """
 
-import subprocess
-import os
-import sys
+from __future__ import annotations
 
+import os
+import subprocess
+import sys
+from collections.abc import Sequence
+from typing import Optional
+
+from ._core.command_line import usage_error, wrong_options
 from .bandit_warn import _tool_installed
 
 __all__ = ["main"]
@@ -88,15 +93,19 @@ def _commands(files: list[str]) -> list[list[str]]:
     ]
 
 
-def main() -> None:
-    """Run the formatter check on the staged Python files and print any difference as a warning; never fails the commit."""
-    files = [a for a in sys.argv[1:] if a.endswith(".py")]
-    dirs = [a for a in sys.argv[1:] if os.path.isdir(a)]
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """Run the formatter check on the staged Python files and print any difference as a warning; a difference never fails the commit."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    wrong = wrong_options(args)
+    if wrong:
+        return usage_error("format-warn", wrong)
+    files = [a for a in args if a.endswith(".py")]
+    dirs = [a for a in args if os.path.isdir(a)]
     if dirs:
         # 49-F9: a directory argument was ignored and the run exited 0 without a word; these hooks take file paths.
         print(f"[format-warn] {dirs!r} is a directory, not a file: nothing was checked", file=sys.stderr)
     if not files:
-        return
+        return 0
 
     warned = False
     for chunk in _chunks(files):
@@ -119,11 +128,11 @@ def main() -> None:
             "<files>' manually to apply.",
             file=sys.stderr,
         )
+    return 0
 
 
 if __name__ == "__main__":
     from ._core.console import safe_stdio
 
     safe_stdio()
-    main()
-    sys.exit(0)
+    sys.exit(main())

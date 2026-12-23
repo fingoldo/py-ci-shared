@@ -46,12 +46,17 @@ def test_a_sibling_prefix_is_not_the_src_path(calls):
     assert calls == []
 
 
-def test_a_trailing_src_path_does_not_crash_the_hook():
+def test_a_trailing_src_path_is_a_usage_error():
     env = {**os.environ, "PYTHONPATH": SRC}
     env.pop("PY_CI_SHARED_SRC_PATH", None)
     proc = subprocess.run([sys.executable, "-m", "py_ci_shared.advisory_warn", "a.py", "--src-path"], capture_output=True, text=True, env=env, check=False)
-    assert proc.returncode == 0, proc.stderr
-    assert "--src-path was given without a value" in proc.stderr
+    assert proc.returncode == 2, proc.stderr
+    assert "--src-path needs a value" in proc.stderr
+
+
+def test_a_misspelled_option_is_refused_instead_of_skipping_the_scan(calls, capsys):
+    assert advisory_warn.main(["--srcpath", "src/pkg", "src/pkg/a.py"]) == 2
+    assert calls == [] and "unknown option --srcpath" in capsys.readouterr().err
 
 
 @pytest.fixture

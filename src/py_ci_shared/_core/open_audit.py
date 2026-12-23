@@ -9,6 +9,7 @@ the gates by opens, so the next hotspot is measured instead of guessed.
 from __future__ import annotations
 from .console import write_text
 
+import argparse
 import builtins
 import contextlib
 import io
@@ -17,7 +18,7 @@ import pathlib
 import sys
 import threading
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from typing import Any, Optional
 
 _PACKAGE = "py_ci_shared."
@@ -97,9 +98,11 @@ def count_opens(only_under: Optional[str] = None) -> Iterator[OpenCounts]:
             accessor.open = real_accessor_open  # type: ignore[assignment]
 
 
-def main() -> int:
+def main(argv: "Optional[Sequence[str]]" = None) -> int:
     from py_ci_shared import cli
 
+    description = "Run every enabled gate and print which of them opened the most files. It takes no arguments."
+    argparse.ArgumentParser(prog="python -m py_ci_shared._core.open_audit", description=description).parse_args(argv)
     with count_opens(os.getcwd()) as counts:
         rc = cli.main(["run-all"])
     write_text(counts.report() + "\n")

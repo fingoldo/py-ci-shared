@@ -1514,7 +1514,7 @@ name = "pytest_run"
 kind = "cli"
 since = "1.23.8"
 cli = true
-summary = "Runs pytest with the mandatory developer flags (unbuffered, -s, --durations=200, no coverage, one process) and writes the whole output to a file"
+summary = "Runs pytest with the mandatory developer flags (unbuffered, -s, --durations=200, no coverage) and writes the whole output to a file"
 
 [[gate]]
 name = "randomly_seed_guard"

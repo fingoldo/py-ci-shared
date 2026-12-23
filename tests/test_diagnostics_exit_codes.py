@@ -107,7 +107,7 @@ def test_format_warn_reports_a_missing_tool_not_findings(monkeypatch, capsys):
     calls: list = []
     _stub_run(monkeypatch, format_warn, 1, calls)
     monkeypatch.setattr(sys, "argv", ["format_warn", "a.py"])
-    assert format_warn.main() is None
+    assert format_warn.main() == 0
     err = capsys.readouterr().err
     assert "ruff is not installed" in err
     assert "WARNINGS ONLY" not in err

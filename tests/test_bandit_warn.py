@@ -34,13 +34,27 @@ def recorder(monkeypatch):
     return rec
 
 
-def test_a_trailing_src_path_does_not_crash_the_hook():
+def test_a_trailing_src_path_is_a_usage_error_not_an_index_error():
     env = {**os.environ, "PYTHONPATH": SRC}
     env.pop("PY_CI_SHARED_SRC_PATH", None)
     proc = subprocess.run([sys.executable, "-m", "py_ci_shared.bandit_warn", "a.py", "--src-path"], capture_output=True, text=True, env=env, check=False)
-    assert proc.returncode == 0, proc.stderr
-    assert "--src-path was given without a value" in proc.stderr
+    assert proc.returncode == 2, proc.stderr
+    assert "--src-path needs a value" in proc.stderr
     assert "IndexError" not in proc.stderr
+
+
+def test_a_misspelled_option_is_refused_instead_of_skipping_the_scan(recorder, capsys):
+    """The hook found no --src-path, skipped and exited 0; pre-commit does not show what a hook that exits 0 prints."""
+    assert bandit_warn.main(["--srcpath", "src/pkg", "src/pkg/a.py"]) == 2
+    assert recorder.calls == []
+    assert "unknown option --srcpath" in capsys.readouterr().err
+
+
+def test_a_file_whose_name_starts_with_a_dash_is_a_file(recorder, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "-a.py").write_text("x = 1\n", encoding="utf-8")
+    assert bandit_warn.main(["--src-path", ".", "--", "-a.py"]) == 0
+    assert recorder.calls[0][-1] == "-a.py"
 
 
 def test_pop_option_reads_both_forms_and_a_missing_value():

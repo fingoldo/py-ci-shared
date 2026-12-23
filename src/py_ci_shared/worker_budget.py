@@ -12,9 +12,10 @@ checkout without ``psutil`` still gets a sensible value and never fewer than one
 from __future__ import annotations
 from ._core.console import write_text
 
+import argparse
 import logging
+import math
 import os
-import sys
 
 __all__ = ["ENV_OVERRIDE", "RAM_PER_WORKER_BYTES", "available_workers", "main", "worker_count_by_memory", "worker_count_from"]
 
@@ -97,11 +98,18 @@ def available_workers(share: float = 0.5, sample_seconds: float = 0.5, ram_per_w
     return worker_count_by_memory(by_cpu, _free_memory_bytes(), ram_per_worker_bytes)
 
 
+def _share(text: str) -> float:
+    share = float(text)
+    if not (math.isfinite(share) and share > 0):
+        raise argparse.ArgumentTypeError(f"{text} is no share of the free cores: give a number above 0")
+    return share
+
+
 def main(argv: list[str] | None = None) -> int:
     """Print the worker count for this machine, for use in shell commands and hook entries."""
-    args = sys.argv[1:] if argv is None else argv
-    share = float(args[0]) if args else 0.5
-    write_text(str(available_workers(share)) + "\n")
+    parser = argparse.ArgumentParser(prog="python -m py_ci_shared.worker_budget", description="Print how many workers this machine can spare now.")
+    parser.add_argument("share", nargs="?", type=_share, default=0.5, help="the share of the free physical cores to use (default: 0.5)")
+    write_text(str(available_workers(parser.parse_args(argv).share)) + "\n")
     return 0
 
 

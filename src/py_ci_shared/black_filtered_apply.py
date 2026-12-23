@@ -22,6 +22,9 @@ from a scratch/CI checkout dir must not silently fall back to Black's
 Each file is piped to Black with ``--stdin-filename``, so Black's own force-exclude and
 .pyi mode apply to it exactly as they would to a path argument.
 
+Exit codes: 1 when --check found something, 2 when the command line cannot be run (an
+unknown option, a missing --config, a --check path that is not there or holds no .py file).
+
 Without --write and without --check: prints a unified diff of what WOULD
 change for each listed FILE and exits 0.
 With --write: rewrites each listed FILE in place.
@@ -50,9 +53,10 @@ import subprocess
 import sys
 import tokenize
 from collections.abc import Iterable, Sequence
-from typing import Optional
+from typing import NoReturn, Optional
 
 from py_ci_shared._core import CorpusError, iter_files
+from py_ci_shared._core.command_line import usage_error, wrong_options
 
 __all__ = [
     "DiscoveryError",
@@ -412,6 +416,10 @@ def process_one(path: str, config_path: str) -> tuple[bool, str, str]:
     return result != orig, orig, result
 
 
+def _refuse(message: str) -> NoReturn:
+    raise SystemExit(usage_error("black_filtered_apply", message))
+
+
 def _pop_config(args):
     config_path = None
     rest = []
@@ -420,7 +428,7 @@ def _pop_config(args):
         a = args[i]
         if a == "--config":
             if i + 1 >= len(args):
-                raise SystemExit("--config needs a value: --config <path-to-pyproject.toml>")
+                _refuse("--config needs a value: --config <path-to-pyproject.toml>")
             config_path = args[i + 1]
             i += 2
             continue
@@ -449,11 +457,11 @@ def _differs_or_unreadable(path, config_path):
 def _run_check(args, config_path):
     """``--check`` mode: report files with non-excluded-class Black findings and exit 1 if any."""
     if not args:
-        raise SystemExit("--check needs at least one directory or file to check")
+        _refuse("--check needs at least one directory or file to check")
     try:
         files = discover_py_files(args)
     except DiscoveryError as exc:
-        raise SystemExit(f"--check: {exc}")
+        _refuse(f"--check: {exc}")
 
     candidates = files_black_would_change(files, config_path)
     # One Black process per candidate, run side by side: the threads only wait on subprocesses.
@@ -495,11 +503,14 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     write = "--write" in args
     check = "--check" in args
     if write and check:
-        raise SystemExit("--check and --write are mutually exclusive: --check never rewrites files")
+        _refuse("--check and --write are mutually exclusive: --check never rewrites files")
     args = [a for a in args if a not in ("--write", "--check")]
     config_path, args = _pop_config(args)
+    wrong = wrong_options(args)
+    if wrong:
+        _refuse(wrong)
     if not config_path:
-        raise SystemExit("--config <path-to-pyproject.toml> is required")
+        _refuse("--config <path-to-pyproject.toml> is required")
 
     if check:
         _run_check(args, config_path)

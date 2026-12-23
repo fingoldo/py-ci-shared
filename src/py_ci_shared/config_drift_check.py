@@ -14,6 +14,7 @@ default), and values are compared by their canonical JSON form, so list- and tab
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import sys
@@ -104,11 +105,16 @@ def _diff_section(section_name: str, fields: tuple, parsed: dict) -> list[str]:
 
 
 def main(consumers: Optional[Mapping[str, str]] = None, fetch: Optional[Callable[[str], dict]] = None) -> int:
-    """Fetch the pyproject.toml of each consumer repository and report where their ruff and mypy settings diverge; skips private ones without a token."""
+    """Fetch the pyproject.toml of each consumer repository and report where their ruff and mypy settings diverge; skips private ones without a token.
+
+    Without *consumers* it runs as the command, which takes no arguments and refuses the ones it is given.
+    """
     parsed = {}
     fetch_one = fetch or _fetch_pyproject
     skipped: list[str] = []
     if consumers is None:
+        description = "Report where the ruff and mypy settings of the consumer repositories diverge."
+        argparse.ArgumentParser(prog="python -m py_ci_shared.config_drift_check", description=description).parse_args()
         consumers, skipped = consumer_urls()
     if skipped:
         print(f"WARNING: {len(skipped)} private consumer(s) skipped, {TOKEN_ENV} is not set: {', '.join(skipped)}", file=sys.stderr)

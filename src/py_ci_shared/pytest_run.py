@@ -1,4 +1,4 @@
-"""Run pytest the way a developer machine needs it: one process, unbuffered, ``-s``, ``--durations``, no coverage, the whole output in a file.
+"""Run pytest the way a developer machine needs it: unbuffered, ``-s``, ``--durations``, no coverage, the whole output in a file.
 
 Each default has a failure behind it:
 
@@ -17,7 +17,8 @@ Usage::
     python -m py_ci_shared.pytest_run OUTFILE <one test file>
 
 The file gets pytest's output and a last line ``exit=<code>``; the command prints the exit code, the pytest summary line and the file's path once the run is over. A pytest option of
-your own (``-n 3``, ``--durations=20``, ``-x``) replaces the matching default. ``-q`` / ``--quiet`` is refused.
+your own (``-n 3``, ``--durations=20``, ``-x``) replaces the matching default. ``-q`` / ``--quiet`` is refused, and so is a first argument that can only be a
+test, an option or a directory: with OUTFILE left out, the run used to write its output over the test file it was given.
 """
 
 from __future__ import annotations
@@ -67,6 +68,15 @@ def build_command(
     return command
 
 
+def _no_output_file(name: str) -> str:
+    """What *name* is instead of the file that a run writes, or an empty string."""
+    if name.startswith("-"):
+        return "an option"
+    if "::" in name or Path(name).suffix in (".py", ".pyi"):
+        return "a test"
+    return "a directory" if Path(name).is_dir() else ""
+
+
 def summary_line(out_file: Union[str, Path]) -> str:
     """pytest's last summary line (``== 3 passed, 1 skipped in 2.1s ==``) of the finished run in *out_file*, or an empty string."""
     try:
@@ -88,7 +98,13 @@ def run_pytest(
     cwd: Optional[Union[str, Path]] = None,
     env: Optional[dict] = None,
 ) -> int:
-    """Run pytest on *args* with the mandatory flags, all of its output in *out_file*, and return its exit code (also written as the file's last line, ``exit=<code>``)."""
+    """Run pytest on *args* with the mandatory flags, all of its output in *out_file*, and return its exit code (also written as the file's last line, ``exit=<code>``).
+
+    Raises ``ValueError`` for an *out_file* that is an option, a test or a directory, and for ``-q``.
+    """
+    kind = _no_output_file(str(out_file))
+    if kind:
+        raise ValueError(f"the first argument is the file that gets the output, and {out_file} is {kind}")
     command = build_command(args, durations=durations)
     child_env = dict(os.environ if env is None else env)
     child_env["PYTHONUNBUFFERED"] = "1"

@@ -250,8 +250,9 @@ class TestDiscoveryRootsAndFloor:
 
         with pytest.raises(SystemExit) as exc:
             main(["--config", str(tmp_path / "pyproject.toml"), "--check", str(tmp_path / "nope")])
-        assert "does not exist" in str(exc.value.code)
-        assert "All 0 files" not in capsys.readouterr().out
+        shown = capsys.readouterr()
+        assert exc.value.code == 2 and "does not exist" in shown.err
+        assert "All 0 files" not in shown.out
 
 
 class TestTripleQuoteState:
@@ -273,17 +274,23 @@ class TestTripleQuoteState:
 
 
 class TestCli:
-    def test_a_trailing_config_is_a_clear_error(self):
+    @pytest.mark.parametrize(
+        ("args", "said"),
+        [
+            (["x.py", "--config"], "--config needs a value"),
+            (["--config", "p.toml", "--check", "--write", "x.py"], "mutually exclusive"),
+            (["--check", "x.py"], "--config <path-to-pyproject.toml> is required"),
+            (["--config", "p.toml", "--check"], "at least one directory or file"),
+            (["--config", "p.toml", "--chek", "x.py"], "unknown option --chek"),
+        ],
+    )
+    def test_a_command_line_that_cannot_be_run_exits_2(self, args, said, capsys):
+        """Exit code 1 is what --check returns for findings; a misspelled --check read the option as a file name and died with a traceback."""
         from py_ci_shared.black_filtered_apply import main
 
-        with pytest.raises(SystemExit, match="--config needs a value"):
-            main(["x.py", "--config"])
-
-    def test_check_and_write_together_are_rejected(self, tmp_path):
-        from py_ci_shared.black_filtered_apply import main
-
-        with pytest.raises(SystemExit, match="mutually exclusive"):
-            main(["--config", "p.toml", "--check", "--write", str(tmp_path)])
+        with pytest.raises(SystemExit) as exc:
+            main(args)
+        assert exc.value.code == 2 and said in capsys.readouterr().err
 
     def test_config_equals_form_is_read(self, tmp_path):
         from py_ci_shared.black_filtered_apply import _pop_config
