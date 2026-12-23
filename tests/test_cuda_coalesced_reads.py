@@ -251,6 +251,67 @@ def test_53_t4_the_nearest_coalesced_forms_stay_clean(line):
     assert uncoalesced_kernels(_src(kernel)) == []
 
 
+@pytest.mark.parametrize(
+    "copy, index",
+    [
+        ("const int tid = threadIdx.x;", "tid"),
+        ("int q = 3, tid = (int)threadIdx.x;", "tid"),
+        ("int tid = threadIdx.x; long long t = (long long)tid;", "t"),
+    ],
+)
+@pytest.mark.parametrize(
+    "line, rules",
+    [
+        ("int i = blockIdx.x * blockDim.x + TID; float v = X[i * n_feat];", [RULE_STRIDED]),
+        ("int i = blockIdx.x * blockDim.x + TID; const float* row = X + i * n_feat; float v = row[3];", [RULE_STRIDED]),
+        ("int r = idx[n * blockIdx.x + TID]; float v = X[(long long)r * n_feat + 3];", [RULE_STRIDED]),
+        ("float v = 0; for (int i = TID; i < n; i += blockDim.x) { v += X[i * n_feat]; }", [RULE_STRIDED]),
+        ("int s = blockIdx.x + TID; float v = 0; for (int r = idx[s]; r < idx[s + 1]; ++r) { v += X[r]; }", [RULE_INDIRECT]),
+        ("int i = blockIdx.x * blockDim.x + TID; float v = X[blockIdx.x * n_feat + i];", []),
+        ("int g = TID / n; float v = X[g * n_feat + TID % n];", []),
+        ("int w = TID >> 5; float v = X[w * n_feat + (TID & 31)];", []),
+    ],
+)
+def test_a_copy_of_the_thread_index_is_the_thread_index(copy, index, line, rules):
+    def kernel(before: str, name: str) -> str:
+        return _src(_HEAD + f"    {before}\n    " + line.replace("TID", name) + "\n    out[threadIdx.x] = v;\n}\n")
+
+    assert [rule for _, rule in uncoalesced_kernels(kernel("", "threadIdx.x"))] == rules
+    assert [rule for _, rule in uncoalesced_kernels(kernel(copy, index))] == rules
+
+
+_THREAD_INDEX = ["threadIdx.x", "(int)threadIdx.x", "((int)(threadIdx.x))", "int(threadIdx.x)", "static_cast<int>(threadIdx.x)", "(unsigned int)threadIdx.x"]
+
+
+@pytest.mark.parametrize("tid", _THREAD_INDEX)
+@pytest.mark.parametrize("group", [("{} / g", "{} % g"), ("{} >> 5", "{} & 31"), ("({} / 32u)", "({} % 32u)")])
+def test_a_group_index_is_no_stride_however_the_thread_index_is_written(tid, group):
+    """The threads of a group share the row, so they read adjacent columns; ``(int)threadIdx.x / g`` was taken for a row of its own."""
+    row, column = (part.format(tid) for part in group)
+    kernel = f"""extern "C" __global__ void grouped(const int* X, int n, int K, int g, int* out) {{
+        int row = {row}; int column = {column};
+        for (long long i = row; i < n; i += 4) out[column] += X[i * (long long)K + column];
+    }}"""
+    assert uncoalesced_kernels(kernel) == []
+
+
+@pytest.mark.parametrize("product", ["s * N", "(long long)s * N", "(long long)s * (long long)N", "((long long)s) * N", "static_cast<long long>(s) * N", "(long long)(s) * (N)", "N * (size_t)s"])
+def test_a_row_offset_is_a_stride_however_its_factors_are_cast(product):
+    """``(long long)s * (long long)N`` was missed: the cast of the first factor hid it."""
+    kernel = f"""extern "C" __global__ void hoisted(const double* X, int K, int N, double* out) {{
+        int s = blockIdx.x * blockDim.x + threadIdx.x;
+        long long off = {product};
+        for (int i = 0; i < N; ++i) out[s] += X[off + i];
+    }}"""
+    assert uncoalesced_kernels(kernel) == [("hoisted", RULE_STRIDED)]
+
+
+@pytest.mark.parametrize("change", ["i = blockIdx.x;", "i >>= 5;", "if (n > 3) i = 0;"])
+def test_a_variable_that_is_written_again_is_not_a_copy(change):
+    kernel = _HEAD + f"    int i = threadIdx.x; {change}\n    int b = idx[n + i]; float v = X[b * n_feat + threadIdx.x];\n    out[threadIdx.x] = v;\n}}\n"
+    assert uncoalesced_kernels(_src(kernel)) == []
+
+
 def test_53_t4_a_pointer_row_in_shared_memory_is_not_a_global_read():
     kernel = (
         _HEAD + "    extern __shared__ float sh[];\n    int i = blockIdx.x * blockDim.x + threadIdx.x;\n"

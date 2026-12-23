@@ -8,6 +8,7 @@ string that contains ``__global__``, finds the variables that depend on ``thread
   ``threadIdx.x % tile`` is not a stride: the ``tile`` neighbouring threads share the row and read adjacent columns of it.
   Also reported (53-T4): the bare thread index as a row (``X[threadIdx.x * n]``), a pointer to a thread's row (``const float* row = X + i * F; row[c]``), a gather row
   (``X[idx[i] * F]``) and a one-argument function-like macro whose replacement multiplies (``#define ROW(i) ((i) * F)`` then ``X[ROW(i) + c]``).
+  A variable that only holds ``threadIdx.x`` (``int tid = threadIdx.x;``) is the thread index in each of these.
 * ``cuda-indirect-run-read``: a thread-derived index into a run table, ``lo = starts[s]; hi = starts[s + 1]; for (r = lo; r < hi; ++r) ... X[r]``: the lanes read runs that start one run length apart (a stratum of 20 rows
   is 20 elements apart: measured gld efficiency 6.7% and 9.3 transactions per request on the kernel this rule was written for).
 
@@ -51,6 +52,12 @@ _ASSIGN_RE = re.compile(rf"{_TYPES}+(\w+)\s*=\s*([^;]+);")
 _FOR_RE = re.compile(rf"for\s*\(\s*{_TYPES}*(\w+)\s*=\s*([^;]*);\s*\w+\s*<\s*([^;]*);")
 _COMMENT_RE = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
 _CAST = r"(?:\(\s*[A-Za-z_][\w ]*\)\s*)?"
+_INT = r"(?:(?:const|unsigned|signed|long|short|int|char|size_t|ptrdiff_t|u?int(?:8|16|32|64)_t)\b\s*)+"
+#: What does not change which element is read: a cast between integer types, in each of its spellings, the suffix of a number, and parentheses around one name.
+_INT_CAST_RE = re.compile(rf"\(\s*{_INT}\)\s*(?=[\w({{])|\bstatic_cast\s*<\s*{_INT}>\s*(?=\()|(?<![\w.])(?:int|unsigned|size_t|u?int(?:32|64)_t)\s*(?=\((?!\s*\*))")
+_SUFFIX_RE = re.compile(r"\b(0[xX][0-9a-fA-F]+|\d+)[uUlL]+\b")
+_LONE_RE = re.compile(r"(?<![\w)\]>])\(\s*([\w.]+)\s*\)(?!\s*[\w({])")
+_WRAPPED_RE = re.compile(r"\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)")
 _GROUP_INDEX_RE = re.compile(r"threadIdx\.x\s*(?:/\s*(?!1\b)[A-Za-z_]\w*|/\s*\d+|>>\s*\d+)")
 _MIN_REASON = 12  # characters: `ok` or `kept` says nothing about the measurement that a kept version rests on
 _MARKER_WINDOW = 400
@@ -81,6 +88,22 @@ def _kernel_bodies(text: str) -> "list[tuple[str, str, int]]":
     return out
 
 
+def _plain(body: str) -> str:
+    """*body* as the rules below read it: ``(int)threadIdx.x >> 5u`` and ``((int)(threadIdx.x)) >> 5`` are ``threadIdx.x >> 5``."""
+    body = _SUFFIX_RE.sub(r"\1", _INT_CAST_RE.sub("", body))
+    while _LONE_RE.search(body):
+        body = _LONE_RE.sub(r"\1", body)
+    return body
+
+
+def _unwrapped(expr: str) -> str:
+    """*expr* without the parentheses that stand around all of it."""
+    expr = expr.strip()
+    while whole := _WRAPPED_RE.fullmatch(expr):
+        expr = whole.group(1).strip()
+    return expr
+
+
 def _assignments(body: str) -> "list[tuple[str, str]]":
     """``[(name, expression)]`` of every scalar declaration or initialisation, with a comma list (``const int lo = a[s], hi = a[s + 1];``) split at the top bracket level."""
     out: "list[tuple[str, str]]" = []
@@ -99,12 +122,29 @@ def _assignments(body: str) -> "list[tuple[str, str]]":
             else:
                 cur.append(ch)
         parts.append("".join(cur))
-        out.append((name, parts[0].strip()))
+        out.append((name, _unwrapped(parts[0])))
         for extra in parts[1:]:
             m = re.fullmatch(r"\s*(\w+)\s*=\s*(.+)", extra, re.S)
             if m:
-                out.append((m.group(1), m.group(2).strip()))
+                out.append((m.group(1), _unwrapped(m.group(2))))
     return out
+
+
+_THREAD_INDEX_RE = re.compile(rf"\(?\s*{_CAST}\(?\s*threadIdx\.x\s*\)?\s*\)?")
+
+
+def _copies_written_back(body: str) -> str:
+    """*body* with ``threadIdx.x`` in place of every variable that only ever holds it, such as ``tid`` after ``int tid = threadIdx.x;``."""
+    while True:
+        for name, expr in _assignments(body):
+            v = re.escape(name)
+            writes = re.findall(rf"(?:\+\+|--)\s*{v}\b|\b{v}\s*(?:\+\+|--|(?:[-+*/%&|^]|<<|>>)?=(?!=))", body)
+            read = re.compile(rf"(?<![\w.]){v}\b(?!\s*=(?!=))")
+            if len(writes) == 1 and _THREAD_INDEX_RE.fullmatch(expr) and read.search(body):
+                body = read.sub("threadIdx.x", body)
+                break  # a copy of the copy is one now too
+        else:
+            return body
 
 
 _GROUP_OF_VAR_RE = re.compile(r"(\w+)\s*(?:>>\s*\d+|/\s*\d+|/\s*(?!1\b)[A-Za-z_]\w*)")
@@ -254,7 +294,7 @@ def _scan_kernels(text: str) -> "list[tuple[str, str, int]]":
     for name, raw_body, at in _kernel_bodies(text):
         if _has_marker(text, at, starts):
             continue
-        body = _expand_macros(text, raw_body)
+        body = _copies_written_back(_plain(_expand_macros(text, raw_body)))
         derived = _thread_vars(body)
         clean = _without_shared_subscripts(body)
         if _strided(clean, derived):
