@@ -741,6 +741,12 @@ CANARIES: dict[str, Canary] = {
             lambda d: _gate("cuda_kernel_names").assert_cuda_kernel_names(d, compiled=_compiled_sources(d), exclude=("excluded",), use_git=False),
             tokens=("the kernel lost_kernel", "the kernel lb_lost", "the kernel ab_TYPENAME", "the kernel covered_kernel"),
         ),
+        Canary(  # one scanner that looks at a file and one that compares files
+            "code_audit_meta",
+            lambda d: _gate("code_audit_meta").assert_no_new_code_audit_findings(d, _baseline(d)),
+            token="seed.py:1",
+            tokens=("mutable_default", "duplicate_function_body"),
+        ),
         Canary(
             "tracked_env_packages",
             lambda d: _gate("tracked_env_packages").assert_tracked_env_packages(d, use_git=False),
@@ -802,7 +808,6 @@ EXEMPT: dict[str, str] = {
     "checkpoint_isolation": "single path predicate, no corpus",
     "contract_ledger": "library of ledger, fixture-freshness and writer-probe helpers; the subject is a committed JSON ledger or a probe the consumer drives, covered by tests/test_contract_ledger.py",
     "closed_audit_rounds": "compares audit files across a git revision range; needs git history",
-    "code_audit_meta": "wraps pyutilz code_audit checks behind a baseline; the checks live in pyutilz",
     "commit_metadata": "checks commit messages over a git revision range or a commit-msg file; needs git history",
     "function_complexity": "a compatibility API over complexity_ratchet, whose canary seeds the same measurement",
     "config_getattr_default_parity": "needs live pydantic schema classes as input, not a file corpus",

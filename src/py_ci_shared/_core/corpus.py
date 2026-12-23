@@ -22,6 +22,7 @@ Rules here:
 * A directory that cannot be listed raises :class:`CorpusError` too (in git's own listing as well): its files would otherwise be missing from the
   corpus without a word. Not an error: one that is excluded, one that git ignores (a database volume of another user), one that is gone by now.
 * Output is sorted, so findings and baselines are deterministic.
+* A walk that reads the disk by itself (the code audit, which also scans trees outside git) leaves out what :func:`git_ignored` names.
 """
 
 from __future__ import annotations
@@ -41,6 +42,7 @@ from typing import Optional, Union
 
 from .errors import CorpusError
 from .git import GitError, git_text, run_git
+from .source import resolve_cached
 
 PathLike = Union[str, "os.PathLike[str]"]
 
@@ -78,18 +80,22 @@ DEFAULT_EXCLUDE: frozenset[str] = frozenset(
 # that becomes a repository later is still noticed.
 _USABLE_ROOTS: set[str] = set()
 _USABLE_LOCK = threading.Lock()
+#: root -> {name: whether git ignores it}. One run of the code audit asks for the same files dozens of times. A file that is new to this process is asked for; a
+#: ``.gitignore`` that changes meanwhile is not noticed.
+_IGNORED: dict[str, dict[str, bool]] = {}
 
 
 def clear_listing_cache() -> None:
-    """Forget which roots were found to be usable work trees (the next listing probes again)."""
+    """Forget which roots were found to be usable work trees and which files git ignores (the next listing asks again)."""
     with _USABLE_LOCK:
         _USABLE_ROOTS.clear()
+        _IGNORED.clear()
 
 
-def _git(root: Path, *args: str) -> "Optional[subprocess.CompletedProcess[bytes]]":
+def _git(root: Path, *args: str, stdin: Optional[bytes] = None) -> "Optional[subprocess.CompletedProcess[bytes]]":
     """A git call, or None when git itself is missing. A TIMEOUT is not "no git": it raises :class:`CorpusError`."""
     try:
-        return run_git(root, *args, noted=False)
+        return run_git(root, *args, noted=False, stdin=stdin)
     except GitError as exc:
         if exc.timed_out:
             raise CorpusError(f"cannot list the corpus under {display_root(root)}: {exc}") from exc
@@ -152,6 +158,11 @@ def _raise_on_dubious_ownership(root: Path, probe: "Optional[subprocess.Complete
         )
 
 
+def _names(stdout: bytes) -> set[str]:
+    """The paths of a ``-z`` listing, each once: ``--cached`` and ``--others`` can both list a path in a conflicted state."""
+    return {name for name in stdout.decode("utf-8", "surrogateescape").split("\0") if name}
+
+
 def git_listing(root: Path, *, include_untracked: bool = True, exclude: Iterable[str] = DEFAULT_EXCLUDE) -> Optional[list[str]]:
     """Root-relative POSIX paths git would commit under *root*, or ``None`` when *root* is not usable via git.
 
@@ -180,9 +191,52 @@ def git_listing(root: Path, *, include_untracked: bool = True, exclude: Iterable
         args += ["--others", "--exclude-standard"]
     # Which files git tracks is a question to the index. Which files the default listing has is part of the gate cache's key already.
     stdout = _ls_files(root, args, noted=not include_untracked, exclude=frozenset(exclude))
-    names = stdout.decode("utf-8", "surrogateescape").split("\0")
-    # --cached and --others can both list a path in a conflicted state; dedupe.
-    return sorted({n for n in names if n})
+    return sorted(_names(stdout))
+
+
+def _in_another_repository(root: Path, name: str, seen: "dict[str, bool]") -> bool:
+    """Whether *name* lies in a clone or a submodule below *root*. What that ignores is its own affair, and git refuses a question about a submodule."""
+    folder = name.rpartition("/")[0]
+    if folder not in seen:
+        seen[folder] = bool(folder) and (os.path.exists(root / folder / ".git") or _in_another_repository(root, folder, seen))
+    return seen[folder]
+
+
+def _ask_what_is_ignored(root: Path, names: "list[str]") -> "set[str]":
+    """The files of *names* that git ignores. It is asked about each untracked one: for a list of all ignored files it walks every folder, 165 s on a checkout
+    with data."""
+    answer = _git(root, "ls-files", "-z", "--cached")
+    if answer is not None and answer.returncode == 0:
+        tracked = _names(answer.stdout)
+        folders: "dict[str, bool]" = {}
+        asked = [name for name in names if name not in tracked and not _in_another_repository(root, name, folders)]
+        if not asked:
+            return set()
+        # "." asks for *root* itself. With a tracked file in it git does not ignore the folder, whatever its patterns say.
+        question = asked if tracked else [*asked, "."]
+        answer = _git(root, "check-ignore", "-z", "--stdin", "--no-index", stdin=b"".join(os.fsencode(name) + b"\0" for name in question))
+        if answer is not None and answer.returncode in (0, 1):  # 1: none of them
+            ignored = _names(answer.stdout)
+            return set() if "." in ignored else ignored
+    why = "git cannot be started" if answer is None else git_text(answer.stderr).strip()[:300]
+    logger.warning("git does not say which files of %s it ignores (%s), so all of them are read", root, why)
+    return set()
+
+
+def git_ignored(root: Path, names: Iterable[str]) -> frozenset[str]:
+    """Those of *names*, files below *root* as root-relative POSIX paths, that git ignores: scratch files and output, which no other checkout has.
+
+    None outside a repository, none of a repository nested in *root*, and none when *root* itself is ignored, because a folder that is named is meant."""
+    wanted, base = list(names), resolve_cached(root)
+    if not wanted or not any(os.path.exists(folder / ".git") for folder in (base, *base.parents)):
+        return frozenset()
+    with _USABLE_LOCK:
+        known = _IGNORED.setdefault(str(base), {})
+    new = [name for name in wanted if name not in known]
+    if new:
+        ignored = _ask_what_is_ignored(base, new)
+        known.update({name: name in ignored for name in new})
+    return frozenset(name for name in wanted if known[name])
 
 
 #: "There is no such file here": it vanished, or its name cannot exist on this file system (a tracked ``a?b`` on Windows).

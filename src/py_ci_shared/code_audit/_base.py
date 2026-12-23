@@ -15,7 +15,9 @@ from pathlib import Path
 from collections.abc import Iterable, Iterator
 from typing import Optional
 
-from .._core.corpus import refuse_unlistable
+from .._core.corpus import git_ignored, refuse_unlistable, relative_posix
+from .._core.errors import CorpusError
+from .._core.markers import marker_texts
 from .._core.node_index import child_nodes, walk as walk_nodes
 from .._core.shared_helpers import argument, final_name, constant_of, is_test_path, module_statements, stored_targets
 from .._core.source import SourceParseError, SourceReadError, parse_file, read_bytes_cached
@@ -233,6 +235,8 @@ def _iter_py_files(root: Path, exclude_dirs: frozenset[str]) -> Iterable[Path]:
     """Yield every ``.py`` file under ``root`` in a stable, sorted-by-path order, skipping
     files whose path BELOW ``root`` has a component matching ``exclude_dirs``. Where the root
     itself lives is never a reason to skip anything - see the comment on the check below.
+    A file that git ignores is skipped too: a scratch file made the local verdict differ from
+    that of CI, which does not have it. A ``root`` that is no folder is an error.
 
     ``Path.rglob`` iteration order is filesystem-dependent (not guaranteed, and differs
     between platforms/filesystems in practice) -- scanners that compare files pairwise
@@ -254,15 +258,31 @@ def _iter_py_files(root: Path, exclude_dirs: frozenset[str]) -> Iterable[Path]:
     if pinned is not None and pinned[0] == root and pinned[1] == exclude_dirs:
         yield from pinned[2]
         return
-    candidates: list[Path] = []
+    require_folder(root)
+    candidates: dict[str, Path] = {}
+    above = len(os.fspath(root))
     for dirpath, dirnames, filenames in os.walk(root, onerror=refuse_unlistable(root)):
         dirnames[:] = [d for d in dirnames if d not in exclude_dirs]
+        folder = dirpath[above:].replace(os.sep, "/").strip("/")
         for name in filenames:
             path = Path(dirpath) / name
             if name.lower().endswith(_PY_EXTS) or _is_python_script(path, name):
-                candidates.append(path)
-    candidates.sort(key=lambda p: p.as_posix())
-    yield from candidates
+                candidates[f"{folder}/{name}" if folder else name] = path
+    ignored = git_ignored(root, candidates)
+    yield from sorted((path for name, path in candidates.items() if name not in ignored), key=lambda p: p.as_posix())
+
+
+def require_folder(root: Path) -> None:
+    """``CorpusError`` for a *root* that is no folder: a scan of nothing finds nothing, and a moved source folder turned every check off."""
+    if not os.path.isdir(root):
+        raise CorpusError(f"the code audit has no folder to read at {os.fspath(root)!r}")
+
+
+def not_ignored(root: Path, paths: Iterable[Path]) -> "list[Path]":
+    """*paths* without those that git ignores, for a scanner that walks *root* by itself."""
+    names = {relative_posix(path, root): path for path in paths}
+    ignored = git_ignored(root, names)
+    return [path for name, path in names.items() if name not in ignored]
 
 
 _SHEBANG_PYTHON = re.compile(rb"^#!.*\bpython[0-9.]*\b")
@@ -357,9 +377,9 @@ def _line_text(src_lines: list[str], lineno: int) -> str:
     return ""
 
 
-# Inline exemption marker: ``# audit-exempt: <check_id> -- <reason>`` on the finding's own line.
+# Inline exemption marker: ``# audit-exempt: <check_id> -- <reason>`` on the finding's own line, one comment for each check.
 # The reason is mandatory and has at least 20 characters; a marker with a shorter one is not an exemption.
-_EXEMPT_RE = re.compile(r"#\s*audit-exempt:\s*(?P<check>[A-Za-z0-9_]+)\s*--\s*(?P<reason>\S.{18,}\S)\s*$")
+_EXEMPT_RE = re.compile(r"(?P<check>\w+)\s*--\s*(?P<reason>\S.{18,}\S)")
 
 
 def is_line_exempt(src_lines: list[str], lineno: int, check: str) -> bool:
@@ -367,12 +387,13 @@ def is_line_exempt(src_lines: list[str], lineno: int, check: str) -> bool:
 
     A marker for a different check does not suppress, and a marker whose reason is missing or shorter than
     20 characters does not suppress either. Scanners call this on the line they would report, so the exemption
-    lives beside the code it excuses and survives edits elsewhere in the file.
+    lives beside the code it excuses and survives edits elsewhere in the file. A line that two checks report
+    carries two markers, ``# audit-exempt: a -- ...  # audit-exempt: b -- ...``.
     """
     if not 1 <= lineno <= len(src_lines):
         return False
-    match = _EXEMPT_RE.search(src_lines[lineno - 1])
-    return match is not None and match.group("check") == check
+    markers = map(_EXEMPT_RE.fullmatch, marker_texts(src_lines[lineno - 1], "audit-exempt"))
+    return any(marker is not None and marker.group("check") == check for marker in markers)
 
 
 def _arg_names(func_node: ast.AST) -> list[str]:

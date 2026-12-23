@@ -207,6 +207,7 @@ class TestDrainedCodeAuditEntries:
         from py_ci_shared.code_audit_meta import assert_no_new_code_audit_findings
 
         baseline = tmp_path / "_b.json"
+        (tmp_path / "m.py").write_text("x = 1\n", encoding="utf-8")
         audit.append(self._finding("x = 1"))
         monkeypatch.setenv("PY_CI_SHARED_REFRESH", "code-audit")
         with pytest.raises(pytest.skip.Exception):

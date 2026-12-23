@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import ast
 import io
+import os
 import re
 import tokenize
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from collections.abc import Iterator
+from typing import NamedTuple
 
+from .._core.corpus import git_ignored, relative_posix
 from .._core.source import parse_text
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines
 import logging
@@ -62,25 +65,37 @@ def _comment_and_docstring_tokens(src: str) -> Iterator[tuple[int, str]]:
         return
 
 
-def _index_tree(root: Path, exclude_dirs: frozenset[str]) -> tuple[dict[str, list[Path]], frozenset[str]]:
-    """(``{basename: [paths]}`` for every file, the name of every directory), outside *exclude_dirs*.
+class _Index(NamedTuple):
+    files: "dict[str, list[Path]]"  # by base name
+    dirs: "frozenset[str]"  # the name of every folder on the way to one of the files
+    ignored: "frozenset[str]"  # root-relative: files that git ignores, which are in no other checkout
+
+
+def _index_tree(root: Path, exclude_dirs: frozenset[str]) -> _Index:
+    """What the tree holds outside *exclude_dirs*.
 
     ``os.walk`` pruned in place, so an excluded or hidden directory (a virtualenv, ``.git``, a data dump) is
     never descended into; filtering ``rglob`` afterwards still walked all of it, 11 s on a checkout with data.
     """
-    import os
-
-    files: dict[str, list[Path]] = {}
-    dirs: set[str] = set()
+    names: "dict[str, Path]" = {}
     for dirpath, dirnames, filenames in os.walk(root):  # walk-ok: pruned below by exclude_dirs and every dot-directory, .claude among them
         dirnames[:] = sorted(d for d in dirnames if d not in exclude_dirs and not d.startswith("."))
-        dirs.update(dirnames)
-        for name in filenames:
-            files.setdefault(name, []).append(Path(dirpath) / name)
-    return files, frozenset(dirs)
+        names.update({relative_posix(path, root): path for path in (Path(dirpath) / name for name in filenames)})
+    ignored = git_ignored(root, names)
+    files: "dict[str, list[Path]]" = {}
+    dirs: set[str] = set()
+    for name, path in names.items():
+        if name not in ignored:
+            files.setdefault(path.name, []).append(path)
+            dirs.update(name.split("/")[:-1])
+    return _Index(files, frozenset(dirs), ignored)
 
 
-def _resolve(ref: str, citing: Path, root: Path, index: tuple[dict[str, list[Path]], frozenset[str]]) -> tuple[Path | None, bool]:
+def _is_there(candidate: Path, root: Path, index: _Index) -> bool:
+    return candidate.is_file() and relative_posix(os.path.normpath(candidate), root) not in index.ignored
+
+
+def _resolve(ref: str, citing: Path, root: Path, index: _Index) -> tuple[Path | None, bool]:
     """(the file *ref* names, or None; whether it is decidable here at all).
 
     Tried in order: relative to the root, relative to the citing file's folder, then the ONE indexed file whose
@@ -95,21 +110,20 @@ def _resolve(ref: str, citing: Path, root: Path, index: tuple[dict[str, list[Pat
         # went to the network - 56 s per URL-shaped string, then WinError 64 on a runner without one.
         return None, False
     for candidate in (root / ref, citing.parent / ref):
-        if candidate.is_file():
+        if _is_there(candidate, root, index):
             return candidate, True
-    files, dirs = index
-    matches = [p for p in files.get(Path(ref).name, []) if p.as_posix().endswith("/" + ref) or p.name == ref]
+    matches = [p for p in index.files.get(Path(ref).name, []) if p.as_posix().endswith("/" + ref) or p.name == ref]
     if len(matches) == 1:
         return matches[0], True
     if len(matches) > 1:
         return None, False  # ambiguous: several files would fit; not this scanner's call
     parts = Path(ref).parts
-    if len(parts) > 1 and parts[0] not in dirs:
+    if len(parts) > 1 and parts[0] not in index.dirs:
         return None, False
     return None, True
 
 
-def _citation_problem(m: re.Match, py: Path, root: Path, index: tuple[dict[str, list[Path]], frozenset[str]]) -> str | None:
+def _citation_problem(m: re.Match, py: Path, root: Path, index: _Index) -> str | None:
     """Why citation ``m`` is demonstrably wrong now, or None when it resolves or cannot be decided."""
     ref = m.group(1).replace("\\", "/")
     cited_line = int(m.group(3) or m.group(2))
@@ -154,7 +168,7 @@ def scan_stale_source_citations(
     Severity: P2.
     """
     findings: list[Finding] = []
-    index: tuple[dict[str, list[Path]], frozenset[str]] | None = None
+    index: _Index | None = None
     unreadable: list[str] = []
     for py in _iter_py_files(root, exclude_dirs):
         try:

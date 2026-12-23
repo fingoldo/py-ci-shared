@@ -213,25 +213,27 @@ def test_iter_py_files_never_resolves_a_path(tmp_path: Path, monkeypatch):
     """F209 regression: Path.resolve() ran on the CONSTANT root once per candidate file, a
     syscall-bound call repeated ~111k times on a 1500-file tree with 74 scanners.
 
-    The walk is now a pruned ``os.walk``, so it needs NO resolve() at all: every path it yields is
-    below ``root`` by construction, which is the whole reason the resolve() was there. Zero is the
-    invariant to pin, not one -- a reintroduced per-file resolve() would fail this either way."""
+    The walk is now a pruned ``os.walk``, so it needs no resolve() for a file: every path it yields is
+    below ``root`` by construction, which is the whole reason the resolve() was there. The root itself
+    is resolved once per process, to find out which repository it lies in; every later scan needs none."""
     from py_ci_shared.code_audit import _base
 
     for i in range(8):
         (tmp_path / f"m{i}.py").write_text("x = 1\n", encoding="utf-8")
 
-    calls = {"n": 0}
+    resolved: "list[Path]" = []
     real = Path.resolve
 
-    def counting(self, *a, **kw):
-        calls["n"] += 1
+    def recording(self, *a, **kw):
+        resolved.append(self)
         return real(self, *a, **kw)
 
-    monkeypatch.setattr(Path, "resolve", counting)
-    files = list(_base._iter_py_files(tmp_path, _base._DEFAULT_EXCLUDE_DIRS))
-    assert len(files) == 8
-    assert calls["n"] == 0
+    monkeypatch.setattr(Path, "resolve", recording)
+    assert len(list(_base._iter_py_files(tmp_path, _base._DEFAULT_EXCLUDE_DIRS))) == 8
+    assert set(resolved) <= {tmp_path}
+    resolved.clear()
+    assert len(list(_base._iter_py_files(tmp_path, _base._DEFAULT_EXCLUDE_DIRS))) == 8
+    assert resolved == []
 
 
 def test_iter_py_files_does_not_open_the_hypothesis_cache(tmp_path: Path, monkeypatch):

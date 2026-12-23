@@ -48,7 +48,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ._core.outcome import refreshed_skip
-from ._core import BaselineGrowthError, dump_json, load_json, refresh_requested, register_refresh_options, write_ratchet
+from ._core import BaselineGrowthError, EmptyScanError, dump_json, load_json, refresh_requested, register_refresh_options, write_ratchet
 from ._core.source import text_lines
 
 if TYPE_CHECKING:
@@ -195,6 +195,15 @@ def _run_scanners(
     return list(findings), dict(failed)
 
 
+def _check_floor(root: Path, exclude_dirs: frozenset[str], min_files: int) -> None:
+    """``EmptyScanError`` when the scanners get fewer than *min_files* files: a moved source folder looked like a clean one, its findings like fixed ones."""
+    from .code_audit.registry import python_files
+
+    count = len(python_files(root, exclude_dirs))
+    if count < min_files:
+        raise EmptyScanError(f"the code audit reads {count} Python file(s) under {root}, expected at least {min_files}: check root and exclude_dirs")
+
+
 def _refresh_code_audit_baseline(baseline_path: Path, current_keys: set[str], request) -> None:
     """Rewrite ``baseline_path`` to ``current_keys`` and skip the test (a refresh is not a check)."""
     import pytest
@@ -222,6 +231,7 @@ def assert_no_new_code_audit_findings(
     request: Any = None,
     fail_on_drained: bool = True,
     consumer_roots: Iterable[Path] | None = None,
+    min_files: int = 1,
 ) -> None:
     """Run ``py_ci_shared.code_audit.run_all()`` against ``root`` and either
     rewrite ``baseline_path`` (a refresh was requested: ``--refresh-code-audit-baseline``,
@@ -253,10 +263,15 @@ def assert_no_new_code_audit_findings(
         consumer_roots: trees that only read ``root`` (the repo's ``tests/`` and ``benchmarks/``). A name they
             import or access counts as used by the possibly_dead_import check. ``None`` (the default) derives them
             with :func:`repo_consumer_roots`; ``[]`` disables that.
+        min_files: the fewest Python files that ``root`` may hold; with fewer the test fails, also when a refresh was asked for.
+
+    A file that cannot be parsed is a finding (check ``unparsable``). A file that git ignores is not read, so a scratch file
+    does not make this test red on one machine only.
     """
     import pytest
 
     merged_exclude = DEFAULT_EXCLUDE_DIRS | exclude_dirs
+    _check_floor(root, merged_exclude, min_files)
     if consumer_roots is None:
         consumer_roots = repo_consumer_roots(root)
     current, failed = _run_scanners(root, checks, merged_exclude, consumer_roots)

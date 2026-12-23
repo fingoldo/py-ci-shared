@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Optional
 from collections.abc import Iterable
 
+from .._core.corpus import git_ignored
 from .._core.cache_files import drop_old_entries, read_cache_json, user_cache_dir, write_cache_json
 from .._core.inputs import interpreter_identity
 from .._core.source import read_bytes_cached
@@ -104,13 +105,12 @@ def _file_digest(full: "os.PathLike[str] | str", stat: os.stat_result) -> Option
     return digest
 
 
-def _signature(root: Path, exclude_dirs: frozenset[str]) -> str:
-    """One digest over (relative path, content hash) of every regular file under *root* outside *exclude_dirs*, in sorted order.
+def _digests_below(root: Path, exclude_dirs: frozenset[str]) -> list[tuple[str, str]]:
+    """(relative path, content hash) of every regular file under *root* outside *exclude_dirs*.
 
     Walked with ``os.scandir`` and plain strings: a ``DirEntry`` carries the size and modification time the directory listing already returned (no ``stat`` call of its own on Windows), where the
     previous ``os.walk`` plus ``Path(...).stat()`` plus ``relative_to`` per file made three syscalls and three ``Path`` objects for each of them. Symbolic links to directories are listed and not entered, as ``os.walk`` does.
     """
-    _load_store()
     entries: list[tuple[str, str]] = []
     stack: list[tuple[str, str]] = [(os.fspath(root), "")]
     while stack:
@@ -139,6 +139,17 @@ def _signature(root: Path, exclude_dirs: frozenset[str]) -> str:
             digest = _file_digest(entry.path, stat)
             if digest is not None:
                 entries.append((f"{rel}{entry.name}", digest))
+    return entries
+
+
+def _signature(root: Path, exclude_dirs: frozenset[str], *, of_a_checkout: bool = True) -> str:
+    """One digest over the path and the content of every file that a scan of *root* can read. With *of_a_checkout* also over whether git ignores the file: that
+    can change while everything below *root* stays the same."""
+    _load_store()
+    entries = _digests_below(root, exclude_dirs)
+    if of_a_checkout:
+        ignored = git_ignored(root, [name for name, _ in entries])
+        entries = [(name, f"{digest} ignored" if name in ignored else digest) for name, digest in entries]
     entries.sort()
     return hashlib.sha256(repr(entries).encode("utf-8")).hexdigest()
 
@@ -152,7 +163,7 @@ def cache_key(root: Path, selected: Iterable[str], exclude_dirs: frozenset[str],
     consumers = tuple(sorted(str(c.resolve()) for c in consumer_roots))
     signature = (
         _signature(root, exclude_dirs),
-        _signature(_PACKAGE_DIR, frozenset({"__pycache__"})),
+        _signature(_PACKAGE_DIR, frozenset({"__pycache__"}), of_a_checkout=False),
         tuple((c, _signature(Path(c), exclude_dirs)) for c in consumers),
     )
     _save_store()

@@ -779,6 +779,9 @@ def test_no_new_code_audit_findings():
     )
 ```
 
+Files that git ignores are not read, so a scratch file changes nothing. `min_files` (default 1) is the
+number of Python files the audit must read; with fewer it fails, also when you refresh the baseline.
+
 And in the same directory's `conftest.py` (or the repo's root conftest.py if there's only one),
 register the refresh flag so pytest accepts `--refresh-code-audit-baseline`:
 

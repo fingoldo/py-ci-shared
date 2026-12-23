@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 
 from py_ci_shared import meta_test_utils as mtu
+from py_ci_shared.code_audit.todo_hygiene import scan_todo_hygiene
 
 
 class TestSnakeCaseVariants:
@@ -36,6 +37,22 @@ class TestScanTodoMarkers:
         vendored.mkdir()
         (vendored / "lib.py").write_text("# FIXME: upstream bug\n", encoding="utf-8")
         assert mtu.scan_todo_markers(tmp_path, extra_excludes=("vendored",)) == []
+
+    def test_where_the_package_itself_lies_does_not_matter(self, tmp_path):
+        """In a checkout below a folder called ``tests`` nothing was read, without a word."""
+        root = tmp_path / "tests" / "checkout"
+        (root / "pkg" / "tests").mkdir(parents=True)
+        (root / "pkg" / "mod.py").write_text("NAME = 1  # TODO: tidy\n", encoding="utf-8")
+        (root / "pkg" / "tests" / "test_mod.py").write_text("OTHER = 1  # TODO: tidy\n", encoding="utf-8")
+        assert [path.name for path, *_ in mtu.scan_todo_markers(root)] == ["mod.py"]
+        assert [finding.file for finding in scan_todo_hygiene(root)] == ["pkg/mod.py"]
+        corpus = mtu.consumer_corpus(root)
+        assert "NAME" in corpus and "OTHER" not in corpus
+
+    def test_a_file_can_be_left_out_by_its_name(self, tmp_path):
+        (tmp_path / "vendored.py").write_text("x = 1  # FIXME: upstream bug\n", encoding="utf-8")
+        assert mtu.scan_todo_markers(tmp_path, extra_excludes=("vendored.py",)) == []
+        assert mtu.consumer_corpus(tmp_path, extra_excludes=("vendored.py",)) == ""
 
     def test_a_clean_tree_yields_nothing(self, tmp_path):
         (tmp_path / "mod.py").write_text("x = 1\n", encoding="utf-8")

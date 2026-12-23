@@ -24,12 +24,13 @@ __all__ = ["CORPUS_FUNCTIONS", "UNPARSED_PARAM", "check_scan", "contract_gaps", 
 
 UNPARSED_PARAM = "allow_unparsed"
 #: A module that calls one of these enumerates a corpus, so its entries owe the contract.
-CORPUS_FUNCTIONS = frozenset({"scan_python", "scan_tree", "iter_files", "read_text_corpus"})
-#: Entries that enumerate a corpus but never parse a Python source file, so an unparsed file cannot happen and
-#: ``allow_unparsed`` would be a parameter nothing reads. Keyed ``module.function``; each reason says what the entry
-#: reads instead. ``tests/test_gate_entry_contract.py`` fails when a key names nothing, so the list cannot rot.
+CORPUS_FUNCTIONS = frozenset({"scan_python", "scan_tree", "iter_files", "read_text_corpus", "_iter_py_files"})
+#: Entries that enumerate a corpus but never parse a Python source file, or that report one that cannot be parsed as a finding, so ``allow_unparsed``
+#: would be a parameter nothing reads. Keyed ``module.function``; each reason says what the entry reads instead. ``tests/test_gate_entry_contract.py``
+#: fails when a key names nothing, so the list cannot rot.
 NEVER_PARSES: dict[str, str] = {
     "audit_wave_filenames.assert_no_new_audit_wave_filenames": "judges file names only; nothing is parsed",
+    "code_audit_meta.assert_no_new_code_audit_findings": "an unparsable file is a finding of its own, which the baseline can hold",
     "docs_inventory_parity.assert_no_inventory_drift": "takes a precomputed problem list; reads no source",
     "pickle_state_completeness.assert_pickle_round_trips": "runtime pickle round trip; no source is parsed",
     "repo_hygiene.assert_repo_hygiene": "checks file names, bytes and BOMs; no parse step",

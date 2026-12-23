@@ -22,7 +22,7 @@ from typing import Optional
 
 from .source import comment_tokens, parse_text
 
-__all__ = ["has_marker", "marker_hint", "marker_reason", "own_lines"]
+__all__ = ["has_marker", "marker_hint", "marker_reason", "marker_texts", "own_lines"]
 
 #: What opens a comment, by the ``comment`` argument: ``//`` stands for both forms of C.
 _OPENERS = {"#": ("#",), "//": ("//", "/*")}
@@ -115,6 +115,13 @@ def has_marker(lines: Sequence[str], marker: str, first: int, last: Optional[int
     if bare:
         return any(True for _ in _spelled(lines, marker, first, last, comment))
     return bool(marker_reason(lines, marker, first, last, comment=comment))
+
+
+def marker_texts(line: str, marker: str) -> "list[str]":
+    """What each ``# <marker>: ...`` comment of one *line* says, for a marker with a grammar of its own (``audit-exempt: <check> -- <reason>``)."""
+    if _name(marker) not in line:
+        return []
+    return [match.group("reason").strip() for match in _pattern(marker, "#").finditer(_behind_the_quotes(line)) if match.group("colon")]
 
 
 def marker_hint(marker: str, reason: Optional[str], *, comment: str = "#") -> str:

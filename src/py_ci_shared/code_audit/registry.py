@@ -16,7 +16,7 @@ from . import comment_names_missing_symbol as _m_comment_names
 from . import getattr_unknown_attribute as _m_getattr_unknown
 from . import lazy_log_assertion as _m_lazy_log
 from . import spy_arity as _m_spy_arity
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, severity_rank
+from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, require_folder, severity_rank
 from .._core.env_values import env_number
 from .._core.scan import _collection_paused
 from .._core.source import SourceParseError, SourceReadError, check_parses
@@ -127,6 +127,7 @@ __all__ = [
     "get_check_aliases",
     "get_scanners",
     "physical_cpu_count",
+    "python_files",
     "register_check_alias",
     "register_scanner",
     "render_check_catalogue",
@@ -630,6 +631,11 @@ def _size_or_zero(path: Path) -> int:
         return 0
 
 
+def python_files(root: Path, exclude_dirs: frozenset[str] = _DEFAULT_EXCLUDE_DIRS) -> list[Path]:
+    """The files under *root* that the scanners read, in the order in which they read them."""
+    return list(_iter_py_files(root, exclude_dirs))
+
+
 def _corpus_source_bytes(root: Path, exclude_dirs: frozenset[str]) -> int:
     """Bytes of Python source under *root* that a scanner would parse (what one worker holds, 55 times over, once it has scanned)."""
     return sum(_size_or_zero(path) for path in _iter_py_files(root, exclude_dirs))
@@ -835,6 +841,7 @@ def run_all_checked(
     (workers don't share memory), a real but much smaller cost than the AST-walk time saved
     by running scanners concurrently across cores.
     """
+    require_folder(root)
     selected = _select_scanners(checks)
     consumers = tuple(Path(c) for c in consumer_roots)
     # Only built-in scanners are cached: a scanner registered at runtime (a test's, say) is not a function of the tree alone.
