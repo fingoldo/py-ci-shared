@@ -856,21 +856,21 @@ class TestTimeoutsKillTheTree:
 
     @pytest.mark.skipif(os.name != "nt", reason="an open handle only blocks removal on Windows")
     def test_a_sandbox_that_cannot_be_removed_is_reported(self, tmp_path):
-        from py_ci_shared._mutation_runner import _remove_tree
+        from py_ci_shared._core.scratch import remove_tree
 
         doomed = tmp_path / "sandbox"
         doomed.mkdir()
         handle = open(doomed / "held.txt", "w")
         try:
-            with pytest.warns(UserWarning, match="could not remove its sandbox"):
-                _remove_tree(doomed)
+            with pytest.warns(UserWarning, match="could not remove the scratch folder"):
+                remove_tree(doomed)
         finally:
             handle.close()
-        _remove_tree(doomed)
+        remove_tree(doomed)
         assert not doomed.exists()
 
     def test_a_read_only_file_does_not_stop_removal(self, tmp_path):
-        from py_ci_shared._mutation_runner import _remove_tree
+        from py_ci_shared._core.scratch import remove_tree
 
         doomed = tmp_path / "sandbox"
         doomed.mkdir()
@@ -878,7 +878,7 @@ class TestTimeoutsKillTheTree:
         os.chmod(doomed / "ro.txt", 0o444)
         with warnings.catch_warnings():
             warnings.simplefilter("error")
-            _remove_tree(doomed)
+            remove_tree(doomed)
         assert not doomed.exists()
 
 
