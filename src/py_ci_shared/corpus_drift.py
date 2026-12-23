@@ -14,7 +14,8 @@ from its first night, when it never counted), or when a repo of the previous sna
 errored last night too is reported every night as ``still-errored``, without failing again. A missing previous
 snapshot is the first night: it reports that and exits 0. Finders that need inputs a corpus cannot
 supply (live models, config maps, precomputed claims) are listed in :data:`NON_CORPUS` with the reason, and a test
-fails when a new finder is neither bindable nor listed there.
+fails when a new finder is neither bindable nor listed there. :data:`NO_SIGNAL` lists the ones whose number depends on
+this package or on the machine and not on the repo.
 """
 
 from __future__ import annotations
@@ -45,6 +46,7 @@ __all__ = [
     "BINDINGS",
     "FAILING_KINDS",
     "NON_CORPUS",
+    "NO_SIGNAL",
     "Drift",
     "MissingDependencyError",
     "bind",
@@ -133,6 +135,13 @@ NON_CORPUS: dict[str, str] = {
 }
 
 
+# Finders that do run on a checkout, but whose number is no property of it, with the reason. A drift of it would say nothing about the finder.
+NO_SIGNAL: dict[str, str] = {
+    "ci_pin_version_skew": "compares each pin with the version of this package: a release here moves the count, and consumer-pins watches the lag",
+    "cuda_offline_report.find_ptxas": "locates a tool on the machine and returns its path, not findings",
+}
+
+
 def _py_files(repo: Path) -> list[Path]:
     return iter_files(repo, ("*.py",), include_untracked=False)
 
@@ -201,11 +210,11 @@ def finders() -> list[tuple[str, Callable[..., Any]]]:
 
 
 def _listed(key: str) -> bool:
-    return key in NON_CORPUS or key.split(".", 1)[0] in NON_CORPUS
+    return any(name in listed for name in (key, key.split(".", 1)[0]) for listed in (NON_CORPUS, NO_SIGNAL))
 
 
 def unbound_finders() -> list[str]:
-    """Finders that are neither bindable from a repo root nor listed in :data:`NON_CORPUS`."""
+    """Finders that are neither bindable from a repo root nor listed in :data:`NON_CORPUS` or :data:`NO_SIGNAL`."""
     return [key for key, fn in finders() if not _listed(key) and any(n not in BINDINGS for n in _required(fn))]
 
 
