@@ -1,21 +1,27 @@
 """The CUDA kernel source strings of a package, found by AST, so an offline compile check builds every kernel the code can build.
 
-An offline NVRTC/ptxas check needs the kernel text before it can compile anything. Kernels live in Python string constants that each module fills in its own way (``{REAL}`` placeholders, ``%NAME%`` templates,
-``.replace`` or ``render`` calls, f-strings, sums of sources), so the text is read from the syntax tree, never by importing the module: no import side effects, no GPU needed, and the same corpus on a machine
-without CUDA.
+An offline NVRTC/ptxas check needs the kernel text before it can compile anything. Kernels live in Python string constants that each module fills in its own way
+(``{REAL}`` placeholders, ``%NAME%`` templates, ``.replace`` or ``render`` calls, f-strings, sums of sources), so the text is read from the syntax tree, never
+by importing the module: no import side effects, no GPU needed, and the same corpus on a machine without CUDA.
 
-* :func:`find_cuda_kernel_sources` returns ``{"<key base path>::NAME": source}`` for every assignment whose value holds a string literal containing ``__global__``: a plain constant, a literal wrapped in a call
-  (``render(...)``, ``.replace(...)``), a concatenation, an f-string (each interpolation becomes the placeholder ``{__FSTRING__}``), a class attribute (``self.SRC = ...``, keyed by the attribute name) and an
-  assignment inside a function (several modules build their source at call time). When the value holds more than one kernel literal (a dict of kernels, a sum of sources) each gets its own key: ``NAME``,
-  ``NAME#2``, ``NAME#3``, so none is lost to the first.
+* :func:`find_cuda_kernel_sources` returns ``{"<key base path>::NAME": source}`` for every assignment whose value holds a string literal containing
+  ``__global__``: a plain constant, a literal wrapped in a call (``render(...)``, ``.replace(...)``), a concatenation, an f-string (each interpolation becomes
+  the placeholder ``{__FSTRING__}``), a class attribute (``self.SRC = ...``, keyed by the attribute name), an entry (``SOURCES["scan"] = ...``, keyed
+  ``SOURCES[scan]``), one of several names (``A, B = ..., ...``) and an assignment inside a function (several modules build their source at call time). When the
+  value holds more than one kernel literal (a dict of kernels, a sum of sources) each gets its own key: ``NAME``, ``NAME#2``, ``NAME#3``, so none is lost to the
+  first.
 * :func:`module_str_constant` reads one module-level string constant by name (a ``__device__`` helper that production compiles in front of a kernel).
 
-* A source written INLINE in a ``RawKernel`` / ``RawModule`` / ``ElementwiseKernel`` / ``ReductionKernel`` call that is not itself the value of an assignment (``return cp.RawKernel(<triple-quoted text>, "k")``, an argument of
-  another call) is keyed by the enclosing function name (``<module>`` at module level), with ``#2``, ``#3`` for further ones in the same function (audit 53-T6).
-* A concatenation whose operands are string literals and module-level string constants (``SRC = HEAD + BODY``) is one source: the operands are joined, so the kernel is not truncated to the literal that holds
-  ``__global__``. A concatenation with an operand this reader cannot resolve (an attribute of another module, a call) keeps the literals it has.
+* A kernel that is written out anywhere else is keyed by the enclosing function name (``<module>`` at module level), with ``#2``, ``#3`` for further ones in the
+  same function: the argument of a ``RawKernel`` / ``RawModule`` call that is not itself the value of an assignment (``return cp.RawKernel(<triple-quoted text>,
+  "k")``, audit 53-T6), the text that a function returns, a default value. In ``"__global__ void " + name + "(...) {...}"`` each operand that is no literal
+  becomes ``{__FSTRING__}``.
+* A concatenation whose operands are string literals and module-level string constants (``SRC = HEAD + BODY``) is one source: the operands are joined, so the
+  kernel is not truncated to the literal that holds ``__global__``. A concatenation with an operand this reader cannot resolve (an attribute of another module,
+  a call) keeps the literals it has.
 
-Not found: a kernel assembled from non-literal parts only, and a source in a file under an *exclude* path part (benchmarks, prototypes).
+Not found: a kernel assembled from non-literal parts only, a source in a file under an *exclude* path part (benchmarks, prototypes), and the body of an
+``ElementwiseKernel`` or a ``ReductionKernel``: cupy writes the kernel around it, so it cannot be compiled alone.
 
 Usage in a consumer's meta test::
 
@@ -28,42 +34,59 @@ Usage in a consumer's meta test::
 from __future__ import annotations
 
 import ast
+import re
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import nodes_of, parse_file, scan_python
+from ._core import nodes_of, parent_of, parse_file, scan_python
+from ._core.shared_helpers import ASSIGNMENTS, assigned, final_name, target_parts
 from ._core.source import spelled_out
+from ._core.unparse import unparse_stable
 
 __all__ = ["find_cuda_kernel_sources", "module_str_constant"]
 
 _MARK = "__global__"
+_HOLE = "{__FSTRING__}"  # stands for a part of a text that is not known here
+#: A kernel with its body: a header alone, a pattern (``__global__\\s+void``) and a message are none.
+_DEFINITION = re.compile(r"__global__(?:[^;{\\]|\{\w+\})*\{(?!\w+\})")
 
 
-def _target_name(node: "ast.Assign | ast.AnnAssign") -> "Optional[str]":
-    """The assigned name: the first plain name target, else the first attribute name (``self.SRC = ...`` gives ``SRC``)."""
-    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-    return next((t.id for t in targets if isinstance(t, ast.Name)), None) or next((t.attr for t in targets if isinstance(t, ast.Attribute)), None)
+def _target_name(target: ast.expr) -> str:
+    """The name in the key of what *target* gets.
+
+    ``SRC`` for ``SRC`` and ``self.SRC``, ``SOURCES[scan]`` for ``SOURCES["scan"]``, the first one for ``A, B = f()``.
+    """
+    target = target_parts(target)[0]
+    if not isinstance(target, ast.Subscript):
+        return final_name(target) or unparse_stable(target)
+    entry = target.slice
+    name = entry.value if isinstance(entry, ast.Constant) and isinstance(entry.value, str) else unparse_stable(entry)
+    return f"{_target_name(target.value)}[{name}]"
 
 
-def _literal_nodes(value: ast.AST) -> "list[tuple[ast.AST, str]]":
+def _literal_nodes(value: ast.AST) -> "list[tuple[ast.expr, str]]":
     """``(node, text)`` of every string literal in *value* that holds a kernel: constants as written, f-strings with each interpolation replaced by ``{__FSTRING__}``."""
-    literals: "list[tuple[ast.AST, str]]" = []
+    literals: "list[tuple[ast.expr, str]]" = []
+    pieces: "set[int]" = set()  # the constant parts of an f-string are no texts of their own
     for sub in nodes_of(value, ast.Constant, ast.JoinedStr):
-        if isinstance(sub, ast.Constant) and isinstance(sub.value, str) and _MARK in sub.value:
-            literals.append((sub, sub.value))
-        elif isinstance(sub, ast.JoinedStr):
-            joined = "".join(str(p.value) if isinstance(p, ast.Constant) else "{__FSTRING__}" for p in sub.values)
-            if _MARK in joined:
-                literals.append((sub, joined))
+        if isinstance(sub, ast.JoinedStr):
+            pieces.update(map(id, sub.values))
+        text = _text(sub)
+        if _MARK in text and id(sub) not in pieces:
+            literals.append((sub, text))
     return literals
 
 
-def _kernel_literals(value: ast.AST) -> "list[str]":
-    return [text for _node, text in _literal_nodes(value)]
-
-
-_CONSTRUCTORS = frozenset({"RawKernel", "RawModule", "ElementwiseKernel", "ReductionKernel"})
+def _text(node: ast.AST) -> str:
+    """The text of a literal, of an f-string and of a sum of texts, ``{__FSTRING__}`` for each part that is none of these."""
+    if isinstance(node, ast.Constant):
+        return str(node.value) if isinstance(node.value, str) else _HOLE
+    if isinstance(node, ast.JoinedStr):
+        return "".join(map(_text, node.values))
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _text(node.left) + _text(node.right)
+    return _HOLE
 
 
 def _module_strings(tree: ast.Module) -> "dict[str, str]":
@@ -101,58 +124,65 @@ def _concatenation(value: ast.AST, consts: "dict[str, str]") -> "Optional[str]":
     return "".join(parts) if walk(value) and named else None
 
 
-def _is_constructor_call(node: ast.Call) -> bool:
-    func = node.func
-    last = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
-    return last in _CONSTRUCTORS
+#: Of several targets a plain name gives the key, then an attribute.
+_KEY_FROM = {ast.Name: 0, ast.Attribute: 1}
 
 
 def _assignment_sources(tree: ast.Module, shown: str, taken: "set[int]") -> "dict[str, str]":
-    """Kernel sources held by assignments (``NAME = ...``, ``self.NAME = ...``); the literal nodes read are added to *taken*."""
+    """Kernel sources held by assignments (``NAME = ...``, ``self.NAME = ...``, ``TABLE["k"] = ...``); the literal nodes read are added to *taken*."""
     found: "dict[str, str]" = {}
     consts = _module_strings(tree)
-    for node in nodes_of(tree, ast.Assign, ast.AnnAssign):
-        if node.value is None:
-            continue
-        name = _target_name(node)
-        literals = _kernel_literals(node.value)
-        taken.update(id(lit) for lit, _text in _literal_nodes(node.value))
-        joined = _concatenation(node.value, consts)
-        if joined is not None and _MARK in joined:
-            literals = [joined]
-        if name and literals:
-            for i, literal in enumerate(literals):
-                found.setdefault(f"{shown}::{name}" + (f"#{i + 1}" if i else ""), literal)
+    read: "set[int]" = set()
+    for node in nodes_of(tree, *ASSIGNMENTS):
+        for target, value in sorted(assigned(node), key=lambda pair: _KEY_FROM.get(type(pair[0]), len(_KEY_FROM))):
+            if id(value) in read:  # the second target of ``K = self.kernel = ...``
+                continue
+            read.add(id(value))
+            literals = [(lit, text) for lit, text in _literal_nodes(value) if id(lit) not in taken]
+            taken.update(id(lit) for lit, _text in literals)
+            joined = _concatenation(value, consts)
+            texts = [joined] if joined is not None and _MARK in joined else [text for _lit, text in literals]
+            for i, text in enumerate(texts):
+                found.setdefault(f"{shown}::{_target_name(target)}" + (f"#{i + 1}" if i else ""), text)
     return found
 
 
-def _inline_sources(tree: ast.Module, shown: str, taken: "set[int]", found: "dict[str, str]") -> None:
-    """Add the kernel literals written inline in a kernel-constructor call (not already read from an assignment), keyed by the enclosing function."""
+def _other_sources(tree: ast.Module, shown: str, taken: "set[int]", found: "dict[str, str]") -> None:
+    """Add the kernels that are written out anywhere else (not already read from an assignment), keyed by the enclosing function."""
     owner: "dict[int, str]" = {}
     for fn in sorted(nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef), key=lambda f: (f.lineno, f.col_offset)):
-        for sub in nodes_of(fn, ast.Call):
+        for sub in nodes_of(fn, ast.Constant, ast.JoinedStr):
             owner[id(sub)] = fn.name  # the innermost function wins: it starts later than the one around it
-    for call in nodes_of(tree, ast.Call):
-        if not _is_constructor_call(call):
+    for lit, text in _literal_nodes(tree):
+        whole = _whole_sum(lit, tree)
+        if id(lit) in taken or isinstance(parent_of(tree, whole), ast.Expr):  # a docstring, or a kernel that is switched off
             continue
-        for arg in [*call.args, *(k.value for k in call.keywords)]:
-            for lit, literal in _literal_nodes(arg):
-                if id(lit) in taken:
-                    continue
-                taken.add(id(lit))
-                stem = f"{shown}::{owner.get(id(call), '<module>')}"
-                key, n = stem, 1
-                while key in found:
-                    n += 1
-                    key = f"{stem}#{n}"
-                found[key] = literal
+        taken.update(id(part) for part, _text in _literal_nodes(whole))
+        if whole is not lit:
+            text = _text(whole)
+        if not _DEFINITION.search(text):
+            continue
+        stem = f"{shown}::{owner.get(id(lit), '<module>')}"
+        key, n = stem, 1
+        while key in found:
+            n += 1
+            key = f"{stem}#{n}"
+        found[key] = text
+
+
+def _whole_sum(node: ast.AST, tree: ast.Module) -> ast.AST:
+    """The outermost ``a + b + c`` that *node* is an operand of, *node* itself when there is none."""
+    above = parent_of(tree, node)
+    while isinstance(above, ast.BinOp) and isinstance(above.op, ast.Add):
+        node, above = above, parent_of(tree, above)
+    return node
 
 
 def _tree_sources(tree: ast.Module, shown: str) -> "dict[str, str]":
-    """The kernel sources of one parsed file, keyed ``<shown>::NAME``: assignments first, then the inline arguments of kernel constructors."""
+    """The kernel sources of one parsed file, keyed ``<shown>::NAME``: assignments first, then the kernels written out anywhere else."""
     taken: "set[int]" = set()
     found = _assignment_sources(tree, shown, taken)
-    _inline_sources(tree, shown, taken, found)
+    _other_sources(tree, shown, taken, found)
     return found
 
 
@@ -165,7 +195,7 @@ def find_cuda_kernel_sources(
     allow_unparsed: bool = False,
     use_git: Optional[bool] = None,
 ) -> "dict[str, str]":
-    """``{"<path>::NAME": source}`` for every kernel-bearing assignment under *root*, in path order.
+    """``{"<path>::NAME": source}`` for every kernel text under *root*, in path order.
 
     The path in a key is relative to *key_base* (default: *root*), posix separators; the same name twice in a file keeps the first source. *exclude* names path parts (``("_benchmarks",)``) out of scope.
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that cannot be read or parsed (unless *allow_unparsed*): an extractor that cannot read the code

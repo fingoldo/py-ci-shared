@@ -51,9 +51,7 @@ def test_an_fstring_keeps_its_text_and_marks_each_interpolation(tmp_path):
     """The text around an interpolation stays, the interpolation becomes ``{__FSTRING__}``."""
     text = _lines("def build(t):", '    SRC = f"__global__ void k_{t}(float* x) {{ x[0] = 1; }}"', "    return SRC")
     found = _find(_corpus(tmp_path, {"m.py": text}))
-    assert found["m.py::SRC"].startswith("__global__ void k_{__FSTRING__}(float* x)")
-    # the constant segments of the f-string are literals of the same assignment too (``SRC#2``): the keys of a consumer's tables were built on this walk
-    assert all(key.startswith("m.py::SRC") for key in found)
+    assert found == {"m.py::SRC": "__global__ void k_{__FSTRING__}(float* x) { x[0] = 1; }"}, "a piece of the f-string is no source of its own"
 
 
 def test_assignments_inside_functions_and_attributes_are_found(tmp_path):
@@ -164,6 +162,48 @@ def test_a_source_concatenated_from_module_constants_is_joined(tmp_path):
     body = "HEAD = '__global__ void parts(float* x) {'\nBODY = ' x[0] = 1; }'\nSRC = HEAD + BODY\n"
     found = _find(_corpus(tmp_path, {"m.py": body}))
     assert found["m.py::SRC"] == "__global__ void parts(float* x) { x[0] = 1; }"
+
+
+OTHER = "__global__ void j(float* x) { x[0] = 2.0f; }"
+
+
+@pytest.mark.parametrize(
+    "rows, keys",
+    [
+        ([f'CACHE["k"] = cp.RawKernel("{KERNEL}", "k")', f'CACHE["j"] = "{OTHER}"'], ["CACHE[k]", "CACHE[j]"]),
+        ([f'self.cache[n + 1] = "{KERNEL}"', f'self.cache[n] = "{OTHER}"'], ["cache[n + 1]", "cache[n]"]),
+        ([f'A, B = "{KERNEL}", "{OTHER}"'], ["A", "B"]),
+        ([f'A, B = make("{KERNEL}", "{OTHER}")'], ["A", "A#2"]),
+        ([f'CACHE["k"] = self.k = K = "{KERNEL}"', f'CACHE["j"] = self.j = "{OTHER}"'], ["K", "j"]),
+        ([f'use(K := "{KERNEL}")', f'use("{OTHER}")'], ["K", "<module>"]),
+        (["def one():", f'    return "{KERNEL}"', f'def two(src="{OTHER}"):', "    return src"], ["one", "two"]),
+        (["def both():", f'    return ["{KERNEL}", "{OTHER}"]'], ["both", "both#2"]),
+        ([f'for src in ("{KERNEL}", "{OTHER}"):', "    use(src)"], ["<module>", "<module>#2"]),
+    ],
+)
+def test_a_kernel_is_read_wherever_it_is_written(tmp_path, rows, keys):
+    assert _find(_corpus(tmp_path, {"m.py": _lines(*rows)})) == dict(zip((f"m.py::{key}" for key in keys), (KERNEL, OTHER)))
+
+
+def test_a_kernel_put_together_from_parts_keeps_a_hole_for_each_unknown_one(tmp_path):
+    text = _lines("def make(name, kind):", '    return "__global__ void " + name + f"({kind}* x) {{" + " x[0] = 1; }"')
+    hole = "{__FSTRING__}"
+    assert _find(_corpus(tmp_path, {"m.py": text})) == {"m.py::make": f"__global__ void {hole}({hole}* x) {{ x[0] = 1; }}"}
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        f'"""{KERNEL}"""',
+        'raise ValueError("no __global__ void function in the text; {found}")',
+        'found = [m for m in re.finditer(r"__global__\\s+void\\s+(\\w+)\\s*\\{", text)] if "__global__" in text else []',
+        'check("__global__ void k(float* x);")',
+        'print("__global__ void k({REAL}* x)")',
+    ],
+)
+def test_text_about_a_kernel_is_no_kernel(tmp_path, row):
+    """A string in a statement that assigns nothing counts only when it holds a kernel with its body."""
+    assert _find(_corpus(tmp_path, {"m.py": _lines("def f(text):", "    x = 1", "    " + row.replace("found = ", "return "))})) == {}
 
 
 def test_a_concatenation_with_an_unresolvable_name_keeps_the_literals_it_has(tmp_path):
