@@ -47,6 +47,7 @@ v1.23.27 was tagged but never published (its Release run failed on lint and type
 - **Behaviour change**: `sql_where_mixed_and_or` also judges each bracketed group of a WHERE (`(a AND b OR c)`), and a comment marker inside a quoted value no longer hides the rest of the clause. What to do: bracket one side.
 - **Behaviour change**: `required_call_kwargs` reports `timeout=None` for asyncpg, which sets no limit; a rule of your own does the same with `"none_is_missing": True`. What to do: pass a number of seconds.
 - **Behaviour change**: `deprecated_docstring_without_warn` no longer accepts a `warnings.warn` in a nested function that nothing calls. What to do: warn in the function itself.
+- **Behaviour change**: the code audit's `missing_network_timeout` covers the standard library (`socket.create_connection` and the classes of `http.client`, `ftplib`, `smtplib`, `poplib`, `imaplib` and `telnetlib`), accepts a timeout by position and `socket.setdefaulttimeout`, and reports httpx for `timeout=None` only, because httpx stops after 5 seconds by itself. What to do: pass `timeout=` to the named call.
 
 ## 1.23.27
 
