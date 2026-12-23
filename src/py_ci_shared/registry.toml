@@ -1855,7 +1855,7 @@ name = "sync_and_push"
 kind = "cli"
 since = "1.23.18"
 cli = true
-summary = "Fetch, merge and push a branch that other sessions push to, again while the remote moves; stops at a conflict or a failed hook"
+summary = "Merge what other sessions pushed into the checked-out commit and push it, repeating while the remote moves; stops at a conflict or a failed hook"
 
 [[gate]]
 name = "systemexit_in_library"
