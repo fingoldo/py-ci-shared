@@ -13,6 +13,7 @@ import logging
 
 from ._core import CoreError, iter_files, read_source
 from ._adoption_pin_comments import COMMENT_TAG, with_comments
+from ._shell_blocks import value_beside
 from ._toml_compat import tomllib
 
 logger = logging.getLogger(__name__)
@@ -35,12 +36,10 @@ _USES = re.compile(r"\buses:\s*['\"]?[\w.-]+/py-ci-shared(/[^@\s'\"]*)?@([^\s'\"
 _REF_INPUT = re.compile(r"\bpy-ci-shared-ref:\s*['\"]?([^\s'\"#]+)")
 _CLONE = re.compile(r"\bgit\s+clone\b.*?[\w.-]+/py-ci-shared(?:\.git)?\b")
 _CLONE_BRANCH = re.compile(r"(?:--branch|-b)[=\s]+['\"]?([^\s'\"]+)")
-_CHECKOUT_REPO = re.compile(r"\brepository:\s*['\"]?[\w.-]+/py-ci-shared['\"]?\s*$")
-_REF_KEY = re.compile(r"^\s*ref:\s*['\"]?([^\s'\"#]+)")
+_CHECKOUT_REPO = re.compile(r"\brepository:\s*['\"]?[\w.-]+/py-ci-shared['\"]?\s*(?:\s#.*)?$")
 _SIBLING = re.compile(r"(?:^|[\s\"'=])(?:-e\s+|file:(?://)?)?(\.\.[/\\][^\s\"']*py-ci-shared)\b")
 _PIP_LINE = re.compile(r"\b(pip|uv)\b.*\binstall\b")
-_PRECOMMIT_REPO = re.compile(r"^\s*-?\s*repo:\s*['\"]?\S*/py-ci-shared(?:\.git)?['\"]?\s*$")
-_REV = re.compile(r"^\s*rev:\s*['\"]?([^\s'\"#]+)")
+_PRECOMMIT_REPO = re.compile(r"^\s*-?\s*repo:\s*['\"]?\S*/py-ci-shared(?:\.git)?['\"]?\s*(?:\s#.*)?$")
 
 
 @dataclass(frozen=True)
@@ -217,13 +216,7 @@ def _precommit_pins(path: Path, root: Path) -> list[Pin]:
     pins = []
     for idx, ln in enumerate(lines):
         if _PRECOMMIT_REPO.match(ln):
-            ref = None
-            for nxt in lines[idx + 1 : idx + 6]:
-                m = _REV.match(nxt)
-                if m:
-                    ref = m.group(1)
-                    break
-            pins.append(_pin(rel, idx + 1, "pre-commit", "pre-commit", ref))
+            pins.append(_pin(rel, idx + 1, "pre-commit", "pre-commit", value_beside(lines, idx, "rev")))
     return pins + [p for p in _yaml_install_pins(path, root, "pre-commit")]
 
 
@@ -265,16 +258,7 @@ def _workflow_pins(path: Path, root: Path) -> list[Pin]:
             pins.append(_pin(rel, i, "workflow", "ref-input", m.group(1)))
             continue
         if _CHECKOUT_REPO.search(ln):
-            indent = len(ln) - len(ln.lstrip())
-            ref = None
-            for nxt in raw[i : i + 6]:
-                if nxt.strip() and len(nxt) - len(nxt.lstrip()) < indent:
-                    break
-                r = _REF_KEY.match(nxt)
-                if r:
-                    ref = r.group(1)
-                    break
-            pins.append(_pin(rel, i, "workflow", "checkout", ref))
+            pins.append(_pin(rel, i, "workflow", "checkout", value_beside(raw, i - 1, "ref")))
     return pins + _yaml_install_pins(path, root, "workflow")
 
 

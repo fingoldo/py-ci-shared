@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from py_ci_shared._shell_blocks import TOP_LEVEL, logical_lines, parse_shell, workflow_run_scripts
+import pytest
+
+from py_ci_shared._shell_blocks import TOP_LEVEL, logical_lines, parse_shell, value_beside, workflow_run_scripts
 
 
 def _blocks(script: str) -> "dict[str, int]":
@@ -84,3 +86,27 @@ def test_a_quote_closed_on_a_later_line_is_joined_and_an_escaped_quote_is_not_a_
     assert list(logical_lines(['echo "a', 'b"', "x"])) == [(0, 'echo "a' + chr(10) + 'b"'), (2, "x")]
     # an escaped quote inside double quotes does not close them, so the next line still joins
     assert list(logical_lines(['echo "a ' + chr(92) + '"', "next"])) == [(0, 'echo "a ' + chr(92) + '"' + chr(10) + "next")]
+
+
+_OTHER_STEP = "  - uses: a\n    with:\n      ref: other\n"
+
+
+@pytest.mark.parametrize(
+    ("text", "value"),
+    [
+        ("  - with:\n      repository: o/r\n      ref: v1\n", "v1"),
+        ("  - with:\n      ref: 'v1'  # why\n      # a comment\n\n      repository: o/r\n", "v1"),
+        ("  - repository: o/r\n    ref: v1\n", "v1"),
+        ("  - ref: v1\n    repository: o/r\n", "v1"),
+        (_OTHER_STEP + "  - with:\n      repository: o/r\n", None),
+        ("  - with:\n      repository: o/r\n" + _OTHER_STEP, None),
+        ("  - with:\n      repository: o/r\n    ref: v1\n", None),
+        ("  - with:\n      repository: o/r\n      ref:\n", None),
+        ("  - with:\n      repository: o/r\n      ref: ${{ inputs.ref }}\n", "${{ inputs.ref }}"),
+        ('  - with:\n      repository: o/r\n      ref: "${{ inputs.ref }}"\n', "${{ inputs.ref }}"),
+    ],
+)
+def test_a_value_beside_a_key_comes_from_the_same_mapping(text: str, value: "str | None") -> None:
+    lines = text.splitlines()
+    index = next(i for i, line in enumerate(lines) if "repository:" in line)
+    assert value_beside(lines, index, "ref") == value

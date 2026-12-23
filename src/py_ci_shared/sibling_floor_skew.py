@@ -51,6 +51,7 @@ from typing import Any, Callable, Optional, Union
 from ._core.outcome import unevaluated_skip
 from ._core import Baseline, CoreError, EmptyScanError, Finding, SourceError, UnparsedFilesError, read_source
 from ._core.git import GitError, run_git
+from ._shell_blocks import value_beside
 from ._toml_compat import tomllib
 from ._core.shared_helpers import normalize_distribution_name as _norm
 
@@ -97,7 +98,6 @@ _VERSION = re.compile(r"^\s*version\s*=\s*[\"']([^\"']+)[\"']", re.MULTILINE)
 _FLOOR = re.compile(r"(>=|~=|==)\s*([0-9][0-9A-Za-z.+!-]*)")
 _REQ_NAME = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(\[[^\]]*\])?\s*(.*)$", re.DOTALL)
 _REF = r"([^\s'\"#;,)\]]+)"
-_REF_KEY = re.compile(r"^\s*-?\s*ref:\s*['\"]?" + _REF)
 
 
 def _name_pattern(sibling: str) -> str:
@@ -197,19 +197,11 @@ def _line_sites(ln: str, i: int, lines: "list[str]", sibling: str, default_owner
     branch = re.search(r"(?:--branch|-b)[=\s]+['\"]?" + _REF, ln) if clone else None
     if clone and branch:
         found.append((branch.group(1), clone.group(1), "git-clone"))
-    repo = re.search(r"\brepository:\s*['\"]?([\w.-]+)/" + name + r"['\"]?\s*$", ln, re.IGNORECASE)
-    if repo:
-        found += _checkout_ref(lines, i, len(ln) - len(ln.lstrip(" -")), repo.group(1))
+    repo = re.search(r"\brepository:\s*['\"]?([\w.-]+)/" + name + r"['\"]?\s*(?:\s#.*)?$", ln, re.IGNORECASE)
+    ref = value_beside(lines, i - 1, "ref") if repo else None
+    if repo and ref:
+        found.append((ref, repo.group(1), "actions-checkout"))
     return [f for f in found if "$" not in f[0]]  # ``${{ inputs.ref }}`` is not a fixed ref
-
-
-def _checkout_ref(lines: "list[str]", i: int, indent: int, owner: str) -> "list[tuple[str, str, str]]":
-    """The ``ref:`` key next to an ``actions/checkout`` ``repository:`` line, at about its indent."""
-    for nxt in lines[max(0, i - 6) : i + 6]:
-        r = _REF_KEY.match(nxt)
-        if r and abs((len(nxt) - len(nxt.lstrip(" -"))) - indent) <= 2:
-            return [(r.group(1), owner, "actions-checkout")]
-    return []
 
 
 def _yaml_sites(text: str, rel: str, wanted: Mapping[str, str], owner: str) -> list[InstallSite]:

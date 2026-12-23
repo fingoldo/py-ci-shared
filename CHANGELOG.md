@@ -103,6 +103,7 @@ v1.23.27 was tagged but never published (its Release run failed on lint and type
 - **Behaviour change**: `tracked_env_packages` reports only files that git tracks; it took a virtual environment in `env/` for a package. It knows every folder now that the code audit skips by default, `node_modules`, `htmlcov`, `.idea` and `.vscode` among them. What to do: rename or move the tracked package that it names.
 - `python -m py_ci_shared.code_audit` names a check that crashed and exits with 1. It printed what the other checks had found and exited with 0. Nothing to do.
 - **Behaviour change**: `todo_hygiene` of the code audit and the helpers `scan_todo_markers` and `consumer_corpus` read a repository that lies below a folder called `test` or `tests`, and a folder of that name that they are given. They read nothing there and did not say so. What to do: add a name or a date to the comments that `todo_hygiene` reports now.
+- **Behaviour change**: `sibling_floor_skew` and the adoption matrix read the `ref:` of a checkout step and the `rev:` of a hook repository from the step or entry itself, also when it stands above `repository:` or `repo:` or a comment stands behind that. They took it from the neighbouring step, or called the pin "unpinned". What to do: move the pin that `sibling_floor_skew` names, if it names one now.
 
 ## 1.23.27
 

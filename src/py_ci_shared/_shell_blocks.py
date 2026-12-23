@@ -1,4 +1,4 @@
-"""A small shell block parser and the ``run:`` script extractor of GitHub workflow files.
+"""A small shell block parser, the ``run:`` script extractor of GitHub workflow files, and the reader of a key beside another key in them.
 
 Gates that ask "does this block of a shell script end in ``exit 0``" used to match each line against a regex and stop at the first
 ``fi``/``done``/``}`` they met, which cannot tell which block a line is in and cannot tell a ``run: |`` step from the step after it (audit 41-F12).
@@ -17,14 +17,26 @@ Approximation: this is a lexer for the shapes guard scripts use, not a POSIX she
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Optional
 
 from ._core.shared_helpers import shell_tokens
 from ._core.source import indent_width
 
-__all__ = ["Script", "Statement", "block_body", "git_calls", "parse_shell", "shell_commands", "unquoted", "workflow_run_scripts"]
+__all__ = [
+    "YAML_KEY",
+    "Script",
+    "Statement",
+    "block_body",
+    "git_calls",
+    "parse_shell",
+    "same_mapping",
+    "shell_commands",
+    "unquoted",
+    "value_beside",
+    "workflow_run_scripts",
+]
 
 TOP_LEVEL = 0
 
@@ -415,7 +427,9 @@ def git_calls(words: "list[str]") -> "Iterator[tuple[str, list[str]]]":
 # ---------------------------------------------------------------------------------------------------------------------------------------------
 
 _RUN_KEY = re.compile(r"^(?P<indent>\s*)(?:-\s+)?run:[ \t]*(?P<value>.*?)\s*$")
-_SHELL_KEY = re.compile(r"^\s*(?:-\s+)?shell:[ \t]*(?P<value>[^\s#]+)")
+#: A YAML key, after the dash when it is the first key of a list item, and the value behind it. A ``$`` starts an expression, which is no fixed value.
+YAML_KEY = re.compile(r"^(?P<lead>[ \t]*(?:-[ \t]+)?)(?P<key>[\w-]+):[ \t]*['\"]?(?P<value>[^\s'\"#$]*)")
+_SCALAR = re.compile(r"\$\{\{.*?\}\}|[^\s'\"#]+")
 
 
 def unquoted(value: str) -> str:
@@ -438,24 +452,34 @@ def block_body(lines: "list[str]", key_line: int, key_col: int) -> "tuple[int, l
     return key_line + 1, [x[cut:] if x.strip() else "" for x in body]
 
 
-def _step_shell(lines: "list[str]", key_line: int, key_col: int) -> str:
-    """The ``shell:`` value among the keys of the step that holds the ``run:`` at *key_line* (``bash`` when there is none)."""
-    for backward, step in ((True, range(key_line - 1, -1, -1)), (False, range(key_line + 1, len(lines)))):
-        for j in step:
-            if not lines[j].strip():
+def same_mapping(lines: Sequence[str], index: int) -> Iterator[tuple[int, re.Match[str]]]:
+    """``(line index, key match)`` of the other keys in the YAML mapping whose key is on line *index*, nearest first in each direction."""
+    here = YAML_KEY.match(lines[index])
+    if here is None:
+        return
+    column = len(here.group("lead"))
+    for step in (1, -1):
+        at = index
+        first_of_item = "-" in here.group("lead")
+        while not (step < 0 and first_of_item) and 0 <= at + step < len(lines):
+            at += step
+            text = lines[at].strip()
+            if not text or text.startswith("#"):
                 continue
-            width = indent_width(lines[j])
-            dash = lines[j].lstrip().startswith("- ")
-            if dash and not backward:
-                break  # the next step starts here
-            if width < key_col and not (dash and width + 2 == key_col):
+            found = YAML_KEY.match(lines[at])
+            outside = len(lines[at]) - len(lines[at].lstrip(" \t")) < column
+            first_of_item = found is not None and "-" in found.group("lead") and len(found.group("lead")) == column
+            if outside and not (step < 0 and first_of_item):
                 break
-            m = _SHELL_KEY.match(lines[j]) if width == key_col or dash else None
-            if m:
-                return m.group("value").strip("'\"")
-            if dash:
-                break
-    return "bash"
+            if found is not None and len(found.group("lead")) == column:
+                yield at, found
+
+
+def value_beside(lines: Sequence[str], index: int, key: str) -> Optional[str]:
+    """The value of *key* in the YAML mapping whose key is on line *index* (0-based), such as the ``ref:`` of a ``repository:``; None without one.
+    An expression (``${{ inputs.ref }}``) comes back as it is written."""
+    values = (_SCALAR.match(lines[at], found.start("value")) for at, found in same_mapping(lines, index) if found["key"] == key)
+    return next((value.group() for value in values if value), None)
 
 
 def workflow_run_scripts(text: str) -> "list[Script]":
@@ -473,7 +497,7 @@ def workflow_run_scripts(text: str) -> "list[Script]":
             continue
         col = len(lines[i]) - len(lines[i].lstrip()) + (2 if lines[i].lstrip().startswith("- ") else 0)
         value = m.group("value")
-        shell = _step_shell(lines, i, col)
+        shell = value_beside(lines, i, "shell") or "bash"
         if value[:1] in ("|", ">"):
             first, body = block_body(lines, i, col)
             scripts.append(Script(first, body, shell))

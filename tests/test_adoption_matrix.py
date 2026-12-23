@@ -169,6 +169,35 @@ def test_workflow_uses_inputs_installs_clones_and_checkout(tmp_path):
     ]
 
 
+@pytest.mark.parametrize(
+    ("inputs", "ref", "kind"),
+    [
+        (["ref: v1.23.9", "repository: fingoldo/py-ci-shared"], "v1.23.9", "release"),
+        (["repository: fingoldo/py-ci-shared  # shared gates", "path: gates", "ref: v1.23.9"], "v1.23.9", "release"),
+        (["repository: fingoldo/py-ci-shared"], None, "unpinned"),
+        (["repository: fingoldo/py-ci-shared", "ref: ${{ env.GATES }}"], "${{ env.GATES }}", "branch"),
+    ],
+)
+def test_the_ref_of_a_checkout_is_read_from_its_own_step(tmp_path, inputs, ref, kind):
+    step = "      - uses: actions/checkout@v4\n        with:\n"
+    own = "".join(f"          {line}\n" for line in inputs)
+    root = _repo(tmp_path, {".github/workflows/ci.yml": f"jobs:\n  t:\n    steps:\n{step}          ref: v0.1.0\n{step}{own}{step}          ref: v0.2.0\n"})
+    assert [(p.target, p.ref, p.kind) for p in find_pins(root)] == [("checkout", ref, kind)]
+
+
+@pytest.mark.parametrize(
+    ("entry", "ref", "kind"),
+    [
+        ("  - rev: v1.23.9\n    repo: https://github.com/fingoldo/py-ci-shared  # shared hooks\n", "v1.23.9", "release"),
+        ("  - repo: https://github.com/fingoldo/py-ci-shared\n", None, "unpinned"),
+    ],
+)
+def test_the_rev_of_a_hook_repository_is_its_own(tmp_path, entry, ref, kind):
+    hooks = "    hooks:\n      - id: x\n"
+    root = _repo(tmp_path, {".pre-commit-config.yaml": f"repos:\n{entry}{hooks}  - repo: https://github.com/o/hooks\n    rev: v5.0.0\n{hooks}"})
+    assert [(p.target, p.ref, p.kind) for p in find_pins(root)] == [("pre-commit", ref, kind)]
+
+
 def test_pins_agree_only_when_one_commit(tmp_path):
     same = _repo(
         tmp_path,

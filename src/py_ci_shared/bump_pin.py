@@ -32,6 +32,7 @@ from typing import Optional
 from ._adoption_pins import LOCK_FILES, PRECOMMIT_FILES, PYPROJECT_FILES, REQUIREMENTS_FILES, WORKFLOW_FILES, Pin, classify_ref, find_pins
 from ._core.corpus import iter_files_pruned
 from ._core.rewrite import FileChangedError, rewrite_file
+from ._shell_blocks import YAML_KEY, same_mapping
 
 __all__ = ["main", "rewrite"]
 
@@ -47,8 +48,6 @@ _INPUT = re.compile(r"(py-ci-shared-ref:[ \t]*['\"]?)(?P<ref>[^\s\"'#$]+)")
 #: ``git clone --branch REF ... fingoldo/py-ci-shared``. git takes a branch or a tag there, never a commit.
 _CLONE = re.compile(r"\bgit\s+clone\b.*fingoldo/py-ci-shared\b")
 _CLONE_REF = re.compile(r"((?:--branch|-b)[=\s]+['\"]?)[^\s'\"$]+")
-#: A YAML key, after the dash when it is the first key of a list item, and the value behind it.
-_KEY = re.compile(r"^(?P<lead>[ \t]*(?:-[ \t]+)?)(?P<key>[\w-]+):[ \t]*['\"]?(?P<value>[^\s'\"#$]*)")
 _OUR_REPOSITORY = re.compile(r"(?:^|[/:])fingoldo/py-ci-shared(?:\.git)?/?$")
 #: The key that says "this mapping is about py-ci-shared", and the key of the same mapping that holds the ref.
 _REF_KEY_OF = {"repo": "rev", "repository": "ref"}
@@ -70,29 +69,6 @@ def _rewrite_line(line: str, ref: str) -> str:
     if classify_ref(ref) != "sha" and _CLONE.search(line):
         line = _CLONE_REF.sub(lambda m: m.group(1) + ref, line, count=1)
     return line
-
-
-def _same_mapping(lines: Sequence[str], index: int) -> Iterator[tuple[int, re.Match[str]]]:
-    """``(line index, key match)`` of the other keys in the YAML mapping whose key is on line *index*, nearest first in each direction."""
-    here = _KEY.match(lines[index])
-    if here is None:
-        return
-    column = len(here.group("lead"))
-    for step in (1, -1):
-        at = index
-        first_of_item = "-" in here.group("lead")
-        while not (step < 0 and first_of_item) and 0 <= at + step < len(lines):
-            at += step
-            text = lines[at].strip()
-            if not text or text.startswith("#"):
-                continue
-            found = _KEY.match(lines[at])
-            outside = len(lines[at]) - len(lines[at].lstrip(" \t")) < column
-            first_of_item = found is not None and "-" in found.group("lead") and len(found.group("lead")) == column
-            if outside and not (step < 0 and first_of_item):
-                break
-            if found is not None and len(found.group("lead")) == column:
-                yield at, found
 
 
 def _same_table(lines: Sequence[str], index: int) -> Iterator[int]:
@@ -121,9 +97,9 @@ def rewrite(text: str, ref: str, label: Optional[str] = None) -> str:
     old = text.splitlines(keepends=True)
     new = [_rewrite_line(line, ref) for line in old]
     for index, line in enumerate(old):
-        found = _KEY.match(line)
+        found = YAML_KEY.match(line)
         if found is not None and found["key"] in _REF_KEY_OF and _OUR_REPOSITORY.search(found["value"]):
-            for at, other in _same_mapping(old, index):
+            for at, other in same_mapping(old, index):
                 if other["key"] == _REF_KEY_OF[found["key"]] and other["value"]:
                     new[at] = old[at][: other.start("value")] + ref + old[at][other.end("value") :]
         elif _SOURCE_GIT.search(line):

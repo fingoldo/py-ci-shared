@@ -84,6 +84,22 @@ def test_actions_checkout_with_repository_and_ref(tmp_path):
     assert [(s.ref, s.shape, s.line) for s in sfs.find_install_sites(root)] == [("v1.0.0", "actions-checkout", 6)]
 
 
+@pytest.mark.parametrize(
+    ("inputs", "sites"),
+    [
+        ("          repository: fingoldo/pyutilz\n          ref: v9.9.9\n", [("v9.9.9", 10)]),
+        ("          ref: v9.9.9\n          repository: fingoldo/pyutilz  # our own\n", [("v9.9.9", 11)]),
+        ("          repository: fingoldo/pyutilz\n", []),  # the default branch
+        ("          repository: fingoldo/pyutilz\n          ref: ${{ inputs.ref }}\n", []),
+    ],
+)
+def test_the_ref_of_a_checkout_is_the_one_of_its_own_step(tmp_path, inputs, sites):
+    step = "      - uses: actions/checkout@v4\n        with:\n"
+    wf = f"jobs:\n  t:\n    steps:\n{step}          ref: v0.1.0\n{step}          path: x\n{inputs}{step}          ref: v0.2.0\n"
+    root = _corpus(tmp_path, {"pyproject.toml": _pyproject(), ".github/workflows/ci.yml": wf})
+    assert [(s.ref, s.line) for s in sfs.find_install_sites(root)] == sites
+
+
 def test_uv_sources_and_a_direct_reference_are_install_sites(tmp_path):
     text = (
         '[project]\nname = "x"\nversion = "0"\ndependencies = ["pyutilz>=1.1", "py-ci-shared @ git+https://github.com/fingoldo/py-ci-shared.git@v1.17.0"]\n'
