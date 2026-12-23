@@ -80,6 +80,8 @@ INTERNAL_MODULES: dict[str, str] = {
     "_adoption_waivers": "private part of adoption_matrix: dated lag waivers read from configs/pin_waivers.toml",
     "_adoption_pins": "private part of adoption_matrix: the pin vocabulary (Pin, classify_ref) and per-file pin readers, split out for the 1000-LOC budget",
     "_ci_install_parts": "private part of ci_install_covers_conftest: markers, install arguments, conftest imports",
+    "_patch_calls": "reads which name a patch or monkeypatch call replaces, for effect_assertion_parity and unresolved_module_attributes",
+    "_effect_inspections": "private part of effect_assertion_parity: which effects a test file inspects on a mock, and whether it runs on a real database",
     "_dart_source": "source-text helpers of dart_scanners: comment stripping, string masking, bracket matching, finding keys",
     "_phantom_vocabulary": "private part of phantom_code_references: the stdlib, SQL and repo-local-prefix vocabulary a backticked name may come from",
     "_pytest_workers": "private part of pytest_plugin: the worker count a run with no -n gets from free RAM, and its environment overrides",

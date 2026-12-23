@@ -15,19 +15,24 @@ WHAT THIS CHECKS, AND WHAT IT CANNOT
 ------------------------------------
 For every module that performs an effect (a call to ``commit``, ``rollback``, ``execute`` -- the set is
 the caller's), at least one of the TESTS THAT IMPORT that module must inspect that effect on a mock:
-``.commit.assert_called_once()``, ``.execute.call_args``, ``.rollback.called`` and so on.
+``.commit.assert_called_once()``, ``.execute.call_args``, ``.rollback.called`` and so on. A module that
+no test imports is reported too. An assertion that also holds when the call never came
+(``assert_not_called()``, ``not commit.called``, ``call_count == 0``) inspects nothing: it passes with the
+effect deleted. A test that runs the module on a real database needs no mock.
 
 It is a proxy, and a cheap one -- an AST walk over both sides, no execution. Mutation testing is what
 actually measures whether a test would notice; this answers the far narrower question "does anything
 even look?", in seconds rather than hours, which is what makes it usable in a hook.
 
-Two limits, stated rather than papered over:
+Three limits, stated rather than papered over:
 
 * **A pass is not proof.** A test can assert ``execute.called`` and check nothing about the SQL it was
   given. That satisfies this check and would still miss a mutated query.
 * **A failure is not always a defect.** A module may be exercised end-to-end against a real database
   in an integration test that never touches a mock. Such modules belong in the baseline with a note
   saying so, which is why the ratchet takes descriptions rather than a bare set of names.
+* **A double written by hand is not known.** A class of the test with a ``commit`` of its own, which counts
+  its calls (``assert conn.commits == 1``), is no mock. Such a module belongs in the baseline as well.
 
 The point is the direction: the list can only shrink, and every entry in it names a real effect that
 no test currently inspects.
@@ -39,13 +44,16 @@ from ._core.outcome import entries_word
 import ast
 import logging
 import re
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from ._core import DEFAULT_EXCLUDE, ImportAliases, SourceError, iter_files, nodes_of, parse_file, read_source, relative_posix, resolve_relative
-from ._core.node_index import import_statements, walk as _fast_walk
+from ._core.node_index import child_nodes, import_statements
 from ._core.scan import _collection_paused
+from ._core.shared_helpers import final_name, is_test_path, text_of, value_behind
+from ._core.sql_text import sql_text
+from ._effect_inspections import BEFORE_ANY_CALL, DRIVERS, Helpers, SuiteFile, opens_a_database
 
 logger = logging.getLogger(__name__)
 
@@ -60,72 +68,41 @@ __all__ = [
 #: call whose entire purpose is what it does elsewhere, so a return-value assertion cannot see it.
 DEFAULT_EFFECTS: tuple[str, ...] = ("commit", "rollback", "execute", "executemany", "execute_values")
 
-#: How a test says it looked at a mock's call. ``called``/``call_count``/``call_args`` are reads;
-#: ``assert_*`` are the assertion helpers ``unittest.mock`` provides.
-#: await_* are the AsyncMock equivalents, and the list held only await_args -- so a test
-#: reading session.execute.await_args_list or .await_count read as inspecting nothing.
-#: Found on glossum, whose sessions are all async: eight assertions on the awaited calls, and
-#: the module still reported.
-_INSPECTIONS = (
-    "called",
-    "call_count",
-    "call_args",
-    "call_args_list",
-    "mock_calls",
-    "await_args",
-    "await_args_list",
-    "await_count",
-)
-
-
 #: Import roots that are definitely NOT this project, so an attribute call through them is a real
 #: driver effect rather than a call into a sibling module. Deliberately a small allow-list of the
 #: database libraries this check is about: anything else is treated as possibly-first-party, which
 #: errs toward NOT reporting -- the direction that sends nobody to write a wrong assertion.
-_THIRD_PARTY_ROOTS = frozenset(
-    {
-        "sqlalchemy",
-        "psycopg2",
-        "psycopg",
-        "asyncpg",
-        "sqlite3",
-        "pymysql",
-        "MySQLdb",
-        "duckdb",
-        "databases",
-        "aiomysql",
-        "aiosqlite",
-        "cx_Oracle",
-        "pyodbc",
-    }
-)
+_THIRD_PARTY_ROOTS = DRIVERS | {"sqlalchemy", "databases"}
 
 
 #: Calls whose argument holds a statement execute() runs: ``cur.execute(sql)``, ``session.execute(text(sql))``.
 _STATEMENT_CALLS = frozenset({"execute", "executemany", "execute_values", "execute_batch", "exec_driver_sql"})
 _STATEMENT_KEYWORDS = ("sql", "statement", "query", "operation")
-#: One-argument wrappers that carry a SQL literal through unchanged.
-_SQL_WRAPPERS = frozenset({"text", "SQL", "literal_column"})
+#: What calls a function that it is handed, so that ``asyncio.to_thread(conn.commit)`` is a commit. Any other function may as well take ``row.commit``, the name
+#: of a git commit.
+_RUNNERS = frozenset(
+    {
+        "to_thread",
+        "run_in_executor",
+        "run_sync",
+        "run_in_threadpool",
+        "submit",
+        "partial",
+        "Thread",
+        "Timer",
+        "register",
+        "call_soon",
+        "call_soon_threadsafe",
+        "call_later",
+        "callback",
+        "addCleanup",
+    }
+)
 #: SQLAlchemy statement constructors, read for what they build.
 _READ_CONSTRUCTS = frozenset({"select"})
 _READ_LEADS = frozenset({"SELECT", "SHOW", "VALUES", "TABLE", "DESCRIBE", "DESC"})
 _WRITE_WORD = re.compile(r"\b(INSERT|UPDATE|DELETE|MERGE|UPSERT|TRUNCATE|COPY|CREATE|ALTER|DROP|GRANT|REVOKE)\b")
 _ROW_LOCK = re.compile(r"\bFOR\s+(NO\s+KEY\s+)?(UPDATE|SHARE|KEY\s+SHARE)\b")
-
-
-def _sql_literal(node: ast.AST) -> Optional[str]:
-    """The SQL text of a literal statement argument, or None when it is built at run time (f-string, name, call)."""
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return node.value
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        left, right = _sql_literal(node.left), _sql_literal(node.right)
-        return None if left is None or right is None else left + right
-    if isinstance(node, ast.Call) and len(node.args) == 1 and not node.keywords:
-        func = node.func
-        name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
-        if name in _SQL_WRAPPERS:
-            return _sql_literal(node.args[0])
-    return None
 
 
 def _strip_sql_noise(sql: str) -> str:
@@ -148,39 +125,21 @@ def _sql_is_read(sql: str) -> bool:
     return not _WRITE_WORD.search(_ROW_LOCK.sub(" ", text)) and not re.search(r"\bINTO\b", text)
 
 
-def _statement_is_read(call: ast.Call) -> bool:
-    """True when this execute-like call's statement is a literal (or ``select(...)`` construct) that only reads."""
-    arg: Optional[ast.AST] = call.args[0] if call.args else None
-    if arg is None:
-        arg = next((kw.value for kw in call.keywords if kw.arg in _STATEMENT_KEYWORDS), None)
-    if isinstance(call.func, ast.Name) and len(call.args) >= 2:
-        arg = call.args[1]  # execute_values(cur, sql, rows)
+def _statement_is_read(args: "Sequence[ast.expr]", keywords: "Iterable[ast.keyword]", tree: ast.Module, *, first: int = 0) -> bool:
+    """True when the statement among the arguments of an execute-like call only reads: a literal, one behind a name, or a ``select(...)`` construct.
+
+    *first* is its position. Each piece that only the running program knows becomes a neutral placeholder; one before the first word (``f"{verb} FROM t"``)
+    makes the statement unknowable, so it counts as a write."""
+    given = [keyword.value for keyword in keywords if keyword.arg in _STATEMENT_KEYWORDS]
+    arg = args[first] if len(args) > first else next(iter(given), None)
     if arg is None:
         return False
-    if isinstance(arg, ast.Call):
-        head = arg.func
-        while isinstance(head, ast.Call):
-            head = head.func
-        while isinstance(head, ast.Attribute) and isinstance(head.value, ast.Call):
-            head = head.value.func
-        name = head.attr if isinstance(head, ast.Attribute) else head.id if isinstance(head, ast.Name) else ""
-        if name in _READ_CONSTRUCTS:
-            return True
-    sql = _sql_literal(arg)
-    if sql is None:
-        sql = _sql_template(arg)
-    return sql is not None and _sql_is_read(sql)
-
-
-def _sql_template(node: ast.AST) -> Optional[str]:
-    """An f-string statement whose literal text fixes the verb: ``f"SELECT ... {clause}"``. Each interpolation becomes a
-    neutral placeholder; one before the first word (``f"{verb} FROM t"``) makes the statement unknowable, so None."""
-    if not isinstance(node, ast.JoinedStr) or not node.values:
-        return None
-    first = node.values[0]
-    if not (isinstance(first, ast.Constant) and isinstance(first.value, str) and _strip_sql_noise(first.value).split()):
-        return None
-    return "".join(v.value if isinstance(v, ast.Constant) and isinstance(v.value, str) else " ? " for v in node.values)
+    head = value_behind(arg, tree)
+    while isinstance(head, ast.Call) or (isinstance(head, ast.Attribute) and isinstance(head.value, ast.Call)):
+        head = head.func if isinstance(head, ast.Call) else head.value  # select(Model).where(...)
+    if final_name(head) in _READ_CONSTRUCTS and isinstance(value_behind(arg, tree), ast.Call):
+        return True
+    return _sql_is_read(sql_text(arg, tree, unknown=" ? "))
 
 
 class _Parser:
@@ -208,8 +167,8 @@ def _tree(path: Path) -> Optional[ast.Module]:
         return None
 
 
-def _binds_a_module(repo_root: Path, module_path: Path, node: ast.ImportFrom, name: str) -> bool:
-    """Whether ``from <node.module> import <name>`` in *module_path* names a MODULE FILE of this repository."""
+def _import_bases(repo_root: Path, module_path: Path, node: ast.ImportFrom) -> "list[Path]":
+    """Where ``<node.module>`` can lie on the disk for an import in *module_path*, without a suffix."""
     parts = node.module.split(".") if node.module else []
     if node.level:
         base = module_path.parent
@@ -220,11 +179,21 @@ def _binds_a_module(repo_root: Path, module_path: Path, node: ast.ImportFrom, na
         roots = [repo_root, repo_root / "src"]
         if parts and parts[0] == repo_root.name:
             roots.append(repo_root.parent)
-    for root in roots:
-        target = root.joinpath(*parts, name)
-        if target.with_suffix(".py").is_file() or (target / "__init__.py").is_file():
-            return True
-    return False
+    return [root.joinpath(*parts) for root in roots]
+
+
+def _binds_a_module(repo_root: Path, module_path: Path, node: ast.ImportFrom, name: str) -> bool:
+    """Whether ``from <node.module> import <name>`` in *module_path* names a MODULE FILE of this repository."""
+    targets = [base / name for base in _import_bases(repo_root, module_path, node)]
+    return any(target.with_suffix(".py").is_file() or (target / "__init__.py").is_file() for target in targets)
+
+
+def _binds_an_own_function(repo_root: Path, module_path: Path, node: ast.ImportFrom, name: str) -> bool:
+    """Whether ``from <node.module> import <name>`` in *module_path* names a function that a module of this repository DEFINES. One that the module got from a
+    driver is the driver's."""
+    files = [file for base in _import_bases(repo_root, module_path, node) for file in (base.with_suffix(".py"), base / "__init__.py") if file.is_file()]
+    trees = [tree for tree in map(_tree, files) if tree is not None]
+    return any(isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name == name for tree in trees for stmt in tree.body)
 
 
 def _local_module_names(tree: ast.AST, path: Path, repo_root: Optional[Path]) -> set[str]:
@@ -260,6 +229,94 @@ class _LazyLocalModules:
         return name in self._names
 
 
+class _Performed:
+    """The effects that the calls of one module have."""
+
+    def __init__(self, tree: ast.Module, path: Path, effects: Collection[str], repo_root: Optional[Path]) -> None:
+        self.tree, self.path, self.effects, self.repo_root = tree, path, frozenset(effects), repo_root
+        self.aliases = ImportAliases.from_tree(tree)
+        self.defined_here = {node.name for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef) if node.name in effects}
+        #: The import statements are resolved against the file system only when an effect call has a bare-name base.
+        self.local_modules = _LazyLocalModules(tree, path, repo_root)
+
+    def of(self, call: ast.Call) -> "Iterator[str]":
+        """The effect of *call* itself, and those of the methods that it hands to something that will call them."""
+        func = value_behind(call.func, self.tree)  # done = conn.commit; done()
+        if self._method(func):
+            effect = self._of_method(func, call.args, call.keywords)
+        else:
+            effect = self._of_function(func if isinstance(func, ast.Name) else call.func, call)
+        handed = []
+        runner = self.aliases.called(call) or ""
+        if runner in _RUNNERS or "retry" in runner.lower():
+            handed = [self._of_method(arg, call.args[position:], call.keywords) for position, arg in enumerate(call.args, 1)]
+            handed += [self._of_method(keyword.value, (), call.keywords) for keyword in call.keywords]
+        yield from filter(None, [effect, *handed])
+
+    def _method(self, func: ast.expr) -> "Optional[tuple[ast.expr, str]]":
+        """``(conn, "commit")`` for ``conn.commit`` and for ``getattr(conn, "commit")``."""
+        if isinstance(func, ast.Attribute):
+            return func.value, func.attr
+        if isinstance(func, ast.Call) and self.aliases.called(func) == "getattr" and len(func.args) > 1:
+            return func.args[0], text_of(func.args[1], self.tree) or ""
+        return None
+
+    def _of_method(self, func: ast.expr, args: "Sequence[ast.expr]", keywords: "Sequence[ast.keyword]") -> Optional[str]:
+        base, name = self._method(func) or (func, "")
+        if name not in self.effects or self._is_own(base, name):
+            return None
+        return None if name in _STATEMENT_CALLS and _statement_is_read(args, keywords, self.tree) else name
+
+    def _of_function(self, func: ast.expr, call: ast.Call) -> Optional[str]:
+        """The effect of a bare call, ``execute_values(cur, sql, rows)``, unless this repository defines the function."""
+        name = self.aliases.called(func) if isinstance(func, ast.Name) else None
+        if name not in self.effects or func.id in self.defined_here or self._imports_own(func.id):  # type: ignore[attr-defined]  # a name: it has an effect's
+            return None
+        return None if name in _STATEMENT_CALLS and _statement_is_read(call.args, call.keywords, self.tree, first=1 if len(call.args) > 1 else 0) else name
+
+    def _imports_own(self, local: str) -> bool:
+        if self.repo_root is None or not self.aliases.is_imported(local):
+            return False
+        statements = [node for node in import_statements(self.tree) if isinstance(node, ast.ImportFrom)]
+        found = [(node, alias.name) for node in statements for alias in node.names if (alias.asname or alias.name) == local]
+        return any(_binds_an_own_function(self.repo_root, self.path, node, name) for node, name in found)
+
+    def _is_own(self, base: ast.expr, name: str) -> bool:
+        """Whether ``base.name`` is no driver's: *base* is a module of this repository, or an object of a class of this file that defines the method itself."""
+        if isinstance(base, ast.Name) and base.id in ("self", "cls"):
+            return any(base in _own_code(cls) for cls in self._classes_with(name))
+        if isinstance(base, ast.Call) and self.aliases.called(base) == "super":  # super().commit() is the driver's, unless the base class stands in this file
+            names = {cls.name for cls in self._classes_with(name)}
+            return any(base in _own_code(cls) and any(final_name(parent) in names for parent in cls.bases) for cls in nodes_of(self.tree, ast.ClassDef))
+        made_by = value_behind(base, self.tree)
+        if isinstance(made_by, ast.Call) and isinstance(made_by.func, ast.Name) and any(cls.name == made_by.func.id for cls in self._classes_with(name)):
+            return True
+        return isinstance(base, ast.Name) and base.id in self.local_modules
+
+    def _classes_with(self, name: str) -> "list[ast.ClassDef]":
+        """The classes of this file that define the method *name* or inherit it from another class of this file."""
+        if name not in self.defined_here:
+            return []
+        classes = nodes_of(self.tree, ast.ClassDef)
+        found = [cls for cls in classes if any(isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name == name for stmt in cls.body)]
+        while True:
+            names = {cls.name for cls in found}
+            more = [cls for cls in classes if cls not in found and any(final_name(base) in names for base in cls.bases)]
+            if not more:
+                return found
+            found += more
+
+
+def _own_code(cls: ast.ClassDef) -> "Iterator[ast.AST]":
+    """The nodes of *cls* that belong to it and not to a class written inside it."""
+    stack: "list[ast.AST]" = list(cls.body)
+    while stack:
+        node = stack.pop()
+        yield node
+        if not isinstance(node, ast.ClassDef):
+            stack.extend(child_nodes(node))
+
+
 def _performs(path: Path, effects: Sequence[str], *, repo_root: Optional[Path] = None, tree: Optional[ast.Module] = None) -> set[str]:
     """Effects this module performs, as method calls: ``conn.commit()``, ``cur.execute(sql)``.
 
@@ -269,201 +326,26 @@ def _performs(path: Path, effects: Sequence[str], *, repo_root: Optional[Path] =
     sends the reader to write an assertion about a driver that is not there, which is the same
     "fix that does not apply" failure this module already avoids for ``hash()`` and dict keys.
 
-    So a name the file defines itself is not an effect, and neither is an attribute call whose base
-    is a first-party module the file imports (see :func:`_local_module_names`). Everything else is unchanged:
+    So a name the file defines itself is not an effect (also ``self.execute(...)`` in a class that defines the method, and
+    ``Client().execute(...)`` for a class of the file), and neither is a function that another module of the repository
+    defines, nor an attribute call whose base is a first-party module the file imports (see :func:`_local_module_names`). Everything else is unchanged:
     ``cur.execute(...)`` on a parameter or an attribute is still an effect, and so is a bare ``execute_values(...)``
-    imported from psycopg2, and so is ``conn.commit()`` on an object imported from a first-party module.
+    imported from psycopg2 under any name, and so is ``conn.commit()`` on an object imported from a first-party module. A method that is handed to
+    something that calls it (``asyncio.to_thread(conn.commit)``) is an effect as well.
 
     A read is not an effect: an execute-like call whose statement is a SQL literal that only reads (``SELECT``,
     ``WITH ... SELECT``, ``SHOW``) or a ``select(...)`` construct is skipped. A statement built at run time (an
-    f-string, a variable) cannot be read, so it still counts.
+    f-string that starts with a variable, a parameter) cannot be read, so it still counts.
     """
     if tree is None:
         tree = _tree(path)
         if tree is None:
             return set()
-
-    defined_here = {node.name for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef) if node.name in effects}
-    local_modules = _LazyLocalModules(tree, path, repo_root)  # the import statements are resolved against the file system only when an effect call has a bare-name base
-
-    found: set[str] = set()
-    for node in nodes_of(tree, ast.Call):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in effects:
-            base = node.func.value
-            if isinstance(base, ast.Name) and base.id in local_modules:
-                continue
-            if node.func.attr in _STATEMENT_CALLS and _statement_is_read(node):
-                continue
-            found.add(node.func.attr)
-        # A bare call, `execute_values(cur, sql, rows)`, is an effect too -- unless this module is
-        # the one that defines it.
-        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in effects:
-            if node.func.id in defined_here:
-                continue
-            if node.func.id in _STATEMENT_CALLS and _statement_is_read(node):
-                continue
-            found.add(node.func.id)
-    return found
+    performed = _Performed(tree, path, effects, repo_root)
+    return {effect for node in nodes_of(tree, ast.Call) for effect in performed.of(node)}
 
 
-def _patch_kind(func: ast.AST) -> Optional[str]:
-    """``"patch"`` / ``"object"`` for ``patch(...)`` / ``patch.object(...)`` (any receiver: ``mock.patch``), ``"other"``
-    for ``patch.dict``/``patch.multiple`` (which inject no positional mock), else None."""
-    if isinstance(func, ast.Name) and func.id == "patch":
-        return "patch"
-    if isinstance(func, ast.Attribute):
-        if func.attr == "patch":
-            return "patch"
-        receiver = func.value
-        on_patch = (isinstance(receiver, ast.Name) and receiver.id == "patch") or (isinstance(receiver, ast.Attribute) and receiver.attr == "patch")
-        if on_patch:
-            return "object" if func.attr == "object" else "other"
-    return None
-
-
-def _patch_target(call: ast.Call, effects: Sequence[str]) -> str | None:
-    """The effect a ``patch(...)`` call replaces, if it replaces one.
-
-    ``patch("mod.execute_values")`` names it in the dotted string; ``patch.object(mod, "commit")``
-    names it in the second argument. Anything else -- a patch of something that is not an effect, or
-    one built from a variable -- answers None.
-    """
-    kind = _patch_kind(call.func)
-    if kind not in ("patch", "object"):
-        return None
-    index = 1 if kind == "object" else 0
-    if len(call.args) <= index:
-        return None
-    arg = call.args[index]
-    if not (isinstance(arg, ast.Constant) and isinstance(arg.value, str)):
-        return None
-    name = arg.value.rsplit(".", 1)[-1]
-    return name if name in effects else None
-
-
-def _injects_a_mock(call: ast.Call) -> bool:
-    """Whether a ``@patch``/``@patch.object`` decorator passes a mock to the test: not when ``new`` is given."""
-    kind = _patch_kind(call.func)
-    if kind not in ("patch", "object"):
-        return False
-    if any(k.arg == "new" for k in call.keywords):
-        return False
-    return len(call.args) < (3 if kind == "object" else 2)
-
-
-def _patch_aliases(tree: ast.AST, effects: Sequence[str]) -> dict[str, str]:
-    """``{local name: effect}`` for mocks a test binds under a name of its own.
-
-    ``with patch("mod.execute_values") as mock_ev:`` is the ordinary idiom and it defeats a
-    name-based match completely: the assertion below it reads ``mock_ev.assert_called_once()``, which
-    says nothing about which effect it is. Without this the check reported an effect as uninspected
-    while a well-written test three lines away asserted the cursor, the SQL and the rows.
-
-    Decorator form (``@patch("mod.commit")``) binds the mock to a PARAMETER instead. ``unittest.mock`` injects the
-    BOTTOM decorator's mock first, into the leading parameters (after ``self``/``cls``), and every injecting patch takes
-    one -- including patches of things that are not effects, and not ``new=`` patches, which inject nothing. Mapping
-    them onto the trailing parameters credited a fixture such as ``tmp_path`` with the mock.
-    """
-    aliases: dict[str, str] = {}
-    for node in _fast_walk(tree):
-        if isinstance(node, ast.withitem):
-            if isinstance(node.context_expr, ast.Call) and isinstance(node.optional_vars, ast.Name):
-                effect = _patch_target(node.context_expr, effects)
-                if effect:
-                    aliases[node.optional_vars.id] = effect
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            injecting = [d for d in reversed(node.decorator_list) if isinstance(d, ast.Call) and _injects_a_mock(d)]
-            if not injecting:
-                continue
-            params = [a.arg for a in (*node.args.posonlyargs, *node.args.args) if a.arg not in {"self", "cls"}]
-            for param, decorator in zip(params, injecting):
-                effect = _patch_target(decorator, effects)
-                if effect:
-                    aliases.setdefault(param, effect)
-    return aliases
-
-
-#: Drivers whose ``connect`` a test only calls when it means to talk to a REAL database.
-_REAL_DB_MODULES = frozenset({"sqlite3", "psycopg2", "duckdb", "pymysql", "MySQLdb"})
-
-
-def _is_real_connect(node: ast.AST) -> bool:
-    if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "connect"):
-        return False
-    root = node.func.value
-    # `sqlite3.connect`, and `psycopg2.extras.connect`-style chains / `from x import y; y.db.connect()`.
-    return (isinstance(root, ast.Name) and root.id in _REAL_DB_MODULES) or (isinstance(root, ast.Attribute) and root.attr in _REAL_DB_MODULES)
-
-
-#: How a fixture says it is building a real database handle, beyond a driver's own ``connect``.
-_REAL_DB_FACTORIES = frozenset({"create_engine", "create_async_engine"})
-
-
-def _is_fixture(node: "ast.FunctionDef | ast.AsyncFunctionDef") -> bool:
-    for decorator in node.decorator_list:
-        target = decorator.func if isinstance(decorator, ast.Call) else decorator
-        name = target.attr if isinstance(target, ast.Attribute) else getattr(target, "id", "")
-        if name == "fixture":
-            return True
-    return False
-
-
-def _fixtures_backed_by_a_real_database_in(tree: ast.AST) -> set[str]:
-    direct: set[str] = set()
-    functions = [n for n in _fast_walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and _is_fixture(n)]
-    for node in functions:
-        for call in _fast_walk(node):
-            if not isinstance(call, ast.Call):
-                continue
-            func = call.func
-            name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
-            if name in _REAL_DB_FACTORIES or (
-                name == "connect" and isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id in _REAL_DB_MODULES
-            ):
-                direct.add(node.name)
-                break
-
-    backed = set(direct)
-    for node in functions:
-        params = {a.arg for a in node.args.args} | {a.arg for a in node.args.kwonlyargs}
-        if params & direct:
-            backed.add(node.name)
-    return backed
-
-
-def _test_functions(tree: ast.AST) -> list["ast.FunctionDef | ast.AsyncFunctionDef"]:
-    return [n for n in _fast_walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("test")]
-
-
-def _calls_into(node: ast.AST, aliases: ImportAliases, module_names: Collection[str]) -> bool:
-    """Whether *node* calls something that resolves into one of *module_names* (``store.save(...)``, ``save(...)`` after
-    ``from pkg.store import save``)."""
-    for call in _fast_walk(node):
-        if isinstance(call, ast.Call):
-            target = aliases.qualified_name(call)
-            if target and any(target == m or target.startswith(m + ".") for m in module_names):
-                return True
-    return False
-
-
-def _real_database_tests(tree: ast.Module, db_fixtures: frozenset[str], module_names: Collection[str]) -> bool:
-    """True when ONE test function both runs against a real database (its own driver ``connect``, or a real-database
-    fixture from conftest or this file) and calls into the module under test.
-
-    A file-wide answer credited every module the file imports whenever any fixture in it opened SQLite, including a
-    module whose test only reads a constant.
-    """
-    fixtures = frozenset(db_fixtures) | frozenset(_fixtures_backed_by_a_real_database_in(tree))
-    aliases = ImportAliases.from_tree(tree)
-    for fn in _test_functions(tree):
-        params = {a.arg for a in fn.args.args} | {a.arg for a in fn.args.kwonlyargs}
-        runs_real = bool(params & fixtures) or any(_is_real_connect(n) for n in _fast_walk(fn))
-        if runs_real and _calls_into(fn, aliases, module_names):
-            return True
-    return False
-
-
-def _owns_its_connection(path: Path, tree: Optional[ast.Module] = None) -> bool:
+def _owns_its_connection(tree: ast.Module) -> bool:
     """True when the MODULE opens its own database rather than being handed one.
 
     This is a structural fact about the code, and it decides what evidence is even possible. A
@@ -477,73 +359,33 @@ def _owns_its_connection(path: Path, tree: Optional[ast.Module] = None) -> bool:
     better evidence and is invisible here. Measured on autopsia: `loinc_ru` installs into a temp
     SQLite and asserts through `display_ru()`, the production read path, and was still reported.
 
-    The escape hatch stays honest: a test that PATCHES the driver's connect is mocking after all, and
-    `_exercises_against_a_real_database` is not what credits it -- `_patches_a_real_driver` below
-    takes that case back out.
+    The escape hatch stays honest: a test that REPLACES the driver, or the driver's connect, is mocking after all
+    (`SuiteFile.replaces_the_driver`), and does not credit the module.
     """
-    if tree is None:
-        tree = _tree(path)
-        if tree is None:
-            return False
-    for node in _fast_walk(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "connect":
-            root = node.func.value
-            if isinstance(root, ast.Name) and root.id in _REAL_DB_MODULES:
-                return True
-    return False
+    aliases = ImportAliases.from_tree(tree)
+    return any(opens_a_database(call, aliases) for call in nodes_of(tree, ast.Call))
 
 
-def _patches_a_real_driver(tree: ast.AST) -> bool:
-    """True when a test replaces a database driver's ``connect`` -- i.e. it IS mocking the database.
-
-    `patch("sqlite3.connect")` is a call to `patch` whose argument names the driver, so it is
-    distinguishable from calling `connect` itself. Without this, a self-connecting module would be
-    excused by the very tests that mock it away.
-    """
-    for node in _fast_walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        for arg in node.args:
-            if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-                head = arg.value.split(".")[0]
-                if head in _REAL_DB_MODULES and arg.value.endswith(".connect"):
-                    return True
-        func = node.func
-        if isinstance(func, ast.Attribute) and func.attr == "object" and len(node.args) >= 2:
-            target, attribute = node.args[0], node.args[1]
-            if isinstance(target, ast.Name) and target.id in _REAL_DB_MODULES and isinstance(attribute, ast.Constant) and attribute.value == "connect":
-                return True
-    return False
-
-
-def _inspected_effects(func: ast.AST, effects: Sequence[str]) -> set[str]:
-    """Effect names whose mock *func*'s own body reads an inspection attribute off."""
-    inspected: set[str] = set()
-    for inner in _fast_walk(func):
-        if not isinstance(inner, ast.Attribute):
-            continue
-        if not (inner.attr.startswith("assert_") or inner.attr in _INSPECTIONS):
-            continue
-        target = inner.value
-        if isinstance(target, ast.Attribute) and target.attr in effects:
-            inspected.add(target.attr)
-        elif isinstance(target, ast.Name) and target.id in effects:
-            inspected.add(target.id)
-    return inspected
-
-
-def _spells_an_inspection(path: Path) -> bool:
-    """Whether the file's text spells ``assert_`` or one of the inspection attribute names (a necessary condition for an inspection attribute in its tree)."""
+def _spells(path: Path, words: "Iterable[str]") -> bool:
+    """Whether the file's text holds one of *words*, a necessary condition for a name in its tree that spares the look at the tree."""
     try:
         text = read_source(path)
     except SourceError as exc:
-        logger.debug("could not read source for the inspection prefilter: %s", type(exc).__name__)
+        logger.debug("could not read source for a prefilter: %s", type(exc).__name__)
         return True  # unreadable here: let the tree decide, as before
-    return "assert_" in text or any(name in text for name in _INSPECTIONS)
+    return any(word in text for word in words)
 
 
-def _inspection_helpers(repo_root: Path, effects: Sequence[str], parse: Optional[_Parser] = None) -> dict[str, set[str]]:
-    """``{helper name: effects it inspects}`` for helpers defined in non-test modules of the tree.
+def _is_test_file(path: Path, tree: Optional[ast.Module] = None) -> bool:
+    """Whether pytest collects *path*: ``test_*.py``, and ``*_test.py`` when it holds a test. Programs carry the second name too (``bench/floor_test.py``)."""
+    if path.name.startswith("test_") or not path.name.endswith("_test.py"):
+        return path.name.startswith("test_")
+    tree = tree if tree is not None else _tree(path)
+    return tree is None or any(node.name.startswith("test") for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef))
+
+
+def _helpers(repo_root: Path, effects: Sequence[str], parse: _Parser) -> Helpers:
+    """What the modules that are no tests look at for the tests that call them, and which of their functions open a real database.
 
     A suite that grows past a handful of effect tests extracts its session doubles and its statement
     accessors into a shared module -- `duplicate_function_body` and every reviewer ask for exactly
@@ -552,58 +394,32 @@ def _inspection_helpers(repo_root: Path, effects: Sequence[str], parse: Optional
     punish the refactor it should reward, and the punishment arrives a week later when someone
     "fixes" the report by inlining the helper back.
 
-    So the helpers are resolved. A function whose own body reads one of the inspection attributes off
-    an effect name is recorded here, and a test that CALLS it inspects whatever it inspects. Scoped
+    So the helpers are resolved: a test that CALLS one inspects whatever it inspects. Scoped
     to the repository's own files, so an unrelated third-party function of the same name cannot
-    silently satisfy the check.
+    silently satisfy the check. A `db_session` may be defined in the root conftest and used three packages down, so every conftest is read.
+
+    The test files are parsed here too: build_import_map drops a test it cannot parse
+    without a word (no imports, no edge), so a broken test would vanish from the map instead of failing.
     """
-    parse = parse or _Parser(repo_root)
-    helpers: dict[str, set[str]] = {}
+    helpers = Helpers()
+    looks = ("assert_", *BEFORE_ANY_CALL)
+    files: "list[tuple[Path, str, bool]]" = []
     for path in _py_files(repo_root):
-        if path.name.startswith("test_"):
-            continue
         tree = parse(path)
-        if tree is None:
+        if tree is None or _is_test_file(path, tree):
             continue
-        if not _spells_an_inspection(path):
-            continue  # an inspection is an attribute named assert_* or one of _INSPECTIONS: a module whose text has neither has no helper (3,974 of mlframe's 3,983)
-        for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
-            inspected = _inspected_effects(node, effects)
-            if inspected:
-                helpers.setdefault(node.name, set()).update(inspected)
+        rel = relative_posix(path, repo_root)
+        # an inspection is an attribute named assert_* or one of the records: a module whose text has neither has no helper (3,974 of mlframe's 3,983)
+        if is_test_path(rel) or _spells(path, looks):
+            files.append((path, rel, is_test_path(rel)))
+    known = -1
+    while known != helpers.facts():  # a conftest.py may call a helper of a file that comes after it
+        known = helpers.facts()
+        for path, rel, beside_tests in files:
+            tree = parse(path)
+            if tree is not None:
+                helpers.look(tree, rel, effects, beside_tests=beside_tests)
     return helpers
-
-
-def _mock_inspections(tree: ast.Module, effects: Sequence[str], helpers: Optional[Mapping[str, Collection[str]]]) -> set[str]:
-    found: set[str] = set()
-    aliases = _patch_aliases(tree, effects)
-    # A call to a helper the suite extracted counts as whatever that helper inspects. Restricted to
-    # helpers this file actually IMPORTS: a same-named local function is a different function, and
-    # crediting it would let a rename quietly satisfy the check.
-    if helpers:
-        imported_here = {alias.asname or alias.name for node in _fast_walk(tree) if isinstance(node, ast.ImportFrom) for alias in node.names}
-        for node in _fast_walk(tree):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in imported_here:
-                found.update(helpers.get(node.func.id, ()))
-    for node in _fast_walk(tree):
-        if not isinstance(node, ast.Attribute):
-            continue
-        if not (node.attr.startswith("assert_") or node.attr in _INSPECTIONS):
-            continue
-        target = node.value
-        # `conn.commit.assert_called_once()` -- the mock reached through the object it patches.
-        if isinstance(target, ast.Attribute) and target.attr in effects:
-            found.add(target.attr)
-        # `with patch.object(mod, "execute_values") as execute_values: ... execute_values.assert_called()`
-        # binds the mock to a BARE NAME, and that is the commoner idiom for a module-level function.
-        # Matching only the attribute chain missed it, and the check then reported an effect as
-        # uninspected while a test three lines long was inspecting it.
-        elif isinstance(target, ast.Name) and target.id in effects:
-            found.add(target.id)
-        # `with patch("mod.execute_values") as mock_ev: ... mock_ev.assert_called_once()`.
-        elif isinstance(target, ast.Name) and target.id in aliases:
-            found.add(aliases[target.id])
-    return found
 
 
 def _py_files(root: Path) -> "list[Path]":
@@ -693,6 +509,12 @@ def _modules_by_name(sources: Sequence[Path], repo_root: Path, package_name: str
     return by_module
 
 
+class _ImportMap(dict[str, list[str]]):
+    """``{module: [tests that import it]}``, and beside it the modules that no test reaches: a plain dict of the same edges says nothing about them."""
+
+    unreached: "tuple[str, ...]" = ()
+
+
 def build_import_map(repo_root: Path, *, package_name: str = "", src_dir: str = "") -> dict[str, list[str]]:
     """``{module path: [test paths importing it]}``, both relative to *repo_root*.
 
@@ -700,6 +522,9 @@ def build_import_map(repo_root: Path, *, package_name: str = "", src_dir: str = 
     line to the test that was running, but a module's top level runs during COLLECTION, so a test that
     imports a module and reads its constants executes none of its lines and would not appear. For
     "does any test even look at this module", the import edge is the honest relation.
+
+    The modules that no test reaches are no entries. They stand in the attribute ``unreached`` of the result, and :func:`find_unasserted_effects` judges them
+    as well; ``dict(build_import_map(root))``, or a dict built from some of the entries, leaves them out.
 
     One level of transitivity through the project's own modules, so a test importing ``pipeline`` is
     credited with ``pipeline/replay.py`` as well; relative imports inside the package count as edges.
@@ -717,11 +542,17 @@ def build_import_map(repo_root: Path, *, package_name: str = "", src_dir: str = 
         return _import_map(repo_root, package_name, src_dir)
 
 
-def _import_map(repo_root: Path, package_name: str, src_dir: str) -> dict[str, list[str]]:
+def _package_of_test(test: Path, repo_root: Path, package_name: str) -> str:
+    """The package of a test file, which its relative imports start from: ``pkg.tests`` for ``pkg/tests/test_store.py``."""
+    parts = test.parent.relative_to(repo_root).parts
+    return ".".join([package_name, *parts] if (repo_root / "__init__.py").is_file() else parts)
+
+
+def _import_map(repo_root: Path, package_name: str, src_dir: str) -> _ImportMap:
     package_name, src_dir = _detect_layout(repo_root, package_name, src_dir)
     files = _py_files(repo_root)
     sources = [p for p in files if "tests" not in p.relative_to(repo_root).parts]
-    tests = [p for p in files if p.name.startswith("test_")]
+    tests = [p for p in files if _is_test_file(p)]
     by_module = _modules_by_name(sources, repo_root, package_name, src_dir)
 
     records: dict[Path, list[_ImportRecord]] = {}
@@ -754,12 +585,21 @@ def _import_map(repo_root: Path, package_name: str, src_dir: str) -> dict[str, l
 
     hits: dict[str, set[str]] = {}
     for test in tests:
-        reached = {i for i in _names_from_records(records_of(test)) if i in by_module}
+        package = _package_of_test(test, repo_root, package_name)
+        reached = {i for i in _names_from_records(records_of(test), package) if i in by_module}
         reached |= {n for m in list(reached) for n in own_edges_of(m)}
         test_rel = rel_of(test)
         for name in reached:
             hits.setdefault(rel_of(by_module[name]), set()).add(test_rel)
-    return {source: sorted(found) for source, found in sorted(hits.items())}
+    import_map = _ImportMap({source: sorted(found) for source, found in sorted(hits.items())})
+    collected = set(tests)
+    import_map.unreached = tuple(rel_of(p) for p in sources if p not in collected and rel_of(p) not in hits and _is_production(rel_of(p)))
+    return import_map
+
+
+def _is_production(rel: str) -> bool:
+    """Whether a file that pytest does not collect is code of the repository: not a ``conftest.py``, and not a helper below ``test/``."""
+    return rel.endswith("_test.py") or not is_test_path(rel)
 
 
 def _module_dotted_names(module: str, repo_root: Path) -> set[str]:
@@ -774,70 +614,15 @@ def _module_dotted_names(module: str, repo_root: Path) -> set[str]:
     return {n for n in names if n}
 
 
-def _conftest_db_fixtures(repo_root: Path, parse: _Parser) -> frozenset[str]:
-    """Fixtures backed by a real database, from every conftest in the tree.
-
-    Every conftest, because a `db_session` may be defined in the root one and used three packages down.
-    Collected once: this is an AST parse per conftest, not per test. Test files are parsed here too
-    (_inspection_helpers already parsed every other file): build_import_map drops a test it cannot parse
-    without a word (no imports, no edge), so a broken test would vanish from the map instead of failing.
-    """
-    db_fixtures: set[str] = set()
-    for path in _py_files(repo_root):
-        tree = parse(path)
-        if tree is not None and path.name == "conftest.py":
-            db_fixtures |= _fixtures_backed_by_a_real_database_in(tree)
-    return frozenset(db_fixtures)
-
-
-def _parsed_tests(repo_root: Path, tests: Sequence[str], parse: _Parser) -> dict[str, ast.Module]:
-    test_trees: dict[str, ast.Module] = {}
-    for test in tests:
-        test_path = repo_root / test
-        if test_path.is_file():
-            tree = parse(test_path)
-            if tree is not None:
-                test_trees[test] = tree
-    return test_trees
-
-
-def _run_for_real_by_a_test(
-    module_path: Path,
-    module_tree: ast.Module,
-    module_names: Collection[str],
-    test_trees: Mapping[str, ast.Module],
-    patches_driver: dict[str, bool],
-) -> bool:
-    """True when the module opens its own connection and an importing test runs it without patching the driver.
+def _run_for_real_by_a_test(module_tree: ast.Module, module_names: Collection[str], suites: "Iterable[SuiteFile]") -> bool:
+    """True when the module opens its own connection and an importing test runs it without replacing the driver.
 
     A module that opens its own connection offers no seam to hand a mock through, so a test
-    either patches the driver -- visibly -- or runs the real thing. One importing test that
+    either replaces the driver -- visibly -- or runs the real thing. One importing test that
     does neither, and actually CALLS into the module, is running it, and the assertion it makes will be
     about the ROWS, through the module's own reader. See `_owns_its_connection`.
     """
-    if not _owns_its_connection(module_path, module_tree):
-        return False
-    for test, tree in test_trees.items():
-        if test not in patches_driver:
-            patches_driver[test] = _patches_a_real_driver(tree)
-    return any(not patches_driver[t] and _calls_into(tree, ImportAliases.from_tree(tree), module_names) for t, tree in test_trees.items())
-
-
-def _is_checked(
-    effect: str,
-    test_trees: Mapping[str, ast.Module],
-    mock_inspected: dict[str, set[str]],
-    effects: Sequence[str],
-    helpers: Mapping[str, Collection[str]],
-    fixtures: frozenset[str],
-    module_names: Collection[str],
-) -> bool:
-    for test, tree in test_trees.items():
-        if test not in mock_inspected:
-            mock_inspected[test] = _mock_inspections(tree, effects, helpers)
-        if effect in mock_inspected[test] or _real_database_tests(tree, fixtures, module_names):
-            return True
-    return False
+    return _owns_its_connection(module_tree) and any(suite.calls_into(module_names) and not suite.replaces_the_driver(module_names) for suite in suites)
 
 
 def find_unasserted_effects(
@@ -852,47 +637,61 @@ def find_unasserted_effects(
 
     *import_map* is ``{module path: [test paths that import it]}``, both relative to *repo_root*. The
     importing tests are the right population rather than all tests: a suite-wide "somebody somewhere
-    asserts on commit" would be satisfied by one unrelated test and would gate nothing. A module, test or conftest under
+    asserts on commit" would be satisfied by one unrelated test and would gate nothing. The modules that no test imports are judged with it when the map is the
+    one that :func:`build_import_map` returned. A module, test or conftest under
     *repo_root* that cannot be parsed is reported as ``"<path>::<unparsable>"``, whether or not the map names it:
-    nothing about it can be vouched for.
+    nothing about it can be vouched for. A module of the map that does not exist below *repo_root* is reported as ``"<path>::<missing>"``.
     """
     with _collection_paused():  # the modules and tests are parsed once and kept (a cached tree is acyclic): the collector would only walk the trees just built
         return _unasserted_effects(repo_root, import_map, effects, allow_unparsed)
 
 
+def _suite_reader(repo_root: Path, effects: Sequence[str], parse: _Parser) -> "Callable[[str], Optional[SuiteFile]]":
+    """Reads the test file at a repo-relative path, once; ``None`` for one that is not there or cannot be parsed."""
+    helpers = _helpers(repo_root, effects, parse)
+    suites: "dict[str, Optional[SuiteFile]]" = {}
+
+    def suite_of(test: str) -> Optional[SuiteFile]:
+        if test not in suites:
+            path = repo_root / test
+            tree = parse(path) if path.is_file() else None
+            suites[test] = None if tree is None else SuiteFile(tree, effects, helpers, _package_of_test(path, repo_root, repo_root.name) or None)
+        return suites[test]
+
+    return suite_of
+
+
 def _unasserted_effects(repo_root: Path, import_map: Mapping[str, Sequence[str]], effects: Sequence[str], allow_unparsed: bool) -> dict[str, str]:
     parse = _Parser(repo_root)
-    mock_inspected: dict[str, set[str]] = {}
-    helpers = _inspection_helpers(repo_root, effects, parse)
+    suite_of = _suite_reader(repo_root, effects, parse)
     problems: dict[str, str] = {}
-    fixtures = _conftest_db_fixtures(repo_root, parse)
-    patches_driver: dict[str, bool] = {}
+    unreached = {module: () for module in getattr(import_map, "unreached", ()) if _spells(repo_root / module, effects)}
 
-    for module, tests in sorted(import_map.items()):
+    for module, tests in sorted({**unreached, **import_map}.items()):
         module_path = repo_root / module
         if not module_path.is_file():
+            problems[f"{module}::<missing>"] = f"{module} is in the import map and is no file below {repo_root}, so nothing about it was checked"
             continue
         module_tree = parse(module_path)
-        if module_tree is None:
-            continue
-        performed = _performs(module_path, effects, repo_root=repo_root, tree=module_tree)
-        if not performed:
+        performed = _performs(module_path, effects, repo_root=repo_root, tree=module_tree) if module_tree is not None else set()
+        if module_tree is None or not performed:
             continue
         module_names = _module_dotted_names(module, repo_root)
-        test_trees = _parsed_tests(repo_root, tests, parse)
-        if _run_for_real_by_a_test(module_path, module_tree, module_names, test_trees, patches_driver):
+        suites = [suite for suite in map(suite_of, tests) if suite is not None]
+        if _run_for_real_by_a_test(module_tree, module_names, suites):
             continue
         for effect in sorted(performed):
-            if not _is_checked(effect, test_trees, mock_inspected, effects, helpers, fixtures, module_names):
-                problems[f"{module}::{effect}"] = (
-                    f"{module} calls `{effect}(...)` and none of its {len(tests)} importing test(s) "
-                    f"ever inspects that call, so deleting it would not fail a single one"
-                )
+            if not any(effect in suite.inspected or suite.runs_on_a_database(module_names) for suite in suites):
+                problems[f"{module}::{effect}"] = f"{module} calls `{effect}(...)` and {_nobody_looks(tests)}, so deleting it would not fail a single one"
     for rel, why in sorted(parse.unparsed.items()):
         if allow_unparsed:
             break
         problems[f"{rel}::<unparsable>"] = f"{rel} could not be parsed ({why}), so its effects and inspections are unknown"
     return problems
+
+
+def _nobody_looks(tests: Sequence[str]) -> str:
+    return f"none of its {len(tests)} importing test(s) ever inspects that call" if tests else "no test imports it"
 
 
 def assert_effects_are_asserted(

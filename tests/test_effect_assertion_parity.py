@@ -48,14 +48,13 @@ class TestItFindsTheShapeThatMotivatedIt:
 
         assert find_unasserted_effects(tmp_path, {"store.py": ["tests/test_store.py"]}) == {}
 
-    @pytest.mark.parametrize("inspection", ["called", "call_count", "call_args", "assert_called", "assert_not_called"])
+    @pytest.mark.parametrize("inspection", ["assert {}.called", "assert {}.call_count", "sql = {}.call_args", "{}.assert_called()"])
     def test_every_way_of_looking_at_a_mock_counts(self, tmp_path, inspection):
         _write(tmp_path, "store.py", "def save(cur):\n    cur.execute('INSERT')\n")
-        suffix = "()" if inspection.startswith("assert_") else ""
         _write(
             tmp_path,
             "tests/test_store.py",
-            f"import store\n\n\ndef test_it(mock_cur):\n    store.save(mock_cur)\n    mock_cur.execute.{inspection}{suffix}\n",
+            f"import store\n\n\ndef test_it(mock_cur):\n    store.save(mock_cur)\n    {inspection.format('mock_cur.execute')}\n",
         )
 
         assert find_unasserted_effects(tmp_path, {"store.py": ["tests/test_store.py"]}) == {}
@@ -971,14 +970,14 @@ def test_inspection_helpers_and_local_module_names_are_only_computed_where_they_
     (pkg / "helper.py").write_text("def calls_of(mock):\n    return mock.commit.assert_called_once()\n", encoding="utf-8")
     (tmp_path / "tests").mkdir()
     (tmp_path / "tests" / "test_w.py").write_text("from pkg import writer, bare, plain\n", encoding="utf-8")
-    inspected: list[str] = []
+    looked_at: list[str] = []
     resolved: list[str] = []
-    real_inspected, real_names = eap._inspected_effects, eap._local_module_names
-    monkeypatch.setattr(eap, "_inspected_effects", lambda func, effects: inspected.append(func.name) or real_inspected(func, effects))
+    real_look, real_names = eap.Helpers.look, eap._local_module_names
+    monkeypatch.setattr(eap.Helpers, "look", lambda self, tree, file, *a, **k: looked_at.append(file) or real_look(self, tree, file, *a, **k))
     monkeypatch.setattr(eap, "_local_module_names", lambda tree, path, root: resolved.append(path.name) or real_names(tree, path, root))
     found = eap.find_unasserted_effects(tmp_path, eap.build_import_map(tmp_path))
     assert sorted(found) == ["src/pkg/bare.py::commit", "src/pkg/writer.py::commit"]
-    assert inspected == ["calls_of"]  # only helper.py spells an inspection
+    assert set(looked_at) == {"src/pkg/helper.py"}  # the only one that spells an inspection
     assert resolved == ["bare.py"]  # writer.py's call hangs off `self.conn`, not a bare name
 
 
