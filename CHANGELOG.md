@@ -36,6 +36,7 @@ v1.23.27 was tagged but never published (its Release run failed on lint and type
 - **Behaviour change**: `hardcoded_seed_in_library` reports a function that replaces its own seed parameter by a number (`random_state = 42` as a statement of its own). What to do: use the caller's seed, or keep the default with `if random_state is None:`.
 - **Behaviour change**: `global_write_via_reexport_alias` also reads imports inside functions and unpacked writes. What to do: write through the module that owns the name.
 - **Behaviour change**: `secret_assertion_operands` knows a resolver or `os.environ` under another import name, and quotes an operand without the text of its literals; a credential written in a test went into the log. What to do: compare a property of the value (`bool(dsn)`, its length), as the message says.
+- **Behaviour change**: `llm_call_archive_gate` finds a provider class under another import name, and accepts an archive wrapper under another name. What to do: wrap the named provider.
 
 ## 1.23.27
 

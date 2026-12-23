@@ -84,6 +84,24 @@ class TestTheShapes:
         _write(tmp_path, "src/a.py", "import myapp.factory as f\np = f.get_llm_provider('claude')\n")
         assert find_unwrapped_providers(tmp_path, ["src"], provider_classes=[], wrapping_factories=[]) == {}
 
+    @pytest.mark.parametrize(
+        "source",
+        [
+            "from llm import ClaudeProvider as P\np = P()\n",
+            "from llm import ClaudeProvider\np = ClaudeProvider()\n",
+            "import llm as m\np = m.ClaudeProvider()\n",
+        ],
+    )
+    def test_a_provider_class_is_found_under_any_name(self, tmp_path, source):
+        _write(tmp_path, "src/a.py", source)
+        assert find_unwrapped_providers(tmp_path, ["src"], provider_classes=["ClaudeProvider"], wrapping_factories=[]) == {"src/a.py": [2]}
+
+    @pytest.mark.parametrize("archive", ["from pyutilz.llm.archive import ArchivedLLMProvider", "from pyutilz.llm.archive import ArchivedLLMProvider as Archive"])
+    def test_an_archive_counts_under_the_name_it_is_imported_as(self, tmp_path, archive):
+        _write(tmp_path, "src/factory.py", f"{archive}\n\ndef make(p):\n    return {archive.split()[-1]}(p)\n")
+        _write(tmp_path, "src/a.py", "x = 1\n")
+        _assert(tmp_path, ["src"])
+
 
 def test_the_corpus_is_parsed_once_per_call_and_files_without_the_words_are_not_walked(tmp_path, monkeypatch):
     """Each of the three passes (and the stale-allowlist pass) re-listed and re-read the whole corpus; a file counts only when its text names a call the pass looks for."""

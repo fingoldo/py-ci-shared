@@ -34,6 +34,7 @@ from typing import Optional
 
 from ._core import DEFAULT_EXCLUDE, CorpusError, ImportAliases, SourceError, UnparsedFilesError, iter_files, parse_source, parse_text, relative_posix
 from ._core.node_index import walk as _fast_walk
+from ._core.source import spelled_out
 
 __all__ = [
     "DEFAULT_GENERATE_METHODS",
@@ -113,7 +114,8 @@ _Parsed = list[tuple[Path, str, ast.Module]]
 
 def _mentions(source: str, words: Iterable[str]) -> bool:
     """Whether the text spells any of *words*: every call these scans look for names one of them, so a file that spells none holds none."""
-    return any(word in source for word in words)
+    text = spelled_out(source)
+    return any(word in text for word in words)
 
 
 def _tree_of(source_or_tree: "str | ast.Module") -> ast.Module:
@@ -153,9 +155,9 @@ def find_direct_sdk_calls(
 def _unwrapped_provider_lines(
     source: "str | ast.Module", provider_classes: frozenset[str], unwrapping_factory_modules: Sequence[str], factory_names: Sequence[str]
 ) -> list[int]:
-    """Lines constructing a provider: a provider class called by name, or a factory from an unwrapping module reached
-    through any import spelling (``from m import get_llm_provider as g``, ``import m.factory as f; f.get_llm_provider()``,
-    ``from pyutilz.llm import factory; factory.get_llm_provider()``)."""
+    """Lines constructing a provider: a provider class called by its name (also under the one it was imported as), or a factory
+    from an unwrapping module reached through any import spelling (``from m import get_llm_provider as g``,
+    ``import m.factory as f; f.get_llm_provider()``, ``from pyutilz.llm import factory; factory.get_llm_provider()``)."""
     tree = _tree_of(source)
     aliases = ImportAliases.from_tree(tree)
     lines = []
@@ -167,7 +169,7 @@ def _unwrapped_provider_lines(
         qualified = aliases.qualified_name(func) or ""
         module, _, last = qualified.rpartition(".")
         via_factory = last in factory_names and bool(module) and any(module == m or module.startswith(m + ".") for m in unwrapping_factory_modules)
-        if name in provider_classes or via_factory:
+        if name in provider_classes or last in provider_classes or via_factory:
             lines.append(node.lineno)
     return sorted(lines)
 
@@ -209,6 +211,7 @@ def _generate_call_lines(source: "str | ast.Module", methods: frozenset[str]) ->
 
 
 def _names_in(source: "str | ast.Module") -> set[str]:
+    """Every name the module mentions; an imported one counts under its own name and under the one it is given here."""
     names: set[str] = set()
     for node in _fast_walk(_tree_of(source)):
         if isinstance(node, ast.Name):
@@ -216,7 +219,7 @@ def _names_in(source: "str | ast.Module") -> set[str]:
         elif isinstance(node, ast.Attribute):
             names.add(node.attr)
         elif isinstance(node, ast.alias):
-            names.add((node.asname or node.name).split(".")[-1])
+            names.update({node.name.split(".")[-1], (node.asname or node.name).split(".")[-1]})
     return names
 
 
