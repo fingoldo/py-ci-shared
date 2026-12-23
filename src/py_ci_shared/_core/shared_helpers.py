@@ -21,6 +21,7 @@ from .assignments import assigned_names as assigned_names
 from .assignments import stored_targets as stored_targets
 from .assignments import target_parts as target_parts
 from .node_index import binop_operands, tree_memo, walk
+from .source import parse_expression
 from .unparse import unparse_stable
 
 logger = logging.getLogger(__name__)
@@ -184,7 +185,7 @@ def union_members(annotation: ast.AST, aliases: ImportAliases) -> list[str]:
     if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
         # A string annotation ("int | None"): parse it rather than matching substrings.
         try:
-            return union_members(ast.parse(annotation.value, mode="eval").body, aliases)
+            return union_members(parse_expression(annotation.value), aliases)
         except SyntaxError as exc:
             logger.warning("string annotation %r does not parse, kept as one opaque member and not split: %s", annotation.value, type(exc).__name__)
             return [annotation.value]

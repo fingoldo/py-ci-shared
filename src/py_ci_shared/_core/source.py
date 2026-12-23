@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ast
 import codecs
+import contextlib
 import functools
 import hashlib
 import io
@@ -27,6 +28,8 @@ import threading
 import time
 import tokenize
 import unicodedata
+import warnings
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Optional, Union
 
@@ -43,6 +46,7 @@ _PYTHON_SUFFIXES = frozenset({".py", ".pyi", ".pyw"})
 # mtime and size: a same-size rewrite inside one mtime tick would otherwise serve the old tree.
 _CACHE: dict[str, tuple[bytes, str, ast.Module]] = {}
 _LOCK = threading.RLock()  # re-entrant: _note_cost takes it again while parse_source holds it
+_FILTERS = threading.Lock()  # warning filters belong to the process: two threads that swap them at once can leave the wrong ones behind
 
 # resolved path -> estimated resident bytes of the entry (its text, its tree and what ``node_index`` derives from the tree: ``memory.TREE_BYTES_PER_SOURCE_BYTE`` per character), and their sum. When the sum passes the budget
 # (``memory.parse_cache_budget_bytes``) the whole cache is dropped, as the bytes cache below is: the trees are cheap to rebuild and a process that scanned two corpora holds gigabytes of them (mlframe: 2.8 GB of trees and 1.3 GB of
@@ -337,9 +341,30 @@ def read_text_if_not_binary(path: PathLike) -> Optional[str]:
     return _decode(p, raw)
 
 
+@contextlib.contextmanager
+def no_compiler_warnings() -> Iterator[None]:
+    """What Python says about scanned source (an invalid escape, ``x is "a"``) is no business of a gate: it was printed once for each run, and where a test run
+    turns warnings into errors ``ast.parse`` refused the file, which then counted as unparsable."""
+    with _FILTERS, warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        yield
+
+
+def quiet_parse(text: str, filename: str = "<unknown>") -> ast.Module:
+    """``ast.parse`` under :func:`no_compiler_warnings`: a tree of the caller's own. :func:`parse_text` shares its trees."""
+    with no_compiler_warnings():
+        return ast.parse(text, filename=filename)
+
+
+def parse_expression(text: str) -> ast.expr:
+    """The expression that *text* is, such as a quoted annotation. Raises ``SyntaxError`` for any other text."""
+    with no_compiler_warnings():
+        return ast.parse(text, mode="eval").body
+
+
 def _parse_text(path: Path, text: str) -> ast.Module:
     try:
-        return ast.parse(text, filename=str(path), type_comments=False)
+        return quiet_parse(text, str(path))
     except SyntaxError as exc:
         raise SourceParseError(path, exc.msg or "invalid syntax", exc.lineno) from exc
     except ValueError as exc:  # "source code string cannot contain null bytes" before 3.12
@@ -426,12 +451,12 @@ def parse_text(text: str, filename: str = "<unknown>") -> ast.Module:
     its own decision about an unparsable text. *filename* is only for the error message and the nodes' ``filename``; a text that was already parsed returns the first tree.
     """
     if len(text) < _TEXT_MIN_CHARS:
-        return ast.parse(text, filename=filename)
+        return quiet_parse(text, filename)
     with _LOCK:
         hit = _TEXT_TREES.get(text)
     if hit is not None:
         return hit
-    tree = ast.parse(text, filename=filename)
+    tree = quiet_parse(text, filename)
     key = "text:" + hashlib.blake2b(text.encode("utf-8", "surrogatepass"), digest_size=16).hexdigest()
     with _LOCK:
         tree = _TEXT_TREES.setdefault(text, tree)

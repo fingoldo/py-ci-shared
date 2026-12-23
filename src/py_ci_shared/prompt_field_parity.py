@@ -44,6 +44,7 @@ from typing import Any
 
 from ._core import DEFAULT_EXCLUDE, SourceError, UnparsedFilesError, iter_files, parse_source, parse_text, read_source
 from ._core.node_index import walk as _fast_walk
+from ._core.source import parse_expression
 
 logger = logging.getLogger(__name__)
 
@@ -417,7 +418,7 @@ def _annotation_members(node: ast.AST) -> "list[ast.AST]":
     """Union members of an annotation, with ``Optional``/``Union``/``Annotated``/``ClassVar``... unwrapped."""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         try:
-            node = ast.parse(node.value, mode="eval").body
+            node = parse_expression(node.value)
         except SyntaxError as exc:
             logger.debug("annotation is not parseable, kept as-is: %s", type(exc).__name__)
             return [node]

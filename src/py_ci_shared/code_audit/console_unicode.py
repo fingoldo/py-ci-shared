@@ -9,6 +9,7 @@ from typing import Optional
 
 from .._core.aliases import ImportAliases
 from .._core.shared_helpers import value_behind
+from .._core.source import parse_text
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_console_unicode"]
@@ -134,7 +135,7 @@ def _has_stdio_utf8_reconfigure(source: str) -> bool:
     cannot hit the ``UnicodeEncodeError`` the scanner warns about, so flagging its literals is a false
     positive. Unparsable source reconfigures nothing."""
     try:
-        tree = ast.parse(source)
+        tree = parse_text(source)
     except SyntaxError:
         return False
     return bool(_live_reconfigured_streams(tree))

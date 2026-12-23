@@ -13,6 +13,7 @@ import tokenize
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from collections.abc import Iterator
 
+from .._core.source import parse_text
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines
 import logging
 
@@ -34,7 +35,7 @@ def _docstring_lines(src: str) -> set[int]:
     is data, not prose about this code, and reading it produced most of the false hits in a first sweep.
     """
     try:
-        tree = ast.parse(src)
+        tree = parse_text(src)
     except (SyntaxError, ValueError) as exc:
         logger.warning("_docstring_lines: source does not parse, no docstring lines collected: %s: %s", type(exc).__name__, exc)
         return set()

@@ -94,6 +94,7 @@ v1.23.27 was tagged but never published (its Release run failed on lint and type
 - **Behaviour change**: `checkout_resolution` deletes a folder `copy` in *workdir* only when it has made that folder itself, and otherwise raises an error. It no longer writes its probe through a linked `tests` folder, follows Windows junctions or copies its own copy without end. What to do: pass a *workdir* without a folder of that name.
 - **Behaviour change**: `cuda_clang_tidy` reports a kernel on which clang-tidy crashed or ran out of time (`--timeout`, 600 seconds) as an error, exit 1; it counted as checked and clean. `--only` or `--limit` that leave no kernel are a usage error (exit 2), a wrong `--clang-tidy` counts as not found, and two kernels with one name no longer share a file. What to do: look at the kernel that is named.
 - Without a known home directory (neither `HOME` nor `USERPROFILE` is set) the gates run without their caches; each of them ended with an error. When the home directory lies inside the repository, `run-all` remembers no result, because its own record changed the tree. Nothing to do.
+- A file with an invalid escape such as `"\d"` counted as unparsable in every gate when the test run turns warnings into errors (`-W error`, `filterwarnings = error`), and otherwise each run printed Python's warning about it. The gates parse without the compiler's warnings now. Nothing to do.
 
 ## 1.23.27
 

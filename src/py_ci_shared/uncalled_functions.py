@@ -60,6 +60,7 @@ from ._core import walk as shared_walk
 from ._core.scopes import iter_scopes, scope_bodies
 from ._core.node_index import docstring_ids, tree_memo
 from ._core.shared_helpers import assigned_names, exported_by, module_statements
+from ._core.source import parse_expression
 
 logger = logging.getLogger(__name__)
 
@@ -390,7 +391,7 @@ def _used_in_text(tree: ast.Module, wanted: "frozenset[str]") -> "frozenset[str]
     for text in nodes_of(tree, ast.Constant):
         if isinstance(text.value, str) and id(text) not in no_use and any(name in text.value for name in wanted):
             try:
-                parts.append(ast.parse(text.value.strip(), mode="eval"))
+                parts.append(parse_expression(text.value.strip()))
             except (SyntaxError, ValueError):  # a message or a statement, not an expression
                 logger.debug("not an expression, so no use of a name: line %d", text.lineno)
     nodes = [node for part in parts for node in shared_walk(part)]

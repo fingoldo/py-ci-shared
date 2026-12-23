@@ -33,6 +33,7 @@ from typing import Optional
 
 from ._core import parse_text, read_source
 from ._core.node_index import walk as _fast_walk
+from ._core.source import parse_expression
 
 __all__ = [
     "BOLD_STATUS_RE",
@@ -416,7 +417,7 @@ def is_whole_file_read(expr: str, readers: Iterable[str] = ("src", "sibling_src"
     if len(stripped) > _MAX_PARSED_EXPR_CHARS:  # CPython 3.9 on Windows overflows the C stack (a fatal exit, not a RecursionError) on a deep chain
         return _is_whole_file_text(stripped, names)
     try:
-        node: ast.expr = ast.parse(stripped, mode="eval").body
+        node = parse_expression(stripped)
     except (SyntaxError, RecursionError, MemoryError, ValueError):  # a huge expression must fall back to the text test, not crash the gate
         by_text = _is_whole_file_text(stripped, names)
         return by_text

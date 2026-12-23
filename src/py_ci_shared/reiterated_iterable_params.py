@@ -35,7 +35,7 @@ from typing import Any, Optional, Union
 from ._core import Finding, ImportAliases, ParsedFile, child_nodes
 from ._core.node_index import walk as _fast_walk
 from ._core.markers import has_marker, own_lines
-from ._core.source import spelled_out
+from ._core.source import parse_expression, spelled_out
 from ._gate_report import collect_findings, enclosing_functions, report
 
 logger = logging.getLogger(__name__)
@@ -59,7 +59,7 @@ def _is_one_shot(ann: Optional[ast.expr], aliases: ImportAliases) -> bool:
         return False
     if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
         try:
-            return _is_one_shot(ast.parse(ann.value, mode="eval").body, aliases)
+            return _is_one_shot(parse_expression(ann.value), aliases)
         except SyntaxError as exc:
             logger.debug("annotation is not parseable: %s", type(exc).__name__)
             return False

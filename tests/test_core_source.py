@@ -6,12 +6,13 @@ import ast
 import os
 import sys
 import time
+import warnings
 from pathlib import Path
 
 import pytest
 
 from py_ci_shared._core import SourceParseError, SourceReadError, clear_parse_cache, parse_file, parse_source, read_source
-from py_ci_shared._core.source import parse_cache_size, read_bytes_cached
+from py_ci_shared._core.source import parse_cache_size, parse_text, read_bytes_cached
 
 
 @pytest.fixture(autouse=True)
@@ -204,3 +205,17 @@ class TestSizeCap:
         monkeypatch.setattr(source_mod, "MAX_SCANNED_BYTES", 6)
         p = _write(tmp_path, b"X = 1\n")
         assert read_source(p) == "X = 1\n"
+
+
+@pytest.mark.parametrize("action", ["always", "error"])
+@pytest.mark.parametrize("source", ['PATTERN = "\\d"\n', 'PATTERN = "\\d"\n' + "x = 1\n" * 400])
+def test_what_python_says_about_a_scanned_file_is_neither_printed_nor_an_error(tmp_path, source, action):
+    """With ``filterwarnings = error`` each gate called a file with an invalid escape unparsable; otherwise each run printed the warning."""
+    path = tmp_path / "a.py"
+    path.write_text(source, encoding="utf-8")
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter(action)
+        parse_source(path)
+        parse_text(source)
+        assert warnings.filters[0][0] == action, "the caller's own filters are back"
+    assert said == []

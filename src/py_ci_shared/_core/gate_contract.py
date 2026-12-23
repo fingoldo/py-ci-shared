@@ -18,6 +18,7 @@ import inspect
 from typing import Any, Callable
 
 from .scan import ScanResult
+from .source import parse_text
 
 __all__ = ["CORPUS_FUNCTIONS", "UNPARSED_PARAM", "check_scan", "contract_gaps", "scans_a_corpus"]
 
@@ -58,7 +59,7 @@ def contract_gaps(func: Callable[..., Any]) -> tuple[str, ...]:
 
 def scans_a_corpus(source: str) -> bool:
     """*source* (a module's text) calls or imports one of :data:`CORPUS_FUNCTIONS`."""
-    for node in ast.walk(ast.parse(source)):
+    for node in ast.walk(parse_text(source)):
         if isinstance(node, ast.Name) and node.id in CORPUS_FUNCTIONS:
             return True
         if isinstance(node, ast.Attribute) and node.attr in CORPUS_FUNCTIONS:
