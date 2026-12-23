@@ -249,3 +249,11 @@ def test_an_audit_exempt_marker_on_a_member_line_one_exempts_the_cycle(tmp_path)
     a_py = root / "a.py"
     a_py.write_text("# audit-exempt: import_cycle -- the cycle is intentional: f and g are used lazily\n" + a_py.read_text(encoding="utf-8"), encoding="utf-8")
     assert [r for r in _rules(root) if r[0] == RULE_CYCLE] == []
+
+
+@pytest.mark.parametrize(("reason", "exempt"), [("x" * 19, False), ("x" * 20, True), ("two of them, in all: 21", True), ("<reason>", False)])
+def test_the_reason_of_the_marker_has_at_least_twenty_characters(tmp_path, reason, exempt):
+    root = _pkg(tmp_path, _SPLIT)
+    a_py = root / "a.py"
+    a_py.write_text(f"# audit-exempt: import_cycle -- {reason}\n" + a_py.read_text(encoding="utf-8"), encoding="utf-8")
+    assert ([r for r in _rules(root) if r[0] == RULE_CYCLE] == []) is exempt

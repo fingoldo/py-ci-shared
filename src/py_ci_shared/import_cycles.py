@@ -48,8 +48,8 @@ REFRESH_FLAG = "--refresh-import-cycles-baseline"
 GATE = "import-cycles"
 RULE_CYCLE = "import-cycle"
 RULE_ORDER = "import-order"
-#: The line a module carries to exempt the import cycle it sits in (same grammar as pyutilz's audit-exempt marker: a reason is required).
-_CYCLE_EXEMPT = re.compile(r"#\s*audit-exempt:\s*import_cycle\s*--\s*\S.{18,}?\s*$")
+#: The line a module carries to exempt the import cycle it sits in (the grammar of the code audit's marker: a reason of at least 20 characters).
+_CYCLE_EXEMPT = re.compile(r"#\s*audit-exempt:\s*import_cycle\s*--\s*\S.{18,}\S\s*$")
 
 
 @dataclass(frozen=True)

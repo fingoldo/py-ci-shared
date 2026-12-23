@@ -102,6 +102,28 @@ def _try_body_has_blocking_wait_with_timeout(try_node: ast.Try) -> bool:
     return False
 
 
+#: ``{check: (severity, detail)}``. A loop has one shape; an accepted busy loop is not reported as the other one.
+_SHAPES = {
+    "busy_retry_loop": (
+        "P1",
+        (
+            "`while True:` retry loop's except handler has no `sleep()` -- a "
+            "persistently-failing operation busy-loops at 100% CPU forever instead "
+            "of backing off."
+        ),
+    ),
+    "unbounded_retry_loop": (
+        "Low",
+        (
+            "`while True:` retry loop with a sleep-backed except handler but no "
+            "visible `break` -- confirm this is a deliberate 'retry forever' design "
+            "(e.g. waiting for a service at startup), not a missing upper bound on a "
+            "condition that should eventually give up and raise."
+        ),
+    ),
+}
+
+
 def scan_retry_loops(
     root: Path,
     exclude_dirs: frozenset[str] = _DEFAULT_EXCLUDE_DIRS,
@@ -139,35 +161,14 @@ def scan_retry_loops(
                 continue
             any_except_has_sleep = any(_except_has_sleep(h) for t in try_nodes for h in t.handlers)
             any_blocking_wait = any(_try_body_has_blocking_wait_with_timeout(t) for t in try_nodes)
-            if not any_except_has_sleep and not any_blocking_wait and not is_line_exempt(src_lines, node.lineno, "busy_retry_loop"):
-                findings.append(
-                    Finding(
-                        check="busy_retry_loop",
-                        severity="P1",
-                        file=rel,
-                        line=node.lineno,
-                        snippet=_line_text(src_lines, node.lineno),
-                        detail=(
-                            "`while True:` retry loop's except handler has no `sleep()` -- a "
-                            "persistently-failing operation busy-loops at 100% CPU forever instead "
-                            "of backing off."
-                        ),
-                    )
-                )
+            if not any_except_has_sleep and not any_blocking_wait:
+                check = "busy_retry_loop"
             elif not _loop_has_break(node) and not _loop_has_bounding_raise(node):
-                findings.append(
-                    Finding(
-                        check="unbounded_retry_loop",
-                        severity="Low",
-                        file=rel,
-                        line=node.lineno,
-                        snippet=_line_text(src_lines, node.lineno),
-                        detail=(
-                            "`while True:` retry loop with a sleep-backed except handler but no "
-                            "visible `break` -- confirm this is a deliberate 'retry forever' design "
-                            "(e.g. waiting for a service at startup), not a missing upper bound on a "
-                            "condition that should eventually give up and raise."
-                        ),
-                    )
-                )
+                check = "unbounded_retry_loop"
+            else:
+                continue
+            if is_line_exempt(src_lines, node.lineno, check):
+                continue
+            severity, detail = _SHAPES[check]
+            findings.append(Finding(check=check, severity=severity, file=rel, line=node.lineno, snippet=_line_text(src_lines, node.lineno), detail=detail))
     return findings

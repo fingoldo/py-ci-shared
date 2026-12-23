@@ -55,7 +55,7 @@ def scan_unguarded_optional_test_imports(
     """Find ``test_*.py`` modules that import one of ``optional_modules`` at module level before any ``importorskip`` of it.
 
     A guard placed after the import does not help, because the import has already failed by then. Suppress one line with
-    ``# audit-exempt: unguarded_optional_test_import -- <reason of 19+ chars>``. Severity P2.
+    ``# audit-exempt: unguarded_optional_test_import -- <reason of 20+ chars>``. Severity P2.
     """
     optional = frozenset(optional_modules)
     findings: list[Finding] = []

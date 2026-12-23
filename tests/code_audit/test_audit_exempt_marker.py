@@ -46,7 +46,7 @@ def test_helper_marker_without_reason_is_not_an_exemption(marker: str):
     assert is_line_exempt(_lines(marker), 5, _CHECK) is False
 
 
-@pytest.mark.parametrize("reason", ["x", "ok", "fix me", "temporary"])
+@pytest.mark.parametrize("reason", ["x", "ok", "fix me", "temporary", "a" * 19, "a" * 19 + "   "])
 def test_helper_marker_with_a_reason_under_twenty_characters_is_not_an_exemption(reason: str):
     assert is_line_exempt(_lines(f"# audit-exempt: {_CHECK} -- {reason}"), 5, _CHECK) is False
 

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from py_ci_shared.code_audit import (
     scan_retry_loops,
 )
@@ -120,3 +122,39 @@ def go():
             time.sleep(1)
 """)
     assert scan_retry_loops(tmp_path) == []
+
+
+# ---- an accepted loop has one shape ---------------------------------------------------
+
+_BUSY = """
+def connect():
+    while True:{marker}
+        try:
+            return do_connect()
+        except ConnectionError:
+            continue
+"""
+_WITH_SLEEP = """
+import time
+
+def connect():
+    while True:{marker}
+        try:
+            return do_connect()
+        except ConnectionError:
+            time.sleep(1)
+"""
+
+
+@pytest.mark.parametrize(
+    ("source", "check", "other"),
+    [(_BUSY, "busy_retry_loop", "unbounded_retry_loop"), (_WITH_SLEEP, "unbounded_retry_loop", "busy_retry_loop")],
+    ids=["busy", "with-sleep"],
+)
+def test_an_accepted_loop_is_not_reported_as_the_other_shape(tmp_path: Path, source: str, check: str, other: str):
+    """The marker of a busy loop took away its finding and let the check for the other shape report the same line."""
+    reason = "the caller cancels the task from outside"
+    _write(tmp_path, "a.py", source.format(marker=f"  # audit-exempt: {check} -- {reason}"))
+    assert scan_retry_loops(tmp_path) == []
+    _write(tmp_path, "a.py", source.format(marker=f"  # audit-exempt: {other} -- {reason}"))
+    assert [f.check for f in scan_retry_loops(tmp_path)] == [check]

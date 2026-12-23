@@ -370,15 +370,15 @@ def _line_text(src_lines: list[str], lineno: int) -> str:
 
 
 # Inline exemption marker: ``# audit-exempt: <check_id> -- <reason>`` on the finding's own line.
-# The reason is mandatory and must be non-empty; a marker without one is not an exemption.
-_EXEMPT_RE = re.compile(r"#\s*audit-exempt:\s*(?P<check>[A-Za-z0-9_]+)\s*--\s*(?P<reason>\S.{18,}?)\s*$")
+# The reason is mandatory and has at least 20 characters; a marker with a shorter one is not an exemption.
+_EXEMPT_RE = re.compile(r"#\s*audit-exempt:\s*(?P<check>[A-Za-z0-9_]+)\s*--\s*(?P<reason>\S.{18,}\S)\s*$")
 
 
 def is_line_exempt(src_lines: list[str], lineno: int, check: str) -> bool:
     """Whether 1-based line ``lineno`` carries a valid ``audit-exempt`` marker naming ``check``.
 
-    A marker for a different check does not suppress, and a marker whose reason is empty or missing
-    does not suppress either. Scanners call this on the line they would report, so the exemption
+    A marker for a different check does not suppress, and a marker whose reason is missing or shorter than
+    20 characters does not suppress either. Scanners call this on the line they would report, so the exemption
     lives beside the code it excuses and survives edits elsewhere in the file.
     """
     if not 1 <= lineno <= len(src_lines):
