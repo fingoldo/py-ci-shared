@@ -617,6 +617,29 @@ def test_a_name_that_the_file_gives_to_the_module_is_not_reported(tmp_path, gift
 
 
 @pytest.mark.parametrize(
+    "patch",
+    [
+        "def test(monkeypatch):\n    monkeypatch.setattr('pkg.helpers.new', 1)",
+        "def test(monkeypatch):\n    monkeypatch.setattr(helpers, 'new', 1, raising=True)",
+        "def test(monkeypatch):\n    monkeypatch.delattr(helpers, 'new')",
+        "from unittest.mock import patch\nwith patch('pkg.helpers.new'):\n    pass",
+        "from unittest import mock\nmock.patch.object(helpers, 'new').start()",
+        "from unittest import mock\nmock.patch.multiple(helpers, new=1).start()",
+    ],
+)
+def test_a_patch_that_fails_without_the_name_does_not_give_it(tmp_path, patch):
+    """Such a patch of a deleted constant raises ``AttributeError`` itself, and it vouched for the read beside it."""
+    files = {"pkg/__init__.py": "", "pkg/helpers.py": HELPERS, "user.py": f"from pkg import helpers\n{patch}\nprint(helpers.new)\n"}
+    line = len(files["user.py"].splitlines())
+    assert _hits(tmp_path, files) == [f"user.py:{line}:'helpers.new'"]
+
+
+def test_a_builtin_can_be_patched_into_any_module(tmp_path):
+    user = "from unittest.mock import patch\nfrom pkg import helpers\nwith patch('pkg.helpers.open'):\n    helpers.open.assert_not_called()\n"
+    assert _hits(tmp_path, {"pkg/__init__.py": "", "pkg/helpers.py": HELPERS, "user.py": user}) == []
+
+
+@pytest.mark.parametrize(
     "body",
     [
         "import lazy_loader as lazy\n__getattr__, __dir__, __all__ = lazy.attach(__name__, ['made'])\n",

@@ -19,8 +19,9 @@ ImportError: m = None``); a submodule whose package binds the same name to somet
 folder leads to (name its folder in ``resolve_roots``).
 Never reported: dunder attributes; a name that the alias's scope asks for (``hasattr(alias, "NAME")``, ``"NAME" in dir(alias)``);
 a name that the file gives to the module itself, through any alias (``alias.NAME = ..``, ``vars(alias)["NAME"] = ..``,
-``setattr``, ``monkeypatch.setattr``, ``patch``, ``patch.object``, ``patch.multiple``, also as ``"module.NAME"``); and a read under
-``try/except AttributeError``, ``pytest.raises(AttributeError)``, ``assertRaises`` or ``contextlib.suppress``.
+``setattr``, and ``monkeypatch.setattr`` with ``raising=False`` or ``patch`` with ``create=True``, also as ``"module.NAME"``; without
+these the call itself fails on a name that the module lacks); and a read under ``try/except AttributeError``,
+``pytest.raises(AttributeError)``, ``assertRaises`` or ``contextlib.suppress``.
 ``getattr(alias, "NAME", default)`` is not an attribute read. Only the first level of ``alias.NAME.other`` is checked.
 
 Usage in a consumer's meta test::
@@ -42,12 +43,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, SourceError, child_nodes, nodes_of, parse_source, scan_python
+from ._core import Baseline, Finding, SourceError, child_nodes, nodes_of, parse_source, scan_python
 from ._core import walk as shared_walk
 from ._core.ast_try import TRY_NODES
 from ._core.gate_contract import check_scan
-from ._core.shared_helpers import argument, constant_of, text_of
+from ._core.shared_helpers import constant_of, text_of
 from ._core.source import resolve_cached
+from ._patch_calls import replaced_names
 from ._phantom_vocabulary import stdlib_names
 from .unresolved_imports import _expected_errors, _is_dynamic_module, _literal_dunder_all, _module_level_nodes, _module_names, _names_bound_by, _names_in
 
@@ -67,10 +69,6 @@ PathLike = Union[str, "os.PathLike[str]"]
 
 _SCOPE_TYPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
 _COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)
-#: ``setattr(m, "X", v)``, ``delattr(m, "X")``, ``monkeypatch.setattr(m, "X", v)``, ``patch.object(m, "X")`` define or remove X on purpose
-_PATCH_CALLS = frozenset({"setattr", "delattr", "object", "patch", "multiple"})
-#: What ``patch.multiple(m, X=1, create=True)`` takes for itself; every other keyword is a name of *m*.
-_PATCH_OPTIONS = frozenset({"target", "spec", "create", "spec_set", "autospec", "new_callable"})
 _SUFFIXES = (".py", ".pyd", ".so")
 
 
@@ -464,8 +462,7 @@ def _listed_module(node: ast.expr) -> "Optional[ast.expr]":
 
 def _given_names(tree: ast.Module) -> "Iterator[tuple[Union[ast.expr, str], str]]":
     """``(module, name)`` for each name that the file gives to a module or takes from it: the module as it is written there, or its dotted name from the text of
-    ``patch("pkg.helpers.NAME")``."""
-    aliases = ImportAliases.from_tree(tree)
+    ``patch("pkg.helpers.NAME", create=True)``."""
     for node in shared_walk(tree):
         if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
             yield node.value, node.attr
@@ -473,25 +470,8 @@ def _given_names(tree: ast.Module) -> "Iterator[tuple[Union[ast.expr, str], str]
             module, key = _listed_module(node.value), constant_of(node.slice, tree)
             if module is not None and key is not None:
                 yield module, str(key.value)
-        elif isinstance(node, ast.Call) and aliases.called(node) in _PATCH_CALLS:
-            yield from _patched_names(node, tree, aliases.called(node) or "")
-
-
-def _patched_names(call: ast.Call, tree: ast.Module, function: str) -> "Iterator[tuple[Union[ast.expr, str], str]]":
-    """What :func:`_given_names` yields for one call of ``setattr``, ``delattr``, ``patch``, ``patch.object`` or ``patch.multiple``."""
-    target = argument(call, 0, "target")
-    if target is None:
-        return
-    text = text_of(target, tree)
-    if function == "multiple":
-        yield from ((text or target, keyword.arg) for keyword in call.keywords if keyword.arg and keyword.arg not in _PATCH_OPTIONS)
-    elif text is not None:
-        module, _, name = text.rpartition(".")
-        yield module, name
-    else:
-        name_given = text_of(argument(call, 1, "name", "attribute"), tree)
-        if name_given is not None:
-            yield target, name_given
+        elif isinstance(node, ast.Call):
+            yield from ((replaced.owner, replaced.name) for replaced in replaced_names(node, tree) if replaced.creates)
 
 
 _SCOPE_NODES = (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
