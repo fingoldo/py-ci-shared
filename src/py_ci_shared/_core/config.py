@@ -53,6 +53,8 @@ BUDGET_MODES = ("warn", "fail", "off")
 SKIP_MODES = ("ok", "fail")
 RESERVED_KEYS = frozenset({"module", "entry", "budget_s", "enabled"})
 #: Boolean keys of the table that load the opt-in pytest plugin of the same name (``py_ci_shared.<key>``).
+#: The keys of ``[tool.py_ci_shared]`` itself. `secret_shapes` is the data table of the tracked_secret_shapes gate (name = regex), read by that gate.
+TABLE_KEYS = ("enable", "budget", "skip", "gates", "secret_shapes")
 PLUGIN_KEYS = ("resource_leak_guard", "stub_signature_guard", "secret_safe_test_output", "offline_suite_without_credentials")
 
 # Keyword names whose value is one path, and those whose value is a list of paths (globs expanded).
@@ -164,8 +166,8 @@ def load_config(repo_root: Path) -> Optional[RepoConfig]:
     skip = table.get("skip", "ok")
     if skip not in SKIP_MODES:
         raise ConfigError(f"{_shown(pyproject)}: [tool.py_ci_shared] skip = {skip!r}; expected one of {SKIP_MODES}")
-    # `secret_shapes` is the data table of the tracked_secret_shapes gate (name = regex), read by that gate, not by the plugin.
-    unknown = set(table) - {"enable", "budget", "skip", "gates", "secret_shapes", *PLUGIN_KEYS}
+    valid = sorted({*TABLE_KEYS, *PLUGIN_KEYS})
+    unknown = set(table) - set(valid)
     if unknown:
         valid = sorted({"enable", "budget", "skip", "gates", "secret_shapes", *PLUGIN_KEYS})
         raise ConfigError(

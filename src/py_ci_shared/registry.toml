@@ -1851,6 +1851,13 @@ since = "1.17.0"
 summary = "Exception handlers that swallow a broad or I/O failure and carry on with the state the failure left behind"
 
 [[gate]]
+name = "sync_and_push"
+kind = "cli"
+since = "1.23.18"
+cli = true
+summary = "Fetch, merge and push a branch that other sessions push to, again while the remote moves; stops at a conflict or a failed hook"
+
+[[gate]]
 name = "systemexit_in_library"
 kind = "gate"
 entries = ["assert_no_systemexit_in_library"]
@@ -2107,6 +2114,14 @@ kind = "cli"
 since = "1.17.0"
 cli = true
 summary = "Which worktrees, branches and leftover directories can go, and which still hold work"
+
+[[gate]]
+name = "wrap_prepush_hooks"
+kind = "gate"
+entries = ["assert_pre_push_hooks_under_lock"]
+since = "1.23.18"
+cli = true
+summary = "A repository's heavy pre-push hooks (pytest, mypy, tox) start behind the host gate lock; the command line puts them there"
 
 [[gate]]
 name = "wrapper_protocol_parity"

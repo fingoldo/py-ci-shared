@@ -132,6 +132,7 @@ NON_CORPUS: dict[str, str] = {
     "unexecuted_function_bodies": "reads a coverage.py JSON report of the consumer's unit run, which a repo checkout does not contain",
     "unresolved_imports": "needs a module index and the repo's resolvable prefixes",
     "version_tag_currency": "compares manifests against the git tags of another repo",
+    "wrap_prepush_hooks.find_unwrapped": "takes the text of one pre-commit config, not a corpus",
 }
 
 

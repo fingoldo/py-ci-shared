@@ -1,0 +1,13 @@
+﻿repos:
+  - repo: local
+    hooks:
+      - id: seed-types
+        name: types
+        entry: python -m mypy src
+        language: system
+        stages: [pre-push]
+      - id: words
+        name: words
+        entry: python tools/words.py
+        language: system
+        stages: [pre-push]

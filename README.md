@@ -421,6 +421,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`stub_signature_parity`](src/py_ci_shared/stub_signature_parity.py) | gate | 1.21.0 | `assert_stub_signature_parity` | A monkeypatched stub must accept every parameter of the callable it replaces |
 | [`survivorship_scoring`](src/py_ci_shared/survivorship_scoring.py) | gate | 1.17.0 | `assert_no_survivorship_scoring` | A metric scored only on the rows where the prediction happened to be finite |
 | [`swallowed_exceptions`](src/py_ci_shared/swallowed_exceptions.py) | gate | 1.17.0 | `assert_no_swallowed_exceptions` | Exception handlers that swallow a broad or I/O failure and carry on with the state the failure left behind |
+| [`sync_and_push`](src/py_ci_shared/sync_and_push.py) | cli | 1.23.18 | `main` | Fetch, merge and push a branch that other sessions push to, again while the remote moves; stops at a conflict or a failed hook |
 | [`systemexit_in_library`](src/py_ci_shared/systemexit_in_library.py) | gate | 1.23.8 | `assert_no_systemexit_in_library` | ``sys.exit()`` or ``raise SystemExit`` inside a library function that background threads and importers can reach |
 | [`target_leak_canary`](src/py_ci_shared/target_leak_canary.py) | gate | 1.23.8 | `assert_no_train_target_leak` (+1) | A feature builder that fits on the training rows must not return features that correlate with a pure-noise target on those same rows |
 | [`teeth_sweep`](src/py_ci_shared/teeth_sweep.py) | cli | 1.4.0 | `main` | Does anything actually FAIL if an audit fix is undone? Mutate, run the suite, restore |
@@ -458,6 +459,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`workflow_installs_pinned`](src/py_ci_shared/workflow_installs_pinned.py) | gate | 1.23.17 | `assert_workflow_installs_pinned` | A CI step that clones or pip-installs a first-party repo from git must pin a commit |
 | [`workflow_runner_labels`](src/py_ci_shared/workflow_runner_labels.py) | gate | 1.20.0 | `assert_workflow_runner_labels_pinned` | Workflows use no moving ``*-latest`` runner label, and pinned actions have a github-actions update channel; ``--fix`` rewrites both |
 | [`worktree_hygiene`](src/py_ci_shared/worktree_hygiene.py) | cli | 1.17.0 | `main` | Which worktrees, branches and leftover directories can go, and which still hold work |
+| [`wrap_prepush_hooks`](src/py_ci_shared/wrap_prepush_hooks.py) | gate | 1.23.18 | `assert_pre_push_hooks_under_lock` | A repository's heavy pre-push hooks (pytest, mypy, tox) start behind the host gate lock; the command line puts them there |
 | [`wrapper_protocol_parity`](src/py_ci_shared/wrapper_protocol_parity.py) | gate | 1.21.0 | `assert_wrapper_protocol_parity` | A wrapper that copies some of a protocol's attributes from its inner callable must copy all of them |
 
 <!-- gate-catalogue:end -->
@@ -487,6 +489,10 @@ this table exists.
 [tool.py_ci_shared]
 enable = ["naive_utcnow"]            # gates run with their defaults
 budget = "warn"                      # past a gate's runtime budget: "warn" (default), "fail" or "off"
+skip = "ok"                          # a gate that skips because it has nothing to judge: "ok" (default) or "fail"
+
+[tool.py_ci_shared.secret_shapes]    # name = regex: what `tracked_secret_shapes` looks for; no other gate reads it
+seedbox = "seedtok_[0-9a-f]{32}"
 
 [tool.py_ci_shared.gates.function_length]    # a table enables the gate; its keys are the entry function's kwargs
 files = ["src/**/*.py"]
@@ -526,6 +532,33 @@ With the table in place:
 - `py-ci-shared run-all` runs the same gates without pytest's collection, for a pre-commit hook or a CI step.
 - Each gate is timed. Past its budget the pytest item warns (`PytestWarning`) and `run-all` prints a `BUDGET`
   line; with `budget = "fail"` both fail.
+
+## Environment variables
+
+A switch is on for `1`, `true`, `yes` or `on`. A value that is no switch word or no number is reported with its variable and then ignored.
+
+| Variable | What it does |
+|---|---|
+| `PY_CI_SHARED_REFRESH` | The baselines to rewrite in this run: names separated by commas, or `all`. |
+| `PY_CI_SHARED_REFRESH_ALLOW_GROW` | Switch: a refresh may add entries. Without it, it only removes what is gone. |
+| `PY_CI_SHARED_NO_CACHE` | Switch: run every gate, also one that passed on the same files before. |
+| `PY_CI_SHARED_TRACEBACK` | Switch: print the whole traceback of a gate that crashed. |
+| `PY_CI_SHARED_GIT_TIMEOUT_S` | Seconds that one git command may take (120). Here a value that is no number is an error. |
+| `PY_CI_SHARED_MAX_SCANNED_BYTES` | The largest source file that is read, in bytes (16777216). A larger one is reported as unread. |
+| `PY_CI_SHARED_PARSE_CACHE_MB` | Memory for parsed files, in MiB: half of the machine's memory up to 8192; `0` is no limit. |
+| `PY_CI_SHARED_AUDIT_MAX_WORKERS` | The most worker processes of the code audit; `1` runs it in one process. Default: what fits in the free memory. |
+| `PY_CI_SHARED_AUDIT_POOL_MIN_BYTES` | The code audit starts worker processes from this many bytes of source on (65536). |
+| `PY_CI_SHARED_SYMBOL_CACHE_DIR` | Where the names defined in a repository are kept between runs (`~/.cache/py-ci-shared`). |
+| `PY_CI_SHARED_WORKERS` / `PY_CI_SHARED_WORKER_GIB` | The pytest-xdist workers that the plugin starts (`0`: none), or the memory it counts for each (1.5). |
+| `PY_CI_WORKERS` | The number that `worker_budget` prints instead of measuring the machine. |
+| `PY_CI_SHARED_SRC_PATH` / `PY_CI_SHARED_VULTURE_WHITELIST` | Defaults for `--src-path` and `--whitelist` of the warn-only hooks. |
+| `PY_CI_SHARED_DIR` | A checkout of this repository: ruff's `extend` reads its configs, `sync_and_push` installs `host-gate-lock` from it. `py-ci-setup-env` sets it. |
+| `PY_CI_SHARED_CACHE` / `PG_BIN` | Where `embedded_postgres` unpacks the server (`~/.cache/py-ci-shared`), or a folder that already holds `initdb`. |
+| `BLACK_CMD` / `EXTRA_EXCLUDED_DIRS` | The black that `black_filtered_apply` starts, and folder names it leaves out, separated by commas. |
+| `CLANG_TIDY` / `CUDA_PATH` / `CUDA_HOME` | Where the CUDA tools find clang-tidy and the toolkit. |
+| `CONSUMER_READ_TOKEN` | The token with which the scheduled jobs of this repository read private consumers. |
+| `AUTOPSIA_GATE_LOCK_DIR` / `AUTOPSIA_GATE_LOCK_WAIT_S` / `AUTOPSIA_GATE_LOCK_STALE_S` | `host_gate_lock`: the folder of its queue, the longest wait, and the age from which an entry without a living owner counts as left behind. |
+| `AUTOPSIA_GATE_LOCK_TICKET` / `PY_CI_SHARED_CLI` / `PY_CI_SHARED_STALE_SWEEP_OUT` | Set by the package for the processes it starts. Do not set them yourself. |
 
 ## Command line
 
@@ -1113,6 +1146,19 @@ this package) makes `py_ci_shared` importable in that Python. Idempotent; safe t
 including after `pre-commit install` regenerates the hook files (which resets this override).
 
 Re-running `python -m py_ci_shared.install_safe_hook` after each `pre-commit install` (or `pre-commit autoupdate`) is the only maintenance this needs.
+
+## Tools for a shared developer machine
+
+For a machine on which several sessions work and push at the same time. `safe_precommit` (above) protects unstaged changes; these three keep the
+heavy hooks and the pushes apart:
+
+- `host_gate_lock` runs one heavy command at a time on the machine, in the order of arrival, and waits until enough memory is free:
+  `python -m host_gate_lock --label mypy -- python -m mypy src`. It is a package of its own, so that reinstalling this one never breaks a hook; its
+  [README](packages/host_gate_lock/README.md) has the install command. Its options follow its own version number.
+- `python -m py_ci_shared.wrap_prepush_hooks CHECKOUT [--write]` puts the heavy pre-push hooks of a repository behind that lock. Without `--write` it
+  prints the change. `assert_pre_push_hooks_under_lock(REPO_ROOT / ".pre-commit-config.yaml")` in a meta-test keeps a new hook from being forgotten.
+- `python -m py_ci_shared.sync_and_push [--branch NAME]` fetches, merges and pushes, and does so again when somebody else was faster. It never forces,
+  resets or stashes, and stops at a conflict (exit 3) or a failed hook (exit 4).
 
 ## Checks derived from the 2026-09-02 Flutter audit round
 

@@ -306,6 +306,11 @@ CANARIES: dict[str, Canary] = {
             token="seed step",
             parses=False,  # a line scanner by design; GitHub itself rejects a workflow that is not YAML
         ),
+        Canary(
+            "wrap_prepush_hooks",
+            lambda d: _gate("wrap_prepush_hooks").assert_pre_push_hooks_under_lock(d / ".pre-commit-config.yaml"),
+            token="seed-types",
+        ),
         Canary("ci_workflow_timeout_gate", lambda d: _gate("ci_workflow_timeout_gate").assert_all_jobs_have_timeout(d / "seed.yml"), token="seed_job"),
         Canary(
             "ci_install_covers_conftest",
