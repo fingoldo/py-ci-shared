@@ -226,6 +226,8 @@ def _atom(pattern: str, i: int) -> Optional[tuple[int, Optional[str]]]:
         if i + 1 >= len(pattern):
             return None
         nxt = pattern[i + 1]
+        if nxt in "xuUN" or nxt.isdigit():
+            return None  # \x41, \u0041, \101: the characters after the letter belong to the escape and are not text
         return i + 2, (nxt if (not nxt.isalnum() and nxt.isascii()) else None)
     if ch in "^$.":
         return i + 1, None
@@ -375,11 +377,12 @@ def _scan_files(
     """Judge the named work-tree files (the pre-commit route)."""
     for item in sorted({Path(f) for f in files}):
         rel = item.as_posix()
-        if _excluded(rel, patterns):
+        file = item if item.is_absolute() else root / item
+        if _excluded(rel, patterns) or file.is_symlink():  # the index route reads no symlink either: git stores the name it points to, not that file
             report.skipped_excluded += 1
             continue
         try:
-            data: Optional[bytes] = (item if item.is_absolute() else root / item).read_bytes()
+            data: Optional[bytes] = file.read_bytes()
         except OSError:
             data = None
         _check_blob(rel, data, compiled, report, allow_marker, max_bytes)

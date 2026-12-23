@@ -38,6 +38,7 @@ v1.23.27 was tagged but never published (its Release run failed on lint and type
 - **Behaviour change**: `secret_assertion_operands` knows a resolver or `os.environ` under another import name, and quotes an operand without the text of its literals; a credential written in a test went into the log. What to do: compare a property of the value (`bool(dsn)`, its length), as the message says.
 - **Behaviour change**: `llm_call_archive_gate` finds a provider class under another import name, and accepts an archive wrapper under another name. What to do: wrap the named provider.
 - **Behaviour change**: `route_literal_after_catchall` judges all ways to register a route: `api_route`, `add_api_route`, `add_route`, `head`, `options`, `trace` and websocket routes, `path=`, a path held in a constant, and `{name:str}`. Routes are compared per method and per router object; a path with a trailing slash, two routers with the same variable name and decorators in reverse order are no longer reported. What to do: move the named literal route above the parameter route.
+- **Behaviour change**: `tracked_secret_shapes` no longer skips a file when the shape is written with `\x`, `\u` or a backreference, and does not read what a tracked symbolic link points to. What to do: remove the secret that is found and rotate it.
 
 ## 1.23.27
 

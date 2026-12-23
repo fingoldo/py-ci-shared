@@ -203,6 +203,18 @@ def test_a_file_that_cannot_be_read_is_an_error_unless_allowed(tmp_path):
     assert report.unreadable == ["gone.txt"] and report.scanned == 1
 
 
+def test_a_named_symlink_is_skipped_like_the_index_route_skips_it(tmp_path):
+    outside = tmp_path / "outside.txt"
+    outside.write_text(f"{FAKE}\n", encoding="utf-8")
+    repo = _repo(tmp_path, {"a.txt": b"x\n"})
+    try:
+        (repo / "link.txt").symlink_to(outside)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"this host cannot create symlinks: {exc}")
+    report = tss.scan_tracked_secret_shapes(repo, shapes=ONE, files=["a.txt", "link.txt"])
+    assert (report.findings, report.unreadable, report.scanned, report.skipped_excluded) == ([], [], 1, 1)
+
+
 def test_cli_files_mode_checks_only_the_named_files_and_exit_codes(tmp_path, capsys):
     repo = _repo(tmp_path, {"pyproject.toml": WIDE_CONFIG, "bad.py": f"{FAKE}\n".encode(), "good.py": b"x = 1\n"})
     assert tss.main(["--root", str(repo), "good.py"]) == 0
@@ -260,10 +272,23 @@ def test_the_gate_still_fails_on_a_malformed_config_and_on_a_real_finding(tmp_pa
         ("abcd|efgh", None),
         ("a{2}bcd", "bcd"),
         (r"\d{3}xyz", "xyz"),
+        (r"prefix\x41suffix", None),  # an escape that spells a character: its digits are no text
+        (r"prefix\u0041suffix", None),
+        (r"prefix\U00000041suffix", None),
+        (r"prefix\101suffix", None),
+        (r"abc\0def", None),
+        (r"abc\ndef", "abc"),
     ],
 )
 def test_required_literal(pattern, literal):
     assert tss.required_literal(pattern) == literal
+
+
+@pytest.mark.parametrize("dash", [r"\x2d", r"\u002d", r"\055"])
+def test_a_shape_that_spells_a_character_as_an_escape_finds_the_committed_text(tmp_path, dash):
+    # the prefilter took "2dkey" for text every match holds, so no blob was read and the committed value passed
+    repo = _repo(tmp_path, {"a.py": f'x = "sk-key{"0f" * 10}"\n'.encode()})
+    assert _at(tss.find_tracked_secret_shapes(repo, shapes={"seeded": f"sk{dash}key[0-9a-f]{{20}}"})) == [("a.py", 1)]
 
 
 def test_every_text_a_regex_matches_holds_its_required_literal():
