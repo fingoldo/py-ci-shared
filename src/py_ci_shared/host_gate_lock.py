@@ -734,7 +734,11 @@ def main(argv: list[str] | None = None) -> int:
     opts = _parse_options(args)
     if opts is None:
         return 2
-    lock = HostGateLock(label=opts.label, wait_s=opts.wait_s, stale_s=opts.stale_s)
+    try:
+        lock = HostGateLock(label=opts.label, wait_s=opts.wait_s, stale_s=opts.stale_s)
+    except RuntimeError as exc:  # neither the variable nor a home directory says where the lock is
+        _write(sys.stderr, f"[gate-lock] ERROR: {exc} Name a folder for the lock in {ENV_DIR}. The gate did NOT run.")
+        return EXIT_NOT_STARTED
     if opts.status:
         return _status(lock)
     if not cmd:

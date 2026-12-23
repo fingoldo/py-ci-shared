@@ -49,7 +49,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Baseline, CorpusError, Finding, ImportAliases, ParsedFile, nodes_of, read_source, scan_python
-from ._core.cache_files import drop_old_entries, read_cache_json, user_cache_dir, write_cache_json
+from ._core.cache_files import cache_home, drop_old_entries, read_cache_json, user_cache_dir, write_cache_json
 from ._core import walk as shared_walk
 from ._core.shared_helpers import leaves
 from ._core.source import read_bytes_cached, resolve_cached
@@ -244,12 +244,12 @@ def _result_dir() -> Path:
     """Per-user cache of vermin results, under the home directory (not the shared temp directory: another user must not plant entries).
 
     Created once per home directory and process: a ``mkdir`` per file made 3,600 system calls for nothing."""
-    return _result_dir_of(str(Path.home()))
+    return _result_dir_of(cache_home())
 
 
 @functools.lru_cache(maxsize=4)
-def _result_dir_of(home: str) -> Path:
-    directory = user_cache_dir("py_ci_shared", "vermin", home=Path(home))
+def _result_dir_of(home: Path) -> Path:
+    directory = user_cache_dir("py_ci_shared", "vermin", within=home)
     drop_old_entries(directory)
     return directory
 

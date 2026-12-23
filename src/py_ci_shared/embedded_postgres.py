@@ -19,6 +19,7 @@ CLI::
 """
 
 from __future__ import annotations
+from ._core.cache_files import cache_home
 from ._core.console import write_text
 
 import argparse
@@ -65,15 +66,18 @@ _EXE = ".exe" if os.name == "nt" else ""
 
 
 def cache_bin_dir() -> Path:
-    """Where ``fetch`` unpacks the server binaries: ``$PY_CI_SHARED_CACHE`` or ``~/.cache/py-ci-shared``, then ``pginstall/bin``."""
-    base = Path(os.environ.get("PY_CI_SHARED_CACHE") or Path.home() / ".cache" / "py-ci-shared")
+    """Where ``fetch`` unpacks the server binaries: ``$PY_CI_SHARED_CACHE`` or ``~/.cache/py-ci-shared``, then ``pginstall/bin``.
+
+    ``OSError`` when the variable is not set and nobody knows the home directory."""
+    base = Path(os.environ.get("PY_CI_SHARED_CACHE") or cache_home() / "py-ci-shared")
     return base / "pginstall" / "bin"
 
 
 def find_pg_bin(explicit: "str | None" = None) -> "Path | None":
     """A directory holding ``initdb`` and ``pg_ctl``: *explicit*, ``$PG_BIN``, the ``fetch`` cache, an installed ``pgserver``, or PATH."""
     candidates = [Path(value) for value in (explicit, os.environ.get("PG_BIN")) if value]
-    candidates.append(cache_bin_dir())
+    with contextlib.suppress(OSError):  # swallow-ok: without a home directory nothing was fetched, and the other places are looked at
+        candidates.append(cache_bin_dir())
     try:
         import pgserver  # type: ignore[import-not-found]
 
@@ -454,7 +458,7 @@ def main(args: "Sequence[str] | None" = None) -> int:
     """Command line entry point of the embedded Postgres helper: ``fetch`` downloads the binaries, ``run`` runs a command against a throwaway server."""
     parser = argparse.ArgumentParser(prog="python -m py_ci_shared.embedded_postgres")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("fetch", help=f"download the pgserver {PGSERVER_VERSION} binaries into {cache_bin_dir().parent}")
+    sub.add_parser("fetch", help=f"download the pgserver {PGSERVER_VERSION} binaries into $PY_CI_SHARED_CACHE or ~/.cache/py-ci-shared")
     r = sub.add_parser("run", help="run a command with a throwaway server's DSN in an environment variable")
     r.add_argument("--env", required=True, help="the environment variable to set to the DSN")
     r.add_argument("--pg-bin", default=None)
@@ -462,6 +466,10 @@ def main(args: "Sequence[str] | None" = None) -> int:
     r.add_argument("command", nargs=argparse.REMAINDER)
     ns = parser.parse_args(args)
     if ns.cmd == "fetch":
+        try:
+            cache_bin_dir()
+        except OSError as exc:
+            parser.error(f"{exc} Name a folder in PY_CI_SHARED_CACHE.")
         write_text(f"{fetch()}\n")
         return 0
     # Only the separator itself: a `--` further on belongs to the command (`pytest -- -x`, `git log -- path`).

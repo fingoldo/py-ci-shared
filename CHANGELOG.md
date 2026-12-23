@@ -84,6 +84,7 @@ v1.23.27 was tagged but never published (its Release run failed on lint and type
 - `PY_CI_SHARED_PARSE_CACHE_MB` limits the memory again: nine gates, `swallowed_exceptions` and `unsafe_deserialization` among them, kept every file they had judged parsed until the end of the run. Nothing to do.
 - The caches under `~/.cache` leave no temporary file behind when the disk is full, and entries that nobody has asked for in 30 days are removed; the caches only ever grew. Nothing to do.
 - **Behaviour change**: the reason of an `# audit-exempt: <check> -- <reason>` marker needs the documented 20 characters; 19 were accepted. The marker of an accepted busy retry loop no longer turns it into an `unbounded_retry_loop` finding. What to do: write a longer reason where the finding comes back.
+- Without a known home directory (neither `HOME` nor `USERPROFILE` is set) the gates run without their caches; each of them ended with an error. When the home directory lies inside the repository, `run-all` remembers no result, because its own record changed the tree. Nothing to do.
 
 ## 1.23.27
 

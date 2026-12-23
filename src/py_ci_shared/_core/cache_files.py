@@ -26,11 +26,19 @@ _LEFTOVER = re.compile(r"\.?(?:[0-9a-f]{64}|file-digests)(?:\.json)?\.\w+\.tmp|[
 _swept: "set[str]" = set()
 
 
-def user_cache_dir(*parts: str, home: Optional[Path] = None) -> Path:
-    """``~/.cache/<parts>``, created when it is missing and private to its owner on POSIX.
+def cache_home() -> Path:
+    """``~/.cache``, which need not exist. ``OSError`` when nobody knows the home directory: to a cache that is one more folder it cannot write to."""
+    try:
+        return Path.home() / ".cache"
+    except RuntimeError as exc:  # no HOME or USERPROFILE, and on POSIX a user id that the password database does not know
+        raise OSError(str(exc)) from exc
+
+
+def user_cache_dir(*parts: str, within: Optional[Path] = None) -> Path:
+    """``~/.cache/<parts>`` (or ``<within>/<parts>``), created when it is missing and private to its owner on POSIX.
 
     Under the home directory and not the shared temp directory: another local user must not be able to plant an entry there."""
-    path = (home or Path.home()).joinpath(".cache", *parts)
+    path = (within or cache_home()).joinpath(*parts)
     path.mkdir(parents=True, exist_ok=True)
     if os.name == "posix":
         os.chmod(path, 0o700)

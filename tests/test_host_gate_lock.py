@@ -669,6 +669,18 @@ def test_a_command_that_does_not_exist_is_reported_and_the_lock_is_free_again(tm
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="only Windows needs the PATH lookup for a .cmd shim")
+def test_without_a_home_directory_the_message_names_the_variable(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """A traceback with exit code 1 looks like a gate that has found something."""
+
+    def nobody(_cls: type) -> Path:
+        raise RuntimeError("Could not determine home directory.")
+
+    monkeypatch.setattr("pathlib.Path.home", classmethod(nobody))
+    monkeypatch.delenv(hgl.ENV_DIR, raising=False)
+    assert hgl.main(["--", sys.executable, "-c", "raise SystemExit(0)"]) == hgl.EXIT_NOT_STARTED
+    assert hgl.ENV_DIR in capsys.readouterr().err
+
+
 def test_a_cmd_shim_on_the_path_is_started_by_its_bare_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()

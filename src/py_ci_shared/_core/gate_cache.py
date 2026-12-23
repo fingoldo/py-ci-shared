@@ -13,7 +13,8 @@ uses the network (its answer can change without a file changing), and one whose 
 digest). ``PY_CI_SHARED_NO_CACHE=1`` disables the cache; that is also the way to judge again after a change in code outside the repository that a gate
 runs without naming it: a sibling checkout installed in editable mode, or a program such as ``clang-tidy``. Neither is in the key.
 
-The cache lives under ``~/.cache/py_ci_shared``, one file per repository (keyed by its resolved path), never in the repository itself.
+The cache lives under ``~/.cache/py_ci_shared``, one file per repository (keyed by its resolved path), never in the repository itself: when the home
+directory is a folder of the repository, nothing is remembered.
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .. import __version__ as package_version
-from .cache_files import read_cache_json, user_cache_dir, write_cache_json
+from .cache_files import cache_home, read_cache_json, user_cache_dir, write_cache_json
 from .corpus import git_listing
 from .env_values import env_flag
 from .errors import CoreError
@@ -216,9 +217,17 @@ def _tool_identity() -> dict[str, Optional[str]]:
     return {name: _installed_version(name) for name in _TOOLS}
 
 
+def _describes_itself(repo_root: Path) -> bool:
+    """Whether the cache would lie in the tree that it describes, as with ``HOME=<repository>/.home``: every record would change the next digest."""
+    try:
+        return cache_home().resolve().is_relative_to(repo_root.resolve())
+    except OSError:  # best-effort: nobody knows the home directory, so there is no cache in the tree or anywhere else
+        return False
+
+
 def key_for(repo_root: Path, module: str, entry: Optional[str], kwargs: dict[str, Any], budget: Optional[float], tree: str) -> Optional[str]:
-    """The cache key, or None when this run must not be cached (it uses the network, or reads outside the repository)."""
-    if _kwargs_ask_for_network(kwargs) or _outside(repo_root, kwargs):
+    """The cache key, or None when this run must not be cached (it uses the network, reads outside the repository, or the cache would be a part of it)."""
+    if _kwargs_ask_for_network(kwargs) or _outside(repo_root, kwargs) or _describes_itself(repo_root):
         return None
     payload = json.dumps(
         {
@@ -244,7 +253,7 @@ def _store_dir() -> Path:
 
 
 def _store_path(repo_root: Path) -> Path:
-    tag = hashlib.sha256(repo_root.resolve().as_posix().encode("utf-8")).hexdigest()[:16]
+    tag = hashlib.sha256(repo_root.resolve().as_posix().encode("utf-8", "surrogatepass")).hexdigest()[:16]
     return _store_dir() / f"{tag}.json"
 
 

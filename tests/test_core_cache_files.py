@@ -10,10 +10,11 @@ from typing import Any, Callable
 
 import pytest
 
-from py_ci_shared import _repo_symbol_scan, api_floor
+from py_ci_shared import _repo_symbol_scan, api_floor, embedded_postgres
 from py_ci_shared._core import cache_files, gate_cache
 from py_ci_shared._core.cache_files import KEEP_DAYS, drop_old_entries, read_cache_json, user_cache_dir, write_cache_json
 from py_ci_shared.code_audit import _scan_cache
+from py_ci_shared.code_audit.registry import run_all_checked
 
 HEX = "0123456789abcdef" * 4
 
@@ -28,6 +29,18 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> "Any":
     api_floor._result_dir_of.cache_clear()
     yield home
     api_floor._result_dir_of.cache_clear()
+
+
+@pytest.fixture
+def no_home(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A process that was started without ``USERPROFILE``, or without ``HOME`` by a user id that the password database does not know."""
+
+    def nobody(_cls: type) -> Path:
+        raise RuntimeError("Could not determine home directory.")
+
+    monkeypatch.setattr("pathlib.Path.home", classmethod(nobody))
+    for name in ("PY_CI_SHARED_SYMBOL_CACHE_DIR", "PY_CI_SHARED_CACHE", "PG_BIN"):
+        monkeypatch.delenv(name, raising=False)
 
 
 def _store_digests(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -67,6 +80,32 @@ def test_a_write_that_fails_leaves_the_old_file_and_nothing_else(cache, home, mo
     assert _files(home) == before
 
 
+@pytest.mark.parametrize("cache", [name for name in WRITES if name not in ("code audit digests", "repository symbols")])
+def test_without_a_home_directory_nothing_is_written_and_nothing_fails(cache, no_home, monkeypatch):
+    """``Path.home()`` raises ``RuntimeError`` then, and every handler here waits for ``OSError``: each gate ended with exit code 2."""
+    WRITES[cache](monkeypatch)
+
+
+def test_without_a_home_directory_every_file_is_judged(no_home, tmp_path):
+    source = tmp_path / "module.py"
+    source.write_text("def same(x):\n    return x == float('nan')\n", encoding="utf-8")
+    _aged(source, 1, source.read_text(encoding="utf-8"))
+    for _ in range(2):
+        findings, failed = run_all_checked(tmp_path, checks=["nan_equality"], parallel=False)
+        assert [finding.line for finding in findings] == [2] and not failed
+        assert _repo_symbol_scan.scan_symbols([source]) == (frozenset({"same", "nan"}), [])
+        assert api_floor._load_result(HEX) is None
+
+
+def test_without_a_home_directory_other_postgres_binaries_are_still_found(no_home, tmp_path, monkeypatch, capsys):
+    for name in ("initdb", "pg_ctl"):
+        (tmp_path / f"{name}{embedded_postgres._EXE}").touch()
+    assert embedded_postgres.find_pg_bin(str(tmp_path)) == tmp_path
+    with pytest.raises(SystemExit) as stopped:
+        embedded_postgres.main(["fetch"])
+    assert stopped.value.code == 2 and "PY_CI_SHARED_CACHE" in capsys.readouterr().err
+
+
 def test_two_writes_of_one_entry_use_two_temporary_files(tmp_path, monkeypatch):
     staged = []
     real = cache_files.replace_file
@@ -77,8 +116,8 @@ def test_two_writes_of_one_entry_use_two_temporary_files(tmp_path, monkeypatch):
     assert read_cache_json(tmp_path / "entry.json") == {"number": 1}
 
 
-def _aged(path: Path, days: float) -> Path:
-    path.write_text("{}", encoding="utf-8")
+def _aged(path: Path, days: float, text: str = "{}") -> Path:
+    path.write_text(text, encoding="utf-8")
     then = time.time() - days * 86_400
     os.utime(path, (then, then))
     return path

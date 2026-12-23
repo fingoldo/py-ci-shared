@@ -134,6 +134,37 @@ def test_an_unwritable_cache_costs_only_the_next_run(repo, monkeypatch):
     assert calls == ["call"]
 
 
+def test_without_a_home_directory_every_run_is_a_real_one(repo, monkeypatch):
+    """``Path.home()`` raises ``RuntimeError``, which ended every gate with an error although only the memory of the last run was missing."""
+    config, run, calls, _ = repo
+
+    def nobody(_cls):
+        raise RuntimeError("Could not determine home directory.")
+
+    monkeypatch.setattr("pathlib.Path.home", classmethod(nobody))
+    assert [runner.run_gate(config, run).status for _ in range(2)] == [runner.PASSED] * 2
+    assert calls == ["call", "call"]
+
+
+def test_a_home_directory_inside_the_repository_remembers_nothing(repo, monkeypatch):
+    """``HOME=<repository>/.home``: the record itself changed the tree, so no entry was ever found again, and ``git status`` showed the file."""
+    config, run, calls, _ = repo
+    monkeypatch.setattr("pathlib.Path.home", classmethod(lambda cls: config.repo_root / ".home"))
+    assert [runner.run_gate(config, run).status for _ in range(2)] == [runner.PASSED] * 2
+    assert calls == ["call", "call"] and not (config.repo_root / ".home").exists()
+
+
+def test_a_repository_in_a_folder_whose_name_is_no_text(repo, tmp_path):
+    """A folder name that is no UTF-8 reaches Python with a lone surrogate, and ``record`` failed to encode it."""
+    root = tmp_path / "caf\udce9"
+    try:
+        root.mkdir()
+    except (OSError, ValueError):
+        pytest.skip("this file system takes only UTF-8 names")
+    gate_cache.record(root, "key")
+    assert gate_cache.lookup(root, "key") and not gate_cache.lookup(root, "other")
+
+
 def test_the_tree_digest_ignores_agent_worktrees_under_dot_claude(tmp_path):
     """``.claude/worktrees`` holds complete repo copies; hashing them made a cache lookup cost tens of seconds (audit 48-F1)."""
     root = tmp_path / "repo"

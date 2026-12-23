@@ -17,8 +17,9 @@ import os
 import time
 from collections.abc import Iterable
 from pathlib import Path
+from typing import Optional
 
-from ._core.cache_files import read_cache_json, write_cache_json
+from ._core.cache_files import cache_home, read_cache_json, write_cache_json
 from ._core.errors import SourceError
 from ._core.node_index import _walk
 from ._core.source import parse_source
@@ -35,9 +36,9 @@ _DEFS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 
 
 def cache_dir() -> Path:
-    """The per-user memo directory (``PY_CI_SHARED_SYMBOL_CACHE_DIR`` overrides it); not created here."""
+    """The per-user memo directory (``PY_CI_SHARED_SYMBOL_CACHE_DIR`` overrides it); not created here. ``OSError`` without a home directory."""
     override = os.environ.get(_ENV_DIR)
-    return Path(override) if override else Path.home() / ".cache" / "py-ci-shared"
+    return Path(override) if override else cache_home() / "py-ci-shared"
 
 
 def tree_names(tree: ast.AST) -> "set[str]":
@@ -80,8 +81,11 @@ def _save(directory: Path, entries: "dict[str, list]") -> None:
 
 def scan_symbols(py_files: "Iterable[Path]") -> "tuple[frozenset[str], list[str]]":
     """``(names, unreadable)`` over *py_files*: what ``_repo_symbols`` returns and the ``"path: reason"`` lines of the files that could not be read or parsed."""
-    directory = cache_dir()
-    stored = _load(directory)
+    try:
+        directory: Optional[Path] = cache_dir()
+    except OSError:  # best-effort: no home directory, so no memo
+        directory = None
+    stored = {} if directory is None else _load(directory)
     fresh: "dict[str, list]" = {}
     names: "set[str]" = set()
     unreadable: "list[str]" = []
@@ -106,6 +110,6 @@ def scan_symbols(py_files: "Iterable[Path]") -> "tuple[frozenset[str], list[str]
         names.update(found)
         if st is not None and now - st.st_mtime_ns > _SETTLED_NS:
             fresh[spath] = [st.st_mtime_ns, st.st_size, sorted(found)]
-    if fresh:
+    if fresh and directory is not None:
         _save(directory, fresh)
     return frozenset(names), unreadable
