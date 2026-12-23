@@ -34,6 +34,7 @@ v1.23.27 was tagged but never published (its Release run failed on lint and type
 - **Behaviour change**: `api_floor` finds a newer method on a variable (`path.write_text(..., newline="")`, `name.removeprefix(...)`), which vermin sees only on a literal. A guard that leaves early (`if sys.version_info < (3, 10): return`), `@pytest.mark.skipif(...)` and `from sys import version_info` count as guards. What to do: guard the named call or write it for the floor.
 - **Behaviour change**: `cuda_device_idioms` reports a literal device passed by name (`Device(device=0)`), a sort along a positional axis 0 and the exponent `2.0`. What to do: as for the plain form; an integer array keeps `power`, marked `# power-ok: integer dtype`.
 - **Behaviour change**: `hardcoded_seed_in_library` reports a function that replaces its own seed parameter by a number (`random_state = 42` as a statement of its own). What to do: use the caller's seed, or keep the default with `if random_state is None:`.
+- **Behaviour change**: `global_write_via_reexport_alias` also reads imports inside functions and unpacked writes. What to do: write through the module that owns the name.
 
 ## 1.23.27
 
