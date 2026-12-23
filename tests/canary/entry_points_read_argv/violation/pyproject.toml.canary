@@ -1,0 +1,5 @@
+[project]
+name = "seed"
+
+[project.scripts]
+seed = "seed_script:seed_console"

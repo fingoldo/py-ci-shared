@@ -1,0 +1,31 @@
+﻿import os
+import signal
+import subprocess
+import sys
+
+NO_SIGNAL = 0
+
+
+def seed_plain(pid):
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def seed_wrong_side(pid):
+    if sys.platform == "win32":
+        os.kill(pid, 0)
+    return True
+
+
+def seed_named(command):
+    child = subprocess.Popen(command)
+    child.send_signal(NO_SIGNAL)
+    return child
+
+
+def seed_after_stop(pid):
+    os.kill(pid, signal.SIGTERM)
+    return os.name == "nt" and os.kill(pid, NO_SIGNAL)

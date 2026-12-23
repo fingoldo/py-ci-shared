@@ -1,0 +1,17 @@
+import argparse
+import sys
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--check", action="store_true")
+    return check() if parser.parse_args(argv).check else install()
+
+
+def show(argv=None):
+    words = sys.argv[1:] if argv is None else argv
+    return len(words)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main() or show())

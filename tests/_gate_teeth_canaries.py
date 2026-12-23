@@ -751,6 +751,16 @@ CANARIES: dict[str, Canary] = {
             lambda d: _gate("cuda_block_slack_declared").assert_cuda_block_slack_declared(d, use_git=False),
             tokens=("seed.py:5", "fit_items"),
         ),
+        Canary(  # the plain question, the wrong side of a platform test, send_signal with the 0 behind a name, the right part of an `and`
+            "signal_zero_probe",
+            lambda d: _gate("signal_zero_probe").assert_signal_zero_probe(d, use_git=False),
+            tokens=("seed.py:11", "seed.py:19", "seed.py:25", "seed.py:31"),
+        ),
+        Canary(  # compared with a list, an empty list for the parser, a [project.scripts] target
+            "entry_points_read_argv",
+            lambda d: _gate("entry_points_read_argv").assert_entry_points_read_argv(d, use_git=False),
+            tokens=("main() is started", "seed_parser() is started", "seed_console() is started"),
+        ),
     ]
 }
 

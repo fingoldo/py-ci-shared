@@ -755,6 +755,13 @@ since = "1.22.7"
 summary = "Every value a backend can put in a closed-vocabulary field is in the vocabulary it publishes, and every published member is something the code can emit"
 
 [[gate]]
+name = "entry_points_read_argv"
+kind = "gate"
+entries = ["assert_entry_points_read_argv"]
+since = "1.23.27"
+summary = "A command that takes an ``argv`` parameter and is started without one reads ``sys.argv``, so its options work in a shell too"
+
+[[gate]]
 name = "entry_points_resolvable"
 kind = "gate"
 entries = ["assert_all_entry_points_resolvable"]
@@ -1674,6 +1681,13 @@ kind = "gate"
 entries = ["assert_sibling_floor_skew"]
 since = "1.20.0"
 summary = "A first-party sibling floor in ``pyproject.toml`` above the revision the CI workflows install"
+
+[[gate]]
+name = "signal_zero_probe"
+kind = "gate"
+entries = ["assert_signal_zero_probe"]
+since = "1.23.27"
+summary = "``os.kill(pid, 0)`` asks whether a process is alive on POSIX and sends a Ctrl+C on Windows"
 
 [[gate]]
 name = "single_shot_timing_assertion"
