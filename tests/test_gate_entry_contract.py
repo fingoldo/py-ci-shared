@@ -10,12 +10,14 @@ from __future__ import annotations
 import importlib
 import inspect
 import json
+import re
 from pathlib import Path
 
 import pytest
 
 from py_ci_shared import registry
 from py_ci_shared._core import EmptyScanError, UnparsedFilesError, scan_python
+from py_ci_shared._core.config import resolve_kwargs
 from py_ci_shared._core.gate_contract import check_scan, contract_gaps, scans_a_corpus
 
 BASELINE = Path(__file__).resolve().parent / "baselines" / "gate_entry_contract.json"
@@ -46,6 +48,19 @@ def test_no_new_corpus_gate_entry_lacks_the_floor_or_allow_unparsed():
     )
     fixed = {k: v for k, v in accepted.items() if current.get(k) != v}
     assert not fixed, "retrofitted or renamed: update or delete these lines in " + BASELINE.name + ":\n  " + "\n  ".join(sorted(fixed))
+
+
+def test_every_argument_that_takes_a_set_can_be_written_in_toml(tmp_path):
+    """``names - third_party_vars`` ended in a TypeError for the only thing a table can hold, a list."""
+    a_set, takes_a_set = re.compile(r"(?:Optional\[)?(?:frozen)?set\b"), {}
+    for spec in registry.GATES:
+        if spec.kind == "gate":
+            for entry in (getattr(importlib.import_module(spec.module), name) for name in spec.entries):
+                sets = [p.name for p in inspect.signature(entry).parameters.values() if a_set.match(str(p.annotation).strip("'"))]
+                takes_a_set.update({(entry, name): resolve_kwargs(entry, {name: ["x"]}, tmp_path)[name] for name in sets})
+    assert len(takes_a_set) > 15, "the search for such arguments lost its subject"
+    lists = sorted(f"{entry.__module__}.{entry.__name__}({name})" for (entry, name), value in takes_a_set.items() if not isinstance(value, (set, frozenset)))
+    assert lists == []
 
 
 def test_contract_gaps_reads_the_signature():

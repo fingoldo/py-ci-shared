@@ -31,6 +31,7 @@ from .paths import display_root
 import difflib
 import glob as _glob
 import inspect
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -286,6 +287,20 @@ def _wants_paths(key: str, param: Optional[inspect.Parameter]) -> tuple[bool, bo
     return (_is_path_key(key), key in _PATH_LIST_KEYS)
 
 
+#: An annotation that takes a set and nothing else. ``Sequence[str] | frozenset[str]`` and ``Collection[str]`` take a list as it is.
+_ONLY_A_SET = re.compile(r"(?:(?:typing\.)?Optional\[)?(?:\w+\.)*(?P<kind>frozenset|FrozenSet|AbstractSet|set|Set)(?:\[.*\])?\]?(?:\|None)?")
+
+
+def _as_a_set(values: list[Any], param: Optional[inspect.Parameter]) -> Optional["set[Any] | frozenset[Any]"]:
+    """*values* as the set that *param* takes, or ``None`` when it takes something else. TOML has lists only, and ``names - ["a"]`` is a TypeError."""
+    written = _annotation(param).strip("\"'").replace("<class '", "").replace("'>", "").replace(" ", "")
+    match = _ONLY_A_SET.fullmatch(written)
+    if match is None:
+        return None
+    members = (tuple(v) if isinstance(v, list) else v for v in values)
+    return set(members) if match["kind"] in ("set", "Set") else frozenset(members)
+
+
 def _expand(repo_root: Path, item: str) -> list[Path]:
     if any(ch in item for ch in "*?["):
         # The ROOT is escaped: a checkout under "proj[1]" read "[1]" as a character class and every glob matched
@@ -319,7 +334,7 @@ def resolve_kwargs(func: Callable[..., Any], kwargs: dict[str, Any], repo_root: 
     globs expanded (``**`` recursive). Without an annotation the key's name decides: ``root``, ``repo_root``,
     ``*_dir``, ``*_path``, ``*_root`` ... take one path, ``files``, ``roots``, ``md_files`` ... a list. A parameter
     named ``repo_root``/``root``/``repo``/``project_root`` that the table leaves out is set to the repo root.
-    Unknown keys raise :class:`ConfigError` naming the signature.
+    A list for a parameter that takes a set becomes one. Unknown keys raise :class:`ConfigError` naming the signature.
     """
     params = inspect.signature(func).parameters
     accepts_any = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
@@ -334,7 +349,8 @@ def resolve_kwargs(func: Callable[..., Any], kwargs: dict[str, Any], repo_root: 
         elif isinstance(value, list) and (one or many) and all(isinstance(v, str) for v in value):
             out[key] = [p for v in value for p in _expand(repo_root, v)]
         else:
-            out[key] = value
+            as_a_set = _as_a_set(value, params.get(key)) if isinstance(value, list) else None
+            out[key] = value if as_a_set is None else as_a_set
     for name in _ROOT_PARAMS:
         if name in params and name not in out and params[name].kind != inspect.Parameter.VAR_KEYWORD:
             out[name] = repo_root
