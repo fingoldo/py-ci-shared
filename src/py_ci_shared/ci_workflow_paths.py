@@ -3,7 +3,7 @@
 Three rules over ``.github/workflows/*.yml``:
 
 1. **Every path a step names must exist.** ``working-directory:`` values and the script path in a
-   ``run:`` line of the shape ``(sh|bash|python|python3|node) <path>`` are resolved against the repo
+   ``run:`` line of the shape ``(sh|bash|python|python3|node) [options] <path>``, quoted or not, are resolved against the repo
    root (script paths only inside ``run:`` content, never in a ``name:`` or description). A
    ``working-directory`` applies to its own step, or as ``defaults.run.working-directory`` to its own
    job or the whole workflow, never to a later step or job. A step pointing at a directory that was deleted or renamed does not fail loudly: with
@@ -53,8 +53,12 @@ __all__ = ["assert_workflow_paths_exist", "find_missing_workflow_paths", "strip_
 
 _WORKING_DIR_RE = re.compile(r"""^\s*(?:-\s*)?working-directory:\s*["']?([^"'#\n]+?)["']?\s*(?:#.*)?$""")
 # `run: python tool/x.py`, `run: sh tool/x.sh`, `- run: node e2e/x.js` -- the interpreter makes the
-# next token a path with no ambiguity, unlike a bare command name.
-_RUN_SCRIPT_RE = re.compile(r"(?:^|[\s;&|])(?:sh|bash|python3?|node|npx\s+tsx|deno\s+run)\s+([\w./-]+\.(?:sh|py|js|mjs|ts|dart))(?![\w./-])")
+# next token a path with no ambiguity, unlike a bare command name. Its options may stand in between (`python -u`, `bash -e`; behind `-m` and `-c`
+# comes no path), and the path may be quoted.
+_RUN_SCRIPT_RE = re.compile(
+    r"(?:^|[\s;&|(])(?:sh|bash|python3?|node|npx\s+tsx|deno\s+run)\s+(?:-[XW]\s+\S+\s+|-(?![mcXW]\b)[\w=-]+\s+)*"
+    r"""["']?([\w./-]+\.(?:sh|py|js|mjs|ts|dart))(?![\w./-])"""
+)
 _USES_RE = re.compile(r"^\s*-?\s*uses:\s*[\"']?([^\"'#\s]+)")
 _PERMISSIONS_RE = re.compile(r"^permissions\s*:")
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
