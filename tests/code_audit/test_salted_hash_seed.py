@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from py_ci_shared.code_audit import scan_salted_hash_seeds
 
 from ._helpers import _write
@@ -78,3 +80,41 @@ def run(i):
 """,
     )
     assert scan_salted_hash_seeds(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    ("body", "line"),
+    [
+        ("from random import seed as sd\nsd(hash(name))\n", 2),
+        ("from numpy.random import default_rng as rng\nrng(hash(name) % 7)\n", 2),
+        ("from numpy.random import PCG64\nbits = PCG64(hash(name))\n", 2),
+        ("model = CatBoost(random_seed=hash(name))\n", 1),
+        ("import random\ndef f(name):\n    key = hash(name) % 2**32\n    random.seed(key)\n", 4),
+        ("def f(name):\n    key: int = hash(name)\n    return Model(random_state=key + 1)\n", 3),
+        ("def f(name):\n    key, n = hash(name), 3\n    fold_seed = key ^ n\n", 3),
+        ("import random\nmake = lambda name: random.Random(hash(name))\n", 2),
+        ("import random\nclass C:\n    rng = random.Random(hash('C'))\n", 3),
+    ],
+)
+def test_a_renamed_callee_or_one_name_between_does_not_hide_the_hash(tmp_path: Path, body: str, line: int):
+    _write(tmp_path, "b.py", body)
+    assert [f.line for f in scan_salted_hash_seeds(tmp_path)] == [line]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "import random\ndef f(name, key):\n    if key is None:\n        key = hash(name)\n    random.seed(key)\n",
+        "import random\ndef f(name):\n    key = hash(name)\n    key = 5\n    random.seed(key)\n",
+        "import random\ndef f(name):\n    key = hash(name)\n    return key\ndef g(key):\n    random.seed(key)\n",
+        "import random\ndef f(name):\n    bucket = hash(name) % 7\n    random.seed(5)\n    return bucket\n",
+    ],
+)
+def test_a_name_that_may_hold_something_else_is_not_followed(tmp_path: Path, body: str):
+    _write(tmp_path, "b.py", body)
+    assert scan_salted_hash_seeds(tmp_path) == []
+
+
+def test_a_seed_named_target_is_reported_where_the_hash_is(tmp_path: Path):
+    _write(tmp_path, "b.py", "import random\ndef f(name):\n    seed = hash(name)\n    random.seed(seed)\n")
+    assert [f.line for f in scan_salted_hash_seeds(tmp_path)] == [3]

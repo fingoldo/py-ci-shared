@@ -7,6 +7,7 @@ import logging
 from pathlib import Path
 from typing import Optional
 
+from .._core.shared_helpers import final_name
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_console_unicode"]
@@ -20,6 +21,8 @@ _UNREADABLE_INIT_WARNED: set = set()
 # --- non-ASCII console/log output -----------------------------------------
 
 _LOG_METHOD_NAMES = {"info", "warning", "error", "critical", "debug", "exception", "log"}
+# The keywords whose text reaches the console: what print writes between and after its arguments, and the message of click.echo and of a logging method.
+_TEXT_KEYWORDS = {"print": ("sep", "end"), "echo": ("message",), **dict.fromkeys(_LOG_METHOD_NAMES, ("msg",))}
 
 
 def _is_sys_stream(node: ast.AST, name: str) -> bool:
@@ -55,8 +58,9 @@ def _console_stream(call: ast.Call) -> Optional[str]:
 
 def _literal_text(node: ast.AST) -> list[str]:
     """Every string literal that reaches the console from one argument expression: a plain or f-string
-    constant, both operands of ``+`` or ``%`` (``'-> ' + x``, ``'-> %s' % x``), and the receiver of
-    ``.format`` (``'-> {}'.format(x)``). A name or call result contributes nothing: its text is not known."""
+    constant, both operands of ``+`` or ``%`` (``'-> ' + x``, ``'-> %s' % x``), the receiver of
+    ``.format`` (``'-> {}'.format(x)``), and the elements of an unpacked list (``*['->', x]``). A name or call
+    result contributes nothing: its text is not known."""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return [node.value]
     if isinstance(node, ast.JoinedStr):
@@ -65,12 +69,15 @@ def _literal_text(node: ast.AST) -> list[str]:
         return _literal_text(node.left) + _literal_text(node.right)
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format":
         return _literal_text(node.func.value)
+    if isinstance(node, ast.Starred) and isinstance(node.value, (ast.List, ast.Tuple)):
+        return [text for element in node.value.elts for text in _literal_text(element)]
     return []
 
 
 def _str_arg_values(call: ast.Call) -> list[str]:
     """Every string literal that reaches the console from a call's arguments, in order: each positional
-    argument, and the ``sep=`` and ``end=`` keywords that print writes between and after them.
+    argument, and the keywords that carry text (``sep=`` and ``end=`` of print, ``msg=`` of a logging method,
+    ``message=`` of ``click.echo``).
 
     All of them, not just the first: `print("done", "->")` and `logger.info("x %s", "->")` reach
     the console exactly as `print("->")` does, and raise the same UnicodeEncodeError on cp1251.
@@ -79,7 +86,7 @@ def _str_arg_values(call: ast.Call) -> list[str]:
     for arg in call.args:
         out.extend(_literal_text(arg))
     for kw in call.keywords:
-        if kw.arg in ("sep", "end"):
+        if kw.arg in _TEXT_KEYWORDS.get(final_name(call.func) or "", ()):
             out.extend(_literal_text(kw.value))
     return out
 
@@ -179,8 +186,7 @@ def scan_console_unicode(
     root: Path,
     exclude_dirs: frozenset[str] = _DEFAULT_EXCLUDE_DIRS,
 ) -> list[Finding]:
-    """Find ``print(...)`` / ``logger.X(...)`` calls whose first string-literal argument contains a
-    non-ASCII character.
+    """Find ``print(...)`` / ``logger.X(...)`` calls that write a string literal with a non-ASCII character.
 
     On Windows, default stdout/stderr encoding is ``cp1251``/``cp1252``; printing a fancy Unicode
     arrow, checkmark, or any non-Latin character crashes with ``UnicodeEncodeError`` -- silently
