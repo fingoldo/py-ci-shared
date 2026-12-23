@@ -36,6 +36,7 @@ from typing import Optional
 
 import yaml
 
+from ._core.rewrite import rewrite_file
 from .gate_integrity import _program_tokens, _split
 from .install_safe_hook import OLD_STAGES, hook_types_in_use
 
@@ -202,10 +203,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     sys.stdout.writelines(difflib.unified_diff(before, after, "a/" + path.name, "b/" + path.name))
     for note in report.skipped:
         sys.stderr.write(f"wrap_prepush_hooks: {note}\n")
+    if args.write and report.done:
+        try:
+            rewrite_file(path, old.encode("utf-8"), new.encode("utf-8"))
+        except OSError as exc:
+            sys.stderr.write(f"wrap_prepush_hooks: nothing was written: {exc}\n")
+            return 2
     verb = "rewrote" if args.write else "would rewrite (dry run, nothing written)"
     sys.stdout.write(f"wrap_prepush_hooks: {verb} {len(report.done)} hook(s): {', '.join(report.done) or '-'}\n")
-    if args.write and report.done:
-        path.write_bytes(new.encode("utf-8"))
     return 0
 
 

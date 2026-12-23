@@ -38,6 +38,8 @@ import sys
 from pathlib import Path
 from xml.sax.saxutils import escape as _xml_escape
 
+from ._core.rewrite import rewrite_file
+
 __all__ = ["main"]
 
 _VAR = "PY_CI_SHARED_DIR"
@@ -150,10 +152,10 @@ def _append_to_shell_profile(value: str) -> None:
         if not rc_path.exists():
             continue
         # surrogateescape round-trips a profile that is not UTF-8 byte for byte instead of crashing on it.
-        text = rc_path.read_bytes().decode("utf-8", errors="surrogateescape")
-        new_text, action = _update_profile_text(text, value)
+        content = rc_path.read_bytes()
+        new_text, action = _update_profile_text(content.decode("utf-8", errors="surrogateescape"), value)
         if action in ("appended", "replaced"):
-            rc_path.write_bytes(new_text.encode("utf-8", errors="surrogateescape"))
+            rewrite_file(rc_path, content, new_text.encode("utf-8", errors="surrogateescape"))
             verb = "Appended" if action == "appended" else "Updated the stale"
             print(f"{verb} {_VAR} export in {rc_path} (covers shell-only workflows too).")
         elif action == "user":

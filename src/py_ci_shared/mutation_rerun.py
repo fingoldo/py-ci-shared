@@ -34,6 +34,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Optional
 
+from ._core import atomic_write_text
 from .mutation_teeth import find_surviving_mutants
 
 __all__ = ["main", "survivor_lines", "survivor_location"]
@@ -107,7 +108,7 @@ def _run_lines(args: argparse.Namespace) -> int:
             _say(f"UNCLASSIFIED {text}")
     existing: dict[str, str] = json.loads(survivors_path.read_text(encoding="utf-8"))
     existing.update(accepted)
-    survivors_path.write_text(json.dumps(existing, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    atomic_write_text(survivors_path, json.dumps(existing, indent=2, ensure_ascii=False) + "\n")
     _say(f"WROTE {len(accepted)} new of {len(run.survivors)} survivors; total entries {len(existing)}")
     return 0
 

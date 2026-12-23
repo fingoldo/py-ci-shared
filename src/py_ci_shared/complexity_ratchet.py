@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ._core.outcome import refresh_hint, refreshed_skip
-from ._core import BaselineError, ScanResult, dump_json, refresh_requested, scan_python, write_ratchet
+from ._core import BaselineError, ScanResult, atomic_write_text, dump_json, refresh_requested, scan_python, write_ratchet
 from ._core.scopes import iter_scopes
 
 __all__ = [
@@ -236,7 +236,7 @@ def write_complexity_baseline(
         # The ratchet writes bare ceilings; put back the reason of every entry that is still in the baseline.
         written = json.loads(Path(path).read_text(encoding="utf-8-sig"))
         merged = {k: ({"count": v, "note": notes[k]} if k in notes and type(v) is int else v) for k, v in written.items()}
-        Path(path).write_text(dump_json(merged), encoding="utf-8")
+        atomic_write_text(path, dump_json(merged))
 
 
 def assert_complexity_does_not_grow(
