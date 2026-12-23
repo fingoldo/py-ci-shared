@@ -79,6 +79,69 @@ def test_rmw_cases(tmp_path):
     assert not _only(tmp_path, base + "    j = 0\n    j = 1\n    acc[j] += 1\n", RULE_RMW)  # a rebound name is not proven uniform
 
 
+@pytest.mark.parametrize(
+    "test, passing, failing",
+    [
+        # a bounds check lets whole blocks through, and leaves whole blocks behind
+        ("i < n", True, True),
+        ("n > i", True, True),
+        ("not i >= n", True, True),
+        ("0 <= i < n", True, True),
+        ("i < x.shape[0]", True, True),
+        ("i < n and n > 3", True, True),
+        ("i % 64 < n", True, True),
+        # one thread, or all but one
+        ("tid == 0", False, True),
+        ("tid != 0", True, False),
+        ("not tid == 0", True, False),
+        ("i == n - 1", False, True),
+        ("tid == 0 or i < n", True, True),
+        ("i < n and tid == 0", False, True),
+        ("i >= n or tid != 0", True, False),
+        # how many threads that is cannot be told from the kernel
+        ("tid < 1", False, False),
+        ("x[i] > n", False, False),
+        ("value < n", False, False),
+        ("x[i] != 0", False, False),
+        ("i < n - x[i]", False, False),
+        ("tid == t", False, False),
+    ],
+)
+def test_a_test_that_many_threads_pass_does_not_make_the_update_safe(tmp_path, test, passing, failing):
+    base = "@cuda.jit\ndef k(x, acc, n):\n    i = cuda.grid(1)\n    tid = cuda.threadIdx.x\n    value = x[i]\n    t = x[0]\n"
+    assert bool(_only(tmp_path, base + f"    if {test}:\n        acc[0] += 1\n", RULE_RMW)) is passing
+    assert bool(_only(tmp_path, base + f"    if {test}:\n        return\n    acc[0] += 1\n", RULE_RMW)) is failing
+    assert bool(_only(tmp_path, base + f"    if {test}:\n        pass\n    else:\n        acc[0] += 1\n", RULE_RMW)) is failing
+
+
+@pytest.mark.parametrize("index", ["cuda.grid(1)", "cuda.blockIdx.x * cuda.blockDim.x + cuda.threadIdx.x", "b * cuda.blockDim.x + tid"])
+def test_a_global_index_written_in_the_subscript(tmp_path, index):
+    base = "@cuda.jit\ndef k(acc, n):\n    b = cuda.blockIdx.x\n    tid = cuda.threadIdx.x\n"
+    assert _only(tmp_path, base + f"    acc[{index}] = 1\n", RULE_UNGUARDED)
+    assert not _only(tmp_path, base + f"    if {index} < n:\n        acc[{index}] = 1\n", RULE_UNGUARDED)
+    assert not _only(tmp_path, base + f"    i = {index}\n    if {index} >= n:\n        return\n    acc[i] = 1\n", RULE_UNGUARDED)
+    assert not _only(tmp_path, base + "    acc[b, tid] = 1\n", RULE_UNGUARDED)  # a row per block and a column per thread: each index has its own bound
+
+
+@pytest.mark.parametrize(
+    "index, reported",
+    [
+        pytest.param("b * width + tid", True, id="block by block"),
+        pytest.param("tid * cuda.gridDim.x + b", True, id="interleaved"),
+        pytest.param("n - (b * width + tid)", True, id="from the end"),
+        pytest.param("s", False, id="the range bounds a stride"),
+        pytest.param("b * m + s", False, id="a stride over the row of the block"),
+        pytest.param("b * m + tid", False, id="a block per row and a thread per column"),
+        pytest.param("first[b] + tid", False, id="a segment per block"),
+    ],
+)
+def test_only_an_index_over_the_whole_launch_is_a_global_one(tmp_path, index, reported):
+    head = "@cuda.jit\ndef k(x, out, first, n, m):\n    b = cuda.blockIdx.x\n    tid = cuda.threadIdx.x\n    width = cuda.blockDim.x\n"
+    body = head + "    for s in range(tid, first[b] * m, width):\n"
+    assert bool(_only(tmp_path, body + f"        out[{index}] = 1\n", RULE_UNGUARDED)) is reported
+    assert bool(_only(tmp_path, body + f"        i = {index}\n        out[i, b] = 1\n", RULE_UNGUARDED)) is reported
+
+
 def test_rmw_shared_array_and_uniform_derived_index(tmp_path):
     src = "@cuda.jit\ndef k(x, n):\n    sh = cuda.shared.array(8, dtype=np.int32)\n    c = n // 2\n    sh[c] += 1\n"
     assert _only(tmp_path, src, RULE_RMW)
