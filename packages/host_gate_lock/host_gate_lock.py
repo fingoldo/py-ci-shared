@@ -7,8 +7,11 @@ space, so N concurrent heavy processes exhaust it long before RAM runs out. Seri
 
 HOW. A queue of ticket files in one durable host-wide directory (``~/.cache/autopsia/locks``; override ``AUTOPSIA_GATE_LOCK_DIR``).
 
-* ``q-<enqueue ns>-<pid>-<rand>.ticket`` is a ticket, created atomically (write a temp file, ``os.replace`` it into place). Tickets sort by
-  name, so the order is FIFO by enqueue time; the live ticket that sorts first HOLDS the lock, the others wait and are told their position.
+* ``q-<number>-<pid>-<rand>.ticket`` is a ticket, created atomically (write a temp file, ``os.replace`` it into place). Tickets sort by
+  name, so the order is FIFO; the live ticket that sorts first HOLDS the lock, the others wait and are told their position.
+* The number is the enqueue time in ns, or one more than the last number in the queue when that is higher, and it is taken while the temp file is
+  already there. A gate at the head does not start while such a temp file exists: its owner may be about to queue in front. So two gates that
+  start at the same moment never run together, and a wall clock that was set back does not put a newcomer before the holder.
 * A ticket's mtime is its heartbeat; a daemon thread refreshes it every ``HEARTBEAT_S``. A ticket is STALE (and any waiter deletes it) when
   its owner process is gone (pid missing, or the pid was reused by a process with another create time) or its heartbeat is older than
   ``STALE_S``. A crashed or killed holder therefore frees the queue without a human. Two exceptions keep heavy runs apart: the ticket also
@@ -249,31 +252,44 @@ class HostGateLock:
         return self.lock_dir / name
 
     def _enqueue(self) -> str:
+        """Join the end of the queue. The order of the steps is what keeps two gates apart: the temp file announces this one, then the number is taken
+        above every ticket that is there, then the ticket replaces the temp file."""
         self.lock_dir.mkdir(parents=True, exist_ok=True)
-        now = self.clock()
-        name = f"q-{int(now * 1e9):020d}-{self.pid}-{uuid.uuid4().hex[:6]}.ticket"
-        body = {"pid": self.pid, "create_time": _process_create_time(self.pid), "label": self.label, "worktree": os.getcwd(), "enqueued": now}
-        self._sweep_temp_files()
-        tmp = self._path(f".tmp-{name}")
+        owner = f"{self.pid}-{uuid.uuid4().hex[:6]}.ticket"
+        body = {"pid": self.pid, "create_time": _process_create_time(self.pid), "label": self.label, "worktree": os.getcwd(), "enqueued": self.clock()}
+        tmp = self._path(f".tmp-q-{owner}")
         try:
             lines = [f"{k}={' '.join(str(v).splitlines())}" for k, v in body.items()]
             tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            now = self.clock()
             os.utime(tmp, (now, now))  # before the replace: an error after it would leave a live ticket that the retry then queues behind
+            name = f"q-{max(int(now * 1e9), self._last_number() + 1):020d}-{owner}"
             tmp.replace(self._path(name))
         except BaseException:
             _unlink_quietly(tmp)
             raise
         return name
 
-    def _sweep_temp_files(self) -> None:
-        """Remove the temp files that a process killed inside ``_enqueue`` left behind (older than ``stale_s``, so never one being written)."""
+    def _last_number(self) -> int:
+        """The highest number in the queue, 0 when it is empty."""
+        numbers = (p.name.split("-")[1] for p in self.lock_dir.glob("q-*.ticket"))
+        return max((int(n) for n in numbers if n.isdecimal()), default=0)
+
+    def _somebody_joins(self) -> bool:
+        """Whether another gate has announced itself and has no ticket yet. The temp files of a gate that was killed there are removed: their process is
+        gone, or they are older than ``stale_s``."""
+        joining = False
         for tmp in self.lock_dir.glob(".tmp-q-*.ticket"):
+            pid = tmp.name.rsplit("-", 2)[1]
             try:
                 abandoned = self.clock() - tmp.stat().st_mtime > self.stale_s
-            except OSError:  # swallow-ok: its writer has just moved it into place, so there is nothing to sweep
+            except OSError:  # swallow-ok: it has just become a ticket, which the look at the queue will show
                 continue
-            if abandoned:
+            if abandoned or (pid.isdecimal() and self._ask(int(pid), None) is False):
                 _unlink_quietly(tmp)
+            else:
+                joining = True
+        return joining
 
     def record_child(self, pid: int) -> None:
         """Name the wrapped command in the held ticket, so the queue stays closed while the command outlives a killed wrapper.
@@ -415,7 +431,8 @@ class HostGateLock:
         try:
             if self.nested():
                 return
-            self._ticket = self._retry(self._enqueue, "enqueue")
+            if self._ticket is None:  # a second ticket of the same object would wait for the first one
+                self._ticket = self._retry(self._enqueue, "enqueue")
         except _TRANSIENT as exc:
             raise GateLockTimeoutError(
                 f"host gate lock could not be queued for '{self.label}' ({type(exc).__name__}: {exc}). "
@@ -469,13 +486,14 @@ class HostGateLock:
         never as a holder that is alive or dead.
         """
         try:
+            joining = self._somebody_joins()  # before the queue is read: whoever announces itself after this look takes a higher number
             queue = self._prune()
             names = [t.name for t in queue]
             if self._ticket not in names:  # our ticket was deleted under us (clock jump / manual cleanup): re-queue, keep waiting
                 self._ticket = self._enqueue()
                 return False, _REQUEUED
             if names[0] == self._ticket:
-                return True, ""
+                return (False, "another gate is joining the queue") if joining else (True, "")
             return False, f"position {names.index(self._ticket)} of {len(queue) - 1} queued, holder {self._describe(queue[0])}"
         except _TRANSIENT as exc:
             # Not acquired, nothing pruned on this error: the queue is unknown, so the holder cannot honestly be named
@@ -486,12 +504,11 @@ class HostGateLock:
             self.beat()
 
     def nested(self) -> bool:
-        """True when an enclosing wrapper of this very process tree already holds the lock (live head ticket named by the env var)."""
+        """True when an enclosing wrapper of this very process tree already holds the lock: the env var names a live ticket, and a wrapper sets it only
+        while it holds. The place in the queue is not asked for: behind a ticket that an older version put in front, the inner gate would wait for its
+        own wrapper."""
         name = os.environ.get(ENV_TICKET, "")
-        if not name:
-            return False
-        head = next(iter(self._prune()), None)
-        return head is not None and head.name == name
+        return bool(name) and any(ticket.name == name for ticket in self._prune())
 
     def release(self) -> None:
         """Withdraw the ticket (idempotent)."""
@@ -505,6 +522,9 @@ class HostGateLock:
                 self._retry(self._path(name).unlink, f"withdraw {name}")
             except _TRANSIENT:  # swallow-ok: already gone, or a waiter read it at every attempt; a ticket left behind is pruned as stale
                 pass
+            except BaseException:  # Ctrl+C right here: the ticket goes all the same, then the interrupt goes on
+                _unlink_quietly(self._path(name))
+                raise
 
     @property
     def ticket_name(self) -> str | None:

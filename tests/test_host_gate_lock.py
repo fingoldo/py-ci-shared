@@ -68,6 +68,17 @@ def test_fifo_order_and_position_message(tmp_path: Path) -> None:
     assert len(b.tickets()) == 2
 
 
+def test_a_second_acquire_of_one_object_does_not_wait_for_its_own_ticket(tmp_path: Path) -> None:
+    w = World()
+    a = w.lock(tmp_path, 11, "a")
+    a.acquire()
+    held, started = a.ticket_name, w.now
+    a.acquire()
+    assert (a.ticket_name, w.now, len(a.tickets())) == (held, started, 1)
+    a.release()
+    assert a.tickets() == []
+
+
 def test_waiter_reports_position_then_times_out_without_running(tmp_path: Path) -> None:
     w = World()
     holder = w.lock(tmp_path, 11, "meta-tests")
@@ -436,14 +447,109 @@ def test_a_failed_heartbeat_write_while_queueing_leaves_one_ticket_and_no_temp_f
     assert [p.name for p in tmp_path.iterdir()] == [lock.ticket_name]
 
 
-def test_old_temp_files_are_swept_and_a_fresh_one_is_left_alone(tmp_path: Path) -> None:
+def _temp_file(tmp: Path, w: World, pid: int, age: float = 0.0) -> Path:
+    """The temp file of a gate that is just joining the queue."""
+    path = tmp / f".tmp-q-{pid}-aaaaaa.ticket"
+    path.write_text(f"pid={pid}\n", encoding="utf-8")
+    os.utime(path, (w.now - age, w.now - age))
+    return path
+
+
+def test_temp_files_that_a_killed_gate_left_behind_are_removed(tmp_path: Path) -> None:
     w = World()
-    old, fresh = tmp_path / ".tmp-q-1-5-aaaaaa.ticket", tmp_path / ".tmp-q-2-6-bbbbbb.ticket"
-    for path, age in ((old, 181.0), (fresh, 10.0)):
-        path.write_text("pid=5\n", encoding="utf-8")
-        os.utime(path, (w.now - age, w.now - age))
-    w.lock(tmp_path, 11).acquire()
-    assert not old.exists() and fresh.exists()
+    w.live.add(5)
+    old, of_a_dead_process = _temp_file(tmp_path, w, 5, age=181.0), _temp_file(tmp_path, w, 6, age=1.0)
+    lock = w.lock(tmp_path, 11)
+    started = w.now
+    lock.acquire()
+    assert not old.exists() and not of_a_dead_process.exists()
+    assert w.now == started, "nobody is joining, so nothing to wait for"
+
+
+def test_the_first_in_the_queue_waits_while_another_gate_is_joining(tmp_path: Path) -> None:
+    w = World()
+    w.live.add(5)
+    joining = _temp_file(tmp_path, w, 5)
+    lock = w.lock(tmp_path, 11, wait_s=5.0)
+    with pytest.raises(hgl.GateLockTimeoutError, match="another gate is joining the queue"):
+        lock.acquire()
+    assert joining.exists() and lock.tickets() == []
+
+
+class _WaitsError(Exception):
+    """A lock that would have to wait."""
+
+
+def _attempt(tmp: Path, w: World, pid: int) -> bool:
+    """One try of a gate: True when it holds the lock now, False when it would wait."""
+
+    def no_wait(_seconds: float) -> None:
+        raise _WaitsError
+
+    lock = w.lock(tmp, pid)
+    lock.sleep = no_wait
+    try:
+        lock.acquire()
+    except _WaitsError:
+        return False
+    return True
+
+
+@pytest.mark.parametrize("nth", range(3))
+@pytest.mark.parametrize("owner, operation", [(Path, "write_text"), (Path, "replace"), (os, "utime"), (Path, "glob"), (Path, "read_text")])
+def test_two_gates_never_hold_the_lock_together(owner: Any, operation: str, nth: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A whole second gate runs just before the nth *operation* of the first one."""
+    w, real, calls, second = World(), getattr(owner, operation), [], []
+
+    def interleaved(*args: Any, **kwargs: Any) -> Any:
+        calls.append(operation)
+        if len(calls) == nth + 1:
+            w.now += 0.01
+            second.append(None)  # its own calls pass through
+            second[0] = _attempt(tmp_path, w, 12)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(owner, operation, interleaved)
+    first = _attempt(tmp_path, w, 11)
+    assert not (first and second and second[0])
+    assert first or (second and second[0]), "one of the two gets it"
+
+
+@pytest.mark.parametrize("step", [-3600.0, -5.0, 0.0, 5.0])
+def test_a_wall_clock_that_moves_does_not_put_a_newcomer_before_the_holder(step: float, tmp_path: Path) -> None:
+    w = World()
+    assert _attempt(tmp_path, w, 11)
+    w.now += step
+    assert not _attempt(tmp_path, w, 12)
+
+
+def test_a_ticket_in_front_of_the_wrapper_does_not_make_its_own_command_wait(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    w = World()
+    outer = w.lock(tmp_path, 11)
+    outer.acquire()
+    monkeypatch.setenv(hgl.ENV_TICKET, outer.ticket_name or "")
+    w.live.add(5)
+    (tmp_path / "q-00000000000000000001-5-aaaaaa.ticket").write_text(f"pid=5\nenqueued={w.now}\n", encoding="utf-8")  # an older version took its number too early
+    os.utime(tmp_path / "q-00000000000000000001-5-aaaaaa.ticket", (w.now, w.now))
+    assert _attempt(tmp_path, w, 12)
+
+
+def test_an_interrupt_while_the_ticket_is_withdrawn_does_not_leave_it_behind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    w = World()
+    lock = w.lock(tmp_path, 11)
+    lock.acquire()
+    real, calls = Path.unlink, []
+
+    def interrupted_once(self: Path, *args: Any, **kwargs: Any) -> None:
+        calls.append(self.name)
+        if len(calls) == 1:
+            raise KeyboardInterrupt
+        real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", interrupted_once)
+    with pytest.raises(KeyboardInterrupt):
+        lock.release()
+    assert lock.tickets() == []
 
 
 def test_release_retries_while_a_waiter_reads_the_ticket(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
