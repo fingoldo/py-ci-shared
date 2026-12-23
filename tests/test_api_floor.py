@@ -4,7 +4,11 @@ real vermin runs over seeded corpora."""
 from __future__ import annotations
 
 import ast
+import multiprocessing
+import subprocess
+import sys
 import textwrap
+import warnings
 from pathlib import Path
 
 import pytest
@@ -16,6 +20,15 @@ BOM = b"\xef\xbb\xbf"
 PYPROJECT = b'[project]\nname = "x"\nrequires-python = ">=3.8"\n'
 # pyutilz 14dcfc5: Path.write_text(newline=) is 3.10+, and the 3.8/3.9 legs went red after the merge.
 SEED = b'from pathlib import Path\n\n\ndef seed_write(p):\n    Path(p).write_text("x", newline="\\n")\n'
+
+
+#: what a repository can have for a use of vermin of its own; each of them hid ``import tomllib``
+_VERMIN_SETTINGS = [
+    ("setup.cfg", "[vermin]\ntargets = 2.7\n  3.9-\n"),
+    ("setup.cfg", "[vermin]\nbackports = typing-extensions\n"),
+    ("vermin.ini", "[vermin]\nexclusions = tomllib\n"),
+    (".vermin", "[vermin]\nexclusions = tomllib\n"),
+]
 
 
 def _corpus(tmp_path: Path, files: "dict[str, bytes]") -> Path:
@@ -147,7 +160,7 @@ _METHOD_CALLS = {
 def test_a_new_method_on_a_variable_is_reported(tmp_path, monkeypatch, call, is_new):
     # vermin types a receiver only when it is a literal or an inline `Path(...)`: the break this gate was written for passed on `target_path.write_text(...)`
     monkeypatch.setattr(api_floor, "_vermin_available", lambda: True)
-    monkeypatch.setattr(api_floor, "_run_vermin", lambda paths, target: [])
+    monkeypatch.setattr(api_floor, "_run_vermin", lambda *args, **kwargs: [])
     root = _corpus(tmp_path, {"pyproject.toml": PYPROJECT, "a.py": f"def f(p, q):\n    {call}\n".encode()})
     assert [(f.path, f.line) for f in api_floor.find_api_floor(root, use_git=False)] == ([("a.py", 2)] if is_new else [])
     assert api_floor.find_api_floor(root, use_git=False, target="3.10") == []
@@ -162,11 +175,14 @@ def test_parse_vermin_output_handles_drive_letters_and_skips_summaries_and_pytho
             "/repo/e.py:3::!2:3.12:'int.is_integer' member",
             "/repo/d.py:::!2:3.11:",
             ":::!2:3.11:",
+            r"C:\repo\f.py:1::!2:3.12:generic class `class C[T]: ...`",
+            "/repo/g.py:3::::long is a v2 feature",
         ]
     )
     assert api_floor.parse_vermin_output(text) == [
         (r"C:\repo\a.py", 5, "3.10", "'pathlib.Path.write_text(newline)'"),
         ("/repo/b.py", 9, "3.11", "'tomllib' module"),
+        (r"C:\repo\f.py", 1, "3.12", "generic class `class C[T]: ...`"),
     ]
 
 
@@ -250,16 +266,48 @@ class TestRealVermin:
         Baseline(baseline, gate="api_floor").save(Baseline.count(api_floor.find_api_floor(root, use_git=False)))
         api_floor.assert_api_floor(root, use_git=False, baseline_path=baseline)
 
-    def test_many_files_are_batched(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(api_floor, "_CMDLINE_BUDGET", 10)
-        files = {f"m{i}.py": SEED for i in range(3)}
-        found = api_floor.find_api_floor(_corpus(tmp_path, {"pyproject.toml": PYPROJECT, **files}), use_git=False)
-        assert [f.path for f in found] == ["m0.py", "m1.py", "m2.py"]
+    def test_vermin_runs_in_this_process(self, tmp_path, monkeypatch):
+        """As a command it started 16 processes for each run. One that could not start was replaced for ever, and the gate waited 30 minutes."""
 
+        def refuse(*args, **kwargs):
+            raise AssertionError("a process was started")
 
-def test_batches_respect_the_budget(monkeypatch):
-    monkeypatch.setattr(api_floor, "_CMDLINE_BUDGET", 12)
-    assert list(api_floor._batches(["aaaa", "bbbb", "cccc", "dddddddddddddddd"])) == [["aaaa", "bbbb"], ["cccc"], ["dddddddddddddddd"]]
+        for name in ("Popen", "run"):
+            monkeypatch.setattr(subprocess, name, refuse)
+        monkeypatch.setattr(multiprocessing.process.BaseProcess, "start", refuse)
+        root = _corpus(tmp_path, {"pyproject.toml": PYPROJECT, **{f"m{i}.py": SEED + b"#" * i for i in range(3)}})
+        assert [f.path for f in api_floor.find_api_floor(root, use_git=False)] == ["m0.py", "m1.py", "m2.py"]
+
+    def test_a_deep_expression_is_judged_like_any_other_file(self, tmp_path):
+        """vermin ended with a RecursionError, and its exit code is that of "violations found": this file and all behind it were clean, also in the cache."""
+        limit = sys.getrecursionlimit()
+        files = {"a.py": b"import tomllib\n", "m.py": b"import tomllib\nx = " + b" + ".join([b"a"] * 400) + b"\n", "z.py": b"import tomllib  # last\n"}
+        root = _corpus(tmp_path, {"pyproject.toml": PYPROJECT, **files})
+        assert [f.path for f in api_floor.find_api_floor(root, use_git=False)] == ["a.py", "m.py", "z.py"]
+        assert sys.getrecursionlimit() == limit
+
+    def test_a_file_with_an_invalid_escape_is_judged_where_warnings_are_errors(self, tmp_path):
+        root = _corpus(tmp_path, {"pyproject.toml": PYPROJECT, "a.py": b"import tomllib\nPATTERN = '\\d'\n"})
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert [f.path for f in api_floor.find_api_floor(root, use_git=False)] == ["a.py"]
+
+    @pytest.mark.parametrize("name, text", _VERMIN_SETTINGS)
+    def test_the_settings_of_the_repository_for_vermin_do_not_count(self, tmp_path, monkeypatch, name, text):
+        root = _corpus(tmp_path, {"pyproject.toml": PYPROJECT, "a.py": b"import tomllib\n", name: text.encode()})
+        monkeypatch.chdir(root)
+        assert [f.path for f in api_floor.find_api_floor(root, use_git=False)] == ["a.py"]
+
+    @pytest.mark.skipif(sys.version_info < (3, 12), reason="an older Python cannot parse it")
+    def test_a_class_with_a_type_parameter_is_reported(self, tmp_path):
+        """The name of the feature has a colon in it, ``class C[T]: ...``, and the line was cut there."""
+        found = api_floor.find_api_floor(_corpus(tmp_path, {"pyproject.toml": PYPROJECT, "a.py": b"class Box[T]:\n    pass\n"}), use_git=False)
+        assert [(f.path, f.line) for f in found] == [("a.py", 1)] and "requires Python 3.12" in found[0].message
+
+    @pytest.mark.parametrize("target", ["three", "3.x"])
+    def test_a_floor_that_vermin_does_not_take_is_an_error(self, tmp_path, target):
+        with pytest.raises((CorpusError, ValueError)):
+            api_floor.find_api_floor(_corpus(tmp_path, {"a.py": b"import tomllib\n"}), use_git=False, target=target)
 
 
 def test_the_result_directory_is_made_once_per_home_not_once_per_file(tmp_path, monkeypatch):
@@ -283,16 +331,17 @@ def test_the_result_directory_is_made_once_per_home_not_once_per_file(tmp_path, 
     api_floor._result_dir_of.cache_clear()
 
 
-def test_a_file_is_keyed_from_the_shared_bytes_cache(tmp_path):
+def test_a_file_is_keyed_from_the_shared_bytes_cache(tmp_path, monkeypatch):
     """The key reads the file's bytes, which the scan has already read."""
     import os
     import time
 
     from py_ci_shared._core import source
 
+    monkeypatch.setattr(api_floor, "_load_result", lambda key: [])
     target = tmp_path / "m.py"
     target.write_bytes(b"x = 1\n")
     old = time.time() - 3600
     os.utime(target, (old, old))
-    assert api_floor._file_key(str(target), "3.8", "v") is not None
+    assert api_floor._run_vermin([str(target)], "3.8") == []
     assert str(target) in source._BYTES

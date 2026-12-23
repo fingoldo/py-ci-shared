@@ -2,32 +2,32 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from py_ci_shared import api_floor
+from py_ci_shared._core import CorpusError
 
 
 @pytest.fixture
 def fake_vermin(tmp_path, monkeypatch):
-    """Redirect the cache to a throwaway home and replace the vermin subprocess by a recorder."""
+    """Redirect the cache to a throwaway home and replace vermin by a recorder, which fails on the files named in the second list."""
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
     monkeypatch.setattr(api_floor, "_vermin_version", lambda: "9.9")
-    calls: list[list[str]] = []
-    state = {"complete": True}
+    monkeypatch.setattr(api_floor, "_vermin_config", lambda target: target)
+    calls: list[str] = []
+    failing: list[str] = []
 
-    def raw(paths, target):
-        calls.append(list(paths))
-        by_path = {os.path.normcase(os.path.normpath(p)): [] for p in paths}
-        for p in paths:
-            if Path(p).read_text(encoding="utf-8").startswith("NEW"):
-                by_path[os.path.normcase(os.path.normpath(p))].append(f"{p}:3:1:False:3.10:'str.removeprefix' member")
-        return by_path, state["complete"]
+    def lines(path, source, config):
+        calls.append(path)
+        if path in failing:
+            raise MemoryError("the paging file is too small")
+        return ["3:1:!2:3.10:'str.removeprefix' member"] if source.startswith(b"NEW") else []
 
-    monkeypatch.setattr(api_floor, "_run_vermin_raw", raw)
-    return calls, state
+    monkeypatch.setattr(api_floor, "_vermin_lines", lines)
+    return calls, failing
 
 
 def _source(tmp_path: Path, name: str, text: str) -> str:
@@ -44,7 +44,7 @@ def test_a_second_run_over_unchanged_files_does_not_start_vermin(tmp_path, fake_
     first = api_floor._run_vermin([clean, newer], "3.9")
     second = api_floor._run_vermin([clean, newer], "3.9")
 
-    assert len(calls) == 1, "the second run must come from the cache"
+    assert calls == [clean, newer], "the second run must come from the cache"
     assert second == first and [h[3] for h in first] == ["'str.removeprefix' member"]
 
 
@@ -53,11 +53,12 @@ def test_an_edited_file_is_analysed_again_and_its_neighbours_are_not(tmp_path, f
     stable = _source(tmp_path, "stable.py", "x = 1\n")
     edited = _source(tmp_path, "edited.py", "y = 1\n")
     api_floor._run_vermin([stable, edited], "3.9")
+    calls.clear()
 
     Path(edited).write_text("NEW api now\n", encoding="utf-8")
     hits = api_floor._run_vermin([stable, edited], "3.9")
 
-    assert calls[-1] == [edited], "only the changed file is sent to vermin"
+    assert calls == [edited], "only the changed file is sent to vermin"
     assert [h[3] for h in hits] == ["'str.removeprefix' member"]
 
 
@@ -71,16 +72,23 @@ def test_a_different_floor_is_a_different_cache_entry(tmp_path, fake_vermin):
     assert len(calls) == 2
 
 
-def test_a_split_that_could_not_be_trusted_is_not_cached(tmp_path, fake_vermin):
-    """When vermin printed a path that matched none of the inputs, a per-file empty result could hide a violation."""
-    calls, state = fake_vermin
-    state["complete"] = False
-    source = _source(tmp_path, "m.py", "NEW api\n")
+def test_a_file_that_vermin_fails_on_is_named_and_not_remembered(tmp_path, fake_vermin, caplog):
+    """Its empty answer went into the cache as "clean", for as long as the file stayed the same."""
+    calls, failing = fake_vermin
+    first, broken, last = (_source(tmp_path, f"{name}.py", f"NEW api {name}\n") for name in ("first", "broken", "last"))
+    failing.append(broken)
 
-    api_floor._run_vermin([source], "3.9")
-    api_floor._run_vermin([source], "3.9")
+    with pytest.raises(CorpusError, match=r"no answer for 1 of 3 file\(s\)") as error:
+        api_floor._run_vermin([first, broken, last], "3.9")
+    assert f"{broken}: MemoryError: the paging file is too small" in str(error.value)
+    hits = api_floor._run_vermin([first, broken, last], "3.9", allow_unparsed=True)
+    assert [h[0] for h in hits] == [first, last]
+    assert broken in caplog.text
 
-    assert len(calls) == 2
+    failing.clear()
+    calls.clear()
+    assert [h[0] for h in api_floor._run_vermin([first, broken, last], "3.9")] == [first, broken, last]
+    assert calls == [broken], "the answers for the other two are kept"
 
 
 def test_a_corrupt_cache_entry_is_a_miss(tmp_path, fake_vermin):
@@ -95,18 +103,15 @@ def test_a_corrupt_cache_entry_is_a_miss(tmp_path, fake_vermin):
     assert len(calls) == 2
 
 
-def test_vermin_summary_lines_do_not_make_the_split_untrusted(tmp_path, monkeypatch):
-    """vermin ends its output with lines such as ":::!2:3.12:", which name no file; they must not count as a stray path."""
-    source = tmp_path / "m.py"
-    source.write_text("x = 1" + chr(10), encoding="utf-8")
-    out = f"{source}:7:1:False:3.12:'a' member" + chr(10) + ":::!2:3.12:" + chr(10)
-
-    monkeypatch.setattr(api_floor.subprocess, "run", lambda cmd, **kw: __import__("subprocess").CompletedProcess(cmd, 1, out, ""))
-
-    by_path, complete = api_floor._run_vermin_raw([str(source)], "3.9")
-
-    assert complete is True
-    assert list(by_path.values()) == [[f"{source}:7:1:False:3.12:'a' member"]]
+@pytest.mark.parametrize(
+    "printed", ["RuntimeError: If running `Processor.process()` outside of", "other.py:7:1:!2:3.12:'a' member", "{path}:::!2:3.12:'a' member"]
+)
+def test_a_line_that_is_no_answer_is_an_error(tmp_path, monkeypatch, printed):
+    path = _source(tmp_path, "m.py", "x = 1\n")
+    answer = SimpleNamespace(output_text=lambda: f"{path}:1:0:!2:3.11:'b' member\n" + printed.format(path=path) + "\n")
+    monkeypatch.setattr("vermin.visit", lambda source, config, path: answer)
+    with pytest.raises(ValueError, match="vermin printed"):
+        api_floor._vermin_lines(path, b"x = 1\n", None)
 
 
 def test_two_files_with_identical_bytes_each_report_under_their_own_path(tmp_path, fake_vermin):
