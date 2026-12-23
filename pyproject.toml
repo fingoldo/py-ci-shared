@@ -369,7 +369,8 @@ readme_path = "README.md"
 reader_funcs = ["env_flag", "env_number"]
 # Variables of the shell, of git, of GitHub's runners and of pre-commit: their own documents describe them.
 third_party_vars = [
-    "CI", "GITHUB_ACTIONS", "GITHUB_STEP_SUMMARY", "GITHUB_TOKEN", "GIT_CONFIG_COUNT", "PATH", "PYTHONPATH", "ProgramFiles", "ProgramFiles(x86)", "SKIP",
+    "CI", "GITHUB_ACTIONS", "GITHUB_STEP_SUMMARY", "GITHUB_TOKEN", "GIT_CONFIG_COUNT", "GIT_INDEX_FILE", "PATH", "PYTHONPATH", "ProgramFiles", "ProgramFiles(x86)",
+    "SKIP",
 ]
 
 [tool.py_ci_shared.gates.lock_held_across_io]

@@ -29,10 +29,10 @@ EXEMPT = {
     "_core/inputs.py": "the door itself",
     "_core/source.py": "compares a file's age with the clock to decide whether its stat can be trusted; no verdict depends on the date",
     "_repo_symbol_scan.py": "as _core/source.py",
+    "_unstaged_files.py": "names a patch file",
     "code_audit/_scan_cache.py": "as _core/source.py",
     "corpus_drift.py": "stamps the report it writes",
     "host_gate_lock.py": "ages of tickets in the lock queue; a tool, not a gate",
-    "safe_precommit.py": "names a patch file",
 }
 
 

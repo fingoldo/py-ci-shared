@@ -559,7 +559,7 @@ A switch is on for `1`, `true`, `yes` or `on`. A value that is no switch word or
 | `CLANG_TIDY` / `CUDA_PATH` / `CUDA_HOME` | Where the CUDA tools find clang-tidy and the toolkit. |
 | `CONSUMER_READ_TOKEN` | The token with which the scheduled jobs of this repository read private consumers. |
 | `AUTOPSIA_GATE_LOCK_DIR` / `AUTOPSIA_GATE_LOCK_WAIT_S` / `AUTOPSIA_GATE_LOCK_STALE_S` | `host_gate_lock`: the folder of its queue, the longest wait, and the age from which an entry without a living owner counts as left behind. |
-| `AUTOPSIA_GATE_LOCK_TICKET` / `PY_CI_SHARED_CLI` / `PY_CI_SHARED_STALE_SWEEP_OUT` | Set by the package for the processes it starts. Do not set them yourself. |
+| `AUTOPSIA_GATE_LOCK_TICKET` / `PY_CI_SHARED_CLI` / `PY_CI_SHARED_STALE_SWEEP_OUT` / `_PY_CI_SAFE_PRECOMMIT_AT_WORK` | Set by the package for the processes it starts. Do not set them yourself. |
 
 ## Command line
 
@@ -1117,24 +1117,34 @@ When several git sessions share one working copy (parallel agents, multiple term
 
 - Another session saves a file while the hooks run. If the patch then does not apply, `pre-commit` runs
   `git checkout -- .` and tries again, which drops every such edit, also in files the patch never touches.
+- Another session saves a file in the moment in which it is taken out or put back, and git writes over it.
 - Another session commits or stages a file that has unstaged changes. The patch does not apply at all, every
   unstaged change stays out of the working tree, and a `git push` whose hooks passed fails.
 - The run is killed, by the timeout of a tool for example, or a program holds one of the files open (Windows).
+- Two runs overlap: one sees the files as the other one left them, and a `git commit -a` made meanwhile lacks the changes.
 
 `py_ci_shared.safe_precommit` is a drop-in `pre-commit` replacement that keeps all of it:
 
-- A file nobody touched gets the bytes it had, line endings included. In a file that was changed meanwhile both
-  changes are kept. Where they overlap, the unstaged version is put back and the other one is copied to
-  `.git/safe-precommit-unrestored/` and named in a warning.
-- A change that fits nothing any more is kept in that directory, and a banner prints the commands that put it back.
-- That directory also holds a copy of all the changes while the hooks run. After a killed run, every following run
-  names what is missing until it is back or the copy is deleted.
+- Changed files are moved to `.git/safe-precommit-unrestored/` and back, never written over, so a save at any moment
+  counts. A file nobody touched is the same file afterwards. In a file that was changed meanwhile both changes are kept.
+  Where they overlap, the unstaged version is put back, and the other one stays in that directory and is named in a warning.
+- A change that fits nothing any more is kept in that directory too, and a banner prints the command that brings it back:
+  `python -m py_ci_shared.safe_precommit --restore <patch>`. It merges the change into what is there by then, writes
+  conflict markers where both changed the same lines, and leaves the index alone.
+- After a killed run, every following run prints that banner until the changes are back or the patch is deleted. Ctrl+C
+  waits until they are back.
+- A run whose changes are out keeps a second one in the same checkout waiting, for 60 seconds at most, and the second one
+  names the files. Only plain `pre-commit` does not know about it.
 
-The commit or push then goes on as its hooks decided, with one exception: when a change could not be put back
-because HEAD or the index moved, the commit fails and says why. After another session's commit git refuses it anyway
-(`cannot lock ref 'HEAD'`), so run it again; after another session's `git add` it would contain a file that no hook
-checked. As long as nothing conflicts, git adds to your commit whatever another session stages during the hooks, with
-or without this wrapper; sessions that need to be safe from that need a worktree each.
+The commit or push then goes on as its hooks decided. A commit fails, and says why, in two cases:
+
+- A change could not be put back because HEAD or the index moved. After another session's commit git refuses yours anyway
+  (`cannot lock ref 'HEAD'`), so run it again; after another session's `git add` it would contain a file that no hook checked.
+- `git commit -a` read the working tree while another run had changes out of it, so it would lack them. Commit again when
+  that run is done.
+
+As long as nothing conflicts, git adds to your commit whatever another session stages during the hooks, with or without
+this wrapper; sessions that need to be safe from that need a worktree each.
 
 One-time per clone, after `pre-commit install`:
 

@@ -190,9 +190,9 @@ def test_the_commit_after_a_killed_run_names_what_is_missing(repo: Path) -> None
 
     done = _run("git", "commit", "-m", "mine", cwd=repo)
     assert done.returncode == 0 and "A RUN THAT WAS STOPPED LEFT UNSTAGED CHANGES OUT" in done.stdout and "\n  dirty.py\n" in done.stdout, done.stdout
-    for line in done.stdout.splitlines():
-        if line.startswith("  git "):
-            assert _run(*shlex.split(line), cwd=repo).returncode == 0, line
+    (command,) = [shlex.split(line) for line in done.stdout.splitlines() if " --restore " in line]
+    restored = _run(*command, cwd=repo)
+    assert restored.returncode == 0 and "1 of 1 file(s)" in restored.stdout, restored.stdout
     assert (repo / "dirty.py").read_bytes() == _BASE.replace("line 10\n", "UNSTAGED\n").encode()
     assert _git(repo, "status", "--porcelain").splitlines() == [" M dirty.py"]
 
@@ -200,3 +200,25 @@ def test_the_commit_after_a_killed_run_names_what_is_missing(repo: Path) -> None
     _git(repo, "add", "staged.py")
     done = _run("git", "commit", "-m", "next", cwd=repo)
     assert done.returncode == 0 and "STOPPED" not in done.stdout and not (repo / ".git" / UNRESTORED_DIR).exists(), done.stdout
+
+
+def test_a_commit_of_the_whole_tree_waits_for_the_run_that_has_changes_out(repo: Path) -> None:
+    """``git commit -a`` had read the tree while ``dirty.py`` stood there without its change, so it left the change out of the commit without a word."""
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        server.settimeout(60)
+        command = [sys.executable, "-m", "py_ci_shared.safe_precommit", "run"]
+        first = subprocess.Popen(command, cwd=repo, env=_env(repo, f"wait:{server.getsockname()[1]}"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        connection, _ = server.accept()  # its hook is at work
+        with connection:
+            commit = ["git", "commit", "-a", "-m", "all"]
+            second = subprocess.Popen(commit, cwd=repo, env=_env(repo, ""), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
+            assert second.stdout is not None
+            said = next((line for line in second.stdout if "Waiting for it" in line), "it did not wait")
+    assert first.wait(60) == 0
+    refusal = second.communicate(timeout=60)[0]
+    assert f"pid {first.pid}" in said and "dirty.py" in said, said + refusal
+    assert second.returncode != 0 and _subject(repo) == "base" and "Commit again when that run is done" in refusal, refusal
+    assert (repo / "dirty.py").read_bytes() == _BASE.replace("line 10\n", "UNSTAGED\n").encode()
+
+    again = _run("git", "commit", "-a", "-m", "all", cwd=repo)
+    assert again.returncode == 0 and _git(repo, "show", "--name-only", "--format=", "HEAD").split() == ["dirty.py", "staged.py"], again.stdout

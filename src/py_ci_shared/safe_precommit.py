@@ -7,21 +7,27 @@ several terminals in one checkout that loses work:
 
 * Another session saves a file while the hooks run. A patch that does not apply is answered with ``git checkout -- .`` and a second try, which drops
   every such edit, also in files the patch never touches, and says only "Rolling back fixes".
+* Another session saves a file in the moment in which it is taken out or put back. The checkout or the patch writes over it.
 * Another session commits or stages a file that has unstaged changes. The second try fails too, nothing catches the error, and every unstaged change of
   the checkout stays out of the working tree. A ``git push`` whose hooks passed fails with it.
 * A program holds a changed file open (Windows), so the checkout stops half way. The result is the same.
 * The run is killed, by the timeout of a tool for example. The result is the same, and nothing says so.
 * A directory of untracked files stands where a tracked file was, or an untracked file or link where a tracked directory was. The checkout deletes it.
 
-This module replaces that step (``_unstaged_changes_cleared``):
+This module replaces that step (``_unstaged_changes_cleared``), and it writes over nothing. A changed file is moved to ``.git/safe-precommit-unrestored/``,
+and its index version is put where nothing stands any more. Each of the two is one step for the file system: what another session saves comes before the
+move and goes along, or it comes after it and is seen. The way back is the same:
 
-* A file that nobody touched while the hooks ran gets the bytes it had, line endings included.
+* A file that nobody touched while the hooks ran is moved back. It is the same file, with its bytes, line endings, mode and time.
 * In a file that was changed meanwhile both changes are kept, by a three-way merge. Where they overlap, the unstaged version from before is put back, as
-  ``pre-commit`` does with the fix of a hook, and the version it replaces is copied to ``.git/safe-precommit-unrestored/`` and named in a warning.
-* A change that fits nothing any more stays out. A patch with just these files, and their complete unstaged versions, are kept in that directory, and a
-  banner prints the commands that put them back.
-* The directory holds a copy of all the changes from before the first file is touched until everything is back. After a run that was killed, every
-  following run prints the banner, until the changes are back or the copy is deleted.
+  ``pre-commit`` does with the fix of a hook, and the version it replaces is kept in that directory and named in a warning.
+* A change that fits nothing any more stays out. The complete files, and a patch with their changes, are kept in that directory, and a banner prints the
+  command that puts them back: ``safe-precommit --restore <patch>``. It merges them into what is there then, writes conflict markers where both changed the
+  same lines, and leaves the index alone.
+* The directory holds a patch with all the changes from before the first file is moved until everything is back. After a run that was killed, every
+  following run prints the banner, until the changes are back or the patch is deleted. Ctrl+C waits until the changes are back.
+* While one run has unstaged changes out, a second one in the same checkout waits for it, for 60 s at most, and says which files it holds. ``git commit -a``
+  reads the working tree before its hooks start: when the changes were out at that moment, the commit would lack them, so it is refused.
 
 The commit or the push then goes on as its hooks decided, except in two cases. When the unstaged changes cannot be taken out, no hook has run: whatever
 was taken out is put back and the run fails. And when a change could not be put back because HEAD or the index moved, a commit fails with the reason: git
@@ -47,23 +53,18 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import filecmp
 import logging
 import os
-import re
-import shutil
-import stat
 import sys
-import tempfile
-import time
-from collections.abc import Callable, Collection, Generator, Iterable
+from collections.abc import Callable, Collection, Generator
 from pathlib import Path
 from types import ModuleType
-from typing import NamedTuple
 
-from ._core.baseline import replace_file
+from ._core.command_line import usage_error
 from ._core.console import write_text
-from .host_gate_lock import _probe_pid, _process_create_time
+from ._core.file_lock import file_lock
+from ._core.rewrite import delete_file
+from ._unstaged_files import RESTORE, RUNNING, Patch, Stash, file_names, has_ended, pid_of, print_banner, run_git, write_down
 
 __all__ = ["UNRESTORED_DIR", "main", "patch_stash_restore"]
 
@@ -72,365 +73,92 @@ logger = logging.getLogger(__name__)
 #: Where unstaged changes that are not in the working tree are kept, relative to the repository's git dir.
 UNRESTORED_DIR = "safe-precommit-unrestored"
 
-#: The name of a copy starts with this while the run that made it is at work.
-_RUNNING = "running-"
+#: How long a run waits for another one that has unstaged changes out of the same checkout.
+_WAIT_S = 60.0
 
-#: A file over this size goes back by the patch alone; its bytes are not held in memory while the hooks run.
-_BIGGEST = 32 * 2**20
+#: Names the checkout whose changes are out, for a run that one of the hooks starts.
+_AT_WORK = "_PY_CI_SAFE_PRECOMMIT_AT_WORK"
 
-_REQUIRED_ATTRIBUTES = ("cmd_output", "cmd_output_b", "xargs", "CalledProcessError", "FatalError", "logger")
-
-_CHECKOUT = ("git", "-c", "submodule.recurse=0", "--literal-pathspecs", "checkout", "--")
+_REQUIRED_ATTRIBUTES = ("cmd_output", "cmd_output_b", "CalledProcessError", "FatalError", "logger")
 
 
-def _environment() -> dict[str, str]:
-    """The environment of every git call here: a checkout must not start the ``post-checkout`` hooks of pre-commit."""
-    return dict(os.environ, _PRE_COMMIT_SKIP_POST_CHECKOUT="1")
-
-
-def _git(sfo: ModuleType, *args: str) -> tuple[int, bytes, str]:
-    """Run git through pre-commit's own runner: ``(exit code, output, complaint)``. A git that cannot be started is an exit code too."""
-    code, output, complaint = sfo.cmd_output_b("git", *args, check=False, env=_environment())
-    return code, output, (complaint or b"").decode("utf-8", "replace").strip()
-
-
-def _names(output: bytes) -> list[str]:
-    return [os.fsdecode(name) for name in output.split(b"\0") if name]
-
-
-class _Patch:
-    """A patch file and its parts by file name."""
-
-    def __init__(self, sfo: ModuleType, path: str) -> None:
-        self.sfo = sfo
-        self.path = path
-        code, listing, complaint = _git(sfo, "apply", "--numstat", "-z", path)
-        names = [line.split("\t", 2)[2] for line in _names(listing) if line.count("\t") >= 2]
-        text = Path(path).read_bytes()
-        starts = [match.start() for match in re.finditer(rb"^diff --git ", text, re.MULTILINE)]
-        if code != 0 or not names or len(names) != len(starts):
-            raise sfo.FatalError(f"git cannot read the patch {path}: {complaint or f'{len(names)} files in {len(starts)} parts'}")
-        self.parts: dict[str, bytes] = {}
-        for name, start, end in zip(names, starts, [*starts[1:], len(text)]):
-            self.parts[name] = self.parts.get(name, b"") + text[start:end]  # a file that became a link has two parts
-
-    def write(self, path: str, names: Iterable[str]) -> None:
-        """A patch at *path* with the parts of *names* only."""
-        Path(path).write_bytes(b"".join(self.parts[name] for name in names))
-
-    def applies(self, names: Collection[str], *options: str) -> bool:
-        """Apply the parts of *names*. A second try with ``autocrlf=false`` follows, as in pre-commit: some line endings need it."""
-        if not names:
-            return True
-        path = self.path
-        try:
-            if len(names) < len(self.parts):
-                path = f"{self.path}.part"
-                self.write(path, names)
-            commands = ((*config, "apply", "--whitespace=nowarn", *options, path) for config in ((), ("-c", "core.autocrlf=false")))
-            return any(_git(self.sfo, *command)[0] == 0 for command in commands)
-        except OSError as exc:
-            logger.warning("could not write %s: %s", path, exc)
-            return False
-        finally:
-            if path != self.path:
-                _delete(path)
-
-    def deletes(self, name: str) -> bool:
-        return b"\ndeleted file mode " in self.parts[name].partition(b"\n@@")[0]
-
-    def missing(self, names: Collection[str]) -> list[str]:
-        """Those of *names* that do not have their change now. The deletion of a file that has another content by now is not among them: there is nothing to save."""
-        if self.applies(names, "--check"):
-            return list(names)
-        if self.applies(names, "--check", "--reverse"):
-            return []
-        return [name for name in names if self.applies([name], "--check") or not (self.deletes(name) or self.applies([name], "--check", "--reverse"))]
-
-
-class _Saved(NamedTuple):
-    """A regular file as it is on disk: its bytes and its permission bits."""
-
-    content: bytes
-    mode: int
-
-
-def _read(name: str) -> "_Saved | None":
-    """The file *name*; None when it is not there, is no regular file, is over ``_BIGGEST`` or cannot be read."""
-    try:
-        state = os.lstat(name)
-        if stat.S_ISREG(state.st_mode) and state.st_size <= _BIGGEST:
-            return _Saved(Path(name).read_bytes(), stat.S_IMODE(state.st_mode))
-    except OSError as exc:
-        logger.debug("no bytes of %s: %s", name, exc)
-    return None
-
-
-def _write(name: str, saved: _Saved) -> bool:
-    try:
-        Path(name).write_bytes(saved.content)
-        if stat.S_IMODE(os.lstat(name).st_mode) != saved.mode:
-            os.chmod(name, saved.mode)
-        return True
-    except OSError as exc:
-        logger.warning("could not write %s: %s", name, exc)
-        return False
-
-
-def _delete(path: "str | Path | None") -> None:
-    if path is not None:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(path)
-
-
-def _line_break(text: bytes) -> "bytes | None":
-    """The line break that *text* uses throughout; None when it mixes them."""
-    crlf = text.count(b"\r\n")
-    if crlf == 0:
-        return b"\n"
-    return b"\r\n" if crlf == text.count(b"\n") else None
-
-
-class _Stash:
-    """The unstaged changes of one run: taken out of the working tree before the hooks, put back after them."""
-
-    def __init__(self, sfo: ModuleType, patch: _Patch, tree: str, folder: Path) -> None:
-        self.sfo = sfo
-        self.patch = patch
-        #: The index at the start of the run, which is what the hooks see.
-        self.tree = tree
-        self.folder = folder
-        self.saved = {name: saved for name in patch.parts if (saved := _read(name)) is not None}
-        self.copy = self._copy()
-        #: Files whose version from while the hooks ran was replaced by the stashed one, and where that version was copied (None: the file was gone).
-        self.replaced: dict[str, "str | None"] = {}
-        #: Files whose stashed change is still only in the patch.
-        self.unrestored: list[str] = []
-        #: Files that had been deleted, and whose content is another one now, so that they stay.
-        self.undeleted: list[str] = []
-
-    def _copy(self) -> "Path | None":
-        """A copy of the whole patch that outlives this process: if it is killed, the next run finds it. It appears complete or not at all."""
-        name = os.path.basename(self.patch.path)
-        copy, unfinished = self.folder / f"{_RUNNING}{name}", self.folder / f"new-{name}"
-        try:
-            self.folder.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(self.patch.path, unfinished)
-            replace_file(unfinished, copy)
-        except OSError as exc:
-            logger.warning("no copy of the unstaged changes besides %s: %s", self.patch.path, exc)
-            return None
-        return copy
-
-    def _checkout(self, names: list[str]) -> "tuple[int, str]":
-        code, output = self.sfo.xargs(_CHECKOUT, names, env=_environment())
-        return code, output.decode("utf-8", "replace").strip()
-
-    def take_out(self) -> None:
-        """Give every changed file its index version. When that fails, whatever was taken out is put back and the run ends: no hook has run."""
-        code, complaint = self._checkout(list(self.patch.parts))
-        if code == 0:
-            return
-        self.put_back()
-        raise self.sfo.FatalError(
-            f"the unstaged changes could not be taken out of the working tree, so no hook ran.\n{complaint}\n"
-            "Another program may hold one of these files open, or another git command may be running. Try again when it is done."
-        )
-
-    def _touched(self) -> set[str]:
-        """The files that are not as the checkout left them; all of them when git does not say."""
-        code, listing, _ = _git(self.sfo, "diff-index", "--name-only", "-z", "--no-ext-diff", "--ignore-submodules", self.tree, "--")
-        return set(self.patch.parts).intersection(_names(listing)) if code == 0 else set(self.patch.parts)
-
-    def put_back(self) -> None:
-        """Put the changes back, first those of the files that nobody touched, and report what could not be put back quietly."""
-        touched = self._touched()
-        by_patch = [name for name in self.patch.parts if name not in touched and not (name in self.saved and _write(name, self.saved[name]))]
-        if not self.patch.applies(by_patch):
-            for name in by_patch:
-                if self._checkout([name])[0] != 0 or not self.patch.applies([name]):
-                    self._leave_out(name)
-        for name in sorted(touched):
-            if not self._in_place(name):
-                self._settle(name)
-        self._report()
-
-    def _in_place(self, name: str) -> bool:
-        """Whether the file has its unstaged version: it was saved again as it was, or a checkout that failed never reached it."""
-        return _read(name) == self.saved[name] if name in self.saved else self.patch.applies([name], "--check", "--reverse")
-
-    def _leave_out(self, name: str) -> None:
-        (self.undeleted if self.patch.deletes(name) else self.unrestored).append(name)
-
-    def _settle(self, name: str) -> None:
-        """A file that was changed while the hooks ran: keep both changes, else put the stashed version over a copy of the other one."""
-        if self._combine(name):
-            return
-        copy = None
-        if os.path.lexists(name):
-            try:
-                copy = str(self.folder.joinpath(f"{os.path.basename(self.patch.path)}-replaced", *name.split("/")))
-                os.makedirs(os.path.dirname(copy), exist_ok=True)
-                shutil.copy2(name, copy, follow_symlinks=False)
-            except OSError as exc:  # the version that is there now would be lost, so it stays and the stashed one is reported instead
-                logger.warning("could not copy %s before restoring it: %s", name, exc)
-                self._leave_out(name)
-                return
-        if self._checkout([name])[0] == 0 and self._combine(name):
-            self.replaced[name] = copy
-            return
-        self._leave_out(name)
-        self._undo_checkout(name, copy)
-
-    def _combine(self, name: str) -> bool:
-        """Put the stashed change into the file as it is now, keeping what else was changed in it. False when the two do not fit together."""
-        saved, now = self.saved.get(name), _read(name)
-        if saved is None or now is None:
-            return self.patch.applies([name])
-        merged = self._merge(name, now.content, saved.content)
-        return merged is not None and _write(name, _Saved(merged, saved.mode | now.mode & 0o111))
-
-    def _merge(self, name: str, now: bytes, saved: bytes) -> "bytes | None":
-        """Both changes in one text, measured from the version that the checkout had put there; None where they overlap, and for a binary file."""
-        code, base, _ = _git(self.sfo, "cat-file", "--filters", f"{self.tree}:{name}")
-        if now == saved or (code == 0 and now == base):
-            return saved
-        if code != 0:
-            return None
-        texts = [now, base, saved]
-        breaks = [_line_break(text) for text in texts]
-        line_break = breaks[2] if breaks[0] == breaks[1] else breaks[0]
-        if None in breaks:
-            line_break = None
-        else:
-            texts = [text.replace(b"\r\n", b"\n") for text in texts]
-        with tempfile.TemporaryDirectory() as folder:
-            paths = [os.path.join(folder, label) for label in ("now", "before", "unstaged")]
-            for path, text in zip(paths, texts):
-                Path(path).write_bytes(text)
-            code, merged, _ = _git(self.sfo, "merge-file", "--stdout", "--quiet", *paths)
-        if code != 0:
-            return None
-        return merged.replace(b"\n", b"\r\n") if line_break == b"\r\n" else merged
-
-    def _undo_checkout(self, name: str, copy: "str | None") -> None:
-        """The stashed version fits nothing that is there now, so what was there comes back. A file that the checkout left alone is not written again."""
-        try:
-            if copy is None:
-                _delete(name)
-                return
-            if not (os.path.isfile(name) and not os.path.islink(copy) and filecmp.cmp(name, copy, shallow=False)):
-                _delete(name)
-                shutil.copy2(copy, name, follow_symlinks=False)
-            os.unlink(copy)
-            os.removedirs(os.path.dirname(copy))
-        except OSError as exc:
-            logger.warning("%s is not as it was after the hooks ran; that version is in %s: %s", name, copy, exc)
-
-    def _report(self) -> None:
-        for name, copy in self.replaced.items():
-            told = f"was changed while the hooks ran, and the change does not fit together with its unstaged one. The other version is in {copy}"
-            self.sfo.logger.warning("%s %s; its unstaged version is back.", name, told if copy else "was gone")
-        for name in self.undeleted:
-            self.sfo.logger.warning("%s had been deleted and was changed while the hooks ran, so it stays. Delete it again if it is still meant to go.", name)
-        kept: "str | Path | None" = None
-        if self.unrestored:
-            kept = self._keep_unrestored()
-            self.sfo.logger.error("Could not restore the unstaged changes of %s file(s) from %s.", len(self.unrestored), self.patch.path)
-            _banner("UNSTAGED CHANGES WERE NOT RESTORED to the working tree.", self.unrestored, kept, f"The complete files are in {kept}-files.\n")
-        else:
-            self.sfo.logger.info("Restored changes from %s.", self.patch.path)
-        if kept != self.copy:
-            _delete(self.copy)
-        with contextlib.suppress(OSError):  # only an empty directory goes
-            self.folder.rmdir()
-
-    def _keep_unrestored(self) -> "str | Path":
-        """The patch to name in the banner: just the files that are missing, or the whole one where that cannot be written. Their unstaged versions go beside it."""
-        kept = self.folder / os.path.basename(self.patch.path)
-        try:
-            self.folder.mkdir(parents=True, exist_ok=True)
-            self.patch.write(str(kept), self.unrestored)
-            for name in self.saved.keys() & set(self.unrestored):
-                target = Path(f"{kept}-files", *name.split("/"))
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(self.saved[name].content)
-            return kept
-        except OSError as exc:
-            logger.warning("could not write %s: %s", kept, exc)
-            return self.copy or self.patch.path
-
-
-def _shell_word(name: str) -> str:
-    """*name* as one argument, in a spelling that a POSIX shell, PowerShell and, for ordinary names, cmd share."""
-    if re.fullmatch(r"[\w./+-]+", name):
-        return name
-    return f"'{name}'" if re.search(r'["$`]', name) else f'"{name}"'
-
-
-def _banner(headline: str, names: Collection[str], kept: "str | Path", ending: str) -> None:
-    line = "=" * 78
-    listing = "".join(f"  {name}\n" for name in names)
-    words = " ".join(_shell_word(name) for name in names)
-    write_text(
-        err=True,
-        text=f"\n{line}\nsafe-precommit: {headline}\n{listing}They are saved in: {kept}\nPut them back with:\n"
-        f'  git add -- {words}\n  git apply --3way "{kept}"\n  git restore --staged -- {words}\n'
-        "The first command lets git merge them into what is there now, the last one takes them out of the index again.\n"
-        f"{ending}{line}\n\n",
-    )
-    sys.stderr.flush()
-
-
-def _stopped(path: Path) -> bool:
-    """Whether the run that wrote *path* has ended: its process is gone, or a process that started later has its pid."""
-    try:
-        pid, written = int(path.name.rpartition("-")[2]), path.stat().st_mtime
-    except (OSError, ValueError):  # best-effort: it vanished, or it is no file of this module
-        return False
-    alive = _probe_pid(pid, None)
-    started = _process_create_time(pid) if alive else None
-    return alive is False or (started is not None and started > written + 2)
+# -- other runs in the same checkout ------------------------------------------------------------------------------------------
 
 
 def _report_stopped_runs(sfo: ModuleType, folder: Path) -> None:
-    """Name the unstaged changes that a killed run left out of the working tree; a copy whose changes are all back is deleted."""
+    """Name the unstaged changes that a killed run left out of the working tree; a patch whose changes are all back is deleted."""
     for unfinished in folder.glob("new-*"):
-        if _stopped(unfinished):
-            _delete(unfinished)
-    for copy in sorted(folder.glob(f"{_RUNNING}*")):
-        if not _stopped(copy):
+        if has_ended(unfinished):
+            delete_file(unfinished)
+    for copy in sorted(folder.glob(f"{RUNNING}*")):
+        if not has_ended(copy):
             continue
         try:
-            patch = _Patch(sfo, str(copy))
-            missing = patch.missing(patch.parts)
-            if not missing:
-                _delete(copy)
-                continue
-            if len(missing) < len(patch.parts):
-                patch.write(str(copy), missing)
+            stash, missing = Stash.of_an_ended_run(sfo, copy)
         except (OSError, sfo.FatalError) as exc:
             sfo.logger.warning("%s holds unstaged changes of a run that was stopped, and it cannot be read: %s", copy, exc)
             continue
-        ending = "This is printed until they are back. If nobody needs them any more, delete that file.\n"
-        _banner("A RUN THAT WAS STOPPED LEFT UNSTAGED CHANGES OUT of the working tree.", missing, copy, ending)
+        if not missing:
+            stash.restore([])  # which removes the rest of that run
+            continue
+        ending = "This is printed until they are back. If nobody needs them any more, delete that patch.\n"
+        print_banner("A RUN THAT WAS STOPPED LEFT UNSTAGED CHANGES OUT of the working tree.", missing, copy, stash.files, ending)
 
 
-def _in_the_way(names: Iterable[str]) -> list[str]:
-    """What a checkout of *names* would delete although no patch holds it: a directory in place of a file, a file or a link in place of a directory."""
-    found: dict[str, None] = {}
-    for name in names:
-        parts = name.split("/")
-        parents = ["/".join(parts[:end]) for end in range(1, len(parts))]
-        blocked = [parent for parent in parents if os.path.islink(parent) or (os.path.lexists(parent) and not os.path.isdir(parent))]
-        if blocked or (os.path.isdir(name) and not os.path.islink(name)):
-            found[blocked[0] if blocked else name] = None
-    return list(found)
+def _some(names: Collection[str]) -> str:
+    """The first ten of *names*, and how many more there are."""
+    return ", ".join(list(names)[:10]) + (f" and {len(names) - 10} more files" if len(names) > 10 else "")
+
+
+def _holds(sfo: ModuleType, folder: Path) -> "tuple[list[int], dict[str, str]]":
+    """The runs that are at work in this checkout, and the files whose unstaged changes they have out, each with the tree that has its index version."""
+    pids: list[int] = []
+    away: dict[str, str] = {}
+    for copy in sorted(folder.glob(f"{RUNNING}*")):
+        pid = pid_of(copy)
+        if pid is None or has_ended(copy):
+            continue
+        try:
+            patch = Patch(sfo, str(copy))
+        except (OSError, sfo.FatalError) as exc:  # it has just ended, and its patch is gone
+            logger.debug("%s: %s", copy, exc)
+            continue
+        pids.append(pid)
+        away.update(dict.fromkeys(patch.parts, patch.tree))
+    return pids, away
+
+
+@contextlib.contextmanager
+def _turn(sfo: ModuleType, folder: Path) -> "Generator[dict[str, str]]":
+    """Wait until no other run has unstaged changes out of this checkout. Yields what one had out when this run began, like :func:`_holds`."""
+    away: dict[str, str] = {}
+    if os.environ.get(_AT_WORK) == str(folder):  # one of that run's own hooks started this one, and it would wait for itself
+        yield away
+        return
+
+    def waiting() -> None:
+        pids, out = _holds(sfo, folder)
+        away.update(out)
+        who = f"another run (pid {', '.join(map(str, pids))})" if pids else "another run"
+        what = f" and has the unstaged changes of {_some(out)} out of the working tree; a commit made now does not contain them" if out else ""
+        sfo.logger.warning("%s is at work in this checkout%s. Waiting for it, %g s at most.", who, what, _WAIT_S)
+
+    with file_lock(folder.with_name("safe-precommit.lock"), _WAIT_S, waiting) as alone:
+        if not alone:
+            sfo.logger.warning("It is still at work. This run goes on beside it, so files may change under its hooks.")
+        os.environ[_AT_WORK] = str(folder)
+        try:
+            yield away
+        finally:
+            os.environ.pop(_AT_WORK, None)
+
+
+# -- the step of pre-commit ---------------------------------------------------------------------------------------------------
 
 
 def _head(sfo: ModuleType) -> str:
     """The commit HEAD names; empty before the first one."""
-    code, output, _ = _git(sfo, "rev-parse", "--verify", "--quiet", "HEAD")
+    code, output, _ = run_git(sfo, "rev-parse", "--verify", "--quiet", "HEAD")
     return output.decode("utf-8", "replace").strip() if code == 0 else ""
 
 
@@ -442,7 +170,7 @@ def _moved(sfo: ModuleType, head: str, tree: str) -> str:
             f"another session moved HEAD from {head[:10] or 'nothing'} to {now[:10] or 'nothing'} while the hooks ran, so git refuses this commit. "
             "Look at `git status`, then commit again."
         )
-    code, output, _ = _git(sfo, "write-tree")
+    code, output, _ = run_git(sfo, "write-tree")
     if code != 0 or output.decode("utf-8", "replace").strip() != tree:
         return (
             "the index was changed while the hooks ran, so this commit would contain changes that no hook checked. "
@@ -451,24 +179,31 @@ def _moved(sfo: ModuleType, head: str, tree: str) -> str:
     return ""
 
 
-def _stash(sfo: ModuleType, patch_dir: str, folder: Path, tree: str, changes: bytes) -> _Stash:
-    """Write *changes* down and take them out of the working tree."""
-    path = os.path.join(patch_dir, f"patch{int(time.time())}-{os.getpid()}")
-    os.makedirs(patch_dir, exist_ok=True)
-    with open(path, "wb") as patch_file:
-        patch_file.write(changes)
-    patch = _Patch(sfo, path)
-    blocked = _in_the_way(patch.parts)
-    if blocked:
+def _unstaged(sfo: ModuleType) -> "tuple[str, bytes]":
+    """The index as a tree, and the unstaged changes as a patch, empty when there are none."""
+    tree = sfo.cmd_output("git", "write-tree")[1].strip()
+    diff_cmd = ("git", "diff-index", "--ignore-submodules", "--binary", "--exit-code", "--no-color", "--no-ext-diff", tree, "--")
+    retcode, changes, complaint = sfo.cmd_output_b(*diff_cmd, check=False)
+    if retcode not in (0, 1):  # pragma: win32 no cover
+        e = sfo.CalledProcessError(retcode, diff_cmd, b"", complaint)
+        raise sfo.FatalError(f"pre-commit failed to diff -- perhaps due to permissions?\n\n{e}")
+    return tree, changes if retcode == 1 and changes.strip() else b""  # git does not always show a difference that is only in the line endings
+
+
+def _refuse_a_commit_without(sfo: ModuleType, away: dict[str, str]) -> None:
+    """End a ``git commit -a`` that lacks changes in *away*. Git reads the working tree for it before the hooks start, into ``index.lock``."""
+    if os.path.basename(os.environ.get("GIT_INDEX_FILE", "")) != "index.lock":
+        return
+    lacking: list[str] = []
+    for tree in dict.fromkeys(away.values()):
+        code, output, _ = run_git(sfo, "diff-index", "--cached", "--name-only", "-z", "--no-ext-diff", tree, "--")
+        changed = file_names(output) if code == 0 else []
+        lacking += [name for name, its_tree in away.items() if its_tree == tree and name not in changed]
+    if lacking:
         raise sfo.FatalError(
-            f"{', '.join(blocked)} is not what git tracks there (a directory where it has a file, or the other way round). Taking the unstaged changes out would "
-            "delete it, so no hook ran. Stage that change (`git add -A -- <path>`) or move it away, then try again."
+            f"git read the working tree for this commit while another run had the unstaged changes of {_some(lacking)} out of it, so the commit would not "
+            "contain them. Commit again when that run is done."
         )
-    sfo.logger.warning("Unstaged files detected.")
-    sfo.logger.info("Stashing unstaged files to %s.", path)
-    stash = _Stash(sfo, patch, tree, folder)
-    stash.take_out()
-    return stash
 
 
 def _patched_unstaged_changes_cleared(sfo: ModuleType, committing: bool = False) -> Callable[[str], contextlib.AbstractContextManager[None]]:
@@ -480,25 +215,26 @@ def _patched_unstaged_changes_cleared(sfo: ModuleType, committing: bool = False)
     @contextlib.contextmanager
     def _unstaged_changes_cleared(patch_dir: str) -> Generator[None]:
         folder = Path(sfo.cmd_output("git", "rev-parse", "--absolute-git-dir")[1].strip(), UNRESTORED_DIR)
-        _report_stopped_runs(sfo, folder)
-        tree = sfo.cmd_output("git", "write-tree")[1].strip()
-        diff_cmd = ("git", "diff-index", "--ignore-submodules", "--binary", "--exit-code", "--no-color", "--no-ext-diff", tree, "--")
-        retcode, changes, complaint = sfo.cmd_output_b(*diff_cmd, check=False)
-        if retcode not in (0, 1):  # pragma: win32 no cover
-            e = sfo.CalledProcessError(retcode, diff_cmd, b"", complaint)
-            raise sfo.FatalError(f"pre-commit failed to diff -- perhaps due to permissions?\n\n{e}")
-        if retcode == 0 or not changes.strip():  # git does not always show a difference that is only in the line endings
-            yield
-            return
-        head = _head(sfo) if committing else ""
-        stash = _stash(sfo, patch_dir, folder, tree, changes)
-        try:
-            yield
-        finally:
-            stash.put_back()
-        moved = _moved(sfo, head, tree) if committing and (stash.unrestored or stash.undeleted) else ""
-        if moved:  # not reached when the hooks themselves raised
-            raise sfo.FatalError(moved)
+        with contextlib.ExitStack() as turn:
+            away = turn.enter_context(_turn(sfo, folder))
+            if committing:
+                _refuse_a_commit_without(sfo, away)
+            _report_stopped_runs(sfo, folder)
+            tree, changes = _unstaged(sfo)
+            if not changes:
+                turn.close()  # a run that moves nothing is in nobody's way
+                yield
+                return
+            head = _head(sfo) if committing else ""
+            stash = write_down(sfo, patch_dir, folder, tree, changes)
+            try:
+                stash.take_out()
+                yield
+            finally:
+                stash.put_back()
+            moved = _moved(sfo, head, tree) if committing and (stash.unrestored or stash.undeleted) else ""
+            if moved:  # not reached when the hooks themselves raised
+                raise sfo.FatalError(moved)
 
     return _unstaged_changes_cleared
 
@@ -541,18 +277,45 @@ def _is_commit_hook(args: list[str]) -> bool:
     return parser.parse_known_args(args)[0].hook_type in ("pre-commit", "pre-merge-commit")
 
 
+# -- the command of the banner -------------------------------------------------------------------------------------------------
+
+
+def _restore(sfo: ModuleType, copy: Path) -> int:
+    """Put the changes of *copy* back into the working tree. 0 when all are, 1 when some are not or have conflict markers now."""
+    code, output, _ = run_git(sfo, "rev-parse", "--show-toplevel", "--absolute-git-dir")
+    top, git_dir = output.decode("utf-8").splitlines()[:2] if code == 0 else ("", "")
+    if not git_dir or (copy.parent.name == UNRESTORED_DIR and not os.path.samefile(copy.parent.parent, git_dir)):
+        return usage_error("safe-precommit", f"{copy} does not belong to the checkout in {os.getcwd()}: run this command in its own one")
+    os.chdir(top)
+    with _turn(sfo, Path(git_dir, UNRESTORED_DIR)):
+        if copy.name.startswith(RUNNING) and not has_ended(copy):
+            return usage_error("safe-precommit", f"the run that wrote {copy.name} (pid {pid_of(copy)}) is still at work, and it puts these changes back itself")
+        try:
+            stash, missing = Stash.of_an_ended_run(sfo, copy)
+        except sfo.FatalError as exc:
+            return usage_error("safe-precommit", str(exc))
+        stash.restore(missing)
+    back = len(stash.placed) - len(stash.unrestored)
+    write_text(f"{back} of {len(stash.placed)} file(s) have their unstaged changes back.\n")
+    return 1 if stash.unrestored or stash.marked else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the pre-commit command line with its stash-restore step patched to be safe, and return its exit code."""
     args = sys.argv[1:] if argv is None else argv
-    patch_stash_restore(committing=_is_commit_hook(args))
     try:
+        import pre_commit.staged_files_only as sfo
         from pre_commit.main import main as pc_main
     except ImportError:  # 47-T3: name the interpreter and the fix instead of a bare traceback
         sys.stderr.write(
             f"pre-commit is not installed in {sys.executable}; install it there (pip install pre-commit) or re-run `pre-commit install -f` from the project environment\n"
         )
         return 1
-
+    if args[:1] == [RESTORE]:
+        if len(args) != 2 or not os.path.isfile(args[1]):
+            return usage_error("safe-precommit", f"{RESTORE} takes the path of the patch that the banner names")
+        return _restore(sfo, Path(args[1]).resolve())
+    patch_stash_restore(committing=_is_commit_hook(args))
     return int(pc_main(args))
 
 
