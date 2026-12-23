@@ -1,9 +1,10 @@
 """Gates reach the tree through the shared traversal helpers, not through a walk of their own.
 
-A gate that calls ``ast.walk`` / ``ast.iter_child_nodes``, subclasses ``NodeVisitor`` / ``NodeTransformer``, or parses a module with ``ast.parse`` repeats work every other gate already
-paid for: the parse cache hands all of them the same tree, ``nodes_of`` / ``tree_memo`` / ``tree_cached`` / ``iter_scopes`` / ``qualified_functions`` / ``parent_map`` keep what one walk
-found next to it, and a hand-written walk per gate is what made a full meta-suite run take most of an hour (one gate alone: 180 s in three body walks per function). No module outside
-``_core`` may use them. Parsing a short expression string (``mode="eval"``, an annotation or a config check) is not a module parse and is not counted.
+A gate that calls ``ast.walk`` / ``ast.iter_child_nodes``, subclasses ``NodeVisitor`` / ``NodeTransformer``, or parses a module with ``ast.parse`` or
+``quiet_parse`` repeats work every other gate already paid for: the parse cache hands all of them the same tree, ``nodes_of`` / ``tree_memo`` / ``tree_cached``
+/ ``iter_scopes`` / ``qualified_functions`` / ``parent_map`` keep what one walk found next to it, and a hand-written walk per gate is what made a full
+meta-suite run take most of an hour (one gate alone: 180 s in three body walks per function). No module outside ``_core`` may use them. Parsing a short
+expression string (``mode="eval"``, an annotation or a config check) is not a module parse and is not counted.
 
 The one exemption is a module that must NOT share trees, with its reason: a mutation harness builds and edits private trees, so a shared, read-only one would be corrupted.
 """
@@ -15,6 +16,7 @@ from pathlib import Path
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "py_ci_shared"
 _CALLS = frozenset({"walk", "iter_child_nodes", "parse"})
+_OWN_PARSE = "quiet_parse"  # of _core.source: its tree belongs to the caller alone, as that of ast.parse does
 _BASES = frozenset({"NodeVisitor", "NodeTransformer"})
 EXEMPT = {
     "_mutation_operators.py": "parses and mutates private trees; a shared tree must never be edited",
@@ -40,7 +42,8 @@ def _uses(tree: ast.AST) -> int:
             f = node.func
             via_attr = isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id == "ast" and f.attr in _CALLS
             via_name = isinstance(f, ast.Name) and f.id in _CALLS and f.id in imported
-            if (via_attr or via_name) and not _is_expression_parse(node):
+            own_parse = getattr(f, "attr", getattr(f, "id", None)) == _OWN_PARSE
+            if own_parse or ((via_attr or via_name) and not _is_expression_parse(node)):
                 n += 1
         elif isinstance(node, ast.ClassDef):
             for base in node.bases:

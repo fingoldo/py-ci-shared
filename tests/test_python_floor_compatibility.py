@@ -22,6 +22,7 @@ from pathlib import Path
 
 import pytest
 
+from py_ci_shared._core.source import no_compiler_warnings
 from py_ci_shared._toml_compat import tomllib
 
 REPO = Path(__file__).resolve().parents[1]
@@ -124,7 +125,8 @@ def test_no_file_imports_tomllib_without_a_version_guard(path: Path):
 
 def _parses(source: str, floor: "tuple[int, int] | None" = None) -> bool:
     try:
-        ast.parse(source, feature_version=floor)
+        with no_compiler_warnings():
+            ast.parse(source, feature_version=floor)
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return False
     return True
