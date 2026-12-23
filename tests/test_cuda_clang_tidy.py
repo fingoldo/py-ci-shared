@@ -135,3 +135,83 @@ def test_real_clang_tidy_on_a_seeded_dead_store(tmp_path):
     rep = find_cuda_clang_tidy(_corpus(tmp_path, body), use_git=False)
     assert rep.checked == 1 and not rep.errors, rep.errors
     assert any("DeadStores" in f for f in rep.findings), rep.findings
+
+
+_NO_VERDICT = {
+    "out of memory": (
+        "print('LLVM ERROR: out of memory', file=sys.stderr)\nprint('Stack dump:', file=sys.stderr)\nsys.exit(3)",
+        "ended with exit code 3: LLVM ERROR: out of memory",
+    ),
+    "a crash": ("print('PLEASE submit a bug report to the vendor', file=sys.stderr)\nsys.exit(5)", "ended with exit code 5: PLEASE submit a bug report"),
+    "no word": ("sys.exit(1)", "ended with exit code 1: it printed nothing"),
+    "a crash after a finding": (FAKE.replace("import sys\n", "") + "sys.exit(3)", "ended with exit code 3"),
+    "no compilation": (
+        "print('error: cannot find CUDA installation; provide its path via --cuda-path [clang-diagnostic-error]')\nsys.exit(1)",
+        "could not compile the kernel: error: cannot find CUDA installation",
+    ),
+}
+
+
+@pytest.mark.parametrize("name", _NO_VERDICT)
+def test_a_kernel_without_a_verdict_is_an_error(tmp_path, monkeypatch, capsys, name):
+    """Only the lower-case word ``error`` counted, so a tool that ran out of memory on every kernel gave a green gate."""
+    code, said = _NO_VERDICT[name]
+    monkeypatch.setattr(sys.modules[__name__], "FAKE", "import sys\n" + code + "\n")
+    rep = find_cuda_clang_tidy(_corpus(tmp_path, KERNEL), clang_tidy=_fake(tmp_path), use_git=False, cuda_path="")
+    assert len(rep.errors) == 1 and rep.errors[0].startswith("m.py::SRC: clang-tidy ") and said in rep.errors[0]
+    assert main([str(tmp_path / "pkg"), "--clang-tidy", str(tmp_path / Path(_fake(tmp_path)).name), "--require"]) == 1
+    assert said in capsys.readouterr().out
+
+
+def test_findings_that_a_configuration_turns_into_errors_are_findings_only(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], "FAKE", FAKE.replace("warning: ", "error: ") + "sys.exit(1)\n")
+    rep = find_cuda_clang_tidy(_corpus(tmp_path, KERNEL), clang_tidy=_fake(tmp_path), use_git=False, cuda_path="")
+    assert rep.findings and not rep.errors
+
+
+def test_a_kernel_that_takes_too_long_is_an_error(tmp_path, monkeypatch):
+    import subprocess
+
+    def run(cmd, *, timeout, **_kwargs):
+        raise subprocess.TimeoutExpired(cmd, timeout)
+
+    fake = _fake(tmp_path)
+    monkeypatch.setattr(cct.subprocess, "run", run)
+    rep = find_cuda_clang_tidy(_corpus(tmp_path, KERNEL), clang_tidy=fake, use_git=False, cuda_path="", timeout=7)
+    assert rep.errors == ["m.py::SRC: clang-tidy did not finish within 7 s"]
+
+
+def test_a_tool_path_that_leads_nowhere_is_the_loud_skip(tmp_path, capsys):
+    root = _corpus(tmp_path, KERNEL)
+    assert main([str(root), "--clang-tidy", str(tmp_path / "no_such_tool")]) == EXIT_SKIPPED
+    assert "no_such_tool" in capsys.readouterr().err
+    assert main([str(root), "--clang-tidy", str(tmp_path / "no_such_tool"), "--require"]) == EXIT_REQUIRED_MISSING
+
+
+def test_two_kernels_never_share_a_file(tmp_path):
+    """``a/b.py::K`` and ``a_b.py::K`` had one name, so with ``--keep-dir`` the second one replaced the first."""
+    root = tmp_path / "pkg"
+    for name in ("a/b.py", "a_b.py"):
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(KERNEL)
+    rep = find_cuda_clang_tidy(root, clang_tidy=_fake(tmp_path), use_git=False, cuda_path="", keep_dir=tmp_path / "kept")
+    assert rep.checked == 2 and len(list((tmp_path / "kept").glob("*.cu"))) == 2
+
+
+@pytest.mark.parametrize("args", [["--only", "no_such_kernel"], ["--limit", "0"]])
+def test_a_choice_that_leaves_no_kernel_is_no_success(tmp_path, capsys, args):
+    fake = _fake(tmp_path)
+    root = _corpus(tmp_path, KERNEL)
+    assert main([str(root), "--clang-tidy", fake, *args]) == 2
+    assert "leave no kernel under" in capsys.readouterr().err
+    assert main([str(root), "--clang-tidy", fake, "--only", "SRC"]) == 1
+
+
+def test_the_kernel_files_go_at_the_end(tmp_path, monkeypatch):
+    import tempfile
+
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
+    assert find_cuda_clang_tidy(_corpus(tmp_path, KERNEL), clang_tidy=_fake(tmp_path), use_git=False, cuda_path="").checked == 1
+    assert not list(temp.iterdir())
