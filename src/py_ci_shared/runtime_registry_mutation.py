@@ -33,7 +33,7 @@ from typing import Optional, Union
 from ._core import ImportAliases, ParsedFile, child_nodes, scan_python
 from ._core.node_index import walk as _fast_walk
 from ._core.source import spelled_out
-from ._core.shared_helpers import assigned_names
+from ._core.shared_helpers import assigned_names, is_main_guard
 
 __all__ = ["RegistryWrite", "find_runtime_registry_writes", "assert_writes_have_replay"]
 
@@ -97,16 +97,6 @@ def _callee_name(node: ast.expr) -> str | None:
     return target.attr if isinstance(target, ast.Attribute) else getattr(target, "id", None)
 
 
-def _is_main_guard(node: ast.stmt) -> bool:
-    """``if __name__ == "__main__":`` -- its body runs when the file is executed as a script, never at import."""
-    if not isinstance(node, ast.If) or not isinstance(node.test, ast.Compare):
-        return False
-    parts = [node.test.left, *node.test.comparators]
-    names = {p.id for p in parts if isinstance(p, ast.Name)}
-    consts = {p.value for p in parts if isinstance(p, ast.Constant)}
-    return "__name__" in names and "__main__" in consts
-
-
 def _module_path(rel: str) -> list[str]:
     parts = [p for p in rel.split("/") if p]
     if parts:
@@ -151,7 +141,7 @@ def _import_time_helpers(trees: Iterable[Union[ast.Module, tuple[str, ast.Module
         aliases = ImportAliases.from_tree(tree)
         main_bodies: set[int] = set()
         for node in _module_level_statements(tree.body):
-            if _is_main_guard(node):
+            if is_main_guard(node):
                 main_bodies.update(id(n) for n in _fast_walk(node))
                 continue
             if id(node) in main_bodies:

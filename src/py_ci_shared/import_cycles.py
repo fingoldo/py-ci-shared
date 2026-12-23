@@ -40,7 +40,7 @@ from typing import Any, Optional, Union
 from ._core import DEFAULT_EXCLUDE, CoreError, Finding, ScanResult, module_of, package_of, resolve_relative, scan_python
 from ._core.node_index import walk as _fast_walk
 from ._gate_run import enforce_findings
-from ._core.shared_helpers import is_type_checking_test as _is_type_checking
+from ._core.shared_helpers import is_main_guard, is_type_checking_test as _is_type_checking
 
 __all__ = ["REFRESH_FLAG", "ImportEvent", "assert_no_import_cycles", "build_import_graph", "find_import_cycles"]
 
@@ -72,22 +72,13 @@ class _Module:
     has_getattr: bool = False
 
 
-def _is_main_guard(test: ast.expr) -> bool:
-    return (
-        isinstance(test, ast.Compare)
-        and isinstance(test.left, ast.Name)
-        and test.left.id == "__name__"
-        and any(isinstance(c, ast.Constant) and c.value == "__main__" for c in test.comparators)
-    )
-
-
 def _load_time_statements(body: Iterable[ast.stmt]) -> Iterable[ast.stmt]:
     """Statements that run when the module is imported: into if/try/with blocks, never into def/class bodies,
     ``if TYPE_CHECKING:`` or ``if __name__ == "__main__":``."""
     for stmt in body:
         yield stmt
         if isinstance(stmt, ast.If):
-            if not (_is_type_checking(stmt.test) or _is_main_guard(stmt.test)):
+            if not (_is_type_checking(stmt.test) or is_main_guard(stmt)):
                 yield from _load_time_statements(stmt.body)
             yield from _load_time_statements(stmt.orelse)
         elif isinstance(stmt, TRY_NODES):

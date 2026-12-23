@@ -61,7 +61,7 @@ from typing import Optional, Union
 from ._core import Baseline, Finding, ImportAliases, ParsedFile, child_nodes, scan_python
 from ._core import walk as shared_walk
 from ._core.aliases import resolve_relative
-from ._core.shared_helpers import argument
+from ._core.shared_helpers import argument, is_main_guard
 
 __all__ = ["RULE", "assert_import_time_global_side_effects", "find_import_time_global_side_effects"]
 
@@ -74,20 +74,12 @@ _PLAIN_CALLS = {"os.chdir": "os-chdir", "locale.setlocale": "locale-setlocale", 
 _Loc = tuple[int, str, str]  # line, shape, message
 
 
-def _is_main_guard(test: ast.AST) -> bool:
-    """``__name__ == "__main__"`` (either order)."""
-    if not isinstance(test, ast.Compare) or len(test.ops) != 1 or not isinstance(test.ops[0], ast.Eq):
-        return False
-    sides = [test.left, test.comparators[0]]
-    return any(isinstance(s, ast.Name) and s.id == "__name__" for s in sides) and any(isinstance(s, ast.Constant) and s.value == "__main__" for s in sides)
-
-
 def _sub_bodies(stmt: ast.stmt, safe_warnings: bool) -> Optional[list[tuple[list[ast.stmt], bool]]]:
     """The statement lists a compound statement runs on import, each with its ``catch_warnings`` state; None for a simple statement."""
     if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
         return []
     if isinstance(stmt, ast.If):
-        parts = [stmt.orelse] if _is_main_guard(stmt.test) else [stmt.body, stmt.orelse]
+        parts = [stmt.orelse] if is_main_guard(stmt) else [stmt.body, stmt.orelse]
         return [(p, safe_warnings) for p in parts]
     if isinstance(stmt, TRY_NODES):
         parts = [stmt.body, stmt.orelse, stmt.finalbody, *(h.body for h in stmt.handlers)]  # type: ignore[attr-defined]

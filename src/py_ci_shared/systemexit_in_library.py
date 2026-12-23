@@ -35,7 +35,7 @@ from typing import Optional, Union
 from ._core import Baseline, Finding, ImportAliases, child_nodes, nodes_of, scan_python, walk
 from ._core.markers import has_marker, own_lines
 from ._core.scopes import SCOPE_TYPES, iter_scopes
-from ._core.shared_helpers import is_test_path as _is_test_path
+from ._core.shared_helpers import is_main_guard, is_test_path as _is_test_path
 from ._core.source import spelled_out
 
 __all__ = ["RULE", "assert_no_systemexit_in_library", "find_systemexit_in_library"]
@@ -49,12 +49,7 @@ _EXIT_WORDS = re.compile(r"exit|quit|abort", re.IGNORECASE)  # `SystemExit` matc
 
 
 def _has_main_guard(tree: ast.Module) -> bool:
-    for node in tree.body:
-        if isinstance(node, ast.If) and isinstance(node.test, ast.Compare):
-            names = [node.test.left, *node.test.comparators]
-            if any(isinstance(n, ast.Name) and n.id == "__name__" for n in names) and any(isinstance(n, ast.Constant) and n.value == "__main__" for n in names):
-                return True
-    return False
+    return any(map(is_main_guard, tree.body))
 
 
 def _imported_names(trees: dict) -> dict:
