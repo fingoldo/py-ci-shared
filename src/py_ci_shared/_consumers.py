@@ -32,7 +32,7 @@ from ._core.shared_helpers import toml_quoted as _toml_str
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["TOKEN_ENV", "CheckoutResult", "Consumer", "checkout", "load_consumers", "main", "not_checked_markdown", "write_repos_file"]
+__all__ = ["TOKEN_ENV", "CheckoutResult", "Consumer", "checkout", "checkout_age", "load_consumers", "main", "not_checked_markdown", "write_repos_file"]
 
 TOKEN_ENV = "CONSUMER_READ_TOKEN"
 
@@ -101,6 +101,28 @@ def load_consumers(path: Path) -> list[Consumer]:
     if dupes:
         raise CoreError(f"{path}: duplicate consumer names {dupes}")
     return out
+
+
+def checkout_age(root: Path) -> str:
+    """Which commit the checkout at *root* stands on: ``bc6f462 of 2026-11-01, 6518 commits behind origin/master of 2026-12-21``; empty outside git.
+
+    What a tool reads in a sibling clone is as old as that clone. An audit called a repository free of fixes, and its clone was 6,518 commits behind.
+    Only the refs that are here are read: nothing is fetched."""
+
+    def ask(*args: str) -> str:
+        try:
+            proc = run_git(root, *args)
+        except GitError as exc:
+            logger.debug("git could not say how old a checkout is: %s", type(exc).__name__)
+            return ""
+        return git_text(proc.stdout).strip() if proc.returncode == 0 else ""
+
+    head = ask("log", "-1", "--format=%h of %cs", "HEAD")
+    upstream = ask("symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD") if head else ""
+    behind = int(ask("rev-list", "--count", f"HEAD..{upstream}") or 0) if upstream else 0
+    if not behind:
+        return head
+    return f"{head}, {behind} commit{'s' if behind > 1 else ''} behind {upstream} of {ask('log', '-1', '--format=%cs', upstream)}"
 
 
 def _git_clone(consumer: Consumer, dest: Path, token: Optional[str]) -> Optional[str]:

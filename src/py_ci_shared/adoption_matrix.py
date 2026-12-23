@@ -8,8 +8,11 @@ Given consumer repo roots, it reports per repo:
   lines, ``git clone`` of the repo and ``actions/checkout`` of it, plus a ruff ``extend`` into a sibling checkout.
   A pin is *moving* when it is a branch, a major/minor tag (``v1``), a bare name or git URL without a ref, or a
   sibling path. Pins *agree* when they all name one commit (resolved through ``--resolve-in`` when given).
-* **Release currency** (with ``--resolve-in``): a fixed pin whose commit lacks a release tag (``vX.Y.Z``) of that
-  checkout is *behind*: the report says "N releases behind vX.Y.Z". ``--allow-behind N`` tolerates N.
+* **Release currency** (with ``--resolve-in``): a fixed pin whose commit lacks a published release (``vX.Y.Z``) of that
+  checkout is *behind*: the report says "N releases behind vX.Y.Z". ``--allow-behind N`` tolerates N. A tag whose
+  Release run failed is no release: ``--published FILE`` lists the published ones, and without it a tag counts when a
+  major tag (``v1``) contains it, because only a published release moves that. A pin on another tag is noted
+  (``unpublished-pin``), without failing.
 * **Modules**: ``py_ci_shared.<module>`` in imports, ``python -m`` lines, ``importorskip`` strings and paths, plus the
   gates ``[tool.py_ci_shared]`` enables. Markdown files and ``audits/`` directories are not read.
 * **Silent skips**: ``pytest.importorskip("py_ci_shared...")``, and a ``try`` importing py_ci_shared whose
@@ -23,7 +26,8 @@ pin behind the latest release; ``--advisory`` reports the same and exits 0.
 Usage::
 
     python -m py_ci_shared.adoption_matrix ../mlframe ../pyutilz --output adoption.md
-    python -m py_ci_shared.adoption_matrix --repos-file consumers.toml --resolve-in ../py-ci-shared --advisory
+    python -m py_ci_shared._consumers checkout configs/consumers.toml --dest clones --repos-file clones/repos.toml
+    python -m py_ci_shared.adoption_matrix --repos-file clones/repos.toml --resolve-in ../py-ci-shared --advisory
 
 A pin that lags further than ``--allow-behind`` can be accepted for a while with ``--waivers FILE`` (``[[waiver]]`` tables: ``name``, ``oldest``
 (the oldest release tag the repo may pin), ``until`` (an ISO date) and ``reason``). Until that date the lag down to ``oldest`` is reported as a
@@ -58,6 +62,7 @@ from ._core.inputs import utc_now
 from ._core.node_index import walk as _fast_walk
 from ._toml_compat import tomllib
 from .version_tag_currency import is_release_tag
+from ._consumers import checkout_age
 from ._adoption_pin_comments import comment_mismatches
 from ._adoption_waivers import Waiver, load_waivers, preflight_problem, waived_allowance
 from ._adoption_pins import (  # noqa: F401  (the pin vocabulary, re-exported from its module)
@@ -120,10 +125,13 @@ _USAGE_EXCLUDE = DEFAULT_EXCLUDE | {"audits"}
 
 
 class RefResolver:
-    """Resolve refs to full SHAs in a py-ci-shared git checkout (read-only ``git rev-parse``); None when unknown."""
+    """Resolve refs to full SHAs in a py-ci-shared git checkout (read-only ``git rev-parse``); None when unknown.
 
-    def __init__(self, repo: Optional[PathLike]) -> None:
+    *published* names the tags that have a release; see :meth:`releases` for what counts without it."""
+
+    def __init__(self, repo: Optional[PathLike], published: Optional[Iterable[str]] = None) -> None:
         self.repo = Path(repo) if repo is not None else None
+        self._published = None if published is None else frozenset(published)
         self._cache: dict[str, Optional[str]] = {}
         self._releases: Optional[list[str]] = None
         self._dates: Optional[dict[str, date]] = None
@@ -138,13 +146,29 @@ class RefResolver:
             return None
         return git_text(proc.stdout) if proc.returncode == 0 else None
 
+    def _tags(self, *where: str) -> list[str]:
+        return [t.strip() for t in (self._git("tag", "--list", "v*", *where) or "").splitlines()]
+
+    def _release_tags(self, *where: str) -> list[str]:
+        """The ``vX.Y.Z`` tags that ``git tag`` lists for *where*, oldest first by version (``v1`` and pre-releases are not releases)."""
+        return sorted(filter(is_release_tag, self._tags(*where)), key=lambda t: tuple(int(x) for x in t[1:].split(".")))
+
     def releases(self) -> list[str]:
-        """The checkout's ``vX.Y.Z`` tags, oldest first by version (``v1`` and pre-releases are not releases)."""
+        """The published releases of the checkout, oldest first by version.
+
+        Without the list of published tags a release tag counts when a major tag (``v1``) contains it: the last step of a Release run moves that tag, so a
+        newer one is of a run that failed or still goes on. A checkout without any major tag cannot say, and there every release tag counts.
+        """
         if self._releases is None:
-            out = self._git("tag", "--list", "v*")
-            tags = [t.strip() for t in (out or "").splitlines() if is_release_tag(t.strip())]
-            self._releases = sorted(tags, key=lambda t: tuple(int(x) for x in t[1:].split(".")))
+            tags = self._release_tags()
+            majors = [t for t in self._tags() if t[1:].isdigit()] if self._published is None else []
+            known = self._published if self._published is not None else {t for major in majors for t in self._release_tags("--merged", major)}
+            self._releases = [t for t in tags if t in known] if majors or self._published is not None else tags
         return self._releases
+
+    def unpublished(self, sha: Optional[str] = None) -> list[str]:
+        """The release tags (on the commit *sha* alone, when given) that :meth:`releases` leaves out, oldest first by version."""
+        return [t for t in self._release_tags(*(("--points-at", sha) if sha else ())) if t not in self.releases()]
 
     def releases_behind(self, sha: str) -> Optional[tuple[int, str]]:
         """``(n, latest)``: how many release tags the commit *sha* does not contain; None without releases or history."""
@@ -396,6 +420,8 @@ class RepoReport:
     grace_days: int = 0  # 47-T1: a lag past allow_behind is stale only once the oldest release it lacks is this old (0: at once)
     lacking_since: dict[str, date] = field(default_factory=dict)  # pin ref -> creation date of the oldest release it lacks
     today: Optional[date] = None  # the day the grace is measured against (None: today, UTC)
+    unpublished: dict[str, str] = field(default_factory=dict)  # pin ref -> the release tag on its commit that has no release
+    checkout: str = ""  # the commit that was read, its date, and how far it is behind its upstream
 
     def pin_key(self, pin: Pin) -> str:
         """The identity two pins must share to agree: resolved SHA, else the SHA's 7-char prefix, else the label."""
@@ -500,6 +526,17 @@ class RepoReport:
             )
             for p in self.unresolvable_pins
         )
+        out.extend(
+            Finding(
+                p.path,
+                p.line,
+                "unpublished-pin",
+                f"{p.target} pinned to {p.label()}: {self.unpublished[p.ref or '']} has no release, because its Release run failed or still goes on. "
+                "Pin a published release (this note does not fail)",
+            )
+            for p in self.pins
+            if p.ref in self.unpublished
+        )
         out.extend(Finding(p.path, p.line, "ci-pin-comment-not-release", f"{p.target} pinned to {p.label()}: {why}") for p, why in self.comment_mismatches)
         if self.unpinned_use:
             module_path = next(iter(self.modules.values()))[0]
@@ -508,6 +545,21 @@ class RepoReport:
         if self.waiver_note and self.pins:
             out.append(Finding(self.pins[0].path, self.pins[0].line, "pin-waiver", self.waiver_note))
         return out
+
+
+def _date_pin(report: RepoReport, resolver: RefResolver, ref: str, sha: Optional[str]) -> None:
+    """Note in *report* how the fixed pin *ref*, the commit *sha*, stands to the published releases."""
+    if not sha:
+        return
+    lag = resolver.releases_behind(sha)
+    if lag is not None:
+        report.behind[ref] = lag
+    since = resolver.first_lacking_date(sha) if report.grace_days > 0 else None
+    if since is not None:
+        report.lacking_since[ref] = since
+    dead = resolver.unpublished(sha)
+    if dead:
+        report.unpublished[ref] = dead[-1]
 
 
 def scan_repo(
@@ -537,20 +589,13 @@ def scan_repo(
         allow_behind=allow_behind,
         enforce_comments=enforce_comments,
         grace_days=grace_days,
+        checkout=checkout_age(root),
     )
     if resolver is not None and not (isinstance(resolver, RefResolver) and resolver.repo is None):
         report.resolved = {p.ref: resolver(p.ref) for p in report.pins if p.ref is not None}
     if isinstance(resolver, RefResolver):
-        for p in report.pins:
-            full = report.resolved.get(p.ref) if p.ref is not None else None
-            if p.ref is not None and full and not p.moving:
-                lag = resolver.releases_behind(full)
-                if lag is not None:
-                    report.behind[p.ref] = lag
-                if grace_days > 0:
-                    since = resolver.first_lacking_date(full)
-                    if since is not None:
-                        report.lacking_since[p.ref] = since
+        for ref in dict.fromkeys(p.ref for p in report.pins if p.ref is not None and not p.moving):
+            _date_pin(report, resolver, ref, report.resolved.get(ref))
         if resolver.repo is not None:
             report.known_tags = bool(resolver.releases())
             report.tag_commits = {t: resolver(t) for t in {p.comment_tag for p in report.pins if p.comment_tag}}
@@ -570,13 +615,15 @@ def _summary_lines(reports: Sequence[RepoReport]) -> list[str]:
     ]
     for r in reports:
         refs = ", ".join(f"`{k}`" for k in r.distinct_refs) or "none"
-        agree = "yes" if r.pins_agree else "**no**"
+        agree = ("yes" if r.pins_agree else "**no**") if r.pins else "no pins"
         lag = max((n for n, _ in r.behind.values()), default=None)
-        lag_cell = "?" if lag is None else (f"**{lag}**" if r.stale_pins else str(lag))
+        lag_cell = ("?" if r.pins else "no pins") if lag is None else (f"**{lag}**" if r.stale_pins else str(lag))
         lines.append(
             f"| {r.name} | {len(r.pins)} | {refs} | {agree} | {len(r.moving_pins)} | {lag_cell} | {len(r.silent_skips)} | {len(r.local_copies)} |"
             f" {len(r.modules)} |"
         )
+    lines += ["", "`?`: the lag is unknown, because no fixed pin of the repo could be looked up in a py-ci-shared checkout (`--resolve-in`)."]
+    lines += ["", "What was read:", "", *(f"- {r.name}: {r.checkout or 'no git checkout, so its age is unknown'}" for r in reports)]
     return lines
 
 
@@ -775,12 +822,47 @@ def _unique_names(roots: Sequence[tuple[str, Path]]) -> list[tuple[str, Path]]:
     return [((f"{root.parent.name}/{name}" if seen[name] > 1 else name), root) for name, root in roots]
 
 
+def _roots(parser: argparse.ArgumentParser, args: argparse.Namespace) -> list[tuple[str, Path]]:
+    """``[(name, root)]`` of the command line and of ``--repos-file``; without any the parser ends the run."""
+    roots: list[tuple[str, Path]] = [(Path(r).resolve().name, Path(r).resolve()) for r in args.repos]
+    if args.repos_file:
+        listed = load_repo_list(args.repos_file)
+        if not listed:
+            parser.error(
+                f"{args.repos_file} lists no checkout: it needs `repos = [...]` or `[[repo]]` tables with `path`. "
+                "`python -m py_ci_shared._consumers checkout configs/consumers.toml` clones the consumers and writes such a file"
+            )
+        roots += listed
+    if not roots:
+        parser.error("give repo roots or --repos-file")
+    return roots
+
+
+def _say_what_does_not_count(resolver: Optional[RefResolver], published: Optional[Sequence[str]]) -> None:
+    """On stderr: the tags that are no release, or the checks that are off without ``--resolve-in``."""
+    if resolver is None:
+        write_text(
+            err=True,
+            text="adoption_matrix: WITHOUT --resolve-in the stale-pin, unresolvable-pin, pin-comment and waiver checks are OFF; the exit code says nothing about them. Give --resolve-in a py-ci-shared checkout with tags\n",
+        )
+        return
+    left_out = resolver.unpublished()
+    if left_out:
+        why = "--published does not list them" if published is not None else "no major tag contains them: never published, or v1 is old here (git fetch --tags --force)"
+        write_text(err=True, text=f"adoption_matrix: not counted as releases: {', '.join(left_out)} ({why})\n")
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """Report the adoption matrix; 1 when a repo has disagreeing or moving pins or silent skips (0 with --advisory)."""
     parser = argparse.ArgumentParser(prog="python -m py_ci_shared.adoption_matrix", description=__doc__.split("\n", 1)[0])
     parser.add_argument("repos", nargs="*", help="consumer repo roots")
     parser.add_argument("--repos-file", help="TOML file listing repos (`repos = [...]` or `[[repo]]` with path/name)")
     parser.add_argument("--resolve-in", help="a py-ci-shared git checkout used to resolve tags and short SHAs to commits")
+    parser.add_argument(
+        "--published",
+        metavar="FILE",
+        help="the published release tags, one per line, as `release_guard.py published` prints them (default: the release tags a major tag contains; needs --resolve-in)",
+    )
     parser.add_argument("--output", help="also write the markdown report to this file")
     parser.add_argument("--advisory", action="store_true", help="report only; exit 0 even when a repo fails")
     parser.add_argument("--no-local-copies", action="store_true", help="skip the local-copy scan")
@@ -798,16 +880,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="a lag past --allow-behind is stale only once the oldest release the pin lacks is this many days old (default 0: at once; needs --resolve-in)",
     )
     args = parser.parse_args(argv)
-    roots: list[tuple[str, Path]] = [(Path(r).resolve().name, Path(r).resolve()) for r in args.repos]
-    if args.repos_file:
-        roots += load_repo_list(args.repos_file)
-    if not roots:
-        parser.error("give repo roots or --repos-file")
+    roots = _roots(parser, args)
     missing = [str(r) for _, r in roots if not r.is_dir()]
     if missing:
         write_text(err=True, text=f"adoption_matrix: not a directory: {', '.join(missing)}\n")
         return 2
-    resolver = RefResolver(args.resolve_in) if args.resolve_in else None
+    published = read_source(Path(args.published)).split() if args.published else None
+    resolver = RefResolver(args.resolve_in, published) if args.resolve_in else None
     modules = known_modules()
     waivers = load_waivers(args.waivers) if args.waivers else {}
     releases = resolver.releases() if resolver is not None else []
@@ -830,11 +909,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         report.waiver_note = note
         reports.append(report)
-    if resolver is None:
-        write_text(
-            err=True,
-            text="adoption_matrix: WITHOUT --resolve-in the stale-pin, unresolvable-pin, pin-comment and waiver checks are OFF; the exit code says nothing about them. Give --resolve-in a py-ci-shared checkout with tags\n",
-        )
+    _say_what_does_not_count(resolver, published)
     text = render_markdown(reports, modules=[m for m in modules if not m.startswith("_")])
     if args.output:
         Path(args.output).write_text(text, encoding="utf-8")

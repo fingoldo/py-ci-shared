@@ -308,6 +308,7 @@ def _extract_ref(library_root: Path, ref: str, dest: Path) -> Path:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """Command line entry point: count which names of a library package its consumer checkouts import, and report the unused ones."""
+    from ._consumers import checkout_age
     from .adoption_matrix import load_repo_list
 
     parser = argparse.ArgumentParser(prog="python -m py_ci_shared.consumer_import_census", description=__doc__.split("\n", 1)[0])
@@ -350,6 +351,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     breaks = [f for f in found if f.rule == RULE]
     scope = f"resolved at {args.since_ref} and not now" if args.since_ref else "unresolved"
     write_text(f"consumer_import_census: {len(consumers)} consumer(s) of {args.package}, {len(breaks)} import(s) {scope}" + "\n")
+    for name, root in consumers:
+        write_text(f"  {name}: read at {checkout_age(Path(root)) or 'an unknown commit (no git checkout)'}\n")
     for f in found:
         write_text("  " + f.render() + "\n")
     for f in private:

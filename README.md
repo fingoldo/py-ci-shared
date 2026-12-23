@@ -1439,17 +1439,17 @@ the enclosing repository and answers about that instead, reporting the directory
 `configs/consumers.toml` lists every consumer (owner/repo, branch, private, corpus). Three scheduled workflows read it:
 
 - `consumer-pins.yml` (daily): shallow-clones each consumer and runs `adoption_matrix --resolve-in . --allow-behind 2`,
-  failing on disagreeing or moving pins, pins more than 2 releases behind the latest tag ("N releases behind vX.Y.Z";
+  failing on disagreeing or moving pins, pins more than 2 releases behind the latest published release ("N releases behind vX.Y.Z";
   1 or 2 behind shows in the matrix but is tolerated) and silent skips. The matrix is in the job summary
   and the `adoption-matrix` artifact. Private repos need the `CONSUMER_READ_TOKEN` secret (a fine-grained token with
-  contents: read on them); without it they are skipped with a warning.
+  contents: read on them); without it the job fails, unless it is started by hand with `allow-skipped-private`.
 - `ci-health.yml` (daily): `python -m py_ci_shared.ci_health` reads each consumer's GitHub Actions runs on its CI
   branch (plus scheduled runs) and reports, per workflow, how many days it has been continuously red: since the first
   failure after its last success, cancelled and skipped runs not counting. A workflow red for more than
   `--max-red-days` (default 2) fails the job. A run whose jobs never started because the account's payment failed or
   its spending limit was hit is reported as `billing`, separately, and does not fail it. Public repos are read with
   the run's `GITHUB_TOKEN`; private ones need `CONSUMER_READ_TOKEN` to also grant actions: read, else they are
-  skipped with a warning. The table is in the job summary and the `ci-health` artifact.
+  a red row and the job fails. The table is in the job summary and the `ci-health` artifact.
 - `corpus-drift.yml` (nightly): `python -m py_ci_shared.corpus_drift` runs every corpus-bindable `find_*` over the
   `corpus = true` repos and compares the counts with the last successful run's snapshot artifact. It fails when a
   count grows by more than 20% and more than 5, drops to zero, or a finder starts to raise; run it by hand with

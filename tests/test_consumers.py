@@ -8,8 +8,9 @@ from typing import Optional
 
 import pytest
 
-from py_ci_shared import _consumers
-from py_ci_shared._consumers import Consumer, checkout, load_consumers, write_repos_file
+from _git_repo_helper import make_repo
+from py_ci_shared import _consumers, adoption_matrix, consumer_import_census
+from py_ci_shared._consumers import Consumer, checkout, checkout_age, load_consumers, write_repos_file
 from py_ci_shared._core import CoreError
 from py_ci_shared._core import git as core_git
 from py_ci_shared.adoption_matrix import load_repo_list
@@ -171,6 +172,30 @@ def test_git_clone_is_shallow_on_the_branch_and_keeps_the_token_out_of_argv(tmp_
     assert log.strip().endswith("two") and len(log.strip().splitlines()) == 1
     missing = _LocalConsumer("y", "file://" + src.as_posix(), "nope", private=False)
     assert "nope" in (_consumers._git_clone(missing, tmp_path / "dst2", None) or "")
+
+
+def test_a_tool_that_reads_a_sibling_clone_says_how_old_it_is(tmp_path, capsys):
+    """58-U20: one report of a round found no fix commits in mlframe, whose clone was 6,518 commits behind, and another built a finding on an old clone."""
+
+    def git(repo: Path, *args: str) -> str:
+        return subprocess.run(["git", *args], cwd=repo, env=git_env(), check=True, capture_output=True, text=True).stdout.strip()
+
+    upstream = make_repo(tmp_path / "upstream", {"a.py": "import lib\n"}, init_args=["-b", "main"])
+    subprocess.run(["git", "clone", "-q", str(upstream), str(tmp_path / "clone")], check=True, capture_output=True, env=git_env())
+    clone = tmp_path / "clone"
+    head = git(clone, "log", "-1", "--format=%h of %cs")
+    assert checkout_age(clone) == head
+    for number in range(2):
+        git(upstream, "commit", "-q", "--allow-empty", "-m", str(number))
+        git(clone, "fetch", "-q")
+        behind = f"{head}, {number + 1} commit{'s' if number else ''} behind origin/main of {git(upstream, 'log', '-1', '--format=%cs')}"
+        assert checkout_age(clone) == behind
+    assert checkout_age(tmp_path / "clone" / "missing") == ""
+    adoption_matrix.main([str(clone), "--advisory", "--no-local-copies"])
+    assert f"- clone: {behind}\n" in capsys.readouterr().out
+    library = make_repo(tmp_path / "library", {"lib/__init__.py": ""})
+    consumer_import_census.main(["--library", str(library), "--package", "lib", "--consumer", str(clone)])
+    assert f"  clone: read at {behind}\n" in capsys.readouterr().out
 
 
 def test_consumer_pins_tolerates_two_releases_behind_and_resolves_against_full_history():

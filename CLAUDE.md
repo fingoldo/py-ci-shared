@@ -43,9 +43,9 @@
 ## Consumers
 
 - `configs/consumers.toml` feeds `consumer-pins.yml` (adoption_matrix with `--resolve-in . --allow-behind 2`: a pin
-  may lag the latest release by 2 tags; the tolerance only applies with `--resolve-in` and a full-history checkout),
+  may lag the latest published release by 2 releases; the tolerance only applies with `--resolve-in` and a full-history checkout),
   `ci-health.yml` (`ci_health`: days each consumer workflow has been red; billing-blocked runs reported apart) and
-  `corpus-drift.yml`. Private consumers need the `CONSUMER_READ_TOKEN` secret and are skipped with a warning without it.
+  `corpus-drift.yml`. Private consumers need the `CONSUMER_READ_TOKEN` secret; without it these jobs fail.
 
 ## Versions and releases
 

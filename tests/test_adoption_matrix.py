@@ -389,6 +389,26 @@ def _pcs_with_releases(tmp_path: Path) -> tuple[Path, list[str]]:
     return pcs, shas
 
 
+def test_a_repo_without_a_pin_and_an_unknown_lag_are_no_green_row(tmp_path):
+    """47-U5: a repository that names no py-ci-shared read "pins agree: yes", and nothing said what "?" means."""
+    bare = scan_repo(_repo(tmp_path, {"a.py": "x = 1\n"}, "bare"), local_copies=False)
+    pinned = scan_repo(_repo(tmp_path, {"requirements.txt": f"py-ci-shared @ {URL}@{SHA}\n"}, "pinned"), local_copies=False)
+    text = render_markdown([bare, pinned])
+    assert "| bare | 0 | none | no pins | 0 | no pins | 0 | 0 | 0 |" in text
+    assert f"| pinned | 1 | `{SHA[:7]}` | yes | 0 | ? | 0 | 0 | 0 |" in text and "`?`: the lag is unknown" in text
+
+
+def test_a_repos_file_without_a_checkout_says_what_it_needs(tmp_path, capsys):
+    """47-U2: configs/consumers.toml has another shape, and the answer was "give repo roots or --repos-file", which had been given."""
+    listing = tmp_path / "consumers.toml"
+    listing.write_text('[[consumer]]\nname = "a"\nrepo = "o/a"\nbranch = "m"\n', encoding="utf-8")
+    with pytest.raises(SystemExit) as stop:
+        main(["--repos-file", str(listing), "--advisory"])
+    said = capsys.readouterr().err
+    assert stop.value.code == 2 and "consumers.toml lists no checkout" in said and "py_ci_shared._consumers checkout" in said
+    assert "give repo roots" not in said
+
+
 def test_resolver_lists_releases_by_version_not_moving_or_pre_release_tags(tmp_path):
     pcs, shas = _pcs_with_releases(tmp_path)
     resolver = RefResolver(pcs)
