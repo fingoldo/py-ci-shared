@@ -308,12 +308,32 @@ files = ["src/**/*.py"]
 root = "."
 baseline_path = "tests/baselines/uncalled_functions.json"
 private_only = true
+constants = true
 # Test-only or framework-dispatched private names, one reason each (no production caller; a blanket skip would hide new dead code):
 ignore = [
     "_first_failing_file",  # _mutation_runner helper pinned by tests/test_mutation_output_bounded.py and test_mutation_teeth.py; no production caller
     "_killed_by_crash",  # _mutation_runner helper pinned by the same tests; no production caller
     "_candidate_pairs_all_postings",  # reference implementation kept for the parity test against _candidate_pairs (SUPERSEDED)
     "_offline_suite_without_credentials",  # autouse pytest fixture, invoked by pytest by name (FRAMEWORK_HOOK)
+    "_LITERAL_PERCENT",  # old name of sql_verify.LITERAL_PERCENT, imported by consumers; held by tests/test_promoted_public_names.py
+    "_physical_cpu_count",  # old name of code_audit.registry.physical_cpu_count, same case
+    "_MIN_SCANNERS_PER_WORKER",  # old name of code_audit.registry.MIN_SCANNERS_PER_WORKER, same case
+]
+
+# `_core` is internal: its public names have no caller outside this repository either.
+[tool.py_ci_shared.gates.uncalled_core_names]
+module = "uncalled_functions"
+budget_s = 60
+files = ["src/**/*.py", ".github/scripts/*.py", "scripts/*.py", "packages/**/*.py"]
+root = "."
+defined_in = ["src/py_ci_shared/_core/*.py"]
+constants = true
+baseline_path = "tests/baselines/uncalled_core_names.json"
+ignore = [
+    "contract_gaps",  # the rule that tests/test_gate_entry_contract.py holds every gate to
+    "scans_a_corpus",  # which modules owe that contract; the same test and tests/test_gate_teeth.py ask it
+    "index_size",  # lets tests/test_core_node_index.py show that the index does not keep a tree alive
+    "parse_cache_size",  # lets the tests of the parse cache show that it is emptied
 ]
 
 [tool.py_ci_shared.gates.vacuous_loop_assertions]

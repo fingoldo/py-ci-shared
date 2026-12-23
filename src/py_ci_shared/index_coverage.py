@@ -177,12 +177,6 @@ def _balanced_prefix(text: str) -> tuple[str, str]:
     raise ValueError("unbalanced parentheses in index column list")
 
 
-def _normalise(column: str) -> tuple[str, bool]:
-    """The column expression and whether it sorts DESC, with quoting and whitespace normalised."""
-    expression, descending, _nulls_first = _normalise_key(column)
-    return expression, descending
-
-
 def _normalise_key(column: str) -> tuple[str, bool, bool]:
     """``(expression, DESC?, NULLS FIRST?)`` for one key column; NULLS defaults to FIRST for DESC, LAST for ASC."""
     column = " ".join(column.split())

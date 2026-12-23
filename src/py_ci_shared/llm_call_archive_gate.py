@@ -62,8 +62,6 @@ DEFAULT_SDK_METHODS: frozenset[tuple[str | None, str]] = frozenset(
     }
 )
 DEFAULT_GENERATE_METHODS: frozenset[str] = frozenset({"generate", "generate_json", "generate_stream", "generate_batch"})
-#: Kept for callers that imported it; it is the canonical ``_core.DEFAULT_EXCLUDE``.
-_SKIP_DIRS = DEFAULT_EXCLUDE
 
 
 def python_files(repo_root: Path, scanned: Sequence[str]) -> list[Path]:

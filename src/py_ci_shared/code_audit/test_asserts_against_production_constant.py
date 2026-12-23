@@ -29,8 +29,7 @@ __all__ = ["scan_test_asserts_against_production_constant"]
 # CONTAINER of constants, and membership tests, are left alone: `assert result in VALID_STATUSES`
 # is checking conformance to a declared set, not re-deriving an answer.
 
-_ASSERT_HELPERS = frozenset({"assertEqual", "assertAlmostEqual", "assertNotEqual", "approx"})
-# The subset that forms a two-sided comparison by itself. `approx` is NOT one: `pytest.approx(x, rel)`
+# The helpers that form a two-sided comparison by themselves. `approx` is NOT one: `pytest.approx(x, rel)`
 # takes a tolerance as its second argument, and pairing that with `x` mis-read the tolerance as
 # "the other side" -- it is unwrapped by `_unwrap_approx` instead.
 _UNITTEST_ASSERT_HELPERS = frozenset({"assertEqual", "assertAlmostEqual", "assertNotEqual"})

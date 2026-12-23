@@ -115,9 +115,6 @@ __all__ = [
 
 PathLike = Union[str, Path]
 
-#: Pin kinds that do not name one fixed commit.
-SILENT_RULES = ("importorskip", "collect-ignore", "exit-0", "skip", "availability-flag", "swallowed")
-
 _MODULE_REF = re.compile(r"(?<!tool\.)\bpy_ci_shared[./]([A-Za-z_][A-Za-z0-9_]*)")
 _CLI_RUN = re.compile(r"\bpy-ci-shared\s+(?:run|refresh|tool)\s+([A-Za-z_][A-Za-z0-9_]*)")
 _USAGE_PATTERNS = ("*.py", "*.pyi", "*.toml", "*.yml", "*.yaml", "*.cfg", "*.ini", "*.sh", "*.ps1", "*.bat", "*.txt", "*.json", "Makefile")

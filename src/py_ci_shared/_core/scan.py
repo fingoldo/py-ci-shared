@@ -140,11 +140,6 @@ def record_files_read(count: int) -> None:
     _LAST_FILES_READ.set(count)
 
 
-def files_read_by_last_scan() -> Optional[int]:
-    """The file count of the most recent scan in this context, or None when no scan ran."""
-    return _LAST_FILES_READ.get()
-
-
 def take_files_read() -> Optional[int]:
     """The file count of the scan that just ran, cleared so the next gate does not inherit it (49-T5)."""
     count = _LAST_FILES_READ.get()

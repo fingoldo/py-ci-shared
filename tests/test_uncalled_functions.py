@@ -84,6 +84,54 @@ class TestWhatCountsAsUncalled:
         assert "a.py::dynamic" not in find_uncalled_functions([a, b], tmp_path)
 
 
+class TestANameBelongsToItsModule:
+    """The names were compared across the whole tree, so a dead ``_parse`` was hidden by any other module with a ``_parse`` of its own: six dead
+    functions here, eleven in mlframe and one in autopsia."""
+
+    DEAD = "def _parse():\n    return 1\n"
+
+    @pytest.mark.parametrize(
+        "other",
+        [
+            "def _parse():\n    return 2\n\n\n_parse()\n",
+            "from elsewhere import _load as _parse\n\n_parse()\n",
+            "def go(_parse):\n    return _parse()\n",
+            "from a import _parse  # noqa: F401\n",
+        ],
+    )
+    def test_the_same_name_in_another_module_is_no_use(self, tmp_path, other):
+        files = [_write(tmp_path, "a.py", self.DEAD), _write(tmp_path, "b.py", other)]
+        assert find_uncalled_functions(files, tmp_path, private_only=True) == {"a.py::_parse": "_parse"}
+
+    @pytest.mark.parametrize(
+        "user",
+        [
+            "from a import _parse\n\n_parse()\n",
+            "def go():\n    from a import _parse\n\n    return _parse()\n",
+            "from a import _parse as read\n\nread()\n",
+            "import a\n\na._parse()\n",
+            "import a as b\n\nb._parse()\n",
+            "import a\n\ngetattr(a, '_parse')()\n",
+            "from a import *\n\n_parse()\n",
+        ],
+    )
+    def test_every_way_to_another_module_is_a_use(self, tmp_path, user):
+        files = [_write(tmp_path, "a.py", self.DEAD), _write(tmp_path, "b.py", user)]
+        assert find_uncalled_functions(files, tmp_path, private_only=True) == {}
+
+    def test_a_use_through_a_facade_that_only_imports_it(self, tmp_path):
+        files = [
+            _write(tmp_path, "pkg/_impl.py", self.DEAD),
+            _write(tmp_path, "pkg/__init__.py", "from ._impl import _parse  # noqa: F401\n"),
+            _write(tmp_path, "user.py", "from pkg import _parse\n\n_parse()\n"),
+        ]
+        assert find_uncalled_functions(files, tmp_path, private_only=True) == {}
+
+    def test_the_interpreter_calls_the_module_hooks(self, tmp_path):
+        src = "def __getattr__(name):\n    raise AttributeError(name)\n\n\ndef __dir__():\n    return []\n"
+        assert find_uncalled_functions([_write(tmp_path, "m.py", src)], tmp_path) == {}
+
+
 class TestTheThreeThingsThatMustNotCountAsACall:
     """The whole point of parsing rather than grepping. Each of these is how a dead control hides,
     and with ``ast`` each falls out for free rather than needing an exception."""
@@ -199,6 +247,81 @@ def _orphan():
         )
         with pytest.raises(BaseException, match="_private_dead"):
             assert_no_new_uncalled_function([private], tmp_path, baseline, private_only=True, refresh=False)
+
+
+class TestConstantsAndClasses:
+    """`constants=True`: nine patterns of this package were compiled and never applied, and one of them had a comment that described its rule."""
+
+    SRC = """import re
+from typing import Union, cast
+
+__all__ = ["EXPORTED"]
+__version__ = "1"
+_UNUSED_RE = re.compile("a")
+_FIRST, _second = 1, 2
+_annotated: int = 3
+EXPORTED = 4
+_Quoted = Union[int, str]
+_Result = Union[int, str]
+_Rest = Union[int, str]
+_Cast = Union[int, str]
+_TABLE = 5
+_IN_PROSE = 6
+_Attribute = 7
+
+
+class _UnusedClass:
+    pass
+
+
+class _Base:
+    pass
+
+
+class Public(_Base):
+    pass
+
+
+def f(x: "list[_Quoted]", *rest: _Rest) -> _Result:
+    \"\"\"_IN_PROSE\"\"\"
+    assert x, "uses _IN_PROSE and nothing else"
+    return cast("_Cast", (x, rest, _FIRST, globals()["_TABLE"], self._Attribute))
+"""
+
+    def test_a_name_that_nothing_reads_is_reported(self, tmp_path):
+        f = _write(tmp_path, "m.py", self.SRC)
+        found = set(find_uncalled_functions([f], tmp_path, constants=True).values())
+        assert found == {"_UNUSED_RE", "_second", "_annotated", "EXPORTED", "_IN_PROSE", "_UnusedClass", "Public", "f"}
+        assert set(find_uncalled_functions([f], tmp_path, constants=True, private_only=True).values()) == {n for n in found if n.startswith("_")}
+
+    def test_only_functions_are_judged_without_the_option(self, tmp_path):
+        assert set(find_uncalled_functions([_write(tmp_path, "m.py", self.SRC)], tmp_path).values()) == {"f"}
+
+    def test_a_constant_that_another_module_reads_is_used(self, tmp_path):
+        files = [_write(tmp_path, "a.py", "LIMIT = 1\nOTHER = 2\n"), _write(tmp_path, "b.py", "from a import LIMIT as top\nimport a\nprint(top, a.OTHER)\n")]
+        assert find_uncalled_functions(files, tmp_path, constants=True) == {}
+
+    def test_the_message_speaks_of_names(self, tmp_path):
+        baseline = tmp_path / "b.json"
+        baseline.write_text("{}", encoding="utf-8")
+        files = [_write(tmp_path, "m.py", "_UNUSED = 1\n")]
+        with pytest.raises(BaseException, match=r"these names are defined and never used by production code(?s:.)*_UNUSED"):
+            assert_no_new_uncalled_function(files, tmp_path, baseline, constants=True, refresh=False)
+        assert_no_new_uncalled_function(files, tmp_path, baseline, refresh=False)
+
+
+class TestDefinedIn:
+    """`defined_in`: the public names of an internal package have no caller outside the repository either."""
+
+    def test_only_the_named_files_are_judged_and_all_files_are_read_for_uses(self, tmp_path):
+        core = _write(tmp_path, "_core/m.py", "def used():\n    return 1\n\n\ndef unused():\n    return 2\n")
+        gate = _write(tmp_path, "gate.py", "from _core.m import used\n\n\ndef public():\n    return used()\n")
+        assert find_uncalled_functions([core, gate], tmp_path, defined_in=[core]) == {"_core/m.py::unused": "unused"}
+
+    def test_a_file_that_is_not_read_cannot_be_judged(self, tmp_path):
+        core, gate = _write(tmp_path, "_core/m.py", "X = 1\n"), _write(tmp_path, "gate.py", "Y = 1\n")
+        with pytest.raises(ValueError, match="defined_in names files that are not among files"):
+            find_uncalled_functions([gate], tmp_path, defined_in=[core])
 
 
 class TestScope:

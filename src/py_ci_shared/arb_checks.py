@@ -85,9 +85,6 @@ _COUNT_LIKE_KEY_RE = re.compile(r"(count|days|results|items|total)$", re.IGNOREC
 _PLURAL_HEAD_RE = re.compile(r"\{\s*\w+\s*,\s*plural\s*,")
 _SELECTOR_RE = re.compile(r"\s*(offset:\s*\d+\s*)?(=\d+|zero|one|two|few|many|other)\s*\{")
 
-# Kept for callers that imported it. Coverage is now decided by FINITE_CATEGORY_VALUES below.
-_EXACT_COVERS = {"=0": "zero", "=1": "one", "=2": "two"}
-
 # An exact selector covers a category only when that category is a FINITE set of integers that the exact
 # selectors present enumerate completely: ICU checks `=N` first, so `=1{..}` renders 1 correctly, but in ru/uk
 # `one` also holds 21, 31, ... which then fall through to `other`, and in fr/pt `one` holds 0 as well as 1.
@@ -107,7 +104,6 @@ FINITE_CATEGORY_VALUES: Mapping[str, Mapping[str, frozenset[int]]] = {
 }
 _PLURAL_ARG_RE = re.compile(r",\s*plural\s*,")
 _PLACEHOLDER_RE = re.compile(r"\{(\w+)[^}]*\}")
-_WORDS_RE = re.compile(r"[^\W\d_]{2,}", re.UNICODE)
 # The text a placeholder is followed by, when it starts with a word, makes the placeholder a
 # counted noun phrase ("{count} days"). A placeholder at the end of a clause, or followed by
 # punctuation or a separator ("{index} of {count}", "{current} / {total}"), is a ratio or a

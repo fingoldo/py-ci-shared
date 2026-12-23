@@ -56,16 +56,6 @@ __all__ = [
     "find_unasserted_effects",
 ]
 
-#: Directories whose contents are not this repository's own source: the one canonical ``_core.DEFAULT_EXCLUDE``.
-#:
-#: ``.claude`` earns its place the hard way. Claude Code puts agent worktrees under
-#: ``.claude/worktrees/``, and a worktree is a FULL SECOND CHECKOUT of the repository. On
-#: mlframe, five of them made 56,500 of the tree's 62,765 ``.py`` files copies -- the scan
-#: walked the repository six times over, took more than the 900s test timeout, and read as a
-#: hang rather than as a directory that should never have been entered. ``.tox`` and
-#: ``site-packages`` are the same mistake wearing different names.
-_SKIP_DIRS = DEFAULT_EXCLUDE
-
 #: The effects worth pairing by default: a transaction boundary and a statement execution. Each is a
 #: call whose entire purpose is what it does elsewhere, so a return-value assertion cannot see it.
 DEFAULT_EFFECTS: tuple[str, ...] = ("commit", "rollback", "execute", "executemany", "execute_values")
@@ -618,7 +608,13 @@ def _mock_inspections(tree: ast.Module, effects: Sequence[str], helpers: Optiona
 
 def _py_files(root: Path) -> "list[Path]":
     """Every ``.py`` under *root*, with skipped directories never entered (``_core.iter_files``: git's listing inside a
-    work tree, a pruned walk outside one)."""
+    work tree, a pruned walk outside one).
+
+    ``.claude`` earns its place in ``DEFAULT_EXCLUDE`` the hard way. Claude Code puts agent worktrees under ``.claude/worktrees/``, and a
+    worktree is a FULL SECOND CHECKOUT of the repository. On mlframe, five of them made 56,500 of the tree's 62,765 ``.py`` files copies: the
+    scan walked the repository six times over, took more than the 900s test timeout, and read as a hang rather than as a directory that should
+    never have been entered. ``.tox`` and ``site-packages`` are the same mistake wearing different names.
+    """
     return iter_files(root, ("*.py",), exclude=DEFAULT_EXCLUDE)
 
 
@@ -640,6 +636,12 @@ def _import_records(path: Path) -> list[_ImportRecord]:
 
 
 def _names_from_records(records: Sequence[_ImportRecord], package: Optional[str] = None) -> set[str]:
+    """Every dotted name the import statements bring in, in both forms.
+
+    `from pipeline import replay` names a MODULE when the submodule exists, so `pipeline.replay` is
+    emitted alongside `pipeline` and the caller resolves both against the real file set. A relative import
+    (`from . import writer`) is resolved against *package*, the importing module's package; without it, it is skipped.
+    """
     names: set[str] = set()
     for level, module, imported in records:
         if module is None and level == 0:
@@ -651,16 +653,6 @@ def _names_from_records(records: Sequence[_ImportRecord], package: Optional[str]
         names.add(base)
         names.update(f"{base}.{name}" for name in imported)
     return names
-
-
-def _imported_names(path: Path, package: Optional[str] = None) -> set[str]:
-    """Every dotted name the file imports, in both forms.
-
-    `from pipeline import replay` names a MODULE when the submodule exists, so `pipeline.replay` is
-    emitted alongside `pipeline` and the caller resolves both against the real file set. A relative import
-    (`from . import writer`) is resolved against *package*, the importing module's package; without it, it is skipped.
-    """
-    return _names_from_records(_import_records(path), package)
 
 
 def _detect_layout(repo_root: Path, package_name: str, src_dir: str) -> tuple[str, str]:

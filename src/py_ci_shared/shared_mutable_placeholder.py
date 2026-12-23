@@ -52,7 +52,6 @@ _BUILTIN_COLLECTIONS = frozenset({"list", "dict", "set", "deque", "defaultdict",
 _SYNC_PRIMITIVES = frozenset({"Lock", "RLock", "Condition", "Semaphore", "BoundedSemaphore", "Event", "Barrier"})
 _IMMUTABLE_CONSTRUCTORS = frozenset({"Path", "PurePath", "PosixPath", "WindowsPath", "Decimal", "Fraction", "frozenset", "Enum", "Pattern"})
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
-_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
 _Scope = Union[ast.Module, ast.FunctionDef, ast.AsyncFunctionDef]
 
 

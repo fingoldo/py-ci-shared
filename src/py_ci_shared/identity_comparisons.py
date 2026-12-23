@@ -54,12 +54,6 @@ def _stringish(node: ast.AST, known: "set[str] | frozenset[str]" = frozenset()) 
     return False
 
 
-def _parse(path: Path) -> "ast.Module | None":
-    """Kept for callers; parsing goes through ``_core`` (BOM-safe, cached). None for a file that cannot be parsed."""
-    scan = scan_python([Path(path)])
-    return scan.files[0].tree if scan.files else None
-
-
 def _scope_statements(body: list[ast.stmt]) -> Iterator[ast.stmt]:
     """Statements that bind in this scope: *body* and the bodies of its ``if``/``try``/``with``/loops, not nested defs."""
     stack = list(body)

@@ -19,9 +19,8 @@ from typing import Any, Callable
 
 from .scan import ScanResult
 
-__all__ = ["CORPUS_FUNCTIONS", "FLOOR_PARAM", "UNPARSED_PARAM", "check_scan", "contract_gaps", "scans_a_corpus"]
+__all__ = ["CORPUS_FUNCTIONS", "UNPARSED_PARAM", "check_scan", "contract_gaps", "scans_a_corpus"]
 
-FLOOR_PARAM = "min_files"
 UNPARSED_PARAM = "allow_unparsed"
 #: A module that calls one of these enumerates a corpus, so its entries owe the contract.
 CORPUS_FUNCTIONS = frozenset({"scan_python", "scan_tree", "iter_files", "read_text_corpus"})

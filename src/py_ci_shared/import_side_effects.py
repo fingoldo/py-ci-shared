@@ -68,7 +68,6 @@ __all__ = [
 ENV_REFRESH_FLAG = "--refresh-import-env-mutation-baseline"
 
 _MUTATING_METHODS = frozenset({"setdefault", "update", "pop", "clear", "popitem"})
-_SCOPE_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
 _ENV_WRITERS = frozenset({"os.putenv", "os.unsetenv"})
 _ENV_WORDS = ("environ", "putenv", "unsetenv")
 
@@ -222,7 +221,6 @@ def assert_no_new_import_time_env_mutations(
 
 
 _RESULT_TAG = "IMPORT_SIDE_EFFECT_PROBE_RESULT:"
-_MARK = "IMPORT-SIDE-EFFECT"
 
 _PROBE = r"""
 import builtins, json, os, socket, sys

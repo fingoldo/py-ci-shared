@@ -35,7 +35,6 @@ from __future__ import annotations
 import ast
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Union
 
 from ._core.node_index import dotted_name
 from ._core import parse_file, qualified_functions
@@ -48,7 +47,6 @@ __all__ = [
     "parse",
 ]
 
-_FunctionNode = Union[ast.FunctionDef, ast.AsyncFunctionDef]
 _TRY_TYPES: tuple[type, ...] = (ast.Try,) + ((getattr(ast, "TryStar"),) if hasattr(ast, "TryStar") else ())
 
 

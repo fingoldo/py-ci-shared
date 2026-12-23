@@ -81,11 +81,6 @@ def _target(call: ast.Call) -> str:
     return ""
 
 
-def _target_name(call: ast.Call) -> str:
-    """The symbol a patch call replaces: the tail of ``"a.b.insert"``, or the second argument of ``patch.object``."""
-    return _target(call).rsplit(".", 1)[-1]
-
-
 def _is_method_target(target: str) -> bool:
     """``httpx.AsyncClient.delete`` / ``patch.object(Session, "delete")``: a method on a class, not a module-level
     statement constructor (classes are CapWords; modules and constructor functions are not)."""

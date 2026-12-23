@@ -47,9 +47,6 @@ from ._core.source import spelled_out
 
 __all__ = ["NAIVE_UTC_METHODS", "RULE", "assert_no_naive_utcnow", "collect_naive_utcnow", "find_naive_utcnow"]
 
-#: Kept for callers that imported it; the walk now uses the shared ``_core.DEFAULT_EXCLUDE`` (a superset).
-_DEFAULT_SKIP_DIRS = tuple(sorted(DEFAULT_EXCLUDE))
-
 #: ``datetime`` methods that return a NAIVE value meant as UTC. ``utcfromtimestamp`` has the same deprecation
 #: and the same convention-carried frame as ``utcnow``.
 NAIVE_UTC_METHODS = frozenset({"utcnow", "utcfromtimestamp"})

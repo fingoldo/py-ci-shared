@@ -437,7 +437,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`tracked_secret_shapes`](src/py_ci_shared/tracked_secret_shapes.py) | gate | 1.21.1 | `assert_no_tracked_secret_shapes` | Tracked files holding a string of a secret shape the consumer configured |
 | [`tracker_summary_parity`](src/py_ci_shared/tracker_summary_parity.py) | gate | 1.17.0 | `assert_tracker_summaries_agree` | A tracker's summary tables and headings agree with the rows they summarise |
 | [`truncating_discretisation`](src/py_ci_shared/truncating_discretisation.py) | gate | 1.23.8 | `assert_truncating_discretisation` | An ``astype(int)`` guarded only by a distinct-value count, which turns a fractional target into a handful of integer classes |
-| [`uncalled_functions`](src/py_ci_shared/uncalled_functions.py) | gate | 1.4.0 | `assert_no_new_uncalled_function` | A function that production code never calls |
+| [`uncalled_functions`](src/py_ci_shared/uncalled_functions.py) | gate | 1.4.0 | `assert_no_new_uncalled_function` | A function (with `constants=True` also a constant or a class) that production code never uses |
 | [`unexecuted_function_bodies`](src/py_ci_shared/unexecuted_function_bodies.py) | gate | 1.21.1 | `assert_unexecuted_function_bodies` | A function whose body never runs under the unit coverage run |
 | [`unpruned_tree_walk`](src/py_ci_shared/unpruned_tree_walk.py) | gate | 1.23.17 | `assert_unpruned_tree_walk` | A function that walks a repository root must prune agent worktrees |
 | [`unread_function_params`](src/py_ci_shared/unread_function_params.py) | gate | 1.22.3 | `assert_unread_function_params` | Named function parameters (sample_weight, random_state, seed, n_jobs, verbose, timeout, device) that the body never reads |
@@ -709,7 +709,9 @@ Other behaviour changes in 1.17.0:
 - `uncalled_functions` never writes a missing baseline: register its refresh flag or set
   `PY_CI_SHARED_REFRESH=uncalled-functions`.
 - `uncalled_functions` with `private_only=True` (or `private_only = true` in its `[tool.py_ci_shared.gates.*]` table) judges only underscore-named
-  functions, for a library whose public functions are called only by consumers; give that gate its own baseline.
+  functions, for a library whose public functions are called only by consumers; give that gate its own baseline. `constants=True` judges module-level
+  constants and classes as well. `defined_in=[...]` judges only the definitions in these files and still reads all of `files` for uses: for an
+  internal package, whose public names have no caller outside the repository either.
 - `worktree_hygiene` exits 2 on a bad ref and never marks staged or ignored work `REMOVABLE`, nor a file it cannot read (a browser profile held open by a running browser): that is unsaved work, not a crash.
 - New keyword arguments: `pydantic_field_bounds` `allow_inconclusive=`, `meta_private_imports`
   `recursive=`, `find_truthiness_tests(repo_root=)`, and `module_reload_safety.assert_no_reloads_in_code`

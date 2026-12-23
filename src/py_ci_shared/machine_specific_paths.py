@@ -36,7 +36,7 @@ from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core.node_index import binop_operands, docstring_ids
+from ._core.node_index import docstring_ids
 from ._core import Finding, ParsedFile, SourceProblem
 from ._core.node_index import walk as _fast_walk
 from ._core.source import source_lines, text_lines
@@ -109,26 +109,11 @@ def _hits(text: str, allow: Sequence[re.Pattern[str]], *, workflow: bool = False
             yield m.start(), rule, shown[:_MAX_SHOWN]
 
 
-def _literal_text(node: ast.AST) -> Optional[str]:
-    """The text of a str or bytes constant, or of a ``+`` chain of them (``"D:" + "\\data"``); None for anything else."""
-    if isinstance(node, ast.Constant):
-        if isinstance(node.value, str):
-            return node.value
-        if isinstance(node.value, bytes):
-            return node.value.decode("latin-1")
-        return None
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        # The chain is joined with a loop: a long ``+`` expression must not reach the recursion limit. Any operand that is not text makes the chain None.
-        parts = [_literal_text(operand) for operand in binop_operands(node, (ast.Add,))]
-        return None if any(part is None for part in parts) else "".join(part or "" for part in parts)
-    return None
-
-
 def _literal_texts(tree: ast.AST) -> dict[int, str]:
-    """``{id(node): _literal_text(node)}`` for every node whose text is known, from one pass.
+    """``{id(node): text}`` for each str or bytes constant and each ``+`` chain of them (``"D:" + "\\data"``), from one pass.
 
-    Children are read before their parent (the breadth-first walk reversed), so a ``+`` chain costs one step per operator; asking
-    :func:`_literal_text` of every node instead re-reads each subtree and is quadratic on a long chain.
+    Children are read before their parent (the breadth-first walk reversed), so a ``+`` chain costs one step per operator; reading each node on
+    its own instead goes over every subtree again and is quadratic on a long chain.
     """
     out: dict[int, str] = {}
     for node in reversed(list(_fast_walk(tree))):

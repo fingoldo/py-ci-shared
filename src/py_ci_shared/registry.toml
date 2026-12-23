@@ -1959,7 +1959,7 @@ name = "uncalled_functions"
 kind = "gate"
 entries = ["assert_no_new_uncalled_function"]
 since = "1.4.0"
-summary = "A function that production code never calls"
+summary = "A function (with `constants=True` also a constant or a class) that production code never uses"
 
 [[gate]]
 name = "unexecuted_function_bodies"

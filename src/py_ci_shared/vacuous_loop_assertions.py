@@ -154,7 +154,6 @@ def _is_assert_only(stmts: list[ast.stmt]) -> bool:
     return ok and any_check
 
 
-_Loop = Union[ast.For, ast.AsyncFor, ast.While]
 _FuncDef = Union[ast.FunctionDef, ast.AsyncFunctionDef]
 
 

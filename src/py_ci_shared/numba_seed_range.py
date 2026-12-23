@@ -50,7 +50,6 @@ __all__ = ["RULE", "REFRESH_FLAG", "find_wide_numba_seeds", "assert_numba_seeds_
 RULE = "numba-seed-exceeds-int64"
 REFRESH_FLAG = "--refresh-numba-seed-range-baseline"
 MARKER = "seed-range-ok"
-_MARKER_WITH_REASON = re.compile(re.escape(MARKER) + r"(?![\w-])[\s:\u2013\u2014\-]*[^\s:#\u2013\u2014\-]")  # the reason is the review (audit 53-T9)
 INT64_LIMIT = 2**63
 _SINK_NAME = re.compile(r"(?i)seed")
 _NUMBA_NAME = re.compile(r"(?i)numba|njit|(?:^|_)nb(?:_|$)")

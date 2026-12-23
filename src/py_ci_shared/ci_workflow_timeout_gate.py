@@ -59,7 +59,6 @@ DEFAULT_MAX_MINUTES: Optional[int] = None
 # A `uses:` key directly inside the job's own block (one level deeper than the job header) marks
 # it as a reusable-workflow-call job -- GitHub's schema forbids `timeout-minutes` there entirely.
 _USES_KEY_RE = re.compile(r"^\s*uses:\s*\S")
-_JOB_KEY_RE = re.compile(r"^(?P<indent>[ ]*)(?P<key>[\w-]+)\s*:(?:\s|$)")
 
 
 @dataclass(frozen=True)

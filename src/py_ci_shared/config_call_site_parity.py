@@ -37,7 +37,7 @@ from ._core.unparse import unparse_stable
 import logging
 from collections.abc import Iterable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple, Optional, Union
+from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 from ._core import SourceError, SourceProblem, UnparsedFilesError, child_nodes, parse_file, relative_posix, resolve_relative, scan_python
 from ._core.node_index import walk as _fast_walk
@@ -112,7 +112,6 @@ def _is_cfg_call(node: ast.expr, cfg_function_names: frozenset[str]) -> bool:
     return False
 
 
-_ScopeNode = Union[ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef]
 _NESTED_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
 
 

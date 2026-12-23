@@ -86,9 +86,6 @@ DEFAULT_EXECUTE_NAMES = frozenset({"execute", "executemany", "execute_values"})
 
 DEFAULT_COMPLETE_NAMES = frozenset({"commit", "rollback"})
 
-#: Kept for callers that imported it; enumeration now goes through ``_core.iter_files`` and ``DEFAULT_EXCLUDE``.
-_SKIP_DIRS = DEFAULT_EXCLUDE
-
 #: Methods on a handle that return a cursor bound to the handle's transaction (psycopg/sqlite3/DB-API).
 _CURSOR_FACTORIES = frozenset({"cursor"})
 

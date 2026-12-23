@@ -45,21 +45,6 @@ from ._core import read_source
 
 __all__ = ["assert_continue_on_error_is_reviewed", "find_continue_on_error_steps"]
 
-# Matches both step-level (`  - name: "..."`) and job-level (`  name: ...`)
-# YAML name fields, with or without quotes. Kept for callers; the scan reads names by indentation.
-_NAME_RE = re.compile(r"^\s*(?:-\s*)?name:\s*[\"']?(.*?)[\"']?\s*$")
-# Only a literal `true` (bare or quoted, any case) -- a templated value like `${{ inputs.advisory }}`
-# (py-ci-shared's own reusable workflows use this to make it a per-consumer
-# choice) is deliberately NOT flagged here, since there's no static answer
-# to review until the consuming repo's own ci.yml resolves the expression.
-_CONTINUE_ON_ERROR_RE = re.compile(r"^\s*(?:-\s+)?continue-on-error:\s*([\"']?)true\1\s*$", re.IGNORECASE)
-# A trailing `  # explanation` comment on either a `name:` or a
-# `continue-on-error:` line (this repo's own workflows are full of them,
-# e.g. llm_bench's ci.yml) would otherwise desync a captured step name from
-# its allowlist entry, or make `_CONTINUE_ON_ERROR_RE`'s end-anchor fail to
-# match `continue-on-error: true  # TODO` at all -- silently hiding a real
-# gate-defeat from the scanner. Stripped from both lines before matching.
-_TRAILING_COMMENT_RE = re.compile(r"\s+#.*$")
 _KEY_VALUE_RE = re.compile(r"""^(?P<key>[A-Za-z0-9_.-]+|"[^"]*"|'[^']*')\s*:(?:\s+(?P<value>.*))?$""")
 _JOBS_RE = re.compile(r"^jobs\s*:\s*$")
 
@@ -79,6 +64,8 @@ def _key_value(body: str) -> "Optional[tuple[str, str]]":
 
 
 def _is_true(value: str) -> bool:
+    """Only a literal ``true`` (bare or quoted, any case). A templated value such as ``${{ inputs.advisory }}``, with which this repo's own reusable
+    workflows leave the choice to each consumer, is deliberately NOT flagged: there is no static answer to review until the consumer's ci.yml resolves it."""
     return value.strip().lower() == "true"
 
 
@@ -194,6 +181,8 @@ def find_continue_on_error_steps(workflow_path: Path) -> list[str]:
     can't silently vanish from review. A file without a top-level ``jobs:``
     (a composite action) is read for ``steps:`` lists anywhere.
     """
+    # A trailing `  # explanation` on a `name:` or a `continue-on-error:` line would make the step's name differ from its allowlist entry, or hide
+    # `continue-on-error: true  # TODO` from the scan, so comments go before anything is matched.
     lines = [strip_yaml_comment(raw) for raw in read_source(workflow_path).splitlines()]
     reader = _Reader(any(_JOBS_RE.match(line) for line in lines))
     for lineno, line in enumerate(lines, start=1):

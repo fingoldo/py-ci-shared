@@ -51,7 +51,6 @@ REFRESH_FLAG = "--refresh-module-cache-baseline"
 IMPORT_MARKER = "joblib-import-race-ok"
 DEFAULT_CACHE_NAME = r"cache|memo"
 _DICT_FACTORIES = frozenset({"dict", "OrderedDict", "defaultdict", "Counter", "WeakValueDictionary", "WeakKeyDictionary", "LRUCache", "TTLCache"})
-_MUTATORS = frozenset({"setdefault", "update", "pop", "popitem", "clear", "__setitem__", "__delitem__", "move_to_end"})
 _LOCKS = frozenset({"Lock", "RLock", "Semaphore", "BoundedSemaphore", "Condition"})
 
 

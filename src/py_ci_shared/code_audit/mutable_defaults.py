@@ -52,7 +52,6 @@ _MUTATING_METHODS = frozenset(
     }
 )
 
-_MUTABLE_LITERAL_TYPES = (ast.List, ast.Dict, ast.Set)
 _MUTABLE_CALLS = frozenset({"list", "dict", "set"})
 # collections factories that likewise build one shared mutable object at def time, and the numpy/pandas
 # containers five downstream repos' own copies of this check flagged and this one did not: an array or a

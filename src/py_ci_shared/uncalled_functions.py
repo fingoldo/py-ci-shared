@@ -47,19 +47,21 @@ as a call.
 from __future__ import annotations
 
 import ast
-from ._core.ast_try import TRY_NODES
+import logging
 import weakref
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Union
 
 from ._core.outcome import refreshed_skip
-from ._core import Baseline, UnparsedFilesError, child_nodes, refresh_requested, register_refresh_options, relative_posix, scan_python
+from ._core import Baseline, ScanResult, UnparsedFilesError, child_nodes, nodes_of, refresh_requested, register_refresh_options, relative_posix, scan_python
 from ._core import walk as shared_walk
 from ._core.scopes import iter_scopes, scope_bodies
-from ._core.node_index import tree_memo
-from ._core.shared_helpers import exported_by
+from ._core.node_index import docstring_ids, tree_memo
+from ._core.shared_helpers import assigned_names, exported_by, module_statements
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "CATEGORIES",
@@ -99,6 +101,18 @@ class Exemption:
 
 _FuncDef = Union[ast.FunctionDef, ast.AsyncFunctionDef]
 
+#: The functions of a module that the interpreter calls (PEP 562).
+_MODULE_HOOKS = frozenset({"__getattr__", "__dir__"})
+
+
+@dataclass
+class _Loads:
+    """What one module loads: plain names, names read off an object (``mod.f``, ``getattr(mod, "f")``), and its ``{local: original}`` import aliases."""
+
+    names: set[str] = field(default_factory=set)
+    attributes: set[str] = field(default_factory=set)
+    aliases: dict[str, str] = field(default_factory=dict)
+
 
 def register_refresh_option(parser: Any) -> None:
     """Register ``--refresh-uncalled-functions-baseline`` (and the generic ``--py-ci-refresh``) on pytest's parser.
@@ -110,38 +124,24 @@ def register_refresh_option(parser: Any) -> None:
     register_refresh_options(parser, [REFRESH_FLAG])
 
 
-def _module_level_defs(body: "list[ast.stmt]") -> Iterator[_FuncDef]:
-    """Functions defined at module level, including under a module-level ``if``/``try``/``with`` (a platform or
-    optional-dependency switch still defines a module function); never inside a class or another function."""
-    for node in body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            yield node
-        elif isinstance(node, (ast.If, ast.While, ast.For, ast.AsyncFor)):
-            yield from _module_level_defs(node.body)
-            yield from _module_level_defs(node.orelse)
-        elif isinstance(node, (ast.With, ast.AsyncWith)):
-            yield from _module_level_defs(node.body)
-        elif isinstance(node, TRY_NODES):
-            yield from _module_level_defs(node.body)  # type: ignore[attr-defined]
-            for handler in node.handlers:  # type: ignore[attr-defined]
-                yield from _module_level_defs(handler.body)
-            yield from _module_level_defs(node.orelse)  # type: ignore[attr-defined]
-            yield from _module_level_defs(node.finalbody)  # type: ignore[attr-defined]
+def _definitions(tree: ast.Module, path: Path, root: Path, constants: bool = False) -> dict[str, str]:
+    """The functions defined at module level in *tree*, mapped to ``relative/path.py::name``; with *constants* also the names assigned there and the classes.
 
-
-def _definitions(tree: ast.Module, path: Path, root: Path) -> dict[str, str]:
-    """Module-level function names defined in *tree*, mapped to ``relative/path.py::name``.
-
-    MODULE LEVEL ONLY. A method is reached through an instance and its name is often shared across
-    unrelated classes, so resolving "is this method called" needs type information this check does
-    not have; reporting one would be a guess. Nested functions are excluded for the same reason plus
-    a stronger one: they are called by their enclosing function or they are unreachable, and the
+    MODULE LEVEL ONLY (a platform switch or an optional import still defines a module function). A method is reached
+    through an instance and its name is often shared across unrelated classes, so resolving "is this method called"
+    needs type information this check does not have; reporting one would be a guess. Nested functions are excluded for
+    the same reason plus a stronger one: they are called by their enclosing function or they are unreachable, and the
     enclosing function is itself in scope here.
     """
     out: dict[str, str] = {}
     rel = relative_posix(path, root)
-    for node in _module_level_defs(tree.body):
-        out[node.name] = f"{rel}::{node.name}"
+    for node in module_statements(tree.body):
+        names: list[str] = []
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            names = [node.name] if node.name not in _MODULE_HOOKS else []
+        elif constants:  # a dunder is read by the interpreter or by a tool
+            names = [n for n in ([node.name] if isinstance(node, ast.ClassDef) else dict(assigned_names(node))) if not n.startswith("__")]
+        out.update({name: f"{rel}::{name}" for name in names})
     return out
 
 
@@ -216,7 +216,7 @@ def _local_bindings(fn: "Union[_FuncDef, ast.Lambda]") -> set[str]:
     return bound - declared_outer - imported
 
 
-def _references(tree: ast.Module) -> "tuple[set[str], dict[str, str]]":
+def _references(tree: ast.Module) -> _Loads:
     """Every module-level name this module LOADS, by any mechanism that could reach a function.
 
     Deliberately generous about what counts as a reference, because a false "this is dead" is far
@@ -234,88 +234,76 @@ def _references(tree: ast.Module) -> "tuple[set[str], dict[str, str]]":
     _redact_secrets`` followed by ``_redact_secrets(...)`` is a call to ``redact_secrets``, and the
     first version of this module reported that function as dead because the two names never met.
     An import is not itself a use -- importing something and never calling it is exactly the state
-    this check hunts -- so the alias only counts when the LOCAL name is loaded somewhere. Returns the loaded names and the
-    ``{local: original}`` aliases, which :func:`find_uncalled_functions` resolves across files.
+    this check hunts -- so the alias only counts when the LOCAL name is loaded somewhere, which :class:`_Uses` resolves across files.
     """
-    loaded: set[str] = set()
-    aliases: dict[str, str] = {}
+    seen = _Loads()
     for scope in iter_scopes(tree):  # the shared per-tree index: each def's own nodes, read by _local_bindings
         if isinstance(scope.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             _OWN_NODES[scope.node] = scope.nodes
     bodies = tree_memo(tree, "uncalled_functions.bodies", lambda: scope_bodies(tree))
-    _visit_context(bodies[id(tree)], bodies, frozenset(), frozenset(), loaded, aliases)
-    return loaded, aliases
+    _visit_context(bodies[id(tree)], bodies, frozenset(), frozenset(), seen)
+    return seen
 
 
-def _visit_def_parts(
-    node: "Union[ast.FunctionDef, ast.AsyncFunctionDef]", shadowed: "frozenset[str]", own: "frozenset[str]", loaded: "set[str]", aliases: "dict[str, str]"
-) -> None:
+def _visit_def_parts(node: _FuncDef, shadowed: "frozenset[str]", own: "frozenset[str]", seen: _Loads) -> None:
     """Decorators, defaults and annotations of a def: they run in the ENCLOSING scope, so they are read with its bindings."""
     parts: list[ast.AST] = [*node.decorator_list, *node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)]
     parts += [param.annotation for param in [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs] if param.annotation is not None]
     for part in parts:
-        _visit_references(part, shadowed, own, loaded, aliases)
+        _visit_references(part, shadowed, own, seen)
 
 
 _REFERENCE_KINDS = (ast.Name, ast.Attribute, ast.Import, ast.ImportFrom, ast.Call)
 
 
-def _visit_context(
-    nodes: "list[ast.AST]", bodies: "dict[int, list[ast.AST]]", shadowed: "frozenset[str]", own: "frozenset[str]", loaded: "set[str]", aliases: "dict[str, str]"
-) -> None:
+def _visit_context(nodes: "list[ast.AST]", bodies: "dict[int, list[ast.AST]]", shadowed: "frozenset[str]", own: "frozenset[str]", seen: _Loads) -> None:
     """Visit the nodes of one scope (:func:`scope_bodies`) with its shadowing and own-name context. A def's body is that def's own
     scope with its header and return annotation left out (the original recursion never read them); a lambda keeps the old path."""
     for node in nodes:
         if isinstance(node, _REFERENCE_KINDS):  # _record_reference records nothing for any other node type: skip the call
-            _record_reference(node, shadowed, own, loaded, aliases)
+            _record_reference(node, shadowed, own, seen)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            _visit_def_parts(node, shadowed, own, loaded, aliases)
+            _visit_def_parts(node, shadowed, own, seen)
             header = _header_ids(node)
             body = [child for child in bodies[id(node)] if id(child) not in header]
-            _visit_context(body, bodies, frozenset(shadowed | _local_bindings(node)), frozenset(own | {node.name}), loaded, aliases)
+            _visit_context(body, bodies, frozenset(shadowed | _local_bindings(node)), frozenset(own | {node.name}), seen)
         elif isinstance(node, ast.Lambda):
-            _visit_function_scope(node, shadowed, own, loaded, aliases)
+            _visit_function_scope(node, shadowed, own, seen)
 
 
-def _record_reference(node: ast.AST, shadowed: "frozenset[str]", own: "frozenset[str]", loaded: "set[str]", aliases: "dict[str, str]") -> None:
+def _record_reference(node: ast.AST, shadowed: "frozenset[str]", own: "frozenset[str]", seen: _Loads) -> None:
     """Record what one node loads or aliases (its children are visited by the caller)."""
     if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
         if node.id not in shadowed and node.id not in own:
-            loaded.add(node.id)
+            seen.names.add(node.id)
     elif isinstance(node, ast.Attribute):
-        loaded.add(node.attr)
+        seen.attributes.add(node.attr)
     elif isinstance(node, (ast.Import, ast.ImportFrom)):
-        aliases.update({alias.asname: alias.name.rsplit(".", 1)[-1] for alias in node.names if alias.asname})
+        seen.aliases.update({alias.asname: alias.name.rsplit(".", 1)[-1] for alias in node.names if alias.asname})
     elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {"getattr", "hasattr", "setattr"}:
-        loaded.update(arg.value for arg in node.args[1:2] if isinstance(arg, ast.Constant) and isinstance(arg.value, str))
+        seen.attributes.update(arg.value for arg in node.args[1:2] if isinstance(arg, ast.Constant) and isinstance(arg.value, str))
 
 
-def _visit_function_scope(
-    node: "Union[ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda]",
-    shadowed: "frozenset[str]",
-    own: "frozenset[str]",
-    loaded: "set[str]",
-    aliases: "dict[str, str]",
-) -> None:
+def _visit_function_scope(node: "Union[_FuncDef, ast.Lambda]", shadowed: "frozenset[str]", own: "frozenset[str]", seen: _Loads) -> None:
     """Decorators, defaults and annotations in the ENCLOSING scope; the body with the function's own bindings shadowed."""
     outer_parts: list[ast.AST] = [*getattr(node, "decorator_list", []), *node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)]
     outer_parts += [param.annotation for param in [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs] if param.annotation is not None]
     for part in outer_parts:
-        _visit_references(part, shadowed, own, loaded, aliases)
+        _visit_references(part, shadowed, own, seen)
     inner_shadow = frozenset(shadowed | _local_bindings(node))
     inner_own = frozenset(own | ({node.name} if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) else set()))
     body: list[ast.AST] = list(node.body) if isinstance(node.body, list) else [node.body]
     for statement in body:
-        _visit_references(statement, inner_shadow, inner_own, loaded, aliases)
+        _visit_references(statement, inner_shadow, inner_own, seen)
 
 
-def _visit_references(node: ast.AST, shadowed: "frozenset[str]", own: "frozenset[str]", loaded: "set[str]", aliases: "dict[str, str]") -> None:
-    _record_reference(node, shadowed, own, loaded, aliases)
+def _visit_references(node: ast.AST, shadowed: "frozenset[str]", own: "frozenset[str]", seen: _Loads) -> None:
+    _record_reference(node, shadowed, own, seen)
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-        _visit_function_scope(node, shadowed, own, loaded, aliases)
+        _visit_function_scope(node, shadowed, own, seen)
         return
     for child in child_nodes(node):
-        _visit_references(child, shadowed, own, loaded, aliases)
+        _visit_references(child, shadowed, own, seen)
 
 
 def reexported_public_api(files: Iterable[Path], root: Path) -> dict[str, Exemption]:
@@ -353,12 +341,76 @@ def _string_items(value: Optional[ast.expr]) -> Iterator[str]:
                 yield elt.value
 
 
+class _Uses:
+    """Which files use a name, and how far each use reaches.
+
+    A plain load reaches the names of its own module. It reaches those of another module when the file imports the name (``from m import f``) or holds
+    a star import. A name read off an object (``m.f``, ``getattr(m, "f")``) may belong to any module.
+
+    An alias counts when its local name is loaded ANYWHERE, not only in the importing file: a re-export module
+    (``from ._impl import _helper as helper``) is loaded through by its consumers, which may alias it once more
+    (``from pkg.shared import helper as _helper``). Such chains are followed to a fixpoint.
+    """
+
+    def __init__(self, scan: ScanResult) -> None:
+        self._by_file: dict[Path, set[str]] = {}
+        self._from_elsewhere: set[str] = set()
+        aliases: set[tuple[str, str]] = set()
+        for parsed in scan:
+            seen = _references(parsed.tree)
+            self._by_file[parsed.path] = seen.names
+            aliases |= set(seen.aliases.items())
+            imported = {alias.name for node in nodes_of(parsed.tree, ast.ImportFrom) for alias in node.names}
+            self._from_elsewhere |= seen.attributes | (seen.names if "*" in imported else seen.names & imported)
+        self._follow(aliases)
+
+    def _follow(self, aliases: "set[tuple[str, str]]") -> None:
+        live = self._from_elsewhere.union(*self._by_file.values())
+        grew = True
+        while grew:
+            reached = {original for local, original in aliases if local in live} - self._from_elsewhere
+            self._from_elsewhere |= reached
+            live |= reached
+            grew = bool(reached)
+
+    def reach(self, name: str, path: Path) -> bool:
+        """Whether something uses the *name* that the file at *path* defines."""
+        return name in self._from_elsewhere or name in self._by_file[path]
+
+
+def _used_in_text(tree: ast.Module, wanted: "frozenset[str]") -> "frozenset[str]":
+    """The *wanted* names that *tree* uses where :func:`_references` does not look: in the annotation of a result or of ``*args``, and in a string that is
+    an expression (a quoted annotation, ``cast("T", x)``, a table of names). A docstring and an entry of ``__all__`` use nothing."""
+    parts: list[ast.AST] = []
+    for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
+        annotations = (fn.returns, *(p.annotation for p in (fn.args.vararg, fn.args.kwarg) if p is not None))
+        parts += [annotation for annotation in annotations if annotation is not None]
+    exported = filter(None, map(exported_by, nodes_of(tree, ast.Assign, ast.AnnAssign, ast.AugAssign)))
+    no_use = docstring_ids(tree) | {id(node) for value in exported for node in shared_walk(value)}
+    for text in nodes_of(tree, ast.Constant):
+        if isinstance(text.value, str) and id(text) not in no_use and any(name in text.value for name in wanted):
+            try:
+                parts.append(ast.parse(text.value.strip(), mode="eval"))
+            except (SyntaxError, ValueError):  # a message or a statement, not an expression
+                logger.debug("not an expression, so no use of a name: line %d", text.lineno)
+    nodes = [node for part in parts for node in shared_walk(part)]
+    return wanted & {node.id if isinstance(node, ast.Name) else node.attr for node in nodes if isinstance(node, (ast.Name, ast.Attribute))}
+
+
 def _is_private(name: str) -> bool:
     """A single-underscore name (``_helper``, ``_Cls``); a dunder (``__getattr__``) is called by the interpreter, not private."""
     return name.startswith("_") and not (name.startswith("__") and name.endswith("__"))
 
 
-def find_uncalled_functions(files: Iterable[Path], root: Path, *, allow_unparsed: bool = False, private_only: bool = False) -> dict[str, str]:
+def find_uncalled_functions(
+    files: Iterable[Path],
+    root: Path,
+    *,
+    allow_unparsed: bool = False,
+    private_only: bool = False,
+    constants: bool = False,
+    defined_in: Optional[Iterable[Path]] = None,
+) -> dict[str, str]:
     """Return ``{"rel/path.py::name": name}`` for module-level functions nothing in *files* loads.
 
     *files* is the PRODUCTION set: the caller decides what that means, and must exclude tests. A
@@ -370,38 +422,39 @@ def find_uncalled_functions(files: Iterable[Path], root: Path, *, allow_unparsed
     :class:`py_ci_shared._core.UnparsedFilesError`: its call sites are unknown, so every function it calls would be
     reported dead. ``allow_unparsed=True`` restores the old skip for callers that report problems themselves.
 
+    A name belongs to the module that defines it (:class:`_Uses`): ``_parse`` of one module is not used because another module calls a
+    ``_parse`` of its own. ``__getattr__`` and ``__dir__`` of a module are called by the interpreter and are not judged.
+
     ``private_only=True`` reports only functions whose own name starts with an underscore (not a dunder). A private function has no
     caller outside *files*, so a library whose public functions are called only by consumers can still look for dead private code.
     References are still collected from every function and file, so the findings are exactly the private subset of the default ones.
+
+    ``constants=True`` judges module-level constants and classes as well: a pattern that nothing applies reads like a rule that is
+    enforced. ``defined_in`` limits the definitions that are judged to these files (an internal package, whose public names have no
+    caller outside *files* either); the uses still come from all of *files*.
     """
-    scan = scan_python([Path(p) for p in files], min_files=0, root=root)
+    paths = [Path(p) for p in files]
+    scan = scan_python(paths, min_files=0, root=root)
+    judged = None if defined_in is None else {Path(p).resolve() for p in defined_in}
+    if judged is not None and not judged <= {p.resolve() for p in paths}:
+        raise ValueError("defined_in names files that are not among files, so nobody looks at them")
     if scan.unparsed and not allow_unparsed:
         scan.check_unparsed()
 
-    definitions: dict[str, str] = {}
+    uses = _Uses(scan)
+    unused: dict[str, str] = {}
     for parsed in scan:
-        for name, key in _definitions(parsed.tree, parsed.path, root).items():
-            if not private_only or _is_private(name):
-                definitions.setdefault(key, name)
+        if judged is not None and parsed.path.resolve() not in judged:
+            continue
+        for name, key in _definitions(parsed.tree, parsed.path, root, constants).items():
+            if (not private_only or _is_private(name)) and not uses.reach(name, parsed.path):
+                unused.setdefault(key, name)
 
-    referenced: set[str] = set()
-    alias_edges: set[tuple[str, str]] = set()
-    for parsed in scan:
-        loaded, aliases = _references(parsed.tree)
-        referenced |= loaded
-        alias_edges |= set(aliases.items())
-    # An alias counts when its local name is loaded ANYWHERE, not only in the importing file: a re-export module
-    # (``from ._impl import _helper as helper``) is loaded through by its consumers, which may alias it once more
-    # (``from pkg.shared import helper as _helper``). Follow such chains to a fixpoint.
-    changed = True
-    while changed:
-        changed = False
-        for local, original in alias_edges:
-            if local in referenced and original not in referenced:
-                referenced.add(original)
-                changed = True
-
-    return {key: name for key, name in definitions.items() if name not in referenced}
+    if constants and unused:
+        wanted = frozenset(unused.values())
+        in_text = {name for parsed in scan for name in _used_in_text(parsed.tree, wanted)}
+        unused = {key: name for key, name in unused.items() if name not in in_text}
+    return unused
 
 
 def _walk_problems(scan: Any, allow_unparsed: bool) -> list[str]:
@@ -430,6 +483,8 @@ def assert_no_new_uncalled_function(
     min_files: int = 1,
     allow_unparsed: bool = False,
     private_only: bool = False,
+    constants: bool = False,
+    defined_in: Optional[Iterable[Path]] = None,
     refresh: Optional[bool] = None,
     request: Optional[Any] = None,
 ) -> None:
@@ -444,7 +499,9 @@ def assert_no_new_uncalled_function(
     command; it is written only when a refresh is requested (``refresh=True``, ``--refresh-uncalled-functions-baseline``
     via the pytest *request* or command line, or env ``PY_CI_SHARED_REFRESH=uncalled-functions``), then the run is
     skipped. ``private_only=True`` judges only underscore-named functions (see :func:`find_uncalled_functions`); a baseline written
-    without it holds public names, which then read as stale, so give a private-only gate its own baseline. A walk that parsed fewer than *min_files* files, or hit an unparsable one, fails and never writes.
+    without it holds public names, which then read as stale, so give a private-only gate its own baseline. ``constants`` and
+    ``defined_in`` are those of :func:`find_uncalled_functions`. A walk that parsed fewer than *min_files* files, or hit an
+    unparsable one, fails and never writes.
 
     ``ignore`` takes bare function NAMES for the cases this check cannot judge and should not guess
     at: a library's public API, a framework callback invoked by name from outside the repo, a
@@ -473,7 +530,8 @@ def assert_no_new_uncalled_function(
     if bad:
         pytest.fail("invalid uncalled-function exemption(s):\n  " + "\n  ".join(bad), pytrace=False)
     ignored = set(ignore) | set(exemptions)
-    current = {k: v for k, v in find_uncalled_functions(paths, root, private_only=private_only).items() if v not in ignored}
+    found = find_uncalled_functions(paths, root, private_only=private_only, constants=constants, defined_in=defined_in)
+    current = {k: v for k, v in found.items() if v not in ignored}
     do_refresh = refresh if refresh is not None else refresh_requested(REFRESH_FLAG, request)
     baseline = Baseline(baseline_path, gate="uncalled-functions", refresh_command=f"pytest {REFRESH_FLAG} (or PY_CI_SHARED_REFRESH=uncalled-functions)")
     outcome = baseline.enforce(sorted(current), refresh=do_refresh)
@@ -482,8 +540,9 @@ def assert_no_new_uncalled_function(
     if outcome.missing:
         pytest.fail(outcome.message, pytrace=False)
     if outcome.new:
+        what = "names are defined and never used" if constants else "functions are defined and never called"
         pytest.fail(
-            "these functions are defined and never called by production code, so whatever they "
+            f"these {what} by production code, so whatever they "
             "enforce is not enforced:\n  " + "\n  ".join(outcome.new) + "\n\nA test calling it is not a production call site, and neither is an `__all__` "
             "entry or a doctest -- that is how this class of dead control hides. Either wire it in, "
             "delete it, or add its name to `ignore` with a reason.",
