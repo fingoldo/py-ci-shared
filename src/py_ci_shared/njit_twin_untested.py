@@ -8,7 +8,8 @@ An obligation exists only where the code itself says a second implementation of 
 touch ``py_func``; an inventory of all of them is noise that nobody pays down). Rules, by how the twin shows itself:
 
 * ``njit-flag-fallback-untested``: a plain function with an ``if``/conditional expression on a numba flag (``_HAS_NUMBA``, ``_NUMBA_AVAILABLE``, ``numba_available()`` ...) that also calls an ``@njit`` function of the
-  corpus: the other arm is the fallback (the frac-diff shape). Tested when one test file refers to the function (or a kernel it calls) and either toggles the flag by name or compares through ``py_func``.
+  corpus: the other arm is the fallback (the frac-diff shape). An arm that ends in ``raise`` is none: without numba the function refuses to run. Tested when one test file refers to the function
+  (or a kernel it calls) and either toggles the flag by name or compares through ``py_func``.
 * ``njit-twin-name-untested``: an ``@njit`` function and a plain function of the same module whose names differ by a twin word (``foo`` / ``foo_py``, ``_foo_python``, ``py_foo``, ``foo_numpy``, ``foo_reference``, ``foo_ref``,
   ``foo_fallback``, ``foo_pure``; or ``foo_njit`` / ``foo`` when ``foo`` does not call the kernel). Tested when one test file refers to both names, or reaches the kernel through ``py_func``.
 * ``njit-redefined-twin-untested``: one name defined twice at module level (typically under ``if HAS_NUMBA:`` / ``else:``), once with ``@njit`` and once without.
@@ -39,10 +40,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, ParsedFile, iter_scopes, scan_python, walk
-from ._core.call_names import call_name_or_none, func_name_or_none
+from ._core import Baseline, Finding, ImportAliases, ParsedFile, iter_scopes, scan_python, walk
+from ._core.call_names import call_name_or_none
 from ._core.markers import has_marker, own_lines
-from ._core.shared_helpers import is_test_path
+from ._core.shared_helpers import is_test_path, name_bindings
 
 __all__ = [
     "MARKER",
@@ -72,13 +73,8 @@ _PARITY_CALL = "assert_njit_twin_parity"
 _Func = Union[ast.FunctionDef, ast.AsyncFunctionDef]
 
 
-def _is_jit_decorator(node: ast.AST) -> bool:
-    target = node.func if isinstance(node, ast.Call) else node
-    return func_name_or_none(target) in _JIT_NAMES
-
-
-def _is_njit(fn: _Func) -> bool:
-    return any(_is_jit_decorator(d) for d in fn.decorator_list)
+def _is_njit(fn: _Func, aliases: ImportAliases) -> bool:
+    return any(aliases.called(d) in _JIT_NAMES for d in fn.decorator_list)
 
 
 def _norm(name: str) -> str:
@@ -110,14 +106,8 @@ def _module_defs(body: "list[ast.stmt]") -> "list[_Func]":
 
 def _kernel_assign_names(tree: ast.Module) -> "set[str]":
     """``k = njit(...)(f)`` and ``k = njit(f)`` bind a kernel with no ``def`` of its own."""
-    out: "set[str]" = set()
-    for node in walk(tree):
-        if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Call):
-            continue
-        inner = node.value.func
-        if _is_jit_decorator(inner) or call_name_or_none(node.value) in _JIT_NAMES:
-            out.update(t.id for t in node.targets if isinstance(t, ast.Name))
-    return out
+    aliases = ImportAliases.from_tree(tree)
+    return {name for name, value in name_bindings(tree) if isinstance(value, ast.Call) and aliases.called(value.func) in _JIT_NAMES}
 
 
 def _names_in(node: ast.AST) -> "set[str]":
@@ -191,15 +181,22 @@ def _met(ob: _Obligation, ev: _Evidence) -> bool:
     return False
 
 
+def _refuses(node: "Union[ast.If, ast.IfExp]") -> bool:
+    """One arm of the test ends in ``raise``: without numba the function does not run, so there is no second implementation behind it."""
+    arms = (node.body, node.orelse) if isinstance(node, ast.If) else ()
+    return any(arm and isinstance(arm[-1], ast.Raise) for arm in arms)
+
+
 def _flag_obligations(parsed: ParsedFile, kernels: "set[str]", lines: "list[str]") -> "list[_Obligation]":
     out: "list[_Obligation]" = []
+    aliases = ImportAliases.from_tree(parsed.tree)
     for scope in iter_scopes(parsed.tree):
         fn = scope.node
-        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) or _is_njit(fn):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) or _is_njit(fn, aliases):
             continue
-        tests = [n.test for n in scope.nodes if isinstance(n, (ast.If, ast.IfExp))]
+        tests = [n.test for n in scope.nodes if isinstance(n, (ast.If, ast.IfExp)) and not _refuses(n)]
         flags = {name for test in tests for name in _names_in(test) if _FLAG.match(name)}
-        called = {c for c in (call_name_or_none(n) for n in scope.nodes if isinstance(n, ast.Call)) if c in kernels}
+        called = {c for c in (aliases.called(n) for n in scope.nodes if isinstance(n, ast.Call)) if c in kernels}
         flag_lines = [t.lineno for t in tests if any(_FLAG.match(n) for n in _names_in(t))]
         waived = has_marker(lines, WAIVER, *own_lines(fn)) or any(has_marker(lines, WAIVER, line) for line in flag_lines)
         if flags and called and not waived:
@@ -210,9 +207,10 @@ def _flag_obligations(parsed: ParsedFile, kernels: "set[str]", lines: "list[str]
 
 def _name_obligations(parsed: ParsedFile, lines: "list[str]") -> "list[_Obligation]":
     defs = _module_defs(parsed.tree.body)
-    plain = {_norm(d.name): d for d in defs if not _is_njit(d)}
+    aliases = ImportAliases.from_tree(parsed.tree)
+    plain = {_norm(d.name): d for d in defs if not _is_njit(d, aliases)}
     out: "list[_Obligation]" = []
-    for fn in (d for d in defs if _is_njit(d)):
+    for fn in (d for d in defs if _is_njit(d, aliases)):
         if has_marker(lines, WAIVER, *own_lines(fn)):
             continue
         for twin_norm in sorted(_twin_names(fn.name) & set(plain)):
@@ -229,8 +227,9 @@ def _redefined_obligations(parsed: ParsedFile, lines: "list[str]") -> "list[_Obl
     for fn in _module_defs(parsed.tree.body):
         by_name.setdefault(fn.name, []).append(fn)
     out: "list[_Obligation]" = []
+    aliases = ImportAliases.from_tree(parsed.tree)
     for name, group in sorted(by_name.items()):
-        jitted = [f for f in group if _is_njit(f)]
+        jitted = [f for f in group if _is_njit(f, aliases)]
         if not jitted or len(jitted) == len(group) or has_marker(lines, WAIVER, *own_lines(jitted[0])):
             continue
         msg = f"`{name}` is defined both with @njit and as plain Python in one module, and no test compares the two"
@@ -240,8 +239,9 @@ def _redefined_obligations(parsed: ParsedFile, lines: "list[str]") -> "list[_Obl
 
 def _marker_obligations(parsed: ParsedFile, lines: "list[str]") -> "list[_Obligation]":
     out: "list[_Obligation]" = []
+    aliases = ImportAliases.from_tree(parsed.tree)
     for fn in _module_defs(parsed.tree.body):
-        if _is_njit(fn) and has_marker(lines, MARKER, *own_lines(fn), bare=True) and not has_marker(lines, WAIVER, *own_lines(fn)):
+        if _is_njit(fn, aliases) and has_marker(lines, MARKER, *own_lines(fn), bare=True) and not has_marker(lines, WAIVER, *own_lines(fn)):
             msg = f"njit `{fn.name}` is declared to have a pure-Python twin (`# {MARKER}`), and no test compares it through py_func or assert_njit_twin_parity"
             out.append(_Obligation(parsed.rel, fn.lineno, RULE_MARKER, msg, fn.name))
     return out
@@ -250,7 +250,8 @@ def _marker_obligations(parsed: ParsedFile, lines: "list[str]") -> "list[_Obliga
 def _kernel_names(files: "list[ParsedFile]") -> "set[str]":
     names: "set[str]" = set()
     for parsed in files:
-        names |= {fn.name for fn in _all_defs(parsed.tree) if _is_njit(fn)} | _kernel_assign_names(parsed.tree)
+        aliases = ImportAliases.from_tree(parsed.tree)
+        names |= {fn.name for fn in _all_defs(parsed.tree) if _is_njit(fn, aliases)} | _kernel_assign_names(parsed.tree)
     return names
 
 

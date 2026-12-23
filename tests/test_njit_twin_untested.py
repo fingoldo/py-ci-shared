@@ -109,6 +109,29 @@ def test_a_flag_branch_that_calls_no_njit_function_is_not_a_twin(tmp_path):
     assert _rules(_corpus(tmp_path, {"mod.py": src})) == []
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        "    if not _HAS_NUMBA:\n        raise RuntimeError('needs numba')\n    return _kernel(t, w)\n",
+        "    if _HAS_NUMBA:\n        return _kernel(t, w)\n    else:\n        raise RuntimeError('needs numba')\n",
+    ],
+    ids=["guard", "else"],
+)
+def test_a_function_that_refuses_to_run_without_numba_has_no_second_implementation(tmp_path, body):
+    kernel, _, _ = FRAC_DIFF.partition("def inverse")
+    source = f"{kernel}def inverse(t, w):\n{body}"
+    assert _rules(_corpus(tmp_path, {"m.py": source})) == []
+    both = source + "\n\ndef clipped(t, w):\n    if not _HAS_NUMBA and w == 0:\n        raise ValueError(w)\n    return _kernel(t, w) if _HAS_NUMBA else t / w\n"
+    assert _rules(_corpus(tmp_path, {"m.py": both})) == [(RULE_FLAG, "m.py", both[: both.index("def clipped")].count("\n") + 1)]
+
+
+def test_a_kernel_compiled_under_a_renamed_decorator_is_a_kernel(tmp_path):
+    renamed = FRAC_DIFF.replace("import njit\n", "import njit as _njit\n").replace("@njit\n", "@_njit\n")
+    assert _rules(_corpus(tmp_path, {"m.py": renamed})) == [(RULE_FLAG, "m.py", 12)]
+    rebound = FRAC_DIFF.replace("import njit\n", "import njit as _njit\n").replace("@njit\n", "").replace("def inverse", "_kernel = _njit(cache=True)(_kernel)\n\n\ndef inverse")
+    assert _rules(_corpus(tmp_path, {"m.py": rebound})) == [(RULE_FLAG, "m.py", 14)]
+
+
 def test_flag_spellings_are_recognised(tmp_path):
     for flag in ("HAS_NUMBA", "_NUMBA_AVAILABLE", "numba_available", "use_numba", "_have_numba"):
         src = f"from numba import njit\n\n@njit\ndef k(x):\n    return x\n\ndef f(x):\n    return k(x) if {flag} else x\n"
