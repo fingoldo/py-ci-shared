@@ -85,6 +85,8 @@ dev = [
     "vermin>=1.6",
     # sql_verify's fragment matrix parses composed statements with sqlglot; without it its tests skip.
     "sqlglot>=25.0",
+    # The real router judges route_literal_after_catchall (tests/test_route_gate_against_fastapi.py); without it that test skips.
+    "fastapi>=0.100",
 ]
 # api_floor's checker. Optional: a consumer that does not enable api_floor never needs it.
 api = ["vermin>=1.6"]
