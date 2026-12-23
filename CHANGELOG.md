@@ -4,7 +4,9 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.28)
 
-- `dart_scanners.scan_tappable_semantics` accepts the role or the label announced by a project's own widget whose name ends in `Semantics` (`ControlSemantics(button: true, child: ...)` of flutter_app_core), not only by `Semantics` itself; `MergeSemantics`, `ExcludeSemantics` and `BlockSemantics` announce neither and still do not count. A considered exception a repository recorded only because of such a widget becomes stale and is reported as such: remove it.
+- `dart_scanners.scan_tappable_semantics` accepts the role or the label announced by a project's own widget whose name ends in `Semantics` (`ControlSemantics(button: true, child: ...)` of flutter_app_core), not only by `Semantics` itself; `MergeSemantics`, `ExcludeSemantics` and `BlockSemantics` announce neither and still do not count. `link: true` counts as a role. A tooltip that repeats the label is no finding when the project's own tooltip widget passes `excludeFromSemantics: true` in its definition. The ink inside the definition of a verified `target_wrappers` widget needs no target around it. A considered exception a repository recorded only because of one of these becomes stale and is reported as such: remove it.
+
+- **Behaviour change**: a `target_wrappers` widget that puts its child in a `Center` or an `Align` under the 24 by 24 minimum, and takes no press itself, is a finding and exempts nothing: the ink inside keeps its own size, so a press beside it is lost. What to do: put the constraint inside the ink (`InkWell(onTap: ..., child: ConstrainedBox(...))`) in the wrapper itself.
 
 ## 1.23.27
 

@@ -27,7 +27,7 @@ Rules and the findings that motivated them (P = glossum, C = flutter_app_core):
   minimum tap target (P05-5, P05-6; a verified ``target_wrappers`` widget or a reasoned
   ``// tap-target: inline-text`` marker on a text-only tappable also satisfies it) or no button semantics (P05-11), ``onTap`` paired with
   ``onDoubleTap`` (P05-2), a named ``BuildContext`` parameter (P05-10), and a tooltip duplicating a
-  semantics label without ``excludeFromSemantics`` (C04-13).
+  semantics label without ``excludeFromSemantics`` (C04-13), which a project's own tooltip may say for all its callers.
 * :func:`scan_non_directional_layout` - ``Alignment.centerLeft`` and friends, which do not flip in
   a right-to-left locale (P08-17, P09-11).
 * :func:`scan_parse_serialize_catch` - ``toIso8601String`` without ``toUtc`` (P01-17, C01-14),
@@ -89,7 +89,7 @@ __all__ = [
 Reader = Callable[[str], str]
 
 from ._core.shared_helpers import line_of_index as _line_of
-from ._dart_source import (  # noqa: F401  # the scanners' shared helpers
+from ._dart_source import (
     _balanced_body,
     _enclosing_calls,
     _enclosing_semantics_args,
@@ -303,16 +303,19 @@ _MIN_TAP_TARGET = re.compile(r"\bMinTapTargetBox\s*\(|\bminTapTarget\b")
 # inMutuallyExclusiveGroup/checked, and a like button with toggled. Demanding `button: true`
 # everywhere would push widgets towards the WRONG role.
 # Matched against the top-level arguments of a Semantics that ENCLOSES the widget (bracket nesting, not a window).
-_SEMANTICS_ROLE_ARG = re.compile(r"\b(?:button:\s*true|inMutuallyExclusiveGroup:|checked:|selected:|toggled:)")
+_SEMANTICS_ROLE_ARG = re.compile(r"\b(?:button:\s*true|link:\s*true|inMutuallyExclusiveGroup:|checked:|selected:|toggled:)")
 _SEMANTICS_LABEL_ARG = re.compile(r"\blabel:")
 _NAMED_CONTEXT_PARAM = re.compile(r"\{[^}]*?required\s+BuildContext\s+context\b", re.DOTALL)
 _BUILD_HELPER = re.compile(r"\bWidget\s+_build\w*\s*\(")
-_TOOLTIP_MESSAGE = re.compile(r"Tooltip\s*\(\s*message:\s*([^,\n]+)")
+_TOOLTIP_MESSAGE = re.compile(r"\b(\w*Tooltip)\s*\(\s*message:\s*([^,\n]+)")
 # The widget that PROVIDES the minimum tap target cannot be asked to wrap itself in one.
 _TAP_TARGET_HELPER_FILES = ("min_tap_target_box",)
 # Either spelling closes the double announcement: `excludeFromSemantics` on the tooltip drops the
 # tooltip's own node, and `excludeSemantics` on the enclosing Semantics drops every descendant's.
 _EXCLUDE_FROM_SEMANTICS = re.compile(r"exclude(?:FromSemantics|Semantics):\s*true")
+# A project's own tooltip, and the state class that builds it when it is stateful.
+_TOOLTIP_CLASS = re.compile(r"\bclass\s+(\w*Tooltip)\b[^{]*\{|\bclass\s+\w+\s+extends\s+State<(\w*Tooltip)>[^{]*\{")
+_TOOLTIP_CALL = re.compile(r"\b(\w*Tooltip)\s*\(")
 
 
 # A project widget that guarantees a smaller-than-48 but still WCAG 2.5.8 AA target (24x24) counts as wrapping only
@@ -320,6 +323,8 @@ _EXCLUDE_FROM_SEMANTICS = re.compile(r"exclude(?:FromSemantics|Semantics):\s*tru
 # to at least 24. Naming a widget that does not is a finding, so a configured name cannot exempt an ordinary button.
 _WCAG_AA_MIN_TARGET = 24
 _MIN_DIMENSION = re.compile(r"\bmin(Width|Height):\s*(?:(\d+(?:\.\d+)?)\b|[\w.]*minTapTarget\b)")
+# These let their child be smaller than the room they were given, so a minimum above them does not reach the child.
+_LOOSENS_CHILD = re.compile(r"\b(?:Center|Align)\s*\(")
 # The inline-text exemption: WCAG 2.5.8 exempts a target that sits in a sentence of text. It is a comment directly
 # above the tappable with a reason, and it holds only when the tappable's child is text and nothing else.
 _INLINE_TEXT_MARKER = re.compile(r"^\s*//\s*tap-target:\s*inline-text\b\s*-?\s*(.*)$")
@@ -357,17 +362,54 @@ def _guarantees_aa_target(body: str) -> bool:
     return ok["Width"] and ok["Height"]
 
 
+def _target_fault(body: str) -> str | None:
+    """Why the wrapper defined by *body* does not give the widget inside it a 24x24 target, or None when it does."""
+    if not _guarantees_aa_target(body):
+        return "does not constrain both minWidth and minHeight to at least 24"
+    takes_the_press = any(_guarantees_aa_target(_balanced_body(body, m.end() - 1, "(", ")")) for m in _TAPPABLE.finditer(body))
+    if _LOOSENS_CHILD.search(body) and not takes_the_press:
+        return "centres its child inside the minimum and takes no press itself, so a press beside the child is lost"
+    return None
+
+
 def _verified_target_wrappers(cleaned: dict[str, str], target_wrappers: Sequence[str], found: dict[str, str]) -> frozenset[str]:
     """The configured wrappers whose definitions guarantee a 24x24 target; a finding for each one that does not."""
     verified = set()
     for name in target_wrappers:
         bodies = [b for b in (_definition_body(clean, name) for clean in cleaned.values()) if b is not None]
-        if bodies and all(_guarantees_aa_target(b) for b in bodies):
+        why = next((fault for fault in map(_target_fault, bodies) if fault), None) if bodies else "is defined in none of the scanned files"
+        if why is None:
             verified.add(name)
             continue
-        why = "is defined in none of the scanned files" if not bodies else "does not constrain both minWidth and minHeight to at least 24"
         found[f"target_wrappers:{name}#0"] = f"configured tap-target wrapper {name} {why} - it cannot stand in for MinTapTargetBox"
     return frozenset(verified)
+
+
+def _inside_definition_of(clean: str, names: Iterable[str]) -> list[tuple[int, int]]:
+    """Where *clean* defines each of *names*: the widget that PROVIDES a target is not asked to stand in one."""
+    bodies = [b for b in (_definition_body(clean, name) for name in names) if b]
+    return [(clean.index(b), clean.index(b) + len(b)) for b in bodies]
+
+
+def _silent_tooltips(cleaned: dict[str, str]) -> frozenset[str]:
+    """The project's own tooltips that stay out of the semantics tree: every tooltip their definition builds says so, or is one of them."""
+    built: dict[str, list[tuple[str, bool]]] = {}
+    for clean in cleaned.values():
+        masked = _mask_strings(clean)
+        for m in _TOOLTIP_CLASS.finditer(masked):
+            name = m.group(1) or m.group(2)
+            body = _balanced_body(masked, m.end() - 1)
+            built.setdefault(name, []).extend(
+                (call.group(1), bool(_EXCLUDE_FROM_SEMANTICS.search(_top_level_args(body, call.end() - 1))))
+                for call in _TOOLTIP_CALL.finditer(body)
+                if call.group(1) != name
+            )
+    silent: set[str] = set()
+    while True:
+        more = {name for name, calls in built.items() if name not in silent and calls and all(quiet or inner in silent for inner, quiet in calls)}
+        if not more:
+            return frozenset(silent)
+        silent |= more
 
 
 def _inline_text_exemption(source: str, clean: str, start: int) -> str | None:
@@ -425,13 +467,14 @@ def _check_spinner_labels(found: dict[str, str], rel: str, clean: str, masked: s
 def _check_tappables(found: dict[str, str], rel: str, source: str, clean: str, masked: str, wrappers: set[str]) -> None:
     """Tap-target size, announced role and onTap/onDoubleTap rules for every tappable widget in one file."""
     defines_tap_helper = any(name in rel for name in _TAP_TARGET_HELPER_FILES)
+    definitions = _inside_definition_of(clean, wrappers)
     for m in _TAPPABLE.finditer(clean):
         body = _balanced_body(clean, clean.find("(", m.end() - 1), "(", ")")
         if not _ON_TAP.search(body) or defines_tap_helper:
             continue
         window_start = max(0, m.start() - 600)
         before = clean[window_start : m.start()]
-        wrapped = any(name in wrappers for name, _ in _enclosing_calls(masked, m.start()))
+        wrapped = any(name in wrappers for name, _ in _enclosing_calls(masked, m.start())) or any(a <= m.start() < b for a, b in definitions)
         if not wrapped and not _MIN_TAP_TARGET.search(body) and not _MIN_TAP_TARGET.search(before):
             _report_small_target(found, rel, source, clean, m.start())
         _check_tap_semantics(found, rel, clean, masked, m.start(), body)
@@ -472,12 +515,14 @@ def _check_build_helper_context(found: dict[str, str], rel: str, clean: str) -> 
             )
 
 
-def _check_tooltip_duplicates(found: dict[str, str], rel: str, clean: str) -> None:
-    """A tooltip message equal to the neighbouring semantics label without excludeFromSemantics."""
+def _check_tooltip_duplicates(found: dict[str, str], rel: str, clean: str, silent: frozenset[str]) -> None:
+    """A tooltip message equal to the neighbouring semantics label without excludeFromSemantics, here or in the tooltip's own definition."""
     for m in _TOOLTIP_MESSAGE.finditer(clean):
+        if m.group(1) in silent:
+            continue
         window = clean[max(0, m.start() - 300) : m.start() + 300]
         label_match = re.search(r"\blabel:\s*([^,\n]+)", window)
-        if label_match and label_match.group(1).strip() == m.group(1).strip() and not _EXCLUDE_FROM_SEMANTICS.search(window):
+        if label_match and label_match.group(1).strip() == m.group(2).strip() and not _EXCLUDE_FROM_SEMANTICS.search(window):
             found[_key(found, rel)] = (
                 f"tooltip duplicates the semantics label (line {_line_of(clean, m.start())}) " f"with no excludeFromSemantics - the name is announced twice"
             )
@@ -488,7 +533,8 @@ def scan_tappable_semantics(files: Iterable[str], read: Reader, *, target_wrappe
 
     *target_wrappers* names project widgets (or ``Widget name(...)`` helpers) that guarantee a compact WCAG 2.5.8 AA
     target. Each counts as wrapping a tappable only if its definition in *files* sets both ``minWidth`` and
-    ``minHeight`` to at least 24; a name whose definition does not, or is missing, is itself a finding.
+    ``minHeight`` to at least 24; a name whose definition does not, or is missing, is itself a finding. So is one that
+    centres its child inside that minimum without taking the press itself: the room is there, a press in it is lost.
 
     A tappable whose child is text alone, inline in a sentence, may instead carry ``// tap-target: inline-text -
     <reason>`` on the comment lines directly above it (WCAG 2.5.8's inline exemption). A marker with no reason, or on
@@ -499,6 +545,7 @@ def scan_tappable_semantics(files: Iterable[str], read: Reader, *, target_wrappe
     sources = {rel: read(rel) for rel in files}
     cleaned = {rel: _strip_comments(src) for rel, src in sources.items()}
     wrappers = {"MinTapTargetBox"} | _verified_target_wrappers(cleaned, target_wrappers, found)
+    silent = _silent_tooltips(cleaned)
     for rel in files:
         source = sources[rel]
         clean = cleaned[rel]
@@ -506,7 +553,7 @@ def scan_tappable_semantics(files: Iterable[str], read: Reader, *, target_wrappe
         _check_spinner_labels(found, rel, clean, masked)
         _check_tappables(found, rel, source, clean, masked, wrappers)
         _check_build_helper_context(found, rel, clean)
-        _check_tooltip_duplicates(found, rel, clean)
+        _check_tooltip_duplicates(found, rel, clean, silent)
     return _rekey(found)
 
 
