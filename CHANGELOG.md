@@ -101,6 +101,7 @@ v1.23.27 was tagged but never published (its Release run failed on lint and type
 - **Behaviour change**: the code audit leaves out files that git ignores. A scratch file made the run red on one machine only, or hid a finding that CI then reported. What to do: refresh the baseline if it holds findings of such files.
 - Two `# audit-exempt: <check> -- <reason>` markers on one line both count. Only the first one did, so a line that two checks of the code audit report could not be exempted. Nothing to do.
 - **Behaviour change**: `tracked_env_packages` reports only files that git tracks; it took a virtual environment in `env/` for a package. It knows every folder now that the code audit skips by default, `node_modules`, `htmlcov`, `.idea` and `.vscode` among them. What to do: rename or move the tracked package that it names.
+- `python -m py_ci_shared.code_audit` names a check that crashed and exits with 1. It printed what the other checks had found and exited with 0. Nothing to do.
 - **Behaviour change**: `todo_hygiene` of the code audit and the helpers `scan_todo_markers` and `consumer_corpus` read a repository that lies below a folder called `test` or `tests`, and a folder of that name that they are given. They read nothing there and did not say so. What to do: add a name or a date to the comments that `todo_hygiene` reports now.
 
 ## 1.23.27
