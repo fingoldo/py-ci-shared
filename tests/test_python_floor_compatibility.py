@@ -15,6 +15,9 @@ from __future__ import annotations
 
 import ast
 import functools
+import sys
+import textwrap
+import warnings
 from pathlib import Path
 
 import pytest
@@ -116,4 +119,64 @@ def test_no_file_imports_tomllib_without_a_version_guard(path: Path):
     assert not offenders, (
         f"{path.relative_to(REPO).as_posix()} imports tomllib at line(s) {offenders} with no version guard, which fails on "
         f"3.9/3.10; use ``from py_ci_shared._toml_compat import tomllib``"
+    )
+
+
+def _parses(source: str, floor: "tuple[int, int] | None" = None) -> bool:
+    try:
+        ast.parse(source, feature_version=floor)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+    return True
+
+
+def samples_newer_than(floor: "tuple[int, int]", tree: ast.Module) -> list[int]:
+    """Lines of the strings in *tree* that hold Python code which this interpreter parses and *floor* does not.
+
+    A gate parses its sample with the interpreter that runs the test, so ``match`` (3.10) or ``except*`` (3.11) in a sample breaks the 3.9 leg of CI and
+    nothing on a developer's machine. A function that has a ``skipif`` or names ``sys.version_info`` is trusted to keep the sample away from the old
+    interpreter. Not seen: a sample put together from pieces, and what ``feature_version`` lets through (a quote of the same kind inside an f-string).
+    """
+    lines: list[int] = []
+
+    def visit(node: ast.AST) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names = {n.id if isinstance(n, ast.Name) else n.attr for n in ast.walk(node) if isinstance(n, (ast.Name, ast.Attribute))}
+            if names & {"skipif", "version_info"}:
+                return
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            sample = textwrap.dedent(node.value)
+            if not _parses(sample, floor) and _parses(sample):
+                lines.append(node.lineno)
+        for child in ast.iter_child_nodes(node):
+            visit(child)
+
+    visit(tree)
+    return lines
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="this interpreter cannot parse the samples itself")
+@pytest.mark.parametrize("sample", ["match x:\n    case 1:\n        pass\n", "try:\n    f()\nexcept* OSError:\n    pass\n"])
+def test_the_sample_check_sees_new_syntax_and_accepts_a_guard(sample):
+    assert samples_newer_than((3, 9), ast.parse(_src("def test_x(run):", f"    run({sample!r})"))) == [2]
+    assert samples_newer_than((3, 9), ast.parse(f"SAMPLE = {textwrap.indent(sample, '    ')!r}")) == [1]
+    assert samples_newer_than((3, 9), ast.parse(_src("@pytest.mark.skipif(OLD, reason='')", "def test_x(run):", f"    run({sample!r})"))) == []
+    assert samples_newer_than((3, 9), ast.parse(_src("def test_x(run):", "    if sys.version_info >= (3, 11):", f"        run({sample!r})"))) == []
+
+
+def test_the_sample_check_leaves_prose_and_old_syntax_alone():
+    assert samples_newer_than((3, 9), ast.parse(_src("TEXT = 'match the case: and nothing else'", "CODE = 'x = 1'"))) == []
+
+
+def test_every_code_sample_in_the_tests_parses_at_the_floor():
+    """``match`` and ``except*`` in the samples of this suite turned the 3.9 leg red in four commits."""
+    floor = _python_floor()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SyntaxWarning)  # a sample may hold an invalid escape on purpose
+        found = {path: samples_newer_than(floor, _tree(path)) for path in sorted((REPO / "tests").rglob("*.py"))}
+    assert len(found) > 600, "the search for test files lost its subject"
+    offenders = [f"{path.relative_to(REPO).as_posix()}:{line}" for path, lines in found.items() for line in lines]
+    assert not offenders, (
+        f"Python {floor[0]}.{floor[1]} cannot parse the code in these strings: {offenders}. Use older syntax, or put the test behind "
+        "`@pytest.mark.skipif(sys.version_info < ...)`."
     )
