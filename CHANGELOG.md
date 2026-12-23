@@ -35,6 +35,7 @@ v1.23.27 was tagged but never published (its Release run failed on lint and type
 - **Behaviour change**: `cuda_device_idioms` reports a literal device passed by name (`Device(device=0)`), a sort along a positional axis 0 and the exponent `2.0`. What to do: as for the plain form; an integer array keeps `power`, marked `# power-ok: integer dtype`.
 - **Behaviour change**: `hardcoded_seed_in_library` reports a function that replaces its own seed parameter by a number (`random_state = 42` as a statement of its own). What to do: use the caller's seed, or keep the default with `if random_state is None:`.
 - **Behaviour change**: `global_write_via_reexport_alias` also reads imports inside functions and unpacked writes. What to do: write through the module that owns the name.
+- **Behaviour change**: `secret_assertion_operands` knows a resolver or `os.environ` under another import name, and quotes an operand without the text of its literals; a credential written in a test went into the log. What to do: compare a property of the value (`bool(dsn)`, its length), as the message says.
 
 ## 1.23.27
 
