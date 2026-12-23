@@ -108,7 +108,8 @@ To hack on this repo itself, install a local clone in editable mode instead, so 
 ```bash
 git clone https://github.com/fingoldo/py-ci-shared.git
 cd py-ci-shared
-pip install -e ".[dev]"
+python -m pip install -e ".[dev]"
+python -m pip install -e packages/host_gate_lock    # the pre-push hooks start it
 ```
 
 Quote the argument: unquoted `[dev]` is glob syntax in most shells (and `pip install -e .[dev]` fails outright in zsh). On Windows, call the interpreter explicitly (`python.exe -m pip install -e ".[dev]"`) so the install lands in the environment you expect. The console scripts (`py-ci-shared`, `safe-precommit`, `py-ci-install-safe-hook`, `py-ci-setup-env`) are on `PATH` right after this, and `python -m py_ci_shared.setup_env` will point `PY_CI_SHARED_DIR` at the clone.

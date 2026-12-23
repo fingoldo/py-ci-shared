@@ -46,6 +46,8 @@ dev = [
     # it CI's test job had none and every one of them failed. Exact, equal to tool_versions.RUFF_VERSION
     # (tests/test_pinned_tool_versions.py holds the two together).
     "ruff==0.16.10",
+    # The pre-push hooks run `python -m mypy`. Exact, equal to tool_versions.MYPY_VERSION; that version needs Python 3.10.
+    "mypy==2.1.0; python_version >= '3.10'",
     # config_call_site_parity.py's tests build a real pydantic.BaseModel schema fixture (the
     # module itself is duck-typed, no pydantic import at runtime -- only the tests need a
     # concrete model class to exercise it against).
