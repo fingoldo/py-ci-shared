@@ -324,6 +324,32 @@ min_files = 100
 files = ["src/**/*.py"]
 baseline_path = "tests/baselines/fail_open_handlers.json"
 
+[tool.py_ci_shared.gates.env_flag_parsing]
+files = ["src/**/*.py", ".github/scripts/*.py", "scripts/*.py", "packages/**/*.py"]
+repo_root = "."
+prefixes = ["PY_CI", "AUTOPSIA"]
+
+[tool.py_ci_shared.gates.env_flag_parsing.allowed]
+PY_CI_SHARED_CLI = "written by our own command line for its own process, never by a user"
+PY_CI_SHARED_STALE_SWEEP_OUT = "the name of a file"
+AUTOPSIA_GATE_LOCK_TICKET = "the name of the ticket that is held: any text means that there is one"
+
+[tool.py_ci_shared.gates.env_numbers]
+module = "env_flag_parsing"
+entry = "assert_env_numbers_answer_a_typo"
+files = ["src/**/*.py", ".github/scripts/*.py", "scripts/*.py", "packages/**/*.py"]
+repo_root = "."
+prefixes = ["PY_CI", "AUTOPSIA"]
+
+[tool.py_ci_shared.gates.readme_env_var_parity]
+files = ["src/**/*.py", "packages/**/*.py"]
+readme_path = "README.md"
+reader_funcs = ["env_flag", "env_number"]
+# Variables of the shell, of git, of GitHub's runners and of pre-commit: their own documents describe them.
+third_party_vars = [
+    "CI", "GITHUB_ACTIONS", "GITHUB_STEP_SUMMARY", "GITHUB_TOKEN", "GIT_CONFIG_COUNT", "PATH", "PYTHONPATH", "ProgramFiles", "ProgramFiles(x86)", "SKIP",
+]
+
 [tool.py_ci_shared.gates.lock_held_across_io]
 files = ["src/**/*.py", "tests/**/*.py"]
 

@@ -267,7 +267,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`entry_points_read_argv`](src/py_ci_shared/entry_points_read_argv.py) | gate | 1.23.27 | `assert_entry_points_read_argv` | A command that takes an ``argv`` parameter and is started without one reads ``sys.argv``, so its options work in a shell too |
 | [`entry_points_resolvable`](src/py_ci_shared/entry_points_resolvable.py) | gate | 1.3.1 | `assert_all_entry_points_resolvable` | Every ``[project.scripts]``/``[project.entry-points.*]`` entry in pyproject.toml actually resolves (module imports, attribute exists) |
 | [`env_example_round_trip`](src/py_ci_shared/env_example_round_trip.py) | gate | 1.17.0 | `assert_env_example_loads` | Every value a `.env.example` documents can actually be loaded by the settings class |
-| [`env_flag_parsing`](src/py_ci_shared/env_flag_parsing.py) | gate | 1.17.0 | `assert_env_flags_use_one_parser` | Boolean environment flags read by hand, each with its own idea of what "on" means |
+| [`env_flag_parsing`](src/py_ci_shared/env_flag_parsing.py) | gate | 1.17.0 | `assert_env_flags_use_one_parser` (+1) | Switches and numbers from the environment, each read by hand with its own idea of what a typo means |
 | [`env_write_restore`](src/py_ci_shared/env_write_restore.py) | gate | 1.22.3 | `assert_env_write_restore` | A test restores every os.environ write it makes |
 | [`epsilon_padded_denominators`](src/py_ci_shared/epsilon_padded_denominators.py) | gate | 1.4.0 | `assert_no_epsilon_padded_power_denominators` | An additive epsilon must not guard a denominator whose magnitude falls off geometrically |
 | [`estimator_invariants`](src/py_ci_shared/estimator_invariants.py) | gate | 1.23.8 | `assert_column_order_invariant` (+2) | Column-order, n_jobs and frame-type invariance assertions for estimators |
@@ -1246,7 +1246,7 @@ def test_no_unread_constructor_parameters():
 
 `allowlist` maps a parameter name to the reason it is accepted unread; stale and empty-reason entries fail.
 
-## Boolean env flags parsed by hand (`env_flag_parsing`)
+## Env flags and numbers parsed by hand (`env_flag_parsing`)
 
 `not os.environ.get(NAME)` turns the flag on for `NAME=0`; `lower() in {"1","true","yes"}` ignores `on`; `== "1"` ignores everything else. One package carried all three, so an operator who wrote `FLAG=0` got the opposite of what they asked for from one switch and the right answer from the next. `find_hand_parsed_env_flags(files, repo_root, prefixes)` reports every read of a prefixed variable used as a boolean - a truth test, `not`, a comparison with a string literal, or membership in a literal collection - so they can move to one shared `env_flag(name, default)`. Value reads (numbers, paths, backend names) never appear in those contexts and are not reported.
 
@@ -1258,6 +1258,8 @@ def test_env_flags_go_through_env_flag():
 ```
 
 `allowed` maps a variable to the reason it is read directly (a presence test for a numeric override, say); stale and empty-reason entries fail.
+
+Numbers have a check of their own, `assert_env_numbers_answer_a_typo` with the same arguments (`find_env_numbers_without_answer` lists them). `int(os.environ["PORT"])` ends in a `ValueError` that names no variable; `except ValueError: return 4` and `int(raw) if raw.isdigit() else 4` take the default without a word, so a worker limit written as `one` limits nothing. An exception, a log line above debug or a printed line in that branch is an answer.
 
 ## getattr fallbacks that contradict the config (`config_getattr_default_parity`)
 

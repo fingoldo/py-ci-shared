@@ -29,6 +29,7 @@ from typing import Any, Optional
 from .. import __version__ as package_version
 from .cache_files import read_cache_json, user_cache_dir, write_cache_json
 from .corpus import git_listing
+from .env_values import env_flag
 from .errors import CoreError
 from .git import GitError, run_git
 from .inputs import CLOCK, environment_identity, git_repository, utc_now
@@ -44,7 +45,7 @@ _SKIP_DIRS = frozenset(
 
 
 def enabled() -> bool:
-    return os.environ.get(NO_CACHE_ENV, "").strip() not in ("1", "true", "yes")
+    return not env_flag(NO_CACHE_ENV)
 
 
 _TREE_DIGESTS: dict[str, str] = {}

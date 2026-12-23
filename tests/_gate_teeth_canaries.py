@@ -58,6 +58,21 @@ def _fatal(marker: str) -> bool:
     return marker.startswith("fatal_failed")
 
 
+def _env_canary(d: Path) -> None:
+    """Both entries of env_flag_parsing over the same files; the message holds what either of them reports."""
+    gate = _gate("env_flag_parsing")
+
+    def told_by(entry: Callable) -> str:
+        try:
+            entry(_py(d), d, ("SEED_",), {})
+        except AssertionError as exc:
+            return str(exc)
+        return ""
+
+    told = "\n".join(filter(None, map(told_by, (gate.assert_env_flags_use_one_parser, gate.assert_env_numbers_answer_a_typo))))
+    assert not told, told
+
+
 def _committed_line_endings_canary(d: Path) -> None:
     """The gate reads git index blobs: commit the corpus first, with ``{CR}`` in a fixture written as a bare CR (a real
     one in a committed fixture would trip this repository's own line-ending checks)."""
@@ -159,11 +174,7 @@ CANARIES: dict[str, Canary] = {
             token="221",
             tokens=("literal-set", "named-constant"),
         ),
-        Canary(
-            "env_flag_parsing",
-            lambda d: _gate("env_flag_parsing").assert_env_flags_use_one_parser(_py(d), d, ("SEED_",), {}),
-            token="SEED_FLAG",
-        ),
+        Canary("env_flag_parsing", _env_canary, token="SEED_FLAG", tokens=("SEED_FLAG (bool", "SEED_PORT", "SEED_LIMIT", "SEED_SHARE")),
         Canary("epsilon_padded_denominators", lambda d: _gate("epsilon_padded_denominators").assert_no_epsilon_padded_power_denominators([d])),
         Canary("standard_stream_restore", lambda d: _gate("standard_stream_restore").assert_standard_streams_restored_only_if_still_ours([d])),
         Canary(

@@ -22,13 +22,14 @@ import sys
 from collections.abc import Iterable
 from typing import Any, Optional
 
+from .env_values import env_flag
+
 logger = logging.getLogger(__name__)
 
 ENV_VAR = "PY_CI_SHARED_REFRESH"
 GENERIC_OPTION = "--py-ci-refresh"
 GROW_ENV_VAR = "PY_CI_SHARED_REFRESH_ALLOW_GROW"
 GROW_OPTION = "--py-ci-refresh-grow"
-_TRUTHY = frozenset({"1", "true", "yes", "on"})
 
 
 def _aliases(flag: str) -> set[str]:
@@ -100,7 +101,7 @@ def grow_requested(request_or_config: Optional[Any] = None) -> bool:
     ``PY_CI_SHARED_REFRESH_ALLOW_GROW`` set to 1/true/yes/on. Without it a refresh only removes what no longer fires."""
     if request_or_config is not None and _getoption(_config_of(request_or_config), GROW_OPTION):
         return True
-    if os.environ.get(GROW_ENV_VAR, "").strip().lower() in _TRUTHY:
+    if env_flag(GROW_ENV_VAR):
         return True
     return GROW_OPTION in sys.argv[1:]
 

@@ -778,9 +778,9 @@ summary = "Every value a `.env.example` documents can actually be loaded by the 
 [[gate]]
 name = "env_flag_parsing"
 kind = "gate"
-entries = ["assert_env_flags_use_one_parser"]
+entries = ["assert_env_flags_use_one_parser", "assert_env_numbers_answer_a_typo"]
 since = "1.17.0"
-summary = "Boolean environment flags read by hand, each with its own idea of what \"on\" means"
+summary = "Switches and numbers from the environment, each read by hand with its own idea of what a typo means"
 
 [[gate]]
 name = "env_write_restore"

@@ -3,3 +3,16 @@ import os
 SEED_ON = bool(os.environ.get("SEED_FLAG"))
 if os.environ.get("SEED_FLAG"):
     pass
+SEED_PORT = int(os.environ["SEED_PORT"])
+
+
+def seed_limit():
+    raw = os.environ.get("SEED_LIMIT", "")
+    return int(raw) if raw.isdigit() else 4
+
+
+def seed_share():
+    try:
+        return float(os.environ.get("SEED_SHARE", "0.5"))
+    except ValueError:
+        return 0.5

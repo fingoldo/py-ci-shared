@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import functools
 import logging
-import os
 from typing import Optional
+
+from .env_values import env_number
 
 logger = logging.getLogger(__name__)
 
@@ -45,30 +46,10 @@ def available_memory_bytes() -> Optional[int]:
     return int(psutil.virtual_memory().available)
 
 
-def process_rss_bytes() -> Optional[int]:
-    """Resident size of this process, or ``None`` when ``psutil`` is not installed."""
-    try:
-        import psutil
-    except ImportError:
-        return None
-    return int(psutil.Process(os.getpid()).memory_info().rss)
-
-
-@functools.lru_cache(maxsize=8)
-def _megabytes(raw: str) -> Optional[int]:
-    """The number in ``PY_CI_SHARED_PARSE_CACHE_MB``, or ``None`` for a value that is not one. Cached, so the warning comes once: the budget is asked for every file parsed."""
-    try:
-        return int(raw)
-    except ValueError:
-        logger.warning("PY_CI_SHARED_PARSE_CACHE_MB=%r is not a whole number of megabytes; the default budget is used", raw)
-        return None
-
-
 def parse_cache_budget_bytes() -> Optional[int]:
     """Bytes the parse cache and the tables derived from it may hold before the cache is dropped: ``PY_CI_SHARED_PARSE_CACHE_MB`` when set (``0`` or negative: no limit),
     else half of the physical memory capped at 8 GiB, or ``None`` (no limit) when the host memory is unknown. A value that is not a number is reported and ignored."""
-    raw = os.environ.get("PY_CI_SHARED_PARSE_CACHE_MB", "").strip()
-    mb = _megabytes(raw) if raw else None
+    mb = env_number("PY_CI_SHARED_PARSE_CACHE_MB", int, unit="a whole number of megabytes", instead="the default budget is used")
     if mb is not None:
         return mb * 2**20 if mb > 0 else None
     total = total_memory_bytes()

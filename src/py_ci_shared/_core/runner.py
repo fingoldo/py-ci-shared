@@ -15,6 +15,7 @@ from typing import Any, Callable, Optional
 
 from . import gate_cache
 from .config import ConfigError, GateRun, RepoConfig, resolve_kwargs
+from .env_values import env_flag
 from .inputs import collect_inputs
 from .outcome import REFRESHED, collect_notes, entry_delta, kind_of, running_gate, track_writes
 from .refresh import ENV_VAR, GROW_ENV_VAR
@@ -115,7 +116,7 @@ def _check_required(func: Callable[..., Any], run: GateRun, kwargs: dict) -> Non
 def _crash_message(exc: BaseException) -> str:
     """``Type: message`` plus the innermost frame ``file:line``; the whole traceback with ``PY_CI_SHARED_TRACEBACK=1`` (49-F3)."""
     text = f"{type(exc).__name__}: {exc}"
-    if os.environ.get(TRACEBACK_ENV_VAR) == "1":
+    if env_flag(TRACEBACK_ENV_VAR):
         return text + "\n" + "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
     frames = traceback.extract_tb(exc.__traceback__)
     if frames:

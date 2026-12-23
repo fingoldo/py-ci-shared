@@ -30,6 +30,7 @@ import unicodedata
 from pathlib import Path
 from typing import Optional, Union
 
+from .env_values import env_number
 from .errors import SourceParseError, SourceReadError
 from .node_index import nodes_of
 
@@ -83,8 +84,9 @@ _BYTES_MAX_FILE = 4_000_000
 _BYTES_MAX_TOTAL = 400_000_000
 
 # A file larger than this is refused by the scanning readers (read_source, read_text_if_not_binary, parse_source) instead of being read whole: a 260 MiB
-# file took 780 MiB peak to parse (audit 51-T2). Override with PY_CI_SHARED_MAX_SCANNED_BYTES for a legitimately huge generated module.
-MAX_SCANNED_BYTES = int(os.environ.get("PY_CI_SHARED_MAX_SCANNED_BYTES") or 16 * 1024 * 1024)
+# file took 780 MiB peak to parse (audit 51-T2). Override with PY_CI_SHARED_MAX_SCANNED_BYTES for a legitimately huge generated module: read when a file
+# is, not at import, where a typo in it stopped every pytest run on the machine that loads the plugin.
+MAX_SCANNED_BYTES = 16 * 1024 * 1024
 
 
 @functools.lru_cache(maxsize=8192)  # above the 512-file LRU that thrashed on corpora of 2,000+ files (48-T5); each entry is one file's comments
@@ -282,8 +284,9 @@ def _read_scanned(p: Path) -> bytes:
         size = os.stat(p).st_size
     except OSError as exc:
         raise SourceReadError(p, f"cannot read: {exc.strerror or exc}") from exc
-    if size > MAX_SCANNED_BYTES:
-        raise SourceReadError(p, f"larger than {MAX_SCANNED_BYTES} bytes, not scanned")
+    limit = env_number("PY_CI_SHARED_MAX_SCANNED_BYTES", int, least=1, unit="a whole number of bytes") or MAX_SCANNED_BYTES
+    if size > limit:
+        raise SourceReadError(p, f"larger than {limit} bytes, not scanned (PY_CI_SHARED_MAX_SCANNED_BYTES sets the limit)")
     try:
         return read_bytes_cached(p)
     except OSError as exc:

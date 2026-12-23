@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from py_ci_shared._core import clear_parse_cache, memory, parse_file, source
+from py_ci_shared._core import clear_parse_cache, env_values, memory, parse_file, source
 from py_ci_shared._core.source import parse_cache_size
 from py_ci_shared._core.node_index import nodes_of
 from py_ci_shared.code_audit import registry
@@ -175,7 +175,7 @@ def test_a_malformed_budget_means_the_default_and_is_said_once(monkeypatch, capl
     """``PY_CI_SHARED_PARSE_CACHE_MB=2GB`` used to switch the limit off without a word."""
     monkeypatch.setattr(memory, "total_memory_bytes", lambda: 8 * 2**30)
     monkeypatch.setenv("PY_CI_SHARED_PARSE_CACHE_MB", "2GB")
-    memory._megabytes.cache_clear()
+    env_values._say_once.cache_clear()
     with caplog.at_level("WARNING"):
         assert [memory.parse_cache_budget_bytes() for _ in range(3)] == [4 * 2**30] * 3
     assert [r.getMessage() for r in caplog.records if "PY_CI_SHARED_PARSE_CACHE_MB" in r.getMessage()] == [

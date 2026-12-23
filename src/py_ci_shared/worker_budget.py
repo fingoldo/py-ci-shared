@@ -11,6 +11,7 @@ checkout without ``psutil`` still gets a sensible value and never fewer than one
 
 from __future__ import annotations
 from ._core.console import write_text
+from ._core.env_values import env_number
 
 import argparse
 import logging
@@ -91,9 +92,9 @@ def available_workers(share: float = 0.5, sample_seconds: float = 0.5, ram_per_w
     figure: a suite that loads little needs less than the default), never below one.
     Samples the CPU for ``sample_seconds``, so call it once per run, not once per test.
     """
-    override = os.environ.get(ENV_OVERRIDE, "").strip()
-    if override.isdigit() and int(override) >= 1:
-        return int(override)
+    override = env_number(ENV_OVERRIDE, int, least=1, instead="the count is measured")
+    if override is not None:
+        return override
     by_cpu = worker_count_from(_physical_cores(), _busy_percent(sample_seconds), share)
     return worker_count_by_memory(by_cpu, _free_memory_bytes(), ram_per_worker_bytes)
 
