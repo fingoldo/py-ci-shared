@@ -209,7 +209,10 @@ def test_53_t9_an_empty_python_marker_does_not_suppress(tmp_path):
     assert _find(_corpus(tmp_path / "b", {"m.py": reasoned})) == []
 
 
-@pytest.mark.parametrize("signature", ["const double2* __restrict__ x, int n", "const double4* x", "const double x[], int n", "double* const x"])
+_OTHER_FORMS = ["const double2* __restrict__ x, int n", "const double4* x", "const double x[], int n", "double* const x", "double const* x", "double const x[]"]
+
+
+@pytest.mark.parametrize("signature", _OTHER_FORMS)
 def test_53_t10_vector_and_array_double_parameters_are_reported(tmp_path, signature):
     assert [f.rule for f in _found(tmp_path, signature)] == [RULE_DOUBLE]
 

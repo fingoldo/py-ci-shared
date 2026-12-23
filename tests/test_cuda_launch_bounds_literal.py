@@ -17,7 +17,17 @@ def _find(root, **kw):
     return find_cuda_launch_bounds_literal(root, use_git=False, **kw)
 
 
-@pytest.mark.parametrize("line", ["__global__ void __launch_bounds__(256, 8) k()", "__global__ void __launch_bounds__(MLF_T, 4) k()", "__launch_bounds__(512,3)"])
+@pytest.mark.parametrize(
+    "line",
+    [
+        "__global__ void __launch_bounds__(256, 8) k()",
+        "__global__ void __launch_bounds__(MLF_T, 4) k()",
+        "__launch_bounds__(512,3)",
+        "__launch_bounds__ (512, 3)",
+        "__launch_bounds__(512, 3u)",
+        "__launch_bounds__(512, 3, 2)",
+    ],
+)
 def test_literal_min_blocks_that_does_not_fit_is_reported(tmp_path, line):
     found = _find(_src(tmp_path, line))
     assert [f.rule for f in found] == [RULE] and found[0].line == 2

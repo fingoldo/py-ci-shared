@@ -57,12 +57,15 @@ _ALIAS = r"(?:typedef\s+{ctype}\s+(\w+)\s*;|#\s*define\s+(\w+)\s+{ctype}\s*(?:\n
 
 
 def _pointer_pattern(code: str, ctype: str) -> "re.Pattern[str]":
-    """A parameter that is ``ctype*`` / ``ctypeN*`` / ``ctype name[]``, spelled with *ctype* itself or with a ``typedef`` / ``#define`` / ``using`` alias of it declared in *code* (53-T10)."""
+    """A parameter that is ``ctype*`` / ``ctype const*`` / ``ctypeN*`` / ``ctype name[]``.
+
+    It is spelled with *ctype* itself or with a ``typedef`` / ``#define`` / ``using`` alias of it declared in *code* (53-T10).
+    """
     spellings = [ctype + "[234]?"]
     for found in re.finditer(_ALIAS.format(ctype=ctype), code):
         spellings.extend(re.escape(name) for name in found.groups() if name)
     word = "(?:" + "|".join(spellings) + ")"
-    return re.compile(rf"\b{word}\s*\*|\b{word}\s+(?:const\s+)?\w+\s*\[\s*\]")
+    return re.compile(rf"\b{word}(?:\s+const)?\s*\*|\b{word}\s+(?:const\s+)?\w+\s*\[\s*\]")
 
 
 def _param_names(params: str, pattern: "re.Pattern[str]") -> list[str]:
