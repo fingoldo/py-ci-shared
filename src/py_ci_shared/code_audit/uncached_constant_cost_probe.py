@@ -5,7 +5,9 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from .._core import ImportAliases
 from ._base import walk_tree, Finding, is_cached, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _own_nodes, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import is_test_file
 
 __all__ = ["scan_uncached_constant_cost_probe"]
 
@@ -92,22 +94,6 @@ def _takes_only_config_parameters(func: ast.FunctionDef | ast.AsyncFunctionDef) 
     return n_defaults >= n_defaultable
 
 
-def _probe_imports(tree: ast.Module) -> dict[str, str]:
-    """Local name -> its probe module, for `from subprocess import run` style imports.
-
-    A single-segment call name is only a probe when the file actually imported it from the probe's
-    module; without this a locally defined `def run()` was reported as "spawns a process" in a file
-    with no imports at all.
-    """
-    probe_modules = {probe.split(".")[0] for probe, _cost in _PROBES}
-    bound: dict[str, str] = {}
-    for node in walk_tree(tree):
-        if isinstance(node, ast.ImportFrom) and node.module and node.module.split(".")[0] in probe_modules and node.level == 0:
-            for alias in node.names:
-                bound[alias.asname or alias.name] = f"{node.module}.{alias.name}"
-    return bound
-
-
 def _matching_probe(dotted: str) -> "tuple[str, str] | None":
     """Match a dotted call name against ``_PROBES`` on its trailing segments.
 
@@ -124,14 +110,12 @@ def _matching_probe(dotted: str) -> "tuple[str, str] | None":
     return None
 
 
-def _probe_call(node: ast.Call, probe_imports: dict[str, str]) -> tuple[str, str] | None:
+def _probe_call(node: ast.Call, aliases: ImportAliases) -> tuple[str, str] | None:
     """``(dotted name to report, cost)`` when this call is a constant-cost probe, else None."""
-    dotted = _dotted_name_or_partial(node.func)
+    dotted = aliases.qualified_name(node) or _dotted_name_or_partial(node.func)
     if not dotted:
         return None
     match = _matching_probe(dotted)
-    if match is None and isinstance(node.func, ast.Name) and node.func.id in probe_imports:
-        match = _matching_probe(probe_imports[node.func.id])
     if match is None and isinstance(node.func, ast.Attribute) and node.func.attr == "mkdir":
         # `p.mkdir(...)` / `Path(x).mkdir(...)` -- the spelling that is actually written.
         # `_dotted_name_or_partial` renders the receiver as "" for anything but a Name chain, so the
@@ -166,7 +150,8 @@ def scan_uncached_constant_cost_probe(
     1. the function takes no parameters, or only defaulted ones (so its answer cannot vary with a
        required input);
     2. its body calls one of the probe families above;
-    3. it carries no caching decorator and writes no module-level memo.
+    3. it carries no caching decorator and writes no module-level memo;
+    4. it is no test: pytest runs a test function once, so there is no second call that could be spared.
 
     Severity: P2, warn-only, and opt-in rather than part of the default sweep. A probe that MUST be
     fresh - a liveness check, a config reload - is indistinguishable from one that must not, and
@@ -182,18 +167,19 @@ def scan_uncached_constant_cost_probe(
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
 
-        probe_imports = _probe_imports(tree)
+        aliases = ImportAliases.from_tree(tree)
+        in_tests = is_test_file(rel)
 
         for func in walk_tree(tree):
-            if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)) or (in_tests and func.name.startswith("test")):
                 continue
-            if is_cached(func) or _has_module_level_memo(func) or not _takes_only_config_parameters(func):
+            if is_cached(func, aliases) or _has_module_level_memo(func) or not _takes_only_config_parameters(func):
                 continue
 
             for node in _own_nodes(func):
                 if not isinstance(node, ast.Call):
                     continue
-                hit = _probe_call(node, probe_imports)
+                hit = _probe_call(node, aliases)
                 if hit is None:
                     continue
                 dotted, cost = hit

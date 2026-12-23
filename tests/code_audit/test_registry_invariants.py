@@ -257,19 +257,34 @@ def test_iter_py_files_does_not_open_the_hypothesis_cache(tmp_path: Path, monkey
     assert not [o for o in opened if ".hypothesis" in o]
 
 
-def test_module_sql_constants_sees_class_body_constants():
-    """F215 regression: only tree.body was scanned, so a repository keeping its SQL in a
-    ``class Queries:`` got no findings from any constant-resolving scanner."""
+@pytest.mark.parametrize(
+    ("argument", "expected"),
+    [
+        ("Queries.SELECT_ALL", "SELECT * FROM t"),  # F215: only tree.body was scanned, so a repository keeping its SQL in a class got no findings
+        ("Queries.TWICE", "?"),
+        ("Other.SELECT_ALL", "?"),
+        ("text(Queries.SELECT_ALL + ' WHERE a = :a').bindparams(a=1)", "SELECT * FROM t WHERE a = :a"),
+        ("sql.SQL('SELECT * FROM {}').format(table)", "SELECT * FROM {}"),
+        ("'SELECT * FROM %s' % table", "SELECT * FROM %s"),
+        ("f'SELECT * FROM {table} WHERE a = {LIMIT}'", "SELECT * FROM ? WHERE a = 5"),
+        ("dedent(LONG).strip()", "\n    SELECT 1\n"),
+        ("', '.join(columns)", "?"),
+        ("LOOP", "?x"),
+        ("build()", "?"),
+    ],
+)
+def test_the_sql_of_an_expression(argument, expected):
     import ast
 
-    from py_ci_shared.code_audit._base import _module_sql_constants, _sql_text
+    from py_ci_shared._core.sql_text import executed_sql
 
-    tree = ast.parse('class Queries:\n    SELECT_ALL = "SELECT * FROM t"\n\nq = Queries.SELECT_ALL\n')
-    constants = _module_sql_constants(tree)
-    assert constants["Queries.SELECT_ALL"] == "SELECT * FROM t"
-    assert constants["SELECT_ALL"] == "SELECT * FROM t"
-    attribute = tree.body[-1].value
-    assert _sql_text(attribute, constants) == "SELECT * FROM t"
+    source = (
+        "class Queries:\n    SELECT_ALL = 'SELECT * FROM t'\n    TWICE = 'a'\n    TWICE = 'b'\n\n\nLIMIT = 5\nLONG = \"\"\"\n    SELECT 1\n\"\"\"\n"
+        "LOOP = (LOOP + 'x').strip()\n\n\ndef run(cur, table, columns):\n    cur.execute(ARGUMENT)\n    cur.execute(query=ARGUMENT)\n    cur.execute()\n"
+    )
+    tree = ast.parse(source.replace("ARGUMENT", argument))
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "execute"]
+    assert [executed_sql(call, tree) for call in calls] == [expected, expected, "?"]
 
 
 def test_every_shared_gate_counterpart_is_a_registered_scanner_whose_module_names_its_gate():

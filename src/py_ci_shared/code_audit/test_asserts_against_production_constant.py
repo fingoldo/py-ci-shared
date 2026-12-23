@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+from typing import Optional
 
+from .._core.aliases import ImportAliases
+from .._core.shared_helpers import head_name
 from ._base import walk_tree, Finding, is_test_file, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_test_asserts_against_production_constant"]
@@ -33,24 +36,22 @@ _ASSERT_HELPERS = frozenset({"assertEqual", "assertAlmostEqual", "assertNotEqual
 _UNITTEST_ASSERT_HELPERS = frozenset({"assertEqual", "assertAlmostEqual", "assertNotEqual"})
 
 
-def _imported_from_production(tree: ast.Module) -> set[str]:
-    """Names this test module imports from somewhere other than the standard test toolkit."""
-    imported: set[str] = set()
-    for node in walk_tree(tree):
-        if not isinstance(node, ast.ImportFrom) or node.module is None:
-            continue
-        root = node.module.split(".")[0]
-        if root in {"pytest", "unittest", "typing", "collections", "dataclasses", "pathlib", "os", "sys", "re", "json", "math", "datetime"}:
-            continue
-        for alias in node.names:
-            name = alias.asname or alias.name
-            # Constants only. A function or class imported for use is not an expected value.
-            if name.isupper() or (name.startswith("_") and name.lstrip("_").isupper()):
-                imported.add(name)
-    return imported
+#: Modules of the standard test toolkit: what a test takes from them is no constant of the code under test.
+_TOOLKIT = frozenset({"pytest", "unittest", "typing", "collections", "dataclasses", "pathlib", "os", "sys", "re", "json", "math", "datetime"})
 
 
-def _arithmetic_over(node: ast.expr, constants: set[str]) -> set[str]:
+def _production_constant(node: ast.AST, aliases: ImportAliases) -> Optional[str]:
+    """The imported constant *node* names, as its module spells it: ``BASE_DELAY`` for ``DELAY`` after ``from prod import BASE_DELAY as DELAY`` and for
+    ``prod.BASE_DELAY``; ``None`` for anything else and for the standard test toolkit."""
+    head = head_name(node)
+    if head is None or not aliases.is_imported(head):
+        return None
+    module, _, name = (aliases.qualified_name(node) or "").rpartition(".")
+    # Constants only. A function or class imported for use is not an expected value.
+    return name if module and module.split(".")[0] not in _TOOLKIT and name.isupper() else None
+
+
+def _arithmetic_over(node: ast.expr, aliases: ImportAliases) -> set[str]:
     """The production constants this expression does ARITHMETIC on.
 
     Arithmetic is the whole rule. Any lesser test drowns: reported for every mention of an imported
@@ -72,29 +73,23 @@ def _arithmetic_over(node: ast.expr, constants: set[str]) -> set[str]:
     # `pytest.approx(BASE_DELAY * 2)` wraps the expected value; bailing on it neutralised the whole
     # check for the (very common) approximate spelling, even though `approx` is already listed as an
     # assertion helper. Unwrap to the value it wraps, then apply the ordinary rule.
-    node = _unwrap_approx(node)
+    node = _unwrap_approx(node, aliases)
     if any(isinstance(sub, ast.Call) for sub in walk_nodes(node)):
         return set()
     used: set[str] = set()
     for sub in walk_nodes(node):
         # `assert f() == -BASE_DELAY` re-derives the expectation just as `BASE_DELAY * -1` does.
-        if isinstance(sub, ast.UnaryOp) and isinstance(sub.op, (ast.USub, ast.UAdd)) and isinstance(sub.operand, ast.Name) and sub.operand.id in constants:
-            used.add(sub.operand.id)
-        if not isinstance(sub, ast.BinOp):
-            continue
-        if _is_path_construction(sub):
-            continue
-        for operand in (sub.left, sub.right):
-            for name in walk_nodes(operand):
-                if isinstance(name, ast.Name) and name.id in constants:
-                    used.add(name.id)
+        if isinstance(sub, ast.UnaryOp) and isinstance(sub.op, (ast.USub, ast.UAdd)) and isinstance(sub.operand, (ast.Name, ast.Attribute)):
+            used |= _constants_in(sub.operand, aliases)
+        if isinstance(sub, ast.BinOp) and not _is_path_construction(sub, aliases):
+            used |= _constants_in(sub.left, aliases) | _constants_in(sub.right, aliases)
     return used
 
 
 _PATH_NAME_SUFFIXES = ("DIR", "PATH", "ROOT", "FOLDER")
 
 
-def _is_path_construction(node: ast.BinOp) -> bool:
+def _is_path_construction(node: ast.BinOp, aliases: ImportAliases) -> bool:
     """`CHECKPOINT_DIR / "~01.jsonl"` / `CHECKPOINT_DIR / sub` -- path building, not arithmetic.
 
     Recognising only a bare string Constant operand missed the two shapes the module's own comment
@@ -106,25 +101,18 @@ def _is_path_construction(node: ast.BinOp) -> bool:
         return False
     left = node.left
     if isinstance(left, ast.BinOp):
-        return _is_path_construction(left)
-    if isinstance(left, ast.Name) and left.id.upper().endswith(_PATH_NAME_SUFFIXES):
-        return True
-    return False
+        return _is_path_construction(left, aliases)
+    return (aliases.called(left) or "").upper().endswith(_PATH_NAME_SUFFIXES)
 
 
-def _unwrap_approx(node: ast.expr) -> ast.expr:
+def _unwrap_approx(node: ast.expr, aliases: ImportAliases) -> ast.expr:
     """`pytest.approx(x)` / `approx(x)` -> `x`; anything else unchanged."""
-    if isinstance(node, ast.Call) and node.args:
-        func = node.func
-        name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
-        if name == "approx":
-            return node.args[0]
-    return node
+    return node.args[0] if isinstance(node, ast.Call) and node.args and aliases.called(node) == "approx" else node
 
 
-def _mentions(node: ast.expr, constants: set[str]) -> bool:
-    """Whether this expression mentions any of the production constants at all."""
-    return any(isinstance(sub, ast.Name) and sub.id in constants for sub in walk_nodes(node))
+def _constants_in(node: ast.expr, aliases: ImportAliases) -> set[str]:
+    """The production constants this expression mentions."""
+    return {name for sub in walk_nodes(node) for name in [_production_constant(sub, aliases)] if name}
 
 
 def _asserted_comparisons(tree: ast.Module) -> list[tuple[ast.expr, ast.expr, int]]:
@@ -174,21 +162,19 @@ def scan_test_asserts_against_production_constant(
         tree = _safe_parse(py)
         if tree is None:
             continue
-        constants = _imported_from_production(tree)
-        if not constants:
-            continue
+        aliases = ImportAliases.from_tree(tree)
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
 
         for left, right, line in _asserted_comparisons(tree):
             for side, other in ((left, right), (right, left)):
-                used = _arithmetic_over(side, constants)
+                used = _arithmetic_over(side, aliases)
                 if not used:
                     continue
                 # The other side has to be the thing under test, not a second expression over the
                 # same constants -- comparing two derivations of one constant is a different (and
                 # rarer) mistake, and reporting it here would blur the message.
-                if _mentions(other, constants):
+                if _constants_in(other, aliases):
                     continue
                 # The offending ARGUMENT's own position: a multi-line `self.assertEqual(` reported
                 # the opening-paren line, whose snippet showed nothing of the expression at fault.

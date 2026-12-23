@@ -6,6 +6,7 @@ import ast
 import re
 from pathlib import Path
 
+from .._core.aliases import ImportAliases
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_docstring_numbers_moved_to_config"]
@@ -98,29 +99,25 @@ def _body_numbers(func: ast.AST) -> set[str]:
     return numbers
 
 
-def _reads_configuration(func: ast.AST) -> bool:
+def _callee_names(call: ast.Call, aliases: ImportAliases) -> set[str]:
+    """Every name in a callee: ``cfg`` and ``get`` of ``cfg().get(...)``; ``os``, ``environ`` and ``get`` of ``os.environ.get(...)``."""
+    names: set[str] = set()
+    target: ast.expr = call.func
+    while isinstance(target, (ast.Attribute, ast.Call)):
+        if isinstance(target, ast.Attribute):
+            names.add(target.attr)
+        target = target.func if isinstance(target, ast.Call) else target.value
+    return names | {aliases.called(target) or ""}
+
+
+def _reads_configuration(func: ast.AST, aliases: ImportAliases) -> bool:
     """Does the body fetch a value from configuration or the environment?"""
     for node in walk_nodes(func):
         # `os.environ["PRUNE"]` is the normal spelling for `environ`, which is in _CONFIG_READERS;
         # only matching Call nodes saw the `.get(...)` form and nothing else.
-        if isinstance(node, ast.Subscript):
-            receiver = node.value
-            if isinstance(receiver, ast.Attribute) and receiver.attr in _CONFIG_READERS:
-                return True
-            if isinstance(receiver, ast.Name) and receiver.id in _CONFIG_READERS:
-                return True
-        if not isinstance(node, ast.Call):
-            continue
-        target = node.func
-        names = set()
-        while isinstance(target, ast.Attribute):
-            names.add(target.attr)
-            target = target.value
-        if isinstance(target, ast.Name):
-            names.add(target.id)
-        if isinstance(target, ast.Call) and isinstance(target.func, ast.Name):
-            names.add(target.func.id)  # the `cfg().get(...)` spelling
-        if names & _CONFIG_READERS:
+        if isinstance(node, ast.Subscript) and aliases.called(node.value) in _CONFIG_READERS:
+            return True
+        if isinstance(node, ast.Call) and not _CONFIG_READERS.isdisjoint(_callee_names(node, aliases)):
             return True
     return False
 
@@ -150,6 +147,7 @@ def scan_docstring_numbers_moved_to_config(
             continue
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
+        aliases = ImportAliases.from_tree(tree)
         for node in walk_tree(tree):
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
@@ -161,7 +159,7 @@ def scan_docstring_numbers_moved_to_config(
                 continue
             if _body_numbers(node):
                 continue  # numbers are still visible in the code; prose can be checked by reading
-            if not _reads_configuration(node):
+            if not _reads_configuration(node, aliases):
                 continue
             findings.append(
                 Finding(

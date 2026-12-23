@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import ast
+from .._core.aliases import ImportAliases
 from .._core.ast_try import TRY_NODES
 from .._core.shared_helpers import assigned
 from pathlib import Path
 
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _safe_parse, split_src_lines, walk_nodes
-from .broad_except import _has_log_call, _has_raise, _is_broad_except, _handler_has_documented_rationale
+from .broad_except import _has_log_call, _has_raise, _is_broad_except, _is_log_call, _handler_has_documented_rationale
 
 __all__ = ["DEFAULT_ESCALATION_ATTRS", "scan_log_only_except"]
 
@@ -31,7 +32,8 @@ DEFAULT_ESCALATION_ATTRS: frozenset[str] = frozenset(
 )
 
 
-_ESCALATION_METHOD_NAMES = frozenset({"append", "extend", "warn", "add_error", "add_warning"})
+_ESCALATION_METHOD_NAMES = frozenset({"warn", "add_error", "add_warning"})  # the name alone is the signal, on any object
+_COLLECTING = frozenset({"append", "extend"})
 
 
 def _target_name(node: ast.AST) -> str | None:
@@ -101,7 +103,7 @@ def _file_uses_escalation_convention(tree: ast.Module, escalation_attrs: frozens
     return False
 
 
-def _escalates_to(handler: ast.ExceptHandler, escalation_attrs: frozenset[str]) -> bool:
+def _escalates_to(handler: ast.ExceptHandler, escalation_attrs: frozenset[str], aliases: ImportAliases) -> bool:
     """True if the handler body makes the failure observable to a caller
     through any of the escalation conventions seen in practice:
 
@@ -120,13 +122,13 @@ def _escalates_to(handler: ast.ExceptHandler, escalation_attrs: frozenset[str]) 
       (``return {"error": str(e)}``) -- the Phase0-style bool/dict-return
       escalation contract.
     """
-    return any(_node_escalates(node, escalation_attrs) for node in walk_nodes(handler))
+    return any(_node_escalates(node, escalation_attrs, aliases) for node in walk_nodes(handler))
 
 
-def _node_escalates(node: ast.AST, escalation_attrs: frozenset[str]) -> bool:
+def _node_escalates(node: ast.AST, escalation_attrs: frozenset[str], aliases: ImportAliases) -> bool:
     """True when this single AST node is one of the escalation shapes ``_escalates_to`` recognises."""
     if isinstance(node, ast.Call):
-        return _call_escalates(node, escalation_attrs)
+        return _call_escalates(node, escalation_attrs, aliases)
     if isinstance(node, ast.AugAssign):
         return _looks_like_error_target(node.target)
     if isinstance(node, ast.Return) and node.value is not None:
@@ -134,12 +136,12 @@ def _node_escalates(node: ast.AST, escalation_attrs: frozenset[str]) -> bool:
     return any(_looks_like_error_target(target) for target, _ in assigned(node))
 
 
-def _call_escalates(node: ast.Call, escalation_attrs: frozenset[str]) -> bool:
+def _call_escalates(node: ast.Call, escalation_attrs: frozenset[str], aliases: ImportAliases) -> bool:
     """True when this call appends/extends an escalation collection, or is a warn/add_error/add_warning."""
-    if not (isinstance(node.func, ast.Attribute) and node.func.attr in _ESCALATION_METHOD_NAMES):
-        return False
-    if node.func.attr in ("warn", "add_error", "add_warning"):
+    if _is_log_call(node, _ESCALATION_METHOD_NAMES, aliases):
         return True
+    if not (isinstance(node.func, ast.Attribute) and node.func.attr in _COLLECTING):
+        return False
     base = node.func.value
     if isinstance(base, ast.Attribute) and base.attr in escalation_attrs:
         return True
@@ -157,15 +159,15 @@ def _returns_failure_marker(v: ast.expr) -> bool:
     return isinstance(v, ast.Dict) and any(isinstance(k, ast.Constant) and isinstance(k.value, str) and "error" in k.value.lower() for k in v.keys)
 
 
-def _is_log_only_handler(handler: ast.ExceptHandler, escalation_attrs: frozenset[str], lines: list[str]) -> bool:
+def _is_log_only_handler(handler: ast.ExceptHandler, escalation_attrs: frozenset[str], lines: list[str], aliases: ImportAliases) -> bool:
     """True when a broad handler logs the failure without re-raising, escalating, or carrying a documented rationale."""
     if not _is_broad_except(handler):
         return False
-    if not _has_log_call(handler.body):
+    if not _has_log_call(handler.body, aliases):
         return False  # scan_broad_except_swallows already covers the no-log case
     if _has_raise(handler.body):
         return False
-    if _escalates_to(handler, escalation_attrs):
+    if _escalates_to(handler, escalation_attrs, aliases):
         return False
     return not _handler_has_documented_rationale(handler, lines)  # nosec / opportunistic / best-effort: a reviewed, intentional decision
 
@@ -215,11 +217,12 @@ def scan_log_only_except(
         src_lines = py.read_text(encoding="utf-8", errors="replace")
         lines = split_src_lines(src_lines)
         rel = py.relative_to(root).as_posix()
+        aliases = ImportAliases.from_tree(tree)
         for node in walk_tree(tree):
             if not isinstance(node, TRY_NODES):
                 continue
             for handler in node.handlers:
-                if not _is_log_only_handler(handler, escalation_attrs, lines):
+                if not _is_log_only_handler(handler, escalation_attrs, lines, aliases):
                     continue
                 findings.append(
                     Finding(

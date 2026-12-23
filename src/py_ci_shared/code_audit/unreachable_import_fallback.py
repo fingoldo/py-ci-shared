@@ -7,14 +7,17 @@ from .._core.ast_try import TRY_NODES
 from pathlib import Path
 from collections.abc import Iterator
 
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes, child_nodes
+from .._core.aliases import ImportAliases
+from .._core.node_index import nodes_of
+from .._core.scopes import own_nodes
+from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, child_nodes, file_in_tree, walk_nodes
 
 __all__ = ["scan_unreachable_import_fallback"]
 
 # --- a defensive import guard for a module already imported unconditionally --------------------
 #
-# `try: from X import Y / except ImportError: <fallback>` where `X` is imported at module scope
-# with no guard at all. The file cannot run without `X`, so the handler is unreachable -- and its
+# `try: from X import Y / except ImportError: <fallback>` below an import of `X` with no guard at all,
+# at module scope or at the top of the same function. The code cannot get here without `X`, so the handler is unreachable -- and its
 # comment usually advertises a degradation path ("minimal test environment", "optional dependency")
 # that does not exist and has never run.
 #
@@ -28,18 +31,19 @@ __all__ = ["scan_unreachable_import_fallback"]
 # That asymmetry is the argument, not the count.
 
 
-def _is_type_checking_guard(test: ast.expr) -> bool:
+_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+#: What an import statement asks for: the module, and the name in it (empty for ``import module``).
+_Imported = tuple[str, str]
+
+
+def _is_type_checking_guard(test: ast.expr, aliases: ImportAliases) -> bool:
     """True for ``if TYPE_CHECKING:`` / ``if typing.TYPE_CHECKING:``.
 
     Only those two plain forms. A compound condition (``if TYPE_CHECKING or X:``)
     may well execute at runtime, and treating it as type-only would hide a
     genuinely dead handler -- the thing this rule exists to find.
     """
-    if isinstance(test, ast.Name):
-        return test.id == "TYPE_CHECKING"
-    if isinstance(test, ast.Attribute):
-        return test.attr == "TYPE_CHECKING"
-    return False
+    return aliases.called(test) == "TYPE_CHECKING"
 
 
 def _package_of(rel: str) -> str:
@@ -68,28 +72,36 @@ def _resolved_module(node: ast.ImportFrom, package: str) -> "str | None":
     return ".".join(parts) if parts else None
 
 
-def _unconditional_module_imports(tree: ast.Module, package: str = "") -> set[str]:
-    """FULL dotted module paths imported OUTSIDE any try block.
+def _unconditional_imports(body: "list[ast.stmt]", package: str = "") -> "list[tuple[_Imported, int]]":
+    """``((module, name), line)`` for every FULL dotted module path that *body* imports OUTSIDE any try block.
 
     The full path, not the top-level package. `import pyutilz.distributed` can fail on a missing
     optional dependency even where `import pyutilz` is certain, so comparing only the package
     reported every optional-submodule guard in a test suite as dead -- thirteen of this rule's
     fourteen first hits.
     """
-    # DIRECT CHILDREN OF THE MODULE BODY ONLY. Walking the whole tree counted a function-local
+    # DIRECT STATEMENTS OF THE BODY ONLY. Walking the whole tree counted a function-local
     # lazy import, a `if sys.platform == "win32":` branch import and a TYPE_CHECKING-only import
     # as unconditional, declaring live `except ImportError` handlers dead. A statement nested in
     # ANY compound statement is conditional by construction, which subsumes the try-block and
     # TYPE_CHECKING special cases the previous version needed.
-    names: set[str] = set()
-    for node in tree.body:
-        if isinstance(node, ast.Import):
-            names.update(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom):
-            resolved = _resolved_module(node, package)
-            if resolved:
-                names.add(resolved)
-    return names
+    return [(imported, stmt.lineno) for stmt in body for imported in _imported(stmt, package)]
+
+
+def _guarded_again(tree: ast.Module, package: str) -> "Iterator[tuple[ast.Try, set[_Imported]]]":
+    """Every ``try`` that catches an ``ImportError``, with the imports that are certain where it runs.
+
+    An import further down makes no handler dead: ``try: import numpy / except ImportError: sys.exit("...")`` above
+    ``import numpy as np`` is what prints the message. A function runs after the module body, so all of that counts there."""
+    at_module_level = _unconditional_imports(tree.body, package)
+    for scope in (tree, *nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef)):
+        own = at_module_level if scope is tree else _unconditional_imports(scope.body, package)
+        always = set() if scope is tree else {imported for imported, _ in at_module_level}
+        if not own and not always:
+            continue
+        for node in own_nodes(scope.body, _FUNCTIONS):
+            if isinstance(node, TRY_NODES) and _catches_import_error(node):
+                yield node, always | {imported for imported, line in own if line < node.lineno}
 
 
 def _statements_in(body: "list[ast.stmt]") -> "Iterator[ast.stmt]":
@@ -112,14 +124,28 @@ def _catches_import_error(node: ast.Try) -> bool:
     )
 
 
-def _statement_modules(stmt: ast.stmt, package: str) -> set[str]:
-    """The dotted module names a single import statement brings in (empty for any other statement)."""
+def _imported(stmt: ast.stmt, package: str) -> "set[_Imported]":
+    """What a single import statement asks for (empty for any other statement, and for a relative import that leaves the tree)."""
     if isinstance(stmt, ast.Import):
-        return {a.name for a in stmt.names}
+        return {(a.name, "") for a in stmt.names}
     if isinstance(stmt, ast.ImportFrom):
         resolved = _resolved_module(stmt, package)
-        return {resolved} if resolved else set()
+        return {(resolved, a.name) for a in stmt.names} if resolved else set()
     return set()
+
+
+def _cannot_fail(wanted: "_Imported", certain: "set[_Imported]", root: Path) -> bool:
+    """Whether an import is sure to work where *certain* ones have worked.
+
+    ``from pkg import name`` raises ``ImportError`` for a missing NAME too, and another release of ``pkg`` may lack it
+    (``from sklearn.metrics import root_mean_squared_error``). So the name has to be imported above as well, unless ``pkg`` is
+    part of this tree and has one version. A submodule can always fail by itself."""
+    module, name = wanted
+    if module not in {known for known, _ in certain}:
+        return False
+    if not name or name == "*" or wanted in certain:
+        return True
+    return file_in_tree(module, root) is not None and file_in_tree(f"{module}.{name}", root) is None
 
 
 def scan_unreachable_import_fallback(
@@ -132,10 +158,11 @@ def scan_unreachable_import_fallback(
     has never executed -- which is worse than no comment, because a reader takes it as evidence
     that the path is supported.
 
-    The MODULE is compared, not the individual name: a package that re-exports through its
-    `__init__` can bind a name no `from X import Y` in the tree mentions, and treating that as
-    unimportable would be a false positive. But the FULL dotted path is used, because
-    `import pkg.optional_submodule` can fail where `import pkg` cannot.
+    For a package of this tree the MODULE is compared, not the individual name: one that re-exports
+    through its `__init__` can bind a name no `from X import Y` in the tree mentions. For any other
+    package the name counts as well, because another release may lack it. The FULL dotted path is
+    used, because `import pkg.optional_submodule` can fail where `import pkg` cannot, and every
+    import of the guarded block has to be certain, because one of them is enough to need the handler.
     """
     findings: list[Finding] = []
     for py in _iter_py_files(root, exclude_dirs):
@@ -144,33 +171,28 @@ def scan_unreachable_import_fallback(
             continue
         rel = py.relative_to(root).as_posix()
         package = _package_of(rel)
-        certain = _unconditional_module_imports(tree, package)
-        if not certain:
+        guards = list(_guarded_again(tree, package))
+        if not guards:
             continue
         src_lines = _read_src_lines(py)
+        aliases = ImportAliases.from_tree(tree)
 
         # A try inside `if TYPE_CHECKING:` never runs, so it is a stub-import guard for the type checker, not a
         # runtime handler that can be dead. Its import is not counted as certain above; the handler is skipped here.
         type_only_tries = {
-            id(inner)
-            for guard in walk_nodes(tree)
-            if isinstance(guard, ast.If) and _is_type_checking_guard(guard.test)
-            for stmt in guard.body
-            for inner in walk_nodes(stmt)
+            id(inner) for guard in nodes_of(tree, ast.If) if _is_type_checking_guard(guard.test, aliases) for stmt in guard.body for inner in walk_nodes(stmt)
         }
-        for node in walk_tree(tree):
-            if not isinstance(node, TRY_NODES) or id(node) in type_only_tries:
-                continue
-            if not _catches_import_error(node):
+        for node, certain in guards:
+            if id(node) in type_only_tries:
                 continue
 
             # The whole guarded block, not only its direct children: `try:` / `if True:` /
             # `import numpy` is the same guarded import one level deeper.
-            for stmt in _statements_in(node.body):
-                modules = _statement_modules(stmt, package)
-                already = sorted(modules & certain)
-                if not already:
-                    continue
+            guarded = [(stmt, _imported(stmt, package)) for stmt in _statements_in(node.body) if isinstance(stmt, (ast.Import, ast.ImportFrom))]
+            if not all(wanted and all(_cannot_fail(one, certain, root) for one in wanted) for _, wanted in guarded):
+                continue
+            for stmt, wanted in guarded:
+                already = sorted({module for module, _ in wanted})
                 findings.append(
                     Finding(
                         check="unreachable_import_fallback",
@@ -179,7 +201,7 @@ def scan_unreachable_import_fallback(
                         line=stmt.lineno,
                         snippet=_line_text(src_lines, stmt.lineno),
                         detail=(
-                            f"`{already[0]}` is imported unconditionally elsewhere in this file, so this "
+                            f"`{already[0]}` is imported unconditionally above, so this "
                             "`except ImportError` cannot fire. The handler is dead code, and any comment "
                             "beside it describes a degradation path that has never run -- which reads as "
                             "evidence that the path is supported."

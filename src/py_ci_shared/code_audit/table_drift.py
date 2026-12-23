@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+from typing import Optional
 
-from .._core.shared_helpers import assigned
+from .._core.aliases import ImportAliases
+from .._core.shared_helpers import argument, name_bindings
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_table_header_row_drift"]
@@ -30,7 +32,11 @@ __all__ = ["scan_table_header_row_drift"]
 # project test that calls both; this scanner covers the part that does not need to run.
 
 
-def _literal_str_list(node: ast.AST) -> set[str] | None:
+#: The literal field names of one ``DictWriter`` (``None`` when they are computed) and its line.
+_Header = tuple[Optional[set[str]], int]
+
+
+def _literal_str_list(node: Optional[ast.AST]) -> set[str] | None:
     """The string literals of a list/tuple node, or None when any element is computed."""
     if not isinstance(node, (ast.List, ast.Tuple)):
         return None
@@ -43,60 +49,34 @@ def _format_field_count(node: ast.expr) -> int:
     return sum(1 for v in node.values if isinstance(v, ast.FormattedValue)) if isinstance(node, ast.JoinedStr) else 0
 
 
-def _dictwriter_headers(fn: ast.AST) -> "tuple[dict[str, tuple[set[str], int]], list[tuple[set[str], int]]]":
+def _dictwriter_headers(fn: ast.AST, aliases: ImportAliases) -> "tuple[dict[str, _Header], list[_Header]]":
     """``({writer variable -> (literal fieldnames, line)}, [(literal fieldnames, line), ...])``.
 
     Headers are kept PER WRITER VARIABLE: keeping only the last DictWriter seen in the function made
     two internally consistent writers (`w1` with ["a","b"], `w2` with ["x","y"]) report a P1 drift
     against each other. A DictWriter constructed but never bound to a name (or bound to an
     attribute) lands in the anonymous list, and can still be matched when it is the only one here.
+    A writer whose header is computed is listed too, with ``None``: a row of it is no row of another one.
     """
-    writers: "dict[str, tuple[set[str], int]]" = {}
-    anonymous: "list[tuple[set[str], int]]" = []
-    _collect_assigned_dictwriters(fn, writers, anonymous)
-    _collect_unbound_dictwriters(fn, writers, anonymous)
+    names: "dict[int, list[str]]" = {}
+    for name, value in name_bindings(fn):
+        names.setdefault(id(value), []).append(name)
+    writers: "dict[str, _Header]" = {}
+    anonymous: "list[_Header]" = []
+    for call in walk_nodes(fn):
+        if not (isinstance(call, ast.Call) and aliases.called(call) == "DictWriter"):
+            continue
+        header = (_literal_str_list(argument(call, 1, "fieldnames")), call.lineno)
+        if id(call) in names:
+            writers.update(dict.fromkeys(names[id(call)], header))
+        else:
+            anonymous.append(header)
     return writers, anonymous
 
 
-def _fieldnames_literal(ctor: ast.Call) -> set[str] | None:
-    """The literal ``fieldnames=`` of a DictWriter call, or None when absent or computed."""
-    for kw in ctor.keywords:
-        if kw.arg == "fieldnames":
-            return _literal_str_list(kw.value)
-    return None
-
-
-def _collect_assigned_dictwriters(fn: ast.AST, writers: "dict[str, tuple[set[str], int]]", anonymous: "list[tuple[set[str], int]]") -> None:
-    """Record DictWriter headers bound by an assignment: a plain name into ``writers``, anything else into ``anonymous``."""
-    for stmt in walk_nodes(fn):
-        if not isinstance(stmt, (ast.Assign, ast.AnnAssign)) or not isinstance(stmt.value, ast.Call):
-            continue
-        ctor = stmt.value
-        if not (isinstance(ctor.func, ast.Attribute) and ctor.func.attr == "DictWriter"):
-            continue
-        literal = _fieldnames_literal(ctor)
-        if literal is None:
-            continue
-        target, _ = assigned(stmt)[0]
-        if isinstance(target, ast.Name):
-            writers[target.id] = (literal, ctor.lineno)
-        else:
-            anonymous.append((literal, ctor.lineno))
-
-
-def _collect_unbound_dictwriters(fn: ast.AST, writers: "dict[str, tuple[set[str], int]]", anonymous: "list[tuple[set[str], int]]") -> None:
-    """Record DictWriter headers on calls never bound to a name, skipping any already recorded by line."""
-    for call in walk_nodes(fn):
-        if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "DictWriter":
-            if not any(call.lineno == line for _h, line in list(writers.values()) + anonymous):
-                literal = _fieldnames_literal(call)
-                if literal is not None:
-                    anonymous.append((literal, call.lineno))
-
-
-def _dictwriter_drifts(fn: ast.AST) -> "list[tuple[int, set[str], set[str]]]":
+def _dictwriter_drifts(fn: ast.AST, aliases: ImportAliases) -> "list[tuple[int, set[str], set[str]]]":
     """``(header line, header-only keys, row-only keys)`` for every literal row that disagrees."""
-    writers, anonymous = _dictwriter_headers(fn)
+    writers, anonymous = _dictwriter_headers(fn, aliases)
     if not writers and not anonymous:
         return []
     only = (list(writers.values()) + anonymous)[0] if len(writers) + len(anonymous) == 1 else None
@@ -105,14 +85,12 @@ def _dictwriter_drifts(fn: ast.AST) -> "list[tuple[int, set[str], set[str]]]":
         if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "writerow" and call.args):
             continue
         receiver = call.func.value
-        if isinstance(receiver, ast.Name) and receiver.id in writers:
-            declared, declared_line = writers[receiver.id]
-        elif only is not None:
-            declared, declared_line = only
-        else:
+        header = writers.get(receiver.id, only) if isinstance(receiver, ast.Name) else only
+        if header is None:
             continue  # cannot say which writer this row belongs to; silence beats a coin flip
+        declared, declared_line = header
         arg = call.args[0]
-        if not isinstance(arg, ast.Dict) or any(k is None for k in arg.keys):
+        if declared is None or not isinstance(arg, ast.Dict) or any(k is None for k in arg.keys):
             continue  # a **spread or a variable: not statically decidable, and not this shape
         written = {k.value for k in arg.keys if isinstance(k, ast.Constant) and isinstance(k.value, str)}
         if written != declared:
@@ -155,11 +133,12 @@ def scan_table_header_row_drift(
             continue
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
+        aliases = ImportAliases.from_tree(tree)
         for fn in walk_tree(tree):
             if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
 
-            for declared_line, header_only, row_only in _dictwriter_drifts(fn):
+            for declared_line, header_only, row_only in _dictwriter_drifts(fn, aliases):
                 findings.append(
                     Finding(
                         check="table_header_row_drift",

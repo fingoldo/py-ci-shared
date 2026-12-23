@@ -7,9 +7,16 @@ pydantic schema default. This scanner reports a getattr literal naming a field a
 from __future__ import annotations
 
 import ast
+import re
 from pathlib import Path
 
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from .._core.aliases import ImportAliases
+from .._core.node_index import nodes_of
+from .._core.shared_helpers import ASSIGNMENTS, annotated_class, assigned_names, constant_of
+from .._core.unparse import unparse_stable
+from ._base import walk_tree, Finding, module_level_names, setattr_names, walk_nodes
+from ._base import _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse
+from ._class_bases import FOREIGN_BASES, ClassFamilies, base_names
 
 __all__ = ["scan_getattr_literal_on_known_dataclass"]
 
@@ -24,64 +31,54 @@ def _class_shapes(tree: ast.Module) -> tuple[dict[str, set[str]], dict[str, set[
     members: dict[str, set[str]] = {}
     bases: dict[str, set[str]] = {}
     decorated: set[str] = set()
+    aliases = ImportAliases.from_tree(tree)
     for node in walk_tree(tree):
         if not isinstance(node, ast.ClassDef):
             continue
-        own = {item.target.id for item in node.body if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name)}
-        own |= {item.name for item in node.body if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))}
         # Two modules can define same-named classes; union the shapes rather than let the last one
         # win, so an unrelated namesake can never make a correct read look like a miss.
-        members.setdefault(node.name, set()).update(own)
-        base_names = {b.id for b in node.bases if isinstance(b, ast.Name)}
-        base_names |= {b.attr for b in node.bases if isinstance(b, ast.Attribute)}
-        bases.setdefault(node.name, set()).update(base_names)
-        if any(_is_dataclass_decorator(dec) for dec in node.decorator_list):
+        members.setdefault(node.name, set()).update(module_level_names(node))
+        bases.setdefault(node.name, set()).update(base_names(node, aliases))
+        if any(aliases.called(dec) == "dataclass" for dec in node.decorator_list):
             decorated.add(node.name)
     return members, bases, decorated
 
 
-def _resolved_members(name: str, members: dict[str, set[str]], bases: dict[str, set[str]]) -> set[str]:
-    """``name``'s own members plus, transitively, those of every in-tree base class."""
-    out: set[str] = set()
-    pending = [name]
-    seen: set[str] = set()
-    while pending:
-        current = pending.pop()
-        if current in seen:
-            continue
-        seen.add(current)
-        out |= members.get(current, set())
-        pending.extend(bases.get(current, ()))
-    return out
+def _known_members(decorated: set[str], members: dict[str, set[str]], bases: dict[str, set[str]]) -> dict[str, set[str]]:
+    """``{dataclass -> every member an object known as that dataclass can have}``, without the dataclasses that have a base from another package.
+
+    The members of a class derived from it count: ``getattr(event, "user_id", None)`` with ``event: Event`` asks whether this event is a ``UserEvent``."""
+    families = ClassFamilies(bases)
+    return {
+        cls: {member for one in families.family(cls) for member in (*members.get(one, ()), *FOREIGN_BASES.get(one, ()))}
+        for cls in decorated
+        if families.is_known(cls)
+    }
 
 
-def _is_dataclass_decorator(dec: ast.expr) -> bool:
-    """Whether a decorator expression is ``@dataclass`` or ``@dataclass(...)``, qualified or not."""
-    target = dec.func if isinstance(dec, ast.Call) else dec
-    if isinstance(target, ast.Name):
-        return target.id == "dataclass"
-    if isinstance(target, ast.Attribute):
-        return target.attr == "dataclass"
-    return False
+def _names_mentioned(tree: ast.Module, aliases: ImportAliases) -> set[str]:
+    """Every class the module can mean: the names and attributes it uses, what its imports bring, and the words of its quoted annotations."""
+    quoted = [node.annotation for node in nodes_of(tree, ast.arg, ast.AnnAssign) if isinstance(node.annotation, ast.Constant)]
+    names = {word for text in quoted if isinstance(text.value, str) for word in re.findall(r"\w+", text.value)}
+    names.update(target.rpartition(".")[2] for target in aliases.mapping.values())
+    names.update(node.attr for node in nodes_of(tree, ast.Attribute))
+    return names.union(node.id for node in nodes_of(tree, ast.Name))
 
 
-def _assigned_dataclass_types(func: ast.AST, known: dict[str, set[str]]) -> dict[str, str]:
+def _assigned_dataclass_types(func: ast.AST, known: dict[str, set[str]], aliases: ImportAliases) -> dict[str, str]:
     """``{local name -> dataclass name}`` for names assigned from a known dataclass constructor or annotated with one."""
     types: dict[str, str] = {}
     for node in walk_nodes(func):
-        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name):
-            cls_name = node.value.func.id
-            if cls_name in known:
-                for target in node.targets:
-                    if isinstance(target, ast.Name):
-                        types[target.id] = cls_name
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and isinstance(node.annotation, ast.Name):
-            if node.annotation.id in known:
-                types[node.target.id] = node.annotation.id
+        if not isinstance(node, ASSIGNMENTS):
+            continue
+        typed = [(name, aliases.called(value)) for name, value in assigned_names(node) if isinstance(value, ast.Call)]
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            typed.insert(0, (node.target.id, annotated_class(node.annotation, aliases)))
+        types.update({name: cls_name for name, cls_name in typed if cls_name in known})
     return types
 
 
-def _local_dataclass_types(func: ast.AST, known: dict[str, set[str]]) -> dict[str, str]:
+def _local_dataclass_types(func: ast.AST, known: dict[str, set[str]], aliases: ImportAliases) -> dict[str, str]:
     """``{local variable name -> dataclass class name}`` inferred within ONE function body.
 
     Two sources, both intentionally conservative (a missed binding only costs a missed finding, never a
@@ -94,44 +91,48 @@ def _local_dataclass_types(func: ast.AST, known: dict[str, set[str]]) -> dict[st
     types: dict[str, str] = {}
     all_args = (*func.args.posonlyargs, *func.args.args, *func.args.kwonlyargs)
     for arg in all_args:
-        if isinstance(arg.annotation, ast.Name) and arg.annotation.id in known:
-            types[arg.arg] = arg.annotation.id
-    types.update(_assigned_dataclass_types(func, known))
+        cls_name = annotated_class(arg.annotation, aliases)
+        if cls_name in known:
+            types[arg.arg] = cls_name
+    types.update(_assigned_dataclass_types(func, known, aliases))
     return types
 
 
 def _attribute_store_names(tree: ast.Module) -> set[str]:
-    """Names assigned as attributes somewhere in one module (``anything.name = ...``)."""
-    names: set[str] = set()
-    for node in walk_tree(tree):
-        if isinstance(node, ast.Assign):
-            names.update(t.attr for t in node.targets if isinstance(t, ast.Attribute))
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Attribute):
-            names.add(node.target.attr)
-    return names
+    """Names assigned as attributes somewhere in one module (``anything.name = ...``, ``setattr(anything, "name", ...)``)."""
+    return setattr_names(tree) | {node.attr for node in nodes_of(tree, ast.Attribute) if isinstance(node.ctx, ast.Store)}
+
+
+def _receiver_types(tree: ast.Module, known: dict[str, set[str]], aliases: ImportAliases) -> dict[int, str]:
+    """``{id(node) -> dataclass name}`` for each expression of a module that is an instance of a known dataclass: a constructor call, and a typed
+    local of a function where it is read."""
+    types = {id(call): name for call, name in ((call, aliases.called(call)) for call in nodes_of(tree, ast.Call)) if name is not None and name in known}
+    for func in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
+        local_types = _local_dataclass_types(func, known, aliases)
+        if local_types:
+            types.update({id(node): local_types[node.id] for node in walk_nodes(func) if isinstance(node, ast.Name) and node.id in local_types})
+    return types
 
 
 def _getattr_literal_findings(
-    func: ast.AST,
-    local_types: dict[str, str],
+    tree: ast.Module,
+    types: dict[int, str],
     known: dict[str, set[str]],
     dynamic_attrs: set[str],
     rel: str,
     src_lines: list[str],
 ) -> list[Finding]:
-    """P1 findings for three-argument ``getattr`` on a typed local whose literal name the dataclass lacks."""
+    """P1 findings for three-argument ``getattr`` on an instance of a known dataclass whose literal name the dataclass lacks."""
     findings: list[Finding] = []
-    for node in walk_nodes(func):
-        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr"):
+    for node in nodes_of(tree, ast.Call):
+        if not (isinstance(node.func, ast.Name) and node.func.id == "getattr"):
             continue
         if len(node.args) != 3 or node.keywords:
             continue
-        obj_arg, name_arg = node.args[0], node.args[1]
-        if not isinstance(obj_arg, ast.Name) or obj_arg.id not in local_types:
+        cls_name, name_arg = types.get(id(node.args[0])), constant_of(node.args[1], tree)
+        if cls_name is None or name_arg is None or not isinstance(name_arg.value, str):
             continue
-        if not (isinstance(name_arg, ast.Constant) and isinstance(name_arg.value, str)):
-            continue
-        cls_name = local_types[obj_arg.id]
+        receiver = unparse_stable(node.args[0])
         literal = name_arg.value
         if literal.startswith("__") or literal in known[cls_name] or literal in dynamic_attrs:
             continue
@@ -143,7 +144,7 @@ def _getattr_literal_findings(
                 line=node.lineno,
                 snippet=_line_text(src_lines, node.lineno),
                 detail=(
-                    f"getattr({obj_arg.id}, {literal!r}, default): {obj_arg.id} is a {cls_name!r} "
+                    f"getattr({receiver}, {literal!r}, default): {receiver} is a {cls_name!r} "
                     f"instance and {cls_name!r} has no attribute named {literal!r} ({sorted(known[cls_name])!r} "
                     "are its known attributes, inherited ones included) - this call can only ever return the default."
                 ),
@@ -166,7 +167,7 @@ def scan_getattr_literal_on_known_dataclass(
     ``steps`` field, but some unrelated class happens to).
 
     ``x``'s type is inferred locally and conservatively per function - a parameter annotated with a known
-    dataclass's name, or a variable just assigned from that dataclass's own constructor call. Anything this
+    dataclass's name, a variable just assigned from that dataclass's own constructor call, or that call itself. Anything this
     cannot resolve is left alone rather than guessed at, by design: the false-positive cost of guessing wrong
     here is a reader sent to inspect correct code for nothing, and duck-typing across an intentional boundary
     (an object built one way and read as if built another) is the one legitimate escape hatch this leaves
@@ -208,22 +209,16 @@ def scan_getattr_literal_on_known_dataclass(
         dynamic_attrs |= _attribute_store_names(tree)
 
     # Base classes resolve across the whole scanned tree, not just within one module.
-    known = {cls: _resolved_members(cls, all_members, all_bases) for cls in decorated}
+    known = _known_members(decorated, all_members, all_bases)
 
     findings: list[Finding] = []
     for py, tree in trees.items():
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
-        nodes = walk_tree(tree)
-        # A local gets a known dataclass's type only from an annotation or a constructor call naming it, and both are ``Name`` nodes of this module: a
-        # module that never names a known dataclass has no typed local in any function, so its functions are not walked at all.
-        if known.keys().isdisjoint(n.id for n in nodes if isinstance(n, ast.Name)):
+        aliases = ImportAliases.from_tree(tree)
+        # A local gets a known dataclass's type only from an annotation or a constructor call naming it: a module that never names
+        # a known dataclass has no typed local in any function, so its functions are not walked at all.
+        if known.keys().isdisjoint(_names_mentioned(tree, aliases)):
             continue
-        for func in nodes:
-            if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            local_types = _local_dataclass_types(func, known)
-            if not local_types:
-                continue
-            findings.extend(_getattr_literal_findings(func, local_types, known, dynamic_attrs, rel, src_lines))
+        findings.extend(_getattr_literal_findings(tree, _receiver_types(tree, known, aliases), known, dynamic_attrs, rel, src_lines))
     return findings

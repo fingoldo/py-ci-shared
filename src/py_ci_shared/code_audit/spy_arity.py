@@ -4,7 +4,10 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-from ._base import walk_tree, Finding, is_test_file, _DEFAULT_EXCLUDE_DIRS, _dotted_module_path, _iter_py_files, _line_text, _module_aliases, _read_src_lines, _safe_parse
+from .._core.aliases import ImportAliases
+from .._core.node_index import nodes_of
+from .._core.shared_helpers import argument, constant_of, head_name
+from ._base import walk_tree, Finding, is_test_file, _DEFAULT_EXCLUDE_DIRS, _dotted_module_path, _iter_py_files, _line_text, _read_src_lines, _safe_parse
 from ._batched import corpus_index, merge_max_by_key
 
 __all__ = ["scan_stale_test_spy_arity"]
@@ -31,18 +34,12 @@ def _short_name(target: str) -> str:
     return target.rsplit(".", 1)[-1]
 
 
-def _resolve_call_qualified(node: ast.Call, own_module: str, module_level_defs: set[str], aliases: dict[str, str]) -> str | None:
+def _resolve_call_qualified(node: ast.Call, own_module: str, module_level_defs: set[str], aliases: ImportAliases) -> str | None:
     """The qualified name a call resolves to via this module's defs or import aliases, or None when unresolvable."""
-    if isinstance(node.func, ast.Name):
-        # A bare call names something defined in (or imported into) THIS module.
-        if node.func.id in module_level_defs:
-            return f"{own_module}.{node.func.id}"
-        if node.func.id in aliases:
-            return aliases[node.func.id]
-        return None
-    if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id in aliases:
-        return f"{aliases[node.func.value.id]}.{node.func.attr}"
-    return None
+    # A bare call names something defined in (or imported into) THIS module.
+    if isinstance(node.func, ast.Name) and node.func.id in module_level_defs:
+        return f"{own_module}.{node.func.id}"
+    return aliases.qualified_name(node) if aliases.is_imported(head_name(node.func) or "") else None
 
 
 @corpus_index(merge_max_by_key)
@@ -65,7 +62,7 @@ def _collect_prod_call_max(root: Path, exclude_dirs: frozenset[str]) -> dict[str
         if tree is None:
             continue
         own_module = _dotted_module_path(rel)
-        aliases = _module_aliases(tree)
+        aliases = ImportAliases.from_tree(tree, package=own_module if py.name == "__init__.py" else own_module.rpartition(".")[0])
         module_level_defs = {node.name for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
         for node in walk_tree(tree):
             if not isinstance(node, ast.Call):
@@ -91,14 +88,6 @@ def _real_max_for(target: str, prod_call_max: dict[str, int]) -> "int | None":
     return max(hits) if hits else None
 
 
-def _is_patch_call(node: ast.Call) -> bool:
-    """Matches bare ``patch(...)`` (after ``from unittest.mock import patch``) and
-    ``mock.patch(...)``/``unittest.mock.patch(...)`` (attribute form). Deliberately does NOT
-    handle ``patch.object(target, "attr", side_effect=...)`` -- its target isn't a string
-    literal, so the short-name match in the caller wouldn't resolve to anything anyway."""
-    return (isinstance(node.func, ast.Attribute) and node.func.attr == "patch") or (isinstance(node.func, ast.Name) and node.func.id == "patch")
-
-
 def _find_spy_findings_in_test_file(
     tree: ast.Module,
     rel: str,
@@ -111,12 +100,12 @@ def _find_spy_findings_in_test_file(
     local_defs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {
         node.name: node for node in walk_tree(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
     }
-    for node in walk_tree(tree):
-        if not (isinstance(node, ast.Call) and _is_patch_call(node)):
+    aliases = ImportAliases.from_tree(tree)
+    for node in nodes_of(tree, ast.Call):
+        patched = constant_of(argument(node, 0, "target"), tree) if aliases.called(node) == "patch" else None
+        if patched is None or not isinstance(patched.value, str):
             continue
-        if not node.args or not isinstance(node.args[0], ast.Constant) or not isinstance(node.args[0].value, str):
-            continue
-        target = node.args[0].value
+        target = patched.value
         side_effect = next((kw.value for kw in node.keywords if kw.arg == "side_effect"), None)
         if not isinstance(side_effect, ast.Name):
             continue
@@ -186,8 +175,8 @@ def scan_stale_test_spy_arity(
         tree = _safe_parse(py)
         if tree is None:
             continue
-        src_lines = _read_src_lines(py)
-        if not any("side_effect" in line for line in src_lines):
+        if not any(keyword.arg == "side_effect" for keyword in nodes_of(tree, ast.keyword)):
             continue  # a spy is found through a patch(..., side_effect=<def>) keyword
+        src_lines = _read_src_lines(py)
         findings.extend(_find_spy_findings_in_test_file(tree, rel, src_lines, prod_call_max))
     return findings

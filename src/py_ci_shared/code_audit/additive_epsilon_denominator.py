@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from .._core.shared_helpers import name_bindings
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt, walk_nodes
 
 __all__ = ["DEFAULT_EPSILON_MAX", "scan_additive_epsilon_denominator"]
@@ -49,21 +50,8 @@ def _is_epsilon_sum(node: ast.AST, epsilon_max: float) -> bool:
 
 
 def _epsilon_padded_names(scope: ast.AST, epsilon_max: float) -> set[str]:
-    """Names bound in ``scope`` to an epsilon-padded sum -- ``denom = var + 1e-12`` followed by ``x / denom``."""
-    names: set[str] = set()
-    for node in walk_nodes(scope):
-        # `AnnAssign` (`denom: float = d + 1e-12`) binds the name exactly as a plain assignment does,
-        # and a chained `a = denom = d + 1e-12` binds EVERY target, not just the first.
-        if isinstance(node, ast.Assign) and _is_epsilon_sum(node.value, epsilon_max):
-            targets: list[ast.expr] = list(node.targets)
-        elif isinstance(node, ast.AnnAssign) and node.value is not None and _is_epsilon_sum(node.value, epsilon_max):
-            targets = [node.target]
-        else:
-            continue
-        for target in targets:
-            if isinstance(target, ast.Name):
-                names.add(target.id)
-    return names
+    """Names bound in ``scope`` to an epsilon-padded sum -- ``denom = var + 1e-12`` followed by ``x / denom``, however the assignment is written."""
+    return {name for name, value in name_bindings(scope) if _is_epsilon_sum(value, epsilon_max)}
 
 
 def scan_additive_epsilon_denominator(

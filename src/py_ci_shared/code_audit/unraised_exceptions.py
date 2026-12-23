@@ -3,8 +3,12 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+from typing import NamedTuple
 
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse
+from .._core.aliases import ImportAliases
+from .._core.node_index import nodes_of
+from .._core.shared_helpers import final_name, name_bindings
+from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["scan_unraised_exceptions"]
 
@@ -21,15 +25,12 @@ __all__ = ["scan_unraised_exceptions"]
 # a DIFFERENT file (or several) than its definition.
 
 
-def _exception_base_names(cls: ast.ClassDef) -> set[str]:
-    """Return the names of ``cls``'s direct base classes (Name and Attribute forms)."""
-    names = set()
-    for base in cls.bases:
-        if isinstance(base, ast.Name):
-            names.add(base.id)
-        elif isinstance(base, ast.Attribute):
-            names.add(base.attr)
-    return names
+class _ClassDef(NamedTuple):
+    """One class of the tree: its definition, the file and the names of its direct bases as their own module spells them."""
+
+    node: ast.ClassDef
+    rel: str
+    bases: set[str]
 
 
 # Built-in/stdlib exception base names -- a class inheriting (possibly transitively, but this
@@ -55,32 +56,29 @@ def _parse_trees(root: Path, exclude_dirs: frozenset[str]) -> tuple[list[tuple[P
     return trees, per_file_lines
 
 
-def _collect_class_defs(root: Path, trees: list[tuple[Path, ast.Module]]) -> list[tuple[ast.ClassDef, str]]:
-    """Return every ``ClassDef`` in the scanned trees paired with its relative file path."""
-    class_defs: list[tuple[ast.ClassDef, str]] = []
+def _collect_class_defs(root: Path, trees: list[tuple[Path, ast.Module]]) -> list[_ClassDef]:
+    """Return every class of the scanned trees with its relative file path and its direct bases."""
+    class_defs: list[_ClassDef] = []
     for py, tree in trees:
         rel = py.relative_to(root).as_posix()
-        for node in walk_tree(tree):
-            if isinstance(node, ast.ClassDef):
-                class_defs.append((node, rel))  # noqa: PERF401 -- isinstance-narrowed append; a list.extend genexpr loses mypy's narrowing here
+        aliases = ImportAliases.from_tree(tree)
+        for node in nodes_of(tree, ast.ClassDef):
+            bases = {name for name in map(aliases.called, node.bases) if name}
+            class_defs.append(_ClassDef(node, rel, bases))
     return class_defs
 
 
-def _resolve_exception_class_names(class_defs: list[tuple[ast.ClassDef, str]]) -> set[str]:
+def _resolve_exception_class_names(class_defs: list[_ClassDef]) -> set[str]:
     """Return the known builtin exception names plus every class in the tree that (transitively) subclasses one."""
     exception_class_names: set[str] = set(_KNOWN_EXCEPTION_BASES)
     # Iterate twice to catch exception classes that subclass ANOTHER custom exception class defined elsewhere in the tree.
     for _pass in range(2):  # second pass catches subclasses-of-subclasses defined in this repo
-        for node, _rel in class_defs:
-            if node.name in exception_class_names:
-                continue
-            if _exception_base_names(node) & exception_class_names:
-                exception_class_names.add(node.name)
+        exception_class_names.update(item.node.name for item in class_defs if item.bases & exception_class_names)
     return exception_class_names
 
 
 def _collect_exception_classes(
-    class_defs: list[tuple[ast.ClassDef, str]],
+    class_defs: list[_ClassDef],
     exception_class_names: set[str],
     per_file_lines: dict[str, list[str]],
 ) -> dict[tuple[str, str], tuple[str, int, list[str]]]:
@@ -89,34 +87,33 @@ def _collect_exception_classes(
     # (ordinary in provider/plugin layouts, which this scanner's own header cites) collapsed onto
     # one entry, so only the last one scanned could ever be reported.
     all_classes: dict[tuple[str, str], tuple[str, int, list[str]]] = {}
-    for node, rel in class_defs:
+    for node, rel, bases in class_defs:
         if node.name in _KNOWN_EXCEPTION_BASES:
             continue
-        if _exception_base_names(node) & exception_class_names:
+        if bases & exception_class_names:
             all_classes[(rel, node.name)] = (rel, node.lineno, per_file_lines[rel])
     return all_classes
 
 
 def _collect_raised_names(trees: list[tuple[Path, ast.Module]]) -> set[str]:
-    """Return the name of every exception raised anywhere in the scanned trees."""
+    """Return the name of every exception raised anywhere in the scanned trees, ``error = QuotaError(...); raise error`` included."""
     raised_names: set[str] = set()
     for _py, tree in trees:
-        for node in walk_tree(tree):
-            if not isinstance(node, ast.Raise) or node.exc is None:
-                continue
-            exc = node.exc
-            if isinstance(exc, ast.Call):
-                exc = exc.func
-            if isinstance(exc, ast.Name):
-                raised_names.add(exc.id)
-            elif isinstance(exc, ast.Attribute):
-                raised_names.add(exc.attr)
+        raises = [node.exc for node in nodes_of(tree, ast.Raise) if node.exc is not None]
+        if not raises:
+            continue
+        aliases = ImportAliases.from_tree(tree)
+        held = {exc.id for exc in raises if isinstance(exc, ast.Name)}
+        raises += [value for name, value in name_bindings(tree) if name in held]
+        # The spelled name too: `class Error(Exception)` below `except ImportError` stands in for an imported one of that name.
+        spelled = (final_name(value.func if isinstance(value, ast.Call) else value) for value in raises)
+        raised_names.update(name for name in (*map(aliases.called, raises), *spelled) if name)
     return raised_names
 
 
 def _covered_via_subclass(
     all_classes: dict[tuple[str, str], tuple[str, int, list[str]]],
-    class_defs: list[tuple[ast.ClassDef, str]],
+    class_defs: list[_ClassDef],
     raised_names: set[str],
 ) -> set[str]:
     """Return the class names whose in-tree subclass is raised (directly or through another covered subclass)."""
@@ -129,11 +126,11 @@ def _covered_via_subclass(
     # and `ProviderError` is only ever raised via its own subclass
     # `LLMProviderError` -- both false-flagged despite their documented
     # error-signaling contract firing correctly through the subclass. Direct
-    # bases only (mirrors `_exception_base_names`'s one-level scope above);
+    # bases only (mirrors the one-level scope of `_ClassDef.bases` above);
     # transitivity still works because this loop is a fixed-point iteration.
     base_to_subclasses: dict[str, set[str]] = {}
-    for node, _rel in class_defs:
-        for base_name in _exception_base_names(node):
+    for node, _rel, bases in class_defs:
+        for base_name in bases:
             base_to_subclasses.setdefault(base_name, set()).add(node.name)
 
     covered_via_subclass: set[str] = set()

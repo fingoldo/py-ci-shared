@@ -6,7 +6,9 @@ import ast
 from pathlib import Path
 from collections.abc import Iterable
 
+from .._core.aliases import ImportAliases
 from .._core.node_index import walk as walk_nodes
+from .._core.shared_helpers import argument, constant_of
 from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt
 
 __all__ = ["scan_unguarded_optional_test_imports"]
@@ -22,20 +24,13 @@ _CHECK = "unguarded_optional_test_import"
 _DEFAULT_OPTIONAL = frozenset({"lightning", "pytorch_lightning"})
 
 
-def _importorskip_roots(stmt: ast.stmt) -> set[str]:
-    """The top-level package names a statement guards with ``importorskip("<name>")``."""
-    roots: set[str] = set()
-    for node in walk_nodes(stmt):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "importorskip"
-            and node.args
-            and isinstance(node.args[0], ast.Constant)
-            and isinstance(node.args[0].value, str)
-        ):
-            roots.add(node.args[0].value.split(".")[0])
-    return roots
+def _importorskip_roots(stmt: ast.stmt, aliases: ImportAliases, tree: ast.Module) -> set[str]:
+    """The top-level package names a statement guards with ``importorskip("<name>")``; a call inside a function does not run when the module is imported."""
+    if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return set()
+    calls = [node for node in walk_nodes(stmt) if isinstance(node, ast.Call) and aliases.called(node) == "importorskip"]
+    names = [constant_of(argument(call, 0, "modname"), tree) for call in calls]
+    return {name.value.split(".")[0] for name in names if name is not None and isinstance(name.value, str)}
 
 
 def _imported_roots(stmt: ast.stmt) -> list[str]:
@@ -67,9 +62,10 @@ def scan_unguarded_optional_test_imports(
             continue
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
+        aliases = ImportAliases.from_tree(tree)
         guarded: set[str] = set()
         for stmt in tree.body:
-            guarded |= _importorskip_roots(stmt)
+            guarded |= _importorskip_roots(stmt, aliases, tree)
             hit = [name for name in _imported_roots(stmt) if name in optional and name not in guarded]
             if not hit or is_line_exempt(src_lines, stmt.lineno, _CHECK):
                 continue

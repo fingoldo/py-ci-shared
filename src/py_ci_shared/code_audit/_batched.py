@@ -5,9 +5,10 @@ mlframe's 37 MB). On a host that cannot spare that the cache is dropped as it fi
 the cache size, the node walk 77 s of it and the parse 47 s. Batching turns that around: the corpus is cut into slices that fit the cache, and EVERY scanner that looks at one file at a time
 runs over one slice before the next is parsed, so each file is parsed and walked once for all of them.
 
-Only a scanner whose findings for a file do not depend on any other file can be sliced; :data:`PER_FILE_SCANNERS` names them. ``tests/test_code_audit_batched.py`` checks the source of every listed
-scanner (one loop over the files, nothing carried between them) and compares the findings of both ways on a small corpus, where only some of the scanners fire. A scanner that compares files
-(duplicate bodies, unused symbols, import cycles) is not listed and runs over the whole corpus as before.
+Only a scanner whose findings for a file do not depend on any other file can be sliced; :data:`PER_FILE_SCANNERS` names them. A module that the file names
+itself may be looked up on the disk (``file_in_tree``): the answer is the same in every slice. ``tests/test_code_audit_batched.py`` checks the source of every
+listed scanner (one loop over the files, nothing carried between them) and compares the findings of both ways on a small corpus, where only some of the scanners
+fire. A scanner that compares files (duplicate bodies, unused symbols, import cycles) is not listed and runs over the whole corpus as before.
 """
 
 from __future__ import annotations

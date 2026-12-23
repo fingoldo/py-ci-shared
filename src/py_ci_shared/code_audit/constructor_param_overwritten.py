@@ -6,9 +6,10 @@ from __future__ import annotations
 import ast
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 
+from .._core.shared_helpers import assigned, bindings, head_name, target_parts, value_behind
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _arg_names, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_constructor_param_overwritten"]
@@ -65,82 +66,43 @@ __all__ = ["scan_constructor_param_overwritten"]
 _CONFIG_READS = {"cfg", "config", "getenv", "environ", "get_config", "settings", "get_setting"}
 
 
-def _reads_config(node: ast.AST) -> bool:
-    """Does this subtree read configuration or the environment?"""
-
-    for sub in walk_nodes(node):
-
-        if isinstance(sub, ast.Call):
-
-            target = sub.func
-
-            names = set()
-
-            while isinstance(target, ast.Attribute):
-
-                names.add(target.attr)
-
-                target = target.value
-
-            if isinstance(target, ast.Name):
-
-                names.add(target.id)
-
-            if isinstance(target, ast.Call) and isinstance(target.func, ast.Name):
-
-                names.add(target.func.id)  # the `cfg().get(...)` spelling
-
-            if names & _CONFIG_READS:
-
+def _reads_config(node: ast.AST, tree: ast.Module) -> bool:
+    """Does this subtree read configuration or the environment, also through a name (``c = cfg()``, then ``c.get("rps")``)?"""
+    todo: list[ast.AST] = [node]
+    seen: set[int] = set()
+    while todo:
+        part = todo.pop()
+        if id(part) in seen:
+            continue
+        seen.add(id(part))
+        for sub in walk_nodes(part):
+            name = sub.attr if isinstance(sub, ast.Attribute) else head_name(sub.func) if isinstance(sub, ast.Call) else None
+            if name in _CONFIG_READS:
                 return True
-
-        if isinstance(sub, ast.Attribute) and sub.attr in _CONFIG_READS:
-
-            return True
-
+            if isinstance(sub, ast.Name):
+                todo.append(value_behind(sub, tree))
     return False
 
 
-def _self_attr_targets(stmt: ast.AST) -> set[str]:
-    """`self.x` assignment targets in this statement."""
+def _own_attribute(node: ast.AST) -> Optional[str]:
+    """`x` for `self.x`, else None."""
+    return node.attr if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "self" else None
 
-    targets = stmt.targets if isinstance(stmt, ast.Assign) else [getattr(stmt, "target", None)]
 
-    out: set[str] = set()
-
-    for t in targets:
-
-        if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self":
-
-            out.add(t.attr)
-
-    return out
+def _self_writes(stmt: ast.Assign | ast.AnnAssign | ast.AugAssign) -> list[tuple[str, ast.expr]]:
+    """`(x, value)` for each `self.x` that this statement writes, `self.x += value` and unpacking included."""
+    pairs = [(stmt.target, stmt.value)] if isinstance(stmt, ast.AugAssign) else assigned(stmt)
+    found = [(_own_attribute(part), value) for target, value in pairs for part in target_parts(target)]
+    return [(attr, value) for attr, value in found if attr is not None]
 
 
 def _param_backed_attributes(init: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[str, str]:
     """`self.x = param` bindings in `__init__`, as {attribute: parameter}."""
-
     # `_arg_names` rather than args+kwonlyargs: PEP 570 positional-only parameters
-
     # (`def __init__(self, rate, /)`) are valid on this project's 3.8 floor and were invisible here.
-
     params = set(_arg_names(init))
-
-    bound: dict[str, str] = {}
-
-    for stmt in walk_nodes(init):
-
-        if not isinstance(stmt, (ast.Assign, ast.AnnAssign)):
-
-            continue
-
-        if isinstance(stmt.value, ast.Name) and stmt.value.id in params:
-
-            for attr in _self_attr_targets(stmt):
-
-                bound[attr] = stmt.value.id
-
-    return bound
+    found = [(_own_attribute(target), value) for target, value in bindings(init)]
+    return {attr: value.id for attr, value in found if attr is not None and isinstance(value, ast.Name) and value.id in params}
 
 
 def _assigns_by_method(methods: list, init: ast.AST, bound: dict) -> "dict[str, list[tuple[str, int]]]":
@@ -156,29 +118,18 @@ def _assigns_by_method(methods: list, init: ast.AST, bound: dict) -> "dict[str, 
     down. Requiring both in one statement missed this rule's own worked example.
 
     """
-
     out: "dict[str, list[tuple[str, int]]]" = {}
-
     for method in methods:
-
         if method is init:
-
             continue
-
         for stmt in walk_nodes(method):
-
-            if not isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)) or stmt.value is None:
-
-                continue
-
-            for attr in _self_attr_targets(stmt) & set(bound):
-
-                out.setdefault(method.name, []).append((attr, stmt.lineno))
-
+            if isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                for attr in sorted({attr for attr, _ in _self_writes(stmt)} & set(bound)):
+                    out.setdefault(method.name, []).append((attr, stmt.lineno))
     return out
 
 
-def _overwrite_candidates(methods: list, init: ast.AST, bound: dict) -> "list[tuple[str, str, str, int]]":
+def _overwrite_candidates(methods: list, init: ast.AST, bound: dict, tree: ast.Module) -> "list[tuple[str, str, str, int]]":
     """(reader method, via method, attribute, line) for every config-sourced overwrite.
 
     The config read has to REACH the value being stored -- either it is in the assigned expression
@@ -194,26 +145,23 @@ def _overwrite_candidates(methods: list, init: ast.AST, bound: dict) -> "list[tu
     for method in methods:
         if method is init:
             continue
-        candidates.extend(_direct_config_overwrites(method, bound))
-        candidates.extend(_config_via_sibling_calls(method, assigns))
+        candidates.extend(_direct_config_overwrites(method, bound, tree))
+        candidates.extend(_config_via_sibling_calls(method, assigns, tree))
 
     return candidates
 
 
-def _direct_config_overwrites(method: Any, bound: dict) -> "list[tuple[str, str, str, int]]":
+def _direct_config_overwrites(method: Any, bound: dict, tree: ast.Module) -> "list[tuple[str, str, str, int]]":
     """Overwrites inside ``method`` whose assigned expression itself reads config."""
     out: "list[tuple[str, str, str, int]]" = []
     for stmt in walk_nodes(method):
-        if not isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-            continue
-        if stmt.value is None or not _reads_config(stmt.value):
-            continue
-        for attr in sorted(_self_attr_targets(stmt) & set(bound)):
-            out.append((method.name, method.name, attr, stmt.lineno))
+        if isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            for attr in sorted({attr for attr, value in _self_writes(stmt) if attr in bound and _reads_config(value, tree)}):
+                out.append((method.name, method.name, attr, stmt.lineno))
     return out
 
 
-def _config_via_sibling_calls(method: Any, assigns: dict) -> "list[tuple[str, str, str, int]]":
+def _config_via_sibling_calls(method: Any, assigns: dict, tree: ast.Module) -> "list[tuple[str, str, str, int]]":
     """Overwrites ``method`` makes indirectly: a ``self.<sibling>(...)`` call fed a config read."""
     out: "list[tuple[str, str, str, int]]" = []
     for call in walk_nodes(method):
@@ -221,7 +169,7 @@ def _config_via_sibling_calls(method: Any, assigns: dict) -> "list[tuple[str, st
             continue
         if not (isinstance(call.func.value, ast.Name) and call.func.value.id == "self"):
             continue
-        if not any(_reads_config(arg) for arg in [*call.args, *(kw.value for kw in call.keywords)]):
+        if not any(_reads_config(arg, tree) for arg in [*call.args, *(kw.value for kw in call.keywords)]):
             continue
         for attr, line in assigns.get(call.func.attr, []):
             out.append((method.name, call.func.attr, attr, line))
@@ -286,7 +234,7 @@ def scan_constructor_param_overwritten(
 
             reported: set[tuple[str, int]] = set()
 
-            for method_name, via, attr, stmt_line in sorted(_overwrite_candidates(methods, init, bound)):
+            for method_name, via, attr, stmt_line in sorted(_overwrite_candidates(methods, init, bound, tree)):
 
                 if (attr, stmt_line) in reported:
 

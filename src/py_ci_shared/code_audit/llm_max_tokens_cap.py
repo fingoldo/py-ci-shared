@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+from typing import Optional
 
-from .._core.shared_helpers import name_bindings
+from .._core.aliases import ImportAliases
+from .._core.shared_helpers import constant_of, name_bindings
+from .._core.unparse import unparse_stable
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_llm_call_missing_max_tokens_cap"]
@@ -15,7 +18,7 @@ __all__ = ["scan_llm_call_missing_max_tokens_cap"]
 _CAPPED_METHOD_NAMES: frozenset[str] = frozenset({"generate", "generate_json", "generate_batch"})
 
 
-def _is_zero_literal(node: ast.expr) -> bool:
+def _is_zero_literal(node: Optional[ast.expr]) -> bool:
     """True if ``node`` is the bare integer literal ``0``.
 
     Not ``== 0``: that is also true of ``False`` and ``0.0``, and ``max_tokens=False`` is a
@@ -24,20 +27,17 @@ def _is_zero_literal(node: ast.expr) -> bool:
     return isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool) and node.value == 0
 
 
-def _provider_var_names(tree: ast.AST) -> set[str]:
-    """Every simple name assigned from a ``get_llm_provider(...)`` call, directly or through a wrapper.
+def _makes_provider(node: ast.AST, aliases: ImportAliases) -> bool:
+    """Whether *node* calls ``get_llm_provider(...)``, directly or inside a wrapper: ``provider = get_llm_provider(...)``,
+    ``get_llm_provider(...).generate(...)``.
 
-    The assigned value is searched rather than matched: a call site that wraps the factory -
+    The value is searched rather than matched: a call site that wraps the factory -
     ``provider = archived(get_llm_provider(...))``, a decorator-style helper, a retry shim - is the same
     provider, and matching only the bare form made this scanner blind to every wrapped one. Found 2026-09-13
     in autopsia, where wrapping nine call sites for an attempt archive silently retired a live finding: the
     baselined uncapped call in ``parse.py`` stopped being reported, and nothing about the call had changed.
     """
-    return {
-        name
-        for name, value in name_bindings(tree)
-        if any(isinstance(inner, ast.Call) and isinstance(inner.func, ast.Name) and inner.func.id == "get_llm_provider" for inner in walk_nodes(value))
-    }
+    return any(isinstance(inner, ast.Call) and aliases.called(inner) == "get_llm_provider" for inner in walk_nodes(node))
 
 
 def scan_llm_call_missing_max_tokens_cap(
@@ -75,9 +75,10 @@ def scan_llm_call_missing_max_tokens_cap(
         tree = _safe_parse(py)
         if tree is None:
             continue
-        provider_vars = _provider_var_names(tree)
-        if not provider_vars:
+        aliases = ImportAliases.from_tree(tree)
+        if not _makes_provider(tree, aliases):
             continue
+        provider_vars = {name for name, value in name_bindings(tree) if _makes_provider(value, aliases)}
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
 
@@ -87,10 +88,11 @@ def scan_llm_call_missing_max_tokens_cap(
             func = node.func
             if not (isinstance(func, ast.Attribute) and func.attr in _CAPPED_METHOD_NAMES):
                 continue
-            if not (isinstance(func.value, ast.Name) and func.value.id in provider_vars):
+            provider = func.value
+            if not (provider.id in provider_vars if isinstance(provider, ast.Name) else _makes_provider(provider, aliases)):
                 continue
             max_tokens_kw = next((kw for kw in node.keywords if kw.arg == "max_tokens"), None)
-            if max_tokens_kw is not None and not _is_zero_literal(max_tokens_kw.value):
+            if max_tokens_kw is not None and not _is_zero_literal(constant_of(max_tokens_kw.value, tree)):
                 continue  # an explicit, non-zero cap is passed -- fine
             findings.append(
                 Finding(
@@ -100,7 +102,7 @@ def scan_llm_call_missing_max_tokens_cap(
                     line=node.lineno,
                     snippet=_line_text(src_lines, node.lineno),
                     detail=(
-                        f"{func.value.id}.{func.attr}(...) has no explicit, non-zero max_tokens -- this "
+                        f"{unparse_stable(func)}(...) has no explicit, non-zero max_tokens -- this "
                         "defaults to 0 ('use provider max'), an unbounded-cost/latency output length. Pass an "
                         "explicit, reasoned cap (as a sibling call site elsewhere in the codebase likely already does)."
                     ),

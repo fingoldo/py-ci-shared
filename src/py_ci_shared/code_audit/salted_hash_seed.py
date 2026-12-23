@@ -10,7 +10,7 @@ from .._core.aliases import ImportAliases
 from .._core.node_index import nodes_of
 from .._core.node_index import walk as walk_nodes
 from .._core.scopes import Scope, function_param_names, iter_scopes
-from .._core.shared_helpers import ASSIGNMENTS, assigned_names, final_name
+from .._core.shared_helpers import ASSIGNMENTS, assigned, assigned_names, final_name, target_parts
 from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt
 
 __all__ = ["scan_salted_hash_seeds"]
@@ -55,34 +55,25 @@ def _salted_names(scope: Scope) -> frozenset[str]:
     return frozenset(name for name in names - parameters if bound[name] == 1)
 
 
-def _target_names(stmt: ast.Assign | ast.AnnAssign) -> list[str]:
-    """Plain or attribute names an assignment writes to, lower-cased."""
-    targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
-    names: list[str] = []
-    for target in targets:
-        if isinstance(target, ast.Name):
-            names.append(target.id.lower())
-        elif isinstance(target, ast.Attribute):
-            names.append(target.attr.lower())
-    return names
+def _names_a_seed(target: ast.expr) -> bool:
+    """Whether an assignment target, or a part of the tuple it is, is a name or an attribute with ``seed`` in it."""
+    return any("seed" in (final_name(part) or "").lower() for part in target_parts(target))
 
 
 def _feeds_seed(node: ast.AST, aliases: ImportAliases, salted: frozenset[str]) -> bool:
     """True when *node* is a seed-consuming call or a seed assignment whose value calls the builtin ``hash`` or reads one of the *salted* names."""
     if isinstance(node, ast.Call):
-        if any(_has_builtin_hash(arg, salted) for arg in node.args) and _seeds(node, aliases):
+        if any(_has_builtin_hash(arg, salted) for arg in (*node.args, *(kw.value for kw in node.keywords))) and _seeds(node, aliases):
             return True
         return any(kw.arg in _SEED_KEYWORDS and _has_builtin_hash(kw.value, salted) for kw in node.keywords)
-    if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
-        return any("seed" in name for name in _target_names(node)) and _has_builtin_hash(node.value, salted)
-    return False
+    return any(_names_a_seed(target) and _has_builtin_hash(value, salted) for target, value in assigned(node))
 
 
 def _seed_lines(tree: ast.Module) -> list[int]:
     """The lines on which a ``hash(...)`` feeds a seed, each once, in order."""
     aliases = ImportAliases.from_tree(tree)
     salted_in = {id(node): names for scope in iter_scopes(tree) for names in (_salted_names(scope),) if names for node in scope.nodes}
-    nodes = nodes_of(tree, ast.Call, ast.Assign, ast.AnnAssign)
+    nodes = nodes_of(tree, ast.Call, *ASSIGNMENTS)
     return sorted({node.lineno for node in nodes if _feeds_seed(node, aliases, salted_in.get(id(node), frozenset()))})
 
 

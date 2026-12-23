@@ -6,6 +6,7 @@ import ast
 import re
 from pathlib import Path
 
+from .._core.shared_helpers import argument, constant_of, text_of, value_behind
 from ._base import walk_tree, Finding, is_test_file, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 from ._batched import corpus_index, merge_lists, merge_sets, merge_tuple
 
@@ -35,12 +36,27 @@ _CALL_RECORD_ATTRS = {"call_args", "call_args_list", "mock_calls", "call_count"}
 
 _HAS_DIGIT = re.compile(r"\d")
 
+#: Stands for a value that the code writes into the message itself, before the logger sees it.
+_RENDERED = "\x00"
+_PERCENT_FIELD = re.compile(r"%(?:\(\w+\))?[-#0 +]*[\d*]*(?:\.[\d*]+)?[hlL]?[a-zA-Z]")
+_BRACE_FIELD = re.compile(r"\{[^{}]*\}")
+
+
+def _message_template(message: ast.expr, tree: ast.Module) -> str:
+    """The text of a log message, ``\\x00`` for each value that an f-string, ``+``, ``%`` or ``.format(...)`` writes into it before the call."""
+    message = value_behind(message, tree)
+    if isinstance(message, ast.BinOp) and isinstance(message.op, ast.Mod):
+        return _PERCENT_FIELD.sub(_RENDERED, text_of(message.left, tree, unknown=_RENDERED) or "")
+    if isinstance(message, ast.Call) and isinstance(message.func, ast.Attribute) and message.func.attr == "format":
+        return _BRACE_FIELD.sub(_RENDERED, text_of(message.func.value, tree, unknown=_RENDERED) or "")
+    return text_of(message, tree, unknown=_RENDERED) or ""
+
 
 @corpus_index(merge_tuple(merge_sets, merge_lists))
-def _format_strings(root: Path, exclude_dirs: frozenset[str]) -> tuple[set[str], list[list[str]]]:
+def _format_strings(root: Path, exclude_dirs: frozenset[str]) -> tuple[set[str], list[str]]:
     """Logger message formats, split by WHEN they are formatted.
 
-    Returns (lazy `%`-style formats, eager f-string literal-part lists).
+    Returns (lazy `%`-style formats, eager templates with ``\\x00`` for each value the code writes into the text itself).
 
     The distinction is the whole rule. `log.warning("%s: only %d", a, b)` defers formatting,
     so the values never reach the record. `log.warning(f"{a}: only {b}")` formats EAGERLY,
@@ -48,7 +64,7 @@ def _format_strings(root: Path, exclude_dirs: frozenset[str]) -> tuple[set[str],
     together reported two honest f-string assertions as bugs on the first real run.
     """
     formats: set[str] = set()
-    eager: list[list[str]] = []
+    eager: list[str] = []
     for py in _iter_py_files(root, exclude_dirs):
         tree = _safe_parse(py)
         if tree is None:
@@ -56,23 +72,21 @@ def _format_strings(root: Path, exclude_dirs: frozenset[str]) -> tuple[set[str],
         for node in walk_tree(tree):
             if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
                 continue
-            if node.func.attr not in _LOG_LEVELS or not node.args:
+            if node.func.attr not in _LOG_LEVELS:
                 continue
             # `logger.log(LEVEL, fmt, ...)` puts the level first: the format string is args[1].
             # Harvesting args[0] there collected the level object as a "format", so the real format
             # was never known and every assertion against it was reported.
-            index = 1 if node.func.attr == "log" else 0
-            if len(node.args) <= index:
-                continue
-            first = node.args[index]
-            if isinstance(first, ast.Constant) and isinstance(first.value, str):
-                formats.add(first.value)
-            elif isinstance(first, ast.JoinedStr):
-                eager.append([p.value for p in first.values if isinstance(p, ast.Constant) and isinstance(p.value, str)])
+            message = argument(node, 1 if node.func.attr == "log" else 0, "msg")
+            template = _message_template(message, tree) if message is not None else ""
+            if _RENDERED in template:
+                eager.append(template)
+            elif template:
+                formats.add(template)
     return formats, eager
 
 
-def _could_be_an_eager_rendering(literal: str, eager: list[list[str]]) -> bool:
+def _could_be_an_eager_rendering(literal: str, eager: list[str]) -> bool:
     """Could *literal* appear in some f-string's rendered output?
 
     An f-string renders its literal parts with values spliced between them, so an asserted
@@ -83,11 +97,10 @@ def _could_be_an_eager_rendering(literal: str, eager: list[list[str]]) -> bool:
     fragments = [f for f in re.split(r"\d+", literal) if len(f.strip()) > 2]
     if not fragments:
         return False
-    for parts in eager:
-        joined = "\x00".join(parts)
+    for template in eager:
         cursor = 0
         for fragment in fragments:
-            found = joined.find(fragment, cursor)
+            found = template.find(fragment, cursor)
             if found < 0:
                 break
             cursor = found + len(fragment)
@@ -125,18 +138,19 @@ def _assertion_expression(node: ast.AST) -> ast.expr | None:
     return None
 
 
-def _asserted_literals(test: ast.AST) -> list[str]:
+def _asserted_literals(test: ast.AST, tree: ast.Module) -> list[str]:
     """String literals this assertion compares against something."""
-    out: list[str] = []
+    compared: list[ast.expr] = []
     for node in walk_nodes(test):
         if isinstance(node, ast.Compare):
-            out.extend(side.value for side in [node.left, *node.comparators] if isinstance(side, ast.Constant) and isinstance(side.value, str))
+            compared += [node.left, *node.comparators]
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in _UNITTEST_ASSERTIONS:
-            out.extend(arg.value for arg in node.args if isinstance(arg, ast.Constant) and isinstance(arg.value, str))
-    return out
+            compared += node.args
+    constants = [constant_of(side, tree) for side in compared]
+    return [constant.value for constant in constants if constant is not None and isinstance(constant.value, str)]
 
 
-def _is_unrenderable_literal(literal: str, formats: set[str], eager: list[list[str]]) -> bool:
+def _is_unrenderable_literal(literal: str, formats: set[str], eager: list[str]) -> bool:
     """True when *literal* is a message-text-plus-digit assertion that no rendered log record could ever contain."""
     if not _HAS_DIGIT.search(literal):
         return False
@@ -188,7 +202,7 @@ def scan_lazy_log_assertion(
             record = _touches_a_log_record(expression)
             if record is None:
                 continue
-            for literal in _asserted_literals(expression):
+            for literal in _asserted_literals(expression, tree):
                 if not _is_unrenderable_literal(literal, formats, eager):
                     continue
                 findings.append(

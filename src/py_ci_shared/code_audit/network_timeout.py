@@ -9,7 +9,7 @@ from typing import NamedTuple, Optional
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, child_nodes
 from .._core.aliases import ImportAliases
 from .._core.node_index import tree_memo
-from .._core.shared_helpers import constant_of
+from .._core.shared_helpers import ASSIGNMENTS, assigned, constant_of
 
 __all__ = ["scan_missing_network_timeout"]
 
@@ -103,12 +103,8 @@ def _bindings_in(nodes: list[ast.AST], tree: ast.AST, aliases: ImportAliases) ->
     """``{receiver key -> the client bound to it}`` for every assignment or ``with ... as`` among ``nodes``."""
     out: dict[str, _Client] = {}
     for node in nodes:
-        pairs: list[tuple[ast.expr, Optional[ast.expr]]] = []
-        if isinstance(node, ast.Assign):
-            pairs = [(t, node.value) for t in node.targets]
-        elif isinstance(node, ast.AnnAssign) and node.value is not None:
-            pairs = [(node.target, node.value)]
-        elif isinstance(node, ast.withitem) and node.optional_vars is not None:
+        pairs = assigned(node) if isinstance(node, ASSIGNMENTS) else []
+        if isinstance(node, ast.withitem) and node.optional_vars is not None:
             pairs = [(node.optional_vars, node.context_expr)]
         for target, value in pairs:
             key = _receiver_key(target)

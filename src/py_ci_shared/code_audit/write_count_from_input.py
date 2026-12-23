@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import ast
 from .._core.unparse import unparse_stable
-from .._core.shared_helpers import assigned, assigned_names
+from .._core.shared_helpers import assigned, assigned_names, text_of
+from .._core.source import spelled_out
+from .._core.sql_text import sql_text
 import re
 from pathlib import Path
 from typing import Union
@@ -18,11 +20,8 @@ from ._base import (
     _subscript_index,
     _iter_py_files,
     _line_text,
-    _module_sql_constants,
     _read_src_lines,
     _safe_parse,
-    _sql_text,
-    _string_constants_in_body,
 )
 import logging
 
@@ -100,14 +99,10 @@ def _receiving_calls(stmts: list[ast.stmt], names: set[str]) -> list[ast.Call]:
     ]
 
 
-def _skips_rows(node: ast.AST, constants: dict[str, str]) -> bool:
+def _skips_rows(node: ast.AST, tree: ast.Module) -> bool:
     """True if *node* carries the SQL of an insert that can write fewer rows than it is handed."""
-    for sub in walk_nodes(node):
-        if isinstance(sub, (ast.Constant, ast.JoinedStr, ast.Name, ast.Attribute)):
-            text = _sql_text(sub, constants)
-            if text and _SKIPPING_INSERT.search(text):
-                return True
-    return False
+    parts = [sub for sub in walk_nodes(node) if isinstance(sub, (ast.Constant, ast.JoinedStr, ast.BinOp, ast.Name, ast.Attribute))]
+    return any(_SKIPPING_INSERT.search(sql_text(part, tree)) for part in parts)
 
 
 def _helper_of(call: ast.Call, helpers: dict[str, _FuncDef]) -> _FuncDef | None:
@@ -123,14 +118,14 @@ def _helper_of(call: ast.Call, helpers: dict[str, _FuncDef]) -> _FuncDef | None:
 def _writes_lossily(
     stmts: list[ast.stmt],
     names: set[str],
-    constants: dict[str, str],
+    tree: ast.Module,
     helpers: dict[str, _FuncDef],
     hops: int,
 ) -> bool:
     """True if a call handed rows from *names* is an insert that can skip some, directly or *hops* helpers down."""
     names = _derived(stmts, names)
     for call in _receiving_calls(stmts, names):
-        if _skips_rows(call, constants):
+        if _skips_rows(call, tree):
             return True
         helper = _helper_of(call, helpers) if hops else None
         if helper is None:
@@ -141,28 +136,24 @@ def _writes_lossily(
         bound = {params[i] for i, arg in enumerate(call.args) if i < len(params) and _reads(arg, names)}
         bound |= {k.arg for k in call.keywords if k.arg and _reads(k.value, names)}
         body = _docless(helper.body)
-        if bound and _writes_lossily(body, bound, {**constants, **_string_constants_in_body(body)}, helpers, hops - 1):
+        if bound and _writes_lossily(body, bound, tree, helpers, hops - 1):
             return True
     return False
 
 
-def _counter_label(target: ast.expr) -> str:
+def _counter_label(target: ast.expr, tree: ast.Module) -> str:
     """What a counter assignment writes to, lower-cased: ``stats`` plus its key for ``self.stats["x"]``."""
     key = ""
     if isinstance(target, ast.Subscript):
-        index = _subscript_index(target)  # 3.8 wraps the key in ast.Index; `.slice` alone never matched a Constant there
-        if isinstance(index, ast.Constant) and isinstance(index.value, str):
-            key = index.value
-        elif isinstance(index, ast.JoinedStr):
-            key = "".join(v.value for v in index.values if isinstance(v, ast.Constant) and isinstance(v.value, str))
+        key = text_of(_subscript_index(target), tree, unknown="") or ""  # 3.8 wraps the key in ast.Index; `.slice` alone never matched a Constant there
         target = target.value
     name = target.id if isinstance(target, ast.Name) else target.attr if isinstance(target, ast.Attribute) else ""
     return f"{name} {key}".lower()
 
 
-def _is_write_counter(target: ast.expr) -> bool:
+def _is_write_counter(target: ast.expr, tree: ast.Module) -> bool:
     """True if *target* is named as a count of rows written rather than rows read."""
-    label = _counter_label(target)
+    label = _counter_label(target, tree)
     if any(w in label for w in _INPUT_WORDS):
         return False
     if any(w in label for w in _COUNTER_WORDS):
@@ -203,7 +194,7 @@ def _measured_names(value: ast.expr) -> list[str]:
     return [args[0].id] if len(args) == 1 and isinstance(args[0], ast.Name) else []
 
 
-def _counter_assignments(stmts: list[ast.stmt]) -> list[tuple[ast.stmt, ast.expr, str]]:
+def _counter_assignments(stmts: list[ast.stmt], tree: ast.Module) -> list[tuple[ast.stmt, ast.expr, str]]:
     """``(statement, target, measured name)`` for each ``counter = len(x)`` / ``counter += len(x)``."""
     out: list[tuple[ast.stmt, ast.expr, str]] = []
     for stmt in stmts:
@@ -211,7 +202,7 @@ def _counter_assignments(stmts: list[ast.stmt]) -> list[tuple[ast.stmt, ast.expr
             if not isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)) or (isinstance(node, ast.AugAssign) and not isinstance(node.op, ast.Add)):
                 continue
             for target, value in [(node.target, node.value)] if isinstance(node, ast.AugAssign) else assigned(node):
-                if _is_write_counter(target):
+                if _is_write_counter(target, tree):
                     out += [(node, target, name) for name in _measured_names(value)]
     return out
 
@@ -225,18 +216,17 @@ def _module_functions(tree: ast.Module) -> dict[str, _FuncDef]:
     return out
 
 
-def _function_findings(fn: _FuncDef, rel: str, src_lines: list[str], module_constants: dict, helpers: dict[str, _FuncDef]) -> list[Finding]:
+def _function_findings(fn: _FuncDef, rel: str, src_lines: list[str], tree: ast.Module, helpers: dict[str, _FuncDef]) -> list[Finding]:
     """Findings for the counters assigned directly in one function's own statements."""
     out: list[Finding] = []
     body = _docless(fn.body)
     # Nested functions are their own scope; each is visited by the outer walk.
     own = [s for s in body if not isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
-    assignments = _counter_assignments(own)
+    assignments = _counter_assignments(own, tree)
     if not assignments:
         return out
-    constants = {**module_constants, **_string_constants_in_body(body)}
     for stmt, target, name in assignments:
-        if not _writes_lossily(own, {name}, constants, helpers, hops=1):
+        if not _writes_lossily(own, {name}, tree, helpers, hops=1):
             continue
         out.append(
             Finding(
@@ -286,16 +276,15 @@ def scan_write_counted_from_input(
     unreadable: list[str] = []
     for py in _iter_py_files(root, exclude_dirs):
         try:
-            raw = py.read_text(encoding="utf-8", errors="replace").lower()
+            raw = spelled_out(py.read_text(encoding="utf-8", errors="replace")).lower()
         except OSError as exc:
             unreadable.append(f"{py}: {exc}")
             continue
-        if "len(" not in raw or not ("conflict" in raw or "ignore" in raw):
+        if "len" not in raw or not ("conflict" in raw or "ignore" in raw):
             continue
         tree = _safe_parse(py)
         if tree is None:
             continue
-        module_constants = _module_sql_constants(tree)
         helpers = _module_functions(tree)
         # Read once per file rather than lazily: _read_src_lines returns an empty list on a read failure, not
         # None, so a "have I read it yet" guard could not tell the two apart.
@@ -304,7 +293,7 @@ def scan_write_counted_from_input(
         for fn in walk_tree(tree):
             if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
-            findings.extend(_function_findings(fn, rel, src_lines, module_constants, helpers))
+            findings.extend(_function_findings(fn, rel, src_lines, tree, helpers))
     if unreadable:
         logger.warning("%d file(s) could not be read and were not scanned: %s", len(unreadable), "; ".join(unreadable))
     return findings

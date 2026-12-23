@@ -7,6 +7,7 @@ from .._core.ast_try import TRY_NODES
 from pathlib import Path
 from collections.abc import Iterator
 
+from .._core.aliases import ImportAliases
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt, walk_nodes, child_nodes
 
 __all__ = ["scan_retry_loops"]
@@ -63,26 +64,14 @@ def _loop_has_bounding_raise(loop: ast.While) -> bool:
     return any(isinstance(node, ast.Raise) for node in _own_nodes(loop))
 
 
-def _try_has_sleep_or_continue(node: ast.AST) -> bool:
+def _is_sleep(node: ast.AST, aliases: ImportAliases) -> bool:
+    """True for a call of a function or method named ``sleep``."""
+    return isinstance(node, ast.Call) and aliases.called(node) == "sleep"
+
+
+def _try_has_sleep_or_continue(node: ast.AST, aliases: ImportAliases) -> bool:
     """True if ``node``'s subtree contains a ``continue`` or a call to a function/method named ``sleep``."""
-    for n in walk_nodes(node):
-        if isinstance(n, ast.Continue):
-            return True
-        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "sleep":
-            return True
-        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "sleep":
-            return True
-    return False
-
-
-def _except_has_sleep(handler: ast.ExceptHandler) -> bool:
-    """True if ``handler``'s body contains a call to a function/method named ``sleep``."""
-    for n in walk_nodes(handler):
-        if isinstance(n, ast.Call) and (
-            (isinstance(n.func, ast.Attribute) and n.func.attr == "sleep") or (isinstance(n.func, ast.Name) and n.func.id == "sleep")
-        ):
-            return True
-    return False
+    return any(isinstance(n, ast.Continue) or _is_sleep(n, aliases) for n in walk_nodes(node))
 
 
 def _try_body_has_blocking_wait_with_timeout(try_node: ast.Try) -> bool:
@@ -151,15 +140,16 @@ def scan_retry_loops(
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
         for node in walk_tree(tree):
-            if not (isinstance(node, ast.While) and isinstance(node.test, ast.Constant) and node.test.value is True):
+            if not (isinstance(node, ast.While) and isinstance(node.test, ast.Constant) and node.test.value):  # `while 1:` too
                 continue
             try_nodes = [n for n in walk_nodes(node) if isinstance(n, TRY_NODES)]
             if not try_nodes:
                 continue
-            has_retry_shape = any(_try_has_sleep_or_continue(t) for t in try_nodes)
+            aliases = ImportAliases.from_tree(tree)
+            has_retry_shape = any(_try_has_sleep_or_continue(t, aliases) for t in try_nodes)
             if not has_retry_shape:
                 continue
-            any_except_has_sleep = any(_except_has_sleep(h) for t in try_nodes for h in t.handlers)
+            any_except_has_sleep = any(_is_sleep(n, aliases) for t in try_nodes for h in t.handlers for n in walk_nodes(h))
             any_blocking_wait = any(_try_body_has_blocking_wait_with_timeout(t) for t in try_nodes)
             if not any_except_has_sleep and not any_blocking_wait:
                 check = "busy_retry_loop"

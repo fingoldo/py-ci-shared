@@ -6,16 +6,15 @@ import ast
 import re
 from pathlib import Path
 
+from .._core.sql_text import sql_text
 from ._base import (
     walk_tree,
     Finding,
     _DEFAULT_EXCLUDE_DIRS,
     _iter_py_files,
     _line_text,
-    _module_sql_constants,
     _read_src_lines,
     _safe_parse,
-    _sql_text,
     is_line_exempt,
     walk_nodes,
 )
@@ -153,10 +152,9 @@ def _string_constants(tree: ast.Module) -> list[tuple[ast.expr, str]]:
     docstring_ids = _docstring_constant_ids(tree)
     # An f-string is a JoinedStr whose literal pieces are SPLIT at every interpolation, so
     # `SELECT` and `LIMIT` land in different Constant nodes and no single node passes both gates.
-    # `_base._sql_text` reassembles it, rendering each interpolation as `?`, which keeps the
+    # `sql_text` reassembles it, rendering an interpolation nobody can read here as `?`, which keeps the
     # recovered text matchable -- without it all three SQL-lint scanners were blind to every
     # interpolated query, the common shape.
-    constants = _module_sql_constants(tree)
     inside_fstring: set[int] = set()
     joined: list[tuple[ast.expr, str]] = []
     for n in walk_tree(tree):
@@ -165,9 +163,7 @@ def _string_constants(tree: ast.Module) -> list[tuple[ast.expr, str]]:
         for part in walk_nodes(n):
             if isinstance(part, ast.Constant):
                 inside_fstring.add(id(part))
-        text = _sql_text(n, constants)
-        if text:
-            joined.append((n, text))
+        joined.append((n, sql_text(n, tree)))
     out: list[tuple[ast.expr, str]] = []
     for n in walk_tree(tree):
         if isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in docstring_ids and id(n) not in inside_fstring:

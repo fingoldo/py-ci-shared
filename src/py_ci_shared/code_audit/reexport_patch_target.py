@@ -16,6 +16,9 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from .._core.aliases import ImportAliases
+from .._core.node_index import nodes_of
+from .._core.shared_helpers import argument, constant_of, head_name
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["scan_reexport_patch_target"]
@@ -44,45 +47,21 @@ def _reexported_names(tree: ast.Module) -> dict[str, str]:
 
 
 def _patched_targets(tree: ast.Module) -> list[tuple[str, str, int]]:
-    """``(module_expr, attribute_name, lineno)`` for every monkeypatch-shaped call in a test file.
+    """``(dotted module, attribute name, lineno)`` for every monkeypatch-shaped call in a test file.
 
-    Covers ``monkeypatch.setattr(mod, "name", ...)``, ``mock.patch.object(mod, "name")`` and the bare
-    ``setattr(mod, "name", ...)`` form. Only the two-positional-argument shape is read: the
-    string-target form (``patch("pkg.mod.name")``) names its module in the string itself and is
-    resolved by a different rule, so reporting it here would be guesswork.
+    Recognises ``monkeypatch.setattr(mod, "name", ...)`` and ``patch.object(mod, "name", ...)``, where ``mod`` is reached through an import.
+    A string target naming the module outright is deliberately NOT included: resolving it is the
+    caller's own business and it is not what makes this defect easy to write.
     """
+    aliases = ImportAliases.from_tree(tree)
     out: list[tuple[str, str, int]] = []
-    for node in walk_tree(tree):
-        if not isinstance(node, ast.Call) or len(node.args) < 2:
+    for node in nodes_of(tree, ast.Call):
+        target, attr = argument(node, 0, "target"), constant_of(argument(node, 1, "name", "attribute"), tree)
+        if aliases.called(node) not in _PATCH_CALLS or target is None or attr is None or not isinstance(attr.value, str):
             continue
-        func = node.func
-        name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
-        if name not in _PATCH_CALLS:
-            continue
-        target, attr = node.args[0], node.args[1]
-        if not isinstance(attr, ast.Constant) or not isinstance(attr.value, str):
-            continue
-        module_expr = target.id if isinstance(target, ast.Name) else (target.attr if isinstance(target, ast.Attribute) else "")
-        if module_expr:
-            out.append((module_expr, attr.value, node.lineno))
-    return out
-
-
-def _module_aliases(tree: ast.Module) -> dict[str, str]:
-    """``{local_name: dotted_module}`` for ``import a.b as c`` and ``from a import b`` module imports.
-
-    A test almost never patches a module under its own dotted path - it binds a short alias first
-    (``import autopsia.reason.clinical as clinical``), so the alias has to be resolved back to the
-    real module before its file can be found.
-    """
-    out: dict[str, str] = {}
-    for node in walk_tree(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                out[alias.asname if alias.asname is not None else alias.name.split(".")[0]] = alias.name
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            for alias in node.names:
-                out[alias.asname if alias.asname is not None else alias.name] = f"{node.module}.{alias.name}"
+        module = aliases.qualified_name(target) if aliases.is_imported(head_name(target) or "") else None
+        if module:
+            out.append((module, attr.value, node.lineno))
     return out
 
 
@@ -165,13 +144,9 @@ def scan_reexport_patch_target(
         if not patched:
             continue
         src_lines = _read_src_lines(py)
-        aliases = _module_aliases(tree)
         rel = py.relative_to(root).as_posix()
 
-        for module_expr, attr, lineno in patched:
-            dotted = aliases.get(module_expr)
-            if not dotted:
-                continue
+        for dotted, attr, lineno in patched:
             origin = _reexport_origin(dotted, attr, roots)
             if origin is None:
                 continue

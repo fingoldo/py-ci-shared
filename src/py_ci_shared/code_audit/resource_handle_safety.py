@@ -6,7 +6,9 @@ import ast
 from pathlib import Path
 from typing import Optional
 
-from .._core.shared_helpers import assigned_names
+from .._core.aliases import ImportAliases
+from .._core.node_index import nodes_of
+from .._core.shared_helpers import argument, assigned_names
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt, walk_nodes, child_nodes
 
 __all__ = ["scan_resource_handle_safety"]
@@ -14,7 +16,7 @@ __all__ = ["scan_resource_handle_safety"]
 # --- resource-acquisition calls not wrapped in `with` ----------------------
 
 
-def _is_resource_call(call: ast.Call) -> bool:
+def _is_resource_call(call: ast.Call, aliases: ImportAliases) -> bool:
     """Match the resource-acquisition calls this scanner audits:
     * bare ``open(...)``
     * ``tempfile.NamedTemporaryFile(...)`` / ``tempfile.TemporaryFile(...)`` /
@@ -24,18 +26,10 @@ def _is_resource_call(call: ast.Call) -> bool:
       ``io.open``, ``gzip.open``, ``codecs.open``: each leaks a handle exactly as bare ``open`` does
     * ``socket.socket(...)``
     """
-    func = call.func
-    if isinstance(func, ast.Name):
-        return func.id == "open"
-    if isinstance(func, ast.Attribute):
-        if func.attr in {"NamedTemporaryFile", "TemporaryFile", "SpooledTemporaryFile"}:
-            return True
-        if func.attr in {"Popen", "open"}:
-            return True
-        # `socket.socket(...)` only -- a bare `socket(...)` name is too ambiguous to claim.
-        if func.attr == "socket" and isinstance(func.value, ast.Name) and func.value.id == "socket":
-            return True
-    return False
+    if aliases.called(call) in {"open", "Popen", "NamedTemporaryFile", "TemporaryFile", "SpooledTemporaryFile"}:
+        return True
+    # `socket.socket(...)` only -- a bare `socket(...)` that no import explains is too ambiguous to claim.
+    return aliases.qualified_name(call) == "socket.socket"
 
 
 def _build_parent_map(tree: ast.AST) -> dict:
@@ -69,30 +63,16 @@ def _is_under_with_statement(call: ast.Call, chain: list) -> bool:
     return False
 
 
-def _names_closed_by_atexit(tree: ast.AST) -> set[str]:
+def _names_closed_by_atexit(tree: ast.Module, aliases: ImportAliases) -> set[str]:
     """Names ``X`` for which the module registers ``atexit.register(X.close)``: a handle kept open for the whole
     process and closed at interpreter exit is released by its owner's documented choice."""
-    names: set[str] = set()
-    for node in walk_tree(tree):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "register"
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == "atexit"
-            and node.args
-            and isinstance(node.args[0], ast.Attribute)
-            and node.args[0].attr == "close"
-            and isinstance(node.args[0].value, ast.Name)
-        ):
-            names.add(node.args[0].value.id)
-    return names
+    registered = [argument(call, 0, "func") for call in nodes_of(tree, ast.Call) if aliases.qualified_name(call) == "atexit.register"]
+    return {func.value.id for func in registered if isinstance(func, ast.Attribute) and func.attr == "close" and isinstance(func.value, ast.Name)}
 
 
-def _is_bound_to_closed_at_exit(call: ast.Call, parent_map: dict, closed_at_exit: set[str]) -> bool:
+def _is_bound_to_closed_at_exit(call: ast.Call, chain: list, closed_at_exit: set[str]) -> bool:
     """True when the call is the value of ``X = open(...)`` and ``X`` is closed by ``atexit`` in this module."""
-    parent = parent_map.get(id(call))
-    return parent is not None and any(name in closed_at_exit for name, _ in assigned_names(parent))
+    return any(value is call and name in closed_at_exit for ancestor in chain for name, value in assigned_names(ancestor))
 
 
 def scan_resource_handle_safety(
@@ -122,14 +102,15 @@ def scan_resource_handle_safety(
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
         parent_map = _build_parent_map(tree)
-        closed_at_exit = _names_closed_by_atexit(tree)
+        aliases = ImportAliases.from_tree(tree)
+        closed_at_exit = _names_closed_by_atexit(tree, aliases)
         for node in walk_tree(tree):
-            if not isinstance(node, ast.Call) or not _is_resource_call(node):
+            if not isinstance(node, ast.Call) or not _is_resource_call(node, aliases):
                 continue
             chain = _ancestor_chain_via_parent_map(node, parent_map)
             if _is_under_with_statement(node, chain):
                 continue
-            if _is_bound_to_closed_at_exit(node, parent_map, closed_at_exit):
+            if _is_bound_to_closed_at_exit(node, chain, closed_at_exit):
                 continue
             if is_line_exempt(src_lines, node.lineno, "resource_handle_safety"):
                 continue

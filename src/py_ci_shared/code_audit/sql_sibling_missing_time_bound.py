@@ -6,7 +6,9 @@ import ast
 import re
 from pathlib import Path
 
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, _sql_table_of, _sql_text
+from .._core.shared_helpers import assigned_names
+from .._core.sql_text import sql_text
+from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, _sql_table_of
 
 __all__ = ["scan_sql_sibling_missing_time_bound"]
 
@@ -53,17 +55,8 @@ _TIME_BOUND = re.compile(
 
 def _module_sql(tree: ast.Module) -> list[tuple[str, str, int]]:
     """(constant name, sql, line) for every module-level string constant holding a SELECT."""
-    found: list[tuple[str, str, int]] = []
-    for stmt in tree.body:
-        targets = list(stmt.targets) if isinstance(stmt, ast.Assign) else ([stmt.target] if isinstance(stmt, ast.AnnAssign) else [])
-        value = stmt.value if isinstance(stmt, (ast.Assign, ast.AnnAssign)) else None
-        if value is None:
-            continue
-        sql = _sql_text(value, {})
-        if not sql or not _SELECT.search(sql):
-            continue
-        found.extend((target.id, sql, stmt.lineno) for target in targets if isinstance(target, ast.Name))
-    return found
+    texts = [(name, sql_text(value, tree), stmt.lineno) for stmt in tree.body for name, value in assigned_names(stmt)]
+    return [(name, sql, line) for name, sql, line in texts if _SELECT.search(sql)]
 
 
 def scan_sql_sibling_missing_time_bound(

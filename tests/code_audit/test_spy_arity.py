@@ -207,9 +207,8 @@ def caller():
     assert findings == []  # broken test file skipped, no crash
 
 
-def test_stale_test_spy_arity_patch_call_with_no_positional_args_skipped(tmp_path: Path):
-    """A patch(...) call with no positional args at all (e.g. patch(target=..., side_effect=...))
-    has no target string to resolve -- must be skipped, not crash on an index error."""
+def test_stale_test_spy_arity_reads_a_target_given_by_name(tmp_path: Path):
+    """``patch(target=..., side_effect=...)`` is the same call as ``patch(..., side_effect=...)``."""
     _write(tmp_path, "prod_module.py", """
 def build_rows(tables, cid, node, memo=None):
     pass
@@ -228,7 +227,22 @@ def test_foo():
         pass
 """)
     findings = scan_stale_test_spy_arity(tmp_path)
-    assert findings == []
+    assert [(finding.file, finding.line) for finding in findings] == [("test_prod_module.py", 3)]
+
+
+def test_stale_test_spy_arity_patch_call_without_a_target_is_skipped(tmp_path: Path):
+    """A ``patch(side_effect=...)`` call names no target: skipped, no crash."""
+    _write(tmp_path, "test_prod_module.py", """
+from unittest.mock import patch
+
+def spy(tables, cid, node):
+    pass
+
+def test_foo():
+    with patch(side_effect=spy):
+        pass
+""")
+    assert scan_stale_test_spy_arity(tmp_path) == []
 
 
 def test_stale_test_spy_arity_side_effect_not_a_bare_name_skipped(tmp_path: Path):

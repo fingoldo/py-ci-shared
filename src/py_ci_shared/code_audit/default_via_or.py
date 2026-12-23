@@ -9,9 +9,12 @@ import logging
 import re
 
 import ast
+from .._core.aliases import ImportAliases
 from .._core.node_index import _FIELDS, nodes_of
+from .._core.shared_helpers import constant_of, name_bindings, union_members, value_behind
 from .._core.unparse import unparse_stable
 from pathlib import Path
+from typing import NamedTuple
 
 from ._base import (
     Finding,
@@ -21,7 +24,6 @@ from ._base import (
     _read_src_lines,
     _safe_parse,
     is_line_exempt,
-    _subscript_index,
     walk_nodes,
     child_nodes,
 )
@@ -70,22 +72,16 @@ def _is_trivial_default(value: ast.AST) -> bool:
     return False
 
 
-def _get_call_key(node: ast.AST) -> str | None:
+def _get_call_key(node: ast.AST, tree: ast.AST) -> str | None:
     """The string key of a ``<obj>.get("key")`` / ``<obj>.get("key", d)``
-    call, or None when ``node`` isn't that shape."""
-    if (
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "get"
-        and node.args
-        and isinstance(node.args[0], ast.Constant)
-        and isinstance(node.args[0].value, str)
-    ):
-        return node.args[0].value
-    return None
+    call, or None when ``node`` isn't such a call."""
+    if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get" and node.args):
+        return None
+    key = constant_of(node.args[0], tree)
+    return key.value if key is not None and isinstance(key.value, str) else None
 
 
-def _is_alias_key_fallback(lhs: ast.AST, rhs: ast.AST) -> bool:
+def _is_alias_key_fallback(lhs: ast.AST, rhs: ast.AST, tree: ast.AST) -> bool:
     """True for ``d.get("notes") or d.get("note")``-style dual-key reads
     where the two keys are obvious ALIASES of one field (one is a
     substring of the other, e.g. ``note``/``notes``,
@@ -96,15 +92,15 @@ def _is_alias_key_fallback(lhs: ast.AST, rhs: ast.AST) -> bool:
     ``effective_cost_usd`` vs ``actual_cost_usd`` -- two different
     fields with different meanings, a confirmed real bug) stay flagged.
     """
-    lhs_key = _get_call_key(lhs)
-    rhs_key = _get_call_key(rhs)
+    lhs_key = _get_call_key(lhs, tree)
+    rhs_key = _get_call_key(rhs, tree)
     if lhs_key is None or rhs_key is None or lhs_key == rhs_key:
         return False
     a, b = lhs_key.lower(), rhs_key.lower()
     return a in b or b in a
 
 
-def _classify(lhs: ast.AST, rhs: ast.AST, symbol: str = "") -> tuple[str, str]:
+def _classify(lhs: ast.AST, rhs: ast.AST, aliases: ImportAliases, symbol: str = "") -> tuple[str, str]:
     """The severity and the site-naming detail for one `or` default site.
 
     Extracted from `scan_default_via_or_trap` purely to keep that function under the complexity gate once
@@ -120,7 +116,7 @@ def _classify(lhs: ast.AST, rhs: ast.AST, symbol: str = "") -> tuple[str, str]:
     detail = f"default-via-or trap candidate: `{_site(lhs, rhs, symbol)}`"
     lhs_inner = _unwrap_lhs(lhs)
     if isinstance(rhs, ast.Constant) and isinstance(rhs.value, int) and rhs.value != 0:
-        if _is_env_get_call(lhs_inner):
+        if _is_env_get_call(lhs_inner, aliases):
             sev = "Low"
             detail = (
                 f"`or {rhs.value}`: LHS is os.environ.get()/os.getenv(), which returns a "
@@ -136,7 +132,7 @@ def _classify(lhs: ast.AST, rhs: ast.AST, symbol: str = "") -> tuple[str, str]:
                 f"defaulting."
             )
     elif isinstance(rhs, ast.Constant) and isinstance(rhs.value, float) and rhs.value != 0.0:
-        if _is_env_get_call(lhs_inner):
+        if _is_env_get_call(lhs_inner, aliases):
             sev = "Low"
             detail = (
                 f"`or {rhs.value}`: LHS is os.environ.get()/os.getenv(), which returns a "
@@ -344,7 +340,7 @@ def _unwrap_lhs(lhs: ast.AST) -> ast.AST:
     return lhs
 
 
-def _is_env_get_call(node: ast.AST) -> bool:
+def _is_env_get_call(node: ast.AST, aliases: ImportAliases) -> bool:
     """True for ``os.environ.get(...)`` / ``os.getenv(...)`` -- both always return ``Optional[str]``
     (or whatever literal default was passed, itself typically a string in this codebase's
     convention of ``os.environ.get("VAR", "3")``). An ``or <int/float literal>`` after one of these
@@ -352,17 +348,10 @@ def _is_env_get_call(node: ast.AST) -> bool:
     the value being OR'd is a STRING, and a non-empty string like ``"0"`` is always truthy in
     Python, so the fallback only fires on an empty-string/unset env var -- not on someone
     legitimately setting the variable to ``"0"``. Confirmed: ``bool('0')`` is ``True``."""
-    if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
-        return False
-    if node.func.attr not in ("get", "getenv"):
-        return False
-    base = node.func.value
-    if isinstance(base, ast.Attribute) and base.attr == "environ" and isinstance(base.value, ast.Name) and base.value.id == "os":
-        return True
-    return isinstance(base, ast.Name) and base.id == "os" and node.func.attr == "getenv"
+    return isinstance(node, ast.Call) and aliases.qualified_name(node) in ("os.environ.get", "os.getenv")
 
 
-def _lhs_is_documented_safe(lhs: ast.AST) -> bool:
+def _lhs_is_documented_safe(lhs: ast.AST, aliases: ImportAliases) -> bool:
     """True when ``lhs`` is a call to a callable whose only falsy return is
     None (or an intentional guard). Suppresses default-via-or noise for the
     ~30 `os.cpu_count() or 1` shapes that aren't actually traps. Drills
@@ -370,14 +359,7 @@ def _lhs_is_documented_safe(lhs: ast.AST) -> bool:
     ``abs``) so ``int(os.cpu_count() or 1)`` and
     ``max(1, np.std(arr) or 1.0)`` both resolve correctly."""
     lhs = _unwrap_lhs(lhs)
-    if not isinstance(lhs, ast.Call):
-        return False
-    func = lhs.func
-    if isinstance(func, ast.Name) and func.id in _DOCUMENTED_SAFE_LHS_FUNCS:
-        return True
-    if isinstance(func, ast.Attribute) and func.attr in _DOCUMENTED_SAFE_LHS_FUNCS:
-        return True
-    return False
+    return isinstance(lhs, ast.Call) and aliases.called(lhs) in _DOCUMENTED_SAFE_LHS_FUNCS
 
 
 # --- boolean-context exclusion ------------------------------------------
@@ -437,16 +419,16 @@ _NONE_RETURNING_METHODS = frozenset({"append", "add", "extend", "update", "write
 _GET_CHAIN_MARKER = re.compile(r"#\s*get-chain-ok:\s*\S")
 
 
-def _is_get_chain_pair(lhs: ast.AST, rhs: ast.AST) -> bool:
+def _is_get_chain_pair(lhs: ast.AST, rhs: ast.AST, tree: ast.AST) -> bool:
     """``d.get("a") or d.get("b")``: two `.get()` lookups. Kept flagged (audit 41-T5): syntactically identical to a numeric
     ``kwargs.get("timeout") or d.get("x")`` that rewrites a real 0, so only a reasoned line marker clears it."""
-    return _get_call_key(lhs) is not None and _get_call_key(rhs) is not None
+    return _get_call_key(lhs, tree) is not None and _get_call_key(rhs, tree) is not None
 
 
-def _get_chain_cleared(lhs: ast.AST, rhs: ast.AST, src_lines: list[str], lineno: int) -> bool:
+def _get_chain_cleared(lhs: ast.AST, rhs: ast.AST, src_lines: list[str], lineno: int, tree: ast.AST) -> bool:
     """True when the pair is a `.get()` chain and line *lineno* carries ``# get-chain-ok: <reason>`` with a non-empty reason.
     Only that line is cleared."""
-    if not _is_get_chain_pair(lhs, rhs) or not 1 <= lineno <= len(src_lines):
+    if not _is_get_chain_pair(lhs, rhs, tree) or not 1 <= lineno <= len(src_lines):
         return False
     return _GET_CHAIN_MARKER.search(src_lines[lineno - 1]) is not None
 
@@ -689,7 +671,7 @@ def _is_regex_group_alternation(lhs: ast.AST, rhs: ast.AST) -> bool:
     return _is_group_call(lhs) and _is_group_call(rhs)
 
 
-def _is_same_key_on_other_receiver(lhs: ast.AST, rhs: ast.AST) -> bool:
+def _is_same_key_on_other_receiver(lhs: ast.AST, rhs: ast.AST, tree: ast.AST) -> bool:
     """True for ``top.get("context_length") or entry.get("context_length")`` -- the SAME key read
     off two different mappings. That is a lookup-chain ("ask the specific record, else the parent
     default record"), not a default-value substitution: both sides are the same field, so a falsy
@@ -700,7 +682,7 @@ def _is_same_key_on_other_receiver(lhs: ast.AST, rhs: ast.AST) -> bool:
         be a string literal: ``_QWERTY_ADJACENT.get(ch) or _YCUKEN_ADJACENT.get(ch)`` (one lookup
         table then its alternate-layout twin) is the same shape as the literal-key form."""
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get" and len(node.args) == 1:
-            return node.func.value, node.args[0]
+            return node.func.value, value_behind(node.args[0], tree)
         return None
 
     lhs_parts, rhs_parts = _get_parts(lhs), _get_parts(rhs)
@@ -713,22 +695,16 @@ def _is_same_key_on_other_receiver(lhs: ast.AST, rhs: ast.AST) -> bool:
     return lhs_key == rhs_key and lhs_recv != rhs_recv
 
 
-def _get_getattr_call(node: ast.AST) -> "tuple[str, ast.AST] | None":
+def _get_getattr_call(node: ast.AST, tree: ast.AST) -> "tuple[str, ast.AST] | None":
     """``(attr_name, default_node)`` for a ``getattr(obj, "name", default)`` three-arg call, or
     None when ``node`` isn't that shape."""
-    if (
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "getattr"
-        and len(node.args) == 3
-        and isinstance(node.args[1], ast.Constant)
-        and isinstance(node.args[1].value, str)
-    ):
-        return node.args[1].value, node.args[2]
-    return None
+    if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr" and len(node.args) == 3):
+        return None
+    name = constant_of(node.args[1], tree)
+    return (name.value, value_behind(node.args[2], tree)) if name is not None and isinstance(name.value, str) else None
 
 
-def _is_getattr_alias_fallback(lhs: ast.AST, rhs: ast.AST) -> bool:
+def _is_getattr_alias_fallback(lhs: ast.AST, rhs: ast.AST, tree: ast.AST) -> bool:
     """True for ``getattr(obj, "a", D) or getattr(obj, "b", D)`` -- duck-typing dispatch that tries
     one attribute name, falling back to a differently-named one when the first doesn't exist
     (``getattr(m, "predict_proba", None) or getattr(m, "predict", None)``). Unlike
@@ -736,8 +712,8 @@ def _is_getattr_alias_fallback(lhs: ast.AST, rhs: ast.AST) -> bool:
     spellings (``predict_proba``/``predict``, ``get_cached_param``/``get``) rather than substring
     variants of one field, so this only requires the getattr defaults to match (both ``None``, or
     both the same literal) -- the intent is "try attr A, else attr B", not "default this value"."""
-    lhs_pair = _get_getattr_call(lhs)
-    rhs_pair = _get_getattr_call(rhs)
+    lhs_pair = _get_getattr_call(lhs, tree)
+    rhs_pair = _get_getattr_call(rhs, tree)
     if lhs_pair is None or rhs_pair is None:
         return False
     lhs_name, lhs_default = lhs_pair
@@ -763,68 +739,57 @@ def _is_wrapped_in_bool_call(node: ast.AST, parent_map: dict[int, tuple[ast.AST,
     return field == "args" and isinstance(parent, ast.Call) and isinstance(parent.func, ast.Name) and parent.func.id == "bool" and len(parent.args) == 1
 
 
-def _is_text_fallback(rhs: ast.AST) -> bool:
-    """The RHS is a string literal or an f-string: a label or message shown when the left side is empty.
+def _is_text_fallback(rhs: ast.expr, tree: ast.AST) -> bool:
+    """The RHS is a string literal or an f-string, with a name or without: a label or message shown when the left side is empty.
 
     Measured on py-ci-shared (2026-10-21): 141 of 177 hits were this shape or a boolean context, and each reviewed hit was a display
     default (``", ".join(names) or "none"``, ``name or "<module>"``, ``exc.msg or "invalid syntax"``, ``f"{x or '?'}"``). A text fallback
     cannot change a numeric or flag setting, so the trap the scanner exists for does not arise here.
     """
+    rhs = value_behind(rhs, tree)
     if isinstance(rhs, ast.Call) and isinstance(rhs.func, ast.Name) and rhs.func.id == "getattr" and len(rhs.args) == 3:
         # ``getattr(fn, "__name__", "db_save")``: a name read with a string default
-        rhs = rhs.args[2]
+        rhs = value_behind(rhs.args[2], tree)
     if isinstance(rhs, ast.BinOp) and isinstance(rhs.op, ast.Add):
         # ``"ZZZ" + x["headline"]``: a display string built from a literal prefix
-        leftmost: ast.AST = rhs.left
+        leftmost = rhs.left
         while isinstance(leftmost, ast.BinOp) and isinstance(leftmost.op, ast.Add):
             leftmost = leftmost.left
-        rhs = leftmost
+        rhs = value_behind(leftmost, tree)
     return isinstance(rhs, ast.JoinedStr) or (isinstance(rhs, ast.Constant) and isinstance(rhs.value, str))
 
 
-def _receiver_of_read(node: ast.AST) -> "str | None":
+def _receiver_of_read(node: ast.AST, tree: ast.AST) -> "str | None":
     """The dump of the object a ``recv.get(...)`` or ``recv[...]`` read is taken from, or None for other shapes."""
-    if isinstance(node, ast.Call) and _get_call_key(node) is not None and isinstance(node.func, ast.Attribute):
+    if isinstance(node, ast.Call) and _get_call_key(node, tree) is not None and isinstance(node.func, ast.Attribute):
         return ast.dump(node.func.value)
     if isinstance(node, ast.Subscript):
         return ast.dump(node.value)
     return None
 
 
-def _is_fallback_parse_of_same_receiver(lhs: ast.AST, rhs: ast.AST) -> bool:
+def _is_fallback_parse_of_same_receiver(lhs: ast.AST, rhs: ast.AST, tree: ast.AST) -> bool:
     """``row.get("parsed") or safe_json_load(row.get("response"))``: the RHS re-reads another field of the same record.
 
     The fallback reads a different source (the raw response field) of the same receiver, so it is an alternative read,
     not a default literal. A read off a different receiver is still a default-shaped call and stays flagged.
     """
-    lhs_recv = _receiver_of_read(lhs)
+    lhs_recv = _receiver_of_read(lhs, tree)
     if lhs_recv is None or not isinstance(rhs, ast.Call):
         return False
-    return any(_receiver_of_read(arg) == lhs_recv for arg in rhs.args)
+    return any(_receiver_of_read(arg, tree) == lhs_recv for arg in rhs.args)
 
 
 _PATH_TYPE_NAMES = frozenset({"Path", "PurePath", "PosixPath", "WindowsPath"})
 
 
-def _annotation_is_path(annotation: ast.AST | None) -> bool:
+def _annotation_is_path(annotation: ast.expr, aliases: ImportAliases) -> bool:
     """``Path``, ``PurePath``... or ``Optional[Path]`` / ``Path | None``: a path object or None, never another falsy value."""
-    if annotation is None:
-        return False
-    if isinstance(annotation, ast.Subscript) and isinstance(annotation.value, ast.Name) and annotation.value.id == "Optional":
-        return _annotation_is_path(_subscript_index(annotation))
-    if isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
-        parts = [annotation.left, annotation.right]
-        return any(_annotation_is_path(part) for part in parts) and all(
-            _annotation_is_path(part) or (isinstance(part, ast.Constant) and part.value is None) for part in parts
-        )
-    if isinstance(annotation, ast.Name):
-        return annotation.id in _PATH_TYPE_NAMES
-    if isinstance(annotation, ast.Attribute):
-        return annotation.attr in _PATH_TYPE_NAMES
-    return False
+    members = {member.rpartition(".")[2] for member in union_members(annotation, aliases)}
+    return bool(members & _PATH_TYPE_NAMES) and members <= _PATH_TYPE_NAMES | {"None"}
 
 
-def _module_path_names(tree: ast.AST) -> frozenset[str]:
+def _module_path_names(tree: ast.AST, aliases: ImportAliases) -> frozenset[str]:
     """Names this module only ever annotates as a path: a parameter or a variable whose every annotation is ``Path``-like.
 
     A ``Path`` is never falsy, so ``start or Path.cwd()`` on a ``start: Path | None`` parameter can only substitute for ``None``.
@@ -836,31 +801,42 @@ def _module_path_names(tree: ast.AST) -> frozenset[str]:
             args = node.args
             for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs]:
                 if arg.annotation is not None:
-                    annotated.setdefault(arg.arg, []).append(_annotation_is_path(arg.annotation))
+                    annotated.setdefault(arg.arg, []).append(_annotation_is_path(arg.annotation, aliases))
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            annotated.setdefault(node.target.id, []).append(_annotation_is_path(node.annotation))
+            annotated.setdefault(node.target.id, []).append(_annotation_is_path(node.annotation, aliases))
     return frozenset(name for name, flags in annotated.items() if flags and all(flags))
 
 
 _RE_MATCH_FUNCS = frozenset({"search", "match", "fullmatch"})
 
 
-def _is_regex_pattern_alternation(lhs: ast.AST, rhs: ast.AST) -> bool:
-    """``re.search(p1, s) or re.search(p2, s)``: trying two patterns in turn, not substituting a default."""
-
-    def is_match(node: ast.AST) -> bool:
-        return (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr in _RE_MATCH_FUNCS
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == "re"
-        )
-
-    return is_match(lhs) and is_match(rhs)
+def _module_pattern_names(tree: ast.AST, aliases: ImportAliases) -> frozenset[str]:
+    """Names this module only ever gives a compiled pattern: ``_VERSION = re.compile(...)``."""
+    compiled: dict[str, list[bool]] = {}
+    for name, value in name_bindings(tree):
+        compiled.setdefault(name, []).append(isinstance(value, ast.Call) and aliases.qualified_name(value) == "re.compile")
+    return frozenset(name for name, flags in compiled.items() if all(flags))
 
 
-def _pair_is_exempt(lhs: ast.AST, rhs: ast.AST, path_names: frozenset[str] = frozenset()) -> bool:
+class _Known(NamedTuple):
+    """What one module says about its names: where the imported ones come from, which only hold a path and which only a compiled pattern."""
+
+    tree: ast.AST
+    aliases: ImportAliases
+    paths: frozenset[str]
+    patterns: frozenset[str]
+
+
+def _is_regex_match(node: ast.AST, known: _Known) -> bool:
+    """``re.search(p, s)`` or ``_VERSION.match(s)`` on a pattern this module compiles: a Match object, which is always true, or None. So
+    ``re.search(p1, s) or re.search(p2, s)`` tries two patterns in turn and rewrites nothing."""
+    if not isinstance(node, ast.Call):
+        return False
+    module, _, function = (known.aliases.qualified_name(node) or "").rpartition(".")
+    return function in _RE_MATCH_FUNCS and (module == "re" or module in known.patterns)
+
+
+def _pair_is_exempt(lhs: ast.expr, rhs: ast.expr, known: _Known) -> bool:
     """Whether one adjacent ``a or b`` operand pair is a reviewed non-trap shape.
 
     Every exemption the scanner knows, gathered in one predicate so the scan loop stays a loop and
@@ -874,19 +850,19 @@ def _pair_is_exempt(lhs: ast.AST, rhs: ast.AST, path_names: frozenset[str] = fro
     * ``_is_alias_key_fallback`` / ``_is_getattr_alias_fallback`` -- two spellings of one field;
     * ``_lhs_default_is_also_the_or_fallback`` -- the getter's own declared default repeated as the fallback.
     """
-    if _is_trivial_default(rhs) or _is_alternative_source_read(rhs) or _is_text_fallback(rhs):
+    if _is_trivial_default(rhs) or _is_alternative_source_read(rhs) or _is_text_fallback(rhs, known.tree):
         return True
-    if _is_regex_group_alternation(lhs, rhs) or _is_same_key_on_other_receiver(lhs, rhs):
+    if _is_regex_group_alternation(lhs, rhs) or _is_same_key_on_other_receiver(lhs, rhs, known.tree):
         return True
     if _is_boolean_valued(lhs) and _is_boolean_valued(rhs):
         return True  # logical disjunction of two booleans, not a default value
-    if isinstance(lhs, ast.Name) and lhs.id in path_names:
+    if isinstance(lhs, ast.Name) and lhs.id in known.paths:
         return True  # a path is never falsy: the or can only stand in for None
-    if _is_regex_pattern_alternation(lhs, rhs):
-        return True  # alternatives tried in turn, not a default substituted for a falsy value
-    if _lhs_is_documented_safe(lhs) or _is_alias_key_fallback(lhs, rhs) or _is_fallback_parse_of_same_receiver(lhs, rhs):
+    if _is_regex_match(lhs, known):
+        return True  # neither is a match
+    if _lhs_is_documented_safe(lhs, known.aliases) or _is_alias_key_fallback(lhs, rhs, known.tree) or _is_fallback_parse_of_same_receiver(lhs, rhs, known.tree):
         return True
-    return _is_getattr_alias_fallback(lhs, rhs) or _lhs_default_is_also_the_or_fallback(lhs, rhs)
+    return _is_getattr_alias_fallback(lhs, rhs, known.tree) or _lhs_default_is_also_the_or_fallback(lhs, rhs)
 
 
 def _symbol_at(tree: ast.AST, memo: dict[str, dict[int, str]], node: ast.AST) -> str:
@@ -928,10 +904,11 @@ def scan_default_via_or_trap(
         rel = py.relative_to(root).as_posix()
         or_nodes = _or_nodes_of(tree)
         if not or_nodes:
-            continue  # the four per-module maps below exist only to judge an ``or``
+            continue  # the per-module maps below exist only to judge an ``or``
         parent_map = _build_parent_field_map(tree)
         bool_names = _module_boolean_names(tree)
-        path_names = _module_path_names(tree)
+        aliases = ImportAliases.from_tree(tree)
+        known = _Known(tree, aliases, _module_path_names(tree, aliases), _module_pattern_names(tree, aliases))
         symbol_memo: dict[str, dict[int, str]] = {}
         for node in or_nodes:
             # Skip ordinary logical-OR control flow (if/while/assert/ternary
@@ -952,9 +929,9 @@ def scan_default_via_or_trap(
                 rhs = node.values[position + 1]
                 lhs = node.values[position]
                 if (
-                    _pair_is_exempt(lhs, rhs, path_names)
+                    _pair_is_exempt(lhs, rhs, known)
                     or is_line_exempt(src_lines, node.lineno, "default_via_or")
-                    or _get_chain_cleared(lhs, rhs, src_lines, node.lineno)
+                    or _get_chain_cleared(lhs, rhs, src_lines, node.lineno, tree)
                 ):
                     continue
                 # Also skip when the LHS is wrapped in a non-mutating expression
@@ -962,7 +939,7 @@ def scan_default_via_or_trap(
                 # `max(1, os.cpu_count() or 1)`). The BoolOp here is the `or`
                 # node, so check whether its left operand is wrapped in such a
                 # call-chain back up the tree.
-                sev, detail = _classify(lhs, rhs, _symbol_at(tree, symbol_memo, node))
+                sev, detail = _classify(lhs, rhs, aliases, _symbol_at(tree, symbol_memo, node))
                 findings.append(
                     Finding(
                         check="default_via_or",

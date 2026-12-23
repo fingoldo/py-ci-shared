@@ -6,6 +6,7 @@ import ast
 from pathlib import Path
 from collections.abc import Iterator
 
+from .._core.aliases import ImportAliases
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes, child_nodes
 
 __all__ = ["scan_missed_await", "scan_sync_blocking_in_async"]
@@ -143,23 +144,18 @@ _BLOCKING_ATTR_CALLS = frozenset({"get", "post", "put", "delete", "patch", "requ
 _BLOCKING_ROOT_HINTS = frozenset({"requests", "grequests", "urllib", "time", "subprocess"})
 # httpx is intentionally excluded from _BLOCKING_ROOT_HINTS: httpx.AsyncClient's own .get()/.post()
 # ARE legitimately awaited, so a bare root-name check would false-positive on the common case.
+_HTTPX_CALLS = frozenset({"get", "post", "put", "delete", "patch", "request"})
 
 
-def _is_blocking_call(node: ast.Call) -> bool:
+def _is_blocking_call(node: ast.Call, aliases: ImportAliases) -> bool:
     """True if ``node`` looks like a synchronous blocking call (``requests.get(...)``,
     ``time.sleep(...)``, ``subprocess.run(...)``, bare ``httpx.get(...)`` -- NOT
-    ``httpx.AsyncClient().get(...)``, which is a legitimate async call site normally awaited)."""
-    if not isinstance(node.func, ast.Attribute) or node.func.attr not in _BLOCKING_ATTR_CALLS:
+    ``httpx.AsyncClient().get(...)``, which is a legitimate async call site normally awaited).
+    ``from time import sleep`` and ``import requests as rq`` spell the same calls."""
+    module, _, name = (aliases.qualified_name(node) or "").rpartition(".")
+    if name not in _BLOCKING_ATTR_CALLS:
         return False
-    base = node.func.value
-    while isinstance(base, ast.Attribute):
-        base = base.value
-    if isinstance(base, ast.Name):
-        if base.id in _BLOCKING_ROOT_HINTS:
-            return True
-        if base.id == "httpx" and node.func.attr in ("get", "post", "put", "delete", "patch", "request"):
-            return True
-    return False
+    return module.split(".")[0] in _BLOCKING_ROOT_HINTS or (module == "httpx" and name in _HTTPX_CALLS)
 
 
 class _BlockingCallFinder(ast.NodeVisitor):
@@ -167,8 +163,9 @@ class _BlockingCallFinder(ast.NodeVisitor):
     ``await`` expression, tracking Await-ancestor state via an explicit depth counter rather than
     ``ast.walk`` (which has no ancestor information)."""
 
-    def __init__(self) -> None:
+    def __init__(self, aliases: ImportAliases) -> None:
         self.hits: list[ast.Call] = []
+        self._aliases = aliases
         self._await_depth = 0
 
     def visit_Await(self, node: ast.Await) -> None:
@@ -179,7 +176,7 @@ class _BlockingCallFinder(ast.NodeVisitor):
 
     def visit_Call(self, node: ast.Call) -> None:
         """Record ``node`` as a hit if it's a blocking call not currently nested under an ``await``."""
-        if self._await_depth == 0 and _is_blocking_call(node):
+        if self._await_depth == 0 and _is_blocking_call(node, self._aliases):
             self.hits.append(node)
         self.generic_visit(node)
 
@@ -222,16 +219,15 @@ def scan_sync_blocking_in_async(
             continue
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
+        aliases = ImportAliases.from_tree(tree)
         for func in walk_tree(tree):
             if not isinstance(func, ast.AsyncFunctionDef):
                 continue
-            finder = _BlockingCallFinder()
+            finder = _BlockingCallFinder(aliases)
             for stmt in func.body:
                 finder.visit(stmt)
             for call in finder.hits:
-                if not isinstance(call.func, ast.Attribute):  # _is_blocking_call only appends Calls whose .func is an Attribute; not a security check
-                    raise AssertionError(f"expected Attribute callee, got {type(call.func).__name__}")
-                attr = call.func.attr
+                attr = aliases.called(call)
                 findings.append(
                     Finding(
                         check="sync_blocking_in_async",

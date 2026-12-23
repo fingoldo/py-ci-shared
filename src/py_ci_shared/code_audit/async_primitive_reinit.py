@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from .._core.shared_helpers import bindings, name_bindings
 from ._base import walk_tree, Finding, module_level_names, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["DEFAULT_PRIMITIVE_NAMES", "scan_async_primitive_reinit_per_call"]
@@ -93,15 +94,6 @@ def _is_persistent_target(
     return False
 
 
-def _assignment_pairs(targets: list[ast.expr], value: ast.expr) -> list[tuple[list[ast.expr], ast.expr]]:
-    """``(target_list, value)`` pairs for one assignment. A tuple/list assignment is unpacked
-    element-wise, so each constructor is judged against the target it actually lands on."""
-    sequence_targets = [t for t in targets if isinstance(t, (ast.Tuple, ast.List))]
-    if isinstance(value, (ast.Tuple, ast.List)) and len(sequence_targets) == len(targets) and all(len(t.elts) == len(value.elts) for t in sequence_targets):
-        return [([t.elts[position] for t in sequence_targets], element) for position, element in enumerate(value.elts)]
-    return [(list(targets), value)]
-
-
 def _module_backed_local_names(func: ast.AST, module_names: frozenset[str]) -> frozenset[str]:
     """Local names bound to an entry of a module-level container: ``locks = _CACHE.setdefault(loop, {})``,
     ``entry = _CACHE.get(key)``, ``entry = _CACHE[key]``. Storing into such a local (``locks[name] = lock``) writes
@@ -110,14 +102,12 @@ def _module_backed_local_names(func: ast.AST, module_names: frozenset[str]) -> f
     if not module_names:
         return frozenset()
     names: set[str] = set()
-    for node in walk_nodes(func):
-        if not isinstance(node, ast.Assign) or len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
-            continue
-        root: ast.AST = node.value
+    for name, value in name_bindings(func):
+        root: ast.AST = value
         while isinstance(root, (ast.Call, ast.Attribute, ast.Subscript)):
             root = root.func if isinstance(root, ast.Call) else root.value
-        if isinstance(root, ast.Name) and root.id in module_names and not isinstance(node.value, ast.Name):
-            names.add(node.targets[0].id)
+        if isinstance(root, ast.Name) and root.id in module_names and not isinstance(value, ast.Name):
+            names.add(name)
     return frozenset(names)
 
 
@@ -138,21 +128,13 @@ def _attribute_assigned_primitive_calls(func: ast.AST, module_names: frozenset[s
     direct: set[ast.AST] = set()
     local_var_of_call: dict[str, ast.AST] = {}
     persisted_var_names: set[str] = set()
-    for node in walk_nodes(func):
-        if isinstance(node, ast.Assign):
-            targets, value = node.targets, node.value
-        elif isinstance(node, ast.AnnAssign) and node.value is not None:
-            targets, value = [node.target], node.value
-        else:
-            continue
-        for sub_targets, sub_value in _assignment_pairs(targets, value):
-            if any(_is_persistent_target(t, global_names, module_names) for t in sub_targets):
-                direct.add(sub_value)
-                if isinstance(sub_value, ast.Name):
-                    persisted_var_names.add(sub_value.id)
-            for t in sub_targets:
-                if isinstance(t, ast.Name):
-                    local_var_of_call[t.id] = sub_value
+    for target, value in bindings(func):
+        if _is_persistent_target(target, global_names, module_names):
+            direct.add(value)
+            if isinstance(value, ast.Name):
+                persisted_var_names.add(value.id)
+        if isinstance(target, ast.Name):
+            local_var_of_call[target.id] = value
     aliased = {local_var_of_call[name] for name in persisted_var_names if name in local_var_of_call}
     return direct | aliased
 
@@ -188,24 +170,10 @@ def _fanout_limiter_calls(
     # a genuinely shared primitive is built at module or instance scope, not
     # constructed fresh at each call site and handed off. Everything that uses
     # the primitive DIRECTLY in this body (`async with sem:`) stays flagged.
-    handed_off = {
-        n.id
-        for node in walk_nodes(func)
-        if isinstance(node, ast.Call)
-        for n in [*node.args, *(kw.value for kw in node.keywords)]
-        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
-    }
-    consumed_elsewhere = closure_reads | handed_off
-    if not consumed_elsewhere:
-        return set()
-    exempt: set[ast.AST] = set()
-    for node in walk_nodes(func):
-        if not isinstance(node, ast.Assign) or len(node.targets) != 1:
-            continue
-        target = node.targets[0]
-        if isinstance(target, ast.Name) and target.id in consumed_elsewhere:
-            exempt.add(node.value)
-    return exempt
+    handed_off = [arg for node in walk_nodes(func) if isinstance(node, ast.Call) for arg in [*node.args, *(kw.value for kw in node.keywords)]]
+    consumed_elsewhere = closure_reads | {arg.id for arg in handed_off if isinstance(arg, ast.Name)}
+    built_in_place = {arg for arg in handed_off if isinstance(arg, ast.Call)}  # helper(session, asyncio.Semaphore(4))
+    return built_in_place | {value for name, value in name_bindings(func) if name in consumed_elsewhere}
 
 
 def scan_async_primitive_reinit_per_call(

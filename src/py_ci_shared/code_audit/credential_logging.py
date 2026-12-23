@@ -7,6 +7,7 @@ import re
 from collections.abc import Sequence
 from pathlib import Path
 
+from .._core.shared_helpers import constant_of
 from .._core.unparse import unparse_stable
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes, is_line_exempt
 
@@ -61,7 +62,7 @@ def _is_credential_name(name: str) -> bool:
     return True
 
 
-def _credential_names_in(arg: ast.AST) -> set[str]:
+def _credential_names_in(arg: ast.AST, tree: ast.Module) -> set[str]:
     """Credential-shaped names reachable from one logged argument expression.
 
     Covers a bare Name or attribute, a name inside an f-string or a ``.format``/``%`` operand (any
@@ -83,17 +84,10 @@ def _credential_names_in(arg: ast.AST) -> set[str]:
         elif isinstance(node, ast.Dict):
             keys = list(node.keys)
         for key in keys:
-            text = _str_constant(key)
-            if text is not None and _is_credential_name(text):
-                out.add(text)
+            text = constant_of(key, tree)
+            if text is not None and isinstance(text.value, str) and _is_credential_name(text.value):
+                out.add(text.value)
     return out
-
-
-def _str_constant(node: ast.AST | None) -> str | None:
-    """The value of a string-literal node, else ``None``."""
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return node.value
-    return None
 
 
 def _redacting_assign_lines(tree: ast.AST) -> set[int]:
@@ -167,7 +161,7 @@ def scan_credential_shaped_log_args(
                 continue
             credential_names: set[str] = set()
             for a in list(node.args) + [kw.value for kw in node.keywords]:
-                credential_names |= _credential_names_in(a)
+                credential_names |= _credential_names_in(a, tree)
             if not credential_names:
                 continue
             line_text = _line_text(src_lines, node.lineno)

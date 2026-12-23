@@ -7,16 +7,20 @@ of the same proposal, a real clock shifted by part of a day. The two report disj
 from __future__ import annotations
 
 import ast
-import re
+from .._core.aliases import ImportAliases
 from .._core.ast_try import TRY_NODES
+from .._core.node_index import nodes_of
+from .._core.shared_helpers import argument, constant_of, final_name, name_bindings
 from pathlib import Path
 from typing import Optional, Union
 
 from ._base import (
     walk_tree,
     Finding,
+    file_in_tree,
     is_line_exempt,
     is_test_file,
+    module_level_names,
     _DEFAULT_EXCLUDE_DIRS,
     _iter_py_files,
     _line_text,
@@ -66,31 +70,22 @@ _TIMER_FUNCS = frozenset({"perf_counter", "perf_counter_ns", "monotonic", "monot
 # fires on 7 tests of which 3 are real, and this threshold selects those 3 and nothing else.
 _WALL_CLOCK_SLEEP_SECONDS = 0.1
 
-# Text a file must contain before a scanner below can find anything in it: the spelling of the one construct the scanner reads.
-# A file without it is not walked function by function, which is most of a test tree.
-_TIMER_SPELLING = re.compile(r"[.][\s\\]*(?:" + "|".join(sorted(_TIMER_FUNCS)) + r")\b")
-_DELETE_SPELLING = re.compile(r"\bdel\b|delattr")
+def _is_timer_call(node: ast.AST, aliases: ImportAliases) -> bool:
+    """Whether ``node`` is a ``<module>.perf_counter()`` / ``.time()`` / ... clock reading, or the function imported from ``time``."""
+    if not isinstance(node, ast.Call) or aliases.called(node) not in _TIMER_FUNCS:
+        return False
+    return isinstance(node.func, ast.Attribute) or (aliases.qualified_name(node) or "").startswith("time.")
 
 
-def _lacks(src_lines: list[str], spelling: "str | re.Pattern[str]") -> bool:
-    """True when no line of the file spells what a scanner reads (a plain substring, or a pattern searched over the whole text)."""
-    text = "\n".join(src_lines)
-    return spelling not in text if isinstance(spelling, str) else not spelling.search(text)
-
-
-def _is_timer_call(node: ast.AST) -> bool:
-    """Whether ``node`` is a ``<module>.perf_counter()`` / ``.time()`` / ... clock reading."""
-    return isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in _TIMER_FUNCS
-
-
-def _is_timer_difference(node: ast.AST) -> bool:
-    """Whether ``node`` is ``<clock>() - t0`` or ``t1 - <clock>()`` - i.e. an elapsed duration."""
-    return isinstance(node, ast.BinOp) and isinstance(node.op, ast.Sub) and (_is_timer_call(node.left) or _is_timer_call(node.right))
-
-
-def _is_duration(node: ast.AST, elapsed_names: set[str]) -> bool:
-    """Whether ``node`` is an elapsed duration - written inline, or held by one of ``elapsed_names``."""
-    return _is_timer_difference(node) or (isinstance(node, ast.Name) and node.id in elapsed_names)
+def _is_timer_difference(node: ast.AST, readings: set[str], aliases: ImportAliases) -> bool:
+    """Whether ``node`` is an elapsed duration: ``<clock>() - t0``, ``t1 - <clock>()``, or ``t1 - t0`` with both names in ``readings``.
+    ``<clock>() - 3600`` is a point in time, not a duration."""
+    if not (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Sub)):
+        return False
+    sides = [node.left, node.right]
+    if any(isinstance(side, ast.Constant) for side in sides):
+        return False
+    return any(_is_timer_call(side, aliases) for side in sides) or all(isinstance(side, ast.Name) and side.id in readings for side in sides)
 
 
 def _own_body_nodes(fn: ast.AST) -> list[ast.AST]:
@@ -117,46 +112,39 @@ def _test_functions(tree: ast.Module) -> list[_FunctionDef]:
     return [n for n in walk_tree(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("test_")]
 
 
-def _elapsed_names_in(body: list[ast.AST]) -> set[str]:
-    """Names bound (plain or annotated) to a clock difference somewhere in ``body``."""
-    elapsed_names: set[str] = set()
-    for node in body:
-        if isinstance(node, ast.Assign) and _is_timer_difference(node.value):
-            elapsed_names.update(t.id for t in node.targets if isinstance(t, ast.Name))
-        elif isinstance(node, ast.AnnAssign) and node.value is not None and _is_timer_difference(node.value):
-            if isinstance(node.target, ast.Name):
-                elapsed_names.add(node.target.id)
-    return elapsed_names
+def _durations(fn: _FunctionDef, aliases: ImportAliases) -> set[int]:
+    """``id()`` of every node in ``fn`` that is an elapsed duration, written inline or held by a name."""
+    body, pairs = list(walk_nodes(fn)), list(name_bindings(fn))
+    readings = {name for name, value in pairs if _is_timer_call(value, aliases)}
+    inline = {id(node) for node in body if _is_timer_difference(node, readings, aliases)}
+    names = {name for name, value in pairs if id(value) in inline}
+    return inline | {id(node) for node in body if isinstance(node, ast.Name) and node.id in names}
 
 
-def _wall_clock_findings_in_fn(fn: _FunctionDef, rel: str, src_lines: list[str]) -> list[Finding]:
+def _wall_clock_findings_in_fn(fn: _FunctionDef, rel: str, src_lines: list[str], aliases: ImportAliases) -> list[Finding]:
     """Findings for one test function: each assert comparing an elapsed duration."""
     findings: list[Finding] = []
     body = list(walk_nodes(fn))
-    elapsed_names = _elapsed_names_in(body)
+    durations = _durations(fn, aliases)
     for node in body:
         if not isinstance(node, ast.Assert):
             continue
-        for cmp_node in walk_nodes(node.test):
-            if not isinstance(cmp_node, ast.Compare):
-                continue
-            if not (_is_duration(cmp_node.left, elapsed_names) or any(_is_duration(c, elapsed_names) for c in cmp_node.comparators)):
-                continue
-            if is_line_exempt(src_lines, node.lineno, "wall_clock_assertion"):
-                break
-            findings.append(
-                Finding(
-                    check="wall_clock_assertion",
-                    severity="P2",
-                    file=rel,
-                    line=node.lineno,
-                    snippet=_line_text(src_lines, node.lineno),
-                    detail=(
-                        f"{fn.name}() asserts on an elapsed wall-clock duration, so its verdict is a property of the runner's speed and clock resolution, not of the code under test. Assert the observable outcome, or a ratio against a baseline measured on the same box."
-                    ),
-                )
+        compared = [side for part in walk_nodes(node.test) if isinstance(part, ast.Compare) for side in (part.left, *part.comparators)]
+        if not any(id(side) in durations for side in compared) or is_line_exempt(src_lines, node.lineno, "wall_clock_assertion"):
+            continue
+        findings.append(
+            Finding(
+                check="wall_clock_assertion",
+                severity="P2",
+                file=rel,
+                line=node.lineno,
+                snippet=_line_text(src_lines, node.lineno),
+                detail=(
+                    f"{fn.name}() asserts on an elapsed wall-clock duration, so its verdict is a property of the runner's speed and clock resolution, "
+                    "not of the code under test. Assert the observable outcome, or a ratio against a baseline measured on the same box."
+                ),
             )
-            break
+        )
     return findings
 
 
@@ -188,28 +176,24 @@ def scan_wall_clock_assertion(
         tree = _safe_parse(py)
         if tree is None:
             continue
+        aliases = ImportAliases.from_tree(tree)
+        if not any(_is_timer_call(call, aliases) for call in nodes_of(tree, ast.Call)):
+            continue  # most of a test tree: nothing to look at function by function
         src_lines = _read_src_lines(py)
-        if _lacks(src_lines, _TIMER_SPELLING):
-            continue
         rel = py.relative_to(root).as_posix()
         for fn in _test_functions(tree):
-            findings.extend(_wall_clock_findings_in_fn(fn, rel, src_lines))
+            findings.extend(_wall_clock_findings_in_fn(fn, rel, src_lines, aliases))
     return findings
 
 
-def _wall_clock_sleeps(own: list[ast.AST]) -> list[ast.Call]:
-    """``time.sleep``-style calls in ``own`` whose single literal argument is a real wall-clock interval."""
-    sleeps: list[ast.Call] = []
-    for node in own:
-        if not (isinstance(node, ast.Call) and len(node.args) == 1):
-            continue
-        name = node.func.attr if isinstance(node.func, ast.Attribute) else (node.func.id if isinstance(node.func, ast.Name) else "")
-        if name != "sleep":
-            continue
-        arg = node.args[0]
-        if isinstance(arg, ast.Constant) and isinstance(arg.value, (int, float)) and not isinstance(arg.value, bool) and arg.value >= _WALL_CLOCK_SLEEP_SECONDS:
-            sleeps.append(node)
-    return sleeps
+def _is_wall_clock_sleep(node: ast.AST, tree: ast.Module) -> bool:
+    """A ``time.sleep``-style call whose literal argument (or the constant it names) is a real wall-clock interval."""
+    if not isinstance(node, ast.Call) or ImportAliases.from_tree(tree).called(node) != "sleep":
+        return False
+    interval = constant_of(argument(node, 0, "delay"), tree)
+    if interval is None or not isinstance(interval.value, (int, float)) or isinstance(interval.value, bool):
+        return False
+    return interval.value >= _WALL_CLOCK_SLEEP_SECONDS
 
 
 def scan_sleep_then_assert(
@@ -237,13 +221,14 @@ def scan_sleep_then_assert(
         tree = _safe_parse(py)
         if tree is None:
             continue
-        src_lines = _read_src_lines(py)
-        if _lacks(src_lines, "sleep"):
+        in_file = {id(call) for call in nodes_of(tree, ast.Call) if _is_wall_clock_sleep(call, tree)}
+        if not in_file:
             continue
+        src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
         for fn in _test_functions(tree):
             own = _own_body_nodes(fn)
-            sleeps = _wall_clock_sleeps(own)
+            sleeps = [node for node in own if isinstance(node, ast.Call) and id(node) in in_file]
             if not sleeps:
                 continue
             first_sleep = min(sleeps, key=lambda c: c.lineno)
@@ -264,7 +249,7 @@ def scan_sleep_then_assert(
     return findings
 
 
-def _deleted_attributes(node: ast.AST) -> list[tuple[ast.AST, str, int]]:
+def _deleted_attributes(node: ast.AST, tree: ast.Module) -> list[tuple[ast.AST, str, int]]:
     """``(owner_expression, attribute_name, lineno)`` for each attribute this node removes.
 
     Two spellings remove an attribute: a bare ``del mod.attr``, and ``monkeypatch.delattr(mod, "attr")``.
@@ -274,12 +259,21 @@ def _deleted_attributes(node: ast.AST) -> list[tuple[ast.AST, str, int]]:
     """
     if isinstance(node, ast.Delete):
         return [(t.value, t.attr, node.lineno) for t in node.targets if isinstance(t, ast.Attribute)]
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "delattr":
-        if any(kw.arg == "raising" and isinstance(kw.value, ast.Constant) and kw.value.value is False for kw in node.keywords):
-            return []
-        if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str):
-            return [(node.args[0], node.args[1].value, node.lineno)]
-    return []
+    if not isinstance(node, ast.Call) or final_name(node.func) != "delattr":
+        return []
+    raising = constant_of(argument(node, 2, "raising"), tree)
+    owner, name = argument(node, 0, "target"), constant_of(argument(node, 1, "name"), tree)
+    if (raising is not None and raising.value is False) or owner is None or name is None or not isinstance(name.value, str):
+        return []
+    return [(owner, name.value, node.lineno)]
+
+
+def _is_always_there(owner: ast.AST, attr: str, aliases: ImportAliases, root: Path) -> bool:
+    """Whether *owner* is a module of this tree that binds *attr* itself: no interpreter and no install lacks such an attribute."""
+    module = aliases.qualified_name(owner)
+    file = file_in_tree(module, root) if module else None
+    tree = _safe_parse(file) if file is not None else None
+    return tree is not None and attr in module_level_names(tree)
 
 
 def _guarded_lines(fn: ast.AST) -> set[int]:
@@ -322,7 +316,8 @@ def scan_deleted_attribute_read_unconditionally(
     ``monkeypatch.delattr(mod, "attr", raising=False)``, which is why that spelling is not flagged.
 
     Only an UNGUARDED read is reported: a read already inside a ``try`` or an ``if`` has made the
-    absence a case it handles.
+    absence a case it handles. An attribute that a module of the scanned tree binds itself is there
+    on every machine, so deleting it tests something else.
 
     Severity: P1. The test errors, rather than failing, on the one environment it was written for.
     """
@@ -333,19 +328,20 @@ def scan_deleted_attribute_read_unconditionally(
         tree = _safe_parse(py)
         if tree is None:
             continue
-        src_lines = _read_src_lines(py)
-        if _lacks(src_lines, _DELETE_SPELLING):
+        if not any(_deleted_attributes(node, tree) for node in nodes_of(tree, ast.Delete, ast.Call)):
             continue
+        src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
+        aliases = ImportAliases.from_tree(tree)
         for fn in walk_tree(tree):
             if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
             body = list(walk_nodes(fn))
             reads = _unguarded_first_reads(body, _guarded_lines(fn))
             for node in body:
-                for owner, attr, lineno in _deleted_attributes(node):
+                for owner, attr, lineno in _deleted_attributes(node, tree):
                     first_read: Optional[int] = reads.get((ast.dump(owner), attr))
-                    if first_read is None or first_read >= lineno:
+                    if first_read is None or first_read >= lineno or _is_always_there(owner, attr, aliases, root):
                         continue
                     findings.append(
                         Finding(

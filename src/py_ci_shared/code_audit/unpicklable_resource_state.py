@@ -9,15 +9,17 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-from ._base import walk_tree, Finding, dotted_name, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt
+from .._core.aliases import ImportAliases
+from .._core.shared_helpers import assigned
+from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt
 
 __all__ = ["scan_unpicklable_resource_state"]
 
 # --- unpicklable live-resource state without __getstate__ ----------------
 
 # Constructor calls that produce a live, process-bound, unpicklable object when assigned to
-# ``self.<attr>``. Matched on the call's final attribute/name component so both ``threading.Lock()``
-# and a bare ``Lock()`` (imported via ``from threading import Lock``) are caught.
+# ``self.<attr>``. Matched on the last name of what the call resolves to, so ``threading.Lock()``, a bare
+# ``Lock()`` and the ``L()`` of ``from threading import Lock as L`` are all caught.
 _UNPICKLABLE_CTORS = frozenset({
     "Lock", "RLock", "BoundedSemaphore",
     "Thread", "Process", "SimpleQueue", "JoinableQueue",
@@ -26,7 +28,7 @@ _UNPICKLABLE_CTORS = frozenset({
 
 # Names that ALSO name ordinary picklable domain objects -- `catboost.Pool(X, y)` is the obvious
 # one in this codebase's ML domain, and a domain `Event`/`Queue`/`Condition` dataclass is routine.
-# These need a known concurrency base (or a `from threading import ...` trace), the same discipline
+# These need a known concurrency module (by the import they come from), the same discipline
 # `_UNPICKLABLE_DOTTED_CTORS` already applies to the ambiguous `Stream`/`Event` spellings.
 _AMBIGUOUS_CTORS = frozenset({"Pool", "Queue", "Event", "Condition", "Barrier", "Semaphore"})
 _RESOURCE_MODULES = frozenset({"threading", "multiprocessing", "asyncio", "subprocess", "queue", "mp"})
@@ -40,44 +42,20 @@ _UNPICKLABLE_DOTTED_CTORS = frozenset({
 })
 
 # Builtin ``open(...)`` calls assigned to ``self.<attr>`` are the same "live resource held past
-# construction" shape -- a file handle can't survive pickling either.
-_OPEN_BUILTIN = "open"
+# construction" shape -- a file handle can't survive pickling either, whichever module opens it.
+_OPENERS = frozenset({"open", "io.open", "builtins.open", "codecs.open", "gzip.open", "bz2.open", "lzma.open"})
 
 
-def _last_component(dotted: str) -> str:
-    """Return the final ``.``-separated component of a dotted name."""
-    return dotted.rsplit(".", 1)[-1]
-
-
-def _resource_imported_names(tree: ast.Module) -> set[str]:
-    """Names bound by ``from threading import Lock`` / ``from multiprocessing import Pool`` etc."""
-    names: set[str] = set()
-    for node in walk_tree(tree):
-        if isinstance(node, ast.ImportFrom) and node.module and node.module.split(".")[0] in _RESOURCE_MODULES:
-            for alias in node.names:
-                names.add(alias.asname or alias.name)
-    return names
-
-
-def _is_unpicklable_ctor_call(call: ast.Call, resource_names: "set[str] | None" = None) -> bool:
+def _is_unpicklable_ctor_call(call: ast.Call, aliases: ImportAliases) -> bool:
     """True if ``call`` constructs a live, process-bound resource (lock, thread, open file, CUDA
     stream/event) that can't survive a plain pickle round-trip."""
-    dotted = dotted_name(call.func)
+    dotted = aliases.qualified_name(call)
     if not dotted:
         return False
-    if dotted in _UNPICKLABLE_DOTTED_CTORS:
+    module, _, name = dotted.rpartition(".")
+    if name in _AMBIGUOUS_CTORS and module.split(".")[0] in _RESOURCE_MODULES:
         return True
-    last = _last_component(dotted)
-    if last in _UNPICKLABLE_CTORS:
-        return True
-    if last in _AMBIGUOUS_CTORS:
-        base = dotted.rsplit(".", 2)[0] if "." in dotted else ""
-        if base in _RESOURCE_MODULES:
-            return True
-        return dotted == last and last in (resource_names or set())
-    if dotted == _OPEN_BUILTIN:
-        return True
-    return False
+    return name in _UNPICKLABLE_CTORS or dotted in _UNPICKLABLE_DOTTED_CTORS or dotted in _OPENERS
 
 
 def _self_attr_target(target: ast.AST) -> "str | None":
@@ -89,24 +67,16 @@ def _self_attr_target(target: ast.AST) -> "str | None":
     return None
 
 
-def _find_unpicklable_self_assignments(init_body: list[ast.stmt], resource_names: "set[str] | None" = None) -> list[tuple[str, ast.stmt]]:
+def _find_unpicklable_self_assignments(init_body: list[ast.stmt], aliases: ImportAliases) -> list[tuple[str, ast.stmt]]:
     """Walk an ``__init__`` body for ``self.<attr> = <unpicklable ctor call>`` assignments (top-level
-    Assign/AnnAssign only -- doesn't descend into nested function/lambda scopes, matching this
+    assignments only -- doesn't descend into nested function/lambda scopes, matching this
     scanner's other heuristics' conservative-false-negative bias). Returns ``[(attr, node), ...]``."""
     hits: list[tuple[str, ast.stmt]] = []
     for stmt in init_body:
-        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
-            attr = _self_attr_target(stmt.targets[0])
-            value = stmt.value
-        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
-            attr = _self_attr_target(stmt.target)
-            value = stmt.value
-        else:
-            continue
-        if attr is None or not isinstance(value, ast.Call):
-            continue
-        if _is_unpicklable_ctor_call(value, resource_names):
-            hits.append((attr, stmt))
+        for target, value in assigned(stmt):
+            attr = _self_attr_target(target)
+            if attr is not None and isinstance(value, ast.Call) and _is_unpicklable_ctor_call(value, aliases):
+                hits.append((attr, stmt))
     return hits
 
 
@@ -146,7 +116,7 @@ def scan_unpicklable_resource_state(
             continue
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
-        resource_names = _resource_imported_names(tree)
+        aliases = ImportAliases.from_tree(tree)
         for node in walk_tree(tree):
             if not isinstance(node, ast.ClassDef):
                 continue
@@ -156,7 +126,7 @@ def scan_unpicklable_resource_state(
             )
             if init_fn is None:
                 continue
-            hits = _find_unpicklable_self_assignments(init_fn.body, resource_names)
+            hits = _find_unpicklable_self_assignments(init_fn.body, aliases)
             if not hits:
                 continue
             if _class_defines_getstate(node):

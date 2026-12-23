@@ -7,7 +7,8 @@ import logging
 from pathlib import Path
 from typing import Optional
 
-from .._core.shared_helpers import final_name
+from .._core.aliases import ImportAliases
+from .._core.shared_helpers import value_behind
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_console_unicode"]
@@ -25,56 +26,68 @@ _LOG_METHOD_NAMES = {"info", "warning", "error", "critical", "debug", "exception
 _TEXT_KEYWORDS = {"print": ("sep", "end"), "echo": ("message",), **dict.fromkeys(_LOG_METHOD_NAMES, ("msg",))}
 
 
-def _is_sys_stream(node: ast.AST, name: str) -> bool:
-    """True for ``sys.<name>`` (``name`` is ``stdout`` or ``stderr``)."""
-    return isinstance(node, ast.Attribute) and node.attr == name and isinstance(node.value, ast.Name) and node.value.id == "sys"
+_PRINTS = frozenset({"print", "builtins.print", "rich.print"})
+_STREAM_WRITES = {"sys.stdout.write": "stdout", "sys.stderr.write": "stderr"}
 
 
-def _console_stream(call: ast.Call) -> Optional[str]:
+def _console_stream(call: ast.Call, aliases: ImportAliases) -> Optional[str]:
     """``"stdout"`` or ``"stderr"`` for a call that writes to the console, else ``None``.
 
     Covers ``print`` (stdout unless ``file=sys.stderr``), logging methods (the default handler writes
     to stderr), ``sys.stdout.write``/``sys.stderr.write``, ``click.echo`` (stderr with ``err=True``)
-    and ``Console().print`` (rich, stdout).
+    and ``Console().print`` (rich, stdout), under whatever name the function was imported.
     """
-    func = call.func
-    if isinstance(func, ast.Name) and func.id == "print":
+    name = aliases.qualified_name(call.func) or ""
+    if name in _PRINTS:
         file_kw = next((kw.value for kw in call.keywords if kw.arg == "file"), None)
-        return "stderr" if file_kw is not None and _is_sys_stream(file_kw, "stderr") else "stdout"
-    if not isinstance(func, ast.Attribute):
-        return None
-    if func.attr in _LOG_METHOD_NAMES:
-        return "stderr"
-    if func.attr == "write" and (_is_sys_stream(func.value, "stdout") or _is_sys_stream(func.value, "stderr")):
-        return "stdout" if _is_sys_stream(func.value, "stdout") else "stderr"
-    if func.attr == "echo" and isinstance(func.value, ast.Name) and func.value.id == "click":
+        return "stderr" if file_kw is not None and aliases.qualified_name(file_kw) == "sys.stderr" else "stdout"
+    if name in _STREAM_WRITES:
+        return _STREAM_WRITES[name]
+    if name == "click.echo":
         err = next((kw.value for kw in call.keywords if kw.arg == "err"), None)
         return "stderr" if isinstance(err, ast.Constant) and err.value is True else "stdout"
-    if func.attr == "print" and isinstance(func.value, ast.Call) and isinstance(func.value.func, (ast.Name, ast.Attribute)):
-        callee = func.value.func.id if isinstance(func.value.func, ast.Name) else func.value.func.attr
-        return "stdout" if callee == "Console" else None
+    method = aliases.called(call)
+    if method in _LOG_METHOD_NAMES and (isinstance(call.func, ast.Attribute) or name.startswith("logging.")):
+        return "stderr"
+    if method == "print" and isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Call):
+        return "stdout" if aliases.called(call.func.value) == "Console" else None
     return None
 
 
-def _literal_text(node: ast.AST) -> list[str]:
-    """Every string literal that reaches the console from one argument expression: a plain or f-string
-    constant, both operands of ``+`` or ``%`` (``'-> ' + x``, ``'-> %s' % x``), the receiver of
-    ``.format`` (``'-> {}'.format(x)``), and the elements of an unpacked list (``*['->', x]``). A name or call
-    result contributes nothing: its text is not known."""
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return [node.value]
+def _shown_parts(node: ast.expr) -> list[ast.expr]:
+    """The expressions whose text *node* shows: the pieces of an f-string, both sides of ``+`` and ``%``, the template of ``.format(...)``, the elements
+    of an unpacked list, both arms of ``a if test else b``."""
     if isinstance(node, ast.JoinedStr):
-        return [part.value for part in node.values if isinstance(part, ast.Constant) and isinstance(part.value, str)]
+        return list(node.values)
+    if isinstance(node, ast.FormattedValue):
+        return [] if node.conversion == ord("a") else [node.value]  # f"{arrow!a}" is written in ASCII
     if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mod)):
-        return _literal_text(node.left) + _literal_text(node.right)
+        return [node.left, node.right]
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format":
-        return _literal_text(node.func.value)
+        return [node.func.value]
     if isinstance(node, ast.Starred) and isinstance(node.value, (ast.List, ast.Tuple)):
-        return [text for element in node.value.elts for text in _literal_text(element)]
-    return []
+        return node.value.elts
+    return [node.body, node.orelse] if isinstance(node, ast.IfExp) else []
 
 
-def _str_arg_values(call: ast.Call) -> list[str]:
+def _literal_text(node: ast.expr, tree: ast.Module) -> list[str]:
+    """Every string literal that reaches the console from one argument expression, in order, also through a name that stands for one. A call's
+    result contributes nothing: its text is not known."""
+    texts: list[str] = []
+    todo = [node]
+    seen: set[int] = set()  # ``line = line + "x"`` must end
+    while todo:
+        part = value_behind(todo.pop(), tree)
+        if id(part) in seen:
+            continue
+        seen.add(id(part))
+        if isinstance(part, ast.Constant) and isinstance(part.value, str):
+            texts.append(part.value)
+        todo.extend(reversed(_shown_parts(part)))
+    return texts
+
+
+def _str_arg_values(call: ast.Call, aliases: ImportAliases, tree: ast.Module) -> list[str]:
     """Every string literal that reaches the console from a call's arguments, in order: each positional
     argument, and the keywords that carry text (``sep=`` and ``end=`` of print, ``msg=`` of a logging method,
     ``message=`` of ``click.echo``).
@@ -84,10 +97,10 @@ def _str_arg_values(call: ast.Call) -> list[str]:
     """
     out: list[str] = []
     for arg in call.args:
-        out.extend(_literal_text(arg))
+        out.extend(_literal_text(arg, tree))
     for kw in call.keywords:
-        if kw.arg in _TEXT_KEYWORDS.get(final_name(call.func) or "", ()):
-            out.extend(_literal_text(kw.value))
+        if kw.arg in _TEXT_KEYWORDS.get(aliases.called(call) or "", ()):
+            out.extend(_literal_text(kw.value, tree))
     return out
 
 
@@ -110,16 +123,9 @@ def _live_reconfigured_streams(tree: ast.AST) -> frozenset[str]:
     for node in walk_nodes(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name not in referenced:
             dead.update(id(inner) for inner in walk_nodes(node))
-    streams: set[str] = set()
-    for node in walk_nodes(tree):
-        if id(node) in dead or not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
-            continue
-        if node.func.attr != "reconfigure" or not any(kw.arg == "encoding" for kw in node.keywords):
-            continue
-        for stream in ("stdout", "stderr"):
-            if _is_sys_stream(node.func.value, stream):
-                streams.add(stream)
-    return frozenset(streams)
+    calls = [node for node in walk_nodes(tree) if isinstance(node, ast.Call) and id(node) not in dead and any(kw.arg == "encoding" for kw in node.keywords)]
+    called = {ImportAliases.from_tree(tree).qualified_name(call.func) for call in calls}
+    return frozenset(stream for stream in ("stdout", "stderr") if f"sys.{stream}.reconfigure" in called)
 
 
 def _has_stdio_utf8_reconfigure(source: str) -> bool:
@@ -209,14 +215,15 @@ def scan_console_unicode(
         if _ancestor_package_has_stdio_utf8_reconfigure(py, root, memo):
             continue
         own_streams = _live_reconfigured_streams(tree)
+        aliases = ImportAliases.from_tree(tree)
         rel = py.relative_to(root).as_posix()
         for node in walk_tree(tree):
             if not isinstance(node, ast.Call):
                 continue
-            stream = _console_stream(node)
+            stream = _console_stream(node, aliases)
             if stream is None or stream in own_streams:
                 continue  # not a console write, or this module already forces UTF-8 on the stream it writes to
-            if not any(_has_non_ascii(literal) for literal in _str_arg_values(node)):
+            if not any(_has_non_ascii(literal) for literal in _str_arg_values(node, aliases, tree)):
                 continue
             findings.append(
                 Finding(

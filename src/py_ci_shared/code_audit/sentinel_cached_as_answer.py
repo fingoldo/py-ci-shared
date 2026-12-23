@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from .._core.shared_helpers import argument, assigned
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_sentinel_cached_as_answer"]
@@ -63,15 +64,9 @@ def _cache_name(node: ast.expr) -> str | None:
 
 
 def _subscript_cache_write(stmt: ast.stmt) -> tuple[str, str] | None:
-    """(cache name, sentinel) for a single-target ``cache[k] = <sentinel>`` assignment."""
-    if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
-        target = stmt.targets[0]
-        if isinstance(target, ast.Subscript):
-            name = _cache_name(target.value)
-            sentinel = _is_failure_sentinel(stmt.value)
-            if name and sentinel:
-                return name, sentinel
-    return None
+    """(cache name, sentinel) for the first ``cache[k] = <sentinel>`` that this statement makes."""
+    written = [(_cache_name(target.value), _is_failure_sentinel(value)) for target, value in assigned(stmt) if isinstance(target, ast.Subscript)]
+    return next(((name, sentinel) for name, sentinel in written if name and sentinel), None)
 
 
 def _statement_value(stmt: ast.stmt) -> ast.expr | None:
@@ -91,9 +86,10 @@ def _cache_write(stmt: ast.stmt) -> tuple[str, str] | None:
     call = _statement_value(stmt)
     if isinstance(call, ast.Call):
         func = call.func
-        if isinstance(func, ast.Attribute) and func.attr in _WRITE_METHODS and len(call.args) == 2:
+        value = argument(call, 1, "value", "default")
+        if isinstance(func, ast.Attribute) and func.attr in _WRITE_METHODS and value is not None and len(call.args) <= 2:
             name = _cache_name(func.value)
-            sentinel = _is_failure_sentinel(call.args[1])
+            sentinel = _is_failure_sentinel(value)
             if name and sentinel:
                 return name, sentinel
     return None

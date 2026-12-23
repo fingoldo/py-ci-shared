@@ -6,6 +6,8 @@ import ast
 from .._core.ast_try import TRY_NODES
 from pathlib import Path
 
+from .._core.aliases import ImportAliases
+from .._core.shared_helpers import argument, constant_of
 from ._base import walk_tree, Finding, is_test_file, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_raising_stub_swallowed"]
@@ -65,20 +67,14 @@ def _stub_names_that_raise(scope: ast.AST) -> set[str]:
     return names
 
 
-def _asserts_on_a_raise(func: ast.AST) -> bool:
+def _asserts_on_a_raise(func: ast.AST, aliases: ImportAliases) -> bool:
     """Does this test expect the exception itself -- i.e. does it use `pytest.raises`?
 
     This is ONE of the two exclusions the rule needs. The other -- an assertion on the driving
     call's RETURN VALUE, which means the test exercises the degradation path on purpose -- is
     decided separately by :func:`_spy_style_assertions`, not here.
     """
-    for node in walk_nodes(func):
-        if isinstance(node, ast.Call):
-            target = node.func
-            name = target.attr if isinstance(target, ast.Attribute) else getattr(target, "id", None)
-            if name == "raises":
-                return True
-    return False
+    return any(isinstance(node, ast.Call) and aliases.called(node) == "raises" for node in walk_nodes(func))
 
 
 def _spy_style_assertions(func: ast.AST) -> bool:
@@ -134,30 +130,24 @@ def _installs_raiser(node: ast.Call, raising_stubs: set[str]) -> bool:
     return any(isinstance(arg, ast.Name) and arg.id in raising_stubs for arg in [*node.args, *(kw.value for kw in node.keywords)])
 
 
-def _patched_attr_of(node: ast.Call) -> str | None:
-    """The attribute a patch call targets: the dotted string's last segment, else the first attribute argument."""
-    attr = None
-    for arg in node.args:
-        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-            attr = arg.value.rsplit(".", 1)[-1]
-    if attr is None:
-        for arg in node.args:
-            if isinstance(arg, ast.Attribute):
-                attr = arg.attr
-    return attr
+def _patched_attr_of(node: ast.Call, tree: ast.Module) -> str | None:
+    """The attribute a patch call targets: the last segment of its dotted string or its attribute argument, else the last attribute it is given."""
+    given = [constant_of(arg, tree) for arg in (argument(node, 0, "target"), argument(node, 1, "name", "attribute"))]
+    spelled = [constant.value for constant in given if constant is not None and isinstance(constant.value, str)]
+    if spelled:
+        return spelled[-1].rsplit(".", 1)[-1]
+    attributes = [arg.attr for arg in node.args if isinstance(arg, ast.Attribute)]
+    return attributes[-1] if attributes else None
 
 
-def _patched_targets_of_raising_stubs(func: ast.AST, raising_stubs: set[str]) -> list[tuple[str, int]]:
+def _patched_targets_of_raising_stubs(func: ast.AST, raising_stubs: set[str], tree: ast.Module) -> list[tuple[str, int]]:
     """(patched attribute name, line) for every patch installing one of *raising_stubs*."""
+    aliases = ImportAliases.from_tree(tree)
     out: list[tuple[str, int]] = []
     for node in walk_nodes(func):
-        if not isinstance(node, ast.Call):
+        if not isinstance(node, ast.Call) or aliases.called(node) not in _PATCH_FUNCS or not _installs_raiser(node, raising_stubs):
             continue
-        target = node.func
-        fname = target.attr if isinstance(target, ast.Attribute) else getattr(target, "id", None)
-        if fname not in _PATCH_FUNCS or not _installs_raiser(node, raising_stubs):
-            continue
-        attr = _patched_attr_of(node)
+        attr = _patched_attr_of(node, tree)
         if attr:
             out.append((attr, node.lineno))
     return out
@@ -190,7 +180,7 @@ def scan_raising_stub_swallowed(
         rel = py.relative_to(root).as_posix()
         for func in walk_tree(tree):
             if isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                findings.extend(_stub_swallow_findings(func, rel, src_lines, production_swallows))
+                findings.extend(_stub_swallow_findings(func, rel, src_lines, production_swallows, tree))
     return findings
 
 
@@ -217,15 +207,16 @@ def _stub_swallow_findings(
     rel: str,
     src_lines: list[str],
     production_swallows: dict[str, set[str]],
+    tree: ast.Module,
 ) -> list[Finding]:
     """Findings for one spy-style test that patches a raising stub into a function a production broad-except swallows."""
     if not func.name.startswith("test_"):
         return []
     raising_stubs = _stub_names_that_raise(func)
-    if not raising_stubs or _asserts_on_a_raise(func) or not _spy_style_assertions(func):
+    if not raising_stubs or _asserts_on_a_raise(func, ImportAliases.from_tree(tree)) or not _spy_style_assertions(func):
         return []
     out: list[Finding] = []
-    for attr, line in _patched_targets_of_raising_stubs(func, raising_stubs):
+    for attr, line in _patched_targets_of_raising_stubs(func, raising_stubs, tree):
         swallowers = sorted(f for f, names in production_swallows.items() if attr in names)
         if not swallowers:
             continue

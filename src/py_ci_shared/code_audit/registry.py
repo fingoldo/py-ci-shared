@@ -717,7 +717,7 @@ def _collect_pool_results(
 #: Built-in scanners that summarise the whole corpus through the named :func:`._batched.corpus_index` helpers and then look at one file at a time; a sliced run computes those summaries slice by slice first.
 INDEXED_SCANNERS: "dict[str, tuple[Callable[..., Any], ...]]" = {
     "comment_names_missing_symbol": (_m_comment_names._defined_names,),
-    "getattr_unknown_attribute": (_m_getattr_unknown._class_attribute_names, _m_getattr_unknown._in_tree_class_names),
+    "getattr_unknown_attribute": (_m_getattr_unknown._class_attribute_names, _m_getattr_unknown._in_tree_classes),
     "lazy_log_assertion": (_m_lazy_log._format_strings,),
     "stale_test_spy_arity": (_m_spy_arity._collect_prod_call_max,),
 }

@@ -6,6 +6,7 @@ import ast
 from pathlib import Path
 from typing import Optional
 
+from .._core.shared_helpers import assigned, target_parts
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_mutation_during_iteration"]
@@ -113,7 +114,7 @@ def _delete_findings(child: ast.Delete, node: ast.For | ast.AsyncFor, iter_chain
     return findings
 
 
-def _assign_findings(child: ast.Assign, node: ast.For | ast.AsyncFor, iter_chain: str, rel: str, src_lines: list[str]) -> list[Finding]:
+def _assign_findings(child: ast.Assign | ast.AnnAssign, node: ast.For | ast.AsyncFor, iter_chain: str, rel: str, src_lines: list[str]) -> list[Finding]:
     """P1 findings for ``d[k] = v`` on the collection being iterated by loop ``node``."""
     # d[k] = v  -- only when adding a new key (size change)
     # The safe case is reassignment of an existing key, which
@@ -121,7 +122,7 @@ def _assign_findings(child: ast.Assign, node: ast.For | ast.AsyncFor, iter_chain
     # statically tell new vs existing, so flag conservatively
     # at severity P1 (one rung lower than del / .pop).
     findings: list[Finding] = []
-    for tgt in child.targets:
+    for tgt in (part for target, _ in assigned(child) for part in target_parts(target)):
         if isinstance(tgt, ast.Subscript):
             sub_chain = _iter_target_chain(tgt.value)
             if sub_chain == iter_chain:
@@ -191,7 +192,7 @@ def _loop_mutation_findings(node: ast.For | ast.AsyncFor, iter_chain: str, rel: 
             continue
         if isinstance(child, ast.Delete):
             findings.extend(_delete_findings(child, node, iter_chain, rel, src_lines))
-        if isinstance(child, ast.Assign):
+        if isinstance(child, (ast.Assign, ast.AnnAssign)):
             findings.extend(_assign_findings(child, node, iter_chain, rel, src_lines))
         if isinstance(child, ast.Call):
             findings.extend(_call_findings(child, node, iter_chain, rel, src_lines))

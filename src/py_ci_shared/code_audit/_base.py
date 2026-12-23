@@ -17,9 +17,11 @@ from typing import Optional
 
 from .._core.corpus import refuse_unlistable
 from .._core.node_index import child_nodes, walk as walk_nodes
-from .._core.shared_helpers import is_test_path
+from .._core.shared_helpers import argument, final_name, constant_of, is_test_path, module_statements, stored_targets
 from .._core.source import SourceParseError, SourceReadError, parse_file, read_bytes_cached
 from .._core.node_index import dotted_name as dotted_name  # the one copy lives in _core
+from .._core import ImportAliases, nodes_of
+from .._core.aliases import file_in_tree as file_in_tree  # the scanners look a module up through this module
 
 # Parse trees live in ONE cache, ``_core.source`` (see ``_safe_parse``); this module keeps only the source-line cache below.
 
@@ -144,21 +146,9 @@ _DEFAULT_EXCLUDE_DIRS = frozenset(
 CACHING_DECORATOR_NAMES = frozenset({"lru_cache", "cache", "cached_property", "cached", "memoize", "once"})
 
 
-def decorator_name(node: ast.expr) -> str:
-    """The bare name of a decorator expression: ``@lru_cache`` / ``@functools.lru_cache(maxsize=1)`` -> ``lru_cache``."""
-    if isinstance(node, ast.Call):
-        node = node.func
-    if isinstance(node, ast.Attribute):
-        return node.attr
-    if isinstance(node, ast.Name):
-        return node.id
-    return ""
-
-
-def is_cached(func: "ast.FunctionDef | ast.AsyncFunctionDef", decorator_names: Iterable[str] = CACHING_DECORATOR_NAMES) -> bool:
-    """True if ``func`` carries a decorator that memoizes its result, so repeated calls cost nothing."""
-    names = set(decorator_names)
-    return any(decorator_name(d) in names for d in getattr(func, "decorator_list", ()))
+def is_cached(func: "ast.FunctionDef | ast.AsyncFunctionDef", aliases: ImportAliases) -> bool:
+    """True if ``func`` carries a decorator that memoizes its result (``@lru_cache``, ``@functools.lru_cache(maxsize=1)``), so repeated calls cost nothing."""
+    return any(aliases.called(decorator) in CACHING_DECORATOR_NAMES for decorator in func.decorator_list)
 
 
 def is_locals_or_globals_call(node: ast.expr) -> bool:
@@ -166,29 +156,27 @@ def is_locals_or_globals_call(node: ast.expr) -> bool:
     return isinstance(node, ast.Call) and not node.args and not node.keywords and isinstance(node.func, ast.Name) and node.func.id in ("locals", "globals")
 
 
-def module_level_names(tree: ast.Module) -> "frozenset[str]":
-    """Every name bound at module scope: assignments, imports, and def/class names.
+def setattr_names(tree: ast.Module) -> "set[str]":
+    """The attribute names that ``setattr(anything, "name", value)`` binds somewhere in *tree*."""
+    named = (constant_of(argument(call, 1), tree) for call in nodes_of(tree, ast.Call) if final_name(call.func) == "setattr")
+    return {name.value for name in named if name is not None and isinstance(name.value, str)}
+
+
+def module_level_names(tree: "ast.Module | ast.ClassDef") -> "frozenset[str]":
+    """Every name bound at module scope, or in the body of a class: assignments, imports, and def/class names.
 
     Tells a write into a shared module-level structure (``_inflight[key] = ...``) apart from one
     into a function-local (``local_map[key] = ...``).
     """
     names: set[str] = set()
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            targets: list = list(node.targets)
-        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
-            targets = [node.target]
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+    for node in module_statements(tree.body):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             names.add(node.name)
-            continue
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
             names.update(a.asname if a.asname is not None else a.name.split(".")[0] for a in node.names)
-            continue
         else:
-            continue
-        for t in targets:
-            if isinstance(t, ast.Name):
-                names.add(t.id)
+            targets = [node.target] if isinstance(node, ast.AnnAssign) else stored_targets(node)  # `_lock: Lock` alone declares the name too
+            names.update(target.id for target in targets if isinstance(target, ast.Name))
     return frozenset(names)
 
 
@@ -401,66 +389,6 @@ def _arg_names(func_node: ast.AST) -> list[str]:
     return args
 
 
-# An f-string interpolation renders as this in recovered SQL, never as nothing. Dropping it
-# splices the text on either side together: `f"SELECT COUNT(*) FROM {table} WHERE ..."` collapsed
-# to "... FROM  WHERE ...", and a scanner read the table name as `where`. `?` cannot start an
-# identifier, so a pattern declines the query instead of misreading it.
-_SQL_INTERPOLATION = "?"
-
-
-def _string_constants_in_body(body: Iterable[ast.stmt]) -> dict[str, str]:
-    """Names bound to a plain string literal by a direct statement of ``body``."""
-    out: dict[str, str] = {}
-    for stmt in body:
-        targets = list(stmt.targets) if isinstance(stmt, ast.Assign) else ([stmt.target] if isinstance(stmt, ast.AnnAssign) else [])
-        value = stmt.value if isinstance(stmt, (ast.Assign, ast.AnnAssign)) else None
-        for target in targets:
-            if isinstance(target, ast.Name) and isinstance(value, ast.Constant) and isinstance(value.value, str):
-                out[target.id] = value.value
-    return out
-
-
-def _module_sql_constants(tree: ast.Module) -> dict[str, str]:
-    """Names bound to a string literal, for scanners that follow SQL held in a constant.
-
-    Covers module level AND class bodies - keeping SQL in a ``class Queries:`` is the common
-    alternative layout, and scanning only ``tree.body`` left every constant-resolving scanner
-    silent on such a repository. A class constant is recorded under both its qualified
-    ``Queries.SELECT_X`` name (how call sites spell it) and its bare name; module level wins
-    any collision.
-    """
-    out: dict[str, str] = {}
-    for node in tree.body:
-        if isinstance(node, ast.ClassDef):
-            for name, text in _string_constants_in_body(node.body).items():
-                out[f"{node.name}.{name}"] = text
-                out.setdefault(name, text)
-    out.update(_string_constants_in_body(tree.body))
-    return out
-
-
-def _sql_text(node: ast.expr, constants: dict[str, str]) -> "Optional[str]":
-    """The SQL an argument carries: a literal, an f-string, a concatenation, or a module constant.
-
-    Shared rather than copied, because two scanners had drifting copies of it and this package's
-    own duplicate_function_body check said so.
-    """
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return node.value
-    if isinstance(node, ast.Name):
-        return constants.get(node.id)
-    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-        return constants.get(f"{node.value.id}.{node.attr}")
-    if isinstance(node, ast.JoinedStr):
-        return "".join(value.value if isinstance(value, ast.Constant) and isinstance(value.value, str) else _SQL_INTERPOLATION for value in node.values)
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        left = _sql_text(node.left, constants)
-        right = _sql_text(node.right, constants)
-        if left is not None and right is not None:
-            return left + right
-    return None
-
-
 def _subscript_index(node: ast.Subscript) -> ast.expr:
     """The expression inside ``obj[...]``, on every supported python.
 
@@ -487,24 +415,6 @@ def _dotted_module_path(rel: str) -> str:
     if stem.endswith("/__init__"):
         stem = stem[: -len("/__init__")]
     return stem.replace("/", ".")
-
-
-def _module_aliases(tree: ast.Module) -> "dict[str, str]":
-    """Local name -> dotted MODULE path, from this file's own ``import`` statements.
-
-    Both `import x.y as z` and `from x.y import z` bind a local name that a later dotted
-    expression has to be resolved through; shared by every scanner that needs to turn a local
-    name back into what it actually refers to.
-    """
-    aliases: "dict[str, str]" = {}
-    for node in walk_nodes(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                aliases[alias.asname or alias.name.split(".")[0]] = alias.name if alias.asname else alias.name.split(".")[0]
-        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
-            for alias in node.names:
-                aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
-    return aliases
 
 
 def _own_nodes(func: ast.AST) -> "Iterator[ast.AST]":

@@ -6,6 +6,8 @@ import ast
 import re
 from pathlib import Path
 
+from .._core.aliases import ImportAliases
+from .._core.shared_helpers import argument, constant_of
 from ._base import walk_tree, Finding, is_test_file, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_regex_integer_parse", "scan_thresholds_below_documented_result"]
@@ -64,11 +66,10 @@ def scan_regex_integer_parse(
             if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
             for call in walk_nodes(fn):
-                if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr in {"search", "match", "findall", "fullmatch"}):
+                if not (isinstance(call, ast.Call) and ImportAliases.from_tree(tree).called(call) in {"search", "match", "findall", "fullmatch"}):
                     continue
-                if not (call.args and isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, str)):
-                    continue
-                if not _BARE_DIGITS_RE.match(call.args[0].value.replace("\\\\", "\\")):
+                pattern = constant_of(argument(call, 0, "pattern"), tree)
+                if pattern is None or not isinstance(pattern.value, str) or not _BARE_DIGITS_RE.match(pattern.value.replace("\\\\", "\\")):
                     continue
                 if not _int_or_float_conversion_nearby(fn, call.lineno):
                     continue

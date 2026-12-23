@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import inspect
 import textwrap
+from collections.abc import Callable
 from pathlib import Path
 from typing import Optional
 
@@ -12,7 +13,7 @@ import pytest
 
 from py_ci_shared._core import source as core_source
 from py_ci_shared.code_audit import _batched, registry
-from py_ci_shared.code_audit._base import Finding, _iter_py_files, pinned_files
+from py_ci_shared.code_audit._base import Finding, _iter_py_files, file_in_tree, pinned_files
 
 _SEEDED = {
     "pkg/a.py": "def f(x=[]):\n    x.append(1)\n    return x\n\n\ndef g(v=None):\n    v = v or {}\n    return v\n",
@@ -170,7 +171,7 @@ def _loop_shape_problem(fn) -> Optional[str]:
         return "the second statement is not `for ... in _iter_py_files(...)`"
     if not isinstance(last, ast.Return):
         return "the last statement is not a return"
-    return _reach_beyond_own_file(loop)
+    return _reach_beyond_own_file(loop, target)
 
 
 def test_every_listed_scanner_is_one_plain_loop_over_the_files() -> None:
@@ -183,6 +184,34 @@ def test_every_listed_scanner_is_one_plain_loop_over_the_files() -> None:
         "these scanners no longer look at one file at a time, so slicing the corpus could change what they find; "
         "take them out of code_audit/_batched.PER_FILE_SCANNERS (they then run over the whole corpus): " + repr(problems)
     )
+
+
+def _looks_up(name: str, root: Path) -> bool:
+    return file_in_tree(name, root) is not None
+
+
+def _looks_around(name: str, root: Path) -> bool:
+    return file_in_tree(name, root) is not None or any(root.rglob(f"{name}.py"))
+
+
+def _scan_that_looks_up(root: Path) -> "list[object]":
+    findings: list[object] = []
+    for py in _iter_py_files(root, frozenset()):
+        findings += [_looks_up(py.stem, root)]
+    return findings
+
+
+def _scan_that_looks_around(root: Path) -> "list[object]":
+    findings: list[object] = []
+    for py in _iter_py_files(root, frozenset()):
+        findings += [_looks_around(py.stem, root)]
+    return findings
+
+
+def test_a_listed_scanner_may_look_a_module_up_and_nothing_more() -> None:
+    """The rule of the test above on two scanners that differ only in what their helper does with ``root``."""
+    assert _loop_shape_problem(_scan_that_looks_up) is None
+    assert _loop_shape_problem(_scan_that_looks_around) == "the loop uses `root` other than to name the file"
 
 
 def test_the_list_names_only_built_in_scanners() -> None:
@@ -266,7 +295,7 @@ def _indexed_shape_problem(fn, helper_names: "set[str]") -> Optional[str]:
                 owner = next((c for c in ast.walk(node) if isinstance(c, ast.Call) and any(a is sub for a in c.args)), None)
                 if owner is None or ast.unparse(owner.func) not in helper_names:
                     return f"{sub.id!r} is used before the loop other than as an argument of a declared summary"
-    return _reach_beyond_own_file(loop)
+    return _reach_beyond_own_file(loop, target)
 
 
 _CALLS_THAT_REACH_OTHER_FILES = {
@@ -287,7 +316,17 @@ _CALLS_THAT_REACH_OTHER_FILES = {
 }
 
 
-def _reach_beyond_own_file(loop: ast.For) -> Optional[str]:
+def _only_looks_a_module_up(helper: object) -> bool:
+    """Whether the function *helper* gives its ``root`` to ``file_in_tree`` and to nothing else: that asks the disk, so every slice gets the same answer."""
+    if not inspect.isfunction(helper):
+        return False
+    tree = ast.parse(textwrap.dedent(inspect.getsource(helper)))
+    handed_on = {id(arg) for call in ast.walk(tree) if isinstance(call, ast.Call) and ast.unparse(call.func) == "file_in_tree" for arg in call.args}
+    uses = [node for node in ast.walk(tree) if isinstance(node, ast.Name) and node.id == "root"]
+    return bool(uses) and all(id(use) in handed_on for use in uses)
+
+
+def _reach_beyond_own_file(loop: ast.For, scanner: Callable[..., object]) -> Optional[str]:
     """Why the body of *loop* can see a file other than the one it is looping on, or None. Names in strings and docstrings do not count: only calls and the ``root`` name do."""
     body = ast.Module(body=loop.body, type_ignores=[])
     own_file = loop.target.id if isinstance(loop.target, ast.Name) else ""
@@ -295,7 +334,7 @@ def _reach_beyond_own_file(loop: ast.For) -> Optional[str]:
     for node in ast.walk(body):
         if isinstance(node, ast.Call):
             callee = ast.unparse(node.func)
-            if callee.endswith("relative_to") or callee == "is_test_file":
+            if callee.endswith("relative_to") or callee == "is_test_file" or _only_looks_a_module_up(scanner.__globals__.get(callee)):
                 allowed.update(id(arg) for arg in node.args if isinstance(arg, ast.Name) and arg.id == "root")
             name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
             own = isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id == own_file

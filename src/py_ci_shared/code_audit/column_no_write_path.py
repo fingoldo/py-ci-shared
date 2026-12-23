@@ -6,7 +6,8 @@ import re
 from pathlib import Path
 
 from .._core.corpus import iter_files_pruned
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines
+from .._core.source import code_text, spelled_out
+from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["scan_column_no_write_path"]
 
@@ -114,11 +115,12 @@ def _collect_sql_declarations(root: Path, sql_root: Path) -> tuple[dict[str, lis
 
 
 def _collect_py_corpus(root: Path, exclude_dirs: frozenset[str]) -> tuple[list[str], set[str]]:
-    """Every .py source text under root, plus the names read by a SELECT in those sources."""
+    """Every .py source text under root without its comments and docstrings (they write and read nothing), plus the names read by a SELECT in it."""
     corpus: list[str] = []
     read_names: set[str] = set()
     for py in _iter_py_files(root, exclude_dirs):
-        text = py.read_text(encoding="utf-8", errors="replace")
+        source, tree = py.read_text(encoding="utf-8", errors="replace"), _safe_parse(py)
+        text = spelled_out(source) if tree is None else code_text(source, *tree.body)
         corpus.append(text)
         read_names.update(_select_names(text))
     return corpus, read_names

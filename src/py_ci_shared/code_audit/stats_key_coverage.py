@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+from typing import Optional
 
+from .._core.shared_helpers import ASSIGNMENTS, assigned, bindings, constant_of
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, _subscript_index, walk_nodes
 
 __all__ = ["scan_stats_key_coverage"]
@@ -36,11 +38,20 @@ _COUNTER_ATTRS = {"stats", "counters", "metrics", "totals", "counts"}
 _INC_HELPERS = {"_inc_stat", "_inc_stats", "inc_stat", "bump", "_bump"}
 
 
-def _dict_literal_keys(node: ast.AST) -> set[str]:
+#: The keys written to one counter dict, each with its line.
+_Written = list[tuple[ast.expr, int]]
+
+
+def _key_text(key: Optional[ast.expr], tree: ast.Module) -> Optional[str]:
+    """The key as a string, also through a name; None for a computed key, which cannot be checked statically."""
+    constant = constant_of(key, tree)
+    return constant.value if constant is not None and isinstance(constant.value, str) else None
+
+
+def _dict_literal_keys(node: ast.AST, tree: ast.Module) -> set[str]:
     """String keys of a dict literal assigned here."""
-    if isinstance(node, ast.Dict):
-        return {k.value for k in node.keys if isinstance(k, ast.Constant) and isinstance(k.value, str)}
-    return set()
+    keys = [_key_text(k, tree) for k in node.keys] if isinstance(node, ast.Dict) else []
+    return {key for key in keys if key is not None}
 
 
 def _is_counter_attribute(node: ast.AST) -> str | None:
@@ -50,70 +61,56 @@ def _is_counter_attribute(node: ast.AST) -> str | None:
     return None
 
 
-def _declared_by(method: ast.AST) -> dict[str, set[str]]:
+def _declared_by(method: ast.AST, tree: ast.Module) -> dict[str, set[str]]:
     """{attribute: keys} this method initialises, from `self.stats = {...}` literals."""
     declared: dict[str, set[str]] = {}
-    for stmt in walk_nodes(method):
-        # AnnAssign too -- `self.stats: dict = {...}` is the annotated spelling this project's
-        # conventions mandate, and skipping it silently disabled the whole check for such code.
-        if isinstance(stmt, ast.Assign):
-            targets: list[ast.expr] = list(stmt.targets)
-            value = stmt.value
-        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
-            targets = [stmt.target]
-            value = stmt.value
-        else:
-            continue
-        for target in targets:
-            attr = _is_counter_attribute(target)
-            if attr:
-                declared.setdefault(attr, set()).update(_dict_literal_keys(value))
+    # `self.stats: dict = {...}` too: the annotated spelling is the one this project's
+    # conventions mandate, and skipping it silently disabled the whole check for such code.
+    for target, value in bindings(method):
+        attr = _is_counter_attribute(target)
+        if attr:
+            declared.setdefault(attr, set()).update(_dict_literal_keys(value, tree))
     return declared
 
 
-def _note_key(written: dict[str, int], key: ast.AST, line: int) -> None:
-    """Note a string-literal key write; a computed key cannot be checked statically."""
-    if isinstance(key, ast.Constant) and isinstance(key.value, str):
-        written.setdefault(key.value, line)
-
-
-def _written_by_augassign(node: ast.AST, attr: str, written: dict[str, int]) -> None:
+def _written_by_augassign(node: ast.AST, attr: str, written: _Written) -> None:
     """Record ``self.<attr>[k] += n`` as an accumulating write of ``k``."""
     if isinstance(node, ast.AugAssign):
         target = node.target
         if isinstance(target, ast.Subscript) and _is_counter_attribute(target.value) == attr:
-            _note_key(written, _subscript_index(target), node.lineno)
+            written.append((_subscript_index(target), node.lineno))
 
 
-def _written_by_read_modify_write(node: ast.AST, attr: str, written: dict[str, int]) -> None:
+def _written_by_read_modify_write(node: ast.AST, attr: str, written: _Written) -> None:
     """Record ``self.<attr>[k] = self.<attr>.get(k, 0) + n`` as an accumulating write; a bare read is not one."""
-    if isinstance(node, ast.Assign) and len(node.targets) == 1:
-        store = node.targets[0]
+    if not isinstance(node, ASSIGNMENTS):
+        return
+    for store, value in assigned(node):
         if isinstance(store, ast.Subscript) and _is_counter_attribute(store.value) == attr:
-            for sub in walk_nodes(node.value):
+            for sub in walk_nodes(value):
                 if (
                     isinstance(sub, ast.Call)
                     and isinstance(sub.func, ast.Attribute)
                     and sub.func.attr == "get"
                     and _is_counter_attribute(sub.func.value) == attr
                 ):
-                    _note_key(written, _subscript_index(store), node.lineno)
+                    written.append((_subscript_index(store), node.lineno))
 
 
-def _written_by_call(node: ast.AST, attr: str, written: dict[str, int]) -> None:
+def _written_by_call(node: ast.AST, attr: str, written: _Written) -> None:
     """Record a ``setdefault`` on the counter attribute, or an increment helper, as registering its key argument."""
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
         if node.func.attr == "setdefault" and _is_counter_attribute(node.func.value) == attr:
             if node.args:
-                _note_key(written, node.args[0], node.lineno)
+                written.append((node.args[0], node.lineno))
         # the increment-helper form: the first argument names the key
         elif node.func.attr in _INC_HELPERS and node.args:
-            _note_key(written, node.args[0], node.lineno)
+            written.append((node.args[0], node.lineno))
 
 
-def _written_keys(cls: ast.ClassDef, attr: str) -> dict[str, int]:
+def _written_keys(cls: ast.ClassDef, attr: str, tree: ast.Module) -> dict[str, int]:
     """{key: line} written to `self.<attr>` anywhere in this class, by any spelling."""
-    written: dict[str, int] = {}
+    written: _Written = []
     # ACCUMULATING writes only. `self.stats["k"] = value` overwrites completely every cycle and
     # is therefore safe without a declaration -- the four such keys in the audited crawler were
     # this rule's only false positives. `+=`, `.get(k, 0) + n`, `.setdefault(k, ...)` and an
@@ -125,7 +122,12 @@ def _written_keys(cls: ast.ClassDef, attr: str) -> dict[str, int]:
         _written_by_read_modify_write(node, attr, written)
         # a setdefault call on the counter attribute registers its first argument as a key
         _written_by_call(node, attr, written)
-    return written
+    lines: dict[str, int] = {}
+    for expression, line in written:
+        key = _key_text(expression, tree)
+        if key is not None:
+            lines.setdefault(key, line)
+    return lines
 
 
 def scan_stats_key_coverage(
@@ -164,7 +166,7 @@ def scan_stats_key_coverage(
 
         for cls in walk_tree(tree):
             if isinstance(cls, ast.ClassDef):
-                _record_class(cls, rel, declared, declaring_method, writes)
+                _record_class(cls, rel, tree, declared, declaring_method, writes)
 
     findings: list[Finding] = []
     sources: dict[str, list[str]] = {}
@@ -184,6 +186,7 @@ def scan_stats_key_coverage(
 def _record_class(
     cls: ast.ClassDef,
     rel: str,
+    tree: ast.Module,
     declared: dict[str, set[str]],
     declaring_method: dict[str, str],
     writes: list[tuple[str, str, str, int, str]],
@@ -192,13 +195,13 @@ def _record_class(
     for method in cls.body:
         if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
-        for attr, keys in _declared_by(method).items():
+        for attr, keys in _declared_by(method, tree).items():
             if not keys:
                 continue
             declared.setdefault(attr, set()).update(keys)
             declaring_method.setdefault(attr, f"{cls.name}.{method.name}")
     for attr in _COUNTER_ATTRS:
-        for key, line in _written_keys(cls, attr).items():
+        for key, line in _written_keys(cls, attr, tree).items():
             writes.append((attr, key, rel, line, cls.name))
 
 
