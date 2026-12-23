@@ -46,6 +46,7 @@ v1.23.27 was tagged but never published (its Release run failed on lint and type
 - **Behaviour change**: `ci_workflow_paths` checks a script path in quotes and one behind interpreter options (`python -u "tools/x.py"`). What to do: correct the named path or delete the step.
 - **Behaviour change**: `sql_where_mixed_and_or` also judges each bracketed group of a WHERE (`(a AND b OR c)`), and a comment marker inside a quoted value no longer hides the rest of the clause. What to do: bracket one side.
 - **Behaviour change**: `required_call_kwargs` reports `timeout=None` for asyncpg, which sets no limit; a rule of your own does the same with `"none_is_missing": True`. What to do: pass a number of seconds.
+- **Behaviour change**: `deprecated_docstring_without_warn` no longer accepts a `warnings.warn` in a nested function that nothing calls. What to do: warn in the function itself.
 
 ## 1.23.27
 

@@ -9,6 +9,8 @@ and the first paragraph of its docstring says it is deprecated: the word ``depre
 (``span.deprecated`` is an attribute, not a notice) and outside inline literals. It is accepted when its body calls
 ``warnings.warn`` or ``warnings.warn_explicit`` (resolved through the module's imports, so ``from warnings import warn``
 counts), or when a decorator's last name is ``deprecated`` (``typing_extensions.deprecated``, ``warnings.deprecated``).
+A warning on one path only is enough (warn once, one deprecated argument), and so is one in a nested function that the body
+calls, returns or passes on; one in a nested function that nothing names never runs and does not count.
 
 Accepted deliberately with ``# deprecated-ok: <reason>`` on the ``def`` line or the line above. A marker with no reason is
 itself a finding.
@@ -30,9 +32,9 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Finding, ImportAliases
-from ._core import walk as shared_walk
 from ._core.gate_contract import check_scan
 from ._core.markers import marker_hint, marker_reason, own_lines
+from ._core.scopes import own_nodes
 from ._gate_report import scan_tree, skip_set
 
 __all__ = ["MARKER", "RULE", "assert_deprecated_docstrings_warn", "find_deprecated_docstrings_without_warn"]
@@ -65,12 +67,28 @@ def _claims_deprecation(fn: _FunctionNode) -> bool:
 
 
 def _signals_deprecation(fn: _FunctionNode, aliases: ImportAliases) -> bool:
-    """A ``deprecated`` decorator, or a call to ``warnings.warn`` / ``warnings.warn_explicit`` anywhere in the function."""
+    """A ``deprecated`` decorator, or a call to ``warnings.warn`` / ``warnings.warn_explicit`` in a part of the function that can run."""
     for decorator in fn.decorator_list:
         target = decorator.func if isinstance(decorator, ast.Call) else decorator
         if (aliases.qualified_name(target) or "").rsplit(".", 1)[-1] == "deprecated":
             return True
-    return any(isinstance(n, ast.Call) and _is_warner(aliases.qualified_name(n.func) or "") for n in shared_walk(fn))
+    return any(isinstance(n, ast.Call) and _is_warner(aliases.qualified_name(n.func) or "") for n in _running_nodes(fn))
+
+
+def _running_nodes(fn: _FunctionNode) -> list[ast.AST]:
+    """The nodes of the body of *fn*, and of each nested function that a running part names."""
+    nodes: list[ast.AST] = []
+    waiting: list[_FunctionNode] = [fn]
+    named: set[str] = set()
+    while True:
+        ready = next((f for f in waiting if f is fn or f.name in named), None)
+        if ready is None:
+            return nodes
+        waiting.remove(ready)
+        own = list(own_nodes(ready.body, (ast.FunctionDef, ast.AsyncFunctionDef)))
+        nodes += own
+        waiting += [n for n in own if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        named |= {n.id for n in own if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
 
 
 def _is_warner(qualified: str) -> bool:
