@@ -16,10 +16,74 @@ from ._helpers import _write
 def test_call_signature_is_the_unparsed_call_text():
     import ast
 
-    from py_ci_shared.code_audit.redundant_test_fit import _call_signature
+    from py_ci_shared.code_audit.redundant_test_fit import _call_signature, _TestValues
 
-    call = ast.parse("_helper(1, k=x + 1)").body[0].value
-    assert _call_signature(call) == "_helper(1, k=x + 1)"
+    tree = ast.parse("def test_a(x):\n    return _helper(1, k=x + 1)")
+    test = tree.body[0]
+    assert _call_signature(test.body[0].value, _TestValues(test, list(ast.walk(test)), tree)) == "_helper(1, k=x + 1)"
+
+
+HELPER = "import numpy as np\nimport pytest\n\n\ndef _fit(*args, **options):\n    return len(args) + compute(options)\n\n\n"
+
+
+@pytest.mark.parametrize(
+    "first, second, same",
+    [
+        # the names do not matter, what the test puts into them does
+        ("    seed = 7\n    assert _fit(seed)\n", "    assert _fit(7)\n", True),
+        ("    seed = 7\n    assert _fit(seed)\n", "    seed = 8\n    assert _fit(seed)\n", False),
+        ("    X, y = make(7)\n    assert _fit(X, y)\n", "    data, target = make(7)\n    assert _fit(data, target)\n", True),
+        ("    X, y = make(7)\n    assert _fit(X, y)\n", "    y, X = make(7)\n    assert _fit(X, y)\n", False),
+        ("    X = make(7)\n    small = X[:5]\n    assert _fit(small)\n", "    X = make(8)\n    small = X[:5]\n    assert _fit(small)\n", False),
+        # a value that is changed afterwards, or bound more than once
+        ("    X = make(7)\n    X[0] = np.nan\n    assert _fit(X)\n", "    X = make(7)\n    X[1] = np.nan\n    assert _fit(X)\n", False),
+        ("    rows = []\n    rows.append(1)\n    assert _fit(rows)\n", "    rows = []\n    rows.append(2)\n    assert _fit(rows)\n", False),
+        ("    X = make(7)\n    X += 1\n    assert _fit(X)\n", "    X = make(7)\n    X += 2\n    assert _fit(X)\n", False),
+        ("    for n in (1, 2):\n        X = make(n)\n        assert _fit(X)\n", "    for n in (3, 4):\n        X = make(n)\n        assert _fit(X)\n", False),
+        ("    with opened(1) as f:\n        assert _fit(f)\n", "    with opened(2) as f:\n        assert _fit(f)\n", False),
+        ("    def run():\n        return 1\n\n    assert _fit(run)\n", "    def run():\n        return 2\n\n    assert _fit(run)\n", False),
+        # the draws of a generator
+        (
+            "    rng = np.random.default_rng(0)\n    X = rng.normal(size=5)\n    assert _fit(X)\n",
+            "    rng = np.random.default_rng(0)\n    X = rng.normal(size=5)\n    assert _fit(X)\n",
+            True,
+        ),
+        (
+            "    rng = np.random.default_rng(0)\n    X = rng.normal(size=5)\n    assert _fit(X)\n",
+            "    rng = np.random.default_rng(0)\n    noise = rng.normal(size=9)\n    X = rng.normal(size=5)\n    assert _fit(X), noise\n",
+            False,
+        ),
+        # what nobody can share: no result, a new object, a fixture of one test
+        ("    _fit(7)\n", "    _fit(7)\n", False),
+        ("    assert _FakeConnection(7)\n", "    assert _FakeConnection(7)\n", False),
+        ("    assert _fit(tmp_path / 'a')\n", "    assert _fit(tmp_path / 'a')\n", False),
+        ("    path = tmp_path / 'a'\n    assert _fit(path)\n", "    path = tmp_path / 'a'\n    assert _fit(path)\n", False),
+        ("    assert _fit(table)\n", "    assert _fit(table)\n", True),
+    ],
+)
+def test_two_calls_are_the_same_when_their_arguments_are_made_the_same_way(tmp_path, first, second, same):
+    """Local names of the same spelling stood for the same value: 3447 of 6199 findings in six consumer repositories were calls that differ."""
+    _write(tmp_path, "test_mod.py", f"{HELPER}def test_a(tmp_path, table):\n{first}\n\ndef test_b(tmp_path, table):\n{second}")
+    assert len(scan_redundant_test_fit_calls(tmp_path)) == same
+
+
+def test_arguments_that_pytest_fills(tmp_path):
+    """Two tests with the same parameters repeat each other; a fixture belongs to the class that defines it."""
+    marked = "@pytest.mark.parametrize('seed, n', [(1, 5), (2, 5)])\ndef test_{0}(seed, n):\n    assert _fit({1})\n\n\n"
+    _write(tmp_path, "test_marked.py", HELPER + marked.format("a", "seed, n") + marked.format("b", "seed, n"))
+    _write(tmp_path, "test_other_values.py", HELPER + marked.format("a", "seed") + marked.format("b", "seed").replace("(1, 5)", "(3, 5)"))
+    owned = "class Test{0}:\n    @pytest.fixture\n    def table(self):\n        return {1}\n\n    def test_it(self, table):\n        assert _fit(table)\n\n"
+    again = "    def test_again(self, table):\n        assert _fit(table)\n\n\n"
+    _write(tmp_path, "test_two_classes.py", HELPER + owned.format("A", 1) + "\n" + owned.format("B", 2).replace("test_it", "test_it_too"))
+    _write(tmp_path, "test_one_class.py", HELPER + owned.format("A", 1) + again)
+    assert sorted(f.file for f in scan_redundant_test_fit_calls(tmp_path)) == ["test_marked.py", "test_one_class.py"]
+
+
+def test_values_built_from_values_do_not_grow_without_end(tmp_path):
+    """Each step doubles the spelled-out text; 60 of them would not fit into memory."""
+    steps = "    x0 = make(7)\n" + "".join(f"    x{n + 1} = add(x{n}, x{n})\n" for n in range(60)) + "    assert _fit(x60)\n"
+    _write(tmp_path, "test_mod.py", f"{HELPER}def test_a():\n{steps}\n\ndef test_b():\n{steps}")
+    assert len(scan_redundant_test_fit_calls(tmp_path)) == 1
 
 
 # ---- subpackage facade sensor ------------------------------------------
