@@ -30,16 +30,15 @@ import argparse
 import json
 import logging
 import os
-import subprocess
 import sys
-import tempfile
 import zipfile
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
-from ._core.git import GitError, git_text, run_git
+from ._core.git import GitError, git_env, git_text, run_git
+from ._core.scratch import scratch_dir
 
 logger = logging.getLogger(__name__)
 
@@ -169,7 +168,8 @@ def _pytest_env(tree: Path, out_path: Path) -> dict[str, str]:
     # The coverage keys belong to the parent's pytest-cov. Inherited, COV_CORE_DATAFILE/COVERAGE_FILE point this nested run at the parent's data
     # file, and a run measuring in another mode (statement against branch) makes coverage refuse to combine them: the parent session ends
     # INTERNALERROR after every test passed (CI 3.11 leg). PYTEST_ADDOPTS of the parent would also bend the consumer's own run.
-    base = {k: v for k, v in os.environ.items() if k != "PYTEST_ADDOPTS" and not k.startswith(("COV_CORE_", "COVERAGE_"))}
+    # GIT_DIR and its like, set in a git hook, would send every git command of a consumer's test to the repository that the hook belongs to.
+    base = git_env(base={k: v for k, v in os.environ.items() if k != "PYTEST_ADDOPTS" and not k.startswith(("COV_CORE_", "COVERAGE_"))})
     return dict(base, PYTHONPATH=os.pathsep.join(p for p in parts if p), PYTHONDONTWRITEBYTECODE="1", **{OUT_ENV: str(out_path)})
 
 
@@ -188,7 +188,9 @@ def _nested_plugin_flags(tree: Path) -> list[str]:
 
 
 def _run_pytest(tree: Path, files: Sequence[str], out_path: Path, *, python: str, timeout: float) -> tuple[str, str]:
-    """``(summary line, problem)``; *problem* is empty unless pytest did not run to a verdict."""
+    """``(summary line, problem)``; *problem* is empty unless pytest did not run to a verdict. A run over *timeout* is stopped with every process it started."""
+    from ._mutation_runner import run_with_deadline
+
     argv = [
         python,
         "-m",
@@ -205,14 +207,14 @@ def _run_pytest(tree: Path, files: Sequence[str], out_path: Path, *, python: str
         *files,
     ]
     try:
-        proc = subprocess.run(argv, cwd=tree, env=_pytest_env(tree, out_path), capture_output=True, timeout=timeout, check=False)
-    except subprocess.TimeoutExpired:
-        return "", f"pytest timed out after {timeout:g}s; the rows are partial"
+        proc = run_with_deadline(argv, cwd=tree, env=_pytest_env(tree, out_path), timeout=timeout)
     except OSError as exc:
         return "", f"could not start {python}: {exc}"
-    lines = [line for line in proc.stdout.decode("utf-8", "replace").splitlines() if line.strip()]
+    if proc is None:
+        return "", f"pytest timed out after {timeout:g}s; the rows are partial"
+    lines = [line for line in proc.stdout.splitlines() if line.strip()]
     summary = lines[-1] if lines else ""
-    tail = " | ".join(proc.stderr.decode("utf-8", "replace").strip().splitlines()[-3:])
+    tail = " | ".join(proc.stderr.strip().splitlines()[-3:])
     problem = (
         ""
         if proc.returncode in (0, 1)
@@ -226,7 +228,11 @@ def _read_rows(out_path: Path) -> list[StaleRow]:
         return []
     seen: dict[tuple[str, str, str], StaleRow] = {}
     for line in out_path.read_text(encoding="utf-8").splitlines():
-        record = json.loads(line)
+        try:
+            record = json.loads(line)
+        except ValueError:
+            logger.warning("stale sweep: a run that was stopped left half a row, which is not counted: %.80s", line)
+            continue
         row = StaleRow(record["api"], record["gate"], record["baseline"], int(record["stale"]), tuple(record["keys"]))
         seen[(row.api, row.gate, row.baseline)] = row
     return sorted(seen.values(), key=lambda r: (r.gate, r.baseline))
@@ -247,26 +253,34 @@ def _count_mutation_baselines(tree: Path) -> int:
 
 
 def sweep_repo(repo: Path, *, python: str = sys.executable, timeout: float = 1800.0) -> RepoResult:
-    """Sweep one consumer checkout; never writes to it."""
+    """Sweep one consumer checkout; never writes to it.
+
+    Whatever goes wrong is the ``problem`` of this consumer: one sweep covers many of them for up to half an hour each, and the others' results must survive."""
     result = RepoResult(repo=repo.name)
-    with tempfile.TemporaryDirectory(prefix="stale-sweep-") as scratch:
-        dest = Path(scratch)
-        try:
-            result.commit = _snapshot(repo, dest)
-        except (GitError, OSError, zipfile.BadZipFile) as exc:
-            result.problem = f"could not snapshot HEAD: {exc}"
-            return result
-        tree = dest / "tree"
-        files = _gate_test_files(tree)
-        result.test_files = len(files)
-        result.mutation_baselines = _count_mutation_baselines(tree)
-        if not files:
-            result.problem = "no test file imports py_ci_shared"
-            return result
-        out_path = dest / "stale.jsonl"
-        result.pytest_summary, result.problem = _run_pytest(tree, files, out_path, python=python, timeout=timeout)
-        result.rows = [_relative(row, tree) for row in _read_rows(out_path)]
+    try:
+        with scratch_dir("stale-sweep-") as dest:
+            _sweep_in(dest, repo, result, python=python, timeout=timeout)
+    except (GitError, zipfile.BadZipFile) as exc:
+        result.problem = f"could not snapshot HEAD: {exc}"
+    except Exception as exc:
+        logger.warning("stale sweep: %s could not be swept: %s", repo.name, exc, exc_info=True)
+        result.problem = f"the sweep failed: {type(exc).__name__}: {exc}"
     return result
+
+
+def _sweep_in(dest: Path, repo: Path, result: RepoResult, *, python: str, timeout: float) -> None:
+    """Fill *result* from a snapshot of *repo* in *dest*."""
+    result.commit = _snapshot(repo, dest)
+    tree = dest / "tree"
+    files = _gate_test_files(tree)
+    result.test_files = len(files)
+    result.mutation_baselines = _count_mutation_baselines(tree)
+    if not files:
+        result.problem = "no test file imports py_ci_shared"
+        return
+    out_path = dest / "stale.jsonl"
+    result.pytest_summary, result.problem = _run_pytest(tree, files, out_path, python=python, timeout=timeout)
+    result.rows = [_relative(row, tree) for row in _read_rows(out_path)]
 
 
 def render_markdown(results: Sequence[RepoResult]) -> str:
@@ -297,11 +311,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--output", type=Path, help="also write the markdown report here")
     parser.add_argument("--fail-on-stale", action="store_true", help="exit 1 when any consumer would go red")
     args = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
-    results = [sweep_repo(repo, python=args.python, timeout=args.timeout) for repo in args.repos]
-    text = render_markdown(results)
-    write_text(text)
-    if args.output:
-        args.output.write_bytes(text.encode("utf-8"))
+    results: list[RepoResult] = []
+    for repo in args.repos:
+        results.append(sweep_repo(repo, python=args.python, timeout=args.timeout))
+        write_text(f"stale_baseline_sweep: {repo.name}: {results[-1].stale_total} stale; {results[-1].problem or results[-1].pytest_summary}\n", err=True)
+        if args.output:  # after each consumer, so that a sweep that is stopped leaves the finished ones
+            args.output.write_bytes(render_markdown(results).encode("utf-8"))
+    write_text(render_markdown(results))
     return 1 if args.fail_on_stale and any(r.rows for r in results) else 0
 
 

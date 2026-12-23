@@ -105,3 +105,51 @@ def test_a_consumer_tree_that_names_benchmark_keeps_that_plugin_in_the_nested_ru
     flags = stale_baseline_sweep._nested_plugin_flags(tmp_path)
     assert "no:benchmark" not in flags
     assert "no:hypothesispytest" in flags
+
+
+def test_one_consumer_that_goes_wrong_does_not_cost_the_results_of_the_others(tmp_path, monkeypatch, capsys):
+    """One process left running by a consumer's test ended the sweep with a traceback, and hours of finished results were never printed."""
+    real = stale_baseline_sweep._sweep_in
+
+    def sweep(dest, repo, result, **options):
+        if repo.name == "held":
+            raise RecursionError("maximum recursion depth exceeded")
+        if repo.name == "last":
+            assert "| plain |" in report.read_text(encoding="utf-8"), "the report holds what is finished so far"
+        real(dest, repo, result, **options)
+
+    report = tmp_path / "sweep.md"
+    monkeypatch.setattr(stale_baseline_sweep, "_sweep_in", sweep)
+    monkeypatch.setattr(stale_baseline_sweep, "_snapshot", lambda repo, dest: "abc1234")
+    monkeypatch.setattr(stale_baseline_sweep, "_gate_test_files", lambda tree: ["tests/test_x.py"])
+    monkeypatch.setattr(stale_baseline_sweep, "_run_pytest", lambda *a, **k: ("1 passed", ""))
+    for name in ("plain", "held", "last"):
+        (tmp_path / name).mkdir()
+    assert main([*(str(tmp_path / name) for name in ("plain", "held", "last")), "--output", str(report)]) == 0
+    printed = capsys.readouterr()
+    assert report.read_text(encoding="utf-8") in printed.out.replace("\r\n", "\n")
+    assert "the sweep failed: RecursionError" in printed.out and printed.out.count("1 passed") == 2
+    assert [line.split(": ")[1] for line in printed.err.splitlines() if line.startswith("stale_baseline_sweep: ")] == ["plain", "held", "last"]
+
+
+def test_a_run_over_its_time_is_stopped_with_its_children_and_reported(tmp_path, monkeypatch):
+    """Only pytest itself was stopped; a child that it had started went on and held the snapshot."""
+    from py_ci_shared import _mutation_runner
+
+    asked = {}
+
+    def over_time(cmd, *, cwd, env, timeout):
+        asked.update(cwd=cwd, timeout=timeout)
+        (tmp_path / "rows.jsonl").write_text('{"api": "core", "gate": "g", "baseline": "b.json", "stale": 1, "keys": ["k"]}\n{"api": "co', encoding="utf-8")
+
+    monkeypatch.setattr(_mutation_runner, "run_with_deadline", over_time)
+    summary, problem = stale_baseline_sweep._run_pytest(tmp_path, ["test_x.py"], tmp_path / "rows.jsonl", python="python", timeout=5)
+    assert (summary, problem) == ("", "pytest timed out after 5s; the rows are partial") and asked == {"cwd": tmp_path, "timeout": 5}
+    assert [row.gate for row in stale_baseline_sweep._read_rows(tmp_path / "rows.jsonl")] == ["g"], "half a row is left out"
+
+
+def test_the_nested_run_does_not_get_the_repository_of_a_git_hook(monkeypatch, tmp_path):
+    """With it, ``git init`` and ``git commit`` of a consumer's test went to the repository the sweep was started from."""
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "victim" / ".git"))
+    monkeypatch.setenv("GIT_INDEX_FILE", "index")
+    assert not {"GIT_DIR", "GIT_INDEX_FILE"} & set(stale_baseline_sweep._pytest_env(tmp_path, tmp_path / "out.jsonl"))
