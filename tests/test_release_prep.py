@@ -148,8 +148,9 @@ def test_a_version_the_edit_refuses_is_a_usage_error_not_a_traceback(tree: Path,
     assert "::error::" in capsys.readouterr().out
 
 
-def test_the_real_tree_is_reported_not_ready_for_a_future_release_and_no_file_is_touched(capsys: pytest.CaptureFixture[str]):
+def test_the_real_tree_is_reported_not_ready_for_a_future_release_and_no_file_is_touched(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
     """A dry run on the repository itself: it lists files, writes none."""
+    monkeypatch.setenv("CI", "true")  # the hooks of the real clone have a test of their own
     before = {name: (REPO / name).read_bytes() for name in guard.PREP_FILES}
     assert guard.main(["prepare", "99.0.0", "--repo-dir", str(REPO), "--published", "v1.0.0", "--check"]) == 1
     capsys.readouterr()
@@ -166,6 +167,46 @@ def test_prepare_refuses_a_version_whose_tag_already_exists_on_origin(tree: Path
     assert {name: _text(tree, name) for name in guard.PREP_FILES} == before
 
 
+def test_tag_waits_until_ci_has_passed_on_the_prepared_commit(tree: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    """v1.23.27 was tagged four seconds after its commit was pushed, and self-ci turned red ten minutes later: a spent version (46-U2)."""
+    asked = []
+    verdicts = [("red", "self-ci failed"), ("green", "self-ci passed")]
+
+    def ci(api: Any, repo: str, sha: str, **kwargs: Any) -> "tuple[str, str]":
+        asked.append((sha, kwargs["workflow"], kwargs["wait"]))
+        return verdicts[len(asked) - 1]
+
+    def tags() -> str:
+        return subprocess.run(["git", "ls-remote", "--tags", "origin"], cwd=tree, capture_output=True, text=True, check=True, timeout=60).stdout
+
+    monkeypatch.setattr(guard, "wait_for_ci", ci)
+    monkeypatch.setattr(guard, "_warn_failed_legs", lambda api, args: None)
+    command = ["tag", "99.0.0", "--repo-dir", str(tree), "--published", "v1.0.0", "--push"]
+    assert guard.main(command) == 1 and "would change" in capsys.readouterr().out, "the commit is not prepared"
+    guard.run_prep(tree, "99.0.0", "v1.0.0", write=True)
+    assert guard.main(command) == 2 and "changes that are not in it: commit them first" in capsys.readouterr().out
+    assert asked == []
+    _git(tree, "commit", "-q", "-a", "-m", "Prepare 99.0.0")
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=tree, capture_output=True, text=True, check=True, timeout=60).stdout.strip()
+    assert guard.main(command) == 1
+    said = capsys.readouterr().out
+    assert "::error::self-ci failed" in said and "v99.0.0 was not made" in said and "v99.0.0" not in tags()
+    assert guard.main(command) == 0 and "v99.0.0 is pushed" in capsys.readouterr().out
+    assert asked == [(head, "self-ci.yml", 5400.0)] * 2
+    assert f"{head}\trefs/tags/v99.0.0^{{}}" in tags(), "an annotated tag on the commit that CI passed"
+
+
+def test_tag_without_push_prints_the_command_that_publishes(tree: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    monkeypatch.setattr(guard, "wait_for_ci", lambda *args, **kwargs: ("green", "self-ci passed"))
+    monkeypatch.setattr(guard, "_warn_failed_legs", lambda api, args: None)
+    guard.run_prep(tree, "99.0.0", "v1.0.0", write=True)
+    _git(tree, "commit", "-q", "-a", "-m", "Prepare 99.0.0")
+    command = ["tag", "99.0.0", "--repo-dir", str(tree), "--published", "v1.0.0"]
+    assert guard.main(command) == 0
+    assert "v99.0.0 is made; publish it with: git push origin refs/tags/v99.0.0" in capsys.readouterr().out
+    assert guard.main(command) == 1 and "git tag -a failed" in capsys.readouterr().out, "a tag is never moved"
+
+
 def test_a_clone_without_its_git_hooks_is_named_except_on_ci(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """1.23.27 was tagged from a clone without hooks: no local check had run, and the Release run was the first to find two errors."""
     monkeypatch.delenv("CI", raising=False)
@@ -176,6 +217,56 @@ def test_a_clone_without_its_git_hooks_is_named_except_on_ci(tmp_path: Path, mon
     assert "pre_commit install --hook-type pre-commit --hook-type pre-push" in str(guard._hooks_warning(clone))
     monkeypatch.setenv("CI", "true")
     assert guard._hooks_warning(clone) is None
+
+
+_HOOK = """\
+repos:
+  - repo: local
+    hooks:
+      - id: ruff-blocking
+        name: no tabs
+        entry: python -c "import sys; bad = [n for n in sys.argv[1:] if chr(9) in open(n).read()]; print(bad); sys.exit(bool(bad))"
+        language: system
+        types: [python]
+"""
+
+
+def test_prepare_refuses_a_tree_that_the_fast_blocking_hook_rejects(tree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    """The hook of 1.23.27 was red on the tagged commit, `prepare` did not ask it, and a pushed tag is spent (58-U3)."""
+    pytest.importorskip("pre_commit")
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.setenv("PRE_COMMIT_HOME", str(tmp_path / "pre-commit"))
+    monkeypatch.setattr(guard, "_hooks_warning", lambda repo_dir: None)
+    (tree / ".pre-commit-config.yaml").write_text(_HOOK, encoding="utf-8")
+    (tree / "tabs.py").write_text("if True:\n\tx = 1\n", encoding="utf-8")
+    _git(tree, "add", "-A")
+    before = {name: _text(tree, name) for name in guard.PREP_FILES}
+    command = ["prepare", "99.0.0", "--repo-dir", str(tree), "--published", "v1.0.0", "--write"]
+    assert guard.main(command) == 1
+    said = capsys.readouterr().out
+    assert "::error::`python -m pre_commit run ruff-blocking --all-files` fails on the tree to be released" in said and "tabs.py" in said
+    assert {name: _text(tree, name) for name in guard.PREP_FILES} == before
+    (tree / "tabs.py").write_text("if True:\n    x = 1\n", encoding="utf-8")
+    assert guard.main(command) == 0
+    assert {name: _text(tree, name) for name in guard.PREP_FILES} != before
+
+
+def test_a_blocking_hook_that_cannot_run_is_no_clean_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("CI", raising=False)
+    assert guard._tree_problem(tmp_path) is None, "no .pre-commit-config.yaml, so there is nothing to run"
+    (tmp_path / ".pre-commit-config.yaml").write_text("repos: []\n", encoding="utf-8")
+
+    def refuse(*args: Any, **kwargs: Any) -> Any:
+        raise OSError("no such program")
+
+    monkeypatch.setattr(guard.subprocess, "run", refuse)
+    assert "could not run (OSError)" in str(guard._tree_problem(tmp_path))
+    monkeypatch.setenv("CI", "true")
+    assert guard._tree_problem(tmp_path) is None
+
+
+def test_the_hook_that_prepare_runs_is_configured_in_this_repository():
+    assert f"- id: {guard._TREE_HOOK}\n" in (REPO / ".pre-commit-config.yaml").read_text(encoding="utf-8")
 
 
 def test_prepare_prints_the_hooks_warning_and_keeps_its_exit_code(tree: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
