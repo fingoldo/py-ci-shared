@@ -45,6 +45,21 @@ def _blocking_versions() -> "set[str]":
     return blocking
 
 
+def _named_versions(sentence: str) -> "set[str]":
+    """``3.9 to 3.11 and 3.13`` names four versions."""
+    found = set(re.findall(r"3\.\d+", sentence))
+    for first, last in re.findall(r"3\.(\d+) to 3\.(\d+)", sentence):
+        found.update(f"3.{minor}" for minor in range(int(first), int(last) + 1))
+    return found
+
+
+def test_the_readme_names_the_blocking_ci_legs() -> None:
+    """It called 3.14 a preview leg that cannot fail a release, four releases after the leg had become blocking (43-U1)."""
+    assert _named_versions("3.9 to 3.11 and 3.13") == {"3.9", "3.10", "3.11", "3.13"}
+    (sentence,) = [line for line in (_ROOT / "README.md").read_text(encoding="utf-8").splitlines() if line.startswith("Supported Python:")]
+    assert _named_versions(sentence) == _blocking_versions()
+
+
 def test_advertised_python_versions_are_the_blocking_ci_legs() -> None:
     blocking = _blocking_versions()
     assert blocking, "the self-ci matrix must name at least one blocking Python"

@@ -1,20 +1,21 @@
 """Cut a py-ci-shared release from this machine: everything ``self-ci.yml`` and ``release.yml`` check, run locally.
 
-GitHub Actions cannot run on this account (every job fails to start on billing), so the tag-triggered ``release.yml`` and
-the self-ci run it waits for never happen. This script is the release path instead. For ``X.Y.Z`` it:
+The usual release path is ``release.yml``, which a pushed tag starts and which waits for self-ci. This script is the path for the time when GitHub
+Actions does not run (an outage, the billing limit of late 2026-10, when no job started). For ``X.Y.Z`` it:
 
 1. refuses a dirty working tree, a ``HEAD`` that is not ``origin/master`` (``--ahead-ok``: a fast-forward of it, whose
    push is then printed first), and a ``vX.Y.Z`` tag that already exists elsewhere (locally or on the remote);
 2. runs ``release_guard.py prepare X.Y.Z --check`` and the declared-version check of release.yml's ``verify`` job;
 3. runs every blocking check of self-ci.yml and release.yml in throwaway virtual environments built from this tree:
    the whole test suite on every Python of self-ci's matrix (coverage, with its ``fail_under`` floor, on 3.11 as on
-   self-ci's ubuntu 3.11 leg; the 3.11 environment is installed with release.yml's runtime constraints), the smoke
+   self-ci's ubuntu 3.11 leg; each environment is installed with the constraints of release.yml), the smoke
    import, ``py-ci-shared run-all``, ruff over the whole tree, ``configs/ruff-base.toml`` loading, mypy, the isolated
-   mypy-beachhead run, black-filtered, and every pre-commit hook over all files (detect-secrets, actionlint, ...);
+   mypy-beachhead run, black-filtered, and every commit-stage hook of ``.pre-commit-config.yaml`` over all files (detect-secrets, actionlint, ...); the
+   pre-push hooks repeat steps of this list;
 4. creates the annotated tag ``vX.Y.Z`` on ``HEAD``, then runs release.yml's tag checks (``version_tag_currency``,
    ``release_guard.py major-move``); a failure there deletes the tag again;
 5. prints the push commands: the tag, ``v1`` moved to it with ``--force-with-lease``, and ``gh release create`` with
-   notes taken from CHANGELOG.md. ``--push`` runs them after a typed confirmation. Only this script moves ``v1``.
+   notes taken from CHANGELOG.md. ``--push`` runs them after a typed confirmation. Only release.yml and this script move ``v1``.
 
 Not reproducible here: self-ci's Linux and macOS legs (the suite runs on this machine's OS) and its
 ``force-remote-fetch`` integration jobs, which fetch py-ci-shared from GitHub at the commit and so need it pushed.
@@ -46,7 +47,8 @@ MYPY_VERSION = "2.1.0"
 #: never type-checked for the platforms self-ci runs on (v1.23.19 was tagged with a red Linux/macOS mypy run for that reason). One cache dir per platform: the
 #: options differ, so a shared cache is rebuilt on every alternation.
 MYPY_PLATFORMS = ("linux", "darwin")
-RUNTIME_CONSTRAINTS = ".github/constraints/runtime.txt"
+#: What release.yml's ``verify`` job installs under, so that a local release is judged by the same versions of the tools.
+CONSTRAINTS = (".github/constraints/dev.txt", ".github/constraints/runtime.txt")
 
 
 @dataclass(frozen=True)
@@ -158,7 +160,7 @@ def check_steps(version: str, *, pythons: Sequence[str], venv_root: Path, worker
     steps = [
         Step("release_guard prepare --check (CLAUDE.md, before tagging)", (sys.executable, GUARD, "prepare", version, "--check")),
         Step(
-            "pre-commit hooks over all files (commit-time hooks only see changed files)",
+            "pre-commit: the commit-stage hooks over all files (at a commit they only see the changed ones)",
             (sys.executable, "-m", "pre_commit", "run", "--all-files", "--show-diff-on-failure"),
         ),
     ]
@@ -166,7 +168,7 @@ def check_steps(version: str, *, pythons: Sequence[str], venv_root: Path, worker
     for py in pythons:
         venv = venv_root / f"py{py}"
         python = venv_python(venv)
-        constraints = ("-c", RUNTIME_CONSTRAINTS) if py == COVERAGE_PYTHON else ()
+        constraints = [word for path in CONSTRAINTS for word in ("-c", path)]
         steps += [
             Step(f"[{py}] fresh virtual environment", ("uv", "venv", "--clear", "--python", py, str(venv))),
             Step(
@@ -180,7 +182,7 @@ def check_steps(version: str, *, pythons: Sequence[str], venv_root: Path, worker
             Step(
                 f"[{py}] black_filtered_apply on one file (self-ci)",
                 (python, "-m", "py_ci_shared.black_filtered_apply", "--config", "pyproject.toml", "src/py_ci_shared/__init__.py"),
-                {"BLACK_CMD": "uvx black"},
+                {"BLACK_CMD": f"uvx black=={black_version()}"},
             ),
         ]
         cov = ("--cov=py_ci_shared", "--cov-report=term") if py == COVERAGE_PYTHON else ()

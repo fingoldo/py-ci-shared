@@ -69,7 +69,7 @@
   publish steps are idempotent: after a failure, "Re-run failed jobs". Nobody moves `v1` by hand. The rules live in
   `.github/scripts/release_guard.py`.
 - Without a working Actions run, `python .github/scripts/release_local.py X.Y.Z` on a clean checkout of `origin/master` does the
-  release.yml checks locally (`prepare --check`, every pre-commit hook over all files, the whole suite on Python 3.9 to 3.13, `run-all`,
+  release.yml checks locally (`prepare --check`, every commit-stage hook over all files, the whole suite on every Python of self-ci's matrix, `run-all`,
   ruff, mypy, black-filtered, the isolated mypy), then creates the annotated tag and prints the pushes. `--push` runs them after a typed
   confirmation; `--rollback-to vX.Y.Z` replaces the rollback dispatch. Only the release script or release.yml moves `v1`.
 - A back-port tag below the newest release (v1.18.1 after v1.19.0) is refused: it would move `v1` backwards for
