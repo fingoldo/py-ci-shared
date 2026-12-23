@@ -1,4 +1,4 @@
-"""(internal) part of pyutilz.dev.code_audit; see package __init__ for docs."""
+"""(internal) part of py_ci_shared.code_audit; see package __init__ for docs."""
 
 from __future__ import annotations
 
@@ -490,13 +490,13 @@ def _run_scanner(
         return [], f"{type(exc).__name__}: {exc}"
 
 
-# Below this many scanners, process-pool startup (import pyutilz + its scanner modules in
+# Below this many scanners, process-pool startup (import the package and its scanner modules in
 # each fresh interpreter) costs more than it saves -- e.g. a single-scanner unit test
 # calling run_all(checks=["default_via_or"]) stays sequential and instant.
 _MIN_SCANNERS_FOR_PARALLEL = 4
 
 # Each worker pays a FIXED cost that does not shrink as workers are added: a fresh
-# interpreter spawn, `import pyutilz.dev.code_audit`, and a full re-parse of the corpus into
+# interpreter spawn, `import py_ci_shared.code_audit`, and a full re-parse of the corpus into
 # that process's own _PARSE_CACHE (workers share no memory). Measured on glossum_backend_
 # scripts' 300-file package: ~1.07s parse + ~0.3s import per worker, against ~45.8s of total
 # scan work. So past a point each extra worker costs more than the slice of scan work it

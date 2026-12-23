@@ -1,13 +1,13 @@
 """AST-based code-audit scanners for recurring Python production-bug classes.
 
 Library + CLI for the kinds of static checks we kept rebuilding from
-throwaway scripts inside subagent runs. Promoted into pyutilz so they
-stop living in D:/Temp and can run against any project (mlframe,
-pyutilz itself, downstream applications) with a single import or
-``python -m pyutilz.dev.code_audit ./src``.
+throwaway scripts inside subagent runs. They live here so they stop
+living in D:/Temp and can run against any project (mlframe, pyutilz,
+downstream applications) with a single import or
+``python -m py_ci_shared.code_audit ./src``.
 
 The catalogue of record is GENERATED from the registry, not this docstring:
-``python -m pyutilz.dev.code_audit --list-checks`` (or ``describe_scanners()``)
+``python -m py_ci_shared.code_audit --list-checks`` (or ``describe_scanners()``)
 lists every registered check with its one-line summary and marks the ones
 ``run_all`` skips unless asked for explicitly. Prefer it -- the prose below is
 background on the older checks and is not, and cannot be, complete.

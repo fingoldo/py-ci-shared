@@ -3,7 +3,7 @@
 Every consuming repo (glossum_backend_scripts, llm_bench,
 realtime_applications, production_scrapers, pyutilz itself, mlframe,
 algopacksimple) wired an identical ~90-line pytest test that runs
-``pyutilz.dev.code_audit.run_all()`` against its own source and gates on a
+``py_ci_shared.code_audit.run_all()`` against its own source and gates on a
 committed baseline JSON so pre-existing debt doesn't block adoption --
 only a NET-NEW finding fails the test. This module is that logic,
 factored out to one place so a bug fix or format change lands everywhere
@@ -33,21 +33,16 @@ if there's only one), register the refresh flag so pytest accepts it::
     def pytest_addoption(parser):
         register_refresh_option(parser)
 
-Deliberately dependency-light like the rest of this package: ``pyutilz``,
-and ``pytest`` are imported LAZILY inside the functions below,
-not at module level, so importing ``py_ci_shared`` itself never requires
-them -- every actual caller already depends on ``pyutilz`` directly (it's
-what's being scanned) and runs under ``pytest``, so this costs nothing in
-practice while keeping this package's own install graph unchanged.
+Deliberately dependency-light like the rest of this package: ``pytest`` is
+imported LAZILY inside the functions below, not at module level, so importing
+``py_ci_shared`` itself never requires it.
 """
 
 from __future__ import annotations
 from ._core.outcome import entries_word
 from ._core.console import write_text
 
-import inspect
 import logging
-import warnings
 from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -196,21 +191,7 @@ def _run_scanners(
     """Every scanner's findings, and the scanners that raised (name -> error)."""
     from .code_audit import registry
 
-    run_all_checked = getattr(registry, "run_all_checked", None)
-    consumers = list(consumer_roots)
-    # A pyutilz older than the consumer_roots parameter runs without consumers rather than raising TypeError.
-    if run_all_checked is not None and consumers and "consumer_roots" in inspect.signature(run_all_checked).parameters:
-        findings, failed = run_all_checked(root, checks=checks, exclude_dirs=exclude_dirs, consumer_roots=consumers)
-        return list(findings), dict(failed)
-    if run_all_checked is None:
-        # A consumer pinned to a pyutilz older than run_all_checked must not turn red on an ImportError under @v1; it
-        # keeps the old behaviour, where a crashed scanner is indistinguishable from a clean one, and is told so.
-        warnings.warn(
-            "pyutilz has no code_audit.registry.run_all_checked; a scanner that raises is not detected. Upgrade pyutilz.",
-            stacklevel=3,
-        )
-        return list(registry.run_all(root, checks=checks, exclude_dirs=exclude_dirs)), {}
-    findings, failed = run_all_checked(root, checks=checks, exclude_dirs=exclude_dirs)
+    findings, failed = registry.run_all_checked(root, checks=checks, exclude_dirs=exclude_dirs, consumer_roots=list(consumer_roots))
     return list(findings), dict(failed)
 
 
@@ -242,7 +223,7 @@ def assert_no_new_code_audit_findings(
     fail_on_drained: bool = True,
     consumer_roots: Iterable[Path] | None = None,
 ) -> None:
-    """Run ``pyutilz.dev.code_audit.run_all()`` against ``root`` and either
+    """Run ``py_ci_shared.code_audit.run_all()`` against ``root`` and either
     rewrite ``baseline_path`` (a refresh was requested: ``--refresh-code-audit-baseline``,
     ``--py-ci-refresh=code-audit`` or ``PY_CI_SHARED_REFRESH=code-audit``), or ``pytest.fail()``
     if any finding is NOT already in the baseline. A MISSING baseline fails too: seeding it

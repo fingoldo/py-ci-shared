@@ -1,4 +1,4 @@
-"""(internal) part of pyutilz.dev.code_audit; see package __init__ for docs.
+"""(internal) part of py_ci_shared.code_audit; see package __init__ for docs.
 
 DELIBERATE PAIR, not an accident -- `reexport_patch_target.py` targets the same defect class. THIS
 one is what `run_all()` selects by default; the two differ in exactly one place, their

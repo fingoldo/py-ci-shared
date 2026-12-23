@@ -1,4 +1,4 @@
-"""(internal) part of pyutilz.dev.code_audit; see package __init__ for docs.
+"""(internal) part of py_ci_shared.code_audit; see package __init__ for docs.
 
 Shared-gate counterpart: py_ci_shared.stale_source_citations resolves self-citations, past-end lines
 and cited symbols in .py citations. It leaves a cited file that no longer exists to this scanner, which

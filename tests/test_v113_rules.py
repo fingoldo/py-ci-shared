@@ -197,7 +197,7 @@ class TestDrainedCodeAuditEntries:
         findings: list = []
         # The gate calls registry.run_all_checked since audit S-01 (code_audit.run_all is no longer on its path), so the
         # planted findings go there, paired with an empty "scanners that raised" mapping.
-        monkeypatch.setattr(registry, "run_all_checked", lambda root, checks=None, exclude_dirs=frozenset(): (list(findings), {}), raising=False)
+        monkeypatch.setattr(registry, "run_all_checked", lambda root, **_options: (list(findings), {}), raising=False)
         return findings
 
     def _finding(self, snippet):

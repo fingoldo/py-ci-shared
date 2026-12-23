@@ -751,12 +751,13 @@ consumers are unaffected either way. Details in CLAUDE.md, "Rolling back a relea
 
 ## Code-audit baseline meta-test (`code_audit_meta`)
 
-Shared harness for the "run `pyutilz.dev.code_audit.run_all()` against this repo's own source,
-gate on a committed baseline JSON" pattern used by every consumer (glossum_backend_scripts,
-llm_bench, realtime_applications, production_scrapers, pyutilz itself, mlframe, algopacksimple).
-`pyutilz` and `pytest` are imported lazily inside the functions, not at module level,
-so this stays consistent with the rest of the package being otherwise dependency-free — every
-real caller already depends on `pyutilz` directly (it's what's being scanned).
+The code audit is a set of scanners for recurring defects in Python code, over a hundred of them.
+`python -m py_ci_shared.code_audit --list-checks` prints each with one line on what it reports, and
+`python -m py_ci_shared.code_audit src [--check NAME] [--min-severity P1] [--format json]` runs them by hand.
+
+This gate runs them against a repo's own source and compares the findings with a committed baseline JSON, a pattern
+used by every consumer (glossum_backend_scripts, llm_bench, realtime_applications, production_scrapers, pyutilz,
+mlframe, algopacksimple).
 
 In a consuming repo's `tests/test_meta/test_code_audit_baseline.py` (or an equivalent root-level
 file for flat-layout repos):

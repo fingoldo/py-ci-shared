@@ -1,4 +1,4 @@
-"""(internal) part of pyutilz.dev.code_audit; see package __init__ for docs.
+"""(internal) part of py_ci_shared.code_audit; see package __init__ for docs.
 
 Shared-gate counterpart: py_ci_shared.swallowed_exceptions reports a silent handler on a broad or I/O
 catch in production code only. This scanner also covers tests and scripts and every bare/BaseException

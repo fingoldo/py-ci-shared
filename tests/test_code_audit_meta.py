@@ -2,7 +2,7 @@
 
 Exercises assert_no_new_code_audit_findings() and register_refresh_option()
 against a real (tiny, hand-written) scratch source tree -- no mocking of
-pyutilz.dev.code_audit itself, since the whole point is verifying the
+py_ci_shared.code_audit itself, since the whole point is verifying the
 seed/compare/refresh/report cycle around it.
 """
 

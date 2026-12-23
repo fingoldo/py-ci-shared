@@ -36,7 +36,7 @@ Usage (a consuming repo's test_meta test module)::
 
 Deliberately dependency-light: ``pytest`` is imported lazily, matching the package's other modules.
 
-Counterpart: ``pyutilz.dev.code_audit.comment_names_missing_symbol`` also runs ``scan_comment_cites_absolute_line``,
+Counterpart: ``py_ci_shared.code_audit.comment_names_missing_symbol`` also runs ``scan_comment_cites_absolute_line``,
 which flags EVERY absolute-line citation unconditionally (the practice itself is the risk, not just a currently-stale
 instance); :func:`find_stale_absolute_line_citations` here only reports one that is ALREADY wrong, which is what a
 self-verifying, no-allowlist check can state without judging the many still-correct ones.
