@@ -306,6 +306,12 @@ class TestAudit20261003:
         assert "enabled: naive_utcnow" in capsys.readouterr().err
 
 
+def test_run_all_with_nothing_enabled_says_how_to_enable_a_gate(tmp_path, capsys):
+    assert cli.main(["run-all", "--repo", str(_repo(tmp_path, "[tool.py_ci_shared]\nenable = []\n"))]) == 2
+    told = capsys.readouterr().err
+    assert 'enable = ["name"]' in told and "[tool.py_ci_shared.gates.<name>]" in told and "`py-ci-shared list`" in told
+
+
 def _takes_files(files: "list[Path]") -> None:
     """A stand-in entry whose ``files`` takes a list of paths."""
 

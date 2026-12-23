@@ -107,16 +107,17 @@ class RepoConfig:
         try:
             spec = registry.by_name(wanted)
         except KeyError:
-            close = difflib.get_close_matches(wanted, [_canonical(n) for n in enabled_names], n=1)
+            gates = [spec.name for spec in registry.GATES if spec.kind == "gate"]
+            close = difflib.get_close_matches(wanted, [_canonical(n) for n in enabled_names], n=1) or difflib.get_close_matches(wanted, gates, n=1)
             hint = f' Did you mean "{close[0]}"?' if close else ""
-        else:
-            if spec.kind != "gate":
-                # A registered command-line tool or library (bandit_warn, pytest_run): enabling it cannot help.
-                what = "a command-line tool" if spec.kind == "cli" else f"a {spec.kind} module"
-                use = f"run it as `py-ci-shared tool {wanted}`" if spec.kind == "cli" else "import it from your own tests"
-                raise ConfigError(f"{name!r} is {what}, not a gate: {use}; it cannot be listed in enable = [...].")
-            hint = f' Add "{wanted}" to enable = [...] under [tool.py_ci_shared] to run it.'
-        raise ConfigError(f"gate {name!r} is not enabled in [tool.py_ci_shared] of pyproject.toml (enabled: {enabled}).{hint}")
+            raise ConfigError(f"no gate is called {name!r}; `py-ci-shared list` shows every registered one (enabled: {enabled}).{hint}") from None
+        if spec.kind != "gate":
+            # A registered command-line tool or library (bandit_warn, pytest_run): enabling it cannot help.
+            what = "a command-line tool" if spec.kind == "cli" else f"a {spec.kind} module"
+            use = f"run it as `py-ci-shared tool {wanted}`" if spec.kind == "cli" else "import it from your own tests"
+            raise ConfigError(f"{name!r} is {what}, not a gate: {use}; it cannot be listed in enable = [...].")
+        hint = f'Add "{wanted}" to enable = [...] under [tool.py_ci_shared] to run it.'
+        raise ConfigError(f"gate {name!r} is not enabled in [tool.py_ci_shared] of pyproject.toml (enabled: {enabled}). {hint}")
 
 
 def _canonical(name: str) -> str:
@@ -169,7 +170,6 @@ def load_config(repo_root: Path) -> Optional[RepoConfig]:
     valid = sorted({*TABLE_KEYS, *PLUGIN_KEYS})
     unknown = set(table) - set(valid)
     if unknown:
-        valid = sorted({"enable", "budget", "skip", "gates", "secret_shapes", *PLUGIN_KEYS})
         raise ConfigError(
             f"{_shown(pyproject)}: unknown key(s) in [tool.py_ci_shared]: {sorted(unknown)}; valid keys: {', '.join(valid)}. "
             'Enable a gate with `enable = ["name"]`, or give it settings in a [tool.py_ci_shared.gates.<name>] table'

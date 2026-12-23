@@ -1,6 +1,7 @@
 name: Gates (the repo's enabled gates, reusable)
 
-# Runs `py-ci-shared run-all`: every gate the calling repo lists under [tool.py_ci_shared] `enable` in its pyproject.toml.
+# Runs `py-ci-shared run-all`: every gate the calling repo enables in its pyproject.toml, in the `enable` list of [tool.py_ci_shared]
+# or with a [tool.py_ci_shared.gates.<name>] table (unless it says `enabled = false`).
 # It exists so that gate execution does not depend on a consumer's own test sharding or path filters: a CI whose meta tests
 # are never collected runs no gates at all, and nothing says so. `run-all` fails with a ConfigError when no gate is enabled,
 # so an opted-in repo with an empty list is red, not silently green.

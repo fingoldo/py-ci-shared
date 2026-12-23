@@ -226,7 +226,8 @@ def _cmd_run(args: argparse.Namespace, *, everything: bool, refresh: bool = Fals
         else:
             runs = [config.gate(n) for n in names]
     if not runs:
-        raise ConfigError("no gates enabled in [tool.py_ci_shared]")
+        ways = 'list them in enable = ["name"], or give each a [tool.py_ci_shared.gates.<name>] table; `py-ci-shared list` shows all of them'
+        raise ConfigError(f"no gates enabled in [tool.py_ci_shared] of pyproject.toml: {ways}")
     previous = os.environ.get(CLI_ENV_VAR)
     os.environ[CLI_ENV_VAR] = "1"
     try:
