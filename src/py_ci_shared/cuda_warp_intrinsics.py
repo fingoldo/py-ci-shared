@@ -15,11 +15,13 @@ Kernel source kept in a Python string (``cupy.RawKernel``/``RawModule``/``Elemen
 * ``cuda-activemask-as-mask`` (advisory): ``__activemask()`` (or a variable bound to it) passed as the mask. The NVIDIA blog says it reports the lanes that happen to be
   converged now, so it does not establish that the intended lanes participate. Third-party guidance: advisory.
 
-Thread dependence is a scoped, flow-aware taint (see ``_Walker``), shared with ``cuda_barrier_divergence``: ``threadIdx`` is dependent, ``blockIdx``/``blockDim``/``gridDim``,
-kernel parameters and constants are not, and a ``.x``/``.y``/``.z`` member access is never a variable use (the ``blockIdx.y`` case that fooled the audit's first prototype).
-``threadIdx.x >> 5`` and ``threadIdx.x / 32`` are warp-uniform: a condition built only from them does not diverge lanes of one warp and is not reported by the mask rule.
-Limits, all in the direction of a miss: values loaded from memory at a block-uniform address, results of atomics, ``break``/``continue`` and conditions hidden in function-like
-macros are treated as uniform; the mask rule looks at ``if`` only, not at loops.
+Thread dependence is a scoped, flow-aware taint (see ``_Walker``), shared with ``cuda_barrier_divergence``: ``threadIdx`` is dependent,
+``blockIdx``/``blockDim``/``gridDim``, kernel parameters and constants are not, and a ``.x``/``.y``/``.z`` member access is never a variable use (the
+``blockIdx.y`` case that fooled the audit's first prototype). ``threadIdx.x >> 5`` and ``threadIdx.x / 32`` are warp-uniform (so are ``>> 6``, ``/ 64`` and ``/
+warpSize``, with a suffix or a cast, and on a variable that still holds exactly ``threadIdx.x``): a condition built only from them does not diverge lanes of one
+warp and is not reported by the mask rule. The same split of anything else is no warp index: ``(tid + 7) >> 5``, ``tid * 3 / 32``, ``codes[tid] >> 5``. Limits,
+all in the direction of a miss: values loaded from memory at a block-uniform address, results of atomics, ``break``/``continue`` and conditions hidden in
+function-like macros are treated as uniform; the mask rule looks at ``if`` only, not at loops.
 
 Suppression: ``// warp-ok: <reason>`` on the offending line, the line above it or the line (or the one above) of the ``if`` that makes the call divergent, inside the kernel string;
 ``# warp-ok: <reason>`` on the first or last line of the Python statement holding the string. An empty reason does not suppress.
@@ -77,7 +79,13 @@ _TOKEN = re.compile(
 _PLACEHOLDER = re.compile(r"\{[A-Z][A-Z0-9_]*\}")
 _ASSIGN_OPS = frozenset({"=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="})
 _DEFINE = re.compile(r"#\s*define\s+(\w+)(?!\()\s+(.*)", re.DOTALL)
-_WARP_SPLIT = re.compile(r"(?:32|warpSize)[uU]?")
+_INTEGER = re.compile(r"(0[xX][0-9a-fA-F]+|0|[1-9]\d*)[uUlL]*")
+_LANES = 32  # of a warp, on every NVIDIA GPU
+#: The types that hold every thread index of a block.
+_INTEGER_WORDS = frozenset("const unsigned signed int long short uint ushort ulong size_t int16_t uint16_t int32_t uint32_t int64_t uint64_t".split())
+_TIMES, _PLUS = frozenset("*/%"), frozenset("+-")
+#: What takes the operand to its right before the split does, so that something else than the thread index is split. ``)`` closes a cast to ``float``.
+_BINDS_FIRST = {"/": _TIMES | {"~", ")"}, ">>": _TIMES | _PLUS | {"~", ")", "<<", ">>"}}
 
 UNIFORM, WARP, THREAD = 0, 1, 2  # thread-dependence classes of a value or a condition
 
@@ -245,6 +253,71 @@ def _close_paren(toks: list[_Tok], open_index: int) -> int:
     return len(toks) - 1
 
 
+def _open_paren(toks: list[_Tok]) -> int:
+    """The index of the bracket that the last token closes, -1 when there is none."""
+    depth = 0
+    for index in range(len(toks) - 1, -1, -1):
+        depth += (toks[index].text == ")") - (toks[index].text == "(")
+        if depth == 0:
+            return index
+    return -1
+
+
+def _operand_end(toks: list[_Tok], start: int) -> int:
+    """The index behind the variable at *start*: past ``.x`` when it has a member."""
+    return start + 3 if [t.text for t in toks[start + 1 : start + 3]] in ([".", "x"], [".", "y"], [".", "z"]) else start + 1
+
+
+def _without_casts(toks: list[_Tok]) -> list[_Tok]:
+    """*toks* without casts to an integer type and without brackets around a lone variable: ``(long long)(tid) >> 5`` is ``tid >> 5``."""
+    out: list[_Tok] = []
+    for i, tok in enumerate(toks):
+        out.append(tok)
+        start = _open_paren(out) if tok.text == ")" else -1
+        inner = out[start + 1 : -1]
+        if start < 0 or not inner:
+            continue
+        if all(t.text in _INTEGER_WORDS for t in inner):
+            del out[start:]
+        elif inner[0].kind == "id" and _operand_end(inner, 0) == len(inner) and not _starts_operand(toks[i + 1 : i + 2]):
+            first = _cast_start(out, start)
+            if first is not None:
+                out[first:] = inner
+    return out
+
+
+def _starts_operand(toks: list[_Tok]) -> bool:
+    """Whether *toks* begin with a variable, a number or a bracket: right behind ``(name)`` that makes the name a type, as in ``(float)tid``."""
+    return bool(toks) and (toks[0].kind in ("id", "num") or toks[0].text == "(")
+
+
+def _cast_start(toks: list[_Tok], bracket: int) -> Optional[int]:
+    """Where the cast begins that takes the bracket at *bracket* (``int(``, ``static_cast<int>(``), *bracket* itself for ``(tid)``, ``None`` for a call."""
+    template = bracket > 0 and toks[bracket - 1].text == ">"
+    first = stop = bracket - template
+    while first > 0 and toks[first - 1].kind == "id":
+        first -= 1
+    words, before = toks[first:stop], [t.text for t in toks[max(first - 2, 0) : first]]
+    whole = all(t.text in _INTEGER_WORDS for t in words)
+    if not words or (template and before[-1:] != ["<"]):
+        return bracket
+    if template:
+        return first - 2 if whole and before == ["static_cast", "<"] else None
+    return first if whole else None
+
+
+def _is_split_by_warp(toks: list[_Tok], start: int, end: int) -> bool:
+    """Whether the thread index at ``toks[start:end]`` is divided down to the number of its warp (``/ 32``, ``>> 5``) before anything else is done to it."""
+    operator, amount, after = ([t.text for t in toks[end : end + 3]] + ["", "", ""])[:3]
+    if operator not in _BINDS_FIRST or (start and toks[start - 1].text in _BINDS_FIRST[operator]):
+        return False
+    number = _INTEGER.fullmatch(amount)
+    size = int(number.group(1), 0) if number else 0
+    if operator == "/":
+        return amount == "warpSize" or (size > 0 and size % _LANES == 0)
+    return 1 << min(size, _LANES) >= _LANES and after not in _TIMES | _PLUS  # `>> 5 + k` shifts by the sum
+
+
 def _match_brace(toks: list[_Tok], open_index: int) -> int:
     depth = 0
     for index in range(open_index, len(toks)):
@@ -327,16 +400,18 @@ def _split_args(toks: list[_Tok]) -> list[list[_Tok]]:
 class _Walker:
     """Walks one function body in program order with scoped variables; ``on_call`` sees every ``__intrinsic(...)`` with its control context.
 
-    A variable's class is UNIFORM, WARP (a function of the warp index only) or THREAD. A declaration binds in the current scope; an assignment to a binding declared outside an
-    enclosing ``if``/loop/``switch`` is a weak update (max with the old class), so ``x = 0;`` at the same level resets ``x`` but inside a branch it cannot. There is no implicit flow
-    (``if (tid == 0) flag = 1;`` does not make ``flag`` thread-dependent), ``__shared__`` names stay uniform, and a call to a ``__device__`` helper that itself contains a barrier
-    (a block reduction) yields a block-uniform value whatever its arguments. Loops are walked twice (the first pass silent) so loop-carried values reach the loop condition.
+    A variable's class is UNIFORM, WARP (a function of the warp index only) or THREAD; ``copies`` holds the variables that are still exactly ``threadIdx.x``. A
+    declaration binds in the current scope; an assignment to a binding declared outside an enclosing ``if``/loop/``switch`` is a weak update (max with the old
+    class), so ``x = 0;`` at the same level resets ``x`` but inside a branch it cannot. There is no implicit flow (``if (tid == 0) flag = 1;`` does not make
+    ``flag`` thread-dependent), ``__shared__`` names stay uniform, and a call to a ``__device__`` helper that itself contains a barrier (a block reduction)
+    yields a block-uniform value whatever its arguments. Loops are walked twice (the first pass silent) so loop-carried values reach the loop condition.
     """
 
     def __init__(self, macros: dict[str, int], on_call: Callable[[_Call], None], collectives: frozenset = frozenset()) -> None:
         self.collectives = collectives  # `__device__` helpers that contain a barrier: block-wide reductions, whose result is block-uniform
         self.shared: set[str] = set()  # `__shared__` names: written by some threads, read after a barrier; never thread-dependent here
         self.scopes: list[dict[str, int]] = [dict(macros), {}]
+        self.copies: set[tuple[int, str]] = set()  # (index of the scope, name)
         self.ctrl: list[tuple[int, int, str, int]] = []  # (class, offset, kind, scope depth outside the construct)
         self.exit_off: Optional[int] = None
         self.muted = 0
@@ -349,18 +424,34 @@ class _Walker:
                 return index, self.scopes[index][name]
         return -1, UNIFORM
 
+    def _is_index(self, toks: list[_Tok]) -> bool:
+        """Whether *toks* are the thread index and nothing else: ``threadIdx.x`` or a variable that still holds it."""
+        if not toks or toks[0].kind != "id" or _operand_end(toks, 0) != len(toks):
+            return False
+        return toks[0].text == "threadIdx" or (self._lookup(toks[0].text)[0], toks[0].text) in self.copies
+
+    def _note_copy(self, scope_index: int, name: str, is_copy: bool) -> None:
+        (self.copies.add if is_copy else self.copies.discard)((scope_index, name))
+
+    def _note_steps(self, toks: list[_Tok]) -> None:
+        """``tid++`` and ``--tid`` end the copy."""
+        for i, tok in enumerate(toks):
+            if tok.text in ("++", "--"):
+                for near in (*toks[max(i - 1, 0) : i], *toks[i + 1 : i + 2]):
+                    self._note_copy(self._lookup(near.text)[0], near.text, False)
+
     def expr_class(self, toks: list[_Tok]) -> int:
         cls = UNIFORM
         skipped: set[int] = set()
+        toks = _without_casts(toks)
         for i, tok in enumerate(toks):
             if i in skipped:
                 continue
             if tok.kind != "id" or (i > 0 and toks[i - 1].text in (".", "->")):
                 continue  # a member access (`.x`, `blockIdx.y`) is never a variable use
-            if tok.text == "threadIdx":
-                follow = [t.text for t in toks[i + 3 : i + 5]]
-                warp = len(follow) == 2 and ((follow[0] == ">>" and follow[1] == "5") or (follow[0] == "/" and bool(_WARP_SPLIT.fullmatch(follow[1]))))
-                cls = max(cls, WARP if warp else THREAD)
+            end = _operand_end(toks, i)
+            if self._is_index(toks[i:end]):
+                cls = max(cls, WARP if _is_split_by_warp(toks, i, end) else THREAD)
             elif tok.text in self.collectives and i + 1 < len(toks) and toks[i + 1].text == "(":
                 skip_until = _close_paren(toks, i + 1)
                 skipped.update(range(i + 1, skip_until + 1))
@@ -377,6 +468,7 @@ class _Walker:
 
     # -- statements ----------------------------------------------------------------------------------------------------------------------------------------------------
     def _calls(self, toks: list[_Tok]) -> None:
+        self._note_steps(toks)
         if self.muted:
             return
         for i, tok in enumerate(toks[:-1]):
@@ -406,7 +498,7 @@ class _Walker:
         return k, lhs, is_decl, name
 
     def _effects(self, toks: list[_Tok]) -> None:
-        decl_statement = False
+        decl_statement = whole = False
         for index, part in enumerate(_split_args(toks)):
             if not part:
                 continue
@@ -416,11 +508,14 @@ class _Walker:
             if not name:
                 continue
             value = self.expr_class(part[k + 1 :]) if k >= 0 else UNIFORM
+            if index == 0:  # `float t = threadIdx.x` is no index: `t / 32` keeps the lane
+                whole = all(t.text in _INTEGER_WORDS or t.text == "auto" for t in lhs[:-1])
             if is_decl:
                 if any(t.text == "__shared__" for t in lhs):
                     self.shared.add(name)
                     value = UNIFORM
                 self.scopes[-1][name] = value
+                self._note_copy(len(self.scopes) - 1, name, k >= 0 and whole and self._is_index(_without_casts(part[k + 1 :])))
             elif k >= 0 and name not in self.shared:
                 self._assign(name, value, part[k].text != "=")
 
@@ -431,6 +526,7 @@ class _Walker:
             return
         # no implicit flow: `if (tid == 0) flag = 1;` does not taint `flag`
         self.scopes[scope_index][name] = max(value, old if (compound or self._ctrl_class(scope_index)) else UNIFORM)
+        self._note_copy(scope_index, name, False)
 
     def _control(self, cls: int, off: int, kind: str) -> None:
         self.ctrl.append((cls, off, kind, len(self.scopes)))
