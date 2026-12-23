@@ -1,9 +1,13 @@
 """A tracked Python file under an ``env``, ``venv``, ``build`` or ``dist`` directory is invisible to code_audit.
 
-The code_audit scanners prune those directory names with no git knowledge, so a tracked ``src/pkg/env/`` (an RL
+The code_audit scanners prune those directory names whatever git tracks, so a tracked ``src/pkg/env/`` (an RL
 ``env`` package, a config ``env`` package) is never read by any of them. The shared core keeps such a package, so the
 two families disagree about what the corpus is (40-T1). This gate reports every tracked file that the code_audit walk
-would skip, so the package is either renamed or the disagreement is removed deliberately.
+would skip by default, so the package is either renamed or the disagreement is removed deliberately. (The gate
+``code_audit_meta`` skips fewer of them: only ``venv``, ``node_modules`` and what its caller names.)
+
+An untracked file is not reported: a virtual environment in ``env/`` is nobody's package. Outside git nothing says what is
+tracked, so every file under ``env/`` and its like counts there, and ``build/``, ``dist/``, ``venv/`` and ``node_modules/`` are left out.
 
 Usage in a consumer's meta test::
 
@@ -18,22 +22,19 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Finding, scan_python
+from ._core import DEFAULT_EXCLUDE, Finding, scan_python
+from ._core.corpus import _SOFT_EXCLUDE, git_listing
 
 __all__ = ["RULE", "assert_tracked_env_packages", "find_tracked_env_packages"]
 
 RULE = "tracked-env-packages"
 
-# The directory names code_audit's _DEFAULT_EXCLUDE_DIRS prunes (code_audit/_base.py).
-PRUNED_DIR_NAMES = frozenset({"build", "dist", "env", ".env", "venv"})
 
+def pruned_dir_names() -> frozenset[str]:
+    """The directory names that code_audit prunes by default and in which the shared core reads a tracked file."""
+    from .code_audit import DEFAULT_EXCLUDE_DIRS  # local: it loads every scanner
 
-def _pruned_segment(rel: str) -> Optional[str]:
-    """The first directory component of *rel* that code_audit would prune, or None."""
-    for part in rel.split("/")[:-1]:
-        if part in PRUNED_DIR_NAMES:
-            return part
-    return None
+    return (DEFAULT_EXCLUDE_DIRS - DEFAULT_EXCLUDE) | (DEFAULT_EXCLUDE_DIRS & _SOFT_EXCLUDE)
 
 
 def find_tracked_env_packages(
@@ -43,25 +44,23 @@ def find_tracked_env_packages(
     allow_unparsed: bool = False,
     use_git: Optional[bool] = None,
 ) -> list[Finding]:
-    """Every Python file under *root* whose directory path code_audit would prune, sorted by path.
+    """Every tracked Python file under *root* whose directory path code_audit would prune, sorted by path; outside git every such file.
 
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that
     cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
     scan = scan_python(root, min_files=min_files, use_git=use_git)
     scan.assert_ok(allow_unparsed=allow_unparsed)
+    listed = None if use_git is False else git_listing(Path(root), include_untracked=False)
+    tracked = None if listed is None else frozenset(listed)
+    what = "Python" if tracked is None else "tracked Python"
+    pruned = pruned_dir_names()
     out: list[Finding] = []
     for parsed in scan:
-        segment = _pruned_segment(parsed.rel)
-        if segment is not None:
-            out.append(
-                Finding(
-                    parsed.rel,
-                    1,
-                    RULE,
-                    f"tracked Python under '{segment}/', which the code_audit scanners skip; rename the package or move it out of '{segment}/'",
-                )
-            )
+        segment = next((part for part in parsed.rel.split("/")[:-1] if part in pruned), None)
+        if segment is not None and (tracked is None or parsed.rel in tracked):
+            message = f"{what} under '{segment}/', which the code_audit scanners skip; rename the package or move it out of '{segment}/'"
+            out.append(Finding(parsed.rel, 1, RULE, message))
     return sorted(out, key=lambda f: (f.path, f.line))
 
 
