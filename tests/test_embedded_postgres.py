@@ -190,24 +190,15 @@ def test_the_wheel_follows_the_cpu_as_well_as_the_os(plat, machine, tag):
     assert wheel_platform(plat, machine) == tag
 
 
-def test_fetch_into_a_custom_dest_leaves_its_parent_alone(tmp_path, monkeypatch):
+def _fake_wheels(monkeypatch, ep) -> None:
+    """Replace both downloads by small wheels: a server of two programs and one library, and one time zone."""
     import zipfile
 
-    import py_ci_shared.embedded_postgres as ep
-
-    monkeypatch.setattr(ep, "_verified_wheel", _unverified_wheel)
-
     exe = ".exe" if os.name == "nt" else ""
-    tools = tmp_path / "tools"
-    (tools / "mine").mkdir(parents=True)
-    (tools / "mine" / "keep.txt").write_text("x", encoding="utf-8")
-    (tools / "notes.txt").write_text("y", encoding="utf-8")
-    (tools / "lib").mkdir()
-    (tools / "lib" / "stale.so").write_text("old", encoding="utf-8")
 
     def fake_download(cmd, check, **_kwargs):
         out = Path(cmd[cmd.index("-d") + 1])
-        if "tzdata" in cmd:
+        if any(part.startswith("tzdata") for part in cmd):
             with zipfile.ZipFile(out / "tzdata-2026.5-py2.py3-none-any.whl", "w") as zf:
                 zf.writestr("tzdata/zoneinfo/UTC", "")
             return subprocess.CompletedProcess(cmd, 0)
@@ -217,12 +208,119 @@ def test_fetch_into_a_custom_dest_leaves_its_parent_alone(tmp_path, monkeypatch)
             zf.writestr("pgserver/pginstall/lib/libpq.so", "")
         return subprocess.CompletedProcess(cmd, 0)
 
+    monkeypatch.setattr(ep, "_verified_wheel", _unverified_wheel)
     monkeypatch.setattr(ep.subprocess, "run", fake_download)
     monkeypatch.setattr(ep, "wheel_platform", lambda *a, **k: "win_amd64")
+
+
+def _tree(root: Path) -> "dict[str, str]":
+    return {path.relative_to(root).as_posix(): path.read_text(encoding="utf-8") for path in root.rglob("*") if path.is_file()}
+
+
+def test_fetch_into_a_custom_dest_removes_nothing(tmp_path, monkeypatch):
+    """``bin``, ``lib`` and ``share`` beside *dest* were deleted before the unpack: with ``dest=tools/bin`` the caller's own ``tools/lib`` was gone."""
+    import py_ci_shared.embedded_postgres as ep
+
+    _fake_wheels(monkeypatch, ep)
+    tools = tmp_path / "tools"
+    for name in ("mine/keep.txt", "notes.txt", "lib/own.so", "bin/own_tool"):
+        (tools / name).parent.mkdir(parents=True, exist_ok=True)
+        (tools / name).write_text(f"my {name}", encoding="utf-8")
+    before = _tree(tools)
     assert ep.fetch(tools / "bin") == tools / "bin"
+    exe = ".exe" if os.name == "nt" else ""
     assert (tools / "bin" / f"initdb{exe}").is_file() and (tools / "lib" / "libpq.so").is_file()
-    assert (tools / "mine" / "keep.txt").is_file() and (tools / "notes.txt").is_file()
-    assert not (tools / "lib" / "stale.so").exists()
+    assert {name: text for name, text in _tree(tools).items() if name in before} == before
+
+
+def test_fetch_writes_over_no_file_of_the_caller(tmp_path, monkeypatch):
+    import py_ci_shared.embedded_postgres as ep
+
+    _fake_wheels(monkeypatch, ep)
+    own = tmp_path / "tools" / "lib" / "libpq.so"
+    own.parent.mkdir(parents=True)
+    own.write_text("mine", encoding="utf-8")
+    with pytest.raises(RuntimeError, match=r"libpq\.so is there already \(1 such files\)"):
+        ep.fetch(tmp_path / "tools" / "bin")
+    assert _tree(tmp_path / "tools") == {"lib/libpq.so": "mine"}
+    with pytest.raises(ValueError, match="must be a folder called bin"):
+        ep.fetch(tmp_path / "postgres")
+
+
+def test_an_unpack_that_was_interrupted_is_done_again(tmp_path, monkeypatch):
+    """``initdb`` was among the first files, and its presence is what says that the server is there: a half cache was used from then on."""
+    import py_ci_shared.embedded_postgres as ep
+
+    _fake_wheels(monkeypatch, ep)
+    monkeypatch.setattr(ep, "cache_bin_dir", lambda *a, **k: tmp_path / "cache" / "bin")
+    copy, copy_tree, copied = ep.shutil.copy2, ep.shutil.copytree, []
+
+    def full_after_one_file(source, target, **kwargs):
+        if copied:
+            raise OSError(28, "No space left on device")
+        copied.append(Path(source).name)
+        return copy(source, target, **kwargs)
+
+    def copy_onto_a_full_disk(source, target, *args, **kwargs):
+        given = {} if args else {"copy_function": full_after_one_file}  # for the folders below it calls itself, with everything by position
+        return copy_tree(source, target, *args, **given, **kwargs)
+
+    exe = ".exe" if os.name == "nt" else ""
+    with monkeypatch.context() as patch:
+        patch.setattr(ep.shutil, "copytree", copy_onto_a_full_disk)
+        with pytest.raises((OSError, ep.shutil.Error)):
+            ep.fetch()
+    assert copied and copied != [f"initdb{exe}"] and not (tmp_path / "cache" / "bin" / f"initdb{exe}").exists()
+    (tmp_path / "cache" / "lib").mkdir(exist_ok=True)
+    (tmp_path / "cache" / "lib" / "half.so").write_text("half", encoding="utf-8")
+    assert ep.fetch() == tmp_path / "cache" / "bin"
+    assert set(_tree(tmp_path / "cache")) == {f"bin/initdb{exe}", f"bin/pg_ctl{exe}", "lib/libpq.so", "share/postgresql/timezone/UTC"}
+
+
+@pytest.mark.parametrize(
+    "dsn",
+    [
+        "host=127.0.0.1 port=5432 user=postgres dbname=postgres",
+        "postgresql://postgres@127.0.0.1:61784/postgres",
+        "postgresql://postgres@127.0.0.1:61784/appdata?sslmode=disable",
+        "host=127.0.0.1 dbname=appdata",
+        "host=127.0.0.1 dbname='postgres'",
+        "host=127.0.0.1 dbname=postgres_test",
+        "host=127.0.0.1",
+    ],
+)
+def test_a_fresh_database_is_the_one_that_was_made(monkeypatch, dsn):
+    """The name was put in by replacing the text ``dbname=postgres``: for every other form the DSN of the caller's own database came back, for tests that drop
+    tables."""
+    psycopg2 = pytest.importorskip("psycopg2")
+    from psycopg2.extensions import parse_dsn
+
+    from py_ci_shared.embedded_postgres import fresh_database
+
+    said = []
+
+    class _Fake:
+        autocommit = False
+
+        def cursor(self):
+            return self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return None
+
+        def execute(self, statement):
+            said.append(statement)
+
+        def close(self):
+            return None
+
+    monkeypatch.setattr(psycopg2, "connect", lambda given, **_kwargs: _Fake() if given == dsn else None)
+    parts = parse_dsn(fresh_database(dsn))
+    assert said == [f'CREATE DATABASE "{parts["dbname"]}"'] and re.fullmatch("t_[0-9a-f]{12}", parts["dbname"])
+    assert {k: v for k, v in parts.items() if k != "dbname"} == {k: v for k, v in parse_dsn(dsn).items() if k != "dbname"}
 
 
 def _fake_pip(monkeypatch, ep, *, fail_tz: bool = False) -> list[list[str]]:
@@ -271,10 +369,25 @@ def test_a_cache_that_has_its_zone_files_is_not_downloaded_again(tmp_path, monke
     import py_ci_shared.embedded_postgres as ep
 
     bin_dir = _unpacked_pginstall(tmp_path / "pginstall")
-    (tmp_path / "pginstall" / "share" / "postgresql" / "timezone").mkdir()
+    zones = tmp_path / "pginstall" / "share" / "postgresql" / "timezone"
+    zones.mkdir()
+    (zones / "UTC").write_text("", encoding="utf-8")
     calls = _fake_pip(monkeypatch, ep)
     assert ep.fetch(bin_dir) == bin_dir
     assert calls == []
+
+
+def test_a_folder_of_half_the_zone_files_is_filled(tmp_path, monkeypatch):
+    """An interrupted copy left the folder, and the folder alone was taken for the whole database."""
+    import py_ci_shared.embedded_postgres as ep
+
+    monkeypatch.setattr(ep, "_verified_wheel", _unverified_wheel)
+    bin_dir = _unpacked_pginstall(tmp_path / "pginstall")
+    zones = tmp_path / "pginstall" / "share" / "postgresql" / "timezone"
+    (zones / "Europe").mkdir(parents=True)
+    calls = _fake_pip(monkeypatch, ep)
+    assert ep.fetch(bin_dir) == bin_dir
+    assert len(calls) == 1 and (zones / "UTC").is_file() and (zones / "Europe" / "Moscow").is_file()
 
 
 def test_a_failed_tzdata_download_is_reported_and_does_not_stop_the_server(tmp_path, monkeypatch, capsys):
@@ -312,6 +425,24 @@ def test_a_server_left_by_a_killed_process_is_reaped_and_a_live_one_is_kept(tmp_
     _reap_orphans(Path(sys.executable), tmp_path)
     assert not dead.exists()
     assert live.is_dir()
+
+
+@pytest.mark.parametrize("server", ["ours", "another process", "garbled"])
+def test_only_a_server_that_still_runs_is_stopped(tmp_path, monkeypatch, server):
+    """``pg_ctl stop`` signals the number in ``postmaster.pid``, whoever has it by now: after a restart of the machine that can be the PostgreSQL service."""
+    psutil = pytest.importorskip("psutil")
+    import py_ci_shared.embedded_postgres as ep
+
+    started = int(psutil.Process().create_time())
+    text = {"ours": f"{os.getpid()}\ndb\n{started + 1}\n5432\n", "another process": f"{os.getpid()}\ndb\n{started - 86400}\n5432\n", "garbled": "\n"}[server]
+    left = tmp_path / "pg-embedded-left"
+    (left / "db").mkdir(parents=True)
+    (left / "db" / "postmaster.pid").write_text(text, encoding="utf-8")
+    (left / "owner.pid").write_text("999999", encoding="ascii")  # no such process
+    asked: "list[str]" = []
+    monkeypatch.setattr(ep, "_quiet", lambda cmd, **_kwargs: asked.append(cmd[-1]))
+    ep._reap_orphans(Path(sys.executable).parent, tmp_path)
+    assert asked == (["stop"] if server == "ours" else []) and not left.exists()
 
 
 def _unverified_wheel(directory, pattern, digest):

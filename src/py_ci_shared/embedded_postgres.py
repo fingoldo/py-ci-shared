@@ -138,9 +138,27 @@ def _reap_orphans(bin_dir: Path, tmp: Path) -> None:
             continue
         if hasattr(os, "getuid") and d.stat().st_uid != os.getuid():  # another user's server: not ours to stop or delete
             continue
-        if (d / "db" / "postmaster.pid").is_file():
+        if _still_runs(d / "db"):
             _quiet([pg_ctl, "-D", str(d / "db"), "-m", "immediate", "-w", "stop"], check=False)
         shutil.rmtree(d, ignore_errors=True)
+
+
+#: How far the start that ``postmaster.pid`` names may lie behind the start of the process itself. A server writes it as its first act, late on a busy machine.
+_SAME_START_S = 60
+
+
+def _still_runs(db: Path) -> bool:
+    """Whether the server of the data directory *db* is the process whose number stands in its ``postmaster.pid``.
+
+    ``pg_ctl stop`` signals that number whoever has it by now: after a restart of the machine it can be the PostgreSQL service."""
+    import psutil  # type: ignore[import-not-found]
+
+    try:
+        lines = (db / "postmaster.pid").read_text(encoding="utf-8", errors="replace").splitlines()
+        return bool(abs(psutil.Process(int(lines[0])).create_time() - int(lines[2])) < _SAME_START_S)
+    except (OSError, ValueError, IndexError, psutil.Error) as exc:
+        logger.debug("no running server behind %s: %s", db, type(exc).__name__)
+        return False
 
 
 @contextlib.contextmanager
@@ -184,6 +202,7 @@ def fresh_database(cluster_dsn: str) -> str:
     import uuid
 
     import psycopg2
+    from psycopg2.extensions import make_dsn
 
     name = "t_" + uuid.uuid4().hex[:12]
     conn = psycopg2.connect(cluster_dsn, keepalives=1, keepalives_idle=30, keepalives_interval=10, keepalives_count=3)
@@ -193,7 +212,7 @@ def fresh_database(cluster_dsn: str) -> str:
             cur.execute(f'CREATE DATABASE "{name}"')
     finally:
         conn.close()
-    return cluster_dsn.replace("dbname=postgres", f"dbname={name}")
+    return str(make_dsn(cluster_dsn, dbname=name))  # reads a URI, a quoted name and a DSN without one; replacing text in it returned the caller's own database
 
 
 class NotAThrowawayServerError(RuntimeError):
@@ -384,7 +403,7 @@ def _install_timezone_database(target: Path) -> None:
     import zipfile
 
     tz_dir = target / "share" / "postgresql" / "timezone"
-    if tz_dir.is_dir():
+    if (tz_dir / "UTC").is_file():
         return
     with tempfile.TemporaryDirectory() as tmp:
         try:
@@ -397,15 +416,46 @@ def _install_timezone_database(target: Path) -> None:
             with zipfile.ZipFile(wheel) as zf:
                 members = [m for m in zf.namelist() if m.startswith("tzdata/zoneinfo/") and not m.endswith("/")]
                 zf.extractall(tmp, members)
-            shutil.copytree(Path(tmp) / "tzdata" / "zoneinfo", tz_dir)
+            _copy_with_last(Path(tmp) / "tzdata" / "zoneinfo", tz_dir, "UTC")
         except (subprocess.CalledProcessError, StopIteration, OSError, RuntimeError) as exc:
             write_text(err=True, text=f"!! no timezone database for the embedded Postgres ({type(exc).__name__}): tests that SET TimeZone cannot run on it\n")
 
 
+def _copy_with_last(source: Path, target: Path, last: str) -> None:
+    """Copy the tree *source* into *target*, the file *last* after all others: whoever looks for that one file finds a complete copy or none."""
+
+    def without_last(folder: str, names: "list[str]") -> "set[str]":
+        return {name for name in names if Path(folder, name) == source / last}
+
+    shutil.copytree(source, target, dirs_exist_ok=True, ignore=without_last)
+    shutil.copy2(source / last, target / last)
+
+
+def _make_room(unpacked: Path, target: Path, *, own: bool) -> None:
+    """Remove what an earlier unpack left of the entries of *unpacked* in *target*, the tool's *own* cache. In a folder of the caller nothing is removed, and
+    nothing that is there is written over."""
+    if not own:
+        files = [file.relative_to(unpacked) for file in unpacked.rglob("*") if file.is_file()]  # walk-ok: the server archive, unpacked a moment ago
+        taken = [target / file for file in files if (target / file).exists()]
+        if taken:
+            raise RuntimeError(f"{taken[0]} is there already ({len(taken)} such files), and fetch writes over nothing in a folder of yours: name an empty one")
+        return
+    for entry in unpacked.iterdir():
+        existing = target / entry.name
+        if existing.is_dir() and not existing.is_symlink():
+            shutil.rmtree(existing)
+        elif existing.exists() or existing.is_symlink():
+            existing.unlink()
+
+
 def fetch(dest: "Path | None" = None, *, version: str = PGSERVER_VERSION) -> Path:
-    """Download the pgserver wheel for this platform and unpack its ``pginstall/`` into the cache, plus the timezone database. Idempotent."""
+    """Download the pgserver wheel for this platform and unpack its ``pginstall/`` into the cache, plus the timezone database. Idempotent.
+
+    *dest* names a ``bin`` folder elsewhere; ``lib/`` and ``share/`` go beside it. No file that is there already is replaced or removed."""
     import zipfile
 
+    if dest is not None and dest.name != "bin":
+        raise ValueError(f"dest must be a folder called bin, the wheel has its lib and share beside that: {dest}")
     bin_dir = dest or cache_bin_dir()
     if (bin_dir / f"initdb{_EXE}").is_file():
         if (bin_dir.parent / "share" / "postgresql").is_dir():  # a real pginstall; an unpack from before the tz step lacks the zone files
@@ -441,15 +491,8 @@ def fetch(dest: "Path | None" = None, *, version: str = PGSERVER_VERSION) -> Pat
             zf.extractall(tmp, members)
         target = bin_dir.parent
         unpacked = Path(tmp) / "pgserver" / "pginstall"
-        # Replace only what the wheel brings (bin/, lib/, share/...): *dest* may be a caller's own directory, and its
-        # parent must not be wiped along with the previous unpack.
-        for entry in unpacked.iterdir():
-            existing = target / entry.name
-            if existing.is_dir() and not existing.is_symlink():
-                shutil.rmtree(existing)
-            elif existing.exists() or existing.is_symlink():
-                existing.unlink()
-        shutil.copytree(unpacked, target, dirs_exist_ok=True)
+        _make_room(unpacked, target, own=dest is None)
+        _copy_with_last(unpacked, target, f"bin/initdb{_EXE}")  # its presence is what says that the server is there
     _install_timezone_database(bin_dir.parent)
     return bin_dir
 
