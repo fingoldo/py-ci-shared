@@ -49,6 +49,34 @@ def test_builtin_narrowing_is_filtered_and_findings_are_formatted(tmp_path):
     assert not any("unsigned int" in f for f in rep.findings)
 
 
+_NARROWED = [("unsigned int", False), ("const unsigned int", False), ("long long", True), ("unsigned long long", True), ("double", True)]
+
+
+@pytest.mark.parametrize("source, reported", _NARROWED)
+def test_a_line_with_a_thread_builtin_hides_only_the_narrowing_of_the_builtin(tmp_path, monkeypatch, source, reported):
+    """``const int pos = offs[t] + threadIdx.x;`` with 64-bit offsets loses data; that the line names ``threadIdx`` is no reason to drop it."""
+    monkeypatch.setattr(sys.modules[__name__], "FAKE", FAKE.replace("from 'unsigned int' to", f"from '{source}' to"))
+    rep = find_cuda_clang_tidy(_corpus(tmp_path, KERNEL), clang_tidy=_fake(tmp_path), use_git=False, cuda_path="")
+    assert any(f"from '{source}' to signed type" in f for f in rep.findings) is reported
+
+
+def test_the_newest_toolkit_is_the_highest_version_not_the_last_name(tmp_path):
+    for name in ("v9.2", "v12.10", "v12.8", "v11.8", "notes"):
+        (tmp_path / name).mkdir()
+    (tmp_path / "v99.txt").write_text("a file")
+    assert cct._newest_toolkit(tmp_path) == str(tmp_path / "v12.10")
+    assert cct._newest_toolkit(tmp_path / "notes") is None and cct._newest_toolkit(tmp_path / "absent") is None
+
+
+def test_an_fstring_kernel_is_skipped_as_a_whole_and_no_piece_of_it_is_compiled(tmp_path):
+    body = (
+        'def make(t):\n    return f"""extern "C" __global__ void k_{t}(int* x) {{ x[0] = 1; }}"""\n\n\n'
+        'SRC = f"""extern "C" __global__ void j_{N}(int* x) {{}}"""\n'
+    )
+    rep = find_cuda_clang_tidy(_corpus(tmp_path, body), clang_tidy=_fake(tmp_path), use_git=False)
+    assert rep.checked == 0 and [line.split(":", 3)[2] for line in rep.skipped] == ["SRC", "make"]
+
+
 def test_unresolved_placeholder_is_reported_not_dropped(tmp_path):
     body = 'SRC = """extern "C" __global__ void k(const %MYSTERY%* cols) {}"""\n'
     rep = find_cuda_clang_tidy(_corpus(tmp_path, body), clang_tidy=_fake(tmp_path), use_git=False)

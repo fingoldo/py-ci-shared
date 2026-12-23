@@ -4,9 +4,10 @@ clang-tidy cannot see inside a Python string, so each kernel is extracted (``cud
 (``{REAL}`` -> ``float``, ``{ACC}`` -> ``double``, a ``%NAME%`` / ``{NAME}`` that names a size -> ``256``, or whatever ``--define NAME=VALUE`` says), and one ``.cu`` file per kernel is written to a
 scratch directory. A placeholder that cannot be resolved is REPORTED as a skipped kernel naming the placeholder (the audit found a file failing on ``const 1* cols``); nothing is dropped silently.
 
-Check set (CUDA.md 17): bugprone-integer-division, bugprone-sizeof-expression, clang-analyzer-deadcode.DeadStores, clang-analyzer-core.*, bugprone-suspicious-missing-comma,
-bugprone-signed-char-misuse and bugprone-narrowing-conversions with the idiomatic ``blockIdx``/``threadIdx``/``blockDim``/``gridDim`` assignments filtered out (the audit measured 24 of 29
-warnings as that noise). Findings print as ``file::kernel: check: message``.
+Check set (CUDA.md 17): bugprone-integer-division, bugprone-sizeof-expression, clang-analyzer-deadcode.DeadStores, clang-analyzer-core.*,
+bugprone-suspicious-missing-comma, bugprone-signed-char-misuse and bugprone-narrowing-conversions with the idiomatic
+``blockIdx``/``threadIdx``/``blockDim``/``gridDim`` assignments (``unsigned int`` to ``int``) filtered out (the audit measured 24 of 29 warnings as that noise);
+a ``long long`` that loses its upper half on such a line is reported. Findings print as ``file::kernel: check: message``.
 
 Needs no GPU. clang-tidy is looked up on PATH, in ``CLANG_TIDY``, then in the Visual Studio LLVM (``VC/Tools/Llvm``). When it is absent the run SKIPS LOUDLY: exit code 3 and a message that
 lists where it looked; ``--require`` turns that into exit 4 (a failure). Exit 0 = ran and clean, 1 = findings or clang-tidy errors on a kernel, 2 = bad usage.
@@ -45,6 +46,7 @@ _PLACEHOLDER = re.compile(r"%([A-Za-z_][A-Za-z0-9_]*)%|\{([A-Za-z_][A-Za-z0-9_]*
 _SIZE_HINT = re.compile(r"THREAD|BLOCK|TPB|TILE|WARP|WIDTH|SIZE|DIM|BINS|NT$|^K$|^N$|MAX|CHUNK|UNROLL|STRIDE", re.IGNORECASE)
 _DTYPES = {"REAL": "float", "ACC": "double", "T": "float", "DTYPE": "float", "REAL_T": "float", "ACC_T": "double"}
 _BUILTIN_NOISE = re.compile(r"\b(blockIdx|threadIdx|blockDim|gridDim)\b")
+_FROM_UNSIGNED_INT = re.compile(r"\bfrom '(?:const )?unsigned int'")  # the type of the members of these builtins
 _DIAG = re.compile(r"^(?P<file>.+?):(?P<line>\d+):(?P<col>\d+): (?P<sev>warning|error): (?P<msg>.*?)(?: \[(?P<check>[\w.,-]+)\])?$")
 
 
@@ -103,12 +105,13 @@ def _cuda_path() -> "Optional[str]":
     for key in ("CUDA_PATH", "CUDA_HOME"):
         if os.environ.get(key) and Path(os.environ[key]).is_dir():
             return os.environ[key]
-    root = Path("C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA")
-    if root.is_dir():
-        vers = sorted(p for p in root.iterdir() if p.is_dir())
-        if vers:
-            return str(vers[-1])
-    return None
+    return _newest_toolkit(Path("C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA"))
+
+
+def _newest_toolkit(root: Path) -> "Optional[str]":
+    """The folder of the highest version below *root*: ``v12.8`` and not ``v9.2``, which comes last as text."""
+    folders = [p for p in root.iterdir() if p.is_dir()] if root.is_dir() else []
+    return str(max(folders, key=lambda p: [int(part) for part in re.findall(r"\d+", p.name)])) if folders else None
 
 
 @dataclass
@@ -136,7 +139,7 @@ def _parse_output(text: str, key: str, name: str, src_lines: "list[str]") -> "li
         check = m.group("check")
         line_no = int(m.group("line"))
         src = src_lines[line_no - 1] if 0 < line_no <= len(src_lines) else ""
-        if check == "bugprone-narrowing-conversions" and _BUILTIN_NOISE.search(src):
+        if check == "bugprone-narrowing-conversions" and _BUILTIN_NOISE.search(src) and _FROM_UNSIGNED_INT.search(m.group("msg")):
             continue
         item = f"{key}: {check}: {m.group('msg')} (line {line_no} of the extracted kernel)"
         if item not in out:
