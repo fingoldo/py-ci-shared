@@ -75,6 +75,83 @@ class TestGuards:
     def test_an_unrelated_if_is_not_a_guard(self):
         assert _guarded("if debug:\n    new()\n") == set()
 
+    @pytest.mark.parametrize("leaves", ["return", "raise OSError", "pytest.skip('old')", "self.skipTest('old')", "sys.exit(1)"])
+    def test_an_exit_for_an_old_python_guards_the_rest_of_the_block(self, leaves):
+        lines = _guarded(f"""
+            import sys
+            def f(self):
+                if sys.version_info < (3, 10):
+                    {leaves}
+                new()
+            new()
+            """)
+        assert 6 in lines and 7 not in lines
+
+    @pytest.mark.parametrize("test", ["sys.version_info >= (3, 10)", "debug", "not hasattr(sys, 'other')"])
+    def test_an_exit_for_anything_else_guards_nothing_below_it(self, test):
+        lines = _guarded(f"""
+            import sys
+            def f():
+                if {test}:
+                    return 1
+                sys.stdlib_module_names
+            """)
+        assert 6 not in lines
+
+    def test_an_if_that_goes_on_guards_nothing_below_it(self):
+        assert 6 not in _guarded("""
+            import sys
+            def f():
+                if sys.version_info < (3, 10):
+                    warn()
+                new()
+            """)
+
+    def test_an_exit_without_the_attribute_clears_that_attribute_only(self):
+        lines = _guarded("""
+            import sys
+            def f():
+                if not hasattr(sys, "stdlib_module_names"):
+                    pytest.skip("3.10+")
+                sys.stdlib_module_names
+                sys.orig_argv
+            """)
+        assert 6 in lines and 7 not in lines
+
+    @pytest.mark.parametrize("decorator", ["pytest.mark.skipif(sys.version_info < (3, 10), reason='x')", "unittest.skipIf(sys.version_info < (3, 10), 'x')"])
+    def test_a_skipif_for_an_old_python_guards_the_body(self, decorator):
+        lines = _guarded(f"""
+            import sys
+            @{decorator}
+            def test_new():
+                new()
+            def test_other():
+                new()
+            """)
+        assert 5 in lines and 7 not in lines
+
+
+_METHOD_CALLS = {
+    "write_text by keyword": ('p.write_text("x", newline="\\n")', True),
+    "write_text by position": ('p.write_text("x", "utf-8", "strict", "\\n")', True),
+    "write_text without newline": ('p.write_text("x", encoding="utf-8")', False),
+    "removeprefix": ('p.removeprefix("x")', True),
+    "removesuffix": ('p.name.removesuffix("x")', True),
+    "is_relative_to": ("p.is_relative_to(q)", True),
+    "pandas": ('p.str.removeprefix("x")', False),
+    "a plain function": ('removeprefix("x")', False),
+}
+
+
+@pytest.mark.parametrize(("call", "is_new"), _METHOD_CALLS.values(), ids=_METHOD_CALLS)
+def test_a_new_method_on_a_variable_is_reported(tmp_path, monkeypatch, call, is_new):
+    # vermin types a receiver only when it is a literal or an inline `Path(...)`: the break this gate was written for passed on `target_path.write_text(...)`
+    monkeypatch.setattr(api_floor, "_vermin_available", lambda: True)
+    monkeypatch.setattr(api_floor, "_run_vermin", lambda paths, target: [])
+    root = _corpus(tmp_path, {"pyproject.toml": PYPROJECT, "a.py": f"def f(p, q):\n    {call}\n".encode()})
+    assert [(f.path, f.line) for f in api_floor.find_api_floor(root, use_git=False)] == ([("a.py", 2)] if is_new else [])
+    assert api_floor.find_api_floor(root, use_git=False, target="3.10") == []
+
 
 def test_parse_vermin_output_handles_drive_letters_and_skips_summaries_and_python2_only():
     text = "\n".join(
@@ -154,6 +231,12 @@ class TestRealVermin:
         plain = api_floor.find_api_floor(_corpus(tmp_path / "p", {"pyproject.toml": PYPROJECT, "seed.py": SEED}), use_git=False)
         bom = api_floor.find_api_floor(_corpus(tmp_path / "b", {"pyproject.toml": PYPROJECT, "seed.py": BOM + SEED}), use_git=False)
         assert bom == plain and len(plain) == 1
+
+    def test_a_call_that_vermin_reports_itself_is_not_doubled(self, tmp_path):
+        both = SEED + b'\n\ndef other(p):\n    p.write_text("x", newline="\\n")\n'
+        found = api_floor.find_api_floor(_corpus(tmp_path, {"pyproject.toml": PYPROJECT, "seed.py": both}), use_git=False)
+        assert [f.line for f in found] == [5, 9]
+        assert found[0].message == found[1].message
 
     def test_annotations_are_not_evaluated(self, tmp_path):
         src = b"from __future__ import annotations\n\n\ndef f(x: list[int]) -> dict[str, int]:\n    return {}\n"

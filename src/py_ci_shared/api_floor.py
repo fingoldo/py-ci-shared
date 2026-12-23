@@ -13,13 +13,17 @@ sits behind a version guard:
 * inside an ``if``/``elif``/conditional expression/``while`` whose test reads ``sys.version_info`` or calls
   ``hasattr``/``getattr`` (either branch: ``if sys.version_info < (3, 9): fallback else: new_api`` is guarded too),
   or ``TYPE_CHECKING``;
+* behind an exit for an old Python in the same block (``if sys.version_info < (3, 10): return``, ``raise``, ``pytest.skip(...)``), or in the body under
+  ``@pytest.mark.skipif(sys.version_info < (3, 10), ...)``; with ``not hasattr(sys, "x")`` as the test, only ``sys.x`` itself;
 * the right-hand side of an ``and`` whose earlier operand is such a test (``hasattr(ast, "unparse") and ast.unparse(x)``);
 * inside a ``try`` body whose handlers catch ``ImportError``, ``ModuleNotFoundError``, ``AttributeError``,
   ``TypeError`` or ``Exception``.
 
 vermin is an optional dependency (``pip install py-ci-shared[api]``). When it is not importable the gate does NOT pass:
-it reports one ``api-floor-unavailable`` finding saying so. vermin does not know every API (it misses ``ast.Match``),
-so the gate shortens the CI round trip for what it knows; the version matrix stays the backstop.
+it reports one ``api-floor-unavailable`` finding saying so. vermin recognises a method only on a literal or an inline
+``Path(...)``; for the few methods whose name says enough (``path.write_text(newline=)``, ``name.removeprefix(...)``, see
+``_METHODS``) the gate looks at every receiver itself. vermin does not know every API either (it misses ``ast.Match``), so
+the gate shortens the CI round trip for what it knows; the version matrix stays the backstop.
 
 Usage in a consumer's meta test::
 
@@ -45,7 +49,7 @@ from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, CorpusError, Finding, ParsedFile, nodes_of, read_source, replace_file, scan_python
+from ._core import Baseline, CorpusError, Finding, ImportAliases, ParsedFile, nodes_of, read_source, replace_file, scan_python
 from ._core import walk as shared_walk
 from ._core.source import read_bytes_cached, resolve_cached
 from ._toml_compat import tomllib
@@ -60,6 +64,19 @@ RULE_UNAVAILABLE = "api-floor-unavailable"
 PathLike = Union[str, Path]
 _GUARD_EXCEPTIONS = frozenset({"ImportError", "ModuleNotFoundError", "AttributeError", "TypeError", "Exception", "BaseException"})
 _GUARD_CALLS = frozenset({"hasattr", "getattr"})
+_LEAVING = (ast.Return, ast.Raise, ast.Continue, ast.Break)
+_LEAVING_CALLS = frozenset({"skip", "skipTest", "exit"})  # pytest.skip, unittest's self.skipTest, sys.exit
+#: method -> (the argument that is new and its position, or None for the method itself; the Python that has it; vermin's name for it), for a receiver
+#: vermin cannot type (a variable, a parameter, an attribute).
+_METHODS: "dict[str, tuple[Optional[tuple[str, int]], str, str]]" = {
+    "write_text": (("newline", 3), "3.10", "'pathlib.Path.write_text(newline)'"),
+    "read_text": (("newline", 2), "3.13", "'pathlib.Path.read_text(newline)'"),
+    "removeprefix": (None, "3.9", "'str.removeprefix' member"),
+    "removesuffix": (None, "3.9", "'str.removesuffix' member"),
+    "is_relative_to": (None, "3.9", "'pathlib.PurePath.is_relative_to' member"),
+    "with_stem": (None, "3.9", "'pathlib.PurePath.with_stem' member"),
+    "hardlink_to": (None, "3.10", "'pathlib.Path.hardlink_to' member"),
+}
 # Features vermin names by method alone, which an older type has under the same name: ``x.is_integer()`` is read as
 # ``int.is_integer`` (3.12) though ``float.is_integer`` is in every Python 3 (glossum ``parse_answer.py:107``).
 _AMBIGUOUS_FEATURES = frozenset({"'int.is_integer' member"})
@@ -77,11 +94,9 @@ def target_from_pyproject(pyproject: PathLike) -> str:
     return f"{m.group(1)}.{m.group(2)}"
 
 
-def _is_version_test(test: ast.AST) -> bool:
+def _is_version_test(test: ast.AST, aliases: ImportAliases) -> bool:
     for node in shared_walk(test):
-        if isinstance(node, ast.Attribute) and node.attr in ("version_info", "TYPE_CHECKING"):
-            return True
-        if isinstance(node, ast.Name) and node.id == "TYPE_CHECKING":
+        if isinstance(node, (ast.Name, ast.Attribute)) and aliases.called(node) in ("version_info", "TYPE_CHECKING"):
             return True
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _GUARD_CALLS:
             return True
@@ -100,14 +115,63 @@ def _handler_names(handler: ast.ExceptHandler) -> set[str]:
     return {t.attr if isinstance(t, ast.Attribute) else t.id if isinstance(t, ast.Name) else "" for t in types}
 
 
+def _leaves(block: "list[ast.stmt]", aliases: ImportAliases) -> bool:
+    """The last statement of *block* never lets the statement after the ``if`` run."""
+    last = block[-1] if block else None
+    if isinstance(last, ast.Expr) and isinstance(last.value, ast.Call):
+        return aliases.called(last.value) in _LEAVING_CALLS
+    return isinstance(last, _LEAVING)
+
+
+def _known_when_false(test: ast.AST, aliases: ImportAliases) -> "set[str]":
+    """What the code behind an exit on *test* can rely on: everything (``"*"``) once ``sys.version_info < (3, 10)`` was false, the attribute itself once
+    ``not hasattr(sys, "name")`` was. Nothing for the opposite tests: behind ``if sys.version_info >= (3, 10): return new()`` stands the code for the
+    OLD Python."""
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.Or):
+        return set().union(*(_known_when_false(value, aliases) for value in test.values))
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not) and isinstance(test.operand, ast.Call) and aliases.called(test.operand) == "hasattr":
+        return {arg.value for arg in test.operand.args[1:2] if isinstance(arg, ast.Constant) and isinstance(arg.value, str)}
+    if isinstance(test, ast.Compare) and len(test.ops) == 1:
+        older = test.left if isinstance(test.ops[0], (ast.Lt, ast.LtE)) else test.comparators[0] if isinstance(test.ops[0], (ast.Gt, ast.GtE)) else None
+        if older is not None and any(isinstance(n, (ast.Name, ast.Attribute)) and aliases.called(n) == "version_info" for n in shared_walk(older)):
+            return {"*"}
+    return set()
+
+
+def _behind_exits(tree: ast.Module, aliases: ImportAliases) -> "Iterator[tuple[ast.AST, list[ast.stmt]]]":
+    """``(test, statements that run only when it is false)``: what follows ``if <test>: return`` in its block, and the body under
+    ``@pytest.mark.skipif(<test>, ...)``."""
+    for holder in shared_walk(tree):
+        for decorator in getattr(holder, "decorator_list", ()):
+            if isinstance(decorator, ast.Call) and decorator.args and aliases.called(decorator) in ("skipif", "skipIf"):
+                yield decorator.args[0], getattr(holder, "body")
+        for field in ("body", "orelse", "finalbody"):
+            value = getattr(holder, field, None)
+            block = value if isinstance(value, list) else []
+            for i, stmt in enumerate(block):
+                if isinstance(stmt, ast.If) and _leaves(stmt.body, aliases):
+                    yield stmt.test, block[i + 1 :]
+
+
+def _after_exit_spans(tree: ast.Module, aliases: ImportAliases) -> Iterator[range]:
+    for test, statements in _behind_exits(tree, aliases):
+        known = _known_when_false(test, aliases)
+        if "*" in known:
+            yield from map(_span, statements)
+        elif known:
+            yield from (_span(node) for stmt in statements for node in nodes_of(stmt, ast.Attribute) if getattr(node, "attr") in known)
+
+
 def _guarded_spans(tree: ast.Module) -> Iterator[range]:
-    for node in nodes_of(tree, ast.If, ast.IfExp, ast.While):
-        if _is_version_test(getattr(node, "test")):
-            yield _span(node)
+    aliases = ImportAliases.from_tree(tree)
+    for branch in nodes_of(tree, ast.If, ast.IfExp, ast.While):
+        if _is_version_test(branch.test, aliases):
+            yield _span(branch)
+    yield from _after_exit_spans(tree, aliases)
     for node in nodes_of(tree, ast.BoolOp):
         if isinstance(node.op, ast.And):
             for i, value in enumerate(node.values[:-1]):
-                if _is_version_test(value):
+                if _is_version_test(value, aliases):
                     for later in node.values[i + 1 :]:
                         yield _span(later)
     yield from _try_spans(tree)
@@ -291,6 +355,23 @@ def _run_vermin(paths: Sequence[str], target: str) -> list[tuple[str, int, str, 
     return parse_vermin_output("\n".join(line for lines in lines_for.values() for line in lines))
 
 
+def _passes(call: ast.Call, argument: "Optional[tuple[str, int]]") -> bool:
+    """*call* passes the new argument, by keyword or by position (always true for a method that is new itself)."""
+    return argument is None or len(call.args) > argument[1] or any(kw.arg == argument[0] for kw in call.keywords)
+
+
+def _method_hits(parsed: ParsedFile, target: str) -> Iterator[tuple[str, int, str, str]]:
+    """The calls of ``_METHODS`` newer than *target*, whatever they are called on (pandas' ``series.str.removeprefix`` is not the one of ``str``)."""
+    floor = tuple(map(int, target.split(".")))
+    for call in nodes_of(parsed.tree, ast.Call):
+        func = call.func
+        if not isinstance(func, ast.Attribute) or func.attr not in _METHODS or getattr(func.value, "attr", "") == "str":
+            continue
+        argument, minimum, feature = _METHODS[func.attr]
+        if tuple(map(int, minimum.split("."))) > floor and _passes(call, argument):
+            yield str(resolve_cached(parsed.path)), call.lineno, minimum, feature
+
+
 def _findings(files: Iterable[ParsedFile], hits: Iterable[tuple[str, int, str, str]], target: str) -> list[Finding]:
     by_path = {str(resolve_cached(f.path)): f for f in files}
     guards: dict[str, set[int]] = {}
@@ -327,6 +408,8 @@ def find_api_floor(
         return [Finding("<environment>", 1, RULE_UNAVAILABLE, message)]
     files = list(scan)
     hits = _run_vermin([str(resolve_cached(f.path)) for f in files], floor)
+    seen = set(hits)
+    hits += [hit for parsed in files for hit in _method_hits(parsed, floor) if hit not in seen]
     return sorted(_findings(files, hits, floor), key=lambda f: (f.path, f.line, f.message))
 
 
