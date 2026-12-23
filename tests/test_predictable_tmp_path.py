@@ -161,3 +161,35 @@ def test_a_tmp_path_handed_to_a_mock_is_not_reported(tmp_path):
     )
     root = _corpus(tmp_path, {"test_mod.py": src.encode()})
     assert find_predictable_tmp_path(root, use_git=False) == []
+
+
+SPELLINGS = {
+    "gettempdir under another name": "from tempfile import gettempdir as g\nimport os\nLOCK = os.path.join(g(), 'x.lock')\n",
+    "tempdir of a renamed module": "import tempfile as tf\nimport os\nLOCK = os.path.join(tf.tempdir, 'x.lock')\n",
+    "a percent format": "from tempfile import gettempdir\nLOCK = '%s/x.lock' % gettempdir()\n",
+    "a named percent format": "from tempfile import gettempdir\nLOCK = '%(d)s/x.lock' % {'d': gettempdir()}\n",
+    "an annotated name": "import os, tempfile\nbase: str = tempfile.gettempdir()\nLOCK = os.path.join(base, 'x.lock')\n",
+    "an unpacked name": "import os, tempfile\nbase, name = tempfile.gettempdir(), 'x.lock'\nLOCK = os.path.join(base, name)\n",
+    "a literal in escapes": "LOCK = '\\x2ftmp/app.lock'\n",
+    "a literal in two pieces": "LOCK = '/' 'tmp/app.lock'\n",
+    "a literal in two pieces over two lines": "LOCK = ('/t'  # the directory\n        'mp/app.lock')\n",
+    "a full-width letter": "import os, tempfile\nLOCK = os.path.join(tempfile.gettemp\uff44ir(), 'x.lock')\n",
+}
+
+
+@pytest.mark.parametrize("body", SPELLINGS.values(), ids=SPELLINGS)
+def test_the_shared_directory_is_seen_in_every_spelling(tmp_path, body):
+    found = find_predictable_tmp_path(_corpus(tmp_path, {"mod.py": body.encode("utf-8")}), use_git=False)
+    assert [(f.path, f.rule) for f in found] == [("mod.py", "predictable-tmp-path")]
+
+
+@pytest.mark.parametrize("message", ["'using %s' % gettempdir()", "'%s is full' % gettempdir()", "'%d files' % len(gettempdir())"])
+def test_a_message_that_names_the_directory_is_no_path(tmp_path, message):
+    body = f"from tempfile import gettempdir\nprint({message})\n"
+    assert find_predictable_tmp_path(_corpus(tmp_path, {"mod.py": body.encode()}), use_git=False) == []
+
+
+@pytest.mark.parametrize("note", ["    # mkdtemp would be better\n", '    """Not a mkdtemp directory."""\n'], ids=["comment", "docstring"])
+def test_a_note_about_mkdtemp_is_no_mkdtemp(tmp_path, note):
+    body = f"import os, tempfile\n\n\ndef lock(name):\n{note}    return os.path.join(tempfile.gettempdir(), name)\n"
+    assert [f.line for f in find_predictable_tmp_path(_corpus(tmp_path, {"mod.py": body.encode()}), use_git=False)] == [6]
