@@ -35,6 +35,7 @@ from ._core import Baseline, Finding, scan_python
 from ._core import walk as shared_walk
 from ._core.source import source_segment
 from ._core.call_names import call_name_or_none as _call_name
+from ._core.markers import has_marker
 
 __all__ = ["RULE", "SUPPRESSION", "assert_oof_buffer_zero_init", "find_oof_buffer_zero_init"]
 
@@ -125,7 +126,7 @@ def _findings_in(tree: ast.Module, rel: str, source: str, lines: list[str]) -> l
                 if covered and not ctor.startswith("empty"):
                     continue
                 seen.add(line)
-                if 1 <= line <= len(lines) and SUPPRESSION in lines[line - 1]:
+                if has_marker(lines, SUPPRESSION, line):
                     continue
                 out.append(
                     Finding(
@@ -155,7 +156,7 @@ def find_oof_buffer_zero_init(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: list[Finding] = []
     for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source, parsed.source.splitlines()))
+        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source, parsed.lines))
     return sorted(out, key=lambda f: (f.path, f.line))
 
 

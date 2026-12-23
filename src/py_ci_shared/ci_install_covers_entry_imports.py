@@ -50,7 +50,7 @@ from typing import Any, Optional, Union
 from ._ci_install_parts import Provided, Repo, add_project, add_target, dependency_group, norm
 from ._core.corpus import iter_files_pruned
 from ._core import Baseline, EmptyScanError, Finding, SourceError, UnparsedFilesError, parse_source
-from ._core.source import resolve_cached
+from ._core.source import resolve_cached, text_lines
 from ._import_graph import (
     MORE_ALIASES,
     Declared,
@@ -347,7 +347,7 @@ class _Run:
         if key not in self.sources:
             try:
                 source, tree = parse_source(key)
-                self.sources[key] = module_level_imports(tree, source.splitlines())
+                self.sources[key] = module_level_imports(tree, text_lines(source))
             except SourceError as exc:
                 self.repo.problems.append(Finding(self.repo.rel(key), (exc.line if exc.line is not None else 1), RULE_UNPARSED, f"{exc.kind}: {exc.message}"))
                 self.sources[key] = []

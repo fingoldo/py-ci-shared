@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, scan_python
+from ._core.markers import marker_reason
 from .cuda_kernel_integer_width import _units
 
 __all__ = ["MARKER", "RULE_INDIRECT", "RULE_STRIDED", "assert_cuda_coalesced_reads", "find_cuda_coalesced_reads", "uncoalesced_kernels"]
@@ -50,7 +51,7 @@ _FOR_RE = re.compile(rf"for\s*\(\s*{_TYPES}*(\w+)\s*=\s*([^;]*);\s*\w+\s*<\s*([^
 _COMMENT_RE = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
 _CAST = r"(?:\(\s*[A-Za-z_][\w ]*\)\s*)?"
 _GROUP_INDEX_RE = re.compile(r"threadIdx\.x\s*(?:/\s*(?!1\b)[A-Za-z_]\w*|/\s*\d+|>>\s*\d+)")
-_MARKER_RE = re.compile(rf"{re.escape(MARKER)}[ \t]*\S[^\n]{{11,}}")
+_MIN_REASON = 12  # characters: `ok` or `kept` says nothing about the measurement that a kept version rests on
 _MARKER_WINDOW = 400
 
 
@@ -234,13 +235,13 @@ def _has_marker(text: str, at: int, starts: "list[int]") -> bool:
     """Whether the kernel whose ``__global__`` is at *at* carries a ``coalescing-ok:`` reason: in its own body (up to its closing brace at the start of a line), or in the comments above it that follow the
     closing brace of the previous kernel (at most ``_MARKER_WINDOW`` characters back). A reason written for another kernel does not count."""
     previous = max((s for s in starts if s < at), default=None)
-    above_from = max(0, at - _MARKER_WINDOW)
+    above_from = text.rfind("\n", 0, max(0, at - _MARKER_WINDOW)) + 1  # whole lines, or a comment would lose the `//` that opens it
     if previous is not None:
         close = text.rfind("\n}", previous, at)
         above_from = max(above_from, close + 2 if close >= 0 else previous)
     end = text.find("\n}", at)
-    own = text[at : (end + 2 if end >= 0 else len(text))]
-    return bool(_MARKER_RE.search(text[above_from:at]) or _MARKER_RE.search(own))
+    lines = text[above_from : (end + 2 if end >= 0 else len(text))].split("\n")
+    return len(marker_reason(lines, MARKER, 1, len(lines), comment="//") or "") >= _MIN_REASON
 
 
 def _scan_kernels(text: str) -> "list[tuple[str, str, int]]":

@@ -6,7 +6,7 @@ import ast
 from pathlib import Path
 from typing import Optional
 
-from ._base import walk_tree, _DEFAULT_EXCLUDE_DIRS, Finding, _iter_py_files, _line_text, _safe_parse
+from ._base import walk_tree, _DEFAULT_EXCLUDE_DIRS, Finding, _iter_py_files, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["scan_override_signature_drift"]
 
@@ -199,7 +199,7 @@ def scan_override_signature_drift(
             continue
         rel, base_node = entry
         base_method = _methods(base_node)[method_name]
-        src_lines = (root / rel).read_text(encoding="utf-8", errors="replace").splitlines()
+        src_lines = _read_src_lines(root / rel)
         for param, subclasses in sorted(params.items()):
             if len(subclasses) < _MIN_SIBLINGS:
                 continue

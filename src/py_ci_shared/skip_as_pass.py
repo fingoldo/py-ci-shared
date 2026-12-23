@@ -40,7 +40,7 @@ import re
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core.source import indent_width
+from ._core.source import indent_width, text_lines
 from ._shell_blocks import TOP_LEVEL, Statement, parse_shell, workflow_run_scripts
 from ._text_ratchet import DEFAULT_BASELINE_DIR, enforce_findings, normalize_line, record_finding, require_text_floor, text_scan
 
@@ -145,7 +145,7 @@ def _skip_lines(rel: str, text: str, found: dict[str, str]) -> None:
         for script in workflow_run_scripts(text):
             _scan_script(rel, script.lines, script.first_line, script.shell.startswith("python"), found)
         return
-    _scan_script(rel, text.splitlines(), 0, rel.endswith(".py"), found)
+    _scan_script(rel, text_lines(text), 0, rel.endswith(".py"), found)
 
 
 def find_skip_as_pass(root: Union[str, Path], *, min_files: int = 1) -> dict[str, str]:

@@ -8,10 +8,7 @@ must exist, is a multiset, and is rewritten only on an explicit refresh.
 from __future__ import annotations
 
 import ast
-import functools
-import io
 import os
-import tokenize
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,7 +16,6 @@ from typing import Any, Optional, Union
 
 from ._core.paths import display_root
 from ._core import (
-    parse_text,
     DEFAULT_EXCLUDE,
     Baseline,
     Finding,
@@ -42,7 +38,7 @@ from ._core.shared_helpers import is_test_path
 
 PathLike = Union[str, "os.PathLike[str]"]
 
-__all__ = ["TextFile", "TextCorpus", "collect_findings", "scan_tree", "read_text_corpus", "report", "enclosing_functions", "line_has_marker", "skip_set"]
+__all__ = ["TextFile", "TextCorpus", "collect_findings", "scan_tree", "read_text_corpus", "report", "enclosing_functions", "skip_set"]
 
 #: Directory names that hold tests. Gates whose literals are legitimately the SUBJECT of a test skip these by default.
 TEST_DIR_NAMES: frozenset[str] = frozenset({"tests", "test", "testing"})
@@ -119,55 +115,6 @@ def read_text_corpus(root: PathLike, *, patterns: Sequence[str], skip: Iterable[
         except SourceError as exc:
             corpus.unreadable.append(SourceProblem(exc.path, rel, (exc.line if exc.line is not None else 1), exc.kind, exc.message))
     return corpus
-
-
-def line_has_marker(source_lines: Sequence[str], line: int, marker: str) -> bool:
-    """True when the 1-based *line* of the source carries ``# <marker>`` (an explicit, reviewable opt-out)."""
-    if not marker or not 0 < line <= len(source_lines):
-        return False
-    text = source_lines[line - 1]
-    if marker not in text:  # the comment is part of the line, so a line without the marker has no marker comment: skips the character scan of nearly every line
-        return False
-    comment = _comment_of(text)
-    return comment is not None and marker in comment and line not in _string_interior_lines(chr(10).join(source_lines))
-
-
-@functools.lru_cache(maxsize=16)
-def _string_interior_lines(text: str) -> frozenset[int]:
-    """1-based lines that lie inside a multi-line string literal (its first line up to, not including, its last): a ``# x-ok:`` there is string
-    text, not a comment. Empty when *text* is not Python (a YAML or shell file) or cannot be tokenized."""
-    try:
-        parse_text(text)
-        tokens = list(tokenize.generate_tokens(io.StringIO(text).readline))
-    except (SyntaxError, ValueError, tokenize.TokenError):  # best-effort: text that is not Python has no string literals, so the plain line rule applies
-        return frozenset()
-    inside: set[int] = set()
-    for tok in tokens:
-        if tok.type == tokenize.STRING and tok.end[0] > tok.start[0]:
-            inside.update(range(tok.start[0], tok.end[0]))
-    return frozenset(inside)
-
-
-def _comment_of(text: str) -> Optional[str]:
-    """The trailing ``#`` comment of one line, ignoring a ``#`` inside a quoted string (``x = "# lf-ok"``). When a quote is left
-    open on the line (a multi-line string, or an apostrophe in YAML prose) the first ``#`` is taken, as before."""
-    quote = ""
-    i = 0
-    while i < len(text):
-        ch = text[i]
-        if quote:
-            if ch == "\\":
-                i += 1
-            elif ch == quote:
-                quote = ""
-        elif ch in "\"'":
-            quote = ch
-        elif ch == "#":
-            return text[i:]
-        i += 1
-    if quote:
-        return text[text.index("#") :] if "#" in text else None
-    return None
 
 
 @tree_cached

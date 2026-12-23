@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Callable, Optional, Union
 
 from ._core import Baseline, Finding, child_nodes, scan_python, walk
+from ._core.markers import has_marker
 
 __all__ = [
     "MARKER",
@@ -238,7 +239,7 @@ class _Walker:
 
     def _report(self, node: ast.Name, rule: str) -> None:
         key = (node.lineno, node.id)
-        if key in self._seen or self._marked(node.lineno):
+        if key in self._seen or has_marker(self.lines, MARKER, node.lineno):
             return
         self._seen.add(key)
         self.findings.append(
@@ -249,12 +250,6 @@ class _Walker:
                 f"`{node.id}` is bound on only some paths to this read and raises UnboundLocalError on the others: bind it before the branch, or mark `# unbound-ok: <reason>`",
             )
         )
-
-    def _marked(self, number: int) -> bool:
-        if not 0 < number <= len(self.lines):
-            return False
-        line = self.lines[number - 1]
-        return "#" in line and MARKER in line[line.index("#") :]
 
     def block(self, stmts: "list[ast.stmt]", state: _State) -> _State:
         for stmt in stmts:
@@ -506,7 +501,7 @@ def find_possibly_unbound_local(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: "list[Finding]" = []
     for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source.splitlines()))
+        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.lines))
     return sorted(out, key=lambda f: (f.path, f.line, f.rule))
 
 

@@ -41,6 +41,7 @@ from typing import Optional, Union
 
 from ._core import Baseline, Finding, ParsedFile, iter_scopes, scan_python, walk
 from ._core.call_names import call_name_or_none, func_name_or_none
+from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import is_test_path
 
 __all__ = [
@@ -92,21 +93,6 @@ def _twin_names(njit_name: str) -> "set[str]":
         if stem.endswith(f"_{word}"):
             out.add(stem[: -len(word) - 1])
     return out
-
-
-def _marked(lines: "list[str]", numbers: "list[int]", marker: str) -> bool:
-    for number in numbers:
-        if 0 < number <= len(lines):
-            line = lines[number - 1]
-            if "#" in line and marker in line[line.index("#") :]:
-                return True
-    return False
-
-
-def _marker_lines(fn: _Func) -> "list[int]":
-    """The def line, each decorator line, and the line above the first of them."""
-    first = min([fn.lineno] + [d.lineno for d in fn.decorator_list])
-    return [first - 1, fn.lineno] + [d.lineno for d in fn.decorator_list]
 
 
 def _module_defs(body: "list[ast.stmt]") -> "list[_Func]":
@@ -215,7 +201,8 @@ def _flag_obligations(parsed: ParsedFile, kernels: "set[str]", lines: "list[str]
         flags = {name for test in tests for name in _names_in(test) if _FLAG.match(name)}
         called = {c for c in (call_name_or_none(n) for n in scope.nodes if isinstance(n, ast.Call)) if c in kernels}
         flag_lines = [t.lineno for t in tests if any(_FLAG.match(n) for n in _names_in(t))]
-        if flags and called and not _marked(lines, [fn.lineno, *flag_lines], WAIVER):
+        waived = has_marker(lines, WAIVER, *own_lines(fn)) or any(has_marker(lines, WAIVER, line) for line in flag_lines)
+        if flags and called and not waived:
             msg = f"`{fn.name}` branches on {', '.join(sorted(flags))} and calls the njit kernel {', '.join(sorted(called))}: the other arm is a second implementation, and no test compares the two"
             out.append(_Obligation(parsed.rel, fn.lineno, RULE_FLAG, msg, fn.name, frozenset(called), "", frozenset(flags)))
     return out
@@ -226,7 +213,7 @@ def _name_obligations(parsed: ParsedFile, lines: "list[str]") -> "list[_Obligati
     plain = {_norm(d.name): d for d in defs if not _is_njit(d)}
     out: "list[_Obligation]" = []
     for fn in (d for d in defs if _is_njit(d)):
-        if _marked(lines, _marker_lines(fn), WAIVER):
+        if has_marker(lines, WAIVER, *own_lines(fn)):
             continue
         for twin_norm in sorted(_twin_names(fn.name) & set(plain)):
             twin = plain[twin_norm]
@@ -244,7 +231,7 @@ def _redefined_obligations(parsed: ParsedFile, lines: "list[str]") -> "list[_Obl
     out: "list[_Obligation]" = []
     for name, group in sorted(by_name.items()):
         jitted = [f for f in group if _is_njit(f)]
-        if not jitted or len(jitted) == len(group) or _marked(lines, _marker_lines(jitted[0]), WAIVER):
+        if not jitted or len(jitted) == len(group) or has_marker(lines, WAIVER, *own_lines(jitted[0])):
             continue
         msg = f"`{name}` is defined both with @njit and as plain Python in one module, and no test compares the two"
         out.append(_Obligation(parsed.rel, jitted[0].lineno, RULE_REDEFINED, msg, name))
@@ -254,7 +241,7 @@ def _redefined_obligations(parsed: ParsedFile, lines: "list[str]") -> "list[_Obl
 def _marker_obligations(parsed: ParsedFile, lines: "list[str]") -> "list[_Obligation]":
     out: "list[_Obligation]" = []
     for fn in _module_defs(parsed.tree.body):
-        if _is_njit(fn) and _marked(lines, _marker_lines(fn), MARKER) and not _marked(lines, _marker_lines(fn), WAIVER):
+        if _is_njit(fn) and has_marker(lines, MARKER, *own_lines(fn), bare=True) and not has_marker(lines, WAIVER, *own_lines(fn)):
             msg = f"njit `{fn.name}` is declared to have a pure-Python twin (`# {MARKER}`), and no test compares it through py_func or assert_njit_twin_parity"
             out.append(_Obligation(parsed.rel, fn.lineno, RULE_MARKER, msg, fn.name))
     return out
@@ -275,7 +262,7 @@ def _obligations(files: "list[ParsedFile]") -> "list[_Obligation]":
     kernels = _kernel_names(files)
     out: "list[_Obligation]" = []
     for parsed in files:
-        lines = parsed.source.splitlines()
+        lines = parsed.lines
         out += _flag_obligations(parsed, kernels, lines) + _name_obligations(parsed, lines)
         out += _redefined_obligations(parsed, lines) + _marker_obligations(parsed, lines)
     return out

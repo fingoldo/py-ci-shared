@@ -6,7 +6,7 @@ import ast
 import re
 from pathlib import Path
 
-from ._base import walk_tree, _DEFAULT_EXCLUDE_DIRS, Finding, _iter_py_files, _line_text, _safe_parse, walk_nodes
+from ._base import walk_tree, _DEFAULT_EXCLUDE_DIRS, Finding, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_docstring_names_a_caller_that_does_not_call"]
 
@@ -67,7 +67,7 @@ def _parse_tree_files(root: Path, exclude_dirs: frozenset[str]) -> list[tuple[st
     for py in _iter_py_files(root, exclude_dirs):
         tree = _safe_parse(py)
         if tree is not None:
-            parsed.append((py.relative_to(root).as_posix(), tree, py.read_text(encoding="utf-8", errors="replace").splitlines()))
+            parsed.append((py.relative_to(root).as_posix(), tree, _read_src_lines(py)))
     return parsed
 
 

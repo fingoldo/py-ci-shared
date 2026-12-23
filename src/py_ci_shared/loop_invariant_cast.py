@@ -58,6 +58,7 @@ from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, child_nodes, scan_python
 from ._core import nodes_of, walk as shared_walk
+from ._core.markers import has_marker, own_lines
 
 __all__ = ["DEFAULT_HEAVY_FUNCS", "HEAVY_RULE", "RULE", "assert_loop_invariant_cast", "find_loop_invariant_cast"]
 
@@ -159,12 +160,6 @@ def _enclosing_loop(node: ast.AST, parents: dict[int, ast.AST], func_id: int) ->
     return None
 
 
-def _suppressed(lines: list[str], line: int) -> bool:
-    if 1 <= line <= len(lines):
-        return SUPPRESSION in lines[line - 1]
-    return False
-
-
 # Calls known to mutate their argument in place rather than return a new object. Narrow and evidence-driven
 # (``.attr`` spelling only, matched regardless of receiver): widen only on a confirmed false positive, the same
 # way this set grew from zero after this rule's own second real-corpus run (``rng.shuffle(rep_shuffled)`` /
@@ -235,7 +230,7 @@ def _function_findings(func: Union[ast.FunctionDef, ast.AsyncFunctionDef], rel: 
             continue
         if _mutated_in_loop(node.targets[0].id, loop):
             continue
-        if _suppressed(lines, node.lineno):
+        if has_marker(lines, SUPPRESSION, *own_lines(node)):
             continue
         shown = unparse_stable(call)
         shown = shown if len(shown) <= 100 else shown[:97] + "..."
@@ -346,11 +341,6 @@ def _loop_holding(call: ast.Call, parents: dict[int, ast.AST]) -> Optional[tuple
     return None
 
 
-def _heavy_marked(lines: list[str], call: ast.Call) -> bool:
-    end = getattr(call, "end_lineno", None) or call.lineno
-    return any(HEAVY_SUPPRESSION in lines[n - 1] for n in range(call.lineno, end + 1) if 1 <= n <= len(lines))
-
-
 def _heavy_function_findings(
     func: Union[ast.FunctionDef, ast.AsyncFunctionDef], rel: str, aliases: ImportAliases, lines: list[str], funcs: Collection[str]
 ) -> list[Finding]:
@@ -368,7 +358,7 @@ def _heavy_function_findings(
         variant = variant_cache.setdefault(id(loop), _variant_names(loop))
         if not all(_invariant_operand(a, variant) for a in operands) or not all(_invariant_operand(t, variant) for t in tests):
             continue
-        if _heavy_marked(lines, call):
+        if has_marker(lines, HEAVY_SUPPRESSION, *own_lines(call), bare=True):
             continue
         shown = unparse_stable(call)
         shown = shown if len(shown) <= 100 else shown[:97] + "..."
@@ -418,7 +408,7 @@ def find_loop_invariant_cast(
     for parsed in scan:
         if any(fragment in parsed.rel for fragment in skipped):
             continue
-        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.source.splitlines(), heavy, heavy_funcs))
+        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.lines, heavy, heavy_funcs))
     return sorted(out, key=lambda f: (f.path, f.line))
 
 

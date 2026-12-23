@@ -47,6 +47,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, child_nodes, scan_python
+from ._core.markers import has_marker, own_lines
 
 __all__ = ["RULE", "assert_constant_fallback_cache_key", "find_constant_fallback_cache_key"]
 
@@ -85,10 +86,6 @@ def _module_constants(tree: ast.Module) -> dict[str, ast.AST]:
 def _decorator_text(node: ast.expr) -> str:
     target = node.func if isinstance(node, ast.Call) else node
     return target.attr if isinstance(target, ast.Attribute) else target.id if isinstance(target, ast.Name) else ""
-
-
-def _suppressed(lines: list[str], ranges: list[tuple[int, int]]) -> bool:
-    return any(SUPPRESSION in lines[i] for lo, hi in ranges for i in range(max(lo - 1, 0), min(hi, len(lines))))
 
 
 def _own(scope: ast.AST) -> list[ast.AST]:
@@ -143,12 +140,7 @@ def _handler_findings(
         shown = _fallback_text(inner, constants, returned)
         if not shown or (shown == "None" and none_documented) or shown in ("True", "False"):  # a key is never a bool: a predicate, not a builder
             continue
-        ranges = [
-            (inner.lineno, inner.end_lineno or inner.lineno),
-            (handler.lineno, handler.lineno),
-            (func.lineno, max(func.body[0].lineno - 1, func.lineno)),
-        ]
-        if not _suppressed(lines, ranges):
+        if not any(has_marker(lines, SUPPRESSION, *own_lines(node)) for node in (inner, handler, func)):
             out.append(Finding(rel, inner.lineno, RULE, f"{qualname}: except handler returns the constant {shown}, so every failing input shares one key"))
     return out
 
@@ -213,7 +205,7 @@ def find_constant_fallback_cache_key(
             continue
         if "except" not in parsed.source or not (_NAME.search(parsed.source) or _DECORATOR.search(parsed.source)):
             continue  # a finding is an except handler in a function whose NAME (or decorator) matches these unanchored patterns, so the text matches them too
-        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.source.splitlines()))
+        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.lines))
     return sorted(out, key=lambda f: (f.path, f.line))
 
 

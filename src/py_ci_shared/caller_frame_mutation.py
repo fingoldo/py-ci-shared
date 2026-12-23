@@ -44,6 +44,7 @@ from typing import Optional, Union
 
 from ._core import Baseline, Finding, scan_python
 from ._core import walk as shared_walk
+from ._core.markers import has_marker
 
 __all__ = [
     "DEFAULT_DOCSTRING_PHRASES",
@@ -166,7 +167,7 @@ def _findings_in(
                 if param not in mine or (line, param) in seen:
                     continue
                 seen.add((line, param))
-                if 1 <= line <= len(lines) and SUPPRESSION in lines[line - 1]:
+                if has_marker(lines, SUPPRESSION, line):
                     continue
                 out.append(
                     Finding(
@@ -203,7 +204,7 @@ def find_caller_frame_mutation(
     for parsed in scan:
         if any(fragment in parsed.rel for fragment in skipped):
             continue
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source.splitlines(), frame_params, allowed or {}, exempt_name_parts, docstring_phrases))
+        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.lines, frame_params, allowed or {}, exempt_name_parts, docstring_phrases))
     return sorted(out, key=lambda f: (f.path, f.line))
 
 

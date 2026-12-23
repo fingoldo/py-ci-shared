@@ -18,7 +18,7 @@ through ``import ... as`` and a simple ``connect = psycopg2.connect`` alias):
 
 Not reported: ``type(e)``, ``isinstance(e, ...)``, ``getattr(e, "pgcode")``, the exception passed through a call whose
 name says it scrubs (*sanitizers*: ``redact_secrets(str(e))``), a bare ``raise`` and ``raise X from e``.
-A handler can be accepted with ``# dsn-echo-ok: <reason>`` on the ``except`` line or the line above.
+``# dsn-echo-ok: <reason>`` on the ``except`` line, or alone above it, accepts the whole handler; on the statement that echoes, that echo.
 
 Relation to its neighbours: ``swallowed_exceptions`` reports a handler that says nothing and ``fail_open_handlers`` one
 whose fallback disables a gate; this gate reports a handler that says too much. Fixing a swallow by adding ``print(e)``
@@ -41,6 +41,8 @@ from typing import Any, Callable, Optional, Union
 
 from ._core import Finding, ImportAliases, ParsedFile, ScanResult, child_nodes
 from ._core import walk as shared_walk
+from ._core.markers import has_marker, own_lines
+from ._core.node_index import parent_map
 from ._gate_report import enclosing_functions, report, scan_tree, skip_set
 
 __all__ = ["DEFAULT_CALLEES", "DEFAULT_SANITIZERS", "DEFAULT_SINKS", "RULE", "REFRESH_FLAG", "find_connect_error_echo", "assert_no_connect_error_echo"]
@@ -237,30 +239,31 @@ def _echoes(handler: ast.ExceptHandler, sinks: frozenset[str], sanitizers: tuple
             yield node, what
 
 
-def _marked(lines: list[str], handler: ast.ExceptHandler) -> bool:
-    for line in (handler.lineno, handler.lineno - 1):
-        if 0 < line <= len(lines) and "#" in lines[line - 1] and MARKER in lines[line - 1].split("#", 1)[1]:
-            return True
-    return False
+def _statement_of(node: ast.AST, parents: "dict[int, Optional[ast.AST]]") -> ast.AST:
+    """The statement *node* stands in."""
+    while not isinstance(node, ast.stmt):
+        node = parents[id(node)] or node
+    return node
 
 
 def _file_findings(parsed: ParsedFile, callees: frozenset[str], sinks: frozenset[str], sanitizers: tuple[str, ...]) -> list[Finding]:
     tree = parsed.tree
+    parents = parent_map(tree)
     resolver = _Callees(tree, callees)
     functions = enclosing_functions(tree)
-    lines = parsed.source.splitlines()
+    lines = parsed.lines
     out: list[Finding] = []
     for node in shared_walk(tree):
         if not isinstance(node, _TRY_TYPES) or not resolver.in_body(node.body):  # type: ignore[attr-defined]
             continue
         for handler in node.handlers:  # type: ignore[attr-defined]
-            if _marked(lines, handler):
+            if has_marker(lines, MARKER, *own_lines(handler)):
                 continue
             where = functions.get(id(node), "<module>")
             seen: set[int] = set()  # print(f"{e}") is one echo, not an f-string plus a print
             for sink, what in sorted(_echoes(handler, sinks, sanitizers), key=lambda pair: getattr(pair[0], "lineno", 0)):
                 line = getattr(sink, "lineno", handler.lineno)
-                if line in seen:
+                if line in seen or has_marker(lines, MARKER, *own_lines(_statement_of(sink, parents))):
                     continue
                 seen.add(line)
                 out.append(Finding(parsed.rel, line, RULE, f"{where}: {what} after a connect/DSN call; print type(e).__name__ and the SQLSTATE only"))
@@ -327,7 +330,7 @@ def assert_no_connect_error_echo(
         findings,
         gate="connect-error-echo",
         flag=REFRESH_FLAG,
-        guidance="libpq echoes the connection string in its error text; report type(e).__name__ and getattr(e, 'pgcode', None) only",
+        guidance="libpq echoes the connection string in its error text; report type(e).__name__ and getattr(e, 'pgcode', None) only; accept a handler or one echo with `# dsn-echo-ok: <reason>`",
         parsed_count=scan.parsed_count,
         problems=scan.unparsed,
         min_files=min_files,

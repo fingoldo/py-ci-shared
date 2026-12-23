@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Baseline, Finding, nodes_of, scan_python, walk
+from ._core.markers import has_marker, own_lines
 
 __all__ = [
     "MARKER",
@@ -110,13 +111,6 @@ def _checks_nan_before(fn: ast.AST, name: str, line: int) -> bool:
     return False
 
 
-def _marked(lines: "list[str]", number: int) -> bool:
-    if not 0 < number <= len(lines):
-        return False
-    line = lines[number - 1]
-    return "#" in line and MARKER in line[line.index("#") :]
-
-
 def _function_findings(fn: "ast.FunctionDef | ast.AsyncFunctionDef", rel: str, lines: "list[str]") -> "list[Finding]":
     if not _has_float_evidence(fn):
         return []
@@ -124,7 +118,7 @@ def _function_findings(fn: "ast.FunctionDef | ast.AsyncFunctionDef", rel: str, l
     for node in nodes_of(fn, ast.If):
         names = _compared_names(node.test)
         rule = _reject_rule(node.body) if not node.orelse else None
-        if names is None or rule is None or _marked(lines, node.lineno) or _checks_nan_before(fn, names[0], node.lineno):
+        if names is None or rule is None or has_marker(lines, MARKER, *own_lines(node)) or _checks_nan_before(fn, names[0], node.lineno):
             continue
         out.append(
             Finding(
@@ -154,7 +148,7 @@ def find_nan_admitted_by_reject_guard(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: "list[Finding]" = []
     for parsed in scan:
-        lines = parsed.source.splitlines()
+        lines = parsed.lines
         for fn in nodes_of(parsed.tree, ast.FunctionDef, ast.AsyncFunctionDef):
             out.extend(_function_findings(fn, parsed.rel, lines))
     return sorted(set(out), key=lambda f: (f.path, f.line, f.rule))

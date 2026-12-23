@@ -40,7 +40,8 @@ from typing import Any, Optional, Union
 
 from ._core import Finding, ImportAliases, ParsedFile, ScanResult, child_nodes
 from ._core.node_index import walk as _fast_walk
-from ._gate_report import enclosing_functions, line_has_marker, report, scan_tree, skip_set
+from ._core.markers import has_marker, own_lines
+from ._gate_report import enclosing_functions, report, scan_tree, skip_set
 
 __all__ = [
     "RULE_MINMAX",
@@ -195,7 +196,7 @@ def _file_findings(parsed: ParsedFile) -> list[Finding]:
     aliases = ImportAliases.from_tree(parsed.tree)
     if not _imports_polars(aliases):
         return []
-    lines = parsed.source.splitlines()
+    lines = parsed.lines
     functions = enclosing_functions(parsed.tree)
     out: list[Finding] = []
     local_by_scope = _single_assignments(parsed.tree)
@@ -207,7 +208,7 @@ def _file_findings(parsed: ParsedFile) -> list[Finding]:
             hits = _call_findings(node, aliases)
         else:
             continue
-        if hits and line_has_marker(lines, node.lineno, MARKER):
+        if hits and has_marker(lines, MARKER, *own_lines(node), bare=True):
             continue
         where = functions.get(id(node), "<module>")
         out += [Finding(parsed.rel, node.lineno, rule, f"{where}: {message}") for rule, message in hits]
@@ -252,7 +253,7 @@ def assert_polars_null_equality(
         findings,
         gate="polars-null-equality",
         flag=REFRESH_FLAG,
-        guidance="null handling differs between ==/min/max and eq_missing; decide which one the check means",
+        guidance="null handling differs between ==/min/max and eq_missing; decide which one the check means; accept one with `# null-eq-ok: <reason>`",
         parsed_count=scan.parsed_count,
         problems=scan.unparsed,
         min_files=min_files,

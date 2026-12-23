@@ -107,6 +107,7 @@ def test_a_missing_or_unreadable_pyproject_cannot_be_judged_around(tmp_path):
         pytest.param("class A:\n    def f(self):\n        from zstandard import ZstdCompressor\n", id="method"),
         pytest.param("import contextlib\nwith contextlib.suppress(ImportError):\n    import zstandard\n", id="suppress"),
         pytest.param("import zstandard  # optional-import-ok: leaf module, only imported by the db backend\n", id="allow-comment"),
+        pytest.param("# optional-import-ok: leaf module\nimport zstandard\n", id="allow-comment-on-the-line-above"),
         pytest.param("from zstandard import (  # optional-import-ok: leaf\n    ZstdCompressor,\n)\n", id="allow-comment-on-multiline"),
         pytest.param("import numpy\nimport yaml\nfrom sklearn.base import BaseEstimator\n", id="core-dependencies-incl-name-mismatch"),
         pytest.param(
@@ -161,7 +162,7 @@ def test_every_documented_guard_is_accepted(tmp_path, source):
             "import pytest  # optional-import-ok: the test dependency itself\npytest.importorskip(name)\nimport zstandard\n",
             id="importorskip-of-a-computed-name",
         ),
-        pytest.param("# optional-import-ok: wrong line\nimport zstandard\n", id="allow-comment-on-the-line-above"),
+        pytest.param("x = 1  # optional-import-ok: about x\nimport zstandard\n", id="allow-comment-of-the-previous-statement"),
     ],
 )
 def test_the_unguarded_shapes_are_reported(tmp_path, source):

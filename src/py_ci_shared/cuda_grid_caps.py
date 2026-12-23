@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Baseline, Finding, nodes_of, scan_python, walk
+from ._core.markers import has_marker, own_lines
 from .cuda_launch_geometry import _bindings, _int_literal, _launch_block
 
 __all__ = ["MARKER", "RULE", "assert_cuda_grid_caps", "find_cuda_grid_caps"]
@@ -90,18 +91,6 @@ def _min_caps(expr: ast.AST, scopes: "list[dict[str, Optional[int]]]") -> "list[
     return out
 
 
-def _marked(lines: "list[str]", first: int, last: int) -> bool:
-    for number in range(max(first, 1), min(last, len(lines)) + 1):
-        line = lines[number - 1]
-        if "#" not in line:
-            continue
-        tail = line[line.index("#") :]
-        position = tail.find(MARKER)
-        if position >= 0 and tail[position + len(MARKER) :].strip():
-            return True
-    return False
-
-
 class _Function:
     """The assignments of one function body: name -> the (value expression, statement) pairs that bind it."""
 
@@ -143,11 +132,6 @@ def _block_and_range_names(call: ast.Call, fn_node: "Optional[ast.AST]") -> "set
     return names
 
 
-def _span(node: ast.AST) -> "tuple[int, int]":
-    first = getattr(node, "lineno", 1)
-    return first, getattr(node, "end_lineno", None) or first
-
-
 def _cap_findings(
     call: ast.Call, fn: "Optional[_Function]", fn_node: "Optional[ast.AST]", module_scope: "dict[str, Optional[int]]", lines: "list[str]", rel: str, referenced: "set[str]"
 ) -> "list[Finding]":
@@ -162,7 +146,7 @@ def _cap_findings(
         for index, (sub, owner) in enumerate(expanded):
             # only the grid expression itself may name its cap through a module constant; behind a local name the literal must be written inline (a chunk size is not a cap)
             for value, cap in _min_caps(sub, [module_scope] if index == 0 else []):
-                if any(_marked(lines, *span) for span in (_span(call), _span(owner), _span(cap))):
+                if any(has_marker(lines, MARKER, *own_lines(n)) for n in (call, owner, cap)):
                     continue
                 message = f"this launch grid is capped by the literal {value} in min(...): derive the cap from the device (multiProcessorCount x resident blocks x waves) or mark `# grid-ok: <reason>`"
                 out.append(Finding(rel, cap.lineno, RULE, message))
@@ -173,7 +157,7 @@ def _constant_findings(module_assigns: "list[ast.Assign]", module_scope: "dict[s
     out: "list[Finding]" = []
     for stmt in module_assigns:
         value = _int_literal(stmt.value)
-        if value is None or not (_MIN_CAP <= value <= _MAX_CAP) or _marked(lines, *_span(stmt)):
+        if value is None or not (_MIN_CAP <= value <= _MAX_CAP) or has_marker(lines, MARKER, *own_lines(stmt)):
             continue
         for target in stmt.targets:
             if isinstance(target, ast.Name) and _CONST_NAME.search(target.id) and target.id in referenced and module_scope.get(target.id) is not None:
@@ -219,7 +203,7 @@ def find_cuda_grid_caps(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: "list[Finding]" = []
     for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source.splitlines()))
+        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.lines))
     return sorted(out, key=lambda f: (f.path, f.line))
 
 

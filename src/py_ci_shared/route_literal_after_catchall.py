@@ -32,7 +32,8 @@ from typing import Optional, Union
 
 from ._core import Finding, walk
 from ._core.gate_contract import check_scan
-from ._gate_report import line_has_marker, scan_tree, skip_set
+from ._core.markers import marker_hint, marker_reason
+from ._gate_report import scan_tree, skip_set
 
 __all__ = ["MARKER", "RULE", "assert_route_literal_after_catchall", "find_route_literal_after_catchall"]
 
@@ -85,13 +86,6 @@ def _shadows(earlier: _Route, later: _Route) -> bool:
     return shadow_position
 
 
-def _marker_reason(lines: list[str], line: int) -> Optional[str]:
-    for k in (line, line - 1):
-        if line_has_marker(lines, k, MARKER):
-            return lines[k - 1].split(MARKER, 1)[1].lstrip(" :\t-").strip()
-    return None
-
-
 def _routes(tree: ast.Module, router_names: frozenset[str]) -> list[_Route]:
     routes: list[_Route] = []
     for node in walk(tree):
@@ -121,7 +115,7 @@ def find_route_literal_after_catchall(
     check_scan(scan, min_files=min_files, allow_unparsed=allow_unparsed)
     out: list[Finding] = []
     for parsed in scan:
-        lines = parsed.source.splitlines()
+        lines = parsed.lines
         routes = _routes(parsed.tree, names)
         for index, later in enumerate(routes):
             # Only the same router object and HTTP method can shadow each other.
@@ -131,16 +125,15 @@ def find_route_literal_after_catchall(
             )
             if shadow is None:
                 continue
-            reason = _marker_reason(lines, later.line)
+            reason = marker_reason(lines, MARKER, later.line)
             if reason:
                 continue
-            suffix = "; the # route-order-ok marker needs a reason after it" if reason == "" else ""
             out.append(
                 Finding(
                     parsed.rel,
                     later.line,
                     RULE,
-                    f"`{later.method.upper()} {later.path}` is registered after `{shadow.path}`, which answers it first; move the literal above the parameter route{suffix}",
+                    f"`{later.method.upper()} {later.path}` is registered after `{shadow.path}`, which answers it first; move the literal above the parameter route{marker_hint(MARKER, reason)}",
                 )
             )
     return sorted(out, key=lambda f: (f.path, f.line))

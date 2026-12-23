@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Baseline, Finding, scan_python, walk
+from ._core.markers import has_marker, own_lines
 
 __all__ = [
     "MARKER",
@@ -101,11 +102,6 @@ def _reaches(start: ast.AST, methods: "Mapping[str, ast.AST]", functions: "Mappi
     return found
 
 
-def _marked(lines: "list[str]", number: int) -> bool:
-    line = lines[number - 1] if 0 < number <= len(lines) else ""
-    return "#" in line and MARKER in line[line.index("#") :]
-
-
 def _class_findings(cls: ast.ClassDef, rel: str, lines: "list[str]", functions: "Mapping[str, ast.AST]", caches: "set[str]") -> "list[Finding]":
     methods = {n.name: n for n in cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
     used: "set[str]" = set()
@@ -115,7 +111,7 @@ def _class_findings(cls: ast.ClassDef, rel: str, lines: "list[str]", functions: 
     out: "list[Finding]" = []
     for name, node in methods.items():
         rule = _verb_rule(name)
-        if rule is None or not used or "self" not in _names(node) or _marked(lines, node.lineno):
+        if rule is None or not used or "self" not in _names(node) or has_marker(lines, MARKER, *own_lines(node)):
             continue
         if not _reaches(node, methods, functions, caches) & used:
             out.append(
@@ -157,7 +153,7 @@ def find_instance_clear_leaves_module_cache(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: "list[Finding]" = []
     for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source.splitlines()))
+        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.lines))
     return sorted(out, key=lambda f: (f.path, f.line, f.rule))
 
 

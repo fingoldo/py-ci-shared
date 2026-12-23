@@ -35,6 +35,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 from ._core import SourceError, exists_exact_case, read_source, relative_posix
+from ._core.source import text_lines
 
 __all__ = ["assert_no_phantom_markdown_links", "find_phantom_markdown_links", "tracked_markdown_files"]
 
@@ -80,7 +81,7 @@ def _link_targets(source: str) -> "list[tuple[int, str]]":
             out.extend(_paragraph_targets(para_start, para))
             para.clear()
 
-    for lineno, line in enumerate(source.splitlines(), start=1):
+    for lineno, line in enumerate(text_lines(source), start=1):
         opener = _FENCE_RE.match(line)
         if fence is not None:
             if opener and opener.group(1)[0] == fence[0] and len(opener.group(1)) >= len(fence) and not line.strip()[len(opener.group(1)) :].strip():

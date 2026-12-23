@@ -54,7 +54,8 @@ from typing import Optional, Union
 from ._core.scopes import own_nodes
 from ._core import Baseline, Finding, ImportAliases, scan_python
 from ._core.node_index import walk as _fast_walk
-from ._gate_report import line_has_marker
+from ._core.source import text_lines
+from ._core.markers import has_marker, own_lines
 
 __all__ = ["RULE", "MARKER", "assert_persisted_negative_probe", "find_persisted_negative_probe"]
 
@@ -176,7 +177,7 @@ def _names_in(exprs: list[ast.expr]) -> set[str]:
 
 
 def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, source: str) -> list[Finding]:
-    lines = source.splitlines()
+    lines = text_lines(source)
     out: list[Finding] = []
     for scope in [tree, *(n for n in _fast_walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)))]:
         trailing = list(own_nodes(scope.body, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)))
@@ -195,7 +196,7 @@ def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, source: str
                 if hit is None:
                     continue
                 call, shape, marker = hit
-                if line_has_marker(lines, handler.lineno, MARKER) or line_has_marker(lines, call.lineno, MARKER):
+                if any(has_marker(lines, MARKER, *own_lines(n)) for n in (handler, call)):
                     continue
                 out.append(
                     Finding(

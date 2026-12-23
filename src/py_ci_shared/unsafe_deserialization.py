@@ -46,6 +46,7 @@ from typing import Optional, Union
 from ._core import Baseline, Finding, ImportAliases, child_nodes, qualified_functions, scan_python
 from ._core import walk as shared_walk
 from ._core.node_index import tree_memo
+from ._core.markers import has_marker, own_lines
 from ._core.scopes import iter_scopes
 
 logger = logging.getLogger(__name__)
@@ -109,12 +110,6 @@ _PRODUCERS = frozenset({"dump", "dumps", "save", "to_pickle"})
 _VERIFY = re.compile(r"sha256|hmac|verif|sidecar", re.IGNORECASE)  # verify, verified, verification; a sidecar-checked read
 _DENY_NAME = re.compile(r"deny|block|forbid|unsafe|banned|reject|disallow", re.IGNORECASE)
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
-
-
-def _suppressed(lines: list[str], node: ast.AST) -> bool:
-    lo = getattr(node, "lineno", 0)
-    hi = getattr(node, "end_lineno", None) or lo
-    return any(SUPPRESSION in lines[i] for i in range(max(lo - 1, 0), min(hi, len(lines))))
 
 
 def _kw(call: ast.Call, name: str) -> Optional[ast.expr]:
@@ -286,7 +281,7 @@ class _Sink:
         self.out: list[Finding] = []
 
     def report(self, node: ast.AST, message: str, anchors: Iterable[ast.AST] = ()) -> None:
-        if _suppressed(self.lines, node) or any(_suppressed(self.lines, a) for a in anchors):
+        if any(has_marker(self.lines, SUPPRESSION, *own_lines(n)) for n in (node, *anchors)):
             return
         self.out.append(Finding(self.rel, getattr(node, "lineno", 0), RULE, message))
 
@@ -601,7 +596,7 @@ def find_unsafe_deserialization(
     for parsed in scan:
         if any(fragment in parsed.rel for fragment in skipped) or not any(word in parsed.source for word in _SINK_WORDS):
             continue  # every sink spells load, pickle, shelve or yaml/YAML (marshal and joblib loads, read_pickle, jsonpickle, ruamel YAML included)
-        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree, scoped=True), parsed.source.splitlines()))
+        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree, scoped=True), parsed.lines))
     return sorted(out, key=lambda f: (f.path, f.line))
 
 

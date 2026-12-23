@@ -590,6 +590,17 @@ py-ci-shared tool pytest_run /tmp/run.txt tests/test_a.py tests/test_b.py -k nam
 python -m py_ci_shared.pytest_run /tmp/run.txt tests/test_a.py        # the same
 ```
 
+## Accepting a finding in place: `# <name>-ok: <reason>`
+
+Most gates have an opt-out comment, named in the gate's docstring and in the text of its failure. One rule (`_core.markers`) reads all of them:
+
+- The marker opens a comment, and a colon and a reason follow: `# thread-ok: the worker ends with the queue`. Without a reason it accepts nothing.
+- It stands on a line of the reported code or in the comment lines directly above it. Several can share a line: `# noqa: S108  # tmp-path-ok: one user`.
+- What only mentions the marker does not count: prose (`# TODO: not thread-ok yet`), a string, and the comment behind the previous statement.
+- Inside a CUDA kernel the comment is `// <name>-ok: <reason>`, in YAML and shell `# <name>-ok: <reason>`.
+
+A few gates also take the marker without a reason; their docstrings show it that way.
+
 ## Baselines, refresh and what now fails
 
 A baseline accepts the findings a repo already has so a gate can start blocking new ones. In 1.17.0 the

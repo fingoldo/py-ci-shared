@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Baseline, Finding, child_nodes, scan_python, walk
+from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import final_name as _final
 
 __all__ = ["RULE", "assert_state_before_work", "find_state_before_work"]
@@ -132,7 +133,7 @@ def _findings_in(parsed_tree: ast.Module, rel: str, lines: list, stamp: "re.Patt
                 if not risky:
                     continue
                 what = f"{_final(risky[0].func)}(...)"
-            if any(MARKER in lines[n - 1] for n in (cur.lineno, cur.lineno - 1) if 0 < n <= len(lines)):
+            if has_marker(lines, MARKER, *own_lines(cur)):
                 continue
             seen.add(id(cur))
             out.append(
@@ -167,7 +168,7 @@ def find_state_before_work(
     stamp, counter, work = re.compile(stamp_regex), re.compile(counter_regex), frozenset(work_names)
     out: list[Finding] = []
     for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source.splitlines(), stamp, counter, work))
+        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.lines, stamp, counter, work))
     return sorted(out, key=lambda f: (f.path, f.line))
 
 
@@ -193,7 +194,7 @@ def assert_state_before_work(
         allow_unparsed=allow_unparsed,
         use_git=use_git,
     )
-    guidance = "write the stamp or counter after the work succeeded (or restore it in except/finally)"
+    guidance = "write the stamp or counter after the work succeeded (or restore it in except/finally); accept one with `# stamp-first-ok: <reason>`"
     if baseline_path is not None:
         baseline = Baseline(baseline_path, gate="state_before_work", refresh_command="PY_CI_SHARED_REFRESH=state_before_work")
         baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()

@@ -20,10 +20,11 @@ from typing import Any, Callable, NamedTuple, Optional, Union
 from ._ci_install_parts import Provided, Repo, add_project, catches_import_error, is_stdlib, is_type_checking, norm
 from ._core import UnparsedFilesError
 from ._core import walk as shared_walk
+from ._core.markers import has_marker, own_lines
 from ._core.source import resolve_cached
 from .ci_install_covers_conftest import _ALTERNATIVES, BUILTIN_ALIASES
 
-ALLOW = re.compile(r"#\s*optional-import-ok:\s*\S")
+ALLOW = "optional-import-ok"
 
 
 class ModuleImport(NamedTuple):
@@ -124,8 +125,7 @@ class _Collector:
             self.visit(node.body, guarded)
 
     def record(self, node: Union[ast.Import, ast.ImportFrom], guarded: bool) -> None:
-        span = self.lines[node.lineno - 1 : getattr(node, "end_lineno", node.lineno) or node.lineno]
-        if guarded or any(ALLOW.search(line) for line in span):
+        if guarded or has_marker(self.lines, ALLOW, *own_lines(node)):
             return
         if isinstance(node, ast.ImportFrom):
             imports = [ModuleImport(node.lineno, node.module or "", node.level, tuple(a.name for a in node.names))]

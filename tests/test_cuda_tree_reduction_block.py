@@ -45,8 +45,20 @@ def test_a_kernel_with_a_contract_or_a_warp_shuffle_is_not_a_tree(tmp_path):
     assert _found(tmp_path, "block_size_for(kernel, work_items=n)", src=guarded) == []
     declared = TREE.replace("  int tid", "  // pow2-ok: host launches pow2=True\n  int tid")
     assert _found(tmp_path, "block_size_for(kernel, work_items=n)", src=declared) == []
+    above = "// pow2-ok: host launches pow2=True\n" + TREE
+    assert _found(tmp_path, "block_size_for(kernel, work_items=n)", src=above) == []
     warp = TREE.replace("int s = nt >> 1", "int s = 16")
     assert _found(tmp_path, "block_size_for(kernel, work_items=n)", src=warp) == []
+
+
+@pytest.mark.parametrize("comment", ["// pow2-ok:", "// not pow2-ok: nobody checked", "// pow2-ok: <reason>"])
+def test_a_kernel_comment_that_gives_no_reason_declares_nothing(tmp_path, comment):
+    assert len(_found(tmp_path, "block_size_for(kernel, work_items=n)", src=TREE.replace("  int tid", f"  {comment}\n  int tid"))) == 1
+
+
+def test_the_contract_of_another_kernel_is_not_this_ones(tmp_path):
+    other = TREE.replace("rowsum", "other").replace("  int tid", "  // pow2-ok: host launches pow2=True\n  int tid")
+    assert len(_found(tmp_path, "block_size_for(kernel, work_items=n)", src=other + TREE)) == 1
 
 
 def test_an_unbound_or_other_kernel_is_not_judged(tmp_path):

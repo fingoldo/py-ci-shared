@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, scan_python
+from ._core.markers import has_marker
 from .cuda_atomic_determinism import Func, functions, match, prepare
 from .cuda_kernel_integer_width import _units
 
@@ -94,17 +95,12 @@ def _only_read(name: str, body: str) -> bool:
     return seen
 
 
-def _noted(raw_lines: "list[str]", first: int, last: int) -> bool:
-    text = "\n".join(raw_lines[max(first, 0) : last + 1])
-    return any(f.group(1).strip() for f in re.finditer(r"(?://|/\*)[^\n]*?const-ok:[ \t]*([^\s*/][^\n]*)", text))
-
-
 def _kernel_findings(code: str, raw_lines: "list[str]", func: Func, rel: str, base_line: int) -> "list[Finding]":
     if not func.is_global:
         return []
     first = code.count("\n", 0, func.sig_start)
     last = code.count("\n", 0, func.body_end)
-    if _noted(raw_lines, first - 1, last):
+    if has_marker(raw_lines, MARKER, first + 1, last + 1, comment="//"):
         return []
     body = code[func.body_start : func.body_end + 1]
     out = []

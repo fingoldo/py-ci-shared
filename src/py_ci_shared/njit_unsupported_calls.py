@@ -31,6 +31,7 @@ from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, scan_python
 from ._core import walk as shared_walk
+from ._core.markers import has_marker, own_lines
 
 __all__ = ["DEFAULT_UNSUPPORTED", "RULE", "SUPPRESSION", "assert_njit_unsupported_calls", "find_njit_unsupported_calls"]
 
@@ -75,7 +76,7 @@ def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, lines: list
             if reason is None or call.lineno in seen:
                 continue
             seen.add(call.lineno)
-            if 1 <= call.lineno <= len(lines) and SUPPRESSION in lines[call.lineno - 1]:
+            if has_marker(lines, SUPPRESSION, *own_lines(call)):
                 continue
             shown = name or unparse_stable(call.func)
             out.append(Finding(rel, call.lineno, RULE, f"'{shown}' inside compiled '{func.name}': {reason}"))
@@ -101,7 +102,7 @@ def find_njit_unsupported_calls(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: list[Finding] = []
     for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.source.splitlines(), table))
+        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.lines, table))
     return sorted(out, key=lambda f: (f.path, f.line))
 
 

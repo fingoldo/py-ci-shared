@@ -133,7 +133,7 @@ def _code_without_comments(source: str) -> str:
     except (tokenize.TokenError, IndentationError, SyntaxError) as exc:
         logger.debug("could not tokenize source, comments kept: %s", type(exc).__name__)
         return source
-    lines = source.splitlines(keepends=True)
+    lines = io.StringIO(source).readlines()  # as the tokenizer cut them: `splitlines` also ends a line at a form feed
     for tok in tokens:
         if tok.type == tokenize.COMMENT:
             row, col = tok.start

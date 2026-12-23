@@ -47,6 +47,7 @@ from typing import Any, Optional, Union
 
 from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ParsedFile, ScanResult, TreeVisitor, child_nodes, scan_python
 from ._core.node_index import nodes_of, parent_map, tree_memo, walk as _fast_walk
+from ._core.markers import has_marker
 from ._gate_run import enforce_findings
 
 __all__ = ["REFRESH_FLAG", "assert_no_swallowed_exceptions", "find_swallowed_exceptions", "is_silent_handler"]
@@ -95,7 +96,8 @@ _NEUTRAL = frozenset(
 )
 _KILL_COMMANDS = frozenset({"taskkill", "kill", "pkill"})
 _NEVER_RAISE_SCOPES = frozenset({"__del__", "emit"})
-_MARKER = re.compile(r"#\s*swallow-ok:\s*\S|#\s*nosec\b.*\bB11[02]\b")
+_MARKER = "swallow-ok"
+_NOSEC = re.compile(r"#\s*nosec\b.*\bB11[02]\b")
 
 
 def _module_tuples(tree: ast.Module) -> dict[str, ast.expr]:
@@ -241,12 +243,13 @@ def _is_fallback(body: list[ast.stmt]) -> bool:
     return not any(isinstance(n, ast.Call) and n.lineno > first_end for stmt in body for n in _fast_walk(stmt))
 
 
-def _marked(lines: list[str], handler: ast.ExceptHandler) -> bool:
-    first_body = handler.body[0].lineno if handler.body else handler.lineno
-    for ln in {handler.lineno - 1, handler.lineno, first_body}:
-        if 1 <= ln <= len(lines) and _MARKER.search(lines[ln - 1]):
-            return True
-    return False
+def _marked(lines: list[str], node: Union[ast.ExceptHandler, ast.With, ast.AsyncWith]) -> bool:
+    """``# swallow-ok: <reason>`` from the head of *node* to the first line of its body or directly above it, or bandit's own marker there."""
+    first, last = node.lineno, node.body[0].lineno
+    if has_marker(lines, _MARKER, first, last):
+        return True
+    above = [line for line in lines[max(first - 2, 0) : first - 1] if line.lstrip().startswith("#")]
+    return any(_NOSEC.search(line) for line in [*above, *lines[first - 1 : last]])
 
 
 _DISPATCHED = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Try, getattr(ast, "TryStar", ast.Try), ast.With, ast.AsyncWith)
@@ -271,7 +274,7 @@ class _Visitor(TreeVisitor):
         self.quiet_log_is_silent = quiet_log_is_silent
         self.aliases = ImportAliases.from_tree(f.tree, scoped=True)
         self.consts = _module_tuples(f.tree)
-        self.lines = f.source.splitlines()
+        self.lines = f.lines
         self.scope: list[str] = []
         self.findings: list[Finding] = []
         self._relevant = tree_memo(f.tree, "swallowed_exceptions.relevant", lambda: _relevant_ids(f.tree))
@@ -330,8 +333,7 @@ class _Visitor(TreeVisitor):
                 caught = "*..."
         if caught is None or self._benign(node.body) or self._exempt_scope():
             return
-        first_body = node.body[0].lineno if node.body else node.lineno
-        if any(1 <= ln <= len(self.lines) and _MARKER.search(self.lines[ln - 1]) for ln in {node.lineno - 1, node.lineno, first_body}):
+        if _marked(self.lines, node):
             return
         where = ".".join(self.scope) or "<module>"
         first = unparse_stable(node.body[0]).splitlines()[0] if node.body else ""

@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Baseline, Finding, scan_python, walk
+from ._core.markers import has_marker
 from ._core.unparse import unparse_stable
 from .cuda_launch_geometry import _int_literal
 
@@ -128,18 +129,6 @@ def _units(tree: ast.Module) -> "Iterator[tuple[int, int, ast.AST]]":
                         yield stmt.lineno, max(stmt.lineno, last), part
             continue
         yield stmt.lineno, getattr(stmt, "end_lineno", None) or stmt.lineno, stmt
-
-
-def _marked(lines: "list[str]", first: int, last: int) -> bool:
-    for number in range(max(first, 1), min(last, len(lines)) + 1):
-        line = lines[number - 1]
-        if "#" not in line:
-            continue
-        tail = line[line.index("#") :]
-        position = tail.find(MARKER)
-        if position >= 0 and tail[position + len(MARKER) :].strip():
-            return True
-    return False
 
 
 def _targets(stmt: ast.AST) -> "list[str]":
@@ -293,7 +282,7 @@ def _findings_in(tree: ast.Module, rel: str, lines: "list[str]") -> "list[Findin
     found: "list[Finding]" = []
     used: "set[str]" = set()
     for first, last, root in _units(tree):
-        if _marked(lines, first, last):
+        if has_marker(lines, MARKER, first, last):
             continue
         # one finding a line, the most specific first: the opt-in read, then the assumed value, the byte literal, the ratio
         found.extend(_non_optin_findings(root, rel))
@@ -302,7 +291,7 @@ def _findings_in(tree: ast.Module, rel: str, lines: "list[str]") -> "list[Findin
         found.extend(_ratio_findings(root, rel, ratio_consts, used))
     for name in sorted(used):
         line = const_lines[name]
-        if not _marked(lines, line, line):
+        if not has_marker(lines, MARKER, line):
             message = f"the module constant {name} = {ratio_consts[name]:g} scales a device value: take it from the occupancy API or the tuning cache"
             found.append(Finding(rel, line, RULE_RATIO, message))
     unique: "dict[int, Finding]" = {}
@@ -329,7 +318,7 @@ def find_cuda_hw_tuned_literals(
         source = parsed.source
         if not _CUDA_TEXT.search(source):
             continue
-        out.extend(_findings_in(parsed.tree, parsed.rel, source.splitlines()))
+        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.lines))
     return sorted(out, key=lambda f: (f.path, f.line, f.rule))
 
 

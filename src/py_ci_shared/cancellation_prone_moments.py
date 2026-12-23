@@ -45,6 +45,7 @@ from typing import Optional, Union
 from ._core.scopes import own_nodes
 from ._core import Baseline, Finding, ImportAliases, child_nodes, nodes_of, scan_python
 from ._core import walk as shared_walk
+from ._core.markers import has_marker, own_lines
 from ._core.call_names import call_name as _call_name
 
 __all__ = ["RULE", "assert_cancellation_prone_moments", "find_cancellation_prone_moments"]
@@ -213,10 +214,6 @@ def _power_term(term: ast.AST, power: set[str]) -> bool:
     return bool(names) or _contains(term, _is_power_sum_call)
 
 
-def _suppressed(lines: list[str], lo: int, hi: int) -> bool:
-    return any(SUPPRESSION in lines[i] for i in range(max(lo - 1, 0), min(hi, len(lines))))
-
-
 def _is_additive(node: ast.AST) -> bool:
     return isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub))
 
@@ -249,8 +246,7 @@ def _cancelling_term(signed: list[tuple[ast.AST, int]], power: set[str], first: 
 
 def _moment_finding(node: ast.BinOp, anchor: ast.AST, rel: str, lines: list[str]) -> Optional[Finding]:
     """The finding for a cancelling chain, or None when its statement carries the suppression comment."""
-    lo, hi = getattr(anchor, "lineno", node.lineno), getattr(anchor, "end_lineno", None) or node.lineno
-    if _suppressed(lines, lo, hi):
+    if has_marker(lines, SUPPRESSION, *own_lines(anchor)):
         return None
     shown = unparse_stable(node)
     shown = shown if len(shown) <= 100 else shown[:97] + "..."
@@ -314,7 +310,7 @@ def find_cancellation_prone_moments(
     for parsed in scan:
         if any(fragment in parsed.rel for fragment in skipped):
             continue
-        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.source.splitlines()))
+        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.lines))
     return sorted(out, key=lambda f: (f.path, f.line))
 
 

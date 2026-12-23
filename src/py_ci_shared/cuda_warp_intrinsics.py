@@ -41,7 +41,7 @@ from pathlib import Path
 from typing import Callable, NamedTuple, Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, scan_python
-from .cuda_kernel_integer_width import _Unit, _strip_comments, _units
+from .cuda_kernel_integer_width import _Unit, _strip_comments, _units, kernel_marked, statement_marked
 
 __all__ = [
     "MARKER",
@@ -548,21 +548,6 @@ def walk_functions(prep: _Prepared, qualifiers: tuple, make_callback: Callable[[
         _Walker(prep.macros, make_callback(func), collectives).walk(body)
 
 
-def marked_lines(text: str, marker: str) -> set[int]:
-    """Zero-based lines of *text* carrying ``// <marker> <non-empty reason>``."""
-    pattern = re.compile(r"//[^\n]*?" + re.escape(marker) + r"[ \t]*\S")
-    return {i for i, line in enumerate(text.split("\n")) if pattern.search(line)}
-
-
-def python_marked(unit: _Unit, py_lines: list[str], marker: str) -> bool:
-    """``# <marker> <reason>`` on the first, last or string line of the Python statement holding the kernel."""
-    pattern = re.compile(r"#[^\n]*?" + re.escape(marker) + r"[ \t]*\S")
-    for number in {unit.stmt_first, unit.stmt_last, unit.line}:
-        if 0 < number <= len(py_lines) and pattern.search(py_lines[number - 1]):
-            return True
-    return False
-
-
 # ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 # The gate
 # ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -597,16 +582,15 @@ def _legacy_hits(code: str, include_advisory: bool) -> list[tuple[str, int, str]
 
 
 def _unit_findings(unit: _Unit, rel: str, py_lines: list[str], include_advisory: bool) -> list[Finding]:
-    if python_marked(unit, py_lines, MARKER):
+    if statement_marked(unit, py_lines, MARKER):
         return []
     code = _prepare(unit.text)
     prep = _prepare_unit(unit.text)
-    marked = marked_lines(unit.text, MARKER)
     out: list[Finding] = []
 
     def add(rule: str, off: int, message: str, *also: int) -> None:
         line = line_offset(prep, off)
-        if any(n in marked or n - 1 in marked for n in (line, *also)):
+        if any(kernel_marked(unit, (), MARKER, n) for n in (line, *also)):
             return
         out.append(Finding(rel, unit.line + line, rule, message))
 
@@ -663,7 +647,7 @@ def find_cuda_warp_intrinsics(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: list[Finding] = []
     for parsed in scan:
-        py_lines = parsed.source.splitlines()
+        py_lines = parsed.lines
         aliases = ImportAliases.from_tree(parsed.tree)
         for unit in _units(parsed.tree, aliases):
             out.extend(_unit_findings(unit, parsed.rel, py_lines, include_advisory))

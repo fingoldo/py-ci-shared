@@ -43,6 +43,7 @@ from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, child_nodes, scan_python
 from ._core import walk as shared_walk
+from ._core.markers import has_marker, own_lines
 
 __all__ = ["NAMED_PARAMS", "RULE", "assert_unread_function_params", "find_unread_function_params"]
 
@@ -138,13 +139,6 @@ def _is_protocol(node: ast.ClassDef, aliases: ImportAliases) -> bool:
     return any((aliases.qualified_name(b) or "").rsplit(".", 1)[-1] == "Protocol" for b in node.bases)
 
 
-def _suppressed(lines: list[str], func: ast.AST) -> bool:
-    body = getattr(func, "body", [])
-    lo = getattr(func, "lineno", 0)
-    hi = (body[0].lineno - 1) if body else lo
-    return any(SUPPRESSION in lines[i] for i in range(max(lo - 1, 0), min(max(hi, lo), len(lines))))
-
-
 def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, lines: Optional[list[str]] = None) -> list[Finding]:
     """The findings in one parsed file. ``lines`` are its source lines, for the suppression comment."""
     lines = lines or []
@@ -174,7 +168,7 @@ def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, lines: Opti
         if any(_decorator_name(d) in _MARKER_DECORATORS for d in func.decorator_list) or _calls_super_method(func, func.name):
             return
         loaded, dynamic = _reads(func)
-        if dynamic or _suppressed(lines, func):
+        if dynamic or has_marker(lines, SUPPRESSION, *own_lines(func)):
             return
         out.extend(
             Finding(rel, param.lineno, RULE, f"{prefix}{func.name}: parameter '{param.arg}' is accepted but never read")
@@ -207,7 +201,7 @@ def find_unread_function_params(
     for parsed in scan:
         if any(fragment in parsed.rel for fragment in skipped):
             continue
-        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.source.splitlines()))
+        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.lines))
     return sorted(out, key=lambda f: (f.path, f.line))
 
 

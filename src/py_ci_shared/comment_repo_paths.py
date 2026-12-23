@@ -33,7 +33,7 @@ from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core.source import comment_tokens
+from ._core.source import comment_tokens, text_lines
 from ._core import (
     DEFAULT_EXCLUDE,
     Finding,
@@ -73,7 +73,7 @@ def _token_re(roots: Sequence[str]) -> "re.Pattern[str]":
 
 
 def _python_comments(source: str, tree: ast.Module) -> list[tuple[int, str]]:
-    lines = source.splitlines()
+    lines = text_lines(source)
     out: dict[int, str] = {}
     for node in _fast_walk(tree):
         if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
@@ -87,7 +87,7 @@ def _python_comments(source: str, tree: ast.Module) -> list[tuple[int, str]]:
 
 def _text_comments(source: str, markers: tuple[str, ...]) -> list[tuple[int, str]]:
     out: list[tuple[int, str]] = []
-    for lineno, line in enumerate(source.splitlines(), start=1):
+    for lineno, line in enumerate(text_lines(source), start=1):
         stripped = line.lstrip()
         if stripped.startswith(markers) and not stripped.startswith("#!"):
             out.append((lineno, stripped))

@@ -42,7 +42,8 @@ from typing import Any, Optional, Union
 from ._core import Finding, ImportAliases, ParsedFile, ScanResult
 from ._core import walk as shared_walk
 from ._core.node_index import walk as _fast_walk
-from ._gate_report import line_has_marker, report, scan_tree, skip_set
+from ._core.markers import has_marker, own_lines
+from ._gate_report import report, scan_tree, skip_set
 
 __all__ = ["MARKER", "REFRESH_FLAG", "RULE", "VENDOR_SEGMENTS", "assert_no_vendored_internal_imports", "find_vendored_internal_imports", "vendored_part"]
 
@@ -131,12 +132,12 @@ def _imports(tree: ast.Module) -> list[tuple[ast.AST, int, str, list[str]]]:
 
 
 def _file_findings(parsed: ParsedFile, first_party: frozenset[str]) -> list[Finding]:
-    lines = parsed.source.splitlines()
+    lines = parsed.lines
     fallbacks = _handler_fallbacks(parsed.tree)
     out: list[Finding] = []
     for node, line, module, names in _imports(parsed.tree):
         hit = vendored_part(module)
-        if hit is None or module.split(".", 1)[0] in first_party or line_has_marker(lines, line, MARKER):
+        if hit is None or module.split(".", 1)[0] in first_party or has_marker(lines, MARKER, *own_lines(node)):
             continue
         vendor, standalone = hit
         standalone_names = [standalone] if standalone else names

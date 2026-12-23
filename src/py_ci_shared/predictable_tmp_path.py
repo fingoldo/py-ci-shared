@@ -27,8 +27,9 @@ from typing import Optional, Union
 from ._core import Baseline, Finding, scan_python
 from ._core import child_nodes
 from ._core import walk as shared_walk
+from ._core.markers import has_marker, own_lines
 from ._core.scopes import Scope, iter_scopes
-from ._core.source import source_segment
+from ._core.source import source_segment, text_lines
 from ._core.unparse import unparse_stable
 
 __all__ = ["RULE", "assert_predictable_tmp_path", "find_predictable_tmp_path"]
@@ -215,7 +216,7 @@ def _tmp_bearing(tree: ast.Module, names: set[str]) -> set[int]:
 
 
 def _findings_in(tree: ast.Module, rel: str, source: str) -> list[Finding]:
-    lines = source.splitlines()
+    lines = text_lines(source)
     enclosing_text = _enclosing_text_of(tree, source)
     names = _tmp_names(tree)
     user_names = _user_names(tree)
@@ -241,7 +242,7 @@ def _findings_in(tree: ast.Module, rel: str, source: str) -> list[Finding]:
             continue  # `Path(gettempdir()) / "x"`: one finding for the whole expression, not one per nested builder
         line_no = getattr(node, "lineno", 0)
         line = lines[line_no - 1] if 0 < line_no <= len(lines) else ""
-        if SUPPRESSION in line:
+        if has_marker(lines, SUPPRESSION, *own_lines(node)):
             continue
         enclosing = enclosing_text(node)
         if not is_mktemp(node) and (

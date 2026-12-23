@@ -42,6 +42,7 @@ from typing import Any, Optional, Union
 
 from ._core import DEFAULT_EXCLUDE, Finding, ParsedFile, ScanResult, SourceError, iter_files, read_source, relative_posix, scan_python
 from ._core.node_index import nodes_of, tree_memo
+from ._core.source import text_lines
 from ._gate_run import enforce_findings
 
 logger = logging.getLogger(__name__)
@@ -174,7 +175,7 @@ class _Index:
 
 def _source_lines(f: ParsedFile) -> list[str]:
     """The lines of the file, split once per tree."""
-    return tree_memo(f.tree, "py_ci_shared.stale_source_lines", lambda: f.source.splitlines())
+    return tree_memo(f.tree, "py_ci_shared.stale_source_lines", lambda: f.lines)
 
 
 def _symbol_findings(f: ParsedFile, index: _Index) -> list[Finding]:
@@ -224,7 +225,7 @@ def _roots(root: Union[str, Path, Iterable[Union[str, Path]]]) -> list[Path]:
 
 def _extra_past_end_findings(rel: str, source: str, index: _Index) -> list[Finding]:
     out: list[Finding] = []
-    for lineno, line in enumerate(source.splitlines(), start=1):
+    for lineno, line in enumerate(text_lines(source), start=1):
         for m in _ANY_CITATION.finditer(line):
             target = index.resolve(m.group("path"))
             if target is None:
@@ -238,7 +239,7 @@ def _extra_past_end_findings(rel: str, source: str, index: _Index) -> list[Findi
 
 def _extra_symbol_findings(rel: str, source: str, index: _Index) -> list[Finding]:
     out: list[Finding] = []
-    for lineno, line in enumerate(source.splitlines(), start=1):
+    for lineno, line in enumerate(text_lines(source), start=1):
         for pattern in _CITATIONS:
             for m in pattern.finditer(line):
                 target = index.resolve(m.group("path"))

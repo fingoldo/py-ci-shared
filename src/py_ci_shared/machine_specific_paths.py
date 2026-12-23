@@ -39,7 +39,9 @@ from typing import Any, Optional, Union
 from ._core.node_index import binop_operands, docstring_ids
 from ._core import Finding, ParsedFile, SourceProblem
 from ._core.node_index import walk as _fast_walk
-from ._gate_report import TextFile, line_has_marker, read_text_corpus, report, scan_tree, skip_set
+from ._core.source import source_lines, text_lines
+from ._core.markers import has_marker, own_lines
+from ._gate_report import TextFile, read_text_corpus, report, scan_tree, skip_set
 
 __all__ = ["DEFAULT_CONFIG_PATTERNS", "REFRESH_FLAG", "RULES", "find_machine_specific_paths", "assert_no_machine_specific_paths"]
 
@@ -144,7 +146,7 @@ def _literal_texts(tree: ast.AST) -> dict[int, str]:
 
 def _python_findings(parsed: ParsedFile, allow: Sequence[re.Pattern[str]]) -> list[Finding]:
     docstrings = docstring_ids(parsed.tree)
-    lines = parsed.source.splitlines()
+    lines = parsed.lines
     out: list[Finding] = []
     seen: set[tuple[int, str, str]] = set()
     texts = _literal_texts(parsed.tree)
@@ -154,7 +156,7 @@ def _python_findings(parsed: ParsedFile, allow: Sequence[re.Pattern[str]]) -> li
             continue
         for offset, rule, shown in _hits(text, allow):
             line = node.lineno + text.count("\n", 0, offset)
-            if line_has_marker(lines, line, MARKER) or line_has_marker(lines, node.lineno, MARKER) or (line, rule, shown) in seen:
+            if has_marker(lines, MARKER, *own_lines(node), bare=True) or (line, rule, shown) in seen:
                 continue
             seen.add((line, rule, shown))
             out.append(_finding(parsed.rel, line, rule, shown))
@@ -232,7 +234,7 @@ def _candidate_offsets(text: str) -> "list[int]":
     return offsets
 
 
-def _line_numbers_at(offsets: "list[int]", lines_with_ends: "list[str]") -> "list[int]":
+def _line_numbers_at(offsets: "list[int]", lines_with_ends: "Sequence[str]") -> "list[int]":
     """1-based numbers of the lines that hold the character *offsets*, in order."""
     starts = [0, *accumulate(map(len, lines_with_ends))]  # one start per line (the last entry is the text's end, no line begins there)
     starts.pop()
@@ -244,11 +246,11 @@ def _config_findings(tf: TextFile, allow: Sequence[re.Pattern[str]]) -> list[Fin
     offsets = _candidate_offsets(tf.text)
     if not offsets:
         return out  # nearly every file: the lines are cut only for a file that has a candidate
-    candidates = _line_numbers_at(offsets, tf.text.splitlines(keepends=True))
-    lines = tf.text.splitlines()
+    candidates = _line_numbers_at(offsets, source_lines(tf.text))
+    lines = text_lines(tf.text)
     for number in candidates:
         raw = lines[number - 1]
-        if line_has_marker(lines, number, MARKER):
+        if has_marker(lines, MARKER, number, bare=True):
             continue
         for _, rule, shown in _hits(_strip_config_comment(raw), allow, workflow=tf.rel.startswith(_WORKFLOW_DIR)):
             out.append(_finding(tf.rel, number, rule, shown))
@@ -318,7 +320,7 @@ def assert_no_machine_specific_paths(
         findings,
         gate="machine-specific-paths",
         flag=REFRESH_FLAG,
-        guidance="resolve the location at runtime (env var, settings object, Path.home(), platformdirs) instead of pasting it",
+        guidance="resolve the location at runtime (env var, settings object, Path.home(), platformdirs) instead of pasting it; accept one with `# machine-path-ok: <reason>`",
         parsed_count=count,
         problems=[] if allow_unparsed else problems,
         min_files=min_files,

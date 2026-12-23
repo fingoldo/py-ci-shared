@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, nodes_of, scan_python
+from ._core.markers import has_marker, own_lines
 
 __all__ = ["DEFAULT_RECORD_NAMES", "RULE", "SUPPRESSION", "PandasFrameCopyWarning", "assert_pandas_frame_copy_default", "find_pandas_frame_copy_default"]
 
@@ -76,7 +77,7 @@ def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, lines: list
             continue
         if any(kw.arg is None for kw in node.keywords):  # **kwargs may carry copy=
             continue
-        if 1 <= node.lineno <= len(lines) and SUPPRESSION in lines[node.lineno - 1]:
+        if has_marker(lines, SUPPRESSION, *own_lines(node)):
             continue
         out.append(
             Finding(
@@ -107,7 +108,7 @@ def find_pandas_frame_copy_default(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: list[Finding] = []
     for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.source.splitlines(), record_names))
+        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.lines, record_names))
     return sorted(out, key=lambda f: (f.path, f.line))
 
 

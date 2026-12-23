@@ -176,6 +176,16 @@ def test_the_marker_accepts_a_handler(tmp_path: Path):
     assert _found(tmp_path, lines) == []
 
 
+def test_the_marker_on_one_echo_accepts_that_echo_only(tmp_path: Path):
+    """The finding names the line of the echo, so a marker there has to count; the other echo of the handler is judged on its own."""
+    marked = ["print(", "    f'{e}'", ")  # dsn-echo-ok: a local socket"]
+    assert _found(tmp_path, _handler(marked)) == []
+    assert _found(tmp_path, _handler(["# dsn-echo-ok: a local socket", *marked[:2], ")"])) == []
+    (left,) = _found(tmp_path, _handler([*marked, "log.error(e)"]))
+    assert "error(...)" in left.message
+    assert len(_found(tmp_path, _handler(["print(e)  # dsn-echo-ok"]))) == 1, "a marker without a reason"
+
+
 def test_tests_are_skipped_unless_asked_for(tmp_path: Path):
     _write(tmp_path, "tests/test_probe.py", _handler(["print(e)"]))
     _write(tmp_path, "app.py", ["X = 1"])

@@ -39,6 +39,7 @@ from typing import Optional, Union
 from ._core import Finding, ImportAliases, ParsedFile, child_nodes, scan_python
 from ._core import walk as shared_walk
 from ._core.node_index import nodes_of, parent_map, tree_memo
+from ._core.markers import has_marker, own_lines
 
 __all__ = ["RULE", "assert_no_lock_held_across_io", "find_lock_held_across_io", "is_lock_like", "module_lock_names"]
 
@@ -180,18 +181,8 @@ def _calls_under(body: list[ast.stmt]) -> Iterator[ast.Call]:
         stack.extend(child_nodes(node))
 
 
-_REVIEWED_MARKER = "# lock-io-ok:"
-
-
-def _reviewed_io(source_lines: list[str], lineno: int) -> bool:
-    """True when the call's own line carries ``# lock-io-ok: <reason>`` with a non-empty reason.
-
-    The reason is the reviewed decision: a site where the I/O must stay under the lock (a cross-process file lock
-    whose append would tear without it) says so next to the call, and the gate accepts only that explicit form.
-    """
-    line = source_lines[lineno - 1] if 0 < lineno <= len(source_lines) else ""
-    marker = line.find(_REVIEWED_MARKER)
-    return marker >= 0 and bool(line[marker + len(_REVIEWED_MARKER) :].strip())
+#: A site where the I/O must stay under the lock (a cross-process file lock whose append would tear without it) says why next to the call.
+_REVIEWED_MARKER = "lock-io-ok"
 
 
 def _asyncio_bound_names(tree: ast.Module, aliases: ImportAliases) -> frozenset[str]:
@@ -207,7 +198,7 @@ def _asyncio_bound_names(tree: ast.Module, aliases: ImportAliases) -> frozenset[
 
 def _findings_in(parsed: ParsedFile) -> list[Finding]:
     aliases = ImportAliases.from_tree(parsed.tree)
-    source_lines = parsed.source.splitlines()
+    source_lines = parsed.lines
     lock_names = module_lock_names(parsed.tree)
     asyncio_names = _asyncio_bound_names(parsed.tree, aliases)
     out: list[Finding] = []
@@ -224,7 +215,7 @@ def _findings_in(parsed: ParsedFile) -> list[Finding]:
             continue
         for call in _calls_under(node.body):
             label = io_label(call, aliases)
-            if label is None or id(call) in reported or _reviewed_io(source_lines, call.lineno):
+            if label is None or id(call) in reported or has_marker(source_lines, _REVIEWED_MARKER, *own_lines(call)):
                 continue
             reported.add(id(call))
             out.append(
@@ -270,6 +261,6 @@ def assert_no_lock_held_across_io(
     found = find_lock_held_across_io(files, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
     if found:
         raise AssertionError(
-            f"{len(found)} lock-held-across-io finding(s): a blocking call under a lock stalls every thread that needs the lock:\n  "
+            f"{len(found)} lock-held-across-io finding(s): a blocking call under a lock stalls every thread that needs the lock; accept one with `# lock-io-ok: <reason>`:\n  "
             + "\n  ".join(f.render() for f in found)
         )

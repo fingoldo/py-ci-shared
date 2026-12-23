@@ -53,7 +53,7 @@ from pathlib import Path
 from typing import Optional
 
 from ._core.inputs import utc_now
-from ._core.source import comment_tokens
+from ._core.source import comment_tokens, text_lines
 from ._core import DEFAULT_EXCLUDE, CorpusError, SourceReadError, iter_files, parse_text, read_source
 from ._core import walk as shared_walk
 
@@ -380,7 +380,7 @@ def _candidates(path: Path, require_issue_ref: bool, unreadable: Optional[list[s
             unreadable.append(f"{path}: cannot be read as text, so its comments were not checked: {exc}")
             return {}
         source = path.read_bytes().decode("utf-8", errors="replace")  # comment text only; a lossy decode cannot hide a marker
-    file_lines = source.splitlines()
+    file_lines = text_lines(source)
     out: dict[int, tuple[str, str]] = {}
     hash_lang = path.suffix in _HASH_SUFFIXES
     matched_shapes: Optional[frozenset[str]] = None

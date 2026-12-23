@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from .errors import SourceParseError, SourceReadError
+from .node_index import nodes_of
 
 PathLike = Union[str, "os.PathLike[str]"]
 
@@ -89,8 +90,9 @@ def comment_tokens(source: str) -> tuple[tuple[int, str], ...]:
     """``(line, text)`` of every COMMENT token of *source*, in token order (``text`` keeps its ``#``).
 
     Several gates read the comments of the same file in one process, so the tokenizer runs once per source; a source that does not
-    tokenize raises the tokenizer's error, and that error is not cached, so every caller sees it."""
-    return tuple((tok.start[0], tok.string) for tok in tokenize.generate_tokens(io.StringIO(source).readline) if tok.type == tokenize.COMMENT)
+    tokenize raises the tokenizer's error, and that error is not cached, so every caller sees it. The lines are numbered as ``ast`` numbers
+    them: a lone CR ends one too."""
+    return tuple((tok.start[0], tok.string) for tok in tokenize.generate_tokens(io.StringIO(source, newline=None).readline) if tok.type == tokenize.COMMENT)
 
 
 _SOURCE_LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
@@ -103,6 +105,15 @@ def source_lines(source: str) -> tuple[str, ...]:
     Memoised on the text: ``ast.get_source_segment`` re-splits the whole source on every call, which made gates that slice one
     segment per function quadratic in the functions of a file (audit 2026-11-16 48-T1)."""
     return tuple(_SOURCE_LINE.findall(source))
+
+
+def text_lines(source: str) -> list[str]:
+    """The lines of *source* without their endings, numbered as ``ast`` numbers them.
+
+    ``str.splitlines`` also ends a line at a form feed, U+0085, U+2028 and some control characters, so behind one of those every line number of a node
+    points at the wrong line: a marker is not found, or the one of another statement is."""
+    lines = source.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    return lines if lines[-1] else lines[:-1]
 
 
 def segment(lines: "tuple[str, ...] | list[str]", node: ast.AST) -> Optional[str]:
@@ -124,6 +135,43 @@ def segment(lines: "tuple[str, ...] | list[str]", node: ast.AST) -> Optional[str
 def source_segment(source: str, node: ast.AST) -> Optional[str]:
     """``ast.get_source_segment(source, node)`` without re-splitting *source* on every call."""
     return segment(source_lines(source), node)
+
+
+@functools.lru_cache(maxsize=8)
+def code_lines(source: str) -> tuple[str, ...]:
+    """:func:`source_lines` without the comments; the code keeps its columns.
+
+    For a rule that takes a word of the text as evidence that the code is right: ``# TODO: ties get different ranks`` names what the code does
+    not do."""
+    lines = list(source_lines(source))
+    try:
+        comments = comment_tokens(source)
+    except (SyntaxError, tokenize.TokenError):  # best-effort: text that does not tokenize keeps its comments, as before
+        return tuple(lines)
+    for number, comment in comments:
+        before, _, after = lines[number - 1].rpartition(comment)
+        lines[number - 1] = before + after
+    return tuple(lines)
+
+
+def _blank(lines: "list[str]", node: ast.expr) -> None:
+    """Overwrite the text of *node* with spaces, so that the positions behind it stay right."""
+    first, last = node.lineno - 1, (node.end_lineno or node.lineno) - 1
+    for index in range(first, last + 1):
+        raw = lines[index].encode()
+        start = node.col_offset if index == first else 0
+        end = (node.end_col_offset or len(raw)) if index == last else len(raw.rstrip(b"\r\n"))
+        lines[index] = (raw[:start] + b" " * (end - start) + raw[end:]).decode()
+
+
+def code_text(source: str, *nodes: ast.AST) -> str:
+    """The source of *nodes* without comments and docstrings: where a rule may look for a word that clears the code (see :func:`code_lines`)."""
+    lines = list(code_lines(source))
+    for node in nodes:
+        for statement in nodes_of(node, ast.Expr):
+            if isinstance(statement.value, ast.Constant) and isinstance(statement.value.value, str):
+                _blank(lines, statement.value)
+    return "\n".join(segment(lines, node) or "" for node in nodes)
 
 
 def read_bytes_cached(path: PathLike) -> bytes:

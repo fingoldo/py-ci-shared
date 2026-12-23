@@ -43,15 +43,16 @@ from __future__ import annotations
 
 import ast
 import re
-from collections.abc import Iterator
+from collections.abc import Container, Iterable, Iterator
 from pathlib import Path
 from typing import Optional, Union
 
 from ._core.scopes import own_nodes
 from ._core import Baseline, Finding, ImportAliases, child_nodes, scan_python
 from ._core.node_index import walk as _fast_walk
-from ._gate_report import line_has_marker
+from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import module_statements as _module_statements
+from ._core.source import text_lines
 
 __all__ = ["RULE", "MARKER", "assert_id_keyed_cache_validates_identity", "find_id_keyed_cache_validates_identity"]
 
@@ -72,8 +73,9 @@ def _is_dict_value(value: ast.expr, aliases: ImportAliases) -> bool:
     return False
 
 
-def _module_caches(tree: ast.Module, aliases: ImportAliases) -> dict[str, int]:
-    out: dict[str, int] = {}
+def _module_caches(tree: ast.Module, aliases: ImportAliases) -> dict[str, tuple[int, int]]:
+    """Each dict-like module-level name with the lines of its definition."""
+    out: dict[str, tuple[int, int]] = {}
     for node in _module_statements(tree.body):
         if isinstance(node, ast.Assign):
             targets, value = node.targets, node.value
@@ -84,7 +86,7 @@ def _module_caches(tree: ast.Module, aliases: ImportAliases) -> dict[str, int]:
         if _is_dict_value(value, aliases):
             for target in targets:
                 if isinstance(target, ast.Name):
-                    out.setdefault(target.id, node.lineno)
+                    out.setdefault(target.id, own_lines(node))
     return out
 
 
@@ -180,7 +182,7 @@ def _id_names(scope: ast.AST, id_helpers: set[str], fixed: frozenset[str]) -> se
     return names
 
 
-def _accesses(scope: ast.AST, caches: dict[str, int]) -> Iterator[tuple[str, ast.AST, ast.AST, bool]]:
+def _accesses(scope: ast.AST, caches: Container[str]) -> Iterator[tuple[str, ast.AST, ast.AST, bool]]:
     """``(cache, node, key expression, is_read)`` for every access of a module cache in this scope."""
     for node in own_nodes(child_nodes(scope), (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
         if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id in caches:
@@ -204,7 +206,7 @@ def _checks_identity(scope: ast.AST) -> bool:
     return False
 
 
-def _shadowed(scope: ast.AST, caches: dict[str, int]) -> set[str]:
+def _shadowed(scope: ast.AST, caches: Iterable[str]) -> set[str]:
     """Cache names rebound locally in a function (a parameter or plain assignment, no ``global``): a different object."""
     if not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
         return set()
@@ -231,11 +233,11 @@ def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, source: str
     caches = _module_caches(tree, aliases)
     if not caches or _uses_weakref(tree, aliases):
         return []
-    lines = source.splitlines()
+    lines = text_lines(source)
     helpers = _id_helpers(tree)
     module_names = _module_names(tree)
     per_scope = []
-    id_keyed: dict[str, list[int]] = {}
+    id_keyed: dict[str, list[tuple[int, int]]] = {}
     for scope in _scopes(tree):
         fixed = frozenset(module_names - _local_names(scope))
         names = _id_names(scope, helpers, fixed)
@@ -244,7 +246,7 @@ def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, source: str
         per_scope.append((scope, accesses))
         for cache, node, key, _ in accesses:
             if _has_id_call(key, helpers, names, fixed):
-                id_keyed.setdefault(cache, []).append(getattr(node, "lineno", 1))
+                id_keyed.setdefault(cache, []).append(own_lines(node))
     out: list[Finding] = []
     for scope, accesses in per_scope:
         if _checks_identity(scope):
@@ -254,8 +256,7 @@ def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, source: str
             line = getattr(node, "lineno", 1)
             if not is_read or cache not in id_keyed or cache in reported:
                 continue
-            marked_at = [line, caches[cache], *id_keyed[cache]]
-            if any(line_has_marker(lines, at, MARKER) for at in marked_at):
+            if any(has_marker(lines, MARKER, *span) for span in (own_lines(node), caches[cache], *id_keyed[cache])):
                 continue
             reported.add(cache)
             where = getattr(scope, "name", "<module>")

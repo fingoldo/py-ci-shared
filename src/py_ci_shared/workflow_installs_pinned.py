@@ -27,6 +27,7 @@ from typing import Optional, Union
 
 from ._core.paths import display_root
 from ._core import EmptyScanError, Finding
+from ._core.markers import marker_hint, marker_reason
 
 __all__ = ["MARKER", "RULE", "assert_workflow_installs_pinned", "find_workflow_installs_pinned"]
 
@@ -69,14 +70,6 @@ def _run_blocks(lines: list[str]) -> list[tuple[int, int]]:
     return blocks
 
 
-def _marker_reason(lines: list[str], index: int) -> Optional[str]:
-    """The reason after ``# unpinned-ok:`` on line *index* or the one above; "" when the marker has no reason."""
-    for k in (index, index - 1):
-        if 0 <= k < len(lines) and "#" in lines[k] and MARKER in lines[k]:
-            return lines[k].split(MARKER, 1)[1].lstrip(" :\t-").strip()
-    return None
-
-
 def _problem(line: str, block: str) -> Optional[str]:
     """Why *line* installs from git unpinned (its command *block* is the evidence for a clone), or None."""
     if _CLONE.search(line) and not _PINNED_CHECKOUT.search(block):
@@ -101,11 +94,10 @@ def _check_file(path: Path, label: str) -> list[Finding]:
         problem = _problem(line, "\n".join(lines[first : last + 1]))
         if problem is None:
             continue
-        reason = _marker_reason(lines, i)
+        reason = marker_reason(lines, MARKER, i + 1)
         if reason:
             continue
-        suffix = "; the # unpinned-ok marker needs a reason after it" if reason == "" else ""
-        out.append(Finding(label, i + 1, RULE, f"{problem}; pin a commit{suffix}"))
+        out.append(Finding(label, i + 1, RULE, f"{problem}; pin a commit{marker_hint(MARKER, reason)}"))
     return out
 
 

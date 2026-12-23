@@ -348,7 +348,7 @@ def find_import_cycles(
     edges = {name: {e.target for e in mod.events if e.target != name and not _is_implicit_parent(name, e)} for name, mod in graph.items()}
     everything = set(graph)
     findings: list[Finding] = []
-    first_lines = {f.rel: next(iter(f.source.splitlines()), "") for f in scan}
+    first_lines = {f.rel: next(iter(f.lines), "") for f in scan}
     for comp in _sccs(edges):
         if len(comp) < 2:
             continue

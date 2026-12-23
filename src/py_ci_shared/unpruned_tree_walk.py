@@ -29,7 +29,8 @@ from typing import Optional, Union
 
 from ._core import Finding, walk
 from ._core.gate_contract import check_scan
-from ._gate_report import line_has_marker, scan_tree, skip_set
+from ._core.markers import marker_hint, marker_reason
+from ._gate_report import scan_tree, skip_set
 
 __all__ = ["MARKER", "RULE", "assert_unpruned_tree_walk", "find_unpruned_tree_walk"]
 
@@ -73,13 +74,6 @@ def _walks(fn: ast.FunctionDef | ast.AsyncFunctionDef, roots: set[str]) -> list[
     return out
 
 
-def _marker_reason(lines: list[str], line: int) -> Optional[str]:
-    for k in (line, line - 1):
-        if line_has_marker(lines, k, MARKER):
-            return lines[k - 1].split(MARKER, 1)[1].lstrip(" :\t-").strip()
-    return None
-
-
 def find_unpruned_tree_walk(
     root: Union[str, Path],
     *,
@@ -94,27 +88,26 @@ def find_unpruned_tree_walk(
     check_scan(scan, min_files=min_files, allow_unparsed=allow_unparsed)
     out: list[Finding] = []
     for parsed in scan:
-        lines = parsed.source.splitlines()
+        lines = parsed.lines
         for fn in walk(parsed.tree):
             if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
             roots = _documented_roots(fn)
             if not roots:
                 continue
-            body = "\n".join(parsed.source.splitlines()[fn.lineno - 1 : fn.end_lineno])
+            body = "\n".join(parsed.lines[fn.lineno - 1 : fn.end_lineno])
             if any(token in body for token in _PRUNE_EVIDENCE):
                 continue
             for name, line in _walks(fn, roots):
-                reason = _marker_reason(lines, line)
+                reason = marker_reason(lines, MARKER, line)
                 if reason:
                     continue
-                suffix = "; the # tree-walk-ok marker needs a reason after it" if reason == "" else ""
                 out.append(
                     Finding(
                         parsed.rel,
                         line,
                         RULE,
-                        f"`{fn.name}` walks the repository root `{name}` without pruning `.claude/worktrees`; filter those parts out or use iter_files_pruned{suffix}",
+                        f"`{fn.name}` walks the repository root `{name}` without pruning `.claude/worktrees`; filter those parts out or use iter_files_pruned{marker_hint(MARKER, reason)}",
                     )
                 )
     return sorted(out, key=lambda f: (f.path, f.line))

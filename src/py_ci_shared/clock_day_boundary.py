@@ -32,6 +32,7 @@ from typing import Any, Optional, Union
 
 from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ScanResult, scan_python
 from ._core.node_index import walk as _fast_walk
+from ._core.markers import has_marker, own_lines
 from ._gate_run import enforce_findings
 
 __all__ = ["REFRESH_FLAG", "assert_no_clock_day_boundary", "find_clock_day_boundary"]
@@ -47,7 +48,7 @@ _LIFETIME_CLAIMS = frozenset({"exp", "iat", "nbf"})
 _NORMALISERS = re.compile(r"//\s*86400|\.replace\(\s*hour|\.date\(\)")
 _FREEZER_DECORATORS = re.compile(r"freeze_time|time_machine|travel|freezegun")
 _FREEZER_FIXTURES = frozenset({"freezer", "time_machine", "frozen_time", "mock_time", "fake_clock"})
-_MARKER = re.compile(r"#\s*clock-ok:\s*\S")
+_MARKER = "clock-ok"
 #: Words that say a test is about calendar days: without one, an hour-shift is an mtime or a duration, not a boundary.
 _DAY_WORDS = frozenset({"day", "days", "daily", "midnight", "today", "yesterday", "tomorrow", "calendar", "cursor", "utc_day", "dayofweek"})
 _FunctionNode = Union[ast.FunctionDef, ast.AsyncFunctionDef]
@@ -156,7 +157,7 @@ def _fn_findings(rel: str, fn: _FunctionNode, aliases: ImportAliases, lines: lis
             if not _is_clock(reading, aliases, clocks) or not _crosses_part_of_a_day(_offset_seconds(offset, aliases)):
                 continue
             line = lines[node.lineno - 1] if node.lineno <= len(lines) else ""
-            if _NORMALISERS.search(line) or _MARKER.search(line) or _in_lifetime_claim(fn, node):
+            if _NORMALISERS.search(line) or has_marker(lines, _MARKER, *own_lines(node)) or _in_lifetime_claim(fn, node):
                 continue
             message = f"{fn.name} shifts the real clock by part of a day (`{unparse_stable(node)[:80]}`): pin both ends to a fixed instant"
             out.append(Finding(rel, node.lineno, RULE, message))
@@ -178,7 +179,7 @@ def find_clock_day_boundary(
         if not any(word in lowered for word in _DAY_WORDS):
             continue  # a test is judged only when its name, identifiers or strings spell a day word (`_speaks_of_days`): a file without one has no finding
         aliases = ImportAliases.from_tree(f.tree)
-        lines = f.source.splitlines()
+        lines = f.lines
         for fn in (n for n in _fast_walk(f.tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
             findings.extend(_fn_findings(f.rel, fn, aliases, lines))
     findings.sort(key=lambda x: (x.path, x.line))
@@ -210,5 +211,5 @@ def assert_no_clock_day_boundary(
         baseline_path=baseline_path,
         refresh=refresh,
         request=request,
-        guidance="pin both instants (or freeze the clock) so the test means the same thing at 23:30 UTC",
+        guidance="pin both instants (or freeze the clock) so the test means the same thing at 23:30 UTC; accept a line with `# clock-ok: <reason>`",
     )

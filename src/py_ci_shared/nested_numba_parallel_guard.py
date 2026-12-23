@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Baseline, Finding, scan_python, walk
+from ._core.markers import has_marker, own_lines
 
 __all__ = [
     "DEFAULT_GUARD",
@@ -125,15 +126,6 @@ def _dispatch_tables(tree: ast.AST) -> "dict[str, set[str]]":
     return tables
 
 
-def _marked(lines: "list[str]", numbers: "list[int]") -> bool:
-    for number in numbers:
-        if 0 < number <= len(lines):
-            line = lines[number - 1]
-            if "#" in line and MARKER in line[line.index("#") :]:
-                return True
-    return False
-
-
 @dataclass
 class _Graph:
     guard: str
@@ -155,7 +147,7 @@ class _Graph:
             self.kernels.add(fn.name)
         for call in walk(fn):
             rule = _pool_rule(call) if isinstance(call, ast.Call) else None
-            if rule is not None and not _marked(lines, [call.lineno, fn.lineno]):  # type: ignore[attr-defined]
+            if rule is not None and not any(has_marker(lines, MARKER, *own_lines(n)) for n in (call, fn)):
                 self.pools.append((rel, fn.name, call.lineno, rule))  # type: ignore[attr-defined]
 
     def reachable(self, rel: str, name: str, depth: int) -> "dict[str, str]":
@@ -182,7 +174,7 @@ def _build(scan: "object", guard: str, skip_dirs: "frozenset[str]") -> _Graph:
         if skip_dirs & set(parsed.rel.split("/")):
             continue
         tables = _dispatch_tables(parsed.tree)
-        lines = parsed.source.splitlines()
+        lines = parsed.lines
         for node in walk(parsed.tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 graph.add_function(parsed.rel, node, tables, lines)

@@ -19,8 +19,8 @@ from typing import Union
 
 from ._core import Finding, child_nodes
 from ._core.corpus import iter_files_pruned
+from ._core.markers import has_marker, own_lines
 from ._core.scan import scan_python
-from ._core.source import comment_tokens
 from ._core.unparse import unparse_stable
 
 __all__ = ["DEFAULT_HEAVY_CALLS", "RULE", "WAIVER", "assert_no_fit_at_test_module_import", "find_fit_at_test_module_import"]
@@ -54,10 +54,6 @@ def _import_time_nodes(tree: ast.Module) -> Iterator[ast.AST]:
         stack.extend(child_nodes(node))
 
 
-def _waived_lines(source: str) -> set[int]:
-    return {line for line, text in comment_tokens(source) if WAIVER in text}
-
-
 def _heavy_import_time_calls(tree: ast.Module, heavy: frozenset[str]) -> Iterator[ast.Call]:
     for node in _import_time_nodes(tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in heavy:
@@ -74,10 +70,8 @@ def find_fit_at_test_module_import(tests_root: PathLike, *, heavy_calls: Sequenc
     heavy = frozenset(heavy_calls)
     out: list[Finding] = []
     for parsed in scan:
-        waived = _waived_lines(parsed.source)
         for call in _heavy_import_time_calls(parsed.tree, heavy):
-            span = set(range(call.lineno, (call.end_lineno or call.lineno) + 1))
-            if span & waived:
+            if has_marker(parsed.lines, WAIVER, *own_lines(call)):
                 continue
             text = unparse_stable(call)[:120]
             out.append(

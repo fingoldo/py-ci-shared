@@ -31,8 +31,9 @@ from typing import Optional, Union
 
 from ._core import Finding, ImportAliases, child_nodes, walk
 from ._core.gate_contract import check_scan
+from ._core.markers import marker_hint, marker_reason, own_lines
 from ._core.shared_helpers import is_test_path
-from ._gate_report import line_has_marker, scan_tree, skip_set
+from ._gate_report import scan_tree, skip_set
 
 __all__ = ["MARKER", "RULE", "assert_thread_lifecycle", "find_thread_lifecycle"]
 
@@ -104,13 +105,6 @@ def _in_context_manager_class(call: ast.Call, parents: dict[ast.AST, ast.AST]) -
     return {"__enter__", "__exit__"} <= names
 
 
-def _marker_reason(lines: list[str], line: int) -> Optional[str]:
-    for k in (line, line - 1):
-        if line_has_marker(lines, k, MARKER):
-            return lines[k - 1].split(MARKER, 1)[1].lstrip(" :\t-").strip()
-    return None
-
-
 def _accepted(call: ast.Call, tree: ast.Module, parents: dict[ast.AST, ast.AST], test_file: bool) -> bool:
     if _is_daemon_kw(call) or _in_context_manager_class(call, parents):
         return True
@@ -141,23 +135,22 @@ def find_thread_lifecycle(
     for parsed in scan:
         aliases = ImportAliases.from_tree(parsed.tree)
         parents = _parents(parsed.tree)
-        lines = parsed.source.splitlines()
+        lines = parsed.lines
         test_file = is_test_path(parsed.rel)
         for node in walk(parsed.tree):
             if not (isinstance(node, ast.Call) and aliases.qualified_name(node.func) == "threading.Thread"):
                 continue
             if _accepted(node, parsed.tree, parents, test_file):
                 continue
-            reason = _marker_reason(lines, node.lineno)
+            reason = marker_reason(lines, MARKER, *own_lines(node))
             if reason:
                 continue
-            suffix = "; the # thread-ok marker needs a reason after it" if reason == "" else ""
             out.append(
                 Finding(
                     parsed.rel,
                     node.lineno,
                     RULE,
-                    f"non-daemon `threading.Thread` is never joined, daemonised, or owned by a context manager; it keeps the interpreter alive at exit{suffix}",
+                    f"non-daemon `threading.Thread` is never joined, daemonised, or owned by a context manager; it keeps the interpreter alive at exit{marker_hint(MARKER, reason)}",
                 )
             )
     return sorted(out, key=lambda f: (f.path, f.line))

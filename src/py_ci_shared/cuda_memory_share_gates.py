@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 from ._core import Baseline, Finding, refresh_requested, nodes_of, scan_python, walk
+from ._core.markers import has_marker
 from ._core.ast_try import TRY_NODES
 
 __all__ = ["DEFAULT_NOTE", "REFRESH_FLAG", "MARKER", "RULE", "assert_cuda_memory_share_gates", "find_cuda_memory_share_gates"]
@@ -66,18 +67,6 @@ def _share_literal(node: ast.AST, constants: "dict[str, float]") -> Optional[flo
     if isinstance(node, ast.Name) and node.id in constants:
         return constants[node.id]
     return None
-
-
-def _marked(lines: "list[str]", first: int, last: int) -> bool:
-    for number in range(max(first, 1), min(last, len(lines)) + 1):
-        line = lines[number - 1]
-        if "#" not in line:
-            continue
-        tail = line[line.index("#") :]
-        position = tail.find(MARKER)
-        if position >= 0 and tail[position + len(MARKER) :].strip():
-            return True
-    return False
 
 
 def _statement_spans(tree: ast.Module) -> "dict[int, tuple[int, int]]":
@@ -133,7 +122,7 @@ def _findings_in(tree: ast.Module, rel: str, lines: "list[str]") -> "list[Findin
         if not message:
             continue
         first, last = spans.get(node.lineno, (node.lineno, getattr(node, "end_lineno", node.lineno) or node.lineno))
-        if _marked(lines, first, last):
+        if has_marker(lines, MARKER, first, last):
             continue
         found.setdefault(node.lineno, Finding(rel, node.lineno, RULE, message))
     return list(found.values())
@@ -155,7 +144,7 @@ def find_cuda_memory_share_gates(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: "list[Finding]" = []
     for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source.splitlines()))
+        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.lines))
     return sorted(out, key=lambda f: (f.path, f.line))
 
 

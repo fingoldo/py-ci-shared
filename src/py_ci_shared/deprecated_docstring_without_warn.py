@@ -32,7 +32,8 @@ from typing import Optional, Union
 from ._core import Finding, ImportAliases
 from ._core import walk as shared_walk
 from ._core.gate_contract import check_scan
-from ._gate_report import line_has_marker, scan_tree, skip_set
+from ._core.markers import marker_hint, marker_reason, own_lines
+from ._gate_report import scan_tree, skip_set
 
 __all__ = ["MARKER", "RULE", "assert_deprecated_docstrings_warn", "find_deprecated_docstrings_without_warn"]
 
@@ -78,16 +79,6 @@ def _is_warner(qualified: str) -> bool:
     return ".".join(qualified.split(".")[-2:]) in _WARNERS
 
 
-def _marker(source: str, line: int) -> Optional[str]:
-    """The reason after ``# deprecated-ok:`` on *line* or the one above; "" for a marker with no reason; None without one."""
-    lines = source.splitlines()
-    for number in (line, line - 1):
-        if line_has_marker(lines, number, MARKER):
-            comment = lines[number - 1].split("#", 1)[1]
-            return comment.split(MARKER, 1)[1].lstrip(" :\t-").strip()
-    return None
-
-
 def find_deprecated_docstrings_without_warn(
     root: Union[str, Path],
     *,
@@ -108,17 +99,16 @@ def find_deprecated_docstrings_without_warn(
         for fn, name, public in _functions(parsed.tree.body, True):
             if not public or not _claims_deprecation(fn) or _signals_deprecation(fn, aliases):
                 continue
-            reason = _marker(parsed.source, fn.lineno)
+            reason = marker_reason(parsed.lines, MARKER, *own_lines(fn))
             if reason:
                 continue
-            suffix = "; the # deprecated-ok marker needs a reason after it" if reason == "" else ""
             out.append(
                 Finding(
                     parsed.rel,
                     fn.lineno,
                     RULE,
                     f"`{name}` is documented as deprecated but neither calls warnings.warn nor carries a deprecated decorator, "
-                    f"so callers get no warning; add one, or mark # deprecated-ok: <reason>{suffix}",
+                    f"so callers get no warning; add one{marker_hint(MARKER, reason)}",
                 )
             )
     return sorted(out, key=lambda f: (f.path, f.line))

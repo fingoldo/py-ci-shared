@@ -43,7 +43,8 @@ from typing import Any, Optional, Union
 from ._core import Finding, ParsedFile, ScanResult
 from ._core.node_index import postorder_fold
 from ._core.node_index import walk as _fast_walk
-from ._gate_report import enclosing_functions, line_has_marker, report, scan_tree, skip_set
+from ._core.markers import has_marker, own_lines
+from ._gate_report import enclosing_functions, report, scan_tree, skip_set
 
 __all__ = ["DEFAULT_NAMES", "RULE", "REFRESH_FLAG", "find_hardcoded_token_ceilings", "assert_no_hardcoded_token_ceilings"]
 
@@ -270,12 +271,12 @@ _SHAPES = {
 
 
 def _file_findings(parsed: ParsedFile, names: frozenset[str], allow_below: int) -> list[Finding]:
-    lines = parsed.source.splitlines()
+    lines = parsed.lines
     functions = enclosing_functions(parsed.tree)
     out: list[Finding] = []
     for node, name, value, shape in _sites(parsed.tree, names):
         line = getattr(node, "lineno", 1)
-        if value == 0 or value < allow_below or line_has_marker(lines, line, MARKER):
+        if value == 0 or value < allow_below or has_marker(lines, MARKER, *own_lines(node), bare=True):
             continue
         where = functions.get(id(node), "<module>")
         out.append(Finding(parsed.rel, line, RULE, f"{where}: " + _SHAPES[shape].format(name=name, value=value)))
@@ -327,7 +328,7 @@ def assert_no_hardcoded_token_ceilings(
         findings,
         gate="hardcoded-token-ceilings",
         flag=REFRESH_FLAG,
-        guidance="derive the ceiling from the provider/model (its advertised max output, fitted to the context window), never a round guess",
+        guidance="derive the ceiling from the provider/model (its advertised max output, fitted to the context window), never a round guess; accept one with `# token-ceiling-ok: <reason>`",
         parsed_count=scan.parsed_count,
         problems=scan.unparsed,
         min_files=min_files,

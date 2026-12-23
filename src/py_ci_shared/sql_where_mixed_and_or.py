@@ -31,7 +31,8 @@ from typing import Optional, Union
 
 from ._core import Finding, walk
 from ._core.gate_contract import check_scan
-from ._gate_report import line_has_marker, scan_tree, skip_set
+from ._core.markers import marker_hint, marker_reason, own_lines
+from ._gate_report import scan_tree, skip_set
 
 __all__ = ["MARKER", "RULE", "assert_sql_where_mixed_and_or", "find_sql_where_mixed_and_or"]
 
@@ -173,16 +174,6 @@ def _docstring_ids(tree: ast.Module) -> set[int]:
     return ids
 
 
-def _marker(source: str, line: int) -> Optional[str]:
-    """The reason after ``# sql-precedence-ok:`` on *line* or the one above; "" for no reason; None without a marker."""
-    lines = source.splitlines()
-    for number in (line, line - 1):
-        if line_has_marker(lines, number, MARKER):
-            comment = lines[number - 1].split("#", 1)[1]
-            return comment.split(MARKER, 1)[1].lstrip(" :\t-").strip()
-    return None
-
-
 def find_sql_where_mixed_and_or(
     root: Union[str, Path],
     *,
@@ -207,16 +198,15 @@ def find_sql_where_mixed_and_or(
             clauses = _mixed_clauses(text)
             if not clauses:
                 continue
-            reason = _marker(parsed.source, node.lineno)
+            reason = marker_reason(parsed.lines, MARKER, *own_lines(node))
             if reason:
                 continue
-            suffix = "; the # sql-precedence-ok marker needs a reason after it" if reason == "" else ""
             out.extend(
                 Finding(
                     parsed.rel,
                     node.lineno,
                     RULE,
-                    f"WHERE mixes AND and OR at one level: `{clause}`; bracket one side so the arms bind as written{suffix}",
+                    f"WHERE mixes AND and OR at one level: `{clause}`; bracket one side so the arms bind as written{marker_hint(MARKER, reason)}",
                 )
                 for clause in clauses
             )

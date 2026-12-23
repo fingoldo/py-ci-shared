@@ -38,7 +38,7 @@ from typing import Any, Callable, Optional, Union
 
 from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ScanResult, scan_python
 from ._core.node_index import walk as _fast_walk
-from ._gate_report import line_has_marker
+from ._core.markers import has_marker
 from ._gate_run import enforce_findings
 
 __all__ = [
@@ -271,12 +271,6 @@ def _class_findings(rel: str, cls: ast.ClassDef, aliases: ImportAliases, module_
     return out
 
 
-def _marked(lines: list[str], line: int) -> bool:
-    """``# pickle-ok:`` on *line*, or alone on the comment line above it."""
-    above = lines[line - 2].lstrip().startswith("#") if 2 <= line <= len(lines) + 1 else False
-    return line_has_marker(lines, line, MARKER) or (above and line_has_marker(lines, line - 1, MARKER))
-
-
 def find_pickle_state_gaps(
     root: Union[str, Path, Iterable[Union[str, Path]]],
     *,
@@ -289,10 +283,10 @@ def find_pickle_state_gaps(
     for f in scan:
         aliases = ImportAliases.from_tree(f.tree)
         module_collections = _string_collections(f.tree.body)
-        lines = f.source.splitlines()
+        lines = f.lines
         for node in _fast_walk(f.tree):
             if isinstance(node, ast.ClassDef):
-                findings.extend(x for x in _class_findings(f.rel, node, aliases, module_collections) if not _marked(lines, x.line))
+                findings.extend(x for x in _class_findings(f.rel, node, aliases, module_collections) if not has_marker(lines, MARKER, x.line))
     findings.sort(key=lambda x: (x.path, x.line))
     return findings, scan
 
@@ -322,5 +316,5 @@ def assert_no_pickle_state_gaps(
         baseline_path=baseline_path,
         refresh=refresh,
         request=request,
-        guidance="drop the attribute in __getstate__ (and rebuild it lazily), or add __getstate__/__setstate__",
+        guidance="drop the attribute in __getstate__ (and rebuild it lazily), or add __getstate__/__setstate__; accept an attribute with `# pickle-ok: <reason>`",
     )

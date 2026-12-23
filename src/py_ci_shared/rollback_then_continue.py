@@ -13,7 +13,8 @@ savepoint (``begin_nested()``) or commits its own item (a ``.commit()`` in it, u
 as ``i % 100 == 0`` or ``len(batch) >= n``), and a loop that writes nothing (no ``add``/``merge``/``delete``/``flush``/``executemany``/``execute_values``/
 ``bulk_*``, no ``insert()``/``update()``/``delete()`` construct, no ``execute`` of a literal INSERT/UPDATE/DELETE/
 TRUNCATE/DDL statement): a read-only probe that rolls back to clear an aborted transaction is correct. This is a
-deliberately narrow, high-precision heuristic: false negatives are accepted.
+deliberately narrow, high-precision heuristic: false negatives are accepted. ``# rollback-continue-ok: <reason>`` on the ``except`` line,
+or alone above it, accepts the handler.
 
 Usage::
 
@@ -33,7 +34,8 @@ from typing import Any, Optional, Union
 
 from ._core import Finding, ParsedFile, child_nodes
 from ._core.node_index import walk as _fast_walk
-from ._gate_report import collect_findings, enclosing_functions, line_has_marker, report
+from ._core.markers import has_marker, own_lines
+from ._gate_report import collect_findings, enclosing_functions, report
 
 __all__ = ["RULE", "REFRESH_FLAG", "find_rollback_then_continue", "assert_no_rollback_then_continue"]
 
@@ -226,7 +228,7 @@ def _loop_trys(tree: ast.AST) -> Iterator[tuple[Any, Any]]:
 
 
 def _file_findings(parsed: ParsedFile) -> list[Finding]:
-    lines = parsed.source.splitlines()
+    lines = parsed.lines
     functions = enclosing_functions(parsed.tree)
     out: list[Finding] = []
     for loop, node in _loop_trys(parsed.tree):
@@ -234,7 +236,7 @@ def _file_findings(parsed: ParsedFile) -> list[Finding]:
             continue
         looped_writes = _writes(loop.body)
         for handler in node.handlers:
-            if not _rolls_back(handler.body) or line_has_marker(lines, handler.lineno, MARKER):
+            if not _rolls_back(handler.body) or has_marker(lines, MARKER, *own_lines(handler)):
                 continue
             if not (looped_writes or _writes_through(loop.body, _rollback_receivers(handler.body))):
                 continue
@@ -275,7 +277,7 @@ def assert_no_rollback_then_continue(
         findings,
         gate="rollback-then-continue",
         flag=REFRESH_FLAG,
-        guidance="give each item a savepoint (begin_nested), or reset the batch accumulators / re-raise after rollback()",
+        guidance="give each item a savepoint (begin_nested), or reset the batch accumulators / re-raise after rollback(); accept a handler with `# rollback-continue-ok: <reason>`",
         parsed_count=scan.parsed_count,
         problems=scan.unparsed,
         min_files=min_files,

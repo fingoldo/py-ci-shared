@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, child_nodes, nodes_of, scan_python, walk
+from ._core.markers import has_marker
 
 __all__ = ["MARKER", "RULE", "assert_cuda_fallback_logged", "find_cuda_fallback_logged"]
 
@@ -89,19 +90,6 @@ def _logs_or_raises(stmts: "Iterable[ast.AST]", log_roots: "tuple[str, ...]") ->
     return any(isinstance(n, ast.Raise) or _is_log_call(n, log_roots) for stmt in stmts for n in walk(stmt))
 
 
-def _marked(handler: ast.ExceptHandler, py_lines: "list[str]") -> bool:
-    last = getattr(handler, "end_lineno", None) or handler.lineno
-    for number in range(handler.lineno, last + 1):
-        if 0 < number <= len(py_lines):
-            line = py_lines[number - 1]
-            if "#" in line:
-                comment = line[line.index("#") :]
-                at = comment.find(MARKER)
-                if at >= 0 and comment[at + len(MARKER) :].strip():
-                    return True
-    return False
-
-
 def _parent_map(tree: ast.AST) -> "dict[int, ast.AST]":
     return {id(child): node for node in walk(tree) for child in child_nodes(node)}
 
@@ -145,7 +133,7 @@ def _findings_in(
             names = _caught(handler)
             if names and all(n.rsplit(".", 1)[-1] in excluded for n in names):
                 continue
-            if _logs_or_raises(handler.body, log_roots) or _marked(handler, py_lines):
+            if _logs_or_raises(handler.body, log_roots) or has_marker(py_lines, MARKER, handler.lineno, handler.end_lineno):
                 continue
             trivial = all(isinstance(s, _TRIVIAL) or (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant)) for s in handler.body)
             if trivial and (
@@ -189,7 +177,7 @@ def find_cuda_fallback_logged(
             _findings_in(
                 parsed.tree,
                 parsed.rel,
-                parsed.source.splitlines(),
+                parsed.lines,
                 gpu_modules=gpu_modules,
                 excluded=excluded_errors,
                 broad=broad_errors,

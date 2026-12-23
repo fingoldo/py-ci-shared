@@ -9,18 +9,18 @@ existed to stop:
 * ``gate_returns_true``: an ``except`` handler returns ``True`` inside a function whose name says it decides
   (``*gate*``, ``*filter*``, ``*check*``, ``*_ok``), so an error reads as a pass.
 * ``quiet_substitution``: an ``except`` handler assigns a replacement value and logs only at DEBUG/INFO, so the fallback
-  is taken silently. A ``# best-effort:`` comment on the ``except`` line (or the line above) marks a handler whose
+  is taken silently. ``# best-effort: <reason>`` on the ``except`` line, or alone above it, marks a handler whose
   fallback is genuinely inconsequential, and is honoured.
 * ``finite_guarded_reject``: a reject guarded by ``isfinite(x) and x >= thr`` (or ``>``, ``<``, ``<=``): NaN and inf skip
   the rejection, so the candidate whose score could not be computed is the one that passes.
 * ``silent_default_return``: an ``except`` handler whose whole body is one ``return`` (a literal, a name such as ``default``,
   a call such as ``failed()``, or a bare ``return``) and that logs nothing, so the failure reaches the caller as an ordinary
-  value. A ``# best-effort:`` marker on the ``except`` line (or the line above) honours a fallback that cannot change a result.
+  value. ``# best-effort: <reason>``, placed the same way, honours a fallback that cannot change a result.
   A handler another rule already reports (``except: return True`` in a deciding function) is not reported a second time.
 
   Fail-closed predicates are exempt: a predicate-named function (``is_*``, ``has_*``, ``can_*``, ``verify*``, ``check*``, ``valid*``, ``*_ok``,
   ``*_trusted``, ``*_valid``, ``*_verified``, ``*_usable``, ``*_available``) whose handler returns ``False``/``None``/``0``/``''`` denies on error, and a
-  ``# fail-closed: <reason>`` marker on the ``except`` line (or the line above) documents the same for any other name. ``return True`` still counts.
+  ``# fail-closed: <reason>``, placed the same way, documents the same for any other name. ``return True`` still counts.
 
 * ``gate_swallows_error``: in a gate-named function an ``except`` for ``Exception``, ``OSError``, ``SyntaxError``, ``ValueError`` (or a bare one) whose whole
   body is ``pass``, ``continue``, ``sys.exit(0)``, ``pytest.skip(...)`` or ``print(...)``: the failure ends as a pass. Logging at WARNING or above, raising, or a
@@ -53,6 +53,7 @@ from typing import Any, Optional, Union, cast
 from ._core.outcome import refresh_hint, refreshed_skip
 from ._core import BaselineGrowthError, ScanResult, child_nodes, dump_json, load_json, refresh_requested, scan_python, write_ratchet
 from ._core.node_index import nodes_of, parent_map, tree_memo, walk as _fast_walk
+from ._core.markers import has_marker, own_lines
 from ._core.scopes import iter_scopes
 
 __all__ = ["FailOpenHandler", "find_fail_open_handlers", "assert_no_new_fail_open_handlers", "DEFAULT_GATE_NAME_RE"]
@@ -152,9 +153,8 @@ def _assigns_a_value(handler: ast.ExceptHandler) -> bool:
 
 
 def _marked_best_effort(lines: list[str], handler: ast.ExceptHandler) -> bool:
-    """True when the ``except`` line or the line above carries the ``# best-effort:`` marker."""
-    i = handler.lineno - 1
-    return any(_BEST_EFFORT in lines[j] for j in (i - 1, i) if 0 <= j < len(lines))
+    """True when the handler carries ``# best-effort: <reason>``."""
+    return has_marker(lines, _BEST_EFFORT, *own_lines(handler))
 
 
 _FAILURE_LIST_RE = re.compile(r"fail|reject|drop|skip|error|bad|invalid|broken|unparsed|unreadable|problem|violation|missing|absent|unresolved", re.IGNORECASE)
@@ -369,8 +369,7 @@ def _fail_closed_predicate(returned: Optional[ast.expr], handler: ast.ExceptHand
         return False
     if _PREDICATE_NAME_RE.search(fn_name):
         return True
-    i = handler.lineno - 1
-    return any(_FAIL_CLOSED in lines[j] for j in (i - 1, i) if 0 <= j < len(lines))
+    return has_marker(lines, _FAIL_CLOSED, *own_lines(handler))
 
 
 def _silent_default_return(handler: ast.ExceptHandler, lines: list[str], fn_name: str = "", try_node: Optional[ast.Try] = None) -> bool:
@@ -569,7 +568,7 @@ def _scopes(tree: ast.Module) -> Iterator[tuple[str, _Scope]]:
 def _find_in_scan(scan: ScanResult, gate_re: re.Pattern) -> list[FailOpenHandler]:
     out: list[FailOpenHandler] = []
     for parsed in scan:
-        lines = parsed.source.splitlines()
+        lines = parsed.lines
         relevant = tree_memo(parsed.tree, "fail_open_handlers.relevant", partial(_relevant_ids, parsed.tree))
         try_of: dict[int, ast.Try] = {id(h): n for n in cast("list[ast.Try]", nodes_of(parsed.tree, *TRY_NODES)) for h in n.handlers}  # one table per tree, not a walk of every function's subtree
         for qual, node in _scopes(parsed.tree):
@@ -673,7 +672,7 @@ def _baseline_problems(
         problems.append(
             f"{len(new)} fail-open handler(s) in gate code -- a failure inside a gate must not disable the gate:\n  {lines}\n"
             "Reject (and record why) instead of keeping the candidate, log a substitution at WARNING, reject non-finite scores "
-            "explicitly, or, when the fallback genuinely cannot matter, mark the except line with '# best-effort: <reason>'."
+            "explicitly, or, when the fallback genuinely cannot matter, mark the except line with '# best-effort: <reason>' ('# fail-closed: <reason>' for one that denies on error)."
         )
     stale = sorted(scope for scope, n in allowed.items() if n > len(by_scope.get(scope, ())))
     if stale:

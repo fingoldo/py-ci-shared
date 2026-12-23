@@ -23,7 +23,7 @@ from .corpus import DEFAULT_EXCLUDE, iter_files, relative_posix
 from .errors import CorpusError, EmptyScanError, SourceError, UnparsedFilesError
 from .findings import UNPARSED_RULE, Finding
 from .memory import TREE_BYTES_PER_SOURCE_BYTE, parse_cache_budget_bytes
-from .source import parse_source, resolve_cached
+from .source import parse_source, resolve_cached, text_lines
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +39,11 @@ class ParsedFile:
 
     def __iter__(self) -> Iterator[object]:  # allows ``for path, tree, source in result``-style unpacking
         return iter((self.path, self.tree, self.source))
+
+    @property
+    def lines(self) -> list[str]:
+        """The lines of the source as the tree numbers them (``lines[node.lineno - 1]``); ``source.splitlines()`` counts some files differently."""
+        return text_lines(self.source)
 
 
 class LazyParsedFile(ParsedFile):

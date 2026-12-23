@@ -38,7 +38,7 @@ from typing import Optional, Union
 
 from ._core import walk as shared_walk
 from ._core.errors import SourceParseError, SourceReadError
-from ._core.source import parse_source, segment, source_lines
+from ._core.source import parse_source, segment, source_lines, text_lines
 from ._text_ratchet import DEFAULT_BASELINE_DIR, enforce_findings, is_test_path, normalize_line, record_finding, require_text_floor, text_scan
 
 __all__ = ["find_unscrubbed_git_spawns", "assert_no_new_unscrubbed_git_spawns"]
@@ -93,7 +93,7 @@ def _python_spawns(rel: str, path: Path, found: dict[str, str]) -> None:
     except (SourceParseError, SourceReadError) as exc:  # a file the gate cannot read is a finding, not a traceback (audit 41-T2)
         record_finding(found, f"{rel}: unparsable", f"cannot be parsed, so its git spawns cannot be checked: {exc}")
         return
-    lines = source.splitlines()
+    lines = text_lines(source)
     segment_lines = source_lines(source)
     assigned = _assigned_sources(segment_lines, tree)
     functions = {n.name: segment(segment_lines, n) or "" for n in tree.body if isinstance(n, ast.FunctionDef)}

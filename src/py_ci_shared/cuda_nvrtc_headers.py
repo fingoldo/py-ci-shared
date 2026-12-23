@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, scan_python
-from .cuda_kernel_integer_width import _Unit, _strip_comments, _units
+from .cuda_kernel_integer_width import _Unit, _strip_comments, _units, kernel_marked
 
 __all__ = ["FIXES", "MARKER", "RULE_MACRO", "assert_cuda_nvrtc_headers", "find_cuda_nvrtc_headers"]
 
@@ -61,13 +61,6 @@ _IDENT = re.compile(r"\b(" + "|".join(sorted(FIXES, key=len, reverse=True)) + r"
 _DEFINE = re.compile(r"^[ \t]*#[ \t]*define[ \t]+(\w+)", re.MULTILINE)
 _MATH_CONSTANTS = re.compile(r"^[ \t]*#[ \t]*include[ \t]*[<\"]math_constants\.h[>\"]", re.MULTILINE)
 _STRING = re.compile(r'"(?:[^"\\\n]|\\.)*"')
-_MARK = re.compile(r"(?://|#)[^\n]*?\bnvrtc-ok:[ \t]*(\S[^\n]*)")
-
-
-def _marked(unit: _Unit, py_lines: list[str]) -> bool:
-    if _MARK.search(unit.text):
-        return True
-    return any(0 < n <= len(py_lines) and _MARK.search(py_lines[n - 1]) for n in {unit.stmt_first, unit.stmt_last})
 
 
 def _unit_findings(unit: _Unit, rel: str, py_lines: list[str]) -> list[Finding]:
@@ -90,7 +83,7 @@ def _unit_findings(unit: _Unit, rel: str, py_lines: list[str]) -> list[Finding]:
                 f"`{name}` is undefined under NVRTC (no C headers are included): use {fix}, or mark `// nvrtc-ok: <reason>` when the build passes `-include` or a header path",
             )
         )
-    return [] if out and _marked(unit, py_lines) else out
+    return [] if out and kernel_marked(unit, py_lines, MARKER) else out
 
 
 def find_cuda_nvrtc_headers(
@@ -109,7 +102,7 @@ def find_cuda_nvrtc_headers(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: list[Finding] = []
     for parsed in scan:
-        py_lines = parsed.source.splitlines()
+        py_lines = parsed.lines
         aliases = ImportAliases.from_tree(parsed.tree)
         for unit in _units(parsed.tree, aliases):
             out.extend(_unit_findings(unit, parsed.rel, py_lines))

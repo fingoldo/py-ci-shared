@@ -49,6 +49,7 @@ import yaml
 
 from .ci_workflow_paths import workflow_files
 from ._core import Baseline, EmptyScanError, Finding, SourceError, UnparsedFilesError, read_source
+from ._core.markers import has_marker
 from .ci_install_covers_conftest import _LineLoader
 
 logger = logging.getLogger(__name__)
@@ -63,7 +64,7 @@ __all__ = [
 RULE = "ci-default-branch-never-cancelled"
 RULE_UNPARSED = "unparsed-file"
 DEFAULT_BRANCHES = ("main", "master")
-_OK_COMMENT = re.compile(r"#\s*cancel-ok:\s*\S")
+_OK_COMMENT = "cancel-ok"
 _EXPR = re.compile(r"\$\{\{((?:(?!\}\}).)*)\}\}", re.DOTALL)
 
 
@@ -361,7 +362,7 @@ def _check_site(site: _Site, branches: Sequence[str], text_lines: list[str], rel
     if not isinstance(block, dict) or "cancel-in-progress" not in block:
         return None
     line = _cancel_line(block)
-    if 0 < line <= len(text_lines) and _OK_COMMENT.search(text_lines[line - 1]):
+    if has_marker(text_lines, _OK_COMMENT, line):
         return None
     raw = block["cancel-in-progress"]
     for branch in branches:

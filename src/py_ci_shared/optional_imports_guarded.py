@@ -58,6 +58,7 @@ from typing import Any, Optional, Union
 from ._ci_install_parts import is_stdlib
 from ._core import Baseline, CorpusError, Finding, ParsedFile, ScanResult, parse_source, scan_python
 from ._core.gate_contract import check_scan
+from ._core.source import text_lines
 from ._import_graph import Declared, ModuleImport, ModuleIndex, distributions, is_sibling, module_level_imports, reach, read_declared
 
 __all__ = [
@@ -106,9 +107,9 @@ def _reachable(base: Path, pkgs: Sequence[Path], scan: ScanResult, modules: Sequ
     def imports_of(path: Path) -> list[ModuleImport]:
         known = parsed.get(path)
         if known is not None:
-            return module_level_imports(known.tree, known.source.splitlines())
+            return module_level_imports(known.tree, known.lines)
         source, tree = parse_source(path)
-        return module_level_imports(tree, source.splitlines())
+        return module_level_imports(tree, text_lines(source))
 
     starts: list[Path] = []
     for dotted in modules:
@@ -166,7 +167,7 @@ def _module_findings(
 ) -> list[Finding]:
     out: list[Finding] = []
     every_extra = declared.every_extra
-    for imp in module_level_imports(parsed.tree, parsed.source.splitlines()):
+    for imp in module_level_imports(parsed.tree, parsed.lines):
         if imp.level or not imp.module:
             continue
         top = imp.module.split(".")[0]

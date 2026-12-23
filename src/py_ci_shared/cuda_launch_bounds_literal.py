@@ -26,18 +26,13 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import DEFAULT_EXCLUDE, Baseline, Finding, scan_python
+from ._core.markers import has_marker
 
 __all__ = ["MARKER", "RULE", "assert_cuda_launch_bounds_literal", "find_cuda_launch_bounds_literal"]
 
 RULE = "cuda-literal-min-blocks"
 MARKER = "launch-bounds-ok:"
 _LITERAL = re.compile(r"__launch_bounds__\(\s*(\w+)\s*,\s*(\d+)\s*\)")
-
-
-def _suppressed(line: str) -> bool:
-    if MARKER not in line:
-        return False
-    return bool(line.split(MARKER, 1)[1].strip())
 
 
 def find_cuda_launch_bounds_literal(
@@ -59,11 +54,11 @@ def find_cuda_launch_bounds_literal(
     for parsed in scan:
         if "__launch_bounds__" not in parsed.source:
             continue
-        for number, line in enumerate(parsed.source.splitlines(), 1):
+        for number, line in enumerate(parsed.lines, 1):
             if "__launch_bounds__" not in line or line.lstrip().startswith(("#", "//")):
                 continue
             match = _LITERAL.search(line)
-            if match is None or _suppressed(line):
+            if match is None or any(has_marker(parsed.lines, MARKER, number, comment=opener) for opener in ("//", "#")):
                 continue
             threads, blocks = match.group(1), int(match.group(2))
             if threads.isdigit() and int(threads) * blocks <= max_resident_threads:

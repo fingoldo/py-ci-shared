@@ -126,7 +126,8 @@ def test_the_marker_on_the_read_the_write_or_the_definition_suppresses_it(tmp_pa
     assert _lines(tmp_path / "r", on_read) == []
     assert _lines(tmp_path / "w", on_write) == []
     assert _lines(tmp_path / "d", on_def) == []
-    assert _lines(tmp_path / "x", VIOLATION.replace("_REG.get(id(arr))", "_REG.get(id(arr))  # id-key-ok")) == []
+    assert _lines(tmp_path / "m", VIOLATION.replace("_REG.get(id(arr))", "_REG.get(\n        id(arr)\n    )  # id-key-ok: a strong ref")) == []
+    assert _lines(tmp_path / "x", VIOLATION.replace("_REG.get(id(arr))", "_REG.get(id(arr))  # id-key-ok")) == [9], "a marker without a reason"
     assert _lines(tmp_path / "n", VIOLATION.replace("_REG.get(id(arr))", "_REG.get(id(arr))  # other note")) == [9]
 
 

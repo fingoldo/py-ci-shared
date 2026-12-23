@@ -52,7 +52,7 @@ import logging
 from ._core.baseline import UNJUSTIFIED_MARKER, _parse_entries, is_unjustified, load_json
 from ._core.errors import BaselineError
 from ._core.git import GitError, run_git
-from ._core.source import parse_source
+from ._core.source import parse_source, text_lines
 from ._repo_symbol_scan import scan_symbols
 from ._core.corpus import DEFAULT_EXCLUDE, iter_files_pruned
 from .code_audit import DEFAULT_EXCLUDE_DIRS as _DEFAULT_EXCLUDE_DIRS
@@ -422,7 +422,7 @@ def scan_todo_markers(
         except (OSError, UnicodeDecodeError) as exc:
             unreadable.append(f"{py}: {exc}")
             continue
-        for lineno, line in enumerate(text.splitlines(), start=1):
+        for lineno, line in enumerate(text_lines(text), start=1):
             m = MARKER_LINE_RE.search(line)
             if not m:
                 continue

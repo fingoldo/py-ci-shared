@@ -59,12 +59,12 @@ from __future__ import annotations
 
 import ast
 from ._core.ast_try import TRY_NODES
-import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, child_nodes, scan_python, walk
+from ._core.markers import has_marker, own_lines
 from ._core.unparse import unparse_stable
 
 __all__ = [
@@ -84,7 +84,6 @@ RULE_DIVERGENT_SYNC = "numba-cuda-divergent-syncthreads"
 RULE_RMW = "numba-cuda-unsynchronised-rmw"
 RULE_FLOAT = "numba-cuda-float64-in-float32-kernel"
 
-_MARKER_RE = re.compile(r"#[^\n]*numba-cuda-ok:[ \t]*\S")
 _JIT = "numba.cuda.jit"
 _SYNCS = frozenset({"numba.cuda.syncthreads", "numba.cuda.syncthreads_count", "numba.cuda.syncthreads_and", "numba.cuda.syncthreads_or"})
 _THREAD_SOURCES = ("numba.cuda.threadIdx", "numba.cuda.grid", "numba.cuda.laneid")
@@ -529,15 +528,6 @@ def _float_findings(k: _Kernel, aliases: ImportAliases, rel: str, nodes: "list[a
     return out
 
 
-def _marked(finding_line: int, k: _Kernel, lines: "list[str]") -> bool:
-    first = min([k.node.lineno, *[d.lineno for d in k.node.decorator_list]])
-    header_end = max(first, k.node.body[0].lineno - 1) if k.node.body else k.node.lineno
-    for number in {finding_line, *range(first, header_end + 1)}:
-        if 0 < number <= len(lines) and _MARKER_RE.search(lines[number - 1]):
-            return True
-    return False
-
-
 def find_numba_cuda_kernels(
     root: Union[str, Path],
     *,
@@ -555,9 +545,10 @@ def find_numba_cuda_kernels(
     out: "list[Finding]" = []
     for parsed in scan:
         aliases = ImportAliases.from_tree(parsed.tree)
-        lines = parsed.source.splitlines()
+        lines = parsed.lines
         for k in kernel_functions(parsed.tree, aliases):
-            out.extend(f for f in _kernel_findings(k, aliases, parsed.rel) if not _marked(f.line, k, lines))
+            if not has_marker(lines, MARKER, *own_lines(k.node)):
+                out.extend(f for f in _kernel_findings(k, aliases, parsed.rel) if not has_marker(lines, MARKER, f.line))
     return sorted(out, key=lambda f: (f.path, f.line, f.rule))
 
 

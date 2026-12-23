@@ -54,6 +54,7 @@ from typing import TYPE_CHECKING, Any
 
 from ._core.outcome import refreshed_skip
 from ._core import BaselineGrowthError, dump_json, load_json, refresh_requested, register_refresh_options, write_ratchet
+from ._core.source import text_lines
 
 if TYPE_CHECKING:
     from .code_audit import Finding
@@ -182,7 +183,7 @@ def _exempt_by_marker(root: Path, f: "Finding") -> bool:
     from .code_audit import is_line_exempt
 
     try:
-        lines = (root / f.file).read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = text_lines((root / f.file).read_text(encoding="utf-8", errors="replace"))
     except OSError as exc:
         log.warning("cannot read %s to check its audit-exempt markers (%s); the finding stays", f.file, type(exc).__name__)
         return False

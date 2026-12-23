@@ -34,6 +34,7 @@ from typing import Optional, Union
 from ._core import Baseline, Finding, child_nodes, scan_python
 from ._core import walk as shared_walk
 from ._core.call_names import call_name_or_none as _call_name
+from ._core.markers import has_marker, own_lines
 
 __all__ = ["DEFAULT_GROUP_PARAMS", "DEFAULT_SPLITTERS", "RULE", "SUPPRESSION", "assert_group_blind_split", "find_group_blind_split"]
 
@@ -92,7 +93,7 @@ def _findings_in(
             if _guarded_by_groups_test(call, parents, func, mine):
                 continue
             seen.add(call.lineno)
-            if 1 <= call.lineno <= len(lines) and SUPPRESSION in lines[call.lineno - 1]:
+            if has_marker(lines, SUPPRESSION, *own_lines(call)):
                 continue
             out.append(
                 Finding(
@@ -126,7 +127,7 @@ def find_group_blind_split(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: list[Finding] = []
     for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source.splitlines(), group_params, splitters, allowed or {}))
+        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.lines, group_params, splitters, allowed or {}))
     return sorted(out, key=lambda f: (f.path, f.line))
 
 

@@ -38,7 +38,8 @@ from ._core.node_index import function_nodes
 from ._core.scopes import own_nodes
 from ._core import Finding, ImportAliases, ParsedFile, ScanResult, child_nodes
 from ._core.node_index import walk as _fast_walk
-from ._gate_report import line_has_marker, report, scan_tree, skip_set
+from ._core.markers import has_marker, own_lines
+from ._gate_report import report, scan_tree, skip_set
 from ._core.shared_helpers import module_statements as _module_statements
 
 __all__ = ["RULE_CACHE", "RULE_IMPORT", "REFRESH_FLAG", "find_thread_unsafe_module_state", "assert_thread_safe_module_caches"]
@@ -221,7 +222,7 @@ def _import_findings(parsed: ParsedFile, aliases: ImportAliases) -> list[Finding
     callees = _delayed_callees(parsed.tree, aliases)
     if not callees:
         return []
-    lines = parsed.source.splitlines()
+    lines = parsed.lines
     out: list[Finding] = []
     seen: set[int] = set()
     for func in function_nodes(parsed.tree):
@@ -231,7 +232,7 @@ def _import_findings(parsed: ParsedFile, aliases: ImportAliases) -> list[Finding
             if not isinstance(node, ast.ImportFrom) or node.module == "__future__" or id(node) in seen:
                 continue
             seen.add(id(node))
-            if line_has_marker(lines, node.lineno, IMPORT_MARKER):
+            if has_marker(lines, IMPORT_MARKER, *own_lines(node), bare=True):
                 continue
             names = ", ".join(a.name for a in node.names)
             module = "." * node.level + (node.module or "")
@@ -291,7 +292,7 @@ def assert_thread_safe_module_caches(
         findings,
         gate="module-cache-thread-safety",
         flag=REFRESH_FLAG,
-        guidance="guard the whole get-or-compute-or-evict sequence with a threading.Lock, and hoist `from X import` to module scope",
+        guidance="guard the whole get-or-compute-or-evict sequence with a threading.Lock, and hoist `from X import` to module scope; accept an import with `# joblib-import-race-ok: <reason>`",
         parsed_count=scan.parsed_count,
         problems=[] if allow_unparsed else scan.unparsed,
         min_files=min_files,

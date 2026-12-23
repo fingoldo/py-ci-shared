@@ -279,7 +279,7 @@ def _findings_in(parsed: ParsedFile, modules: dict[str, _Module], facts: Mapping
 
     out: list[Finding] = []
     aliases = ImportAliases.from_tree(parsed.tree)
-    src_lines = parsed.source.splitlines()
+    src_lines = parsed.lines
     for node in shared_walk(parsed.tree):
         if not isinstance(node, ast.Call):
             continue

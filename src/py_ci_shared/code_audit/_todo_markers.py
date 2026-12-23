@@ -13,6 +13,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from .._core.corpus import iter_files_pruned
+from .._core.source import text_lines
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +49,7 @@ def scan_todo_markers(
         except (OSError, UnicodeDecodeError) as exc:
             unreadable.append(f"{py}: {exc}")
             continue
-        for lineno, line in enumerate(text.splitlines(), start=1):
+        for lineno, line in enumerate(text_lines(text), start=1):
             m = MARKER_LINE_RE.search(line)
             if not m:
                 continue

@@ -39,12 +39,14 @@ from __future__ import annotations
 
 import ast
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, child_nodes, scan_python
 from ._core import walk as shared_walk
+from ._core.markers import has_marker
+from ._core.source import text_lines
 
 __all__ = ["RULE_LONG", "RULE_PRODUCT", "MARKER", "assert_cuda_kernel_integer_width", "find_cuda_kernel_integer_width"]
 
@@ -82,11 +84,6 @@ def _blank(match: "re.Match[str]") -> str:
 def _strip_comments(text: str) -> str:
     """*text* without C comments and without the content of string and character literals (``printf("a long way")`` is text, not a type)."""
     return _TOKEN.sub(_blank, text)
-
-
-def reasoned_marker(tail: str, marker: str) -> bool:
-    """Whether *tail* holds *marker* followed by a non-empty reason: a bare ``// width-ok:`` is not a review and does not suppress."""
-    return re.search(re.escape(marker) + r"[ \t]*\S", tail) is not None
 
 
 def _static_text(node: ast.AST, constants: dict[str, ast.AST]) -> Optional[str]:
@@ -195,17 +192,18 @@ def _statement_of(tree: ast.Module, target: ast.AST) -> Optional[ast.AST]:
     return None
 
 
-def _marked(unit: _Unit, kernel_lines: list[str], offset: int, py_lines: list[str]) -> bool:
-    """``// width-ok:`` on the line or the one above, in the kernel text; ``# width-ok:`` on the statement's ends."""
-    for index in (offset, offset - 1):
-        if 0 <= index < len(kernel_lines) and "//" in kernel_lines[index] and reasoned_marker(kernel_lines[index][kernel_lines[index].index("//") :], MARKER):
-            return True
-    for number in {unit.stmt_first, unit.stmt_last, unit.line}:
-        if 0 < number <= len(py_lines):
-            line = py_lines[number - 1]
-            if "#" in line and reasoned_marker(line[line.index("#") :], MARKER):
-                return True
-    return False
+def statement_marked(unit: _Unit, py_lines: Sequence[str], marker: str) -> bool:
+    """``# <marker>: <reason>`` at the Python statement that holds the kernel: on its first or last line, on the line where the string starts, or
+    directly above one of them."""
+    return any(has_marker(py_lines, marker, number) for number in sorted({unit.stmt_first, unit.line, unit.stmt_last}))
+
+
+def kernel_marked(unit: _Unit, py_lines: Sequence[str], marker: str, offset: Optional[int] = None) -> bool:
+    """``// <marker>: <reason>`` in the kernel text, on the 0-based line *offset* or directly above it (anywhere without an *offset*), or a
+    marker of the whole kernel (:func:`statement_marked`)."""
+    lines = unit.text.split("\n")
+    first, last = (1, len(lines)) if offset is None else (offset + 1, offset + 1)
+    return has_marker(lines, marker, first, last, comment="//") or statement_marked(unit, py_lines, marker)
 
 
 def _split_products(expr: str) -> Iterator[tuple[str, str]]:
@@ -319,11 +317,11 @@ def _wide_product_hits(code: str) -> list[tuple[int, str]]:
 
 def _unit_findings(unit: _Unit, rel: str, py_lines: list[str]) -> list[Finding]:
     code = _strip_comments(unit.text)
-    kernel_lines, code_lines = unit.text.split("\n"), code.split("\n")
+    code_lines = code.split("\n")
     out: list[Finding] = []
 
     def add(rule: str, offset: int, message: str) -> None:
-        if not _marked(unit, kernel_lines, offset, py_lines):
+        if not kernel_marked(unit, py_lines, MARKER, offset):
             out.append(Finding(rel, unit.line + offset, rule, message))
 
     wide = {position for m in _LONG_PAIR.finditer(code) for position in (m.start(), m.end() - 4)}  # both words of `long long`
@@ -345,7 +343,7 @@ def _unit_findings(unit: _Unit, rel: str, py_lines: list[str]) -> list[Finding]:
 
 
 def _findings_in(parsed_tree: ast.Module, source: str, rel: str, aliases: ImportAliases) -> list[Finding]:
-    py_lines = source.splitlines()
+    py_lines = text_lines(source)
     out: list[Finding] = []
     for unit in _units(parsed_tree, aliases):
         out.extend(_unit_findings(unit, rel, py_lines))

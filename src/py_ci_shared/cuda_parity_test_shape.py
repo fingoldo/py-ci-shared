@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Baseline, Finding, nodes_of, scan_python
+from ._core.markers import has_marker, own_lines
 
 __all__ = ["MARKER", "RULE", "assert_cuda_parity_test_shape", "find_cuda_parity_test_shape"]
 
@@ -101,18 +102,6 @@ def _seed_sources(fn: "ast.FunctionDef | ast.AsyncFunctionDef") -> int:
     return count
 
 
-def _marked(fn: "ast.FunctionDef | ast.AsyncFunctionDef", lines: "list[str]") -> bool:
-    end = getattr(fn, "end_lineno", None) or fn.lineno
-    for number in range(fn.lineno - len(fn.decorator_list) - 1, end + 1):
-        if 0 < number <= len(lines):
-            line = lines[number - 1]
-            if "#" in line:
-                comment = line[line.index("#") :]
-                if MARKER in comment and comment.split(MARKER, 1)[1].strip():
-                    return True
-    return False
-
-
 def _is_parity_test(fn: "ast.FunctionDef | ast.AsyncFunctionDef") -> bool:
     gpu = host = compares = False
     calls = list(nodes_of(fn, ast.Call))
@@ -150,11 +139,11 @@ def find_cuda_parity_test_shape(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: "list[Finding]" = []
     for parsed in scan:
-        lines = parsed.source.splitlines()
+        lines = parsed.lines
         for fn in nodes_of(parsed.tree, ast.FunctionDef, ast.AsyncFunctionDef):
             if not fn.name.startswith("test") or _NOT_PARITY.search(fn.name):
                 continue
-            if not _is_parity_test(fn) or _seed_sources(fn) >= 2 or _marked(fn, lines):
+            if not _is_parity_test(fn) or _seed_sources(fn) >= 2 or has_marker(lines, MARKER, own_lines(fn)[0], fn.end_lineno):
                 continue
             out.append(
                 Finding(

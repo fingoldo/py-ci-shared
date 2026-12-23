@@ -14,7 +14,7 @@ module and stays silent on anything it cannot bind (a kernel passed as a paramet
 Not reported: ``pow2=True`` or any non-literal ``pow2=`` argument, a result that is assigned more than once in its function (the caller adjusts it), a call wrapped in another call
 (``min(cap, block_size_for(...))``), a name that cannot be bound, a kernel declaring its contract.
 
-Suppression: ``# pow2-ok: <reason>`` on a line of the call (how the host guarantees a power of two); ``// pow2-ok: <reason>`` in the kernel text declares the contract there. An empty reason does not suppress.
+Suppression: ``# pow2-ok: <reason>`` on a line of the call (how the host guarantees a power of two); ``// pow2-ok: <reason>`` in the kernel, or alone above it, declares the contract there. An empty reason does not suppress.
 
 Measured on the mlframe snapshot of 2026-11-16: 0 hits. This is a cheap regression guard (documented as such, canary proves it fires); the one candidate the first draft reported, a warp-shuffle
 `for (off = 16; off > 0; off >>= 1)` in `_pairs_analytic_gpu.py`, is why a literal start is excluded.
@@ -32,9 +32,11 @@ from __future__ import annotations
 import ast
 import re
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Optional, Union
 
 from ._core import Finding, nodes_of, scan_python, walk
+from ._core.markers import has_marker, own_lines
+from ._core.source import text_lines
 
 __all__ = ["MARKER", "RULE", "assert_cuda_tree_reduction_block", "find_cuda_tree_reduction_block"]
 
@@ -43,11 +45,12 @@ MARKER = "pow2-ok:"
 _HELPER = "block_size_for"
 _KERNEL = re.compile(r"__global__\s+(?:__launch_bounds__\s*\([^)]*\)\s*)?void\s+(\w+)\s*\(")
 _HALVING = re.compile(r"for\s*\(\s*(?:unsigned\s+|int\s+|uint\w*\s+)?\w+\s*=\s*([^;{}]*);[^;{}]*;\s*\w+\s*(?:>>=\s*1|/=\s*2)\s*\)")
-_CONTRACT = re.compile(r"&\s*\(\s*\w+(?:\.\w+)?\s*-\s*1\s*\)|__trap\s*\(|pow2-ok:\s*\S")
+_CONTRACT = re.compile(r"&\s*\(\s*\w+(?:\.\w+)?\s*-\s*1\s*\)|__trap\s*\(")
 
 
-def _kernel_bodies(text: str) -> "dict[str, str]":
-    out: "dict[str, str]" = {}
+def _kernel_spans(text: str) -> "dict[str, tuple[int, int, int]]":
+    """Kernel name -> where its declaration, its body and what follows it start."""
+    out: "dict[str, tuple[int, int, int]]" = {}
     for match in _KERNEL.finditer(text):
         start = text.find("{", match.end())
         if start < 0:
@@ -58,34 +61,28 @@ def _kernel_bodies(text: str) -> "dict[str, str]":
             if depth == 0:
                 break
             i += 1
-        out[match.group(1)] = text[start : i + 1]
+        out[match.group(1)] = (match.start(), start, i + 1)
     return out
+
+
+def _needs_pow2(text: str, head: int, start: int, end: int) -> bool:
+    """The kernel halves a width that is no literal, and neither its code nor a reviewer says that the width is a power of two."""
+    body = text[start:end]
+    if all(m.group(1).strip().isdigit() for m in _HALVING.finditer(body)) or _CONTRACT.search(body):
+        return False
+    return not has_marker(text_lines(text), MARKER, text.count("\n", 0, head) + 1, text.count("\n", 0, end) + 1, comment="//")
 
 
 def _tree_kernels(tree: ast.Module) -> "set[str]":
     names: "set[str]" = set()
     for node in nodes_of(tree, ast.Constant):
         if isinstance(node.value, str) and "__global__" in node.value:
-            for name, body in _kernel_bodies(node.value).items():
-                if any(not m.group(1).strip().isdigit() for m in _HALVING.finditer(body)) and not _CONTRACT.search(body):
-                    names.add(name)
+            names.update(name for name, span in _kernel_spans(node.value).items() if _needs_pow2(node.value, *span))
     return names
 
 
 def _strings(node: ast.AST) -> "set[str]":
     return {n.value for n in walk(node) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
-
-
-def _marked(lines: "list[str]", node: Any) -> bool:
-    first, last = node.lineno, getattr(node, "end_lineno", None) or node.lineno
-    for number in range(first, min(last, len(lines)) + 1):
-        tail = lines[number - 1]
-        if "#" in tail:
-            tail = tail[tail.index("#") :]
-            position = tail.find(MARKER)
-            if position >= 0 and tail[position + len(MARKER) :].strip():
-                return True
-    return False
 
 
 def _pow2_arg(call: ast.Call) -> bool:
@@ -139,7 +136,7 @@ def _bound_kernels(values: "list[ast.AST]", functions: "dict[str, ast.AST]", tre
 def _unchecked_call(stmt: ast.Assign, local: "dict[str, list[ast.AST]]", lines: "list[str]") -> "Optional[ast.Call]":
     """The ``block_size_for`` call a plain assignment stores unchanged and unmarked, or ``None``."""
     call = _helper_call(stmt.value)  # the result is used as is; a wrapper (bit rounding, a min with a cap) is the caller's own adjustment
-    if call is None or not call.args or _pow2_arg(call) or _marked(lines, call):
+    if call is None or not call.args or _pow2_arg(call) or has_marker(lines, MARKER, *own_lines(call)):
         return None
     targets = [t.id for t in stmt.targets if isinstance(t, ast.Name)]
     if not targets or any(len(local.get(t, [])) != 1 for t in targets):
@@ -180,7 +177,7 @@ def find_cuda_tree_reduction_block(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: "list[Finding]" = []
     for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source.splitlines()))
+        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.lines))
     return sorted(out, key=lambda f: (f.path, f.line))
 
 

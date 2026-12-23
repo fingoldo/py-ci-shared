@@ -36,6 +36,7 @@ from typing import Any, Optional, Union
 
 from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ParsedFile, ScanResult, child_nodes, scan_python
 from ._core.node_index import walk as _fast_walk
+from ._core.markers import has_marker, own_lines
 from ._gate_run import enforce_findings
 
 __all__ = ["REFRESH_FLAG", "assert_hash_keys_are_deterministic", "find_unsorted_hash_keys"]
@@ -52,7 +53,7 @@ _WIRE_SINK_NAMES = frozenset(
 )
 _WIRE_KEYWORDS = frozenset({"data", "content", "body"})
 _MAP_KEY_METHODS = frozenset({"get", "setdefault", "pop", "add", "__contains__"})
-_MARKER = re.compile(r"#\s*unsorted-ok:\s*\S")
+_MARKER = "unsorted-ok"
 _DEFAULT_EXCLUDE = frozenset({"tests", "test", "testing"})
 _NESTED = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
 _FunctionNode = Union[ast.FunctionDef, ast.AsyncFunctionDef, ast.Module]
@@ -206,7 +207,7 @@ def _scope_findings(f: ParsedFile, fn: _FunctionNode, aliases: ImportAliases, li
         name = aliases.qualified_name(n.func) or ""
         if name not in _DUMPS or _sorts_keys(n, name) or _order_is_the_value(n.args[0]):
             continue
-        if 1 <= n.lineno <= len(lines) and _MARKER.search(lines[n.lineno - 1]):
+        if has_marker(lines, _MARKER, *own_lines(n)):
             continue
         reason = _sink_reason(n, scope, aliases, tainted)
         if reason is not None and not _is_exact_bytes(n, scope, wire):
@@ -228,7 +229,7 @@ def find_unsorted_hash_keys(
         if "dumps" not in f.source:
             continue  # a finding starts at a json/orjson/simplejson/ujson/rapidjson dumps call, which spells dumps under any import alias
         aliases = ImportAliases.from_tree(f.tree)
-        lines = f.source.splitlines()
+        lines = f.lines
         scopes: list[_FunctionNode] = [f.tree, *(n for n in _fast_walk(f.tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)))]
         for fn in scopes:
             findings.extend(_scope_findings(f, fn, aliases, lines))
@@ -261,5 +262,5 @@ def assert_hash_keys_are_deterministic(
         baseline_path=baseline_path,
         refresh=refresh,
         request=request,
-        guidance="pass sort_keys=True (orjson: option=orjson.OPT_SORT_KEYS) so equal values hash equally",
+        guidance="pass sort_keys=True (orjson: option=orjson.OPT_SORT_KEYS) so equal values hash equally; accept one with `# unsorted-ok: <reason>`",
     )

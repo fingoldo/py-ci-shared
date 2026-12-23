@@ -26,11 +26,11 @@ Usage in a consumer's meta test::
 from __future__ import annotations
 
 import ast
-import re
 from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Finding, nodes_of, scan_python
+from ._core.markers import marker_hint, marker_reason, own_lines
 
 __all__ = [
     "RULE_DEVICE_ID",
@@ -48,7 +48,7 @@ _DEVICE_CALLS = frozenset({"gpu_capability_summary", "Device", "getDevicePropert
 _SMALL_POWERS = frozenset({2, 3, -1, -2, -3})
 _ARRAY_MODULES = frozenset({"cp", "cupy", "xp"})
 _WRAPPERS = frozenset({"device_argsort", "device_sort"})
-_MARKERS = {RULE_DEVICE_ID: "device-ok:", RULE_SMALL_POWER: "power-ok:", RULE_DIRECT_SORT: "sort-ok:"}
+_MARKERS = {RULE_DEVICE_ID: "device-ok", RULE_SMALL_POWER: "power-ok", RULE_DIRECT_SORT: "sort-ok"}
 _GUIDANCE = {
     RULE_DEVICE_ID: "take the device from the launch (launch_device_id()) rather than a literal, or mark `# device-ok: <reason>`",
     RULE_SMALL_POWER: "write the product (x * x, x * x * x, 1.0 / x) as CUDA.md 19.7 says, or mark `# power-ok: <reason>`",
@@ -107,17 +107,6 @@ _RULES = (
 )
 
 
-def _marked(rule: str, call: ast.Call, lines: "list[str]") -> bool:
-    """A ``# <word>-ok: <reason>`` marker with a non-empty reason on the first or last line of the call."""
-    marker = re.compile(re.escape(_MARKERS[rule]) + r"\s*[^\s#]")
-    for number in {call.lineno, getattr(call, "end_lineno", None) or call.lineno}:
-        if 0 < number <= len(lines):
-            line = lines[number - 1]
-            if "#" in line and marker.search(line[line.index("#") :]):
-                return True
-    return False
-
-
 def _findings_in(tree: ast.Module, rel: str, lines: "list[str]") -> "list[Finding]":
     wrapper_calls: "set[int]" = set()
     for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
@@ -128,8 +117,11 @@ def _findings_in(tree: ast.Module, rel: str, lines: "list[str]") -> "list[Findin
         for rule, hit in _RULES:
             if rule == RULE_DIRECT_SORT and id(call) in wrapper_calls:
                 continue
-            if hit(call) and not _marked(rule, call, lines):
-                out.append(Finding(rel, call.lineno, rule, f"{_describe(call, rule)}: {_GUIDANCE[rule]}"))
+            reason = marker_reason(lines, _MARKERS[rule], *own_lines(call)) if hit(call) else None
+            if not hit(call) or reason:
+                continue
+            lacking = marker_hint(_MARKERS[rule], reason) if reason == "" else ""
+            out.append(Finding(rel, call.lineno, rule, f"{_describe(call, rule)}: {_GUIDANCE[rule]}{lacking}"))
     return out
 
 
@@ -157,7 +149,7 @@ def find_cuda_device_idioms(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: "list[Finding]" = []
     for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source.splitlines()))
+        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.lines))
     return sorted(out, key=lambda f: (f.path, f.line, f.rule))
 
 

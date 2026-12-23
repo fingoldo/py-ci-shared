@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import DEFAULT_EXCLUDE, Baseline, Finding, child_nodes, nodes_of, scan_python
+from ._core.markers import has_marker, own_lines
 
 __all__ = ["MARKER", "RULE", "assert_ktc_sweep_tolerances", "find_ktc_sweep_tolerances"]
 
@@ -68,17 +69,6 @@ def _enclosing(tree: ast.Module) -> "dict[int, str]":
     return owner
 
 
-def _marked(call: ast.Call, lines: "list[str]") -> bool:
-    for number in {call.lineno, getattr(call, "end_lineno", None) or call.lineno}:
-        if 0 < number <= len(lines):
-            line = lines[number - 1]
-            if "#" in line:
-                comment = line[line.index("#") :]
-                if MARKER in comment and comment.split(MARKER, 1)[1].strip():
-                    return True
-    return False
-
-
 def find_ktc_sweep_tolerances(
     root: Union[str, Path],
     *,
@@ -106,10 +96,10 @@ def find_ktc_sweep_tolerances(
         if not calls:
             continue
         owner = _enclosing(parsed.tree)
-        lines = parsed.source.splitlines()
+        lines = parsed.lines
         for call in calls:
             loose = {k: v for k, v in _literal_tolerances(call, kwargs).items() if v > max_value}
-            if not loose or _marked(call, lines):
+            if not loose or has_marker(lines, MARKER, *own_lines(call)):
                 continue
             function = owner.get(id(call), "<module>")
             if f"{parsed.rel}::{function}" in accepted:

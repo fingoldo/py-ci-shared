@@ -31,13 +31,12 @@ Usage::
 from __future__ import annotations
 
 import ast
-import re
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Finding, ParsedFile, scan_python
-from ._gate_report import line_has_marker
+from ._core.markers import has_marker, own_lines
 from ._core.node_index import nodes_of
 from ._core.scopes import iter_scopes
 
@@ -45,7 +44,6 @@ __all__ = ["RULE", "assert_no_shared_mutable_placeholders", "find_shared_mutable
 
 RULE = "shared-mutable-placeholder"
 MARKER = "shared-mutable-placeholder-ok:"
-_REASONED = re.compile(r"#\s*shared-mutable-placeholder-ok:\s*\S")
 #: Class-name suffixes of objects that are one shared instance by design (a pool, a client, an engine, a queue, a context variable).
 _SINGLETON_SUFFIXES = ("Executor", "Pool", "Client", "Session", "Engine", "Queue", "Logger", "ContextVar", "Local", "Manager")
 _BUILTIN_COLLECTIONS = frozenset({"list", "dict", "set", "deque", "defaultdict", "OrderedDict", "Counter", "bytearray"})
@@ -78,16 +76,6 @@ def is_placeholder_value(value: ast.AST) -> bool:
     return bool(name) and name[0].isupper() and name not in _IMMUTABLE_CONSTRUCTORS and not name.endswith(_SINGLETON_SUFFIXES)
 
 
-def _marked(lines: list[str], first: int, last: int) -> bool:
-    """True when the marker sits on the line above *first* or on any line from *first* to *last*."""
-    for n in range(first - 1, last + 1):
-        if n == first - 1 and not (0 < n <= len(lines) and lines[n - 1].lstrip().startswith("#")):
-            continue  # the line above counts only as a comment line of its own, not as another statement's trailing comment
-        if line_has_marker(lines, n, MARKER) and _REASONED.search(lines[n - 1]):
-            return True
-    return False
-
-
 def _placeholders_in(direct: list[ast.AST], lines: list[str]) -> frozenset[str]:
     names: set[str] = set()
     for node in direct:
@@ -97,7 +85,7 @@ def _placeholders_in(direct: list[ast.AST], lines: list[str]) -> frozenset[str]:
             found = [node.target.id]
         else:
             continue
-        if not _marked(lines, node.lineno, getattr(node, "end_lineno", None) or node.lineno):
+        if not has_marker(lines, MARKER, *own_lines(node)):
             names.update(found)
     return frozenset(names)
 
@@ -129,7 +117,7 @@ def _returns_in(fn: _Scope, direct: list[ast.AST], rel: str, visible: frozenset[
             f"{getattr(fn, 'name', '<function>')}: every caller shares one object; build the value inside the function or return a copy",
         )
         for node in direct
-        if isinstance(node, ast.Return) and isinstance(node.value, ast.Name) and node.value.id in visible and not _marked(lines, node.lineno, node.lineno)
+        if isinstance(node, ast.Return) and isinstance(node.value, ast.Name) and node.value.id in visible and not has_marker(lines, MARKER, *own_lines(node))
     ]
 
 
@@ -138,7 +126,7 @@ def _findings_in(parsed: ParsedFile) -> list[Finding]:
     if not any(isinstance(r.value, ast.Name) for r in nodes_of(parsed.tree, ast.Return)):
         return []  # a finding is a ``return NAME``; a module with none has nothing to judge
     out: list[Finding] = []
-    lines = parsed.source.splitlines()
+    lines = parsed.lines
     # per scope: names an inner function can see, and the name findings in its functions are reported against
     context: dict[int, tuple[frozenset[str], str]] = {}
     for scope in iter_scopes(parsed.tree):
@@ -191,6 +179,6 @@ def assert_no_shared_mutable_placeholders(
     found = find_shared_mutable_placeholders(files, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
     if found:
         raise AssertionError(
-            f"{len(found)} shared-mutable-placeholder finding(s): a shared object returned by reference is mutated by every caller:\n  "
+            f"{len(found)} shared-mutable-placeholder finding(s): a shared object returned by reference is mutated by every caller; accept one with `# shared-mutable-placeholder-ok: <reason>`:\n  "
             + "\n  ".join(f.render() for f in found)
         )

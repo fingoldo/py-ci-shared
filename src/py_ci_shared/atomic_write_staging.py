@@ -28,6 +28,7 @@ from typing import Any, Optional, Union
 
 from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ParsedFile, ScanResult, child_nodes, scan_python
 from ._core.node_index import walk as _fast_walk
+from ._core.markers import has_marker, own_lines
 from ._gate_run import enforce_findings
 
 __all__ = ["REFRESH_FLAG", "assert_atomic_write_staging", "find_atomic_write_staging"]
@@ -41,7 +42,7 @@ _SAVERS = {"numpy.save": ".npy", "numpy.savez": ".npz", "numpy.savez_compressed"
 _RENAMERS = frozenset({"os.replace", "os.rename", "shutil.move"})
 _RENAME_METHODS = frozenset({"replace", "rename"})
 _CACHE_WORD = re.compile(r"cache|baseline", re.IGNORECASE)
-_MARKER = re.compile(r"#\s*atomic-ok:\s*\S")
+_MARKER = "atomic-ok"
 _FunctionNode = Union[ast.FunctionDef, ast.AsyncFunctionDef]
 
 
@@ -172,7 +173,7 @@ def _rewrite_findings(f: ParsedFile, fn: _FunctionNode, nodes: list[ast.AST], al
         target = _write_target(n)
         if target is None or not _names_cache(target, assigned):
             continue
-        if 1 <= n.lineno <= len(lines) and _MARKER.search(lines[n.lineno - 1]):
+        if has_marker(lines, _MARKER, *own_lines(n)):
             continue
         out.append(Finding(f.rel, n.lineno, RULE_REWRITE, f"{fn.name}: rewrites `{unparse_stable(target)}` in place; write a sibling and os.replace it"))
     return out
@@ -203,7 +204,7 @@ def find_atomic_write_staging(
         if not _can_fire(f.source):
             continue
         aliases = ImportAliases.from_tree(f.tree)
-        lines = f.source.splitlines()
+        lines = f.lines
         for fn in (n for n in _fast_walk(f.tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
             nodes = _own_nodes(fn)
             if RULE_NPSAVE in wanted:
@@ -240,5 +241,5 @@ def assert_atomic_write_staging(
         baseline_path=baseline_path,
         refresh=refresh,
         request=request,
-        guidance="stage to a sibling whose name keeps the saver's suffix and os.replace it into place",
+        guidance="stage to a sibling whose name keeps the saver's suffix and os.replace it into place; accept an in-place rewrite with `# atomic-ok: <reason>`",
     )

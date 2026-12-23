@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 from ._core import Baseline, Finding, refresh_requested, nodes_of, scan_python
+from ._core.markers import has_marker, own_lines
 
 __all__ = ["DEFAULT_NOTE", "REFRESH_FLAG", "BLOCK_SIZERS", "MARKER", "RULE", "SORTS", "assert_cuda_block_slack_declared", "find_cuda_block_slack_declared"]
 
@@ -47,18 +48,6 @@ def _call_name(call: ast.Call) -> str:
     return ""
 
 
-def _marked(lines: "list[str]", first: int, last: int) -> bool:
-    for number in range(max(first, 1), min(last, len(lines)) + 1):
-        line = lines[number - 1]
-        if "#" not in line:
-            continue
-        tail = line[line.index("#") :]
-        position = tail.find(MARKER)
-        if position >= 0 and tail[position + len(MARKER) :].strip():
-            return True
-    return False
-
-
 def _findings_in(tree: ast.Module, rel: str, lines: "list[str]") -> "list[Finding]":
     found: "dict[int, Finding]" = {}
     for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
@@ -69,8 +58,7 @@ def _findings_in(tree: ast.Module, rel: str, lines: "list[str]") -> "list[Findin
             name = _call_name(call)
             if name not in BLOCK_SIZERS or any(kw.arg == "slack" for kw in call.keywords):
                 continue
-            last = getattr(call, "end_lineno", call.lineno) or call.lineno
-            if _marked(lines, call.lineno, last):
+            if has_marker(lines, MARKER, *own_lines(call)):
                 continue
             message = f"{name}(...) sizes a block in a function that sorts on the device without declaring the sort's scratch: pass `slack=<factor>` or mark `# slack-ok: <reason>`"
             found.setdefault(call.lineno, Finding(rel, call.lineno, RULE, message))
@@ -93,7 +81,7 @@ def find_cuda_block_slack_declared(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: "list[Finding]" = []
     for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source.splitlines()))
+        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.lines))
     return sorted(out, key=lambda f: (f.path, f.line))
 
 

@@ -31,6 +31,8 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import CoreError, Finding, read_source
+from ._core.markers import has_marker
+from ._core.source import text_lines
 
 logger = logging.getLogger(__name__)
 
@@ -86,11 +88,11 @@ def _has_update_channel(root: Path) -> bool:
     return any((root / rel).is_file() for rel in _RENOVATE)
 
 
-def _yaml_lines(text: str) -> "Iterator[tuple[int, str, str]]":
-    """``(number, line, code)`` for each workflow line that is YAML structure: a ``run:``/``name:``-style value, and the
+def _yaml_lines(lines: Sequence[str]) -> "Iterator[tuple[int, str]]":
+    """``(number, code)`` for each workflow line that is YAML structure: a ``run:``/``name:``-style value, and the
     ``|``/``>`` block under one, is prose or a script, so a runner label named there is text, not a runner."""
     block_indent = -1  # indent of the text-valued key whose block scalar we are inside
-    for no, line in enumerate(text.splitlines(), start=1):
+    for no, line in enumerate(lines, start=1):
         code = _code(line)
         indent = len(line) - len(line.lstrip())
         if block_indent >= 0:
@@ -101,7 +103,7 @@ def _yaml_lines(text: str) -> "Iterator[tuple[int, str, str]]":
             if _BLOCK_SCALAR.search(code):
                 block_indent = indent
             continue
-        yield no, line, code
+        yield no, code
 
 
 def find_workflow_runner_label_problems(repo_root: PathLike, *, min_files: int = 0, allow_unparsed: bool = False) -> list[Finding]:
@@ -124,10 +126,11 @@ def find_workflow_runner_label_problems(repo_root: PathLike, *, min_files: int =
             if allow_unparsed:
                 continue
             raise
-        for no, line, code in _yaml_lines(text):
+        lines = text_lines(text)
+        for no, code in _yaml_lines(lines):
             if _USES.match(code) and not code.split("uses:", 1)[1].strip().strip("'\"").startswith("./"):
                 pinned += 1
-            if MARKER in line[len(code) :]:
+            if has_marker(lines, MARKER, no):
                 continue
             out.extend(
                 Finding(rel, no, "moving-runner-label", f"`{m.group(0)}` moves when GitHub re-points it; pin `{PINNED_LABELS[m.group(1).lower()]}`")
@@ -170,9 +173,9 @@ def fix_workflow_runner_labels(repo_root: PathLike, *, labels: Optional[Mapping[
     for path in _workflows(root):
         lines = read_source(path).replace("\r\n", "\n").split("\n")
         new = []
-        for line in lines:
+        for number, line in enumerate(lines, 1):
             code = _code(line)
-            if MARKER not in line[len(code) :]:
+            if not has_marker(lines, MARKER, number):
                 code = _LATEST.sub(lambda m: mapping[m.group(1).lower()], code)
             new.append(code + line[len(_code(line)) :])
         if new != lines:

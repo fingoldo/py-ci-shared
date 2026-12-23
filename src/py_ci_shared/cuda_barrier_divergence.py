@@ -33,15 +33,13 @@ from pathlib import Path
 from typing import Callable, Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, scan_python
-from .cuda_kernel_integer_width import _Unit, _units
+from .cuda_kernel_integer_width import _Unit, _units, kernel_marked, statement_marked
 from .cuda_warp_intrinsics import (
     THREAD,
     _Call,
     _Func,
     _prepare_unit,
     line_offset,
-    marked_lines,
-    python_marked,
     walk_functions,
 )
 
@@ -54,15 +52,14 @@ _BARRIERS = frozenset({"__syncthreads", "__syncthreads_count", "__syncthreads_an
 
 
 def _unit_findings(unit: _Unit, rel: str, py_lines: list[str], include_advisory: bool) -> list[Finding]:
-    if python_marked(unit, py_lines, MARKER):
+    if statement_marked(unit, py_lines, MARKER):
         return []
     prep = _prepare_unit(unit.text)
-    marked = marked_lines(unit.text, MARKER)
     out: list[Finding] = []
 
     def add(rule: str, off: int, message: str, cause_off: int) -> None:
         line, cause = line_offset(prep, off), line_offset(prep, cause_off)
-        if any(n in marked or n - 1 in marked for n in (line, cause)):
+        if any(kernel_marked(unit, (), MARKER, n) for n in (line, cause)):
             return
         out.append(Finding(rel, unit.line + line, rule, message.format(cause=unit.line + cause)))
 
@@ -111,7 +108,7 @@ def find_cuda_barrier_divergence(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: list[Finding] = []
     for parsed in scan:
-        py_lines = parsed.source.splitlines()
+        py_lines = parsed.lines
         aliases = ImportAliases.from_tree(parsed.tree)
         for unit in _units(parsed.tree, aliases):
             out.extend(_unit_findings(unit, parsed.rel, py_lines, include_advisory))

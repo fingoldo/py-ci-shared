@@ -39,6 +39,7 @@ from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, child_nodes, nodes_of, scan_python
 from ._core.node_index import block_children, postorder_fold
+from ._core.markers import has_marker, own_lines
 
 __all__ = ["DEFAULT_EXCLUDE_FRAGMENTS", "RULE", "assert_hardcoded_seed_in_library", "find_hardcoded_seed_in_library"]
 
@@ -184,12 +185,6 @@ def _module_int_constants(tree: ast.Module) -> "dict[str, int]":
     return out
 
 
-def _suppressed(lines: list[str], node: ast.AST) -> bool:
-    lo = getattr(node, "lineno", 0)
-    hi = getattr(node, "end_lineno", None) or lo
-    return any(SUPPRESSION in lines[i] for i in range(max(lo - 1, 0), min(hi, len(lines))))
-
-
 def _own_params(func: Union[ast.FunctionDef, ast.AsyncFunctionDef]) -> set[str]:
     a = func.args
     return {p.arg for p in (*a.posonlyargs, *a.args, *a.kwonlyargs) if _SEED_PARAM_RE.search(p.arg)}
@@ -330,7 +325,7 @@ def _check_seeds(
         if _is_default_for_missing_seed(node, parents, set(params)):
             continue
         what = _seed_description(node, aliases, consts)
-        if what and not _suppressed(lines, node):
+        if what and not has_marker(lines, SUPPRESSION, *own_lines(node)):
             out.append(Finding(rel, node.lineno, RULE, f"{qualname}: {what} hard-codes a seed in a function that takes its own {'/'.join(params)}"))
     return out
 
@@ -385,7 +380,7 @@ def find_hardcoded_seed_in_library(
     for parsed in scan:
         if any(f"/{fragment}" in f"/{parsed.rel}" for fragment in skipped) or not _SEED_WORD.search(parsed.source):
             continue  # a finding is inside a function with its own seed-like parameter, and that parameter's name is in the text
-        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree, scoped=True), parsed.source.splitlines()))
+        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree, scoped=True), parsed.lines))
     return sorted(out, key=lambda f: (f.path, f.line))
 
 

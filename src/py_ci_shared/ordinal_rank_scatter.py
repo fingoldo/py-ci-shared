@@ -34,6 +34,7 @@ from ._core import Baseline, Finding, scan_python
 from ._core import walk as shared_walk
 from ._core.source import source_segment
 from ._core.call_names import call_name_or_none as _call_name
+from ._core.markers import has_marker, own_lines
 
 __all__ = ["RULE", "SUPPRESSION", "assert_ordinal_rank_scatter", "find_ordinal_rank_scatter"]
 
@@ -89,7 +90,7 @@ def _findings_in(tree: ast.Module, rel: str, source: str, lines: list[str]) -> l
             if node.lineno in seen:
                 continue
             seen.add(node.lineno)
-            if 1 <= node.lineno <= len(lines) and SUPPRESSION in lines[node.lineno - 1]:
+            if has_marker(lines, SUPPRESSION, *own_lines(node)):
                 continue
             out.append(
                 Finding(
@@ -121,7 +122,7 @@ def find_ordinal_rank_scatter(
     for parsed in scan:
         if not any(word in parsed.source for word in _ORDER_CALLS):
             continue  # a finding scatters through an order call (`_is_order_call`): a file that never spells one has none
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source, parsed.source.splitlines()))
+        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source, parsed.lines))
     return sorted(out, key=lambda f: (f.path, f.line))
 
 

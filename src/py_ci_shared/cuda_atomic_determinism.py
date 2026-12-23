@@ -11,8 +11,8 @@ finding 54-T6.
 * ``cuda-float-atomic-unresolved`` (only with ``include_unresolved``): an ``atomicAdd`` whose target type cannot be read from the declarations (a ternary or arithmetic pointer, a member). In the
   measured corpus 69 of 185 atomic sites were unresolved, so they are not counted by default.
 
-Suppression, the determinism note: ``// atomic-fp-ok: <reason>`` anywhere in the kernel text (one reason per kernel source), or ``# atomic-fp-ok: <reason>`` as a Python comment, or in the module
-docstring, of the file that holds the source. The reason says why the order does not matter or why the tolerance covers it; an empty reason does not suppress.
+Suppression, the determinism note: ``// atomic-fp-ok: <reason>`` anywhere in the kernel text (one reason per kernel source), ``# atomic-fp-ok: <reason>`` as a Python comment, or a line of the
+module docstring that starts with ``atomic-fp-ok: <reason>``, in the file that holds the source. The reason says why the order does not matter or why the tolerance covers it; an empty reason does not suppress.
 
 Measured (the audit's prototype, mlframe, 208 kernels): 10 kernels in 9 sources / 6 files with a resolvable floating-point atomic, 5 of 5 judged true; none carried a note. The non-associativity of
 float addition is NVIDIA's documented fact; that the project should document it is a project claim (CUDA.md), hence the gate is meant to be used with a baseline or markers, not as a ban.
@@ -30,11 +30,12 @@ from __future__ import annotations
 import ast
 import re
 from pathlib import Path
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from typing import NamedTuple, Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, scan_python
-from .cuda_kernel_integer_width import _strip_comments, _units
+from ._core.markers import has_marker
+from .cuda_kernel_integer_width import _strip_comments, _units, kernel_marked
 
 __all__ = [
     "MARKER",
@@ -159,23 +160,12 @@ def atomic_sites(code: str, func: Func) -> "list[Site]":
     return out
 
 
-def _has_reason(text: str) -> bool:
-    """``atomic-fp-ok:`` with a non-empty reason inside a C ``//`` or ``/* */`` comment."""
-    for found in re.finditer(r"(?://|/\*)[^\n]*?atomic-fp-ok:[ \t]*([^\s*/][^\n]*)", text):
-        if found.group(1).strip():
-            return True
-    return False
-
-
-def _python_note(source: str, tree: ast.Module) -> bool:
+def _python_note(lines: Sequence[str], tree: ast.Module) -> bool:
     """A ``# atomic-fp-ok: <reason>`` comment, or the marker in the module docstring, of the file."""
-    for line in source.splitlines():
-        if "#" in line:
-            found = re.search(r"atomic-fp-ok:[ \t]*(\S.*)", line[line.index("#") :])
-            if found and found.group(1).strip():
-                return True
-    doc = ast.get_docstring(tree) or ""
-    return bool(re.search(r"atomic-fp-ok:[ \t]*\S", doc))
+    if has_marker(lines, MARKER, 1, len(lines)):
+        return True
+    doc = [f"# {line}" for line in (ast.get_docstring(tree) or "").splitlines()]
+    return has_marker(doc, MARKER, 1, len(doc))
 
 
 def find_cuda_atomic_determinism(
@@ -198,10 +188,10 @@ def find_cuda_atomic_determinism(
         aliases = ImportAliases.from_tree(parsed.tree)
         noted_file: "Optional[bool]" = None
         for unit in _units(parsed.tree, aliases):
-            if "atomicAdd" not in unit.text or _has_reason(unit.text):
+            if "atomicAdd" not in unit.text or kernel_marked(unit, (), MARKER):
                 continue
             if noted_file is None:
-                noted_file = _python_note(parsed.source, parsed.tree)
+                noted_file = _python_note(parsed.lines, parsed.tree)
             if noted_file:
                 continue
             code = prepare(unit.text)

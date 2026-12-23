@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, scan_python
-from .cuda_kernel_integer_width import _Unit, _strip_comments, _units
+from .cuda_kernel_integer_width import _Unit, _strip_comments, _units, kernel_marked
 
 __all__ = ["MARKER", "RULE_BARE", "RULE_BARE_UNTYPED", "RULE_LITERAL", "assert_cuda_kernel_fp_types", "find_cuda_kernel_fp_types"]
 
@@ -44,18 +44,10 @@ RULE_LITERAL = "cuda-unsuffixed-fp-literal"
 MARKER = "fp-type-ok:"
 _PLACEHOLDER_USE = re.compile(r"\{(?:REAL|ACC)\}")
 _BARE_TYPE = re.compile(r"\b(double|float)\b(?!\s*\()")
-_MARK = re.compile(r"(?://|#)[^\n]*?\bfp-type-ok:[ \t]*(\S[^\n]*)")
 _BRACED = re.compile(r"\{(\w+)\}")
 _REAL_NAME = re.compile(r"@REAL@\s*(?:\*\s*)?(?:const\s+)?(?:__restrict__\s*)?(\w+)")
 _LITERAL = re.compile(r"(?<![\w.@])(?:\d+\.\d*|\.\d+|\d+(?=[eE][+-]?\d))(?:[eE][+-]?\d+)?(?![\w.])")
 _CAST_BEFORE = re.compile(r"\(\s*(?:@REAL@|@ACC@|float|double)\s*\)\s*$")
-
-
-def _marked(unit: _Unit, py_lines: list[str]) -> bool:
-    """A ``fp-type-ok:`` with a non-empty reason in the kernel text or on an end line of the holding statement."""
-    if _MARK.search(unit.text):
-        return True
-    return any(0 < n <= len(py_lines) and _MARK.search(py_lines[n - 1]) for n in {unit.stmt_first, unit.stmt_last})
 
 
 def _float32_exact(literal: str) -> bool:
@@ -97,7 +89,7 @@ def _literal_findings(code: str, rel: str, first_line: int) -> list[Finding]:
 def _unit_findings(unit: _Unit, rel: str, py_lines: list[str], include_advisory: bool, include_untyped: bool) -> list[Finding]:
     code = _strip_comments(unit.text)
     typed = _PLACEHOLDER_USE.search(code) is not None
-    if (not typed and not include_untyped) or _marked(unit, py_lines):
+    if (not typed and not include_untyped) or kernel_marked(unit, py_lines, MARKER):
         return []
     hits = [(code.count("\n", 0, m.start()), m.group(1)) for m in _BARE_TYPE.finditer(code)]
     out: list[Finding] = []
@@ -138,7 +130,7 @@ def find_cuda_kernel_fp_types(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: list[Finding] = []
     for parsed in scan:
-        py_lines = parsed.source.splitlines()
+        py_lines = parsed.lines
         aliases = ImportAliases.from_tree(parsed.tree)
         for unit in _units(parsed.tree, aliases):
             out.extend(_unit_findings(unit, parsed.rel, py_lines, include_advisory, include_untyped))

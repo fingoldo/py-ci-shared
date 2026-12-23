@@ -38,7 +38,8 @@ from typing import Any, Optional, Union
 
 from ._core import Finding, ImportAliases, ParsedFile, child_nodes, tree_cached
 from ._core.node_index import nodes_of, parent_map
-from ._gate_report import collect_findings, enclosing_functions, line_has_marker, report
+from ._core.markers import has_marker, own_lines
+from ._gate_report import collect_findings, enclosing_functions, report
 
 __all__ = ["RULE", "REFRESH_FLAG", "find_wide_numba_seeds", "assert_numba_seeds_fit_int64"]
 
@@ -199,7 +200,7 @@ class _FileCheck:
             return self.out
         self.assigned = _assigned(self.tree)
         self.functions = enclosing_functions(self.tree)
-        self.lines = self.parsed.source.splitlines()
+        self.lines = self.parsed.lines
         parents = parent_map(self.tree)
         for call in sorted(sinks, key=lambda c: (c.lineno, c.col_offset)):
             scopes: list[int] = []
@@ -231,14 +232,8 @@ class _FileCheck:
         short = name.rsplit(".", 1)[-1]
         return short in self.njit_seeders or bool(_SINK_NAME.search(short) and _NUMBA_NAME.search(name))
 
-    def _suppressed(self, lineno: int) -> bool:
-        if not line_has_marker(self.lines, lineno, MARKER):
-            return False
-        line = self.lines[lineno - 1]
-        return bool(_MARKER_WITH_REASON.search(line[line.index(MARKER) :]))
-
     def _check(self, call: ast.Call, scopes: list[int]) -> None:
-        if not self._is_sink(call) or self._suppressed(call.lineno):
+        if not self._is_sink(call) or has_marker(self.lines, MARKER, *own_lines(call)):
             return
         short = _call_name(call, self.aliases).rsplit(".", 1)[-1]
         for arg in [*call.args, *(k.value for k in call.keywords)]:
@@ -294,7 +289,7 @@ def assert_numba_seeds_fit_int64(
         findings,
         gate="numba-seed-range",
         flag=REFRESH_FLAG,
-        guidance="mask entropy-derived seeds before numba sees them: seed & ((1 << 63) - 1)",
+        guidance="mask entropy-derived seeds before numba sees them: seed & ((1 << 63) - 1); accept one with `# seed-range-ok: <reason>`",
         parsed_count=scan.parsed_count,
         problems=scan.unparsed,
         min_files=min_files,

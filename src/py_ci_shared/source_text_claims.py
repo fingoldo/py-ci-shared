@@ -56,6 +56,7 @@ from ._core.outcome import refreshed_skip
 from ._core import Baseline, BaselineError, ImportAliases, SourceError, child_nodes, parse_source, read_source, relative_posix
 from ._core.node_index import walk as _fast_walk
 from ._core.call_names import call_name as _call_name
+from ._core.source import text_lines
 
 __all__ = [
     "DEFAULT_READERS",
@@ -822,7 +823,7 @@ def find_source_text_claims(
     # rule (20 characters at least) is the one the scanners share.
     from .code_audit import is_line_exempt  # local: code_audit imports this module lazily, so a top-level import cycles
 
-    src_lines = text.splitlines()
+    src_lines = text_lines(text)
     return [c for c in sorted(claims.values(), key=lambda c: c.line) if not is_line_exempt(src_lines, c.line, "source_text_assertion")]
 
 

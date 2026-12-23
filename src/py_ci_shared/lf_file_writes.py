@@ -37,7 +37,8 @@ from typing import Any, Optional, Union
 
 from ._core import Finding, ImportAliases, ParsedFile, ScanResult, child_nodes, tree_cached
 from ._core.node_index import nodes_of, walk as _fast_walk
-from ._gate_report import enclosing_functions, line_has_marker, report, scan_tree, skip_set
+from ._core.markers import has_marker, own_lines
+from ._gate_report import enclosing_functions, report, scan_tree, skip_set
 
 __all__ = ["DEFAULT_LF_SUFFIXES", "RULE", "REFRESH_FLAG", "find_crlf_writes", "assert_no_crlf_writes"]
 
@@ -187,14 +188,14 @@ def _file_findings(parsed: ParsedFile, suffixes: Sequence[str], name_pattern: Op
         return []  # a flagged call is Path.write_text or one of the open spellings (builtins, io, codecs, Path.open), under any import alias
     tree = parsed.tree
     aliases = ImportAliases.from_tree(tree)
-    lines = parsed.source.splitlines()
+    lines = parsed.lines
     # The candidates first: a text-mode write without newline= that carries no marker. Most files that mention "open" have none, and the three per-tree tables
     # below (assignments, scopes, enclosing functions) are each a full pass over the tree.
     candidates = [
         (node, target)
         for node in nodes_of(tree, ast.Call)
         for target in [_target(node, aliases)]
-        if target is not None and not line_has_marker(lines, node.lineno, MARKER)
+        if target is not None and not has_marker(lines, MARKER, *own_lines(node), bare=True)
     ]
     if not candidates:
         return []
@@ -266,7 +267,7 @@ def assert_no_crlf_writes(
         findings,
         gate="lf-file-writes",
         flag=REFRESH_FLAG,
-        guidance='write with write_bytes(text.encode("utf-8")), or pass newline="\\n" to open()/write_text()',
+        guidance='write with write_bytes(text.encode("utf-8")), or pass newline="\\n" to open()/write_text(); accept a write with `# lf-ok: <reason>`',
         parsed_count=scan.parsed_count,
         problems=[] if allow_unparsed else scan.unparsed,
         min_files=min_files,

@@ -50,6 +50,7 @@ from typing import Any, Optional, Union
 from ._core import CoreError, Finding, SourceError, parse_source, scan_python
 from ._core.inputs import utc_now
 from ._core import walk as shared_walk
+from ._core.source import text_lines
 
 logger = logging.getLogger(__name__)
 
@@ -161,7 +162,7 @@ def _load_tree(root: Path, rel: str, problems: list[Finding]) -> Optional[tuple[
     except SourceError as exc:
         problems.append(Finding(rel, (exc.line if exc.line is not None else 1), RULE, f"{_UNREADABLE}: {exc.kind}: {exc.message}"))
         return None
-    return source.splitlines(), tree
+    return text_lines(source), tree
 
 
 def _resolve(root: Path, declared: dict[tuple[str, str], int]) -> tuple[list[FactTable], list[Finding]]:

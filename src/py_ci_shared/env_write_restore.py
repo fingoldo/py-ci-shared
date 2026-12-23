@@ -42,6 +42,7 @@ from typing import Any, Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, child_nodes, refresh_requested, scan_python
 from ._core import walk as shared_walk
+from ._core.markers import has_marker
 from .import_side_effects import _ENV_WRITERS, _MUTATING_METHODS, _is_environ
 
 logger = logging.getLogger(__name__)
@@ -182,7 +183,7 @@ def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, lines: Sequ
         for line, text in writes:
             if any(lo <= line <= hi for lo, hi in ranges):
                 continue
-            if 0 < line <= len(lines) and SUPPRESSION in lines[line - 1]:
+            if has_marker(lines, SUPPRESSION, line):
                 continue
             out.append(
                 Finding(
@@ -213,7 +214,7 @@ def find_env_write_restore(
     for parsed in scan:
         if not any(word in parsed.source for word in _WRITE_WORDS):
             continue  # a write names environ, putenv or unsetenv, under any import alias
-        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.source.splitlines()))
+        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.lines))
     return sorted(out, key=lambda f: (f.path, f.line))
 
 
@@ -249,7 +250,7 @@ def assert_env_write_restore(
     guidance = (
         "an os.environ write inside a function is never undone, so it leaks into every later test in the process (a different victim each run, "
         "passing when run alone). Use monkeypatch.setenv / monkeypatch.delenv (pytest restores them), `with mock.patch.dict(os.environ, {...})`, "
-        "a yield-fixture that restores after the yield, or try/finally"
+        "a yield-fixture that restores after the yield, or try/finally; accept a write with `# env-write-ok: <reason>`"
     )
     if baseline_path is not None:
         baseline = Baseline(baseline_path, gate="env_write_restore", refresh_command="PY_CI_SHARED_REFRESH=env-write-restore", new_note=new_note)

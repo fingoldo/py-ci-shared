@@ -11,6 +11,9 @@
   `ImportAliases`. Never `ast.parse(path.read_text(...))` with `except SyntaxError: continue`: a file the gate
   cannot read is a finding (`UnparsedFilesError`), not a pass. Keep a `min_files` floor and an `allow_unparsed`
   switch (`tests/test_gate_entry_contract.py` fails a new corpus gate entry without them; `_core.gate_contract`).
+- An opt-out comment is read with `_core.markers` (`has_marker`, or `marker_reason` with `marker_hint` in the message), never with a pattern of its own,
+  and the text of the failure names it; `tests/test_marker_contract.py` holds every gate that has a canary to that one rule. Take lines from
+  `ParsedFile.lines` or `_core.source.text_lines`: `str.splitlines()` counts some files differently from `ast`.
 - Run git only through `_core.git.run_git`/`git_output` (UTF-8 output, a timeout, hook-safe `GIT_*` env);
   `tests/test_core_git.py` fails a direct `subprocess` git call and `text=True` without `encoding=`.
 - Register every public module in `src/py_ci_shared/registry.toml` (sorted by name; `since` = the version in

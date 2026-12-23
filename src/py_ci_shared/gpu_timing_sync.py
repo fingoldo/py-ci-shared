@@ -29,8 +29,8 @@ A synchronization ends the region when it is a device barrier: a bare ``..._sync
 exactly ``synchronize``/``sync``, or a method whose name or receiver carries a device word (``gpu``, ``cuda``,
 ``device``, ``stream``, ``event``...). ``log.synchronize_with_remote()`` is not one (audit 53-T3).
 
-The suppression marker ``gpu-timing-async-intentional`` is a comment and needs a reason after it
-(``# gpu-timing-async-intentional: measures launch latency``); a bare marker does not suppress (audit 53-T9).
+``# gpu-timing-async-intentional: <reason>`` in the timed region, or alone above it, accepts a measurement of the launch latency;
+without a reason it does not (audit 53-T9).
 
 Entry points mirror this package's other checks: ``find_unsynchronized_gpu_timings`` returns
 findings, ``assert_no_unsynchronized_gpu_timings`` fails a pytest run on any that is not allowed.
@@ -46,8 +46,10 @@ from pathlib import Path
 from typing import NamedTuple, Optional
 
 from ._core import ImportAliases, ScanResult, child_nodes, scan_python
+from ._core.markers import has_marker
 from ._core.node_index import walk as _fast_walk
 from ._core.scopes import function_param_names as _param_names
+from ._core.source import text_lines
 from .cuda_launch_geometry import _is_launch
 
 __all__ = ["GpuTimingFinding", "SUPPRESSION_MARKER", "assert_no_unsynchronized_gpu_timings", "find_unsynchronized_gpu_timings"]
@@ -56,9 +58,6 @@ __all__ = ["GpuTimingFinding", "SUPPRESSION_MARKER", "assert_no_unsynchronized_g
 # anywhere in the timed region. Such a measurement is legitimate but must say so: an unlabelled
 # unsynchronized timer is indistinguishable from the bug.
 SUPPRESSION_MARKER = "gpu-timing-async-intentional"
-# The marker in a comment, followed by a non-empty reason (a bare marker, or one ending in a colon, is not a review).
-_PUNCT = r"\s:=,;.()\u2013\u2014\-"
-_MARKER_WITH_REASON_RE = re.compile(r"#[^\n]*" + re.escape(SUPPRESSION_MARKER) + r"(?![\w-])[" + _PUNCT + r"]*[^" + _PUNCT + r"#]")
 
 # Constructors whose value is a kernel object: calling the bound name runs device code.
 _KERNEL_CONSTRUCTORS = frozenset({"RawKernel", "ElementwiseKernel", "ReductionKernel", "get_function"})
@@ -263,7 +262,7 @@ def _timed_regions(body: list[ast.stmt], aliases: Optional[ImportAliases] = None
 
 def _region_is_suppressed(region: list[ast.stmt], start_lineno: int, source_lines: list[str]) -> bool:
     end = max((getattr(s, "end_lineno", None) or s.lineno) for s in region) if region else start_lineno
-    return any(_MARKER_WITH_REASON_RE.search(line) for line in source_lines[start_lineno - 1 : end])
+    return has_marker(source_lines, SUPPRESSION_MARKER, start_lineno, end)
 
 
 def _scan_functions(
@@ -381,7 +380,7 @@ def _scan(files: Iterable[Path], root: Optional[Path]) -> tuple[list[GpuTimingFi
             continue
         rel = Path(parsed.rel) if root is not None else parsed.path
         aliases = ImportAliases.from_tree(parsed.tree)
-        findings.extend(_scan_functions(parsed.tree, bool(_GPU_AWARE_RE.search(source)), source.splitlines(), rel, aliases, _kernel_object_names(parsed.tree)))
+        findings.extend(_scan_functions(parsed.tree, bool(_GPU_AWARE_RE.search(source)), text_lines(source), rel, aliases, _kernel_object_names(parsed.tree)))
     return sorted(set(findings), key=lambda f: (f.path.as_posix(), f.lineno)), scan
 
 
@@ -421,7 +420,8 @@ def assert_no_unsynchronized_gpu_timings(
         lines = [f"  {f.path.as_posix()}:{f.lineno} in {f.function}() [{f.shape}] -- {f.detail}" for f in findings]
         problems.append(
             f"{len(findings)} GPU timing measurement(s) taken without a device synchronize -- the timer stops at kernel LAUNCH, not "
-            f"completion, so the number is a phantom (measured up to ~1900x under-count) and poisons anything that persists it:\n" + "\n".join(lines)
+            f"completion, so the number is a phantom (measured up to ~1900x under-count) and poisons anything that persists it; "
+            f"a measurement of the launch latency says so with `# {SUPPRESSION_MARKER}: <reason>`:\n" + "\n".join(lines)
         )
     if problems:
         pytest.fail("\n".join(problems))

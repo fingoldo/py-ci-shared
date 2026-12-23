@@ -77,7 +77,7 @@ def find_cuda_kernel_names(
         if "__global__" not in parsed.source or any(part in parsed.rel.split("/") for part in skip):
             continue
         have = have_by_file.get(parsed.rel, set())
-        lines = parsed.source.splitlines()
+        lines = parsed.lines
         for name in sorted(set(_NAME.findall(parsed.source)) - {"void"}):
             if _covered(name, have):
                 continue

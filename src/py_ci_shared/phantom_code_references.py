@@ -60,7 +60,7 @@ from ._ci_install_parts import is_stdlib
 from ._core import DEFAULT_EXCLUDE, SourceError, iter_files, load_json, parse_source, read_source, relative_posix
 from ._core.node_index import nodes_of, walk as _fast_walk
 from ._core.shared_helpers import is_test_path
-from ._core.source import comment_tokens
+from ._core.source import comment_tokens, text_lines
 from ._phantom_vocabulary import is_sql_token, local_package_prefixes, stdlib_names
 
 __all__ = [
@@ -454,7 +454,7 @@ def _names_imported_by(path: Path) -> frozenset[str]:
 def _python_comment_lines(source: str, tree: ast.Module) -> list[tuple[int, str]]:
     """COMMENT tokens (a ``#`` inside a string is not one) and the lines of every bare string statement (docstrings
     and attribute docstrings; an assigned triple-quoted literal such as ``SQL = ...`` is code, not documentation)."""
-    lines = source.splitlines()
+    lines = text_lines(source)
     out: dict[int, str] = {}
     for node in nodes_of(tree, ast.Expr):
         if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
@@ -486,7 +486,7 @@ def _comment_lines_checked(path: Path, *, backticks_only: bool = False) -> "tupl
     if _hash_commented(path, source):
         markers = ("#",)
     out: list[tuple[int, str]] = []
-    for lineno, line in enumerate(source.splitlines(), start=1):
+    for lineno, line in enumerate(text_lines(source), start=1):
         stripped = line.lstrip()
         if stripped.startswith(markers) and not stripped.startswith("#!"):
             out.append((lineno, stripped))
@@ -839,7 +839,7 @@ def find_stale_absolute_line_citations(files: Iterable[Path]) -> list[str]:
         if problem is not None:
             continue
         try:
-            n_lines = len(read_source(path).splitlines())
+            n_lines = len(text_lines(read_source(path)))
         except SourceError:
             continue
         for lineno, text in lines:

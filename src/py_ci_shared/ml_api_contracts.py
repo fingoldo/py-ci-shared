@@ -32,6 +32,7 @@ from typing import Optional, Union
 
 from ._core import Baseline, Finding, scan_python
 from ._core import walk as shared_walk
+from ._core.markers import has_marker
 from ._core.source import source_segment
 
 __all__ = ["RULES", "SUPPRESSION", "assert_ml_api_contracts", "find_ml_api_contracts"]
@@ -130,7 +131,7 @@ def _findings_in(tree: ast.Module, rel: str, source: str, lines: list[str]) -> l
         found += _argmax_findings(tree, rel, source)
     if any(base in source for base in _ESTIMATOR_BASES):
         found += _init_findings(tree, rel)
-    return [f for f in found if not (1 <= f.line <= len(lines) and SUPPRESSION in lines[f.line - 1])]
+    return [f for f in found if not has_marker(lines, SUPPRESSION, f.line)]
 
 
 def find_ml_api_contracts(
@@ -149,7 +150,7 @@ def find_ml_api_contracts(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: list[Finding] = []
     for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source, parsed.source.splitlines()))
+        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source, parsed.lines))
     return sorted(set(out), key=lambda f: (f.path, f.line, f.rule))
 
 

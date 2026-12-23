@@ -30,17 +30,16 @@ Usage in a consumer's meta test::
 from __future__ import annotations
 
 import ast
-import re
 from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, nodes_of, scan_python
+from ._core.markers import has_marker, own_lines
 
 __all__ = ["MARKER", "RULE", "assert_cuda_launch_geometry", "find_cuda_launch_geometry"]
 
 RULE = "cuda-literal-block-size"
 MARKER = "launch-ok:"
-_MARKER_WITH_REASON = re.compile(re.escape(MARKER) + r"\s*[^\s#]")  # a marker with nothing after it is not a review (audit 53-T9)
 
 
 def _int_literal(node: ast.AST) -> Optional[int]:
@@ -151,15 +150,6 @@ def _fixed_sizes(
     return sizes
 
 
-def _marked(call: ast.Call, py_lines: "list[str]") -> bool:
-    for number in {call.lineno, getattr(call, "end_lineno", None) or call.lineno}:
-        if 0 < number <= len(py_lines):
-            line = py_lines[number - 1]
-            if "#" in line and _MARKER_WITH_REASON.search(line[line.index("#") :]):
-                return True
-    return False
-
-
 def _findings_in(
     tree: ast.Module,
     rel: str,
@@ -177,7 +167,7 @@ def _findings_in(
             return
         reported.add(id(call))
         sizes = _fixed_sizes(call, scopes, aliases=aliases, corpus_scopes=corpus_scopes)
-        if sizes and not _marked(call, py_lines):
+        if sizes and not has_marker(py_lines, MARKER, *own_lines(call)):
             out.append(
                 Finding(
                     rel,
@@ -220,7 +210,7 @@ def find_cuda_launch_geometry(
     out: "list[Finding]" = []
     for parsed in scan:
         aliases = ImportAliases.from_tree(parsed.tree)
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source.splitlines(), aliases=aliases, corpus_scopes=corpus_scopes))
+        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.lines, aliases=aliases, corpus_scopes=corpus_scopes))
     return sorted(out, key=lambda f: (f.path, f.line))
 
 

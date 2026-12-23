@@ -29,7 +29,8 @@ from typing import Optional, Union
 
 from ._core import Finding, parse_text, walk
 from ._core.gate_contract import check_scan
-from ._gate_report import line_has_marker, scan_tree, skip_set
+from ._core.markers import marker_hint, marker_reason
+from ._gate_report import scan_tree, skip_set
 
 __all__ = ["MARKER", "RULE", "assert_global_write_via_reexport_alias", "find_global_write_via_reexport_alias"]
 
@@ -95,13 +96,6 @@ def _writes(tree: ast.Module) -> list[tuple[str, str, int]]:
     return out
 
 
-def _marker_reason(lines: list[str], line: int) -> Optional[str]:
-    for k in (line, line - 1):
-        if line_has_marker(lines, k, MARKER):
-            return lines[k - 1].split(MARKER, 1)[1].lstrip(" :\t-").strip()
-    return None
-
-
 def find_global_write_via_reexport_alias(
     root: Union[str, Path],
     *,
@@ -122,7 +116,7 @@ def find_global_write_via_reexport_alias(
         bindings = _module_bindings(parsed.tree, path)
         if not bindings:
             continue
-        lines = parsed.source.splitlines()
+        lines = parsed.lines
         for owner, name, line in _writes(parsed.tree):
             module = bindings.get(owner)
             if module is None or not _GLOBAL.fullmatch(name):
@@ -130,16 +124,15 @@ def find_global_write_via_reexport_alias(
             origin = _origin_of_reexport(module, name, cache)
             if origin is None:
                 continue
-            reason = _marker_reason(lines, line)
+            reason = marker_reason(lines, MARKER, line)
             if reason:
                 continue
-            suffix = "; the # reexport-write-ok marker needs a reason after it" if reason == "" else ""
             out.append(
                 Finding(
                     parsed.rel,
                     line,
                     RULE,
-                    f"`{owner}.{name} = ...` rebinds the facade `{module.name}`, which imports {name} from `{origin}`; that module's global is unchanged. Write through `{origin}`{suffix}",
+                    f"`{owner}.{name} = ...` rebinds the facade `{module.name}`, which imports {name} from `{origin}`; that module's global is unchanged. Write through `{origin}`{marker_hint(MARKER, reason)}",
                 )
             )
     return sorted(out, key=lambda f: (f.path, f.line))

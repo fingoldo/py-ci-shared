@@ -50,7 +50,8 @@ from typing import Any, Optional, Union
 from ._core import Baseline, Finding, ImportAliases, ParsedFile, ScanResult
 from ._core import walk as shared_walk
 from ._core.gate_contract import check_scan
-from ._gate_report import enclosing_functions, line_has_marker, scan_tree, skip_set
+from ._core.markers import marker_hint, marker_reason, own_lines
+from ._gate_report import enclosing_functions, scan_tree, skip_set
 
 __all__ = [
     "DEFAULT_KWARGS_CARRIERS",
@@ -299,16 +300,6 @@ def _rebound(tree: ast.Module, aliases: ImportAliases, openers: frozenset[str]) 
     return out
 
 
-def _marker(parsed: ParsedFile, line: int) -> Optional[str]:
-    """The reason after ``# liveness-ok:`` on *line* or the one above; "" for a marker with no reason; None without one."""
-    lines = parsed.source.splitlines()
-    for number in (line, line - 1):
-        if line_has_marker(lines, number, MARKER):
-            comment = lines[number - 1].split("#", 1)[1]
-            return comment.split(MARKER, 1)[1].lstrip(" :\t-").strip()
-    return None
-
-
 def _file_findings(parsed: ParsedFile, gate: _Gate, exempt: Mapping[str, str], used: set[str]) -> list[Finding]:
     aliases = ImportAliases.from_tree(parsed.tree)
     rebound = _rebound(parsed.tree, aliases, gate.openers)
@@ -331,14 +322,14 @@ def _file_findings(parsed: ParsedFile, gate: _Gate, exempt: Mapping[str, str], u
         if entry is not None:
             used.add(entry)
             continue
-        reason = _marker(parsed, node.lineno)
+        reason = marker_reason(parsed.lines, MARKER, *own_lines(node))
         if reason:
             continue
         what = f"{qualified}(...) in {where} " + (
             "cannot be shown to set keepalives: " + "; ".join(supplied.problems) if supplied.problems else f"is missing {', '.join(missing)}"
         )
         if reason == "":
-            what += f"; the # {MARKER} marker needs a reason after it"
+            what += marker_hint(MARKER, reason)
         out.append(Finding(parsed.rel, node.lineno, RULE, f"{what}. Pass **{spread} or the keywords literally"))
     return out
 
@@ -450,7 +441,7 @@ def assert_every_connection_has_liveness_kwargs(
         allow_unparsed=allow_unparsed,
         use_git=use_git,
     )
-    guidance = "a connection through a silent-drop tunnel hangs for the OS keepalive timer (two hours on Windows); spread KEEPALIVES into the call"
+    guidance = "a connection through a silent-drop tunnel hangs for the OS keepalive timer (two hours on Windows); spread KEEPALIVES into the call; accept a call with `# liveness-ok: <reason>`"
     if baseline_path is not None:
         baseline = Baseline(baseline_path, gate="connection_liveness_kwargs", refresh_command="PY_CI_SHARED_REFRESH=connection_liveness_kwargs")
         baseline.enforce(found, refresh=refresh, guidance=guidance, grow=grow, request=request).raise_for_pytest()

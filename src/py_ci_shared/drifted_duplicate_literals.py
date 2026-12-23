@@ -52,7 +52,8 @@ from typing import Any, Optional, Union
 from ._core.node_index import docstring_ids, nodes_of
 from ._core import UNJUSTIFIED_MARKER, Baseline, Finding, ParsedFile, ScanResult, refresh_requested
 from ._core import walk as shared_walk
-from ._gate_report import line_has_marker, report, scan_tree, skip_set
+from ._core.markers import has_marker
+from ._gate_report import report, scan_tree, skip_set
 
 __all__ = [
     "DEFAULT_IGNORE",
@@ -389,8 +390,8 @@ def _file_sites(parsed: ParsedFile, ignore: frozenset[float]) -> tuple[list[Lite
 
 
 def _separate_measurement(lines: list[str], line: int) -> bool:
-    """True when the site's line or the line above carries ``# literal-set-ok: <reason>``: a grid measured for its own kernel."""
-    return line_has_marker(lines, line, LITERAL_SET_MARKER) or line_has_marker(lines, line - 1, LITERAL_SET_MARKER)
+    """True when the site carries ``# literal-set-ok: <reason>``: a grid measured for its own kernel."""
+    return has_marker(lines, LITERAL_SET_MARKER, line)
 
 
 def _collect(
@@ -411,7 +412,7 @@ def _collect(
     compares: list[LiteralSite] = []
     for parsed in scan:
         a, b, c = _file_sites(parsed, ignored)
-        lines = parsed.source.splitlines()
+        lines = parsed.lines
         sets += [site for site in a if not _separate_measurement(lines, site.line)]
         constants += [site for site in b if not _separate_measurement(lines, site.line)]
         compares += [site for site in c if not _separate_measurement(lines, site.line)]
@@ -480,7 +481,7 @@ def assert_no_drifted_duplicate_literals(
         include_tests=include_tests,
         use_git=use_git,
     )
-    guidance = "keep one source of truth the other modules import or format in, or accept the group in the baseline with the reason"
+    guidance = "keep one source of truth the other modules import or format in, or accept the group in the baseline with the reason; accept a site with `# literal-set-ok: <reason>`"
     if baseline_path is None:
         report(
             findings,

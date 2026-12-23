@@ -31,7 +31,8 @@ from typing import Any, Optional, Union
 from ._core import Finding, ImportAliases
 from ._core import walk as shared_walk
 from ._core.gate_contract import check_scan
-from ._gate_report import line_has_marker, scan_tree, skip_set
+from ._core.markers import marker_hint, marker_reason, own_lines
+from ._gate_report import scan_tree, skip_set
 
 __all__ = ["ASYNCPG", "MARKER", "RULE", "assert_required_call_kwargs", "find_required_call_kwargs"]
 
@@ -61,16 +62,6 @@ def _passes(call: ast.Call, names: frozenset[str]) -> bool:
     return any(kw.arg is None or kw.arg in names for kw in call.keywords)
 
 
-def _marker(source: str, line: int) -> Optional[str]:
-    """The reason after ``# call-kwarg-ok:`` on *line* or the one above; "" for a marker with no reason; None without one."""
-    lines = source.splitlines()
-    for number in (line, line - 1):
-        if line_has_marker(lines, number, MARKER):
-            comment = lines[number - 1].split("#", 1)[1]
-            return comment.split(MARKER, 1)[1].lstrip(" :\t-").strip()
-    return None
-
-
 def find_required_call_kwargs(
     root: Union[str, Path],
     *,
@@ -98,16 +89,15 @@ def find_required_call_kwargs(
             names = table.get(qualified or "")
             if names is None or _passes(node, names):
                 continue
-            reason = _marker(parsed.source, node.lineno)
+            reason = marker_reason(parsed.lines, MARKER, *own_lines(node))
             if reason:
                 continue
-            suffix = "; the # call-kwarg-ok marker needs a reason after it" if reason == "" else ""
             out.append(
                 Finding(
                     parsed.rel,
                     node.lineno,
                     RULE,
-                    f"`{qualified}(...)` passes none of {', '.join(sorted(names))}; pass one of them, or forward **kwargs that carry it{suffix}",
+                    f"`{qualified}(...)` passes none of {', '.join(sorted(names))}; pass one of them, or forward **kwargs that carry it{marker_hint(MARKER, reason)}",
                 )
             )
     return sorted(out, key=lambda f: (f.path, f.line))

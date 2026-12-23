@@ -30,6 +30,7 @@ from typing import Optional, Union
 
 from ._core import ImportAliases, parse_text
 from ._core import walk as shared_walk
+from ._core.source import text_lines
 from ._text_ratchet import DEFAULT_BASELINE_DIR, TEST_DIR_NAMES, enforce_findings, normalize_line, record_finding, require_text_floor, text_scan
 
 logger = logging.getLogger(__name__)
@@ -111,7 +112,7 @@ def find_wallclock_test_waits(root: Union[str, Path], *, python_mode: str = "ast
             continue  # every wait call and every text pattern for Python spells `sleep` (or the Dart `Future.delayed`): nothing to flag here
         docstrings = _docstring_lines(file.text) if file.rel.endswith(".py") else set()
         real = _python_sleep_lines(file.text) if python_mode == "ast" and file.rel.endswith(".py") else None
-        for number, line in enumerate(file.text.splitlines(), start=1):
+        for number, line in enumerate(text_lines(file.text), start=1):
             if line.lstrip().startswith("#") or number in docstrings:
                 continue
             if real is not None and file.rel.endswith(".py"):

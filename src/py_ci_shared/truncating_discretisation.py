@@ -7,9 +7,10 @@ test_no_truncating_y_discretisation found them.
 
 What is reported: an ``if`` whose test mentions a distinct count (``nunique``, ``unique``, ``distinct`` in a call or
 name) of a bare name ``y`` and whose body assigns ``y.astype(<int dtype>)`` (``int``, ``np.intN``, ``"intN"``,
-``"uintN"``) to the same name or another one, when neither the test nor the body shows an integrality check
-(``round``, ``floor``, ``ceil``, ``is_integer``, ``issubdtype``/``integer`` dtype checks, ``isclose``, ``allclose``, ``% 1``, ``fix``, ``trunc``). Suppress
-with ``# truncating-ok: <reason>`` on the ``astype`` line.
+``"uintN"``) to the same name or another one, when neither the code of the test nor that of the body shows an integrality check
+(``round``, ``floor``, ``ceil``, ``is_integer``, ``issubdtype``/``integer`` dtype checks, ``isclose``, ``allclose``, ``% 1``, ``fix``, ``trunc``,
+``isin``, or the cast compared with the values, ``(y.astype(int) == y).all()``). What a comment or a message says is no check. Suppress with
+``# truncating-ok: <reason>`` on the ``astype`` line.
 
 Usage in a consumer's meta test::
 
@@ -29,6 +30,7 @@ from typing import Optional, Union
 
 from ._core import Baseline, Finding, scan_python
 from ._core import walk as shared_walk
+from ._core.markers import has_marker, own_lines
 
 __all__ = ["RULE", "SUPPRESSION", "assert_truncating_discretisation", "find_truncating_discretisation"]
 
@@ -36,7 +38,7 @@ RULE = "truncating-discretisation"
 SUPPRESSION = "# truncating-ok:"
 
 _DISTINCT = re.compile(r"nunique|unique|distinct|n_classes|n_levels", re.IGNORECASE)
-_INTEGRALITY = re.compile(r"round|floor|ceil|is_integer|isclose|allclose|% ?1\b|\bfix\b|trunc|isin\(|issubdtype|integer", re.IGNORECASE)
+_INTEGRALITY = re.compile(r"round|floor|ceil|is_integer|isclose|allclose|^fix$|trunc|^isin$|issubdtype|integer|^f?mod$|^modf$|^remainder$", re.IGNORECASE)
 _INT_DTYPE = re.compile(r"^u?int(8|16|32|64)?$|^(np|numpy)\.u?int(8|16|32|64)?$")
 
 
@@ -65,20 +67,35 @@ def _int_cast_target(node: ast.AST) -> Optional[ast.Name]:
     return receiver if _INT_DTYPE.match(text) else None
 
 
+def _compared_with_its_cast(sides: "list[ast.expr]") -> bool:
+    """``y.astype(int)`` next to ``y`` itself: equal only for whole numbers."""
+    cast = {receiver.id for side in sides for receiver in [_int_cast_target(side)] if receiver is not None}
+    return any(isinstance(side, ast.Name) and side.id in cast for side in sides)
+
+
+def _checks_integrality(guard: ast.If) -> bool:
+    """The code of *guard* tests for whole numbers: by a name, by ``% 1``, or by comparing the values with their cast."""
+    for node in shared_walk(guard):
+        if _INTEGRALITY.search(getattr(node, "id", None) or getattr(node, "attr", None) or ""):
+            return True
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Mod, ast.FloorDiv)) and isinstance(node.right, ast.Constant) and node.right.value == 1:
+            return True
+        if _compared_with_its_cast([node.left, *node.comparators] if isinstance(node, ast.Compare) else node.args if isinstance(node, ast.Call) else []):
+            return True
+    return False
+
+
 def _findings_in(tree: ast.Module, rel: str, lines: list[str]) -> list[Finding]:
     out: list[Finding] = []
     for node in (n for n in shared_walk(tree) if isinstance(n, ast.If)):
         tested = _tested_names(node.test)
-        if not tested:
-            continue
-        guard_text = " ".join(lines[node.lineno - 1 : node.end_lineno or node.lineno])
-        if _INTEGRALITY.search(guard_text):
+        if not tested or _checks_integrality(node):
             continue
         for sub in (n for n in shared_walk(node) if isinstance(n, ast.Call)):
             receiver = _int_cast_target(sub)
             if receiver is None or receiver.id not in tested:
                 continue
-            if 1 <= sub.lineno <= len(lines) and SUPPRESSION in lines[sub.lineno - 1]:
+            if has_marker(lines, SUPPRESSION, *own_lines(sub)):
                 continue
             out.append(
                 Finding(
@@ -108,7 +125,7 @@ def find_truncating_discretisation(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: list[Finding] = []
     for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source.splitlines()))
+        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.lines))
     return sorted(set(out), key=lambda f: (f.path, f.line))
 
 

@@ -34,6 +34,7 @@ from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, scan_python
 from ._core import walk as shared_walk
+from ._core.markers import has_marker, own_lines
 
 __all__ = ["RULE", "SUPPRESSION", "assert_njit_fastmath_nan", "find_njit_fastmath_nan"]
 
@@ -117,8 +118,7 @@ def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, lines: list
             hit = _nan_mention(func)
             if hit is None:
                 continue
-            span = range(min(dec.lineno, func.lineno), func.lineno + 1)
-            if any(SUPPRESSION in lines[i - 1] for i in span if 1 <= i <= len(lines)):
+            if has_marker(lines, SUPPRESSION, *own_lines(func)):
                 continue
             out.append(
                 Finding(
@@ -149,7 +149,7 @@ def find_njit_fastmath_nan(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: list[Finding] = []
     for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.source.splitlines()))
+        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.lines))
     return sorted(out, key=lambda f: (f.path, f.line))
 
 
