@@ -42,6 +42,7 @@ v1.23.27 was tagged but never published (its Release run failed on lint and type
 - **Behaviour change**: `tracked_secret_shapes` no longer skips a file when the shape is written with `\x`, `\u` or a backreference, and does not read what a tracked symbolic link points to. What to do: remove the secret that is found and rotate it.
 - `njit_twin_untested` no longer asks for a parity test of a function that raises when numba is missing: it has no second implementation. Nothing to do.
 - **Behaviour change**: `workflow_installs_pinned` reads a workflow command as the shell does: options before the URL or the ref (`git clone --depth 1`), quotes, a command over several lines or behind `bash -c`, a folded value, and `ssh://`, `git@` and `git://` addresses. A URL is shown without its user part. What to do: check out a full commit SHA after the named clone, or put it into the named install.
+- **Behaviour change**: `append_only_log_shrink` stops with an error in a shallow clone, whose missing history looked like an untouched log, and for a configured path that no commit ever touched. What to do: check out with `fetch-depth: 0`; correct the path.
 
 ## 1.23.27
 
