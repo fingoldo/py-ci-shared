@@ -5,9 +5,11 @@ on different runs (mlframe X_CICD_DEPENDENCIES-1: sixteen pyutilz pins named two
 
 Rules, per workflow file under the given directory:
 
-* ``git clone <url>`` inside a ``run:`` block needs, somewhere in that same block, a ``checkout`` of a 40-hex SHA or a
-  ``${VAR}`` reference. Multi-line ``run: |`` blocks are read as one block.
-* ``git+https://...`` in a line needs ``@<40-hex>`` or ``@${VAR}`` directly after the repository path.
+* ``git clone <url>`` inside a ``run:`` block needs, somewhere in that same block, a ``checkout`` (``switch``, ``reset``, ``fetch``) of a 40-hex SHA or
+  of a ``${VAR}`` or ``${{ ... }}`` reference. A multi-line block is read as one block, and a command counts in every way a shell reads it:
+  with options (``git -c http.extraheader=... clone``, ``checkout -q``), in quotes, over several lines.
+* ``git+https://...`` (also ``http``, ``ssh`` and ``git``) in a line needs ``@<40-hex>`` or such a reference after the repository path.
+  ``git+file://`` names a local folder and is left alone.
 
 A line accepted on purpose carries ``# unpinned-ok: <reason>``. A marker with no reason is a finding.
 
@@ -22,82 +24,91 @@ Usage::
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Optional, Union
+from typing import Union
 
-from ._core.paths import display_root
 from ._core import EmptyScanError, Finding
 from ._core.markers import marker_hint, marker_reason
+from ._core.paths import display_root
+from ._shell_blocks import block_body, git_calls, shell_commands, unquoted
 
 __all__ = ["MARKER", "RULE", "assert_workflow_installs_pinned", "find_workflow_installs_pinned"]
 
 RULE = "workflow-installs-pinned"
 MARKER = "unpinned-ok"
 
-#: A YAML key whose value is a command: ``run: cmd``, or any ``key: |`` / ``key: >`` block scalar (``install-command: |``).
-_RUN_KEY = re.compile(r"^(\s*)(?:-\s+)?([\w-]+):\s*(.*)$")
-_BLOCK_START = re.compile(r"^[|>][-+0-9]*\s*$")
-_CLONE = re.compile(r"\bgit\s+clone\b")
-_GIT_URL = re.compile(r'git\+https?://[^\s"\']+')
-_PINNED_URL = re.compile(r"@(?:[0-9a-f]{40}\b|\$\{?[A-Za-z_]\w*\}?)")
-_PINNED_CHECKOUT = re.compile(r"checkout\s+(?:[0-9a-f]{40}\b|\$\{?[A-Za-z_]\w*\}?)")
+#: A YAML key with its value, or a list item without a key; any value can be a command: ``run: cmd``, ``install-command: |``.
+_KEY = re.compile(r"^\s*(?!\s|#)(?:-\s+)*(?:(?P<name>[\w-]+):(?:\s+(?P<value>.*))?|(?<=-\s)(?P<item>.*))$")
+_BLOCK_START = re.compile(r"[|>][-+0-9]*(?:\s+#.*)?")
+_REFERENCE = r"[0-9a-f]{40}\b|\$(?:\{\{|\{?[A-Za-z_])"
+_PINNED_WORD = re.compile(_REFERENCE)
+_GIT_URL = re.compile(r"git\+((?:https?|ssh|git)://)([^\s\"'/]+)(/[^\s\"']*)?")
+_PINNED_PATH = re.compile(f"@(?:{_REFERENCE})")
+_EXPRESSION = re.compile(r"\$\{\{.*?\}\}")
+_GOES_TO_A_COMMIT = frozenset({"checkout", "switch", "reset", "fetch"})
 
 
-def _indent(line: str) -> int:
-    return len(line) - len(line.lstrip(" "))
-
-
-def _run_blocks(lines: list[str]) -> list[tuple[int, int]]:
-    """``(first, last)`` 0-based line indexes of each ``run:`` block; an inline ``run: cmd`` is one line."""
-    blocks: list[tuple[int, int]] = []
-    for i, line in enumerate(lines):
-        m = _RUN_KEY.match(line)
-        if not m or line.lstrip().startswith("#"):
+def _scripts(lines: list[str]) -> Iterator[tuple[int, list[str], bool]]:
+    """``(0-based first line, script, whether YAML folds its lines into one)`` for the value of every key and list item; a plain value may go on over
+    deeper lines."""
+    at = 0
+    while at < len(lines):
+        key = _KEY.match(lines[at])
+        value = (key["value"] or key["item"] or "").strip() if key else ""
+        if key is None or not value:
+            at += 1
             continue
-        key_indent = len(m.group(1))
-        value = m.group(3).strip()
-        if not _BLOCK_START.match(value):
-            if m.group(2) == "run" or value:
-                blocks.append((i, i))
+        first, body = block_body(lines, at, key.start("name") if key["name"] else key.start("item"))
+        if _BLOCK_START.fullmatch(value):
+            yield first, body, value[0] == ">"
+        else:
+            yield at, [unquoted(value), *body], True
+        at = first + len(body)
+
+
+def _goes_to_a_commit(words: list[str]) -> bool:
+    """Whether the command brings a clone to a commit or to a reference that names one."""
+    for subcommand, args in git_calls(words):
+        named = args[: args.index("--")] if "--" in args else args
+        if subcommand in _GOES_TO_A_COMMIT and any(_PINNED_WORD.match(arg) for arg in named):
+            return True
+        if subcommand == "clone" and any(arg.startswith("--revision=") and _PINNED_WORD.match(arg.partition("=")[2]) for arg in named):
+            return True
+    return False
+
+
+def _unpinned_clones(lines: list[str]) -> Iterator[tuple[int, str]]:
+    for first, script, folded in _scripts(lines):
+        commands = shell_commands(script)
+        evidence = commands + shell_commands([" ".join(line.strip() for line in script)]) if folded else commands
+        if any(_goes_to_a_commit(words) for _, words in evidence):
             continue
-        last = i
-        for j in range(i + 1, len(lines)):
-            if lines[j].strip() and _indent(lines[j]) <= key_indent:
-                break
-            if lines[j].strip():
-                last = j
-        blocks.append((i, last))
-    return blocks
+        for at, words in commands:
+            if any(subcommand == "clone" for subcommand, _ in git_calls(words)):
+                yield first + at, "`git clone` with no `checkout` of a 40-hex SHA or ${VAR} in the same run block"
 
 
-def _problem(line: str, block: str) -> Optional[str]:
-    """Why *line* installs from git unpinned (its command *block* is the evidence for a clone), or None."""
-    if _CLONE.search(line) and not _PINNED_CHECKOUT.search(block):
-        return "`git clone` with no `checkout` of a 40-hex SHA or ${VAR} in the same run block"
-    for url in _GIT_URL.findall(line):
-        if not _PINNED_URL.search(url):
-            return f"`{url.split('@')[0]}` installs from git with no pinned commit after the repository path"
-    return None
+def _unpinned_urls(lines: list[str]) -> Iterator[tuple[int, str]]:
+    for at, line in enumerate(lines):
+        if line.lstrip().startswith("#"):
+            continue
+        for scheme, host, path in _GIT_URL.findall(_EXPRESSION.sub(lambda expression: expression[0].replace(" ", ""), line)):
+            if not _PINNED_PATH.search(path):
+                shown = f"git+{scheme}{host.rpartition('@')[2]}{path.partition('@')[0]}"  # without a user part, which may hold a token
+                yield at, f"`{shown}` installs from git with no pinned commit after the repository path"
 
 
 def _check_file(path: Path, label: str) -> list[Finding]:
     lines = path.read_text(encoding="utf-8-sig").splitlines()
-    block_of: dict[int, tuple[int, int]] = {}
-    for first, last in _run_blocks(lines):
-        for k in range(first, last + 1):
-            block_of.setdefault(k, (first, last))
+    problems: dict[int, str] = {}
+    for at, problem in (*_unpinned_clones(lines), *_unpinned_urls(lines)):
+        problems.setdefault(at, problem)
     out: list[Finding] = []
-    for i, line in enumerate(lines):
-        if line.lstrip().startswith("#"):
-            continue
-        first, last = block_of.get(i, (i, i))
-        problem = _problem(line, "\n".join(lines[first : last + 1]))
-        if problem is None:
-            continue
-        reason = marker_reason(lines, MARKER, i + 1)
-        if reason:
-            continue
-        out.append(Finding(label, i + 1, RULE, f"{problem}; pin a commit{marker_hint(MARKER, reason)}"))
+    for at, problem in problems.items():
+        reason = marker_reason(lines, MARKER, at + 1)
+        if not reason:
+            out.append(Finding(label, at + 1, RULE, f"{problem}; pin a commit{marker_hint(MARKER, reason)}"))
     return out
 
 

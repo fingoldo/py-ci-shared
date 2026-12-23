@@ -101,7 +101,7 @@ INTERNAL_MODULES: dict[str, str] = {
     "_mutation_screen": "private part of mutation_teeth: the two-phase sweep that screens mutants on a cheap test set and re-judges survivors on the full set",
     "_mutation_speed": "private part of mutation_teeth: the cost options of a sweep (baselines, timeout, line map, killer order)",
     "_mutation_sweep": "private part of mutation_teeth: the per-mutant verdict and the state a sweep carries between mutants",
-    "_shell_blocks": "private part of skip_as_pass: shell block parser (bodies, heredocs, quotes) and the run: script extractor of workflow files",
+    "_shell_blocks": "shell reader of skip_as_pass and the workflow gates: blocks, heredocs, quotes, words of a command, run: scripts of a workflow file",
     "_silent_skip_scan": "private part of adoption_matrix: detects consumer tests that skip themselves when py_ci_shared is missing",
     "_repo_symbol_scan": "the per-file on-disk memo behind ``meta_test_utils._repo_symbols``",
     "_scaffold": "the ``py-ci-shared new-gate`` scaffolder",

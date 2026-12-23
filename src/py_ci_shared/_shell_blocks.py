@@ -21,9 +21,10 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Optional
 
+from ._core.shared_helpers import shell_tokens
 from ._core.source import indent_width
 
-__all__ = ["Script", "Statement", "parse_shell", "workflow_run_scripts"]
+__all__ = ["Script", "Statement", "block_body", "git_calls", "parse_shell", "shell_commands", "unquoted", "workflow_run_scripts"]
 
 TOP_LEVEL = 0
 
@@ -377,6 +378,38 @@ def parse_shell(lines: "list[str]") -> "list[Statement]":
     return builder.statements
 
 
+_TAKES_A_SCRIPT = re.compile(r"-[a-z]*c")
+#: The global options of git whose value is the next word.
+_GIT_VALUE_OPTIONS = frozenset({"-c", "-C", "--git-dir", "--work-tree", "--namespace", "--config-env"})
+_GIT = re.compile(r"(?:.*[/(`=])?git(?:\.exe)?")
+
+
+def shell_commands(lines: "list[str]") -> "list[tuple[int, list[str]]]":
+    """``(line, words)`` of every simple command of a script, the words without their quotes, whatever lines and quotes the command is written with.
+
+    The script handed to ``bash -c "..."`` or ``eval "..."`` gives its commands too, on the line of the outer command."""
+    out: "list[tuple[int, list[str]]]" = []
+    for statement in parse_shell(lines):
+        words = shell_tokens(statement.text)
+        out.append((statement.line, words))
+        for before, word in zip(words, words[1:]):
+            if _TAKES_A_SCRIPT.fullmatch(before) or before == "eval":
+                out.extend((statement.line, inner) for _, inner in shell_commands(word.split("\n")) if inner != [word])
+    return out
+
+
+def git_calls(words: "list[str]") -> "Iterator[tuple[str, list[str]]]":
+    """``(subcommand, its arguments)`` for each ``git`` among *words*, global options left out: ``git -c a=b -C dir clone URL`` is ``("clone", ["URL"])``."""
+    for at, word in enumerate(words):
+        if not _GIT.fullmatch(word):
+            continue
+        rest = words[at + 1 :]
+        while rest and rest[0].startswith("-"):
+            rest = rest[2:] if rest[0] in _GIT_VALUE_OPTIONS else rest[1:]
+        if rest:
+            yield rest[0], rest[1:]
+
+
 # ---------------------------------------------------------------------------------------------------------------------------------------------
 # workflow run: scripts
 # ---------------------------------------------------------------------------------------------------------------------------------------------
@@ -385,13 +418,14 @@ _RUN_KEY = re.compile(r"^(?P<indent>\s*)(?:-\s+)?run:[ \t]*(?P<value>.*?)\s*$")
 _SHELL_KEY = re.compile(r"^\s*(?:-\s+)?shell:[ \t]*(?P<value>[^\s#]+)")
 
 
-def _unquote(value: str) -> str:
+def unquoted(value: str) -> str:
+    """A one-line YAML scalar without the quotes around it."""
     if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
         return value[1:-1]
     return value
 
 
-def _block_body(lines: "list[str]", key_line: int, key_col: int) -> "tuple[int, list[str]]":
+def block_body(lines: "list[str]", key_line: int, key_col: int) -> "tuple[int, list[str]]":
     """The body lines of the block scalar whose key sits at *key_line*/*key_col*, de-indented by their common indent."""
     end = key_line + 1
     while end < len(lines) and (not lines[end].strip() or indent_width(lines[end]) > key_col):
@@ -441,11 +475,11 @@ def workflow_run_scripts(text: str) -> "list[Script]":
         value = m.group("value")
         shell = _step_shell(lines, i, col)
         if value[:1] in ("|", ">"):
-            first, body = _block_body(lines, i, col)
+            first, body = block_body(lines, i, col)
             scripts.append(Script(first, body, shell))
             i = first + len(body)
         else:
             if value:
-                scripts.append(Script(i, [_unquote(value)], shell))
+                scripts.append(Script(i, [unquoted(value)], shell))
             i += 1
     return scripts

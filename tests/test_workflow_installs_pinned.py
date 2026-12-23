@@ -109,3 +109,82 @@ def test_a_clone_in_a_non_run_block_scalar_is_pinned_by_its_own_block(tmp_path):
 def test_a_git_url_inside_a_yaml_comment_is_not_an_install(tmp_path):
     d = _wf(tmp_path, "steps:\n  # name @ git+https://github.com/x/y.git would fail on PyPI\n  - run: echo ok\n")
     assert find_workflow_installs_pinned(d) == []
+
+
+CLONE = "git clone https://github.com/example/lib.git"
+
+PINNED = {
+    "a quoted variable": [f"{CLONE}", 'git -C lib checkout "$LIB_SHA"'],
+    "a quoted variable in braces": [f"{CLONE}", 'git -C lib checkout "${LIB_SHA}"'],
+    "a workflow expression": [f"{CLONE}", "git -C lib checkout ${{ env.LIB_SHA }}"],
+    "a quoted workflow expression": [f"{CLONE}", "git -C lib checkout '${{ env.LIB_SHA }}'"],
+    "a quiet checkout": [f"{CLONE}", f"git -C lib checkout -q {SHA}"],
+    "a detached checkout": [f"{CLONE}", f"git -C lib checkout --detach {SHA}"],
+    "a checkout over two lines": [f"{CLONE}", "git -C lib \\", f"  checkout {SHA}"],
+    "switch": [f"{CLONE}", f"git -C lib switch --detach {SHA}"],
+    "reset": [f"{CLONE}", f"git -C lib reset --hard {SHA}"],
+    "fetch": [f"{CLONE} --depth 1", f"cd lib && git fetch --depth 1 origin {SHA} && git checkout FETCH_HEAD"],
+    "a clone of one revision": [f"git clone --revision={SHA} https://github.com/example/lib.git"],
+    "both in one inner script": [f'bash -c "{CLONE} && git -C lib checkout {SHA}"'],
+    "another program that has the words": ['echo "git clone is not needed here"'],
+}
+
+FLOATING = {
+    "a header option": ["git -c http.extraheader=x clone https://github.com/example/lib.git"],
+    "another folder": ["git -C deps clone https://github.com/example/lib.git"],
+    "an inner script": [f'bash -lc "{CLONE}"'],
+    "a condition": [f"if ! {CLONE}; then exit 1; fi"],
+    "an assignment": [f"OUT=$({CLONE} 2>&1)"],
+    "two lines": ["git \\", "  clone https://github.com/example/lib.git"],
+    "a branch": [f"{CLONE}", "git -C lib checkout main"],
+    "a file taken back": [f"{CLONE}", 'git -C lib checkout -- "$FILE"'],
+}
+
+
+def _step(*commands: str) -> str:
+    return "steps:\n  - run: |\n" + "".join(f"      {command}\n" for command in commands) + "    shell: bash\n"
+
+
+@pytest.mark.parametrize("commands", PINNED.values(), ids=PINNED)
+def test_a_clone_that_goes_to_a_commit_is_clean_in_every_spelling(tmp_path, commands):
+    assert find_workflow_installs_pinned(_wf(tmp_path, _step(*commands))) == []
+
+
+@pytest.mark.parametrize("commands", FLOATING.values(), ids=FLOATING)
+def test_a_clone_that_floats_is_reported_in_every_spelling(tmp_path, commands):
+    found = find_workflow_installs_pinned(_wf(tmp_path, _step(*commands)))
+    assert [finding.line for finding in found] == [3]
+
+
+@pytest.mark.parametrize("key", ["run: ", "run: >\n        ", "run: >-\n        "])
+def test_a_value_that_yaml_folds_is_one_command(tmp_path, key):
+    d = _wf(tmp_path, f"steps:\n  - {key}{CLONE} &&\n        git -C lib\n        checkout {SHA}\n")
+    assert find_workflow_installs_pinned(d) == []
+
+
+@pytest.mark.parametrize(
+    "url, shown",
+    [
+        ("git+ssh://git@github.com/example/lib.git", "git+ssh://github.com/example/lib.git"),
+        ("git+git://github.com/example/lib.git@main", "git+git://github.com/example/lib.git"),
+        ("git+http://github.com/example/lib.git", "git+http://github.com/example/lib.git"),
+        ("git+https://x-access-token:${{ secrets.PAT }}@github.com/example/lib.git", "git+https://github.com/example/lib.git"),
+        ("git+https://${TOKEN}@github.com/example/lib.git@v1.2", "git+https://github.com/example/lib.git"),
+    ],
+)
+def test_a_floating_install_is_reported_for_every_scheme_without_its_user_part(tmp_path, url, shown):
+    found = find_workflow_installs_pinned(_wf(tmp_path, f'steps:\n  - run: pip install "lib @ {url}"\n'))
+    assert len(found) == 1 and found[0].message.startswith(f"`{shown}` installs from git")
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        f"git+ssh://git@github.com/example/lib.git@{SHA}",
+        "git+https://github.com/example/lib.git@${{ env.LIB_SHA }}",
+        "git+https://x-access-token:${{ secrets.PAT }}@github.com/example/lib.git@${{ env.LIB_SHA }}#subdirectory=py",
+        "git+file:///opt/lib",
+    ],
+)
+def test_a_pinned_or_local_install_is_clean(tmp_path, url):
+    assert find_workflow_installs_pinned(_wf(tmp_path, f'steps:\n  - run: pip install "lib @ {url}"\n')) == []
