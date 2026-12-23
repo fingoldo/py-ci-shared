@@ -3,17 +3,18 @@
 ``__syncthreads()`` is only defined when every thread of the block reaches it (NVIDIA programming guide: in conditional code, only if the condition is identical across the block).
 Kernel source kept in a Python string (see ``cuda_kernel_pointer_types`` for what counts as one) is checked for:
 
-* ``cuda-barrier-in-divergent-branch`` (hard): a barrier (``__syncthreads``, ``__syncthreads_count/and/or``) inside an ``if``/``else``, loop or ``switch`` whose condition depends on
-  ``threadIdx``. A ``for (r = tid; r < n; r += blockDim.x)`` loop counts: its trip count differs per thread. NVIDIA-DOCUMENTED, not measured here.
+* ``cuda-barrier-in-divergent-branch`` (hard): a barrier (``__syncthreads``, ``__syncthreads_count/and/or``) inside an ``if``/``else``, loop or ``switch`` whose
+  condition depends on ``threadIdx``. A ``for (r = tid; r < n; r += blockDim.x)`` loop counts: its trip count differs per thread. So does a condition on the
+  warp index (``threadIdx.x >> 5 == 0``): it is the same for the lanes of a warp, not for the block. NVIDIA-DOCUMENTED, not measured here.
 * ``cuda-barrier-after-divergent-return`` (advisory): a barrier met after a ``return`` that only some threads take (``if (t >= K) return;``). Formally the same undefined category,
   but the hardware counts exited threads as arrived, so this is reported only with ``include_advisory``; ``compute-sanitizer --tool synccheck`` is the dynamic authority.
   Audit 2026-11-16, finding 54-T7: ``row_attention_stage4_fused`` has three such barriers (latent: its only launch uses exactly K threads).
 
-Thread dependence is the scoped taint of ``cuda_warp_intrinsics`` (``_Walker``). Pinned by tests: conditions on ``blockIdx`` (any member, ``blockIdx.y`` is not a variable ``y``),
-kernel parameters, constants, and memory read at a block-uniform address are uniform; a loop with a thread-independent bound is uniform; a variable declared inside a branch or
-loop does not inherit that branch's class. Conservative by design (a miss over a false positive): a condition made only of the warp index (``threadIdx.x >> 5``) is not reported
-(it is block-divergent in fact, but whole warps are uniform and the mask/hardware behaviour differs); ``break``/``continue`` under a thread-dependent condition, results of atomics,
-shared-memory values written by other threads and function-like macros are treated as uniform; a kernel using a construct the reader cannot parse is skipped.
+Thread dependence is the scoped taint of ``cuda_warp_intrinsics`` (``_Walker``). Pinned by tests: conditions on ``blockIdx`` (any member, ``blockIdx.y`` is not
+a variable ``y``), kernel parameters, constants, and memory read at a block-uniform address are uniform; a loop with a thread-independent bound is uniform; a
+variable declared inside a branch or loop does not inherit that branch's class. Conservative by design (a miss over a false positive): ``break``/``continue``
+under a thread-dependent condition, results of atomics, shared-memory values written by other threads and function-like macros are treated as uniform; a kernel
+using a construct the reader cannot parse is skipped.
 
 Suppression: ``// barrier-ok: <reason>`` on the barrier line or the line above, or on the line (or the one above) of the controlling condition or ``return``, inside the kernel
 string (for example "the launch block equals K, so the guard is vacuous"); ``# barrier-ok: <reason>`` on the first or last line of the Python statement holding the string.
@@ -35,7 +36,7 @@ from typing import Callable, Optional, Union
 from ._core import Baseline, Finding, ImportAliases, scan_python
 from .cuda_kernel_integer_width import _Unit, _units, kernel_marked, statement_marked
 from .cuda_warp_intrinsics import (
-    THREAD,
+    UNIFORM,
     _Call,
     _Func,
     _prepare_unit,
@@ -67,7 +68,7 @@ def _unit_findings(unit: _Unit, rel: str, py_lines: list[str], include_advisory:
         def on_call(call: _Call) -> None:
             if call.name not in _BARRIERS:
                 return
-            divergent = [c for c in call.ctrl if c[0] == THREAD]
+            divergent = [c for c in call.ctrl if c[0] != UNIFORM]
             if divergent:
                 add(
                     RULE_BRANCH,
