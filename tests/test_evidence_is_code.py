@@ -7,11 +7,13 @@ whole function, and it is the honest author who writes it.
 
 from __future__ import annotations
 
-import ast
+from pathlib import Path
 
 import pytest
+from _canary_spellings import noted, own_words
 from test_gate_teeth import CANARIES, _materialize, _outcome
 
+import py_ci_shared
 from py_ci_shared.code_audit.partial_fix import scan_inconsistent_filter, scan_partial_guard_across_siblings
 from py_ci_shared.repo_hygiene import find_unguarded_numeric_gates
 
@@ -27,31 +29,37 @@ NOTES = {
 }
 
 
-def _annotated(text: str, note: str) -> str:
-    """*text* with *note* as the docstring of every function that has none, above its first statement and behind every statement of one line."""
-    lines = text.split("\n")
-    tree = ast.parse(text)
-    for statement in (node for node in ast.walk(tree) if isinstance(node, ast.stmt) and node.lineno == node.end_lineno):
-        if not isinstance(statement, (ast.FunctionDef, ast.ClassDef)) and "#" not in lines[statement.lineno - 1]:
-            lines[statement.lineno - 1] += f"  # {note}"
-    functions = [node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.body[0].lineno > node.lineno]
-    for function in sorted(functions, key=lambda node: -node.lineno):
-        first = function.body[0]
-        margin = " " * first.col_offset
-        documented = isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant)
-        lines[first.lineno - 1 : first.lineno - 1] = [f"{margin}# {note}"] if documented else [f'{margin}"""{note}"""', f"{margin}# {note}"]
-    return "\n".join(lines)
+def _said(gate: str, variant: str, note: str, tmp_path: Path) -> "tuple[str, str]":
+    """What the gate says about the canary as it is, and with *note* in comments and docstrings; "" when it finds nothing."""
+    roots = [_materialize(gate, variant, tmp_path / f"{variant}-{name}") for name in ("plain", "noted")]
+    for path in sorted(roots[1].rglob("*.py")):
+        path.write_bytes(noted(path.read_text(encoding="utf-8-sig"), note).encode("utf-8"))
+    before, after = (_outcome(lambda root=root: CANARIES[gate].run(root)) or "" for root in roots)
+    return before, after
 
 
 @pytest.mark.parametrize("gate", sorted(NOTES))
 def test_a_note_about_the_correct_code_accepts_nothing(gate, tmp_path):
-    plain = _materialize(gate, "violation", tmp_path / "plain")
-    noted = _materialize(gate, "violation", tmp_path / "noted")
-    for path in sorted(noted.rglob("*.py")):
-        path.write_bytes(_annotated(path.read_text(encoding="utf-8-sig"), NOTES[gate]).encode("utf-8"))
-    before, after = (_outcome(lambda root=root: CANARIES[gate].run(root)) for root in (plain, noted))
-    assert before is not None and after is not None, f"{gate}: a note switched the rule off"
+    before, after = _said(gate, "violation", NOTES[gate], tmp_path)
+    assert before and after, f"{gate}: a note switched the rule off"
     assert after.count(".py:") == before.count(".py:"), f"{gate}: a note hid a finding\nwithout notes:\n{before}\nwith notes:\n{after}"
+
+
+#: Gates whose verdict their own words in comments may change, with the reason.
+READS_PROSE = {
+    "caller_frame_mutation": "documented: a function says in its docstring that it changes the caller's frame",
+    "cuda_kernel_pointer_types": "documented: the advisory rule leaves out a module that says float32 anywhere",
+    "unexecuted_function_bodies": "compares with the line numbers of a coverage report, which the notes move",
+}
+
+
+@pytest.mark.parametrize("gate", sorted(CANARIES))
+def test_the_words_a_gate_looks_for_are_no_evidence_in_a_comment(gate, tmp_path):
+    """The words are read from the gate itself, so a new gate is asked the question without a line in ``NOTES``."""
+    note = own_words(Path(py_ci_shared.__file__).with_name(f"{gate}.py"))
+    said = {variant: _said(gate, variant, note, tmp_path) for variant in ("violation", "clean")}
+    changed = {variant: texts for variant, texts in said.items() if len({(bool(text), text.count(".py:")) for text in texts}) > 1}
+    assert bool(changed) == (gate in READS_PROSE), f"{gate} with the note {note!r}: {changed or 'no longer minds it, remove it from READS_PROSE'}"
 
 
 def test_a_note_is_no_guard_in_a_family_of_functions(tmp_path):
