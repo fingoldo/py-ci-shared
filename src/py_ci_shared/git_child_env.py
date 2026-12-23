@@ -37,10 +37,11 @@ import re
 from pathlib import Path
 from typing import Optional, Union
 
+from ._core import ImportAliases
 from ._core import walk as shared_walk
 from ._core.errors import SourceParseError, SourceReadError
-from ._core.shared_helpers import name_bindings
-from ._core.source import code_lines, code_text, parse_source, segment, spelled_out, text_lines
+from ._core.shared_helpers import argument, name_bindings, text_of, value_behind
+from ._core.source import code_text, parse_source, text_lines
 from ._text_ratchet import DEFAULT_BASELINE_DIR, enforce_findings, is_test_path, normalize_line, record_finding, require_text_floor, text_scan
 
 __all__ = ["find_unscrubbed_git_spawns", "assert_no_new_unscrubbed_git_spawns"]
@@ -53,18 +54,19 @@ _NO_PARENT_ENV = re.compile(r"\bincludeParentEnvironment\s*:\s*false\b")
 _SCRUBBER = re.compile(r"""GIT_|(['"])GIT\1|(?i:git_?env|clean_?env|scrub|strip|without_?git|git_?hook_?env)""")
 
 
-def _is_git_argv(node: ast.expr) -> bool:
-    if isinstance(node, (ast.List, ast.Tuple)) and node.elts:
-        first = node.elts[0]
-        return isinstance(first, ast.Constant) and first.value == "git"
-    return isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.startswith("git ")
+def _is_git_argv(node: ast.expr, tree: ast.Module) -> bool:
+    """Whether the command is git's: ``["git", ...]`` or ``"git ..."``, in place or behind a name (``cmd = ["git", "status"]``)."""
+    command = value_behind(node, tree)
+    if isinstance(command, (ast.List, ast.Tuple)) and command.elts:
+        return text_of(command.elts[0], tree) == "git"
+    return (text_of(command, tree, unknown="") or "").startswith("git ")
 
 
-def _assigned_sources(lines: tuple[str, ...], tree: ast.Module) -> dict[str, list[str]]:
+def _assigned_sources(source: str, tree: ast.Module) -> dict[str, list[str]]:
     """``{name: [source of each value assigned to it]}``, so ``env=env`` is judged by what ``env`` was built from."""
     assigned: dict[str, list[str]] = {}
     for name, value in name_bindings(tree):
-        assigned.setdefault(name, []).append(spelled_out(segment(lines, value) or ""))
+        assigned.setdefault(name, []).append(code_text(source, value))
     return assigned
 
 
@@ -83,14 +85,14 @@ def _python_spawns(rel: str, path: Path, found: dict[str, str]) -> None:
         record_finding(found, f"{rel}: unparsable", f"cannot be parsed, so its git spawns cannot be checked: {exc}")
         return
     lines = text_lines(source)
-    assigned = _assigned_sources(code_lines(source), tree)
+    assigned = _assigned_sources(source, tree)
+    aliases = ImportAliases.from_tree(tree)
     functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
     calls = sorted((n for n in shared_walk(tree) if isinstance(n, ast.Call)), key=lambda n: (n.lineno, n.col_offset))
     for node in calls:
-        func = node.func
-        if not (isinstance(func, ast.Attribute) and func.attr in _SUBPROCESS_CALLS and isinstance(func.value, ast.Name) and func.value.id == "subprocess"):
-            continue
-        if not node.args or not _is_git_argv(node.args[0]):
+        module, _, name = (aliases.qualified_name(node) or "").rpartition(".")
+        command = argument(node, 0, "args") if module == "subprocess" and name in _SUBPROCESS_CALLS else None
+        if command is None or not _is_git_argv(command, tree):
             continue
         env = next((kw.value for kw in node.keywords if kw.arg == "env"), None)
         if env is not None and _env_scrubs(env, source, assigned, functions):

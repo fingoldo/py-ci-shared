@@ -23,6 +23,7 @@ from typing import Optional
 
 from ._core import ImportAliases, scan_python
 from ._core.node_index import walk as _fast_walk
+from ._core.shared_helpers import value_behind
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +60,9 @@ def _fail_calls(tree: ast.AST) -> Iterator[tuple[int, str, bool]]:
         if not (isinstance(node, ast.Call) and aliases.qualified_name(node) in _FAIL_TARGETS):
             continue
         first = _message_node(node)
+        behind = value_behind(first, tree) if first is not None else None
+        if isinstance(behind, (ast.Constant, ast.JoinedStr, ast.BinOp)):
+            first = behind  # the text a name stands for; one built in several steps stays a runtime part
         if first is None:
             yield node.lineno, "", False
             continue

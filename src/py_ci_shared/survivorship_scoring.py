@@ -26,6 +26,7 @@ from pathlib import Path
 
 from ._core import ImportAliases, ParsedFile, scan_python
 from ._core.node_index import walk as _fast_walk
+from ._core.unparse import unparse_stable
 
 __all__ = ["SurvivorshipScore", "DEFAULT_METRIC_NAMES", "find_survivorship_scoring", "assert_no_survivorship_scoring"]
 
@@ -67,6 +68,12 @@ class SurvivorshipScore:
         return f"{self.path}:{self.lineno} {self.metric}(... [{self.mask}]) in {self.function}()"
 
 
+def _is_finite_mask(node: ast.AST, masks: set[str], aliases: ImportAliases) -> bool:
+    """Whether *node* is computed from ``isfinite(...)`` or from one of *masks*."""
+    parts = list(_fast_walk(node))
+    return any((isinstance(n, ast.Call) and aliases.called(n) == "isfinite") or (isinstance(n, ast.Name) and n.id in masks) for n in parts)
+
+
 def _finite_masks(func: ast.AST, aliases: ImportAliases) -> set[str]:
     """Names bound to a mask derived from ``isfinite(...)`` inside ``func``, following ``&`` and ``~``."""
     masks: set[str] = set()
@@ -75,10 +82,7 @@ def _finite_masks(func: ast.AST, aliases: ImportAliases) -> set[str]:
         for node in _fast_walk(func):
             if not (isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and node.value is not None):
                 continue
-            uses_finite = any(isinstance(n, ast.Call) and aliases.called(n) == "isfinite" for n in _fast_walk(node.value)) or any(
-                isinstance(n, ast.Name) and n.id in masks for n in _fast_walk(node.value)
-            )
-            if not uses_finite:
+            if not _is_finite_mask(node.value, masks, aliases):
                 continue
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             masks.update(n.id for t in targets for n in _fast_walk(t) if isinstance(n, ast.Name))
@@ -87,22 +91,21 @@ def _finite_masks(func: ast.AST, aliases: ImportAliases) -> set[str]:
     return masks
 
 
-def _masked_arg(node: ast.expr, masks: set[str]) -> str | None:
-    """The mask name when ``node`` is ``<something>[<mask>]``, else None."""
-    if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Name) and node.slice.id in masks:
-        return node.slice.id
-    return None
+def _masked_arg(node: ast.expr, masks: set[str], aliases: ImportAliases) -> str | None:
+    """The mask when ``node`` is ``<something>[<mask>]``, the mask a name or written in place (``y[np.isfinite(pred)]``), else None."""
+    return unparse_stable(node.slice) if isinstance(node, ast.Subscript) and _is_finite_mask(node.slice, masks, aliases) else None
 
 
 def _has_remedy(func: ast.AST) -> bool:
-    """True when the function fills the dropped rows or reports how many there were."""
+    """True when the function fills the dropped rows or reports how many there were. A docstring that says so is no evidence."""
+    prose = {id(node.value) for node in _fast_walk(func) if isinstance(node, ast.Expr)}
     for node in _fast_walk(func):
         name = None
         if isinstance(node, ast.Name):
             name = node.id
         elif isinstance(node, ast.Attribute):
             name = node.attr
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in prose:
             name = node.value
         if name and any(marker in name.lower() for marker in _REMEDY_MARKERS):
             return True
@@ -116,12 +119,12 @@ def _find(parsed: Iterable[ParsedFile], metric_names: Sequence[str] | frozenset[
         tree, rel, aliases = f.tree, f.rel, ImportAliases.from_tree(f.tree)
         for func in (n for n in _fast_walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
             masks = _finite_masks(func, aliases)
-            if not masks or _has_remedy(func):
+            if _has_remedy(func):
                 continue
             for node in _fast_walk(func):
                 if not (isinstance(node, ast.Call) and aliases.called(node) in metrics and len(node.args) >= 2):
                     continue
-                first, second = _masked_arg(node.args[0], masks), _masked_arg(node.args[1], masks)
+                first, second = _masked_arg(node.args[0], masks, aliases), _masked_arg(node.args[1], masks, aliases)
                 if first is not None and second is not None:
                     out.append(SurvivorshipScore(rel, func.name, node.lineno, aliases.called(node) or "?", first))
     return sorted(out, key=lambda s: (s.path, s.lineno))

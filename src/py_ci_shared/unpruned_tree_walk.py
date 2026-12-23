@@ -35,7 +35,7 @@ from typing import Optional, Union
 from ._core import Finding, ImportAliases, walk
 from ._core.gate_contract import check_scan
 from ._core.markers import marker_hint, marker_reason, own_lines
-from ._core.shared_helpers import name_bindings
+from ._core.shared_helpers import argument, name_bindings, text_of
 from ._core.source import code_text
 from ._gate_report import scan_tree, skip_set
 
@@ -96,29 +96,26 @@ def _with_aliases(fn: ast.AST, roots: set[str], imports: ImportAliases) -> dict[
     return {**aliases, **{root: root for root in roots}}
 
 
-def _is_recursive_glob(call: ast.Call) -> bool:
-    pattern = next(iter(call.args), None) or next((kw.value for kw in call.keywords if kw.arg == "pattern"), None)
-    if isinstance(pattern, ast.JoinedStr) and pattern.values:
-        pattern = pattern.values[0]
-    return isinstance(pattern, ast.Constant) and isinstance(pattern.value, str) and pattern.value.startswith("**")
+def _is_recursive_glob(call: ast.Call, tree: ast.AST) -> bool:
+    return (text_of(argument(call, 0, "pattern"), tree, unknown="?") or "").startswith("**")
 
 
-def _walked(call: ast.Call, aliases: ImportAliases) -> Optional[ast.expr]:
+def _walked(call: ast.Call, tree: ast.AST, aliases: ImportAliases) -> Optional[ast.expr]:
     """The directory a call walks with everything below it, ``None`` for a call that is no such walk."""
     if aliases.qualified_name(call.func) in ("os.walk", "os.fwalk"):
-        return next(iter(call.args), None) or next((kw.value for kw in call.keywords if kw.arg == "top"), None)
+        return argument(call, 0, "top")
     if not isinstance(call.func, ast.Attribute):
         return None
-    if call.func.attr in ("rglob", "walk") or (call.func.attr == "glob" and _is_recursive_glob(call)):
+    if call.func.attr in ("rglob", "walk") or (call.func.attr == "glob" and _is_recursive_glob(call, tree)):
         return call.func.value
     return None
 
 
-def _walks(fn: ast.AST, roots: set[str], aliases: ImportAliases) -> Iterator[tuple[str, ast.Call]]:
+def _walks(fn: ast.AST, tree: ast.AST, roots: set[str], aliases: ImportAliases) -> Iterator[tuple[str, ast.Call]]:
     """``(root, call)`` for each walk of a documented root inside *fn*."""
     names = _with_aliases(fn, roots, aliases)
     for node in walk(fn):
-        walked = _walked(node, aliases) if isinstance(node, ast.Call) else None
+        walked = _walked(node, tree, aliases) if isinstance(node, ast.Call) else None
         if isinstance(node, ast.Call) and walked is not None and _named(walked, aliases) in names:
             yield names[_named(walked, aliases)], node
 
@@ -142,7 +139,7 @@ def find_unpruned_tree_walk(
             if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
             roots = _documented_roots(fn)
-            walks = list(_walks(fn, roots, aliases)) if roots else []
+            walks = list(_walks(fn, parsed.tree, roots, aliases)) if roots else []
             if not walks or any(token in code_text(parsed.source, fn) for token in _PRUNE_EVIDENCE):
                 continue
             for name, call in walks:

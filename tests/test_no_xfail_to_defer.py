@@ -83,10 +83,26 @@ class TestXfailMarkers:
         """
         assert sorted(_found(tmp_path, body)) == sorted([(RULE_NO_REASON, 4), (RULE_NO_REASON, 5), (RULE_NOT_STRICT, 4), (RULE_UNTRACKED, 8)])
 
-    def test_computed_reasons_are_not_judged_but_their_strictness_is(self, tmp_path):
+    def test_a_reason_behind_a_name_of_the_file_is_judged_like_one_in_place(self, tmp_path):
         body = """
             import pytest
             REASON = "our regression"
+            @pytest.mark.xfail(reason=REASON, strict=True)
+            def test_a():
+                pass
+            @pytest.mark.xfail(reason=REASON + " | measured", strict=True)
+            def test_b():
+                pass
+            @pytest.mark.skip(reason=f"{REASON} of 2026")
+            def test_c():
+                pass
+        """
+        assert _found(tmp_path, body) == [(RULE_UNTRACKED, 4), (RULE_UNTRACKED, 7), (RULE_UNTRACKED, 10)]
+
+    def test_computed_reasons_are_not_judged_but_their_strictness_is(self, tmp_path):
+        body = """
+            import pytest
+            from texts import REASON
             @pytest.mark.xfail(reason=REASON)
             def test_a():
                 pass

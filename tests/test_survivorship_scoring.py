@@ -85,6 +85,20 @@ def test_counting_the_finite_rows_for_a_floor_is_not_a_remedy(tmp_path):
     assert len(find_survivorship_scoring([p], tmp_path)) == 1
 
 
+def test_a_mask_written_in_place_is_the_same_mask(tmp_path):
+    """No name for the mask, and a docstring that knows about the filled rows without filling them."""
+    p = _write(
+        tmp_path,
+        "import numpy as np\n"
+        "\n"
+        "\n"
+        "def score(y, pred):\n"
+        '    """The deployed predictor fills the dropped rows."""\n'
+        "    return rmse(y[np.isfinite(pred)], pred[np.isfinite(pred)])\n",
+    )
+    assert [(site.function, site.lineno, site.mask) for site in find_survivorship_scoring([p], tmp_path)] == [("score", 6, "np.isfinite(pred)")]
+
+
 def test_an_unrelated_mask_or_a_single_masked_side_is_left_alone(tmp_path):
     """A mask that is not about finiteness, and a call with only one side masked, are not this defect."""
     p = _write(

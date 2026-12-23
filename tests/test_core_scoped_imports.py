@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import ast
+import gc
 import sys
+import weakref
 from pathlib import Path
 
 import pytest
 
+from py_ci_shared._core import aliases as core_aliases
+from py_ci_shared._core import node_index
 from py_ci_shared._core.aliases import ImportAliases
 from py_ci_shared.hardcoded_seed_in_library import find_hardcoded_seed_in_library
 from py_ci_shared.module_reload_safety import find_unpaired_reloads
@@ -90,36 +94,36 @@ def test_naive_utcnow_aware_library_exemption_requires_a_real_import(tmp_path):
     assert find_naive_utcnow(tmp_path, use_git=False) == []
 
 
-def _private_parent_map(self):
-    """The table the scoped aliases built for themselves before they read the shared one: every child to its parent, the tree's own children included."""
-    from py_ci_shared._core.node_index import child_nodes
-
+def _private_parent_map(tree):
+    """The table the scoped aliases built for themselves before they read the shared one: every child to its parent, a child of the tree itself to None."""
     parents = {}
-    stack = [self._scoped_tree]
+    stack = [tree]
     while stack:
         cur = stack.pop()
-        for child in child_nodes(cur):
-            parents[id(child)] = cur
+        for child in ast.iter_child_nodes(cur):
+            parents[id(child)] = None if cur is tree else cur
             stack.append(child)
     return parents
 
 
 def test_scoped_resolution_reads_the_shared_parent_table_and_resolves_the_same_names(monkeypatch):
     """swallowed_exceptions and systemexit_in_library built a private parent map of every file's tree."""
-    from py_ci_shared._core.node_index import parent_map
-
     src = (
         "import os\nimport pickle as pk\n\nclass C:\n    import json\n\n    def m(self, os):\n        a = os.path.join('a')\n        return a, json.dumps(1)\n\n"
         "def f(b):\n    from safe import pk\n    g = lambda pk: pk.loads(b)\n    return pk.loads(b), g, os.getcwd()\n\nx = pk.dumps(1)\n"
     )
-    tree = ast.parse(src)
-    shared = ImportAliases.from_tree(tree, scoped=True)
-    assert shared._parent_map() is parent_map(tree)
-    got = {id(n): shared.qualified_name(n) for n in ast.walk(tree) if isinstance(n, ast.Call)}
-    monkeypatch.setattr(ImportAliases, "_parent_map", _private_parent_map)
-    private = ImportAliases.from_tree(tree, scoped=True)
-    assert got == {id(n): private.qualified_name(n) for n in ast.walk(tree) if isinstance(n, ast.Call)}
-    assert "pickle.dumps" in got.values() and "safe.pk.loads" in got.values()
+
+    assert core_aliases.parent_map is node_index.parent_map
+
+    def resolved():
+        tree = ast.parse(src)
+        aliases = ImportAliases.from_tree(tree, scoped=True)
+        return [aliases.qualified_name(node) for node in ast.walk(tree) if isinstance(node, ast.Call)]
+
+    shared = resolved()
+    monkeypatch.setattr(core_aliases, "parent_map", _private_parent_map)
+    assert shared == resolved()
+    assert "pickle.dumps" in shared and "safe.pk.loads" in shared
 
 
 def _resolved(src: str) -> dict[str, "tuple[str, ...]"]:
@@ -237,3 +241,30 @@ def test_called_is_the_last_name_as_the_module_spells_it(source, last):
     call = next(node.value for node in tree.body if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call))
     aliases = ImportAliases.from_tree(tree)
     assert aliases.called(call) == aliases.called(call.func if last else call) == last
+
+
+@pytest.mark.parametrize("asked", ["never", "by qualified_name", "by value_of"])
+def test_a_tree_is_freed_once_nobody_holds_it(asked):
+    """The scoped aliases lie in the memo of their tree. When they held the tree as well, each tree that a gate had asked about stayed for the whole run, and
+    PY_CI_SHARED_PARSE_CACHE_MB limited nothing."""
+    tree = ast.parse("import pickle\nlimit = 5\ndef f(b):\n    return pickle.loads(b, limit)\n")
+    aliases = ImportAliases.from_tree(tree, scoped=True)
+    call = next(node for node in ast.walk(tree) if isinstance(node, ast.Call))
+    if asked == "by qualified_name":
+        assert aliases.qualified_name(call) == "pickle.loads"
+    elif asked == "by value_of":
+        assert aliases.value_of(call.args[1]).value == 5
+    freed = weakref.ref(tree)
+    del tree, call, aliases
+    gc.collect()
+    assert freed() is None
+
+
+@pytest.mark.parametrize("ask", [ImportAliases.qualified_name, ImportAliases.value_of])
+def test_scoped_aliases_refuse_to_guess_once_their_tree_is_gone(ask):
+    tree = ast.parse("import pickle\nlimit = 5\nuse(limit)\n")
+    aliases, name = ImportAliases.from_tree(tree, scoped=True), tree.body[2].value.args[0]
+    del tree
+    gc.collect()
+    with pytest.raises(ReferenceError, match="hold it"):
+        ask(aliases, name)

@@ -31,7 +31,7 @@ from typing import Optional, Union
 from ._core import ImportAliases, parse_text
 from ._core import walk as shared_walk
 from ._core.source import spelled_out, text_lines
-from ._core.shared_helpers import argument
+from ._core.shared_helpers import argument, constant_of
 from ._text_ratchet import DEFAULT_BASELINE_DIR, TEST_DIR_NAMES, enforce_findings, normalize_line, record_finding, require_text_floor, text_scan
 
 logger = logging.getLogger(__name__)
@@ -82,8 +82,8 @@ def _python_sleep_lines(text: str) -> Optional[set[int]]:
     lines: set[int] = set()
     for node in shared_walk(tree):
         if isinstance(node, ast.Call) and not _SLEEPS.isdisjoint(aliases.qualified_names(node)):
-            seconds = argument(node, 0, "delay", "seconds")
-            if isinstance(seconds, ast.Constant) and seconds.value == 0:
+            seconds = constant_of(argument(node, 0, "delay", "seconds"), tree)
+            if seconds is not None and seconds.value == 0:
                 continue  # sleep(0) yields the thread, it does not wait
             lines.add(node.lineno)
     return lines

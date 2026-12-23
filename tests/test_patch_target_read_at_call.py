@@ -145,6 +145,26 @@ def test_dotted_string_form():
     assert [f.line for f in found] == [8, 13]
 
 
+def test_a_patch_is_read_through_names_and_keywords(tmp_path):
+    """The attribute or the dotted path behind a constant, in an f-string, by keyword, and the two-argument form of monkeypatch.setattr."""
+    calls = [
+        'monkeypatch.setattr("reexport.LIMIT", 5)',
+        'monkeypatch.setattr("reexport.LIMIT", "a text")',
+        "monkeypatch.setattr(reexport, NAME, 5)",
+        "monkeypatch.setattr(target=reexport, name=NAME, value=5)",
+        "patch.object(reexport, attribute=NAME, new=5)",
+        "patch(DOTTED, 5)",
+        'patch(target=f"{MODULE}.LIMIT", new=5)',
+    ]
+    names = 'NAME, MODULE, DOTTED = "LIMIT", "reexport", "reexport.LIMIT"'
+    head = f"from unittest.mock import patch\n\nimport reexport\n\n{names}\n\n\ndef test_x(monkeypatch, name):\n"
+    unknown = ["monkeypatch.setattr(reexport, name, 5)", "patch(name, 5)", 'patch.object(reexport, "OTHER", 5)']
+    test = head + "".join(f"    {call}\n" for call in [*calls, *unknown])
+    found = _found(tmp_path, _base(VIOLATION_SERVICE, test=test.encode("utf-8")))
+    first = head.count("\n") + 1
+    assert [f.line for f in found] == list(range(first, first + len(calls)))
+
+
 def test_a_non_module_target_is_not_judged(tmp_path):
     """Patching an attribute of a class or an object that is not a first-party module is outside this gate."""
     test = b"import service\n\n\ndef test_x(monkeypatch):\n    monkeypatch.setattr(service.cap, 'LIMIT', 5)\n"

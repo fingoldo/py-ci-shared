@@ -49,7 +49,7 @@ from ._core.node_index import tree_memo
 from ._core.markers import has_marker, own_lines
 from ._core.scopes import iter_scopes
 from ._core.source import spelled_out
-from ._core.shared_helpers import constant_of
+from ._core.shared_helpers import constant_of, value_behind
 
 logger = logging.getLogger(__name__)
 
@@ -390,15 +390,14 @@ def _scope_calls_of(tree: ast.Module, scope: ast.AST) -> list[ast.Call]:
     return hit if hit is not None else _scope_calls(scope)
 
 
-def _load_target(call: ast.Call, aliases: ImportAliases) -> Optional[ast.Call]:
-    """The call whose first argument is the deserialised source: *call* itself for a ``pickle.loads``-family function, the
-    ``Unpickler(fh)`` constructor for ``Unpickler(fh).load()``, else None."""
+def _load_target(call: ast.Call, aliases: ImportAliases, tree: ast.Module) -> Optional[ast.Call]:
+    """The call whose first argument is the deserialised source: *call* itself for a ``pickle.loads``-family function, the ``Unpickler(fh)`` constructor
+    for ``Unpickler(fh).load()``, also when a name holds the unpickler (``reader = Unpickler(fh)``, then ``reader.load()``), else None."""
     if not _PICKLE_LOADS.isdisjoint(aliases.qualified_names(call)):
         return call
     func = call.func
-    if isinstance(func, ast.Attribute) and func.attr == "load" and isinstance(func.value, ast.Call):
-        return None if _UNPICKLER_CTORS.isdisjoint(aliases.qualified_names(func.value)) else func.value
-    return None
+    reader = value_behind(func.value, tree) if isinstance(func, ast.Attribute) and func.attr == "load" else None
+    return reader if isinstance(reader, ast.Call) and not _UNPICKLER_CTORS.isdisjoint(aliases.qualified_names(reader)) else None
 
 
 def _dotted(node: ast.AST) -> Optional[str]:
@@ -523,7 +522,7 @@ def _dominating_call_ids(scope: ast.AST) -> set[int]:
 
 def _unverified_load(call: ast.Call, calls: list[ast.Call], scope: ast.AST, tree: ast.Module, aliases: ImportAliases) -> bool:
     """Is *call* a pickle-family load of non-literal bytes with no earlier verification in its function or an enclosing one?"""
-    target = _load_target(call, aliases)
+    target = _load_target(call, aliases, tree)
     if target is None:
         return False
     first = target.args[0] if target.args else None

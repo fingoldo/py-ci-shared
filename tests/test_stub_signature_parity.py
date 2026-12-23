@@ -128,6 +128,14 @@ REAL = "def fetch(conn, *, limit=10):\n    return conn\n\n\nclass Store:\n    de
         ("from pkg.real import Store\n\ndef test_a(monkeypatch):\n    monkeypatch.setattr(Store, 'load', lambda self, key: 1)\n", ["fresh"]),
         # a re-export is followed to the def
         ("from pkg import facade\n\ndef test_a(monkeypatch):\n    monkeypatch.setattr(facade, 'fetch', lambda c: 1)\n", ["limit"]),
+        # the attribute or the dotted path behind a name, and the arguments by keyword
+        ("from pkg import real\n\nNAME = 'fetch'\n\ndef test_a(monkeypatch):\n    monkeypatch.setattr(real, NAME, lambda c: 1)\n", ["limit"]),
+        ("from pkg import real\n\ndef test_a(monkeypatch):\n    monkeypatch.setattr(target=real, name='fetch', value=lambda c: 1)\n", ["limit"]),
+        ("from unittest.mock import patch\n\nMOD = 'pkg.real'\n\ndef test_a():\n    patch(f'{MOD}.fetch', new=lambda c: 1)\n", ["limit"]),
+        (
+            "from pkg import real\nfrom unittest import mock\n\ndef test_a():\n    mock.patch.object(target=real, attribute='fetch', new=lambda c: 1)\n",
+            ["limit"],
+        ),
         # a stub bound by name at module level
         ("from pkg import real\n\n_stub = lambda c: 1\n\ndef test_a(monkeypatch):\n    monkeypatch.setattr(real, 'fetch', _stub)\n", ["limit"]),
     ],

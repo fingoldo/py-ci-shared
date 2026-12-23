@@ -13,9 +13,10 @@ turns it red. Per test file:
   reason text;
 * ``untracked-reason``: an xfail (marker or ``pytest.xfail("...")``) or an unconditional skip whose reason names no external component
   (:data:`EXTERNAL_WORDS`, plus the caller's ``external=``) and no tracked issue (``#123``, ``ABC-123``, an URL).
-  Free text is a judgement, so this rule is what the baseline ratchets: the count may only fall. Only the literal
-  words are read (f-string parts included); a reason computed from names, or built around a variable that holds the
-  reason (``XFAIL_REASON + ...``, ``f"{gap} ..."``), is not judged.
+  Free text is a judgement, so this rule is what the baseline ratchets: the count may only fall. The words are read
+  where the file shows them: in the call (f-string parts included) or behind a name that is bound once to a text
+  (``WHY = "too slow"`` above ``pytest.skip(WHY)``). A reason that comes from elsewhere (an import, a parameter, a
+  call), or is built around such a variable (``f"{gap} ..."``), is not judged.
 
 * ``known-gap-never-closes``: an unguarded call to ``known_gap(reason, gap_closed)`` whose ``gap_closed`` is a falsy literal
   (``False``, ``0``, ``None``): the gap can never close, so the helper can never fail and the call is a plain xfail. Inside an
@@ -47,7 +48,7 @@ from typing import Any, Optional, Union
 
 from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ScanResult, child_nodes, scan_python
 from ._core.node_index import walk as _fast_walk
-from ._core.shared_helpers import argument, constant_of, name_bindings
+from ._core.shared_helpers import argument, constant_of, name_bindings, value_behind
 from ._core.source import spelled_out
 from ._gate_run import enforce_findings
 from ._toml_compat import tomllib
@@ -115,7 +116,7 @@ def read_xfail_strict(repo_root: Union[str, Path]) -> bool:
     return False
 
 
-def _mark_kind(node: ast.expr, aliases: ImportAliases) -> Optional[str]:
+def _mark_kind(node: ast.expr, aliases: ImportAliases, tree: ast.AST) -> Optional[str]:
     """``"xfail"``/``"skip"`` for ``pytest.mark.xfail`` / ``pytest.mark.skip`` (called or bare), else None."""
     target = node.func if isinstance(node, ast.Call) else node
     name = aliases.qualified_name(target) or ""
@@ -123,7 +124,7 @@ def _mark_kind(node: ast.expr, aliases: ImportAliases) -> Optional[str]:
         leaf = name.rsplit(".", 1)[-1]
         if leaf == "skipif":
             # A condition that is constant true is an unconditional skip by another spelling; an environment test is not judged.
-            return "skip" if isinstance(node, ast.Call) and _constant_truth(node) else None
+            return "skip" if isinstance(node, ast.Call) and _constant_truth(node, tree) else None
         return _MARK_NAMES.get(leaf)
     return None
 
@@ -152,10 +153,10 @@ def _constant_value(node: ast.expr) -> tuple[bool, object]:
     return False, None
 
 
-def _constant_truth(call: ast.Call) -> bool:
+def _constant_truth(call: ast.Call, tree: ast.AST) -> bool:
     """True when the skipif condition is a constant that evaluates truthy."""
     condition = argument(call, 0, "condition")
-    ok, value = _constant_value(condition) if condition is not None else (False, None)
+    ok, value = _constant_value(value_behind(condition, tree)) if condition is not None else (False, None)
     return ok and bool(value)
 
 
@@ -171,32 +172,42 @@ def _reason_node(call: Optional[ast.Call], positional_reason: bool) -> Optional[
     return None
 
 
-def _reason(call: Optional[ast.Call], positional_reason: bool) -> Optional[str]:
-    """The literal text of the reason (every string constant in it, f-string parts included); ``""`` for an empty
-    literal, None when there is no reason at all."""
+def _words(node: ast.expr, tree: ast.AST) -> tuple[list[str], list[str]]:
+    """``(texts, names)`` of a reason: its string constants, and the names in it whose text this file does not show."""
+    texts: list[str] = []
+    names: list[str] = []
+    pending, read = [node], {id(node)}
+    while pending:
+        for part in _fast_walk(pending.pop()):
+            if isinstance(part, ast.Constant):
+                texts += [part.value] if isinstance(part.value, str) else []
+            elif isinstance(part, ast.Attribute):
+                names.append(part.attr)
+            elif isinstance(part, ast.Name):
+                behind = value_behind(part, tree)
+                if not isinstance(behind, (ast.Constant, ast.JoinedStr, ast.BinOp)):
+                    names.append(part.id)
+                elif id(behind) not in read:
+                    read.add(id(behind))
+                    pending.append(behind)
+    return texts, names
+
+
+def _reason(call: Optional[ast.Call], tree: ast.AST, *, positional_reason: bool) -> tuple[Optional[str], bool]:
+    """``(text, computed)``: every string constant of the reason, ``""`` for an empty one and None when there is no reason at all; and whether it holds
+    words that are not in this file (``reason=gap``, ``f"{gap} [still open]"``), so that it cannot be judged."""
     node = _reason_node(call, positional_reason)
     if node is None:
-        return None
-    return " ".join(str(n.value) for n in _fast_walk(node) if isinstance(n, ast.Constant) and isinstance(n.value, str))
+        return None, False
+    texts, names = _words(node, tree)
+    text = " ".join(texts)
+    return text, bool(names) and (not text or any(_REASON_VARIABLE.search(name) for name in names))
 
 
-def _reason_is_computed(call: Optional[ast.Call], positional_reason: bool) -> bool:
-    """A reason built at runtime from names (``reason=gap``): its words are not in the source, so it is not judged."""
-    node = _reason_node(call, positional_reason)
-    if node is None or isinstance(node, ast.Constant):
-        return False
-    if not _reason(call, positional_reason):
-        return True
-    # ``XFAIL_REASON + f" | {counts}"``, ``f"{gap} [still open]"``: the words live in a variable defined elsewhere
-    idents = [n.id if isinstance(n, ast.Name) else n.attr for n in _fast_walk(node) if isinstance(n, (ast.Name, ast.Attribute))]
-    return any(_REASON_VARIABLE.search(i) for i in idents)
-
-
-def _strict(call: Optional[ast.Call]) -> Optional[bool]:
-    for kw in (call.keywords if call is not None else []):
-        if kw.arg == "strict":
-            return bool(kw.value.value) if isinstance(kw.value, ast.Constant) else True
-    return None
+def _strict(call: Optional[ast.Call], tree: ast.AST) -> Optional[bool]:
+    given = next((kw.value for kw in call.keywords if kw.arg == "strict"), None) if call is not None else None
+    literal = constant_of(given, tree)
+    return bool(literal.value) if literal is not None else (True if given is not None else None)
 
 
 def _is_tracked(reason: str, external: frozenset[str]) -> bool:
@@ -204,13 +215,12 @@ def _is_tracked(reason: str, external: frozenset[str]) -> bool:
     return bool(_TRACKED.search(reason)) or any(re.search(r"(?<![a-z0-9])" + re.escape(w) + r"(?![a-z0-9])", text) for w in external)
 
 
-def _judge_xfail(call: Optional[ast.Call], *, imperative: bool, repo_strict: bool, external: frozenset[str]) -> list[tuple[str, str]]:
+def _judge_xfail(call: Optional[ast.Call], tree: ast.AST, *, imperative: bool, repo_strict: bool, external: frozenset[str]) -> list[tuple[str, str]]:
     out: list[tuple[str, str]] = []
-    reason = _reason(call, positional_reason=imperative)
-    computed = _reason_is_computed(call, positional_reason=imperative)
+    reason, computed = _reason(call, tree, positional_reason=imperative)
     external_limit = bool(reason) and not computed and _is_tracked(reason or "", external)
     if not imperative and not external_limit:  # an external, nondeterministic limit (a live LLM) may pass by chance
-        strict = _strict(call)
+        strict = _strict(call, tree)
         if strict is False or (strict is None and not repo_strict):
             out.append((RULE_NOT_STRICT, "xfail without strict=True: a fix would stay green and unnoticed"))
     if computed:
@@ -242,7 +252,7 @@ def _known_gap_findings(call: ast.Call, tree: ast.AST, parents: dict[int, ast.AS
     """The reason is judged as an xfail's. A falsy literal verdict is reported only when nothing guards the call: inside an
     ``if``/``except`` the branch IS the measurement (``if not wired: known_gap(..., gap_closed=False)``), and a closed gap
     simply never reaches the call, so the verdict cannot be wrong."""
-    out = _judge_xfail(call, imperative=True, repo_strict=repo_strict, external=external)
+    out = _judge_xfail(call, tree, imperative=True, repo_strict=repo_strict, external=external)
     verdict = constant_of(argument(call, 1, "gap_closed"), tree)
     if verdict is not None and not verdict.value and not _is_conditional(call, parents):
         out.append((RULE_GAP_NEVER_CLOSES, f"known_gap(gap_closed={verdict.value!r}) can never close, so it can never fail: it is a plain xfail"))
@@ -316,12 +326,14 @@ def find_xfail_to_defer(
     return findings, scan
 
 
-def _judge_skip(call: Optional[ast.Call], label: str, external: frozenset[str]) -> list[tuple[str, str]]:
+def _judge_skip(call: Optional[ast.Call], tree: ast.AST, label: str, external: frozenset[str]) -> list[tuple[str, str]]:
     """An unconditional skip parks a test for good: it needs a reason, and the reason must name an external limit or a tracked issue."""
-    reason = _reason(call, positional_reason=True)
+    reason, computed = _reason(call, tree, positional_reason=True)
+    if computed:
+        return []
     if not reason or not reason.strip():
         return [(RULE_NO_REASON, f"{label} with no reason")]
-    if _reason_is_computed(call, positional_reason=True) or _is_tracked(reason, external):
+    if _is_tracked(reason, external):
         return []
     return [(RULE_UNTRACKED, f"{label} reason names no external component or tracked issue: {reason[:100]!r}")]
 
@@ -340,20 +352,20 @@ def _node_findings(
         if _is_known_gap(name, gap_modules):
             return _known_gap_findings(node, tree, parents, repo_strict, ext)
         if name == "pytest.xfail":
-            return _judge_xfail(node, imperative=True, repo_strict=repo_strict, external=ext)
+            return _judge_xfail(node, tree, imperative=True, repo_strict=repo_strict, external=ext)
         if name == "pytest.skip" and not _is_conditional(node, parents):
-            return _judge_skip(node, "pytest.skip()", ext)
+            return _judge_skip(node, tree, "pytest.skip()", ext)
     if not isinstance(node, (ast.Call, ast.Attribute)):
         return []
     parent = parents.get(id(node))
     if isinstance(node, ast.Attribute) and isinstance(parent, ast.Call) and parent.func is node:
         return []  # the Call node carries the arguments
-    kind = _mark_kind(node, aliases)  # type: ignore[arg-type]
+    kind = _mark_kind(node, aliases, tree)  # type: ignore[arg-type]
     call = node if isinstance(node, ast.Call) else None
     if kind == "xfail":
-        return _judge_xfail(call, imperative=False, repo_strict=repo_strict, external=ext)
+        return _judge_xfail(call, tree, imperative=False, repo_strict=repo_strict, external=ext)
     if kind == "skip":
-        return _judge_skip(call, "pytest.mark.skip", ext)
+        return _judge_skip(call, tree, "pytest.mark.skip", ext)
     return []
 
 

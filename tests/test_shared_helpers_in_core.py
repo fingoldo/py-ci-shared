@@ -10,7 +10,21 @@ import importlib
 
 import pytest
 
-from py_ci_shared._core.shared_helpers import argument, assigned, assigned_names, constant_of, exported_by, name_bindings, stored_targets
+from py_ci_shared._core.aliases import ImportAliases
+from py_ci_shared._core.shared_helpers import (
+    annotated_class,
+    argument,
+    assigned,
+    assigned_names,
+    constant_of,
+    exported_by,
+    name_bindings,
+    stored_targets,
+    text_of,
+    union_members,
+    value_behind,
+)
+from py_ci_shared._core.unparse import unparse_stable
 
 CORE = "py_ci_shared._core.shared_helpers"
 
@@ -146,12 +160,122 @@ CONSTANTS = {
     "daemon = True\nfrom m import daemon\nuse(daemon)": None,
     "daemon = f()\nuse(daemon)": None,
     "use(daemon)": None,
+    # Each scope has names of its own: what another function calls daemon says nothing about this one.
+    "def f():\n    daemon = True\n    use(daemon)\ndef g():\n    daemon = False": True,
+    "daemon = True\ndef f(): use(daemon)\ndef g():\n    daemon = False": True,
+    "def f():\n    daemon = True\nuse(daemon)": None,
+    "daemon = True\ndef f():\n    daemon = False\n    use(daemon)": False,
+    "daemon = True\ndef f():\n    global daemon\n    daemon = False\nuse(daemon)": None,
+    "def f():\n    daemon = True\n    def g():\n        nonlocal daemon\n        daemon = False\n    use(daemon)": None,
+    "daemon = True\nuse(daemon) if (daemon := g()) else 0": None,
+    "daemon = True\nf = lambda: use(daemon)": True,
+    "daemon = True\nf = lambda daemon: use(daemon)": None,
+    "daemon = True\n[use(daemon) for daemon in x]": None,
+    "daemon = True\n[use(daemon) for other in x]": True,
+    "class C:\n    daemon = True\n    use(daemon)": True,
+    "daemon = False\nclass C:\n    daemon = True\n    def f(self): use(daemon)": False,
+    "with x as daemon: use(daemon)": None,
+    "try: f()\nexcept E as daemon: use(daemon)": None,
 }
 
 
 @pytest.mark.parametrize("source", CONSTANTS)
-def test_a_name_stands_for_a_constant_only_when_one_place_binds_it(source):
-    tree = ast.parse(source)
-    passed = next(node.args[0] for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "use")
-    known = constant_of(passed, tree)
+def test_a_name_stands_for_a_constant_only_when_one_place_of_its_scope_binds_it(source):
+    known = constant_of(*_passed(source))
     assert (None if known is None else known.value) == CONSTANTS[source]
+
+
+#: Source -> what stands behind the argument of ``use(...)``, as source text.
+BEHIND = {
+    "use(f(1))": "f(1)",
+    "a = f(1)\nuse(a)": "f(1)",
+    "a = f(1)\nb = a\ndef g(): use(b)": "f(1)",
+    "a = f(1)\nuse(a.b)": "a.b",
+    "a = f(1)\na = f(2)\nuse(a)": "a",
+    "def g(a): use(a)": "a",
+    "for a in x: use(a)": "a",
+    "from m import a\nuse(a)": "a",
+    "a = b\nb = a\nuse(a)": "b",  # ends after a few names
+    "a = a.strip()\nuse(a)": "a.strip()",
+}
+
+
+def _passed(source: str) -> "tuple[ast.expr, ast.Module]":
+    """What the source gives to ``use(...)``, and its tree."""
+    tree = ast.parse(source)
+    return next(node.args[0] for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "use"), tree
+
+
+@pytest.mark.parametrize("source", BEHIND)
+def test_what_stands_behind_a_name(source):
+    assert unparse_stable(value_behind(*_passed(source))) == BEHIND[source]
+
+
+#: Source -> the text of the argument of ``use(...)``: with an unknown piece left as None, and with ``?`` for each one.
+TEXTS = {
+    "use('ab')": ("ab", "ab"),
+    "a = 'x'\nuse(a + 'y' + 'z')": ("xyz", "xyz"),
+    "a = 'x'\nuse(f'{a}-{a}')": ("x-x", "x-x"),
+    "n = 5\nuse(f'LIMIT {n}')": ("LIMIT 5", "LIMIT 5"),
+    "a = 'x'\nb = a + 'y'\nuse(f'<{b}>')": ("<xy>", "<xy>"),
+    "use('')": ("", ""),
+    "use(f'')": ("", ""),
+    "use('a' + f(1))": (None, "a?"),
+    "use(f'a {b} c')": (None, "a ? c"),
+    "a = 'x'\nuse(f'{a!r}')": (None, "?"),
+    "a = 'x'\nuse(f'{a:>4}')": (None, "?"),
+    "use(5)": (None, "?"),
+    "use(b'ab')": (None, "?"),
+    "use('ab' * 2)": (None, "?"),
+    "def g(a): use(a)": (None, "?"),
+    "a = a + 'x'\nuse(a)": (None, "?x"),  # ends
+    "a = f'{a}{a}'\nuse(a)": (None, "??"),
+}
+
+
+@pytest.mark.parametrize("source", TEXTS)
+def test_the_text_of_an_expression(source):
+    node, tree = _passed(source)
+    assert (text_of(node, tree), text_of(node, tree, unknown="?")) == TEXTS[source]
+    assert (text_of(None, tree), text_of(None, tree, unknown="?")) == (None, "?")
+
+
+@pytest.mark.parametrize(
+    ("annotation", "members"),
+    [
+        ("int", ["int"]),
+        ("int | None", ["int", "None"]),
+        ("Optional[int]", ["int", "None"]),
+        ("_Maybe[int]", ["int", "None"]),
+        ("t.Union[int, 'str | None']", ["int", "str", "None"]),
+        ("'int | None'", ["int", "None"]),
+        ("Annotated[int | None, 'why']", ["int", "None"]),
+        ("dict[str, int] | None", ["dict[str, int]", "None"]),
+        ("np.ndarray | float", ["numpy.ndarray", "float"]),
+        ("'not python('", ["not python("]),
+    ],
+)
+def test_the_members_of_a_union_however_it_is_written(annotation, members):
+    aliases = ImportAliases.from_tree(ast.parse("import numpy as np\nimport typing as t\nfrom typing import Annotated, Optional, Optional as _Maybe\n"))
+    assert union_members(ast.parse(annotation, mode="eval").body, aliases) == members
+
+
+@pytest.mark.parametrize(
+    ("annotation", "name"),
+    [
+        ("Config", "Config"),
+        ("app.Config", "Config"),
+        ("'Config | None'", "Config"),
+        ("Optional[app.Config]", "Config"),
+        ("Renamed", "Config"),
+        ("Config | Other", None),
+        ("None", None),
+    ],
+)
+def test_the_one_class_an_annotation_names(annotation, name):
+    aliases = ImportAliases.from_tree(ast.parse("import app\nfrom app import Config as Renamed\nfrom typing import Optional\n"))
+    assert annotated_class(ast.parse(annotation, mode="eval").body, aliases) == name
+
+
+def test_no_annotation_names_no_class():
+    assert annotated_class(None, ImportAliases.from_tree(ast.parse(""))) is None

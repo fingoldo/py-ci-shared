@@ -38,6 +38,7 @@ from typing import Any, Optional, Union
 from ._core import Finding, ImportAliases, ParsedFile, ScanResult, child_nodes, tree_cached
 from ._core.node_index import nodes_of, walk as _fast_walk
 from ._core.markers import has_marker, own_lines
+from ._core.shared_helpers import argument, constant_of
 from ._core.source import spelled_out
 from ._gate_report import enclosing_functions, report, scan_tree, skip_set
 
@@ -52,19 +53,13 @@ _OPENERS = frozenset({"open", "io.open", "codecs.open", "builtins.open"})
 _MAX_SHOWN = 80
 
 
-def _mode_of(call: ast.Call, position: int) -> Optional[str]:
-    """The literal mode argument, or ``None`` when absent (read mode) or not a literal."""
-    node: Optional[ast.expr] = None
-    for kw in call.keywords:
-        if kw.arg == "mode":
-            node = kw.value
-    if node is None and len(call.args) > position:
-        node = call.args[position]
+def _mode_of(call: ast.Call, position: int, tree: ast.Module) -> Optional[str]:
+    """The mode argument when it is a literal or a name that stands for one; ``"r"`` when there is none, ``None`` when it is not known."""
+    node = argument(call, position, "mode")
     if node is None:
         return "r"
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return node.value
-    return None
+    mode = constant_of(node, tree)
+    return mode.value if mode is not None and isinstance(mode.value, str) else None
 
 
 def _has_newline(call: ast.Call, position: int) -> bool:
@@ -161,7 +156,7 @@ def _scopes_by_node(tree: ast.Module) -> dict[int, list[int]]:
     return out
 
 
-def _target(call: ast.Call, aliases: ImportAliases) -> Optional[ast.expr]:
+def _target(call: ast.Call, aliases: ImportAliases, tree: ast.Module) -> Optional[ast.expr]:
     """The file expression of a text-mode write without ``newline=``, or ``None``."""
     func = call.func
     if isinstance(func, ast.Attribute) and func.attr == "write_text":
@@ -175,12 +170,12 @@ def _target(call: ast.Call, aliases: ImportAliases) -> Optional[ast.expr]:
         # only in text mode like the rest, which is where a reader expects the translation.
         if qualified == "codecs.open":
             return None
-        return call.args[0] if _writes_text(_mode_of(call, 1)) and not _has_newline(call, 5) else None
+        return call.args[0] if _writes_text(_mode_of(call, 1, tree)) and not _has_newline(call, 5) else None
     if isinstance(func, ast.Attribute) and func.attr == "open" and qualified not in _OPENERS:
         # Path.open(mode, buffering, encoding, errors, newline)
         if isinstance(func.value, ast.Name) and func.value.id in aliases:
             return None  # `module.open(...)` of some other library
-        return func.value if _writes_text(_mode_of(call, 0)) and not _has_newline(call, 4) else None
+        return func.value if _writes_text(_mode_of(call, 0, tree)) and not _has_newline(call, 4) else None
     return None
 
 
@@ -196,7 +191,7 @@ def _file_findings(parsed: ParsedFile, suffixes: Sequence[str], name_pattern: Op
     candidates = [
         (node, target)
         for node in nodes_of(tree, ast.Call)
-        for target in [_target(node, aliases)]
+        for target in [_target(node, aliases, tree)]
         if target is not None and not has_marker(lines, MARKER, *own_lines(node), bare=True)
     ]
     if not candidates:

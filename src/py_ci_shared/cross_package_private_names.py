@@ -55,6 +55,7 @@ from ._core.gate_contract import check_scan
 from ._core.shared_helpers import head_name as _head
 from ._core.shared_helpers import is_test_path
 from ._core.source import spelled_out
+from ._core.aliases import module_file
 
 __all__ = ["AMBIGUOUS_RULE", "RULE", "assert_cross_package_private_names", "find_cross_package_private_names"]
 
@@ -100,14 +101,6 @@ def _top_level_names(root: Path) -> frozenset[str]:
     return frozenset(names)
 
 
-def _module_file(root: Path, dotted: str) -> Optional[Path]:
-    base = root.joinpath(*dotted.split("."))
-    for candidate in (base.with_suffix(".py"), base / "__init__.py"):
-        if candidate.is_file():
-            return candidate
-    return None
-
-
 def _is_private(name: str) -> bool:
     return name.startswith("_") and name != "_" and not (name.startswith("__") and name.endswith("__"))
 
@@ -144,7 +137,7 @@ class _Owners:
         return holders
 
     def is_module(self, owner: str, dotted: str) -> bool:
-        return _module_file(self.specs[owner].root, dotted) is not None
+        return module_file(dotted, self.specs[owner].root) is not None
 
 
 @dataclass(frozen=True)
@@ -204,7 +197,7 @@ def _reach_finding(parsed: ParsedFile, importer: _Package, owners: _Owners, cach
         why = f"skipped, the module name is found in several packages; give {importer.label} a sys_path to say which one it imports"
         return Finding(parsed.rel, line, AMBIGUOUS_RULE, f"{where}: {why}")
     owner = cands[0]
-    file = _module_file(owners.specs[owner].root, module)
+    file = module_file(module, owners.specs[owner].root)
     alias = _public_alias(file, name, cache) if file is not None else None
     return _Reach(importer.label, owner, module, name, parsed.rel, line, alias).finding()
 

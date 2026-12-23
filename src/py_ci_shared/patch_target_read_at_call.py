@@ -51,6 +51,7 @@ from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, ParsedFile, child_nodes, scan_python
 from ._core import walk as shared_walk
+from ._core.shared_helpers import argument, text_of
 from ._core.shared_helpers import head_name as _head
 from ._core.source import spelled_out
 
@@ -152,11 +153,11 @@ def _record_function_reads(facts: _Facts, module: _Module, func: ast.AST) -> Non
                 facts.function_qualified.add(qualified)
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr" and len(node.args) >= 2:
             target = module.aliases.qualified_name(node.args[0])
-            attr_node = node.args[1]
-            if isinstance(attr_node, ast.Constant) and isinstance(attr_node.value, str):
-                facts.function_attrs.add(attr_node.value)  # `getattr(sys.modules.get(pkg), NAME)`: a read through any object
+            attr = text_of(node.args[1], module.tree)
+            if attr is not None:
+                facts.function_attrs.add(attr)  # `getattr(sys.modules.get(pkg), NAME)`: a read through any object
                 if target is not None:
-                    facts.function_qualified.add(f"{target}.{attr_node.value}")
+                    facts.function_qualified.add(f"{target}.{attr}")
         elif isinstance(node, ast.ImportFrom):
             # A function-local `from X import NAME` reads the module's NAME at call time.
             facts.function_attrs.update(alias.name for alias in node.names)
@@ -227,30 +228,23 @@ def _split_dotted(text: str) -> Optional[tuple[str, str]]:
     return (module, name) if dot and module and name else None
 
 
-def _str_const(node: Optional[ast.AST]) -> Optional[str]:
-    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
-
-
-def _patch_target(call: ast.Call, aliases: ImportAliases) -> Optional[tuple[str, str]]:
+def _patch_target(call: ast.Call, aliases: ImportAliases, tree: ast.Module) -> Optional[tuple[str, str]]:
     """``(module, NAME)`` for a patch call that names a module attribute, or ``None`` for any other call."""
     func = call.func
-    args = call.args
-    if isinstance(func, ast.Attribute) and func.attr == "setattr" and _is_monkeypatch(func.value) and args:
-        name = _str_const(args[1]) if len(args) >= 2 else None
-        if name is not None:
-            module = _module_expr(args[0], aliases)
-            return (module, name) if module is not None else None
-        dotted = _str_const(args[0])
-        return _split_dotted(dotted) if dotted is not None else None
-    qualified = aliases.qualified_name(func)
-    if qualified == _MOCK_PATCH_OBJECT and len(args) >= 2:
-        name = _str_const(args[1])
-        module = _module_expr(args[0], aliases)
-        return (module, name) if name is not None and module is not None else None
-    if qualified == _MOCK_PATCH and args:
-        dotted = _str_const(args[0])
-        return _split_dotted(dotted) if dotted is not None else None
-    return None
+    on_monkeypatch = isinstance(func, ast.Attribute) and func.attr == "setattr" and _is_monkeypatch(func.value)
+    qualified = _MOCK_PATCH_OBJECT if on_monkeypatch else aliases.qualified_name(func)
+    if qualified not in (_MOCK_PATCH_OBJECT, _MOCK_PATCH):
+        return None
+    target, attribute = argument(call, 0, "target"), argument(call, 1, "attribute", "name")
+    name = text_of(attribute, tree) if qualified == _MOCK_PATCH_OBJECT else None
+    if name is not None and target is not None:
+        module = _module_expr(target, aliases)
+        if module is not None:
+            return module, name
+    if qualified == _MOCK_PATCH_OBJECT and not on_monkeypatch:
+        return None
+    dotted = text_of(target, tree)  # monkeypatch.setattr("pkg.mod.NAME", stub), mock.patch("pkg.mod.NAME")
+    return _split_dotted(dotted) if dotted is not None else None
 
 
 def _index(package_roots: Iterable[Union[str, Path]], *, allow_unparsed: bool, use_git: Optional[bool]) -> dict[str, _Module]:
@@ -284,7 +278,7 @@ def _findings_in(parsed: ParsedFile, modules: dict[str, _Module], facts: Mapping
     for node in shared_walk(parsed.tree):
         if not isinstance(node, ast.Call):
             continue
-        target = _patch_target(node, aliases)
+        target = _patch_target(node, aliases, parsed.tree)
         if target is None:
             continue
         module_name, name = target

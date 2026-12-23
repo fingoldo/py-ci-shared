@@ -56,7 +56,7 @@ from typing import Callable, Optional, Union
 from ._core import ImportAliases, SourceError, child_nodes, parse_file, parse_source, relative_posix, walk
 from ._core import walk as shared_walk
 from ._core.call_names import func_name as _call_name
-from ._core.shared_helpers import assigned
+from ._core.shared_helpers import assigned, union_members
 
 __all__ = ["BOUND_NAMES", "assert_optionals_test_for_none", "find_attribute_truthiness_tests", "find_truthiness_tests", "finding_key"]
 
@@ -73,45 +73,13 @@ _MEANINGFUL_FALSY = frozenset({"int", "float", "Decimal"})
 
 _FuncLike = Union[ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda]
 _LINE = re.compile(r"^(?P<path>.*?):\d+: ")
-_AS_WRITTEN = ImportAliases()
-
-
-def _union_members(annotation: ast.AST, aliases: ImportAliases = _AS_WRITTEN) -> list[str]:
-    """The parts of ``A | B | None`` / ``Optional[A]`` / ``Union[A, None]``, as source text. ``Annotated[T, ...]`` is ``T``.
-
-    A name imported under another one (``from typing import Optional as _Optional``) counts as the original."""
-    if isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
-        return _union_members(annotation.left, aliases) + _union_members(annotation.right, aliases)
-    if isinstance(annotation, ast.Subscript):
-        base = aliases.called(annotation.value)
-        inner = annotation.slice
-        if base == "Annotated":
-            first = inner.elts[0] if isinstance(inner, ast.Tuple) and inner.elts else inner
-            return _union_members(first, aliases)
-        if base in ("Optional", "Union"):
-            members = [m for e in inner.elts for m in _union_members(e, aliases)] if isinstance(inner, ast.Tuple) else _union_members(inner, aliases)
-            # Optional[X] means X | None: the None is implicit and has to be added, or the
-            # whole spelling reads as non-optional.
-            return [*members, "None"] if base == "Optional" else members
-        return [unparse_stable(annotation)]  # dict[str, int] stays one opaque member
-    if isinstance(annotation, ast.Constant) and annotation.value is None:
-        return ["None"]
-    if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
-        # A string annotation ("int | None"): parse it rather than matching substrings.
-        try:
-            return _union_members(ast.parse(annotation.value, mode="eval").body, aliases)
-        except SyntaxError as exc:
-            logger.warning("string annotation %r does not parse, kept as one opaque member and not split: %s", annotation.value, type(exc).__name__)
-            return [annotation.value]
-    named = aliases.qualified_name(annotation) if isinstance(annotation, (ast.Name, ast.Attribute)) else None
-    return [named or unparse_stable(annotation)]
 
 
 def _optional_of_meaningful_falsy(annotation: ast.AST | None, aliases: ImportAliases) -> bool:
     """True for ``int | None``, ``Optional[float]``, ``Union[Decimal, None]``, ``Annotated[int | None, ...]``."""
     if annotation is None:
         return False
-    members = [m.strip().split(".")[-1] for m in _union_members(annotation, aliases)]
+    members = [m.strip().split(".")[-1] for m in union_members(annotation, aliases)]
     return "None" in members and any(m in _MEANINGFUL_FALSY for m in members)
 
 

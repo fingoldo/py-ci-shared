@@ -43,7 +43,7 @@ from ._core import Baseline, Finding, ImportAliases, child_nodes, nodes_of, scan
 from ._core.node_index import block_children, postorder_fold
 from ._core.markers import has_marker, own_lines
 from ._core.source import spelled_out
-from ._core.shared_helpers import assigned, assigned_names
+from ._core.shared_helpers import assigned, assigned_names, true_when_none
 
 __all__ = ["DEFAULT_EXCLUDE_FRAGMENTS", "RULE", "assert_hardcoded_seed_in_library", "find_hardcoded_seed_in_library"]
 
@@ -186,19 +186,6 @@ def _own_params(func: Union[ast.FunctionDef, ast.AsyncFunctionDef]) -> set[str]:
     return {p.arg for p in (*a.posonlyargs, *a.args, *a.kwonlyargs) if _SEED_PARAM_RE.search(p.arg)}
 
 
-def _tests_param(test: ast.AST, params: set[str]) -> Optional[str]:
-    """``"unset"`` when *test* is true for an absent seed (``p is None``, ``not p``), ``"set"`` for the negation, else None."""
-    if isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.left, ast.Name) and test.left.id in params:
-        right = test.comparators[0]
-        if isinstance(right, ast.Constant) and right.value is None:
-            return "unset" if isinstance(test.ops[0], ast.Is) else "set" if isinstance(test.ops[0], ast.IsNot) else None
-    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not) and isinstance(test.operand, ast.Name) and test.operand.id in params:
-        return "unset"
-    if isinstance(test, ast.Name) and test.id in params:
-        return "set"
-    return None
-
-
 def _follows_seed_return(child: ast.AST, parent: ast.AST, params: set[str]) -> bool:
     """*child* sits in a statement list after ``if <seed> is not None: ... return``: the fall-through is the no-seed default."""
     for field in ("body", "orelse", "finalbody"):
@@ -210,7 +197,7 @@ def _follows_seed_return(child: ast.AST, parent: ast.AST, params: set[str]) -> b
                 for earlier in block[:index]:
                     if (
                         isinstance(earlier, ast.If)
-                        and _tests_param(earlier.test, params) == "set"
+                        and true_when_none(earlier.test, params) is False
                         and earlier.body
                         and isinstance(earlier.body[-1], (ast.Return, ast.Raise, ast.Continue, ast.Break))
                     ):
@@ -227,10 +214,10 @@ def _is_default_for_missing_seed(call: ast.Call, parents: dict[int, ast.AST], pa
         if _follows_seed_return(child, parent, params):
             return True
         if isinstance(parent, (ast.If, ast.IfExp)):
-            state = _tests_param(parent.test, params)
+            unset = true_when_none(parent.test, params)
             in_body = any(child is s for s in (parent.body if isinstance(parent.body, list) else [parent.body]))
             in_else = any(child is s for s in (parent.orelse if isinstance(parent.orelse, list) else [parent.orelse]))
-            if (state == "unset" and in_body) or (state == "set" and in_else):
+            if (unset is True and in_body) or (unset is False and in_else):
                 return True
         if isinstance(parent, ast.BoolOp) and isinstance(parent.op, ast.Or) and parent.values and child is not parent.values[0]:
             first = parent.values[0]

@@ -166,15 +166,19 @@ def _blank(lines: "list[str]", node: ast.expr) -> None:
         lines[index] = (raw[:start] + b" " * (end - start) + raw[end:]).decode()
 
 
+#: Where one string literal ends and the next begins with nothing but white space between them.
+_ADJACENT = re.compile(r"""("{3}|'{3}|"|')[ \t\r\n\\]+[bBfFrRuU]{0,2}\1""")
+
+
 def code_text(source: str, *nodes: ast.AST) -> str:
-    """The source of *nodes* without comments and docstrings, spelled out: where a rule may look for a word that clears the code (see :func:`code_lines`
-    and :func:`spelled_out`)."""
+    """The source of *nodes* without comments and docstrings, spelled out, adjacent literals joined (``"wt" "ree"`` is ``"wtree"``), a blank line between
+    two nodes: where a rule may look for a word that clears the code (see :func:`code_lines` and :func:`spelled_out`)."""
     lines = list(code_lines(source))
     for node in nodes:
         for statement in nodes_of(node, ast.Expr):
             if isinstance(statement.value, ast.Constant) and isinstance(statement.value.value, str):
                 _blank(lines, statement.value)
-    return spelled_out("\n".join(segment(lines, node) or "" for node in nodes))
+    return spelled_out("\n\n".join(_ADJACENT.sub("", segment(lines, node) or "") for node in nodes))
 
 
 _ESCAPED = re.compile(r"\\\\|\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|([0-7]{1,3})|N\{([^}\n]+)\}|\r?\n)")

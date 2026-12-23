@@ -17,10 +17,13 @@ last one; a gate that bans a target asks :meth:`ImportAliases.qualified_names`, 
 from __future__ import annotations
 
 import ast
+import weakref
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Optional
 
-from .node_index import child_nodes, parent_map
+from .assignments import assigned
+from .node_index import child_nodes, nodes_of, parent_map, tree_memo
 
 
 def resolve_relative(module: Optional[str], level: int, package: Optional[str]) -> Optional[str]:
@@ -58,6 +61,18 @@ def module_of(path: Path, src_root: Path, root_package: str) -> str:
     return pkg if path.stem == "__init__" else f"{pkg}.{path.stem}"
 
 
+def module_file(dotted: str, root: Path) -> Optional[Path]:
+    """The file of the module *dotted* below the import root *root* (``pkg/mod.py`` or ``pkg/mod/__init__.py``), ``None`` when there is none."""
+    base = root.joinpath(*dotted.split("."))
+    return next((candidate for candidate in (base.with_suffix(".py"), base / "__init__.py") if candidate.is_file()), None)
+
+
+def file_in_tree(dotted: str, root: Path) -> Optional[Path]:
+    """The file of the module *dotted* when it belongs to the scanned tree: below *root*, below its ``src``, or *root* is the package itself."""
+    bases = [root, root / "src", *([root.parent] if dotted.split(".")[0] == root.name else [])]
+    return next((file for file in (module_file(dotted, base) for base in bases) if file is not None), None)
+
+
 def _scope_roots(scope: ast.AST) -> "list[ast.AST]":
     """The statements (or the body expression of a lambda) that run in *scope*, last first so ``pop()`` walks in source order."""
     if isinstance(scope, ast.Lambda):
@@ -92,11 +107,11 @@ def _scope_params(scope: ast.AST) -> "list[str]":
 
 def _bound_targets(n: ast.AST) -> "list[tuple[ast.AST, Optional[ast.expr]]]":
     """``(target, assigned value or None)`` pairs the node *n* binds (assignment, loop, ``with``, walrus, ``except`` and ``case`` targets)."""
-    if isinstance(n, ast.Assign):
-        return [(t, n.value) for t in n.targets]
+    if isinstance(n, (ast.Assign, ast.NamedExpr)):
+        return list(assigned(n))
     if isinstance(n, ast.AnnAssign):
         return [(n.target, n.value)]
-    if isinstance(n, (ast.AugAssign, ast.For, ast.AsyncFor, ast.NamedExpr)):
+    if isinstance(n, (ast.AugAssign, ast.For, ast.AsyncFor)):
         return [(n.target, None)]
     if isinstance(n, (ast.With, ast.AsyncWith)):
         return [(item.optional_vars, None) for item in n.items if item.optional_vars is not None]
@@ -140,12 +155,14 @@ class ImportAliases:
         self.mapping: dict[str, str] = dict(mapping or {})
         #: Every target of a name, in source order; ``mapping`` holds the last one.
         self._targets: "dict[str, tuple[str, ...]]" = {name: (target,) for name, target in self.mapping.items()}
-        #: Set only by ``from_tree(..., scoped=True)``: resolution then follows Python's scoping for nodes of that tree.
-        self._scoped_tree: Optional[ast.AST] = tree
+        #: Set only by ``from_tree(..., scoped=True)``: resolution then follows Python's scoping for nodes of that tree. A weak reference: this table is
+        #: kept in the memo of its tree, and a strong one would keep every tree it was asked about for the whole run.
+        self._tree_ref = weakref.ref(tree) if tree is not None else None
         self._package = package
-        self._parents: "Optional[dict[int, Optional[ast.AST]]]" = None
+        self._scans: "dict[int, tuple[dict[str, tuple[str, ...]], dict[str, list[Optional[ast.expr]]]]]" = {}
         self._scope_bindings: "dict[int, dict[str, tuple[str, ...]]]" = {}
-        self._chains: "dict[int, Optional[list[ast.AST]]]" = {}  # a chain depends only on the tree: computed once per node
+        self._chains: "dict[int, Optional[list[ast.AST]]]" = {}  # a chain depends only on the tree: computed once per node, the tree itself left out
+        self._rebound_elsewhere: "Optional[frozenset[str]]" = None
 
     @classmethod
     def from_tree(cls, tree: ast.AST, *, package: Optional[str] = None, scoped: bool = False) -> "ImportAliases":
@@ -156,8 +173,6 @@ class ImportAliases:
         scope it is written in, and a parameter or a non-import assignment of the same name in a nearer scope SHADOWS the
         import (the name then resolves to ``None``, unless it is a one-hop alias such as ``p = pickle``). The flat default
         errs toward finding (a stray import anywhere binds the name everywhere) and is kept for existing callers."""
-        from .node_index import nodes_of, tree_memo
-
         def build() -> "ImportAliases":
             targets = cls._collect(nodes_of(tree, ast.Import, ast.ImportFrom), package)
             out = cls({name: found[-1] for name, found in targets.items()}, tree=tree if scoped else None, package=package)
@@ -195,7 +210,7 @@ class ImportAliases:
         root, tail = _chain(node)
         if root is None:
             return None
-        if self._scoped_tree is None:
+        if self._tree_ref is None:
             return self.mapping.get(root.id, root.id) + tail
         heads = self._resolve_scoped(root)
         return heads[-1] + tail if heads else None
@@ -216,46 +231,58 @@ class ImportAliases:
         root, tail = _chain(node)
         if root is None:
             return ()
-        heads = self._resolve_scoped(root) if self._scoped_tree is not None else self._targets.get(root.id, (root.id,))
+        heads = self._resolve_scoped(root) if self._tree_ref is not None else self._targets.get(root.id, (root.id,))
         return tuple([head + tail for head in heads]) if tail else heads
 
     # ---- scope-aware resolution (opt-in, see from_tree(scoped=True)) ------------------------------------------------
 
-    def _parent_map(self) -> "dict[int, Optional[ast.AST]]":
-        """The tree's shared parent table (``node_index.parent_map``, built once per tree for every gate): a child of the tree itself maps to ``None``."""
-        if self._parents is None:
-            assert self._scoped_tree is not None
-            self._parents = parent_map(self._scoped_tree)  # type: ignore[arg-type]  # any AST root works: the table is built from its descendants
-        return self._parents
-
-    def _up(self, node: ast.AST) -> Optional[ast.AST]:
-        """The parent of *node* in the scoped tree, the tree itself for one of its children, ``None`` for the tree."""
-        if node is self._scoped_tree:
-            return None
-        parent = self._parent_map().get(id(node))
-        return parent if parent is not None else self._scoped_tree
+    def _tree(self) -> Optional[ast.AST]:
+        """The tree of scoped aliases, ``None`` for flat ones. A freed tree is an error: without it the names would resolve the flat way, unnoticed."""
+        tree = self._tree_ref() if self._tree_ref is not None else None
+        if tree is None and self._tree_ref is not None:
+            raise ReferenceError("the tree of these scoped aliases is gone: hold it for as long as its names are resolved")
+        return tree
 
     def _enclosing_scopes(self, node: ast.AST) -> "Optional[list[ast.AST]]":
+        """Scopes whose body holds *node*, innermost first, ending with the module; ``None`` when *node* is not in the tree."""
+        tree = self._tree()
+        if tree is None or node is tree:
+            return None
         key = id(node)
         if key not in self._chains:
-            self._chains[key] = self._enclosing_chain(node)
-        return self._chains[key]
+            self._chains[key] = self._enclosing_chain(node, parent_map(tree))  # type: ignore[arg-type]  # any AST root works: built from its descendants
+        inner = self._chains[key]
+        if inner is None:
+            return None
+        return [*inner, tree] if isinstance(tree, ast.Module) else inner
 
-    def _enclosing_chain(self, node: ast.AST) -> "Optional[list[ast.AST]]":
-        """Scopes whose body holds *node*, innermost first, ending with the module; ``None`` when *node* is not in the tree.
+    @staticmethod
+    def _enclosing_chain(node: ast.AST, parents: "dict[int, Optional[ast.AST]]") -> "Optional[list[ast.AST]]":
+        """:meth:`_enclosing_scopes` without the module at the end.
 
         A decorator, default or annotation belongs to the scope AROUND the function, a body statement to the function."""
-        if node is self._scoped_tree or id(node) not in self._parent_map():
+        if id(node) not in parents:
             return None
         chain: "list[ast.AST]" = []
         below: Optional[ast.AST] = None
         child: ast.AST = node
-        cur: Optional[ast.AST] = self._up(node)
+        cur = parents[id(node)]
         while cur is not None:
             if _runs_in(cur, child, below):
                 chain.append(cur)
-            below, child, cur = child, cur, self._up(cur)
+            below, child, cur = child, cur, parents[id(cur)]
         return chain
+
+    def _visible_scopes(self, name: ast.Name) -> "Iterator[ast.AST]":
+        """The scopes in which Python looks *name* up, innermost first; none for a name of another tree."""
+        for i, scope in enumerate(self._enclosing_scopes(name) or ()):
+            if i == 0 or not isinstance(scope, ast.ClassDef):  # a class body is invisible to the functions written inside it
+                yield scope
+
+    def _scanned(self, scope: ast.AST) -> "tuple[dict[str, tuple[str, ...]], dict[str, list[Optional[ast.expr]]]]":
+        if id(scope) not in self._scans:
+            self._scans[id(scope)] = self._scan_scope(scope)
+        return self._scans[id(scope)]
 
     def _scan_scope(self, scope: ast.AST) -> "tuple[dict[str, tuple[str, ...]], dict[str, list[Optional[ast.expr]]]]":
         """``(imports, other bindings)`` of *scope*'s own body: name -> targets for imports, name -> assigned values for the rest."""
@@ -285,7 +312,7 @@ class ImportAliases:
         cached = self._scope_bindings.get(id(scope))
         if cached is not None:
             return cached
-        imports, others = self._scan_scope(scope)
+        imports, others = self._scanned(scope)
         out: "dict[str, tuple[str, ...]]" = dict(imports)  # an import beats a plain rebind (`try: import x` / `except: x = None`)
         self._scope_bindings[id(scope)] = out  # registered before alias resolution, which may look names up in this scope
         for name, values in others.items():
@@ -301,16 +328,34 @@ class ImportAliases:
         return () if root is None or root.id == own_name else self.qualified_names(value)
 
     def _resolve_scoped(self, name: ast.Name) -> "tuple[str, ...]":
-        chain = self._enclosing_scopes(name)
-        if chain is None:
+        if self._enclosing_scopes(name) is None:
             return self._targets.get(name.id, (name.id,))
-        for i, scope in enumerate(chain):
-            if isinstance(scope, ast.ClassDef) and i > 0:
-                continue  # a class body is invisible to the functions written inside it
+        for scope in self._visible_scopes(name):
             bound = self._bindings_of(scope)
             if name.id in bound:
                 return bound[name.id]
         return (name.id,)  # bound nowhere: a builtin (or a name from `import *`), spelled as itself
+
+    def _names_rebound_elsewhere(self) -> "frozenset[str]":
+        """The names that a function declares ``global`` or ``nonlocal``: their scope does not hold every assignment to them."""
+        if self._rebound_elsewhere is None:
+            tree = self._tree()
+            declared = nodes_of(tree, ast.Global, ast.Nonlocal) if tree is not None else []
+            self._rebound_elsewhere = frozenset(name for statement in declared for name in statement.names)
+        return self._rebound_elsewhere
+
+    def value_of(self, name: ast.Name) -> Optional[ast.expr]:
+        """The expression that *name* holds where it is read: ``5`` for ``wait`` below ``wait = 5``. Only for ``scoped=True``.
+
+        ``None`` when the scope that binds the name does so in more than one place, by an import, a loop, a parameter or the like."""
+        if name.id in self._names_rebound_elsewhere():
+            return None
+        for scope in self._visible_scopes(name):
+            imports, others = self._scanned(scope)
+            if name.id in imports or name.id in others:
+                values = [] if name.id in imports else others[name.id]
+                return values[0] if len(values) == 1 else None
+        return None
 
     def is_imported(self, local_name: str) -> bool:
         return local_name in self.mapping

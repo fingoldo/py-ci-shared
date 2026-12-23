@@ -80,8 +80,25 @@ def test_code_text_has_no_comment_and_no_docstring_and_keeps_the_code():
 
 def test_code_text_of_several_nodes_and_of_text_that_does_not_tokenize():
     tree = ast.parse("a = 1  # one\nb = 2  # two\n")
-    assert code_text("a = 1  # one\nb = 2  # two\n", *tree.body) == "a = 1\nb = 2"
+    assert code_text("a = 1  # one\nb = 2  # two\n", *tree.body) == "a = 1\n\nb = 2"
     assert code_lines("x = '''open  # not a comment") == ("x = '''open  # not a comment",), "the comments stay where nothing can tell them"
+
+
+@pytest.mark.parametrize(
+    ("literal", "text"),
+    [
+        ('"wt" "ree"', '"wtree"'),
+        ("'wt' 'ree'", "'wtree'"),
+        ('"wt"  # the first half\n     "ree"', '"wtree"'),
+        ('"wt" \\\n     r"ree"', '"wtree"'),
+        ('"""wt""" f"""ree"""', '"""wtree"""'),
+        ('"wt", "ree"', '"wt", "ree"'),
+        ('"wt" + "ree"', '"wt" + "ree"'),
+    ],
+)
+def test_code_text_joins_adjacent_literals(literal, text):
+    source = f"found = ({literal})\n"
+    assert code_text(source, *ast.parse(source).body) == f"found = ({text})"
 
 
 def _split_by_str(tree: ast.Module, scanner: bool) -> "list[int]":

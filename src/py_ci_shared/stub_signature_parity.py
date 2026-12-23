@@ -56,7 +56,7 @@ from typing import Any, Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, child_nodes, scan_python
 from ._core.node_index import parent_map
-from ._core.shared_helpers import assigned_names
+from ._core.shared_helpers import argument, assigned_names, text_of
 from ._core.source import spelled_out
 
 logger = logging.getLogger(__name__)
@@ -260,41 +260,35 @@ def _target_dotted(node: ast.expr, aliases: ImportAliases) -> Optional[str]:
     return aliases.qualified_name(node)
 
 
-def _str(node: Optional[ast.expr]) -> Optional[str]:
-    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
-
-
 def _kw(call: ast.Call, name: str) -> Optional[ast.expr]:
     return next((k.value for k in call.keywords if k.arg == name), None)
 
 
-def _patch_sites(call: ast.Call, aliases: ImportAliases, patchers: frozenset[str]) -> list[tuple[str, ast.expr]]:
+def _attribute_of(target: Optional[ast.expr], name: Optional[ast.expr], aliases: ImportAliases, tree: ast.Module) -> Optional[str]:
+    """``pkg.mod.fn`` for a patch that names an imported module or class and an attribute of it."""
+    base, attribute = _target_dotted(target, aliases) if target is not None else None, text_of(name, tree)
+    return f"{base}.{attribute}" if base is not None and attribute is not None else None
+
+
+def _patch_sites(call: ast.Call, aliases: ImportAliases, patchers: frozenset[str], tree: ast.Module) -> list[tuple[str, ast.expr]]:
     """``(dotted target, stub expression)`` for a monkeypatch/``mock.patch`` call that installs a callable."""
     func = call.func
-    out: list[tuple[str, ast.expr]] = []
-    if isinstance(func, ast.Attribute) and func.attr == "setattr" and isinstance(func.value, ast.Name) and func.value.id in patchers:
-        args = call.args
-        if len(args) >= 3 and _str(args[1]) is not None:
-            base = _target_dotted(args[0], aliases)
-            if base is not None:
-                out.append((f"{base}.{_str(args[1])}", args[2]))
-        elif len(args) == 2 and _str(args[0]) is not None and "." in str(_str(args[0])):
-            out.append((str(_str(args[0])), args[1]))
-        return out
+    target, second, third = argument(call, 0, "target"), argument(call, 1, "name", "attribute"), argument(call, 2, "value", "new")
     qualified = aliases.qualified_name(call) or ""
-    if qualified.endswith("patch.object") or qualified == "patch.object":
-        if len(call.args) >= 2 and _str(call.args[1]) is not None:
-            base = _target_dotted(call.args[0], aliases)
-            if base is not None:
-                dotted = f"{base}.{_str(call.args[1])}"
-                stub = call.args[2] if len(call.args) >= 3 else _kw(call, "new")
-                out += [(dotted, s) for s in (stub, _kw(call, "side_effect")) if s is not None]
+    dotted: Optional[str]
+    stubs: "list[Optional[ast.expr]]"
+    if isinstance(func, ast.Attribute) and func.attr == "setattr" and isinstance(func.value, ast.Name) and func.value.id in patchers:
+        if third is not None:
+            dotted, stubs = _attribute_of(target, second, aliases, tree), [third]
+        else:
+            dotted, stubs = text_of(target, tree), [second]  # setattr("pkg.mod.fn", stub)
+    elif qualified.endswith("patch.object"):
+        dotted, stubs = _attribute_of(target, second, aliases, tree), [third, _kw(call, "side_effect")]
     elif qualified.rsplit(".", 1)[-1] == "patch" and (qualified == "patch" or "mock" in qualified):
-        dotted_s = _str(call.args[0]) if call.args else _str(_kw(call, "target"))
-        if dotted_s and "." in dotted_s:
-            stub = call.args[1] if len(call.args) >= 2 else _kw(call, "new")
-            out += [(dotted_s, s) for s in (stub, _kw(call, "side_effect")) if s is not None]
-    return out
+        dotted, stubs = text_of(target, tree), [argument(call, 1, "new"), _kw(call, "side_effect")]
+    else:
+        return []
+    return [(dotted, stub) for stub in stubs if stub is not None] if dotted is not None and "." in dotted else []
 
 
 _FUNCS = (ast.FunctionDef, ast.AsyncFunctionDef)
@@ -366,7 +360,7 @@ def _findings_in(tree: ast.Module, rel: str, index: _Index, patchers: frozenset[
     aliases = ImportAliases.from_tree(tree)
     out: list[Finding] = []
     for call, chain in _calls_with_chain(tree):
-        for dotted, stub_expr in _patch_sites(call, aliases, patchers):
+        for dotted, stub_expr in _patch_sites(call, aliases, patchers, tree):
             stub = _stub_node(stub_expr, chain, tree)
             if stub is None:
                 continue
