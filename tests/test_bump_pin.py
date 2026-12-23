@@ -104,11 +104,49 @@ def test_a_symlink_out_of_the_checkout_is_not_followed(tmp_path):
     assert outside.read_text(encoding="utf-8") == "dep = 'fingoldo/py-ci-shared@v1.23.9'\n"
 
 
-@pytest.mark.parametrize("ref", ["", "v1.23.11; rm -rf /", "$(id)", "a b", "v1.23.11\n"])
-def test_a_ref_with_shell_or_space_characters_is_refused(tmp_path, ref):
+@pytest.mark.parametrize("ref", ["", "v1.23.11; rm -rf /", "$(id)", "a b", "v1.23.11\n", "-v1.23.11", "--dry-run"])
+def test_a_ref_that_git_would_not_take_as_a_name_is_refused(tmp_path, capsys, ref):
+    """``--dry-run`` in the place of the ref was written into every pin."""
     root = _repo(tmp_path, {".github/workflows/ci.yml": WORKFLOW})
-    assert bump_pin.main([ref, str(root), "--write"]) == 2
+    assert bump_pin.main(["--write", "--", ref, str(root)]) == 2
     assert (root / ".github/workflows/ci.yml").read_text(encoding="utf-8") == WORKFLOW
+    assert "refusing ref" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("args", [[], ["v1.23.11"], ["v1.23.11", "a", "b"], ["--dry-run", "a"]])
+def test_a_command_line_that_cannot_be_run_exits_2(capsys, args):
+    with pytest.raises(SystemExit) as exc:
+        bump_pin.main(args)
+    assert exc.value.code == 2 and "usage: bump_pin" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("encoding", ["latin-1", "utf-16"])
+def test_a_file_that_is_not_utf8_is_left_alone_and_named(tmp_path, capsys, encoding):
+    """The last line said that no pin differs, with exit code 0, although the file that was left out holds an old one."""
+    content = "# Zo\xeb\npy-ci-shared @ git+https://github.com/fingoldo/py-ci-shared@v1.23.9\n".encode(encoding)
+    root = _repo(tmp_path, {".github/workflows/ci.yml": WORKFLOW})
+    (root / "requirements.txt").write_bytes(content)
+    (root / "requirements-other.txt").write_bytes("# Zo\xeb\nnumpy\n".encode(encoding))
+    assert bump_pin.main(["v1.23.11", str(root), "--write"]) == 1
+    said = capsys.readouterr().err
+    assert "requirements.txt names py-ci-shared but is not UTF-8: NOT moved, change it by hand" in said and "requirements-other.txt" not in said
+    assert (root / "requirements.txt").read_bytes() == content
+    assert "@v1.23.11" in (root / ".github/workflows/ci.yml").read_text(encoding="utf-8"), "the other files are still moved"
+
+
+def test_a_file_that_another_program_changes_meanwhile_is_named(tmp_path, capsys, monkeypatch):
+    root = _repo(tmp_path, {"requirements.txt": _EVERY_FORM["requirements.txt"]})
+    saved = "numpy\n" + _EVERY_FORM["requirements.txt"]
+    real = bump_pin.rewrite_file
+
+    def saved_first(path, old, new):
+        path.write_bytes(saved.encode("utf-8"))
+        real(path, old, new)
+
+    monkeypatch.setattr(bump_pin, "rewrite_file", saved_first)
+    assert bump_pin.main(["v1.23.11", str(root), "--write"]) == 1
+    assert "requirements.txt was changed by another program meanwhile: NOT moved" in capsys.readouterr().err
+    assert (root / "requirements.txt").read_text(encoding="utf-8") == saved
 
 
 def test_a_missing_checkout_is_a_usage_error(tmp_path):
@@ -182,6 +220,7 @@ _EVERY_FORM = {
     + "  quoted:\n    uses: fingoldo/py-ci-shared/.github/workflows/x.yml@v1.23.9\n    with:\n      py-ci-shared-ref: 'v1.23.9'\n",
     ".github/actions/lint/action.yaml": "runs:\n  steps:\n    - uses: fingoldo/py-ci-shared/.github/actions/x@v1.23.9\n",
     ".pre-commit-config.yaml": "repos:\n  - repo: https://github.com/fingoldo/py-ci-shared\n    rev: v1.23.9\n    hooks:\n      - id: a\n",
+    "requirements.txt": "py-ci-shared @ git+https://github.com/fingoldo/py-ci-shared@v1.23.9  # v1.23.9\n",
     "requirements-dev.in": "py-ci-shared @ git+https://github.com/fingoldo/py-ci-shared@v1.23.9\n",
     "constraints.txt": "py-ci-shared @ git+https://github.com/fingoldo/py-ci-shared.git@v1.23.9\n",
     "docs/dev-requirements.txt": "git+ssh://git@github.com/fingoldo/py-ci-shared.git@v1.23.9\n",
@@ -192,7 +231,7 @@ _EVERY_FORM = {
 @pytest.mark.parametrize("ref, stays", [("v1.23.11", []), (SHA, ["config-clone"])])
 def test_every_pin_the_adoption_matrix_reads_is_moved_or_named(tmp_path: Path, capsys: pytest.CaptureFixture[str], ref: str, stays: list[str]) -> None:
     root = _repo(tmp_path, _EVERY_FORM)
-    assert len(find_pins(root)) == 12 and {pin.ref for pin in find_pins(root)} == {"v1.23.9"}
+    assert len(find_pins(root)) == 13 and {pin.ref for pin in find_pins(root)} == {"v1.23.9"}
     assert bump_pin.main([ref, str(root)]) == (1 if stays else 0)
     dry = capsys.readouterr().err
     assert bump_pin.main([ref, str(root), "--write"]) == (1 if stays else 0)

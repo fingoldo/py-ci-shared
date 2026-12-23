@@ -4,7 +4,7 @@ A consumer pins py-ci-shared in several files: a workflow ``uses:`` line, a reus
 ``actions/checkout`` step, the ``rev:`` of the pre-commit repository, a ``git clone --branch``, a requirements or pyproject URL, and the ``tag``,
 ``rev`` or ``branch`` of a uv or poetry source. Most carry a trailing ``# vX.Y.Z`` comment. A bump that moves only some of them fails later
 (``pins-disagree``), so after the rewrite the reader of ``adoption_matrix`` looks at the result, and every pin it still finds at another ref is
-listed and makes the exit code 1. ``uv.lock`` is only mentioned: uv has to write it.
+listed and makes the exit code 1. So does a file that names py-ci-shared and is not UTF-8. ``uv.lock`` is only mentioned: uv has to write it.
 
 Usage::
 
@@ -24,12 +24,14 @@ import re
 import sys
 import tempfile
 from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from pathlib import Path
 from typing import Optional
 
 from ._adoption_pins import LOCK_FILES, PRECOMMIT_FILES, PYPROJECT_FILES, REQUIREMENTS_FILES, WORKFLOW_FILES, Pin, classify_ref, find_pins
 from ._core.corpus import iter_files_pruned
+from ._core.rewrite import FileChangedError, rewrite_file
 
 __all__ = ["main", "rewrite"]
 
@@ -55,7 +57,8 @@ _SOURCE_GIT = re.compile(r"""\bgit\s*=\s*["'][^"']*fingoldo/py-ci-shared(?:\.git
 _SOURCE_REF = re.compile(r"""\b(?P<key>tag|rev|branch)(?P<eq>\s*=\s*)(?P<quote>["'])[^"']*(?P=quote)""")
 #: The trailing comment that names the pinned release, or a commit that an earlier bump wrote there.
 _VERSION_COMMENT = re.compile(r"#[ \t]*(?:v\d+\.\d+\.\d+|[0-9a-f]{40})(?![\w.\-])")
-_REF = re.compile(r"[A-Za-z0-9._/\-]+")
+#: What starts with a dash is an option to every git command the ref is handed to, and no branch or tag can have such a name.
+_REF = re.compile(r"(?!-)[A-Za-z0-9._/\-]+")
 _RELEASE = re.compile(r"v\d+\.\d+\.\d+")
 _SKIP_DIRS = frozenset({".git", ".venv", "venv", "node_modules", "build", "dist", "__pycache__"})
 _PIN_FILES = (*PYPROJECT_FILES, *REQUIREMENTS_FILES, *PRECOMMIT_FILES, *WORKFLOW_FILES, *LOCK_FILES)
@@ -152,19 +155,60 @@ def _left_behind(texts: dict[str, str], ref: str) -> list[Pin]:
 def _usage_problem(ref: str, checkout: str, release: Optional[str]) -> Optional[str]:
     """What is wrong with the arguments, or None."""
     if not _REF.fullmatch(ref):
-        return f"refusing ref {ref!r}: only letters, digits, '.', '_', '/' and '-' are allowed"
+        return f"refusing ref {ref!r}: only letters, digits, '.', '_', '/' and '-' are allowed, and no '-' in front"
     if release is not None and not _RELEASE.fullmatch(release):
         return f"--release takes a release tag like v1.23.11, not {release!r}"
     return None if Path(checkout).is_dir() else f"{checkout} is not a directory"
 
 
-def _report_left_behind(after: dict[str, str], ref: str) -> int:
-    """Name every pin that is still at another ref; the exit code, 1 when one of them has to be changed by hand."""
-    left = _left_behind(after, ref)
+def _report_left_behind(files: "_Files", ref: str) -> int:
+    """Name every pin that is still at another ref, and every file that may hold one; the exit code, 1 when something has to be changed by hand."""
+    left = _left_behind(files.after, ref)
     for pin in left:
         what = "takes its ref from a variable, check where that is set" if "$" in str(pin.ref) else "was NOT moved, change it by hand"
         _say(f"bump_pin: {pin.path}:{pin.line} ({pin.target} at {pin.ref}) {what}", err=True)
-    return 1 if any("$" not in str(pin.ref) for pin in left) else 0
+    for problem in files.untouched:
+        _say(f"bump_pin: {problem}: NOT moved, change it by hand", err=True)
+    return 1 if files.untouched or any("$" not in str(pin.ref) for pin in left) else 0
+
+
+@dataclass
+class _Files:
+    """What became of the files that can hold a pin."""
+
+    after: "dict[str, str]" = field(default_factory=dict)  # the text by relative path, as it is or would be after the bump
+    changed: int = 0
+    locks: "list[str]" = field(default_factory=list)
+    untouched: "list[str]" = field(default_factory=list)  # a file and why it was left alone although it names py-ci-shared
+
+
+def _move_pins(root: Path, ref: str, release: Optional[str], write: bool) -> _Files:
+    """Print the diff of every file under *root* whose pin moves to *ref*, and rewrite it with *write*."""
+    files = _Files()
+    for path in _candidates(root):
+        rel = path.relative_to(root).as_posix()
+        content = path.read_bytes()
+        named = b"py-ci-shared" in content.replace(b"\0", b"")  # UTF-16 keeps the letters, with a zero byte beside each
+        if path.name in LOCK_FILES:
+            files.locks += [rel] if named else []
+            continue
+        try:
+            old = content.decode("utf-8")
+        except UnicodeDecodeError:
+            files.untouched += [f"{rel} names py-ci-shared but is not UTF-8"] if named else []
+            continue
+        new = rewrite(old, ref, release)
+        try:
+            if write and new != old:
+                rewrite_file(path, content, new.encode("utf-8"))
+        except FileChangedError:
+            files.untouched.append(f"{rel} was changed by another program meanwhile")
+            continue
+        files.after[rel] = new
+        if new != old:
+            files.changed += 1
+            sys.stdout.writelines(difflib.unified_diff(old.splitlines(keepends=True), new.splitlines(keepends=True), f"a/{rel}", f"b/{rel}"))
+    return files
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -181,32 +225,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         _say(f"bump_pin: {problem}", err=True)
         return 2
 
-    changed = 0
-    after: dict[str, str] = {}
-    locks: list[str] = []
-    for path in _candidates(root):
-        rel = path.relative_to(root).as_posix()
-        if path.name in LOCK_FILES:
-            locks += [rel] if b"py-ci-shared" in path.read_bytes() else []
-            continue
-        try:
-            old = path.read_bytes().decode("utf-8")
-        except UnicodeDecodeError:
-            _say(f"bump_pin: {rel} is not UTF-8, skipped", err=True)
-            continue
-        after[rel] = new = rewrite(old, ref, args.release)
-        if new == old:
-            continue
-        changed += 1
-        sys.stdout.writelines(difflib.unified_diff(old.splitlines(keepends=True), new.splitlines(keepends=True), f"a/{rel}", f"b/{rel}"))
-        if args.write:
-            path.write_bytes(new.encode("utf-8"))
-
+    files = _move_pins(root, ref, args.release, args.write)
     verb = "rewrote" if args.write else "would rewrite (dry run, nothing written)"
-    _say(f"bump_pin: {verb} {changed} file(s) to {ref}" if changed else f"bump_pin: no py-ci-shared pin was moved to {ref}")
-    for rel in locks:
+    _say(f"bump_pin: {verb} {files.changed} file(s) to {ref}" if files.changed else f"bump_pin: no py-ci-shared pin was moved to {ref}")
+    for rel in files.locks:
         _say(f"bump_pin: {rel} pins py-ci-shared too: run `uv lock --upgrade-package py-ci-shared` after the bump")
-    return _report_left_behind(after, ref)
+    return _report_left_behind(files, ref)
 
 
 if __name__ == "__main__":  # pragma: no cover
