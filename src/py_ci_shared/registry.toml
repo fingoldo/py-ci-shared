@@ -1948,6 +1948,13 @@ since = "1.21.1"
 summary = "A function whose body never runs under the unit coverage run"
 
 [[gate]]
+name = "unicode_line_split"
+kind = "gate"
+entries = ["assert_unicode_line_split"]
+since = "1.23.28"
+summary = "splitlines()/aiter_lines() on JSON records or on source indexed by ast line numbers"
+
+[[gate]]
 name = "unpruned_tree_walk"
 kind = "gate"
 entries = ["assert_unpruned_tree_walk"]

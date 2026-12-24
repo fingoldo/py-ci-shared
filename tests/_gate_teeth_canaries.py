@@ -751,6 +751,7 @@ CANARIES: dict[str, Canary] = {
             lambda d: _gate("cuda_block_slack_declared").assert_cuda_block_slack_declared(d, use_git=False),
             tokens=("seed.py:5", "fit_items"),
         ),
+        Canary("unicode_line_split", lambda d: _gate("unicode_line_split").assert_unicode_line_split(d, use_git=False), tokens=("seed.py:5", "splitlines")),
     ]
 }
 
