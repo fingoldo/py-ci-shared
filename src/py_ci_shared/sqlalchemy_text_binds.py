@@ -30,8 +30,9 @@ import ast
 import re
 from collections.abc import Iterable, Iterator
 from pathlib import Path
+from typing import Union
 
-from ._core import DEFAULT_EXCLUDE, CorpusError, SourceError, iter_files, parse_source, parse_text, read_source, relative_posix
+from ._core import DEFAULT_EXCLUDE, CorpusError, SourceError, iter_files, parse_source, parse_text, read_source, relative_posix, shown_path
 from ._core.node_index import walk as _fast_walk
 
 __all__ = ["COLON_CAST_RE", "assert_no_colon_cast_binds", "colon_cast_binds", "find_colon_cast_binds", "python_colon_cast_binds"]
@@ -76,7 +77,7 @@ def python_colon_cast_binds(source: str, tree: "ast.Module | None" = None) -> li
 
 
 def find_colon_cast_binds(
-    repo_root: Path, roots: Iterable[str], *, suffixes: Iterable[str] = (".py",), allow_unparsed: bool = False
+    repo_root: Path, roots: Iterable[Union[str, Path]], *, suffixes: Iterable[str] = (".py",), allow_unparsed: bool = False
 ) -> "tuple[list[str], int]":
     """(``path:line: match`` problems, number of files scanned) under the given roots. A missing root and a ``.py``
     file that cannot be parsed are problems too; neither counts as scanned."""
@@ -88,7 +89,7 @@ def find_colon_cast_binds(
         try:
             files = iter_files(base, patterns, exclude=DEFAULT_EXCLUDE)
         except CorpusError as exc:
-            problems.append(f"{root}: {exc} - nothing under it was checked")
+            problems.append(f"{shown_path(root, repo_root)}: {exc} - nothing under it was checked")
             continue
         for path in files:
             rel = relative_posix(path, repo_root)
@@ -108,14 +109,16 @@ def find_colon_cast_binds(
 
 
 def assert_no_colon_cast_binds(
-    repo_root: Path, roots: Iterable[str], *, min_files: int = 1, suffixes: Iterable[str] = (".py",), allow_unparsed: bool = False
+    repo_root: Path, roots: Iterable[Union[str, Path]], *, min_files: int = 1, suffixes: Iterable[str] = (".py",), allow_unparsed: bool = False
 ) -> None:
     """Fail on any ``:name::type``, and when fewer than *min_files* were scanned (the scan lost its subject)."""
     import pytest
 
+    roots = list(roots)
     problems, scanned = find_colon_cast_binds(repo_root, roots, suffixes=suffixes, allow_unparsed=allow_unparsed)
     if scanned < min_files:
-        pytest.fail(f"only {scanned} file(s) scanned under {list(roots)}; expected at least {min_files} -- the scan lost its subject")
+        shown = [shown_path(root, repo_root) for root in roots]
+        pytest.fail(f"only {scanned} file(s) scanned under {shown}; expected at least {min_files} -- the scan lost its subject")
     if problems:
         pytest.fail(
             "bind parameters followed directly by `::` are not bound by SQLAlchemy's text() and PostgreSQL rejects the "

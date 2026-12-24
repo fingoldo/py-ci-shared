@@ -508,10 +508,11 @@ audits_dir = "audits"
 
 - Reserved keys: `module` (default: the table name), `entry` (default: the module's first `assert_*`),
   `budget_s`, `enabled = false`. Every other key is passed as a keyword argument.
-- Paths are relative to the repo root. A string under `root`, `repo_root`, `path`, `tracker` or any key ending
-  in `_dir`, `_path` or `_root` becomes a path; a list under `files`, `roots`, `md_files`, `scan_roots`,
-  `package_roots`, `test_files`, `paths` becomes a list of paths with globs expanded (`**` is recursive). A
-  `repo_root`/`root`/`repo`/`project_root` parameter you leave out is set to the repo root.
+- Paths are relative to the repo root. The signature of the gate says what is one: a string for a parameter that
+  takes a `Path` becomes a path, and a list becomes a list of paths with globs expanded (`**` is recursive). Text for a
+  parameter that takes only `str` stays as you wrote it, for example the pathspecs of `append_only_log_shrink`
+  (`paths = ["logs/*.jsonl"]`), which git reads. A `repo_root`/`root`/`repo`/`project_root` parameter you leave out is
+  set to the repo root.
 - An unknown key fails with the entry function's signature, rather than being ignored. So does a malformed shape:
   `enable` must be a list of names, `entry`/`module` strings, `budget_s` a positive number, and one gate may not be
   enabled twice (`naive-utcnow` and `naive_utcnow` are the same gate). A glob that matches no file is an error too.

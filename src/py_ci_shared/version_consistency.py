@@ -24,8 +24,9 @@ import importlib
 import re
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Union
 
+from ._core import shown_path
 from ._toml_compat import tomllib
 
 __all__ = ["assert_versions_agree", "version_sources"]
@@ -47,8 +48,8 @@ def _pyproject_version(toml: Path, out: dict[str, str], missing: list[str]) -> N
         missing.append("pyproject.toml: no [project].version")
 
 
-def _file_version(repo_root: Path, rel: str, out: dict[str, str], missing: list[str]) -> None:
-    path = repo_root / rel
+def _file_version(repo_root: Path, file: Union[str, Path], out: dict[str, str], missing: list[str]) -> None:
+    path, rel = repo_root / file, shown_path(file, repo_root)
     if not path.is_file():
         missing.append(f"{rel}: file does not exist")
         return
@@ -67,7 +68,7 @@ def _file_version(repo_root: Path, rel: str, out: dict[str, str], missing: list[
 def version_sources(
     repo_root: Path,
     *,
-    files: Iterable[str] = (),
+    files: Iterable[Union[str, Path]] = (),
     modules: Iterable[str] = (),
     pyproject: bool = True,
     problems: Optional[list[str]] = None,
@@ -82,8 +83,8 @@ def version_sources(
     missing: list[str] = []
     if pyproject:
         _pyproject_version(repo_root / "pyproject.toml", out, missing)
-    for rel in files:
-        _file_version(repo_root, rel, out, missing)
+    for file in files:
+        _file_version(repo_root, file, out, missing)
     for name in modules:
         v = getattr(importlib.import_module(name), "__version__", None)
         if isinstance(v, str):
@@ -102,7 +103,7 @@ def _norm(v: str, normalize_separators: bool) -> str:
 def assert_versions_agree(
     repo_root: Path,
     *,
-    files: Iterable[str] = (),
+    files: Iterable[Union[str, Path]] = (),
     modules: Iterable[str] = (),
     pyproject: bool = True,
     normalize_separators: bool = False,

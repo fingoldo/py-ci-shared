@@ -19,7 +19,7 @@ from .baseline import (
     shrink_only,
     write_ratchet,
 )
-from .corpus import DEFAULT_EXCLUDE, git_listing, iter_files, relative_posix
+from .corpus import DEFAULT_EXCLUDE, git_listing, iter_files, relative_posix, shown_path
 from .errors import (
     BaselineError,
     BaselineGrowthError,
@@ -106,6 +106,7 @@ __all__ = [
     "resolve_relative",
     "run_git",
     "scan_python",
+    "shown_path",
     "unparsed_listing",
     "shrink_only",
     "write_ratchet",

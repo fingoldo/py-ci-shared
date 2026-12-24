@@ -6,7 +6,7 @@ entry for the same pair, and the file lists one pair twice. :func:`strip_similar
 suffix; two entries that normalize to the same key are the same pair, and that is the finding.
 
 Keys are reported by their percent-free form, so a fix is to keep one entry of each pair. The gate reads the duplicate
-baseline file named by ``duplicate_baseline_path`` (repo-relative); a ``*_path`` keyword is resolved against the repo root.
+baseline file named by ``duplicate_baseline_path``, relative to the repo root.
 Entries are read as ``{"accepted": {...}}`` or a bare ``{key: note}`` object, skipping keys that start with ``_``.
 
 Enable it explicitly (NOT in the default set)::

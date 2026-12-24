@@ -405,6 +405,11 @@ def _prefix_relative(path: str, root: str) -> Optional[str]:
     return rest
 
 
+def shown_path(path: PathLike, root: PathLike) -> str:
+    """*path* as a message names it: as the caller wrote it, and a full path (what a setting of ``pyproject.toml`` arrives as) relative to *root*."""
+    return relative_posix(path, root) if os.path.isabs(path) else Path(path).as_posix()
+
+
 def relative_posix(path: PathLike, root: Optional[PathLike]) -> str:
     """*path* relative to *root* as POSIX, or the absolute POSIX path when it is not under *root* (never raises)."""
     if root is not None:

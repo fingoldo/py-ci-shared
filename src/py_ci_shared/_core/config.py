@@ -57,7 +57,7 @@ RESERVED_KEYS = frozenset({"module", "entry", "budget_s", "enabled"})
 TABLE_KEYS = ("enable", "budget", "skip", "gates", "secret_shapes")
 PLUGIN_KEYS = ("resource_leak_guard", "stub_signature_guard", "secret_safe_test_output", "offline_suite_without_credentials")
 
-# Keyword names whose value is one path, and those whose value is a list of paths (globs expanded).
+# Keyword names whose value is one path, and those whose value is a list of paths (globs expanded), for a parameter whose annotation says neither path nor text.
 _PATH_KEYS = frozenset({"root", "repo", "repo_root", "path", "tracker", "verifier", "package_root", "readme_path", "manifest_path"})
 _PATH_SUFFIXES = ("_dir", "_path", "_root")
 _PATH_LIST_KEYS = frozenset({"files", "md_files", "roots", "scan_roots", "package_roots", "test_files", "paths", "audit_files", "test_paths", "catalogues"})
@@ -277,8 +277,13 @@ def _outside_collections(ann: str) -> str:
     return "".join(out)
 
 
+#: An annotation that takes text. Without ``Path`` beside it the gate does something else with the text than open it: it hands a pathspec to git, compares it
+#: with the start of a name, or joins it to the root itself and shows it as it was written.
+_TEXT = re.compile(r"\bstr\b")
+
+
 def _wants_paths(key: str, param: Optional[inspect.Parameter]) -> tuple[bool, bool]:
-    """``(one path, list of paths)`` for *key*: from the parameter's annotation when it names ``Path``, else its name.
+    """``(one path, list of paths)`` for *key*: from the parameter's annotation when that names ``Path`` or ``str``, else from its name.
 
     Both are true for ``Union[str, Path, Iterable[...]]``: one path or many, so a plain string stays one path (a
     directory the gate enumerates) and only a glob or a list becomes a list."""
@@ -286,6 +291,8 @@ def _wants_paths(key: str, param: Optional[inspect.Parameter]) -> tuple[bool, bo
     if "Path" in ann:
         many = any(word in ann for word in _COLLECTION_WORDS)
         return ((not many) or "Path" in _outside_collections(ann), many)
+    if _TEXT.search(ann):
+        return (False, False)
     return (_is_path_key(key), key in _PATH_LIST_KEYS)
 
 
@@ -333,7 +340,8 @@ def resolve_kwargs(func: Callable[..., Any], kwargs: dict[str, Any], repo_root: 
     """Turn TOML values into the call's arguments.
 
     A parameter annotated with ``Path`` gets paths: a string becomes ``repo_root / value``, a list becomes paths with
-    globs expanded (``**`` recursive). Without an annotation the key's name decides: ``root``, ``repo_root``,
+    globs expanded (``**`` recursive). One annotated with ``str`` alone gets the text as it stands in the table, whatever it is called.
+    Without an annotation the key's name decides: ``root``, ``repo_root``,
     ``*_dir``, ``*_path``, ``*_root`` ... take one path, ``files``, ``roots``, ``md_files`` ... a list. A parameter
     named ``repo_root``/``root``/``repo``/``project_root`` that the table leaves out is set to the repo root.
     A list for a parameter that takes a set becomes one. Unknown keys raise :class:`ConfigError` naming the signature.
