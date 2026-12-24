@@ -758,6 +758,7 @@ CANARIES: dict[str, Canary] = {
         Canary("child_process_limits", lambda d: _gate("child_process_limits").assert_child_process_limits(d, use_git=False), tokens=("seed.py:5", "timeout")),
         Canary("blind_decorator", lambda d: _gate("blind_decorator").assert_blind_decorator(d, use_git=False), tokens=("seed.py:6", "sync-only")),
         Canary("non_finite_float_parse", lambda d: _gate("non_finite_float_parse").assert_non_finite_float_parse(d, use_git=False), tokens=("float(text)",)),
+        Canary("retried_write", lambda d: _gate("retried_write").assert_retried_write(d, use_git=False), tokens=("cur.execute",)),
     ]
 }
 

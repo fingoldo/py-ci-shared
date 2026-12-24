@@ -1,0 +1,7 @@
+def save(cur, sql):
+    while True:  # retry-safe: an upsert
+        try:
+            cur.execute(sql)
+            return
+        except OSError:
+            pass

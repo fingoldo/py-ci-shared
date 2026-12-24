@@ -1613,6 +1613,13 @@ since = "1.4.0"
 summary = "A resource a module OWNS is released on the failure path too"
 
 [[gate]]
+name = "retried_write"
+kind = "gate"
+entries = ["assert_retried_write"]
+since = "1.23.28"
+summary = "A retry that sends a write again without saying why that is safe"
+
+[[gate]]
 name = "rollback_then_continue"
 kind = "gate"
 entries = ["assert_no_rollback_then_continue"]

@@ -4,6 +4,7 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.28)
 
+- New gate `retried_write`: a retry that sends a write again without saying why that is safe.
 - New gate `non_finite_float_parse`: `float()` of outside text in a `try` for `ValueError` that lets "nan" and "inf" through.
 - **Behaviour change**: `tool_config_env_vars_set_in_every_tool_job` counts a test that imports a gate which starts the tool, reads continued pytest commands as one and ignores `--isolated` runs. What to do: set the variable in a job it now names.
 - **Behaviour change**: `atomic_write_staging` gained the rule `argument-overwrite`: a truncating write to a path built from an argument. What to do: stage and rename, mark the line `# atomic-ok: <reason>`, or pass `rules=` without it.

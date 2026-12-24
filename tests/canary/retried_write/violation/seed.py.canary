@@ -1,0 +1,7 @@
+def save(cur, sql):
+    while True:
+        try:
+            cur.execute(sql)
+            return
+        except OSError:
+            pass

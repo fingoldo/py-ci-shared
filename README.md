@@ -387,6 +387,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`resource_leak_checks`](src/py_ci_shared/resource_leak_checks.py) | library | 1.20.0 |  | Standard-stream, working-directory, sys.path and warning-filter leak checks that resource_leak_guard runs per test |
 | [`resource_leak_guard`](src/py_ci_shared/resource_leak_guard.py) | library | 1.17.0 |  | Opt-in pytest plugin: a test that leaks a child process, a thread, a socket, ``logging.disable`` or an env var errors at teardown |
 | [`resource_release_paths`](src/py_ci_shared/resource_release_paths.py) | gate | 1.4.0 | `assert_released_on_every_path` | A resource a module OWNS is released on the failure path too |
+| [`retried_write`](src/py_ci_shared/retried_write.py) | gate | 1.23.28 | `assert_retried_write` | A retry that sends a write again without saying why that is safe |
 | [`rollback_then_continue`](src/py_ci_shared/rollback_then_continue.py) | gate | 1.17.0 | `assert_no_rollback_then_continue` | ``rollback()`` in a loop's ``except`` handler, then on to the next item as if only that item failed |
 | [`route_literal_after_catchall`](src/py_ci_shared/route_literal_after_catchall.py) | gate | 1.23.17 | `assert_route_literal_after_catchall` | A literal route must not come after a same-shape parameter route that shadows it |
 | [`runtime_registry_mutation`](src/py_ci_shared/runtime_registry_mutation.py) | gate | 1.17.0 | `assert_writes_have_replay` | Runtime writes to a module-level registry |
