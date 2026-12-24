@@ -419,7 +419,7 @@ to widen" near the end names the place for each one.
   `machine_specific_paths`. In `_core`: raise for a folder that exists and cannot be listed; decode a file that starts with a UTF-16 mark; report a
   Python file with a NUL byte as unreadable. BEHAVIOUR CHANGE: a consumer with a locked folder inside its tree turns red, so name the folder.
 - **Limits:** the locked folder is simulated by a patched `os.scandir`; 42-U1 has the run with real access rights. 13 canaries name no file.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in 894b549. Variants utf16, nul and unlistable folder, a `.ps1` in the canary; three gates fixed.
 
 ## 58-U14 (P2) Widen the canary harness: the same shell command in another everyday spelling gets the same verdict
 - **Catches:** 40-U25 (P2), 40-U32 (P3), and the new defect 58-U46.

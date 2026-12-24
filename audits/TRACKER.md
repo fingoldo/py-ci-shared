@@ -248,7 +248,7 @@ Finding ids of rounds 2026-11-10 (`NN-Rk`), 2026-11-11 (`NN-Sk`) and 2026-11-16 
 | 58-U10 | P2 | Widen `tests/test_wrap_prepush_hooks.py`: the YAML parser is the oracle for the line editor | RESOLVED in 7a19cab. The proposed check or fix is in place. |
 | 58-U11 | P2 | New test: every tool gives the same answer to "which releases are published?" | RESOLVED in c357b67. The proposed check or fix is in place. |
 | 58-U12 | P2 | Widen `tracker_summary_parity` and `round_filing_problems`: the reports, the tracker and the folders tell one story | OPEN. |
-| 58-U13 | P2 | Widen the canary harness: a file that the gate cannot read never turns its violation into a pass | OPEN. |
+| 58-U13 | P2 | Widen the canary harness: a file that the gate cannot read never turns its violation into a pass | RESOLVED in 894b549. Variants utf16, nul and unlistable folder, a `.ps1` in the canary; three gates fixed. |
 | 58-U14 | P2 | Widen the canary harness: the same shell command in another everyday spelling gets the same verdict | OPEN. |
 | 58-U15 | P2 | Widen `tests/test_route_literal_after_catchall.py`: the real FastAPI router is the oracle | RESOLVED in 8e5fab1. The proposed check or fix is in place. |
 | 58-U16 | P2 | Widen the canary harness: the same kernel in another everyday C spelling gets the same verdict | RESOLVED in e7011d2. The proposed check or fix is in place. |
