@@ -9,6 +9,8 @@ allowlist judgement is needed):
   ``file:line`` fragment.
 * ``line-past-end``: any comment or string citing ``path.py:N`` (its own file, or a path that resolves to exactly one
   file in the corpus) where ``N`` is past the end of that file. Exact: the line cannot exist.
+* ``bare-line-citation`` (off by default: name it in *rules*): a comment or docstring that sends the reader to "at line 612" with no file and no name.
+  Nothing says what should be there, so nothing can check it. Numbers below 10 and quoted examples are not read.
 * ``symbol-not-at-line``: a comment, docstring or string that cites ``path.py:N`` next to a symbol (```sym`` (a.py:12)``,
   ``a.py:12 `sym```, ``sym() at a.py:12``, ``a.py:12 (sym)``), where the path resolves to exactly one file in the corpus
   and ``sym`` does not appear within :data:`WINDOW` lines of ``N`` (or ``N`` is past the end of the file). A citation
@@ -42,7 +44,7 @@ from typing import Any, Optional, Union
 
 from ._core import DEFAULT_EXCLUDE, Finding, ParsedFile, ScanResult, SourceError, iter_files, read_source, relative_posix, scan_python
 from ._core.node_index import nodes_of, tree_memo
-from ._core.source import text_lines
+from ._core.source import comment_tokens, text_lines
 from ._gate_run import enforce_findings
 
 logger = logging.getLogger(__name__)
@@ -55,6 +57,9 @@ RULE_SELF = "self-citation"
 RULE_SYMBOL = "symbol-not-at-line"
 RULE_PAST_END = "line-past-end"
 RULE_UNREADABLE = "unreadable-citation-source"
+RULE_BARE_LINE = "bare-line-citation"
+_BARE_LINE = re.compile(r"\b(?:at|on|see|around) line (\d{2,})\b")
+_QUOTED = re.compile(r'"[^"]*"|``.*?``|`[^`]*`', re.DOTALL)
 #: How far from the cited line the symbol may be (a citation of a def's decorator or docstring is still right).
 WINDOW = 3
 _PATH = r"(?P<path>[A-Za-z_][\w./\\-]*\.py):(?P<line>\d+)(?:-(?P<end>\d+))?"
@@ -217,6 +222,39 @@ def _past_end_findings(f: ParsedFile, index: _Index) -> list[Finding]:
     return out
 
 
+def _prose_blocks(f: ParsedFile) -> "Iterable[tuple[int, str]]":
+    """``(first_line, text)`` for every docstring and every run of comment lines, so an example quoted across two lines is still one quote."""
+    import ast
+
+    for node in [f.tree, *nodes_of(f.tree, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)]:
+        if ast.get_docstring(node, clean=False) is not None:
+            first = node.body[0].value  # type: ignore[attr-defined]
+            yield first.lineno, first.value
+    block: list[str] = []
+    start = last = 0
+    for line, text in comment_tokens(f.source):
+        if block and line != last + 1:
+            yield start, "\n".join(block)
+            block = []
+        start, last = (start if block else line), line
+        block.append(text)
+    if block:
+        yield start, "\n".join(block)
+
+
+def _bare_line_findings(f: ParsedFile) -> list[Finding]:
+    if " line " not in f.source:
+        return []
+    out: list[Finding] = []
+    for start, text in _prose_blocks(f):
+        unquoted = _QUOTED.sub(lambda m: "\n" * m.group(0).count("\n"), text)
+        for offset, line in enumerate(unquoted.split("\n")):
+            for m in _BARE_LINE.finditer(line):
+                message = f"sends the reader to `{m.group(0)}`, which nothing can check; cite a name or a section"
+                out.append(Finding(f.rel, start + offset, RULE_BARE_LINE, message, key=f"{RULE_BARE_LINE}::{f.rel}::{m.group(0)}"))
+    return out
+
+
 def _roots(root: Union[str, Path, Iterable[Union[str, Path]]]) -> list[Path]:
     if isinstance(root, (str, os.PathLike)):
         return [Path(root)]
@@ -309,6 +347,8 @@ def find_stale_source_citations(
             findings.extend(_past_end_findings(f, index))
         if RULE_SYMBOL in wanted:
             findings.extend(_symbol_findings(f, index))
+        if RULE_BARE_LINE in wanted:
+            findings.extend(_bare_line_findings(f))
     findings.extend(_extra_findings(root, exclude_parts, extra_globs, wanted, index))
     unique = {(x.path, x.line, x.key): x for x in findings}
     return sorted(unique.values(), key=lambda x: (x.path, x.line, x.rule)), scan

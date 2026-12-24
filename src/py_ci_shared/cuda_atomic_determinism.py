@@ -2,7 +2,7 @@
 
 Floating-point addition is not associative and the order in which the threads of a launch reach an ``atomicAdd`` is unspecified (NVIDIA CUDA C++ Programming Guide, atomic functions), so two runs
 over the same input can differ in the last bits of the sum. An integer atomic count is exact in any order. A project that states "our integer counts are exact and the reduction has a fixed
-order" (mlframe ``CUDA.md``:48, and the tensormux "document it" rule at ``CUDA.md``:254) is silent about every kernel that sums floats atomically. Audit 2026-11-16, report 54, gate G5 and
+order" (mlframe ``CUDA.md`` section 3, and the tensormux "document it" rule it quotes in section 8) is silent about every kernel that sums floats atomically. Audit 2026-11-16, report 54, gate G5 and
 finding 54-T6.
 
 * ``cuda-float-atomic-add`` (advisory by nature, reported by default): a kernel (``__global__`` or ``__device__`` function) that calls ``atomicAdd`` (also ``_block`` / ``_system``) on a ``float``,
