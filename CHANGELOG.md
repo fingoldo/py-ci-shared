@@ -178,6 +178,7 @@ v1.23.27 was tagged but never published (its Release run failed on lint and type
 - **Behaviour change:** `sql_function_privileges` reports a migration that holds a NUL byte as not replayed. What to do: save the file without it.
 - **Behaviour change:** `import_side_effects` and `sibling_floor_skew` fail on a folder they cannot list instead of passing. What to do: make it readable.
 - **Behaviour change:** `ci_workflow_paths` checks a `working-directory:` that follows a `- run: |` block. What to do: fix a new finding.
+- **Behaviour change**: the gate cache now holds the programs a gate looks up on `PATH` (clang-tidy, pg_ctl, git, bash, gh), so installing or removing one runs the gate again. Nothing to do.
 
 ## 1.23.27
 

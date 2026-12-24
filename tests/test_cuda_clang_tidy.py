@@ -95,7 +95,7 @@ def test_resolve_placeholders():
 
 
 def _no_tool(monkeypatch):
-    monkeypatch.setattr(cct.shutil, "which", lambda _n: None)
+    monkeypatch.setattr(cct, "find_program", lambda _n: None)
     monkeypatch.delenv("CLANG_TIDY", raising=False)
     monkeypatch.setattr(cct, "_vs_llvm_candidates", lambda: [])
 

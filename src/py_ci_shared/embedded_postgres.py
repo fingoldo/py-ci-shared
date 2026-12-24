@@ -19,6 +19,7 @@ CLI::
 """
 
 from __future__ import annotations
+from ._core.inputs import find_program
 from ._core.cache_files import cache_home
 from ._core.console import write_text
 from ._core.file_lock import file_lock
@@ -86,7 +87,7 @@ def find_pg_bin(explicit: "str | None" = None) -> "Path | None":
         candidates.append(Path(pgserver.__file__).resolve().parent / "pginstall" / "bin")
     except Exception:  # swallow-ok: pgserver is an optional source of binaries; its absence is the normal case
         pass
-    which = shutil.which("pg_ctl")
+    which = find_program("pg_ctl")
     if which:
         candidates.append(Path(which).parent)
     return next((c for c in candidates if (c / f"initdb{_EXE}").is_file() and (c / f"pg_ctl{_EXE}").is_file()), None)

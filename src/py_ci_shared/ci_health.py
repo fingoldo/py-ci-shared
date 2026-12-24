@@ -51,7 +51,6 @@ import json
 import logging
 import os
 import re
-import shutil
 import subprocess
 import sys
 import threading
@@ -69,7 +68,7 @@ from typing import Any, Callable, Optional
 import yaml
 
 from ._consumers import TOKEN_ENV, Consumer, load_consumers
-from ._core.inputs import utc_now
+from ._core.inputs import find_program, utc_now
 from ._http_safety import SameHostRedirects
 
 logger = logging.getLogger(__name__)
@@ -512,7 +511,7 @@ def default_api(env: Optional[dict] = None, *, timeout: float = DEFAULT_REQUEST_
     token = consumer_token or (env.get("GH_TOKEN") or "").strip() or (env.get("GITHUB_TOKEN") or "").strip()
     if token:
         return with_retries(urllib_api(token, timeout=timeout)), bool(consumer_token)
-    gh = shutil.which("gh")
+    gh = find_program("gh")
     if gh:
         return with_retries(gh_api(gh, timeout=timeout)), True
     return with_retries(urllib_api(None, timeout=timeout)), False

@@ -402,3 +402,20 @@ def test_an_older_or_damaged_store_reads_as_empty(repo, content):
     assert not repo.is_replayed(reads_files)
     assert repo.is_replayed(reads_files)
     assert [sorted(entry) for entry in json.loads(store.read_text(encoding="utf-8"))["passed"].values()] == [["inputs", "note"]]
+
+
+def test_a_program_that_appears_on_the_path_re_runs_the_gate_that_looked_for_it_and_no_other(repo, tmp_path, monkeypatch):
+    def looks_for_a_tool(repo_root):
+        inputs.find_program("zz_probe_tool")
+
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    monkeypatch.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
+    repo.run(looks_for_a_tool)
+    repo.run(reads_files)
+    assert repo.is_replayed(looks_for_a_tool)
+    for name in ("zz_probe_tool", "zz_probe_tool.bat"):
+        (tools / name).write_text("", encoding="utf-8")
+        (tools / name).chmod(0o755)
+    assert not repo.is_replayed(looks_for_a_tool)
+    assert repo.is_replayed(reads_files)

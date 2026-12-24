@@ -25,7 +25,6 @@ import contextlib
 import hashlib
 import os
 import re
-import shutil
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -33,6 +32,7 @@ from pathlib import Path
 from collections.abc import Sequence
 from typing import Optional, Union
 
+from ._core.inputs import find_program
 from ._core.command_line import usage_error
 from ._core.scratch import scratch_dir
 from .cuda_kernel_sources import find_cuda_kernel_sources
@@ -92,7 +92,7 @@ def _vs_llvm_candidates() -> "list[Path]":
 def find_clang_tidy() -> "tuple[Optional[str], list[str]]":
     """``(path or None, places tried)``: PATH, then ``CLANG_TIDY``, then the Visual Studio LLVM."""
     tried: "list[str]" = []
-    on_path = shutil.which("clang-tidy")
+    on_path = find_program("clang-tidy")
     tried.append("PATH (clang-tidy)")
     if on_path:
         return on_path, tried
@@ -184,7 +184,7 @@ def find_cuda_clang_tidy(
     timeout: float = 600.0,
 ) -> TidyReport:
     """Extract, de-template and clang-tidy every kernel under *root*; see the module docstring. ``available`` is False (and nothing runs) when clang-tidy is not found."""
-    exe, tried = (shutil.which(clang_tidy), [f"--clang-tidy {clang_tidy}"]) if clang_tidy else find_clang_tidy()
+    exe, tried = (find_program(clang_tidy), [f"--clang-tidy {clang_tidy}"]) if clang_tidy else find_clang_tidy()
     report = TidyReport(tried=tried)
     if not exe:
         report.available = False

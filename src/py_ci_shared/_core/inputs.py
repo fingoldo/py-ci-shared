@@ -1,8 +1,8 @@
 """What a gate's verdict depends on besides the files of the repository: the interpreter and its packages, the state of git, the day, the network.
 
 ``gate_cache`` remembers a PASSED result while the tree is unchanged, and the tree says nothing about a staged file, an amended commit, a moved tag or a
-review date that has passed since. The doors through which such facts enter note it here: :func:`py_ci_shared._core.git.run_git`, :func:`utc_now` and
-:func:`environment_value`.
+review date that has passed since. Nor does it say which programs are installed. The doors through which such facts enter note it here: :func:`py_ci_shared._core.git.run_git`, :func:`utc_now`,
+:func:`environment_value` and :func:`find_program`.
 The remembered PASS then also carries the state it was reached in, and only the gates that read git or the clock run again when that state changes.
 
 A gate that keeps an answer of git or of the clock for the process (an ``lru_cache``) must call :func:`note_input` where it hands the answer out: the
@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import os
 import platform
+import shutil
 import sys
 import threading
 from collections.abc import Iterator
@@ -27,6 +28,7 @@ __all__ = [
     "environment_identity",
     "environment_state",
     "environment_value",
+    "find_program",
     "git_input",
     "git_repository",
     "interpreter_identity",
@@ -38,6 +40,7 @@ CLOCK = "clock"
 NETWORK = "network"
 _GIT = "git:"
 _VARIABLE = "env:"
+_PROGRAM = "program:"
 
 _LOCK = threading.Lock()
 #: One set per running gate. Not a context variable: a gate may ask git from worker threads, which do not inherit the context.
@@ -87,11 +90,21 @@ def environment_value(name: str) -> "str | None":
     return os.environ.get(name)
 
 
+def find_program(name: str) -> "str | None":
+    """``shutil.which(name)``, noted as an input: installing or removing a program changes what a gate that runs it can say, and changes no file."""
+    note_input(_PROGRAM + name)
+    return shutil.which(name)
+
+
 def environment_state(name: str) -> "str | None":
-    """What the variable behind an input of :func:`environment_value` says now, as a digest (it may be a secret); None for any other input."""
-    if not name.startswith(_VARIABLE):
+    """What is behind an input of :func:`environment_value` or :func:`find_program` now, as a digest (a variable may be a secret); None for any other."""
+    if name.startswith(_VARIABLE):
+        value = os.environ.get(name[len(_VARIABLE) :])
+    elif name.startswith(_PROGRAM):
+        value = shutil.which(name[len(_PROGRAM) :])
+    else:
         return None
-    return hashlib.sha256(repr(os.environ.get(name[len(_VARIABLE) :])).encode("utf-8", "surrogatepass")).hexdigest()
+    return hashlib.sha256(repr(value).encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def interpreter_identity() -> str:
