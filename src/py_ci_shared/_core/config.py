@@ -36,7 +36,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from .errors import CoreError
+from .errors import ConfigError
 from .source import resolve_cached
 
 __all__ = [
@@ -63,10 +63,6 @@ _PATH_SUFFIXES = ("_dir", "_path", "_root")
 _PATH_LIST_KEYS = frozenset({"files", "md_files", "roots", "scan_roots", "package_roots", "test_files", "paths", "audit_files", "test_paths", "catalogues"})
 # Parameters the runner fills with the repo root when the table leaves them out.
 _ROOT_PARAMS = ("repo_root", "root", "repo", "project_root")
-
-
-class ConfigError(CoreError):
-    """``[tool.py_ci_shared]`` is malformed or names something that does not exist."""
 
 
 @dataclass(frozen=True)

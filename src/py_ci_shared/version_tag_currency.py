@@ -38,6 +38,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from ._core.errors import CoreError
 from ._core.git import GitError, git_text, run_git
 from ._toml_compat import tomllib
 
@@ -69,7 +70,7 @@ def _run_git(repo: Path, *args: str) -> "subprocess.CompletedProcess[str]":
     :class:`VersionCheckError`."""
     try:
         proc = run_git(repo, *args)
-    except GitError as exc:
+    except CoreError as exc:
         raise VersionCheckError(str(exc)) from exc
     return subprocess.CompletedProcess(proc.args, proc.returncode, git_text(proc.stdout), git_text(proc.stderr))
 

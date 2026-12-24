@@ -17,6 +17,8 @@ hook. Rules here:
 * A missing ``git`` binary or a timeout raises :class:`GitError`; a non-zero exit is returned (``check=False``) or
   raised (``check=True``). Nothing is turned into an empty answer here: a caller that wants "empty on failure"
   says so where it calls.
+* A mistyped ``PY_CI_SHARED_GIT_TIMEOUT_S`` raises :class:`ConfigError`, which is no :class:`GitError`: git was not even asked, and a caller
+  that reads a :class:`GitError` as "there is no git here" would walk the folder instead, ignored files included.
 * Every call is noted as an input of the running gate (:mod:`py_ci_shared._core.inputs`), so a remembered PASS is not
   replayed after the index, the history or the refs changed.
 """
@@ -29,7 +31,7 @@ import subprocess
 from collections.abc import Mapping, Sequence
 from typing import Optional, Union
 
-from .errors import CoreError
+from .errors import ConfigError, CoreError
 from .inputs import NETWORK, git_input, note_input
 
 # Windows searches the current directory BEFORE PATH when it resolves a bare name such as "git" (CreateProcess, and shutil.which
@@ -107,9 +109,9 @@ def _timeout(timeout: Union[float, str, None]) -> Optional[float]:
     try:
         value = float(raw)
     except ValueError:
-        raise GitError(f"{TIMEOUT_ENV_VAR}={raw!r} is not a number of seconds") from None
+        raise ConfigError(f"{TIMEOUT_ENV_VAR}={raw!r} is not a number of seconds") from None
     if not math.isfinite(value) or value <= 0:  # inf reaches subprocess as OverflowError and nan as an instant timeout
-        raise GitError(f"{TIMEOUT_ENV_VAR}={raw!r} must be a positive, finite number of seconds")
+        raise ConfigError(f"{TIMEOUT_ENV_VAR}={raw!r} must be a positive, finite number of seconds")
     return value
 
 

@@ -9,7 +9,7 @@ import pytest
 
 from py_ci_shared import _mutation_runner, black_filtered_apply, install_safe_hook, setup_env
 from py_ci_shared._core import git as core_git
-from py_ci_shared._core.git import GitError
+from py_ci_shared._core.errors import ConfigError
 
 
 def test_the_current_directory_is_not_searched_for_executables():
@@ -18,11 +18,11 @@ def test_the_current_directory_is_not_searched_for_executables():
 
 
 @pytest.mark.parametrize("raw", ["inf", "-inf", "nan", "0", "-3"])
-def test_a_non_finite_or_non_positive_git_timeout_is_a_git_error(monkeypatch, raw):
-    """F7: inf reaches subprocess as OverflowError and nan as an instant timeout; both must stay inside the GitError contract."""
+def test_a_non_finite_or_non_positive_git_timeout_is_an_error_of_the_setting(monkeypatch, raw):
+    """F7: inf reaches subprocess as OverflowError and nan as an instant timeout. It is no GitError: that one can mean "there is no git here"."""
     monkeypatch.setenv(core_git.TIMEOUT_ENV_VAR, raw)
 
-    with pytest.raises(GitError):
+    with pytest.raises(ConfigError):
         core_git._timeout("default")
 
 

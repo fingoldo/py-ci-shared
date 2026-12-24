@@ -35,7 +35,7 @@ from .cache_files import cache_home, read_cache_json, user_cache_dir, write_cach
 from .corpus import git_ignored, git_listing
 from .env_values import env_flag
 from .errors import CoreError
-from .git import GitError, run_git
+from .git import run_git
 from .inputs import CLOCK, environment_identity, environment_state, git_repository, utc_now
 from .inputs import interpreter_identity as _interpreter_identity
 from .paths import is_junction
@@ -228,7 +228,7 @@ def git_state(repo: str) -> Optional[str]:
                 proc = run_git(repo, *query, noted=False)
                 digest.update(f"{proc.returncode} {len(proc.stdout)} ".encode("ascii") + proc.stdout)
             state = digest.hexdigest()
-        except GitError as exc:
+        except CoreError as exc:
             logger.debug("git state not readable, the result is not remembered: %s", exc)
         _GIT_STATES[repo] = state
     return _GIT_STATES[repo]

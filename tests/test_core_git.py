@@ -8,11 +8,14 @@ import shutil
 import subprocess
 import sys
 import textwrap
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
+from py_ci_shared import baseline_trend, install_safe_hook, stale_comment_age, sync_and_push, version_tag_currency
 from py_ci_shared._core import git as core_git
+from py_ci_shared._core.errors import ConfigError
 from py_ci_shared._core.git import REPO_LOCATION_VARS, TIMEOUT_ENV_VAR, GitError, git_env, git_output, git_text, run_git
 
 needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
@@ -97,8 +100,34 @@ def test_every_call_has_a_timeout_and_the_env_var_sets_it(monkeypatch, tmp_path)
         run_git(tmp_path, "status")
     assert seen[-1] == 7.5
     monkeypatch.setenv(TIMEOUT_ENV_VAR, "soon")
-    with pytest.raises(GitError, match=TIMEOUT_ENV_VAR):
+    with pytest.raises(ConfigError, match=TIMEOUT_ENV_VAR):
         run_git(tmp_path, "status")
+
+
+@pytest.mark.parametrize(
+    "ask",
+    [
+        lambda repo: baseline_trend._run_git(str(repo), "status"),
+        lambda repo: baseline_trend._blobs(str(repo), ["HEAD:a.json"]),
+        lambda repo: install_safe_hook._git_rev_parse("--git-dir", repo=repo),
+        lambda repo: stale_comment_age._git(repo, "status"),
+        lambda repo: version_tag_currency._run_git(repo, "status"),
+    ],
+    ids=["baseline_trend", "baseline_trend blobs", "install_safe_hook", "stale_comment_age", "version_tag_currency"],
+)
+def test_a_tool_names_the_mistyped_timeout_in_its_own_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ask: Callable[[Path], object]) -> None:
+    """These hand on what git said in an error of their own, which their command lines print. The setting has to arrive there too, and not as a traceback."""
+    monkeypatch.setenv(TIMEOUT_ENV_VAR, "60s")
+    with pytest.raises((baseline_trend.GitError, version_tag_currency.VersionCheckError, subprocess.CalledProcessError, OSError)) as info:
+        ask(tmp_path)
+    said = info.value.stderr.decode("utf-8") if isinstance(info.value, subprocess.CalledProcessError) else str(info.value)
+    assert f"{TIMEOUT_ENV_VAR}='60s' is not a number of seconds" in said
+
+
+def test_the_push_loop_names_the_mistyped_timeout(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setenv(TIMEOUT_ENV_VAR, "60s")
+    assert sync_and_push.main([]) == sync_and_push.EXIT_NO_REMOTE
+    assert f"{TIMEOUT_ENV_VAR}='60s' is not a number of seconds" in capsys.readouterr().out
 
 
 # --------------------------------------------------------------------------------------------- one runner, enforced

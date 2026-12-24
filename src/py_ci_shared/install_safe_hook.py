@@ -93,11 +93,12 @@ def _interpreter_problem(hook_text: str) -> Optional[str]:
 def _git_rev_parse(*args: str, repo: Optional[Path] = None) -> str:
     """``git rev-parse`` in *repo*, by default the current directory with the user's GIT_DIR honoured (this tool patches the repository the
     user is in). Raises ``CalledProcessError`` when git fails, as its callers expect."""
-    from ._core.git import GitError, git_text, run_git
+    from ._core.errors import CoreError
+    from ._core.git import git_text, run_git
 
     try:
         out = run_git(repo, "rev-parse", *args, inherit_location=repo is None)
-    except GitError as exc:
+    except CoreError as exc:
         raise subprocess.CalledProcessError(127, ("git", "rev-parse", *args), b"", str(exc).encode("utf-8", "replace")) from exc
     if out.returncode != 0:
         raise subprocess.CalledProcessError(out.returncode, out.args, out.stdout, out.stderr)

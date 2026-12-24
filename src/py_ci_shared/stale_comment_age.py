@@ -274,11 +274,12 @@ def _ranges(lines: Sequence[int]) -> list[tuple[int, int]]:
 
 def _git(repo_root: Path, *args: str) -> "subprocess.CompletedProcess[str]":
     """git through the ``_core`` runner; a missing git or a timeout surfaces as the ``OSError`` its callers report."""
-    from ._core.git import GitError, git_text, run_git
+    from ._core.errors import CoreError
+    from ._core.git import git_text, run_git
 
     try:
         proc = run_git(repo_root, *args)
-    except GitError as exc:
+    except CoreError as exc:
         raise OSError(str(exc)) from exc
     return subprocess.CompletedProcess(proc.args, proc.returncode, git_text(proc.stdout), git_text(proc.stderr))
 

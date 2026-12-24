@@ -29,7 +29,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Optional
 
-from ._core.git import GitError, git_text, run_git
+from ._core.errors import CoreError
+from ._core.git import git_text, run_git
 
 __all__ = ["EXIT_CONFLICT", "EXIT_ENVIRONMENT", "EXIT_GAVE_UP", "EXIT_HOOK_FAILED", "EXIT_MERGE_FAILED", "EXIT_NO_REMOTE", "EXIT_OK", "main", "sync_and_push"]
 
@@ -64,7 +65,7 @@ def _git(repo: Path, *args: str, timeout: Optional[float] = 600.0, stdin: Option
     """``(exit code, combined output)`` of a git command; a missing git or a timeout is a failed command, reported in the output."""
     try:
         proc = run_git(repo, *args, timeout=timeout, stdin=stdin, env=_ENV)
-    except GitError as exc:
+    except CoreError as exc:
         return 1, str(exc)
     return proc.returncode, git_text(proc.stdout) + git_text(proc.stderr)
 
@@ -98,7 +99,7 @@ def _restage_merge(repo: Path) -> None:
     session's half-finished edits in a shared working tree and push them inside the merge commit."""
     try:
         staged = run_git(repo, "diff", "--cached", "--name-only", "-z", env=_ENV).stdout
-    except GitError as exc:
+    except CoreError as exc:
         _say(f"could not list the staged paths: {exc}")
         return
     paths = [p for p in git_text(staged).split("\0") if p]
@@ -252,8 +253,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     try:
         top = Path(git_text(run_git(None, "rev-parse", "--show-toplevel", env=_ENV, check=True).stdout).strip())
-    except GitError as exc:
-        _say(f"not inside a git repository: {exc}")
+    except CoreError as exc:
+        _say(f"git does not say which repository this is: {exc}")
         return EXIT_NO_REMOTE
     return sync_and_push(top, args.branch, args.max_attempts, args.log_dir)
 
