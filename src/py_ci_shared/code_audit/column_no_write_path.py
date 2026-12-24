@@ -50,7 +50,11 @@ _COLUMN = re.compile(r"^\s*(?P<name>[a-z_][\w]*)\s+(?P<rest>.+)$", re.I)
 _SELF_FILLING = re.compile(r"\b(DEFAULT|GENERATED|SERIAL|BIGSERIAL|SMALLSERIAL|IDENTITY)\b", re.I)
 _NOT_A_COLUMN = re.compile(r"^\s*(PRIMARY|FOREIGN|UNIQUE|CHECK|CONSTRAINT|EXCLUDE|LIKE|INHERITS)\b", re.I)
 _PRIMARY_KEY = re.compile(r"\bPRIMARY\s+KEY\b", re.I)
-_WRITES = re.compile(r"\b(INSERT\s+INTO|UPDATE\s+\w|SET\s+\w|DO\s+UPDATE|EXCLUDED\.)", re.I)
+_WRITES = re.compile(
+    r"\b(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|REPLACE\s+INTO|UPDATE\s+\w|SET\s+\w|DO\s+UPDATE|EXCLUDED\.|COPY\s+[\w.\"]+\s*\([^)]*\)\s*FROM)"
+    r"|\bNEW\.\w+\s*:?=|\binsert\(|\.values\(|\.add\(\s*[A-Z]\w*\(",
+    re.I,
+)
 
 
 def _strip_comments(text: str) -> str:

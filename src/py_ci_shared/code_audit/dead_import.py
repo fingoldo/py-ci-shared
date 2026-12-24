@@ -7,7 +7,8 @@ import re
 from pathlib import Path
 from collections.abc import Iterable
 
-from .._core.shared_helpers import exported_by
+from .._core.shared_helpers import exported_by, module_statements
+from .._core.source import parse_expression
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_possibly_dead_import"]
@@ -84,7 +85,7 @@ def _plain_import_bindings(node: ast.Import, src_lines: list[str]) -> list[tuple
     claimed: set[int] = set()
     for alias in node.names:
         bound = alias.asname or alias.name.split(".")[0]
-        if bound.startswith("_"):
+        if bound.startswith("_") or alias.asname == alias.name:  # ``X as X`` is how PEP 484 writes a re-export
             continue
         # A multi-line import block's own alias may carry its own per-name rationale
         # comment on a different physical line than node.lineno -- check both.
@@ -107,7 +108,7 @@ def _from_import_bindings(node: ast.ImportFrom, src_lines: list[str]) -> list[tu
         if alias.name == "*":
             continue
         bound = alias.asname or alias.name
-        if bound.startswith("_"):
+        if bound.startswith("_") or alias.asname == alias.name:
             continue
         # A multi-line parenthesized import block puts a per-name rationale comment on
         # the ALIAS's own line, not the statement line -- check both, since this is the
@@ -129,18 +130,43 @@ def _from_import_bindings(node: ast.ImportFrom, src_lines: list[str]) -> list[tu
     return out
 
 
-def _names_referenced_in_file(tree: ast.Module, skip_import_lines: set[int]) -> set[str]:
-    """Every bare ``Name`` reference in ``tree``, excluding the import statements themselves
-    (``skip_import_lines``) so an import doesn't count as its own usage."""
-    referenced: set[str] = set()
+def _quoted_annotation_names(tree: ast.Module) -> set[str]:
+    """The names inside annotations that are written as strings: ``x: "Foo | None"``."""
+    annotations: list[ast.expr] = []
     for node in walk_tree(tree):
-        if isinstance(node, ast.Name) and node.lineno not in skip_import_lines:
-            referenced.add(node.id)
+        if isinstance(node, (ast.arg, ast.AnnAssign)) and node.annotation is not None:
+            annotations.append(node.annotation)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.returns is not None:
+            annotations.append(node.returns)
+    names: set[str] = set()
+    for quoted in (part for annotation in annotations for part in walk_nodes(annotation)):
+        if isinstance(quoted, ast.Constant) and isinstance(quoted.value, str):
+            try:
+                parsed = parse_expression(quoted.value)
+            except SyntaxError:
+                continue  # a string of a ``Literal[...]`` is no annotation
+            names.update(node.id for node in walk_nodes(parsed) if isinstance(node, ast.Name))
+    return names
+
+
+def _names_referenced_in_file(tree: ast.Module) -> set[str]:
+    """Every bare ``Name`` reference in ``tree``, those of quoted annotations included. An import statement holds no ``Name``, so what shares its line
+    (``import os; HOME = os.getcwd()``) counts."""
+    referenced = {node.id for node in walk_tree(tree) if isinstance(node, ast.Name)} | _quoted_annotation_names(tree)
     # `__all__ = ["name", ...]` entries and dynamic-lookup string arguments count as usage.
     return referenced | _string_spelled_references(tree)
 
 
 _DYNAMIC_LOOKUP_CALLS = frozenset({"getattr", "hasattr", "setattr", "delattr", "import_module", "__import__"})
+
+
+def _listed_in_all(node: ast.stmt) -> "ast.expr | None":
+    """What the statement puts into ``__all__``: an assignment, ``+=``, ``append`` or ``extend``."""
+    call = node.value if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call) else None
+    if call is not None and isinstance(call.func, ast.Attribute) and call.func.attr in ("append", "extend") and call.args:
+        if isinstance(call.func.value, ast.Name) and call.func.value.id == "__all__":
+            return call.args[0]
+    return exported_by(node)
 
 
 def _string_spelled_references(tree: ast.Module) -> set[str]:
@@ -149,8 +175,8 @@ def _string_spelled_references(tree: ast.Module) -> set[str]:
     (``getattr``/``hasattr``/``setattr``/``delattr``/``importlib.import_module``/``__import__``). Any other
     string literal (a dict key, a log message, a label) is NOT a reference to an import of the same name."""
     names: set[str] = set()
-    for node in tree.body:
-        exports = exported_by(node)
+    for node in module_statements(tree.body):
+        exports = _listed_in_all(node)
         if exports is not None:
             # Any expression, not just a literal: ``__all__ = sorted({"a", "b"})`` names the same re-exports.
             for elt in walk_nodes(exports):
@@ -259,8 +285,7 @@ def scan_possibly_dead_import(
             bindings = [b for b in bindings if b[1] not in plain_import_lines]
         if not bindings:
             continue
-        skip_lines = {lineno for _, lineno, _ in bindings}
-        referenced = _names_referenced_in_file(tree, skip_lines)
+        referenced = _names_referenced_in_file(tree)
         rel = py.relative_to(root).as_posix()
 
         for name, lineno, display in bindings:

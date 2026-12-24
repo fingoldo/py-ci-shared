@@ -71,6 +71,10 @@ def _defined_names(root: Path, exclude_dirs: frozenset[str]) -> set[str]:
                 names.update((a.asname or a.name).split(".")[-1] for a in node.names)
             elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
                 names.add(node.id)
+            elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):
+                names.add(node.attr)  # a callable that an object holds
+            elif isinstance(node, ast.arg):
+                names.add(node.arg)
     return names
 
 

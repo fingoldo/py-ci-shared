@@ -107,9 +107,10 @@ def _collect_call_writes(node: ast.Call, written: set[str], tree: ast.Module) ->
     """Record names bound by a setattr/setdefault/update-style call."""
     func = node.func
     name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
-    if name in {"setattr", "delattr", "setdefault", "update", "monkeypatch"}:
+    if name in {"setattr", "delattr", "setdefault", "update", "monkeypatch", "patch", "object", "multiple"}:
         named = [constant_of(arg, tree) for arg in node.args]
-        written.update(name.value for name in named if name is not None and isinstance(name.value, str))
+        # ``patch("mod._ENABLED", ...)`` names the module in front of what it replaces.
+        written.update(name.value.rpartition(".")[2] for name in named if name is not None and isinstance(name.value, str))
         # Keyword names count only for these rebinding calls: read from EVERY call,
         # an ordinary `helper(_ENABLED=1)` anywhere in the tree exempted the constant.
         for kw in node.keywords:

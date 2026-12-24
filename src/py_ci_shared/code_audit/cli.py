@@ -8,7 +8,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Optional
 
-from ._base import SEVERITIES, Finding, UNKNOWN_SEVERITY_RANK, _DEFAULT_EXCLUDE_DIRS, severity_rank
+from ._base import SEVERITIES, Finding, UNKNOWN_SEVERITY_RANK, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, severity_rank
 from .registry import get_check_aliases, get_scanners, render_check_catalogue, run_all_checked
 
 __all__ = ["main"]
@@ -110,6 +110,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         parser.error(f"root must be a directory: {root}")
 
     exclude_dirs = frozenset(_DEFAULT_EXCLUDE_DIRS | set(args.exclude_dir or ()))
+
+    if next(iter(_iter_py_files(root, exclude_dirs)), None) is None:
+        parser.error(f"no python file below {root}: nothing would be checked")
 
     all_findings, failed = run_all_checked(root, checks=args.check, exclude_dirs=exclude_dirs)
     for name, why in sorted(failed.items()):

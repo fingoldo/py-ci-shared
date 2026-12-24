@@ -813,7 +813,7 @@ def _unparsable_findings(root: Path, exclude_dirs: frozenset[str]) -> list[Findi
         for path in _iter_py_files(root, exclude_dirs):
             try:
                 check_parses(path)
-            except (SourceReadError, SourceParseError) as exc:  # noqa: PERF203 - one unparsable file must not stop the scan of the others
+            except (SourceReadError, SourceParseError, RecursionError, MemoryError) as exc:  # noqa: PERF203 - one bad file must not stop the others
                 rel = path.relative_to(root).as_posix()
                 out.append(Finding("unparsable", "P2", rel, 1, "", f"skipped by every check: {exc}"))
     return out
