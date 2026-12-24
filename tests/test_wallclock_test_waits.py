@@ -124,3 +124,11 @@ def test_text_mode_sees_async_sleeps_in_a_file_that_does_not_parse(tmp_path, cal
 @pytest.mark.parametrize("call", ["asyncio.sleep(0)", "asyncio.sleep()", "trio.sleep( 0 )"])
 def test_text_mode_exempts_the_zero_and_no_argument_yield(tmp_path, call):
     assert _waits(tmp_path, "tests/test_a.py", f"async def t(:\n    await {call}\n", mode="text") == []
+
+
+def test_a_marked_wait_passes_and_a_marker_without_a_reason_does_not(tmp_path):
+    folder = tmp_path / "tests"
+    folder.mkdir()
+    lines = ["import time", "time.sleep(1)  # wallclock-ok: the server must answer late", "time.sleep(2)  # wallclock-ok:", ""]
+    (folder / "test_w.py").write_text("\n".join(lines), encoding="utf-8")
+    assert [key.split(": ", 1)[1].split("  ")[0] for key in find_wallclock_test_waits(tmp_path)] == ["time.sleep(2)"]

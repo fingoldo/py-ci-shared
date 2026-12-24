@@ -9,6 +9,7 @@ included); a ``test_*.py`` script outside one is exploratory and not scanned. ``
 ``anyio.sleep`` are waits however they were imported in ``python_mode="ast"`` (``asyncio.sleep(0)``, a plain yield, is not).
 A comment line (stripped text starting with ``#``) and a line inside a Python docstring are not waits. Keys are ``<repo-relative path>: <normalized line>``, so re-indenting or moving a line does not
 churn the baseline; identical lines in one file are numbered (``key``, ``key #2``, ...), so each copy is its own finding.
+A wait that is itself what the test is about takes ``# wallclock-ok: <reason>`` on the line of the call.
 
 Enable it explicitly (NOT in the default set)::
 
@@ -41,6 +42,10 @@ WAIT_PATTERNS = (
     re.compile(r"\btime\s*\.\s*sleep\s*\("),  # Python
     re.compile(r"\b(?:asyncio|trio|anyio)\.sleep\((?!\s*0?\s*\))"),  # Python async
 )
+
+
+#: A wait that is the subject of the test, with its reason, on the line of the call.
+_MARKED = re.compile(r"#\s*wallclock-ok:\s*\S.{9,}")
 
 
 _SLEEPS = frozenset({"time.sleep", "asyncio.sleep", "trio.sleep", "anyio.sleep"})
@@ -112,7 +117,7 @@ def find_wallclock_test_waits(root: Union[str, Path], *, python_mode: str = "ast
         docstrings = _docstring_lines(file.text) if file.rel.endswith(".py") else set()
         real = _python_sleep_lines(file.text) if python_mode == "ast" and file.rel.endswith(".py") else None
         for number, line in enumerate(file.text.splitlines(), start=1):
-            if line.lstrip().startswith("#") or number in docstrings:
+            if line.lstrip().startswith("#") or number in docstrings or _MARKED.search(line):
                 continue
             if real is not None and file.rel.endswith(".py"):
                 waits = number in real
