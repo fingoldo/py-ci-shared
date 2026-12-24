@@ -395,6 +395,13 @@ since = "1.23.2"
 summary = "Committed ledgers of what an API may emit (literals, status codes, promise strings, value shapes), a stale-fixture check, full-document equality that names added and removed paths, and a before/after writer probe"
 
 [[gate]]
+name = "core_only_import"
+kind = "gate"
+entries = ["assert_core_only_import"]
+since = "1.23.28"
+summary = "With no extra installed every module imports or names the extra it needs"
+
+[[gate]]
 name = "corpus_drift"
 kind = "cli"
 since = "1.18.0"

@@ -771,6 +771,7 @@ CANARIES: dict[str, Canary] = {
 
 # Registered gates and libraries that are not corpus scanners, or whose subject cannot be seeded as a file corpus.
 EXEMPT: dict[str, str] = {
+    "core_only_import": "imports a whole package in a child process, so a seeded file corpus says nothing; test_core_only_import.py pins it with built packages",
     "cuda_optout_allocations": "runtime allocation counter around a caller's GPU opt-out, no source corpus to scan; test_cuda_optout_allocations.py pins it with a fake cupy module",
     "cuda_offline_arch": "glue of the offline per-architecture build check over a caller's kernel report, no source corpus to scan; test_cuda_offline_arch.py pins it with synthetic reports",
     "cuda_kernel_sources": "an extractor that returns the kernel source texts of a package as a mapping, not findings; test_cuda_kernel_sources.py pins every source shape it reads and the ones it must not",

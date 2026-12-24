@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.28)
 
+- New gate `core_only_import`: with no extra installed every module imports or names the extra it needs.
+- `resource_handle_safety` no longer reports a handle that a later `with name:` closes.
 - `ci_workflow_gate.assert_ci_jobs_agree`: compares the workflow jobs with each other.
 - New gate `handler_misses_documented_error`: a try with named handlers that lacks the documented exception of a call inside.
 - New gate `unescaped_url_part`: a value spliced into a URL, a connection string or a glob pattern without escaping.

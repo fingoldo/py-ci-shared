@@ -72,6 +72,23 @@ def _is_under_with_statement(call: ast.Call, chain: list) -> bool:
     return False
 
 
+def _is_entered_later(call: ast.Call, parent_map: dict) -> bool:
+    """``x = open(...)`` whose ``with x:`` follows in the same function: the block closes it."""
+    parent = parent_map.get(id(call))
+    if not (isinstance(parent, ast.Assign) and len(parent.targets) == 1 and isinstance(parent.targets[0], ast.Name)):
+        return False
+    name = parent.targets[0].id
+    scope = next((a for a in _ancestor_chain_via_parent_map(call, parent_map) if isinstance(a, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module))), None)
+    if scope is None:
+        return False
+    return any(
+        isinstance(item.context_expr, ast.Name) and item.context_expr.id == name
+        for node in walk_nodes(scope)
+        if isinstance(node, (ast.With, ast.AsyncWith)) and node.lineno > call.lineno
+        for item in node.items
+    )
+
+
 def _names_closed_by_atexit(tree: ast.AST) -> set[str]:
     """Names ``X`` for which the module registers ``atexit.register(X.close)``: a handle kept open for the whole
     process and closed at interpreter exit is released by its owner's documented choice."""
@@ -132,7 +149,7 @@ def scan_resource_handle_safety(
             chain = _ancestor_chain_via_parent_map(node, parent_map)
             if _is_under_with_statement(node, chain):
                 continue
-            if _is_bound_to_closed_at_exit(node, parent_map, closed_at_exit):
+            if _is_entered_later(node, parent_map) or _is_bound_to_closed_at_exit(node, parent_map, closed_at_exit):
                 continue
             if is_line_exempt(src_lines, node.lineno, "resource_handle_safety"):
                 continue
