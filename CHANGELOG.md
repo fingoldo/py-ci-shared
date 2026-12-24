@@ -170,6 +170,7 @@ v1.23.27 was tagged but never published (its Release run failed on lint and type
 - This repository runs `drifted_duplicate_functions` on itself and freezes its equal function bodies and drifted constants. Nothing to do.
 - `stale_source_citations` has an off-by-default rule `bare-line-citation` for "at line 612" with no file or name. Nothing to do.
 - `llm_call_missing_max_tokens_cap` reads a cap passed through `**` and takes provider names per function. Nothing to do.
+- `salted_hash_seed` parses only the files that name `hash`, several times faster on a large tree. Nothing to do.
 
 ## 1.23.27
 

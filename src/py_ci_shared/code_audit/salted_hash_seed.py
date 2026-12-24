@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import unicodedata
 from collections import Counter
 from pathlib import Path
 
@@ -89,10 +90,12 @@ def scan_salted_hash_seeds(
     """
     findings: list[Finding] = []
     for py in _iter_py_files(root, exclude_dirs):
+        src_lines = _read_src_lines(py)
+        if not any("hash" in (line if line.isascii() else unicodedata.normalize("NFKC", line)) for line in src_lines):
+            continue  # no call of the builtin without its name in the text, and parsing a tree to learn that is most of the scan's time
         tree = _safe_parse(py)
         if tree is None:
             continue
-        src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
         for lineno in _seed_lines(tree):
             if is_line_exempt(src_lines, lineno, _CHECK):
