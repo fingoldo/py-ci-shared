@@ -115,3 +115,12 @@ def test_a_command_that_parses_the_command_line_itself_sees_it(tmp_path, body):
 def test_the_dump_of_an_unpacked_assignment_goes_to_its_own_name(tmp_path, body, expected):
     source = f"import hashlib\nimport json\n\ndef f(k, v, s):\n{body}"
     assert len(find_unsorted_hash_keys(_tree(tmp_path, {"m.py": source}), use_git=False)[0]) == expected
+
+
+def test_a_disposition_later_in_its_line_states_the_finding_too(tmp_path):
+    from py_ci_shared.tracker_summary_parity import disposition_state_problems
+
+    round_file = "## 7-A1 (P2) a finding\n- fp_risk: low. Disposition: OPEN.\n"
+    tracker = "| id | status |\n|---|---|\n| 7-A1 | RESOLVED |\n"
+    root = _tree(tmp_path, {"audits/2026-01-01/7_report.md": round_file, "audits/TRACKER.md": tracker})
+    assert len(disposition_state_problems(root / "audits")) == 1

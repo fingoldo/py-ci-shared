@@ -28,7 +28,7 @@ Negative results (checked, no defect found):
 - Evidence: `_read` returns `path.read_bytes().decode("utf-8")`, so a leading `U+FEFF` survives. `_version` passes that string to `tomllib.loads`. Run on CPython 3.14.3 (Windows 11): `tomllib.loads('﻿[tool.x]\n')` raises `TOMLDecodeError: Invalid statement (at line 1, column 1)`. The same file read with `utf-8-sig` parses.
 - Platform where it breaks: any platform, but the input is typical of a file saved by a Windows editor (Notepad before 2019 and some Visual Studio templates write a BOM). The failure is loud (an uncaught `TOMLDecodeError` out of the scaffold), not silent.
 - Scope: the BOM-preserving behaviour is correct for `registry.toml` and the test file (lines 278, 280 write the text back), so the fix should not strip it for writes.
-- Proposed disposition: decode with `utf-8-sig` in `_version` (or in a reader used only for the TOML parse), keep `_read` BOM-preserving for write-back, and add a test that calls `_version` on a BOM-prefixed pyproject. Disposition: OPEN (proposed).
+- Proposed disposition: decode with `utf-8-sig` in `_version` (or in a reader used only for the TOML parse), keep `_read` BOM-preserving for write-back, and add a test that calls `_version` on a BOM-prefixed pyproject. Disposition: RESOLVED (see TRACKER.md). (proposed).
 - AST-checkable: True (a `tomllib.loads(_read(...))` call with a `_read` that uses plain `"utf-8"`). FP risk: low.
 
 ## 45-S12 (P3) `_core/git.py:32` mutates the process environment at import time (Windows-only effect, inherited by every child)
@@ -36,7 +36,7 @@ Negative results (checked, no defect found):
 - File: `src/py_ci_shared/_core/git.py:32-33`.
 - Evidence: `os.environ.setdefault("NoDefaultCurrentDirectoryInExePath", "1")` runs when the module is imported, not when a git command is issued. On Windows this switches off the current-directory-first lookup for every child process the importing host later spawns, including children that have nothing to do with git. On POSIX the variable has no effect, so the Linux and macOS legs cannot observe the difference. The comment states the intent ("covers every child"), so the global scope is deliberate, but it is set as an import side effect of a helper module.
 - Platform where it breaks: Windows only, for a host that imports `py_ci_shared._core` and then spawns a program it expects to resolve from the current directory. Not reproduced (no Windows-side test exists for this variable).
-- Proposed disposition: move the variable into the environment built by `git_env` (and any other spawn site that resolves a bare name), so the mutation is scoped to the subprocesses this package runs; add a test that `git_env()` carries the variable on Windows and that importing the module leaves `os.environ` unchanged. If the global scope is kept on purpose, document the import side effect in the module docstring. Disposition: OPEN (proposed).
+- Proposed disposition: move the variable into the environment built by `git_env` (and any other spawn site that resolves a bare name), so the mutation is scoped to the subprocesses this package runs; add a test that `git_env()` carries the variable on Windows and that importing the module leaves `os.environ` unchanged. If the global scope is kept on purpose, document the import side effect in the module docstring. Disposition: DEFERRED (see TRACKER.md). (proposed).
 - AST-checkable: True (an `os.environ` assignment at module top level). FP risk: low.
 
 ## Summary

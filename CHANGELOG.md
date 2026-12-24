@@ -158,6 +158,7 @@ v1.23.27 was tagged but never published (its Release run failed on lint and type
 - Fix: `effect_assertion_parity` asks per test whether the database driver is replaced, so one failing-`connect` test no longer discredits the others.
 - Fix: `api_floor` lets an exit for an old Python guard only what the surviving versions have, and no longer takes own functions for new `str` or `Path` methods.
 - Fix: `env_flag_parsing`, `entry_points_read_argv` and `hash_key_determinism` judge inner brackets, built messages, self-parsing commands and unpacked assignments correctly.
+- **Behaviour change:** `tracker_summary_parity` also reads a `Disposition:` that follows other text in its line. What to do: with `check_states=True`, make such lines say the state the tracker says.
 
 ## 1.23.27
 
