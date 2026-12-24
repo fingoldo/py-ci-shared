@@ -180,7 +180,7 @@ Finding ids of rounds 2026-11-10 (`NN-Rk`), 2026-11-11 (`NN-Sk`) and 2026-11-16 
 | 52-U11 | P3 | Two round reports sit loose in `audits/` outside a round folder | RESOLVED in 15a9284. audits/README.md says what a single dated file is. |
 | 52-U12 | P3 | Stale linked worktrees and fully merged branches are still registered | RESOLVED. Removed with the owner's consent: the worktrees pcs_117, pcs_118, pcs_6cde3dc, pcs_pin and pcs_work (all clean, nothing outside origin/master) and five merged branches. |
 | 52-U13 | P3 | TRACKER cites branch names that no longer exist | RESOLVED in 15a9284. The three rows name the commits: 5b03228 and e3e9aec. |
-| 52-U14 | P2 | tracker_summary_parity does not see a 'Disposition:' that is not at the start of its line, so the repo's own state-parity test passes over contradicti | OPEN. waits for the commit whose subject starts `tracker_summary_parity:` |
+| 52-U14 | P2 | tracker_summary_parity does not see a 'Disposition:' that is not at the start of its line, so the repo's own state-parity test passes over contradicti | RESOLVED in 3cf2ecc. A `Disposition:` is read wherever it stands in its line. |
 | 52-U15 | P3 | Round files of 2026-11-10 and 2026-11-11 were never updated with their dispositions | RESOLVED in 15a9284. See 52-U10. |
 | 52-U16 | P3 | corpus_drift counts the length of the ptxas path as a finding count | RESOLVED in 90fa4ea. `find_ptxas` is listed as a finder that finds no findings. |
 | 52-U17 | P3 | More dead module-level names than 52-U6 lists, one of them public with a wrong comment | RESOLVED in 5c29159. 33 names are deleted, and the gate judges a name by the module that defines it, which had hidden them. |
@@ -212,30 +212,30 @@ Finding ids of rounds 2026-11-10 (`NN-Rk`), 2026-11-11 (`NN-Sk`) and 2026-11-16 
 | 56-U4 | P1 | `python -m py_ci_shared.install_safe_hook --check` ignores the flag and patches the hook, then exits 0 (47-T4 and 52-R11 do not hold from the command  | RESOLVED in 06bfe69. `--check` only looks. An unknown option is an error. |
 | 56-U5 | P2 | `setup_env` has the same ignored-argument defect: a stray argument on the command line still changes the user's environment | RESOLVED in 06bfe69. Same for `setup_env`. |
 | 56-U6 | P3 | mypy is in no extra of pyproject.toml, so the three pre-push mypy hooks fail after the documented setup | RESOLVED in 5d15a0d. mypy is in `[dev]`, at the version that CI pins. |
-| 57-U1 | P2 | the host lock is released while the gate child is still running | OPEN. |
-| 57-U2 | P2 | a live holder that stops beating loses its ticket, and the lock is taken while it still runs | OPEN. |
-| 57-U3 | P2 | `wrap_prepush_hooks` silently ignores hooks whose `stages:` is a block list; the meta-test then passes | OPEN. |
-| 57-U4 | P2 | `bump_pin` does not move a pre-commit `rev:`, so the bump leaves the pins disagreeing | OPEN. |
-| 57-U5 | P2 | `new-gate` writes most of a gate and then fails, leaving a half-scaffolded gate | OPEN. |
-| 57-U6 | P3 | a failed pre-push hook whose output contains "rejected" is retried, not reported | OPEN. |
-| 57-U7 | P3 | `wrap_prepush_hooks --write` turns every CRLF line of the config into LF | OPEN. |
-| 57-U8 | P3 | without psutil, `_kill_tree` kills only the direct child (read, not run) | OPEN. |
-| 57-U9 | P3 | a ticket left half-written by a kill is never pruned (read, not run) | OPEN. |
-| 57-U10 | P1 | safe_precommit: another session's edits made during a hook are overwritten, and no banner says so | OPEN. |
-| 57-U11 | P2 | `_probe_os` on Windows may send Ctrl+C to a holder pid, and its liveness verdict for other-console and dead pids is unverified (read, not run) | OPEN. |
-| 57-U12 | P2 | wrap_prepush_hooks --write deletes the continuation lines of a multi-line plain entry, so the gate silently runs a smaller command | OPEN. |
-| 57-U13 | P3 | bump_pin also misses pins in requirements*.in and in [tool.uv.sources], which adoption_matrix reads as pins | OPEN. |
-| 57-U14 | P3 | A transient os.utime failure right after enqueue leaves an own orphan ticket, and the process waits 180 s behind itself | OPEN. |
-| 57-U15 | P3 | The lock wrapper cannot start a .cmd or .bat program on Windows, although 'pyright' is on the list of programs it wraps | OPEN. |
-| 57-U16 | P3 | sync_and_push --branch X pushes HEAD to X even when another branch is checked out | OPEN. |
-| 57-U17 | P3 | HostGateLock.held() keeps its ticket and its beating thread when the wait is interrupted | OPEN. |
-| 57-U18 | P3 | A bad AUTOPSIA_GATE_LOCK_WAIT_S value ends in a traceback and exit 1, not the documented usage error 2 | OPEN. |
-| 57-U19 | P2 | safe_precommit does not rescue the commit in its documented scenario, and the commit it does rescue contains a file no hook checked | OPEN. |
-| 57-U20 | P2 | install_safe_hook leaves the pre-push hook unpatched, although pre-commit stashes there too and that is the stage where the wrapper really helps | OPEN. |
-| 57-U21 | P2 | A stash or rollback checkout that fails skips the banner and the saved copy, and other files' unstaged edits vanish from the worktree | OPEN. |
-| 57-U22 | P2 | A hook run that is killed leaves every unstaged edit out of the worktree, and not even the next run reports it | OPEN. |
-| 57-U23 | P3 | The restore command printed by the banner stages everything it restores, so the next commit takes other sessions' unfinished edits | OPEN. |
-| 57-U24 | P3 | The stash round trip changes the line endings of dirty files when autocrlf is `input`, so the report's 'every worktree file identical' result holds on | OPEN. |
+| 57-U1 | P2 | the host lock is released while the gate child is still running | RESOLVED in 649e9d9. The ticket names the wrapped command; the queue stays closed while it runs. |
+| 57-U2 | P2 | a live holder that stops beating loses its ticket, and the lock is taken while it still runs | RESOLVED in 649e9d9. A holder that could not beat while the machine slept gets two heartbeats first; a removed ticket is reported to its holder. |
+| 57-U3 | P2 | `wrap_prepush_hooks` silently ignores hooks whose `stages:` is a block list; the meta-test then passes | RESOLVED in 7a19cab. Stages are read from the parsed YAML in every spelling. |
+| 57-U4 | P2 | `bump_pin` does not move a pre-commit `rev:`, so the bump leaves the pins disagreeing | RESOLVED in 7c3f611. Every pin that the adoption matrix reads is moved, a pre-commit rev among them. |
+| 57-U5 | P2 | `new-gate` writes most of a gate and then fails, leaving a half-scaffolded gate | RESOLVED in 6dc7556. Everything is checked before the first write. |
+| 57-U6 | P3 | a failed pre-push hook whose output contains "rejected" is retried, not reported | RESOLVED in 6d2c6d7. Only the rejection lines of git count. |
+| 57-U7 | P3 | `wrap_prepush_hooks --write` turns every CRLF line of the config into LF | RESOLVED in 7a19cab. The text is edited at the parsed offsets, so line endings stay. |
+| 57-U8 | P3 | without psutil, `_kill_tree` kills only the direct child (read, not run) | RESOLVED in 649e9d9. Without psutil an interrupted command is ended with its children. |
+| 57-U9 | P3 | a ticket left half-written by a kill is never pruned (read, not run) | RESOLVED in 649e9d9. Temporary files of killed waiters are swept. |
+| 57-U10 | P1 | safe_precommit: another session's edits made during a hook are overwritten, and no banner says so | RESOLVED in d3a8036. The restore goes file by file; a file outside the stash is left alone. |
+| 57-U11 | P2 | `_probe_os` on Windows may send Ctrl+C to a holder pid, and its liveness verdict for other-console and dead pids is unverified (read, not run) | RESOLVED in 649e9d9. Windows is asked through OpenProcess, never by a signal. |
+| 57-U12 | P2 | wrap_prepush_hooks --write deletes the continuation lines of a multi-line plain entry, so the gate silently runs a smaller command | RESOLVED in 7a19cab. All lines of a multi-line plain entry belong to the command. |
+| 57-U13 | P3 | bump_pin also misses pins in requirements*.in and in [tool.uv.sources], which adoption_matrix reads as pins | RESOLVED in 7c3f611. requirements.in, constraints and uv sources are moved, and a pin left behind fails the run. |
+| 57-U14 | P3 | A transient os.utime failure right after enqueue leaves an own orphan ticket, and the process waits 180 s behind itself | RESOLVED in ad32605. The ticket gets its time before it joins the queue, and a gate does not queue behind a ticket of its own. |
+| 57-U15 | P3 | The lock wrapper cannot start a .cmd or .bat program on Windows, although 'pyright' is on the list of programs it wraps | RESOLVED in 649e9d9. A .cmd program starts by its bare name. |
+| 57-U16 | P3 | sync_and_push --branch X pushes HEAD to X even when another branch is checked out | RESOLVED in 6d2c6d7. Pushing HEAD to the named branch is the intended way to land a worktree branch: the help says so and the run says it before the push. |
+| 57-U17 | P3 | HostGateLock.held() keeps its ticket and its beating thread when the wait is interrupted | RESOLVED in 649e9d9. An interrupted wait withdraws its ticket. |
+| 57-U18 | P3 | A bad AUTOPSIA_GATE_LOCK_WAIT_S value ends in a traceback and exit 1, not the documented usage error 2 | RESOLVED in 649e9d9. A wrong number in the environment is a usage error. |
+| 57-U19 | P2 | safe_precommit does not rescue the commit in its documented scenario, and the commit it does rescue contains a file no hook checked | RESOLVED in 11f4d29. The module does the whole exchange itself and fails a commit that lacks a file. |
+| 57-U20 | P2 | install_safe_hook leaves the pre-push hook unpatched, although pre-commit stashes there too and that is the stage where the wrapper really helps | RESOLVED in 11f4d29. Every hook that pre-commit generated is patched. |
+| 57-U21 | P2 | A stash or rollback checkout that fails skips the banner and the saved copy, and other files' unstaged edits vanish from the worktree | RESOLVED in 11f4d29. A failure on one file no longer keeps the others out. |
+| 57-U22 | P2 | A hook run that is killed leaves every unstaged edit out of the worktree, and not even the next run reports it | RESOLVED in 11f4d29. A killed run is reported by every later run. |
+| 57-U23 | P3 | The restore command printed by the banner stages everything it restores, so the next commit takes other sessions' unfinished edits | RESOLVED in 22797d1. `--restore <patch>` replaces the git commands of the banner and does not stage. |
+| 57-U24 | P3 | The stash round trip changes the line endings of dirty files when autocrlf is `input`, so the report's 'every worktree file identical' result holds on | RESOLVED in 11f4d29. The stashed bytes are kept and written back. |
 | 58-U1 | P1 | New rule for `entry_points_resolvable`: a command that checks its `argv` parameter but is started without one | OPEN. |
 | 58-U2 | P1 | New gate `signal_zero_probe`: `os.kill(pid, 0)` used as a liveness test | OPEN. |
 | 58-U3 | P1 | `release_guard.py prepare` should refuse a tree that the repo's own fast hooks reject, and a clone without hooks | OPEN. |
