@@ -7,9 +7,12 @@ from __future__ import annotations
 
 import ast
 import importlib
+from collections import defaultdict
+from pathlib import Path
 
 import pytest
 
+import py_ci_shared
 from py_ci_shared._core.aliases import ImportAliases
 from py_ci_shared._core.shared_helpers import (
     annotated_class,
@@ -317,3 +320,45 @@ BLOCKS = {
 def test_a_block_that_never_lets_the_rest_run(block):
     aliases = ImportAliases.from_tree(ast.parse("import os\nimport sys\nimport pytest\nfrom sys import exit as leave\n"))
     assert leaves(ast.parse(block).body, aliases) is BLOCKS[block]
+
+
+# Both lists may only shrink: take a name out when its copies become one definition, never add one (share the definition instead).
+EQUAL_BODIES = [
+    "_balanced", "_decorator_name", "_final", "_key", "_module_scope", "_target", "find_cancellation_prone_moments",
+    "find_cuda_barrier_divergence", "find_cuda_block_slack_declared", "find_cuda_device_idioms", "find_lock_held_across_io",
+]
+DRIFTED_CONSTANTS = [
+    "SKIP_DIRS", "TEST_DIR_NAMES", "_ADDERS", "_ARRAY_MODULES", "_BROAD", "_CONTAINERS", "_CONTAINER_CALLS", "_DEFAULT_EXCLUDE",
+    "_DICT_FACTORIES", "_EXIT_CALLS", "_HASH_SUFFIXES", "_IMPORT_ERRORS", "_JIT_NAMES", "_LOG_METHODS", "_MUTATING_METHODS",
+    "_MUTATORS", "_OPENERS", "_PARAMETERS", "_SEED_KEYWORDS", "_SETUP_NAMES", "_SKIP_DIRS", "_STREAMS", "_TEXT_METHODS",
+]
+
+
+def _copies() -> tuple[list[str], list[str]]:
+    """Module-level functions with equal bodies in two modules under any name, and constant names whose sets of words overlap and differ."""
+    package = Path(py_ci_shared.__file__).parent
+    bodies, consts = defaultdict(set), defaultdict(dict)
+    for path in sorted(package.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8-sig"))
+        mod = path.relative_to(package).as_posix()
+        for n in tree.body:
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                body = n.body[1:] if ast.get_docstring(n) is not None else n.body
+                if sum(1 for s in body for _ in ast.walk(s)) >= 40:
+                    bodies[ast.dump(ast.Module(body=body, type_ignores=[])) + ast.dump(n.args)].add((mod, n.name))
+            elif isinstance(n, (ast.Assign, ast.AnnAssign)) and n.value is not None:
+                targets = n.targets if isinstance(n, ast.Assign) else [n.target]
+                value = n.value.args[0] if isinstance(n.value, ast.Call) and len(n.value.args) == 1 else n.value
+                if isinstance(value, (ast.Set, ast.Tuple, ast.List)) and value.elts and all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in value.elts):
+                    for t in targets:
+                        if isinstance(t, ast.Name) and t.id.isupper():
+                            consts[t.id][mod] = frozenset(e.value for e in value.elts)
+    equal = sorted(sorted({name for _, name in g})[0] for g in bodies.values() if len({m for m, _ in g}) > 1)
+    drifted = sorted(k for k, v in consts.items() if any(a != b and a & b for a in v.values() for b in v.values()))
+    return equal, drifted
+
+
+def test_no_new_equal_body_and_no_new_drifted_constant():
+    equal, drifted = _copies()
+    assert equal == EQUAL_BODIES
+    assert drifted == DRIFTED_CONSTANTS

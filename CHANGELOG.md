@@ -167,6 +167,7 @@ v1.23.27 was tagged but never published (its Release run failed on lint and type
 - New gate `scan_without_floor`: a test that walks a folder for offenders and would pass when the folder is gone, with the helper `assert_scanned_enough`.
 - Fix: a quoted `Disposition:` is no finding state, and a `**` glob in the settings fails on a folder that cannot be listed.
 - `host_gate_lock` is tested with a fault and an interrupt at every file operation of `held()`. Nothing to do.
+- This repository runs `drifted_duplicate_functions` on itself and freezes its equal function bodies and drifted constants. Nothing to do.
 
 ## 1.23.27
 

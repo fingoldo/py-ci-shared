@@ -375,7 +375,7 @@ def _spells(path: Path, words: "Iterable[str]") -> bool:
     return any(word in text for word in words)
 
 
-def _is_test_file(path: Path, tree: Optional[ast.Module] = None) -> bool:
+def _pytest_collects(path: Path, tree: Optional[ast.Module] = None) -> bool:
     """Whether pytest collects *path*: ``test_*.py``, and ``*_test.py`` when it holds a test. Programs carry the second name too (``bench/floor_test.py``)."""
     if path.name.startswith("test_") or not path.name.endswith("_test.py"):
         return path.name.startswith("test_")
@@ -405,7 +405,7 @@ def _helpers(repo_root: Path, effects: Sequence[str], parse: _Parser) -> Helpers
     files: "list[tuple[Path, str, bool]]" = []
     for path in _py_files(repo_root):
         tree = parse(path)
-        if tree is None or _is_test_file(path, tree):
+        if tree is None or _pytest_collects(path, tree):
             continue
         rel = relative_posix(path, repo_root)
         # an inspection is an attribute named assert_* or one of the records: a module whose text has neither has no helper (3,974 of mlframe's 3,983)
@@ -551,7 +551,7 @@ def _import_map(repo_root: Path, package_name: str, src_dir: str) -> _ImportMap:
     package_name, src_dir = _detect_layout(repo_root, package_name, src_dir)
     files = _py_files(repo_root)
     sources = [p for p in files if "tests" not in p.relative_to(repo_root).parts]
-    tests = [p for p in files if _is_test_file(p)]
+    tests = [p for p in files if _pytest_collects(p)]
     by_module = _modules_by_name(sources, repo_root, package_name, src_dir)
 
     records: dict[Path, list[_ImportRecord]] = {}
