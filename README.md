@@ -174,6 +174,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`baseline_ratchet`](src/py_ci_shared/baseline_ratchet.py) | library | 1.3.6 |  | Shared ratchet for structural checks with a pre-existing backlog |
 | [`baseline_trend`](src/py_ci_shared/baseline_trend.py) | cli | 1.3.6 | `main` | How each baselined rule's count has moved over time, read out of git history |
 | [`black_filtered_apply`](src/py_ci_shared/black_filtered_apply.py) | cli | 1.0.0 | `main` | Apply Black's reformatting to a file, EXCEPT for opcodes matching excluded classes |
+| [`blind_decorator`](src/py_ci_shared/blind_decorator.py) | gate | 1.23.28 | `assert_blind_decorator` | a public decorator that treats coroutines, generators and partials like plain functions |
 | [`bump_pin`](src/py_ci_shared/bump_pin.py) | cli | 1.23.17 | `main` | Dry-run-by-default rewrite of one consumer checkout's py-ci-shared pin lines (workflow uses, ref inputs, pre-commit rev, requirements URLs) to a single ref |
 | [`cache_key_sensitivity`](src/py_ci_shared/cache_key_sensitivity.py) | gate | 1.23.8 | `assert_key_sensitive` | Every input that changes a memoised result must change its cache key, and nothing else may |
 | [`caller_frame_mutation`](src/py_ci_shared/caller_frame_mutation.py) | gate | 1.23.8 | `assert_caller_frame_mutation` | Advisory (warns by default): a function that mutates a DataFrame parameter in place (X[col]=..., X.columns=..., inplace=True) without copying it |

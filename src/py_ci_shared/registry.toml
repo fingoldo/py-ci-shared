@@ -122,6 +122,13 @@ cli = true
 summary = "Apply Black's reformatting to a file, EXCEPT for opcodes matching excluded classes"
 
 [[gate]]
+name = "blind_decorator"
+kind = "gate"
+entries = ["assert_blind_decorator"]
+since = "1.23.28"
+summary = "a public decorator that treats coroutines, generators and partials like plain functions"
+
+[[gate]]
 name = "bump_pin"
 kind = "cli"
 since = "1.23.17"

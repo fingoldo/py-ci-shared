@@ -754,6 +754,7 @@ CANARIES: dict[str, Canary] = {
         Canary("unicode_line_split", lambda d: _gate("unicode_line_split").assert_unicode_line_split(d, use_git=False), tokens=("seed.py:5", "splitlines")),
         Canary("exact_container_type", lambda d: _gate("exact_container_type").assert_exact_container_type(d, use_git=False), tokens=("seed.py:2", "isinstance")),
         Canary("child_process_limits", lambda d: _gate("child_process_limits").assert_child_process_limits(d, use_git=False), tokens=("seed.py:5", "timeout")),
+        Canary("blind_decorator", lambda d: _gate("blind_decorator").assert_blind_decorator(d, use_git=False), tokens=("seed.py:6", "sync-only")),
     ]
 }
 

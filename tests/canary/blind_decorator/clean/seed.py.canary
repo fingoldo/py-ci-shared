@@ -1,0 +1,13 @@
+import functools
+import inspect
+
+
+def retry(func):
+    if inspect.iscoroutinefunction(func):
+        raise TypeError("plain functions only")
+
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        return func(*args, **kwargs)
+
+    return wrapper
