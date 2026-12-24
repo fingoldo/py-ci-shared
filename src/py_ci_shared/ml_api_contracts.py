@@ -107,9 +107,9 @@ def _rewrites(init: ast.FunctionDef) -> Iterator[tuple[int, str]]:
     """``(line, parameter)`` of every assignment to ``self.<parameter>`` of anything but the bare parameter, also of a parameter that got another value above."""
     params = {a.arg for a in (*init.args.args, *init.args.kwonlyargs)} - {"self"}
     rebound: "dict[str, int]" = {}
-    for node in nodes_of(init, ast.Name):
-        if isinstance(node.ctx, ast.Store) and node.id in params:
-            rebound[node.id] = min(node.lineno, rebound.get(node.id, node.lineno))
+    for name in nodes_of(init, ast.Name):
+        if isinstance(name.ctx, ast.Store) and name.id in params:
+            rebound[name.id] = min(name.lineno, rebound.get(name.id, name.lineno))
     for node in nodes_of(init, *ASSIGNMENTS):
         for t, value in assigned(node):
             if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self" and t.attr in params:

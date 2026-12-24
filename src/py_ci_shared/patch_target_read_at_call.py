@@ -24,7 +24,12 @@ The nearest correct code is ``service.py`` reading ``reexport.LIMIT`` at call ti
 
 Conservative by design: a name the module also rebinds, reads or exposes dynamically (``globals()``, ``vars()``) is live,
 so a doubt errs toward silence, never toward a false finding. A patch target that is not a first-party module, or a name
-the module does not bind at all, is not judged here.
+the module does not bind at all, is judged only by the rule below.
+
+Flagged too: a patch with the error switched off (``raising=False``, ``create=True``) of a name that the module does not have at all, which a module split
+leaves behind: the call creates the attribute, nothing reads it, and the test runs against the real thing. Silent when the module can have the name by a way this
+scan does not see (star import, ``globals()``, ``__getattr__``, ``setattr``, a submodule, a function that reads it as a global) or the test file spells the name
+elsewhere.
 
 A route that must stay as it is (a re-export kept for a third party that reads it) is accepted through the baseline,
 which can only shrink: ``assert_patch_target_read_at_call(test_paths, package_roots, baseline_path=...)``.
@@ -211,6 +216,44 @@ def _is_inert(name: str, owner: _Module, facts: _Facts, all_facts: Mapping[str, 
     return not any(dotted in other.function_qualified for other in all_facts.values())
 
 
+def _reads_as_global(tree: ast.Module, name: str) -> bool:
+    """Whether a function of the module reads *name* and does not bind it itself: a local ``import time`` hides the module's name."""
+    for func in shared_walk(tree):
+        if isinstance(func, _FUNCTIONS):
+            read = bound = False
+            for node in shared_walk(func):
+                if isinstance(node, ast.Name) and node.id == name:
+                    read = read or isinstance(node.ctx, ast.Load)
+                    bound = bound or not isinstance(node.ctx, ast.Load)
+                elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                    bound = bound or name in {a.asname or a.name.split(".", 1)[0] for a in node.names}
+            if read and not bound:
+                return True
+    return False
+
+
+def _is_missing(name: str, owner: _Module, facts: _Facts, modules: Mapping[str, _Module]) -> bool:
+    """True when the module has no *name* by any way this scan can see."""
+    if facts.star_import or facts.dynamic_namespace or name in facts.module_bindings or name in facts.global_names or name.startswith("__"):
+        return False
+    if f"{owner.name}.{name}" in modules or "__getattr__" in facts.module_bindings:
+        return False
+    called = {node.func.id for node in shared_walk(owner.tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
+    return not called & {"globals", "vars", "setattr"} and not _reads_as_global(owner.tree, name)
+
+
+def _is_silenced(call: ast.Call) -> bool:
+    """``raising=False`` or ``create=True``: a name that is not there is made instead of reported."""
+    wanted = {"raising": False, "create": True}
+    return any(kw.arg in wanted and isinstance(kw.value, ast.Constant) and kw.value.value is wanted[kw.arg] for kw in call.keywords)
+
+
+def _spelled_elsewhere(tree: ast.Module, name: str, call: ast.Call) -> bool:
+    """Whether the test file has *name* as a text outside the patch: it looks the name up itself."""
+    inside = set(map(id, shared_walk(call)))
+    return any(isinstance(node, ast.Constant) and node.value == name and id(node) not in inside for node in shared_walk(tree))
+
+
 def _is_monkeypatch(node: ast.AST) -> bool:
     return (isinstance(node, ast.Name) and node.id == "monkeypatch") or (isinstance(node, ast.Attribute) and node.attr == "monkeypatch")
 
@@ -283,9 +326,16 @@ def _findings_in(parsed: ParsedFile, modules: dict[str, _Module], facts: Mapping
             continue
         module_name, name = target
         owner = modules.get(module_name)
-        if owner is None or not _is_inert(name, owner, facts[module_name], facts):
+        if owner is None:
+            continue
+        missing = _is_silenced(node) and _is_missing(name, owner, facts[module_name], modules) and not _spelled_elsewhere(parsed.tree, name, node)
+        if not missing and not _is_inert(name, owner, facts[module_name], facts):
             continue
         if is_line_exempt(src_lines, node.lineno, MARKER_CHECK):  # a reasoned in-place exemption: the reader resolves the name through an accessor this static scan cannot follow
+            continue
+        if missing:
+            message = f"patch of {module_name}.{name} creates a name that nothing reads: {module_name} has no {name!r}; patch the module where the code now is, and drop raising=False/create=True"
+            out.append(Finding(parsed.rel, node.lineno, RULE, message))
             continue
         out.append(
             Finding(

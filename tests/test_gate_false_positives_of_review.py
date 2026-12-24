@@ -161,3 +161,22 @@ def test_a_root_inside_a_package_still_finds_the_modules_the_tests_import(tmp_pa
     }
     root = _tree(tmp_path, files)
     assert len(find_import_time_global_side_effects(root / "src/pkg/sub", imported_by=root / "tests", use_git=False)) == 1
+
+
+@pytest.mark.parametrize(
+    "module, patch, expected",
+    [
+        ("def now():\n    import time\n    return time.time()\n", "monkeypatch.setattr(facade, 'time', 1, raising=False)", 1),
+        ("x = 1\n", "mock.patch('pkg.facade.time', create=True)", 1),
+        ("x = 1\n", "monkeypatch.setattr(facade, 'time', 1)", 0),
+        ("def now():\n    return time.time()\n", "monkeypatch.setattr(facade, 'time', 1, raising=False)", 0),
+        ("def __getattr__(n):\n    return 1\n", "monkeypatch.setattr(facade, 'time', 1, raising=False)", 0),
+    ],
+)
+def test_a_silenced_patch_of_a_name_the_module_lacks_is_reported(tmp_path, module, patch, expected):
+    from py_ci_shared.patch_target_read_at_call import find_inert_patches
+
+    test = f"from unittest import mock\nfrom pkg import facade\n\ndef test_a(monkeypatch):\n    {patch}\n"
+    root = _tree(tmp_path, {"src/pkg/__init__.py": "", "src/pkg/facade.py": module, "tests/test_a.py": test})
+    found = find_inert_patches([root / "tests"], [root / "src"], use_git=False)
+    assert len(found) == expected, found
