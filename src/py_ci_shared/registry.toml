@@ -179,6 +179,13 @@ since = "1.4.0"
 summary = "Assert that no test reads or writes the on-disk state a real run of the program uses"
 
 [[gate]]
+name = "child_process_limits"
+kind = "gate"
+entries = ["assert_child_process_limits"]
+since = "1.23.28"
+summary = "a child process without a timeout, or one whose text output is decoded without a stated encoding"
+
+[[gate]]
 name = "ci_default_branch_never_cancelled"
 kind = "gate"
 entries = ["assert_ci_default_branch_never_cancelled"]
