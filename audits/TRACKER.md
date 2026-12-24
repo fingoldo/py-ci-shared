@@ -75,17 +75,17 @@ Finding ids of rounds 2026-11-10 (`NN-Rk`), 2026-11-11 (`NN-Sk`) and 2026-11-16 
 | 43-U5 | P3 | CHANGELOG 1.23.18 carries the same 'Heavy gates are sized and queued by live machine load' entry twice | RESOLVED in 79e0d26. The older of the two lines is deleted; everything it says stands in the other one. |
 | 44-U1 | P3 | optional_dep_test_import: the `# audit-exempt` suppression path is untested | RESOLVED in e7011d2. The scanner has a sample with the marker, and the test fails when the exemption is taken out. |
 | 44-U2 | P3 | thread_lifecycle: the context-manager owner rule is not tested on its own | RESOLVED in fb6f17f. The test uses a class whose `__exit__` joins the thread, not one that leaks it. The rule itself became stricter: `__exit__` alone is no proof. |
-| 44-U3 | P3 | thread_lifecycle: the min_files floor has no test that it raises | OPEN. waits for the commit whose subject starts `Tests: the file floor` |
+| 44-U3 | P3 | thread_lifecycle: the min_files floor has no test that it raises | RESOLVED in 45d56ea. One test asks the four gates of 44-U3, U6, U10 and U13 for their floor and for `use_git=False`. |
 | 44-U4 | P3 | route_literal_after_catchall: the same-router-object rule is untested | RESOLVED in 8fa7770. Pinned by a test of its own and by the comparison with the real router. |
 | 44-U5 | P3 | route_literal_after_catchall: a `{name:str}` parameter is not treated as a catch-all | RESOLVED in 8fa7770. `{name:str}` counts as a parameter, and a `:path` route after it is no finding, which the change of `_PARAM` alone would have made one. |
-| 44-U6 | P3 | route_literal_after_catchall: the min_files floor is untested | OPEN. waits for the commit whose subject starts `Tests: the file floor` |
+| 44-U6 | P3 | route_literal_after_catchall: the min_files floor is untested | RESOLVED in 45d56ea. See 44-U3. The `use_git=True` run that the report proposed proves nothing; the test puts an ignored file with a finding into a repository. |
 | 44-U7 | P3 | sql_where_mixed_and_or: the BETWEEN-AND and CASE exclusions are untested where they matter | RESOLVED in d3320a7. Both directions are pinned: no finding inside BETWEEN and CASE, a finding behind them. |
 | 44-U8 | P3 | sql_where_mixed_and_or: a line comment after the WHERE is not tested | RESOLVED in d3320a7. Comments, literals and quoted names are read in one pass, with a test for a `--` in each of them. |
 | 44-U9 | P3 | sql_where_mixed_and_or: quoted literals are not tested to be blanked | RESOLVED in d3320a7. Quoted literals and double-quoted names have a test each. |
-| 44-U10 | P3 | sql_where_mixed_and_or: the min_files floor and use_git are untested | OPEN. waits for the commit whose subject starts `Tests: the file floor` |
+| 44-U10 | P3 | sql_where_mixed_and_or: the min_files floor and use_git are untested | RESOLVED in 45d56ea. See 44-U3. |
 | 44-U11 | P3 | cuda_grid_caps: an SM count read by a string key is not recognised as device-derived | RESOLVED in b768515. It was a missing test, not a gap: an SM count read by a string key is known, and that is pinned now. |
 | 44-U12 | P3 | cuda_grid_caps: the 512 ceiling for module constants is untested | RESOLVED in b768515. The ceiling is tested with constants on both sides of it, each used as the number of blocks of a launch. |
-| 44-U13 | P3 | cuda_grid_caps: min_files floor and use_git are untested | OPEN. waits for the commit whose subject starts `Tests: the file floor` |
+| 44-U13 | P3 | cuda_grid_caps: min_files floor and use_git are untested | RESOLVED in 45d56ea. See 44-U3. |
 | 44-U14 | P3 | bump_pin: requirements*.txt discovery is not covered through `main` | RESOLVED in a38e37f. `main` runs over a requirements file in a test; the rewrite of the tool had covered every other form. |
 | 44-U15 | P3 | bump_pin: the non-UTF-8 skip is untested | RESOLVED in a38e37f. A file that is not UTF-8 stays as it is, byte for byte, and a test says so. |
 | 44-U16 | P3 | bump_pin: the usage-error return is untested | RESOLVED in a38e37f. The command line is read by argparse since "bump_pin: move every pin"; a missing argument exits 2, which a test pins. |

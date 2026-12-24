@@ -40,7 +40,7 @@ Commit audited: 9c77ed4 (v1.23.27), worktree read as is. Scope: tests/ (548 file
 - **Impact:** a consumer that passes `min_files=20` to catch a mis-pointed `root` (a silent zero-file scan) gets a green gate. The floor is the guard against a gate that checks nothing.
 - **Proposed fix:** add a test that `find_thread_lifecycle(tmp, use_git=False, min_files=20)` on a two-file tree raises `EmptyScanError`. Behaviour change: none.
 - **Verdict (skeptic):** PARTLY, P3. The floor is tested at its default of 1 (tests/test_thread_lifecycle.py:149-150 and 191-193, and the canary case thread_lifecycle-empty). What no test covers is a caller's value above 1. The line is 138, not 150-151. Fix note: The proposed test works. One test parametrized over the four gates (a one-file tree: min_files=1 returns [], min_files=2 raises EmptyScanError) covers the floor part of U3, U6, U10 and U13. I ran it: it passes on the shipped code and fails on all four mutants. No risk.
-- **Disposition:** OPEN. waits for the commit whose subject starts `Tests: the file floor`
+- **Disposition:** RESOLVED in 45d56ea. One test asks the four gates of 44-U3, U6, U10 and U13 for their floor and for `use_git=False`.
 
 ## Second pass (44-U2 scope): mutants on the gates added since 48e49b1
 - Harness: a pytest plugin in the scratch folder re-executes the patched source into the imported module in memory (one exact-match replacement, asserted to occur once), then one pytest run of the module's own test file, one process at a time. No repo file was edited.
@@ -65,7 +65,7 @@ Commit audited: 9c77ed4 (v1.23.27), worktree read as is. Scope: tests/ (548 file
 - **Impact:** the same as 44-U3: a consumer's `min_files=20` against a wrong root (zero files scanned) reports green.
 - **Proposed fix:** add a test that a two-file tree with `min_files=20` raises `EmptyScanError`, and one that runs `use_git=True` inside a git repository with an ignored route file to pin the git path. Behaviour change: none.
 - **Verdict (skeptic):** PARTLY, P3. The floor is tested at its default (tests/test_route_literal_after_catchall.py:116-118 and the canary `-empty` case). Untested are a caller's floor above 1 and the difference between the `use_git` values. Fix note: The proposed `use_git=True` test proves nothing: inside a repository with an ignored route file, the shipped gate and the mutant both return []. Use `use_git=False` in that repository (shipped reports the ignored file, mutant returns []), or `use_git=True` on a plain folder (shipped raises CorpusError, mutant reports). I ran both on all four gates. For the floor, see U3.
-- **Disposition:** OPEN. waits for the commit whose subject starts `Tests: the file floor`
+- **Disposition:** RESOLVED in 45d56ea. See 44-U3. The `use_git=True` run that the report proposed proves nothing; the test puts an ignored file with a finding into a repository.
 
 ## Second pass: route_literal_after_catchall mutant table (continued)
 - 12 mutants: killed 7 (marker always false, marker without reason accepted, earlier-parameter shadow position dropped, exemption always true, `check_scan` dropped, same-method check removed, empty-guard removed). Survived: owner check (44-U4), min_files (44-U6), use_git (44-U6). Equivalent, not raised: removing `has_path_converter` (a `{x:path}` segment is never `_is_param`, so it can only match an identical literal text), and the rejection of a later parameter segment in the `elif` (an earlier literal can never equal a later `{param}` string, so the first check returns False either way).
@@ -96,7 +96,7 @@ Commit audited: 9c77ed4 (v1.23.27), worktree read as is. Scope: tests/ (548 file
 - **Impact:** as in 44-U3: a consumer's floor against a wrong root reports green.
 - **Proposed fix:** the same two tests as 44-U3 (a two-file tree with `min_files=20` raises `EmptyScanError`; one `use_git=True` run inside a git repository). Behaviour change: none.
 - **Verdict (skeptic):** PARTLY, P3. The floor is tested at its default (tests/test_sql_where_mixed_and_or.py:164-166 and the canary `-empty` case). Untested are a caller's floor above 1 and the difference between the `use_git` values. The lines are 196-197, not 186-191. Fix note: The floor test works. The proposed `use_git=True` run inside a repository does not tell the two versions apart (both return []). Use `use_git=False` in a repository with an ignored bad file, as in U6.
-- **Disposition:** OPEN. waits for the commit whose subject starts `Tests: the file floor`
+- **Disposition:** RESOLVED in 45d56ea. See 44-U3.
 
 ## Second pass: sql_where_mixed_and_or mutant table
 - 14 mutants, each run once on the module's own test file (baseline 16 passed). Killed 8: marker always false, marker without reason accepted, `$$` blanking removed, statement split removed, clause stop words ignored, exemption always true, docstring skip removed, unparsable check dropped. Survived 6: BETWEEN (44-U7), CASE (44-U7), line comments (44-U8), quoted literals (44-U9), min_files and use_git (44-U10).
@@ -120,7 +120,7 @@ Commit audited: 9c77ed4 (v1.23.27), worktree read as is. Scope: tests/ (548 file
 - **Impact:** as in 44-U3: a consumer's `min_files` floor against a wrong root reports green.
 - **Proposed fix:** the same tests as 44-U3. Behaviour change: none.
 - **Verdict (skeptic):** PARTLY, P3. The floor is tested at 1 on an empty folder (tests/test_cuda_grid_caps.py:92-94) and by the canary. Untested are a caller's floor above 1 and the difference between the `use_git` values. The line is 218, not 212. Fix note: The proposed fix points to 44-U3, which has no `use_git` part, so that half would stay open. Add the `use_git=False` test from U6; the parametrized floor test from U3 covers the rest.
-- **Disposition:** OPEN. waits for the commit whose subject starts `Tests: the file floor`
+- **Disposition:** RESOLVED in 45d56ea. See 44-U3.
 
 ## Second pass: cuda_grid_caps mutant table
 - 11 mutants, baseline 10 passed. Killed 6: marker always false, empty reason accepted, SM-aware exemption removed, cap above 512 for inline literals, exemption always true, unparsable check dropped. Survived 4 with a finding: string-key SM name (44-U11), constant ceiling (44-U12), min_files floor and use_git (44-U13). Survived 1 unresolved: the owner-span marker (`_span(owner)` removed). For it I could not build an input that tells the two apart: in the one-hop and two-hop shapes I tried, the owner span coincides with the call or the cap line, so it is not raised.
