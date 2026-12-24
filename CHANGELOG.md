@@ -4,6 +4,7 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.28)
 
+- `ci_workflow_gate.assert_ci_jobs_agree`: compares the workflow jobs with each other.
 - New gate `handler_misses_documented_error`: a try with named handlers that lacks the documented exception of a call inside.
 - New gate `unescaped_url_part`: a value spliced into a URL, a connection string or a glob pattern without escaping.
 - New gate `cwd_program_lookup`: shutil.which, which on Windows looks in the current folder first.

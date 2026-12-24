@@ -238,7 +238,7 @@ summary = "Every subdirectory under a consumer repo's ``tests/`` must be reachab
 [[gate]]
 name = "ci_workflow_gate"
 kind = "gate"
-entries = ["assert_continue_on_error_is_reviewed"]
+entries = ["assert_continue_on_error_is_reviewed", "assert_ci_jobs_agree"]
 since = "1.3.0"
 summary = "Every ``continue-on-error: true`` in a CI workflow file is either genuinely advisory (explicitly allowlisted) or a gate-defeating accident"
 

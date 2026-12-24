@@ -14,6 +14,7 @@ explicit, by-name allowlist should capture and force a human decision on,
 the same pattern used throughout this package's other checks (e.g.
 ``_KNOWN_INDIRECT_READERS``-style whitelists in consuming repos).
 
+The job comparison (:func:`assert_ci_jobs_agree`) reads the workflows as YAML, since it compares jobs; the rest is
 Deliberately line-based/regex, not a YAML parser: matches this package's
 established convention (``sql_lint.py``, ``code_audit``'s scanners are all
 regex/text-based), and pulling in PyYAML for this one check isn't worth a
@@ -37,13 +38,14 @@ assert function, matching this package's other modules.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional, Union
 
 from .ci_workflow_paths import strip_yaml_comment
 from ._core import read_source
 
-__all__ = ["assert_continue_on_error_is_reviewed", "find_continue_on_error_steps"]
+__all__ = ["assert_ci_jobs_agree", "assert_continue_on_error_is_reviewed", "find_ci_job_disagreements", "find_continue_on_error_steps"]
 
 # Matches both step-level (`  - name: "..."`) and job-level (`  name: ...`)
 # YAML name fields, with or without quotes. Kept for callers; the scan reads names by indentation.
@@ -221,3 +223,83 @@ def assert_continue_on_error_is_reviewed(workflow_path: Path, reviewed_advisory_
             f"never block the gate, then add it to `reviewed_advisory_steps` by name (or remove "
             f"`continue-on-error` if it was accidental):\n  " + "\n  ".join(unreviewed)
         )
+
+
+# A whole-suite run: pytest with options only, no path that narrows it.
+_WHOLE_SUITE = re.compile(r"(?<![\w.-])(?:python3?\s+-m\s+)?pytest(?![\w-])(?P<args>[^\n;&|]*)")
+_MASKED = re.compile(r"\b(?:install|download)\b[^\n|]*\|\|\s*(?:true|:)\s*$")
+_SHALLOW_FETCH = re.compile(r"\bgit\s+fetch\b[^\n]*--depth")
+_PREPARATION = re.compile(r"^\s*(?P<what>(?:python3?\s+-m\s+\S+\s+download|python3?\s+-m\s+nltk\.downloader)\s+\S+)", re.MULTILINE)
+_ENV_WRITE = re.compile(r"\b([A-Z][A-Z0-9_]+)=[^\n]*GITHUB_ENV")
+
+
+def _run_text(job: "dict[str, Any]") -> str:
+    steps = job.get("steps") or []
+    return re.sub(r"\\\r?\n", " ", "\n".join(str(s.get("run", "")) for s in steps if isinstance(s, dict)))
+
+
+def _runs_whole_suite(run: str) -> bool:
+    return any(
+        not any("/" in t or t.endswith(".py") for t in m.group("args").split() if not t.startswith("-"))
+        for m in _WHOLE_SUITE.finditer(run)
+        if "install" not in run[: m.start()].rsplit("\n", 1)[-1]
+    )
+
+
+def _full_history(job: "dict[str, Any]") -> bool:
+    return any(isinstance(s, dict) and str((s.get("with") or {}).get("fetch-depth")) == "0" for s in job.get("steps") or [])
+
+
+def _collects_results(job: "dict[str, Any]") -> bool:
+    return bool(job.get("needs")) and "always()" in str(job.get("if", "")) and "needs." in str(job)
+
+
+def _needs_findings(name: str, jobs: "dict[str, Any]", advisory: "set[str]") -> "list[str]":
+    """A job that turns the other results into the required check has to see all of them, and skipped is not success."""
+    job = jobs[name]
+    needs = job["needs"]
+    seen = {needs} if isinstance(needs, str) else set(needs)
+    out = [
+        f"{name}: `needs` lacks the job `{other}`, so its failure does not fail the required check" for other in sorted(set(jobs) - seen - advisory - {name})
+    ]
+    body = str(job)
+    if "failure" in body and "skipped" not in body and "success" not in body:
+        out.append(f"{name}: counts only failures, so a needed job that was skipped leaves the required check green")
+    return out
+
+
+def find_ci_job_disagreements(root: Union[str, Path], *, advisory_jobs: Iterable[str] = ()) -> list[str]:
+    """What the jobs of ``root/.github/workflows`` disagree on: a preparation step or variable that one whole-suite job has and another lacks, an
+    install or download whose failure is masked, a shallow fetch after a full checkout, and a required check that does not see every job."""
+    import yaml
+
+    advisory = set(advisory_jobs)
+    out: list[str] = []
+    suites: list[tuple[str, set[str]]] = []
+    for path in sorted((Path(root) / ".github" / "workflows").glob("*.y*ml")):
+        data = yaml.safe_load(read_source(path))
+        jobs = {n: j for n, j in ((data or {}).get("jobs") or {}).items() if isinstance(j, dict)}
+        for name, job in jobs.items():
+            run, where = _run_text(job), f"{path.name}::{name}"
+            out += [f"{where}: a failed install or download is masked: `{line.strip()}`" for line in run.splitlines() if _MASKED.search(line)]
+            if _full_history(job) and _SHALLOW_FETCH.search(run):
+                out.append(f"{where}: `git fetch --depth` turns the full checkout into a shallow one")
+            if _runs_whole_suite(run):
+                prepared = {" ".join(m.group("what").split()) for m in _PREPARATION.finditer(run)} | {f"${v}" for v in _ENV_WRITE.findall(run)}
+                suites.append((where, prepared))
+            if _collects_results(job):
+                out += [f"{path.name}::{message}" for message in _needs_findings(name, jobs, advisory)]
+    everything = set().union(*(prepared for _, prepared in suites)) if suites else set()
+    out += [
+        f"{where}: runs the whole suite without `{step}`, which another whole-suite job prepares"
+        for where, prepared in suites
+        for step in sorted(everything - prepared)
+    ]
+    return out
+
+
+def assert_ci_jobs_agree(root: Union[str, Path], *, advisory_jobs: Iterable[str] = ()) -> None:
+    """Fail on every disagreement :func:`find_ci_job_disagreements` reports."""
+    found = find_ci_job_disagreements(root, advisory_jobs=advisory_jobs)
+    if found:
+        raise AssertionError(f"{len(found)} CI job disagreement(s):\n  " + "\n  ".join(found))
