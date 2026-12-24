@@ -424,6 +424,19 @@ CANARIES: dict[str, Canary] = {
             parses=False,
         ),
         Canary("script_portability", _script_portability_canary, tokens=("no eol=lf", "mode 100644"), parses=False),
+        Canary("cors_exposed_headers", lambda d: _gate("cors_exposed_headers").assert_cors_headers_are_exposed(d, use_git=False), token="x-seed"),
+        Canary("zero_is_not_unknown", lambda d: _gate("zero_is_not_unknown").assert_zero_is_not_unknown(d, use_git=False), tokens=("printed-default",)),
+        Canary(
+            "predicate_reads_every_collection",
+            lambda d: _gate("predicate_reads_every_collection").assert_predicates_read_every_collection(d, use_git=False),
+            token="leaves out seed",
+        ),
+        Canary(
+            "banned_names_exist",
+            lambda d: _gate("banned_names_exist").assert_guard_greps_tell_an_error(d, use_git=False),
+            tokens=("thrown away",),
+            parses=False,
+        ),
         Canary("committed_line_endings", _committed_line_endings_canary, token="seed.txt", parses=False),  # bytes, not syntax
         Canary(
             "sibling_floor_skew", lambda d: _gate("sibling_floor_skew").assert_sibling_floor_skew(d, network=False), token="pyutilz@v1.0.0", empty=False
@@ -841,6 +854,8 @@ EXEMPT: dict[str, str] = {
     "payload_reader_parity": "runs a function of the caller, no source corpus; covered by test_payload_reader_parity.py",
     "record_importer_invariants": "runs a function of the caller, no source corpus; covered by test_record_importer_invariants.py",
     "rendered_text": "runs a function of the caller, no source corpus; covered by test_rendered_text.py",
+    "hook_script_runs": "runs the scripts of a repository with stand-ins, no source corpus; covered by test_hook_script_runs.py",
+    "flutter_gates_adopted": "compares a repository with the registry, no source corpus; covered by test_flutter_gates_adopted.py",
     "arb_checks": "reads Flutter .arb JSON catalogues keyed by locale; its subject is catalogue parity, covered by test_arb_checks.py",
     "audit_round_format": "Markdown tracker/round bookkeeping, not a code scanner",
     "baseline_hygiene": "audits a baseline file's own notes; subject is a JSON document, not a corpus",

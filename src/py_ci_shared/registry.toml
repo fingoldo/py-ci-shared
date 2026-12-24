@@ -57,6 +57,8 @@ kind = "gate"
 entries = ["assert_arb_catalogues_are_sound"]
 since = "1.3.6"
 summary = "Shared checks over Flutter ``.arb`` localization catalogues"
+applies_to = ["python", "flutter"]
+subject = ["*.arb"]
 
 [[gate]]
 name = "atomic_write_staging"
@@ -85,6 +87,8 @@ kind = "gate"
 entries = ["assert_tracker_statuses_countable", "assert_rounds_countable", "assert_rounds_filed", "assert_no_whole_file_absence_claims"]
 since = "1.9.0"
 summary = "An audit tracker and its round files stay countable by machine"
+applies_to = ["python", "flutter"]
+subject = ["audits/*.md"]
 
 [[gate]]
 name = "audit_wave_filenames"
@@ -99,6 +103,15 @@ kind = "cli"
 since = "1.0.0"
 cli = true
 summary = "Warn-only security-lint check for the pre-commit hook"
+
+[[gate]]
+name = "banned_names_exist"
+kind = "gate"
+entries = ["assert_guard_greps_tell_an_error", "assert_banned_names_exist"]
+since = "1.23.28"
+summary = "A guard against forbidden names forbids names that exist, and its ``grep`` tells \"not found\" from \"could not look\""
+applies_to = ["python", "flutter"]
+subject = ["*.sh", ".githooks/*"]
 
 [[gate]]
 name = "baseline_hygiene"
@@ -169,6 +182,8 @@ kind = "gate"
 entries = ["assert_check_scripts_do_not_write"]
 since = "1.23.28"
 summary = "A script called check... writes no tracked file, unless an option such as --record asks for it"
+applies_to = ["python", "flutter"]
+subject = ["check-*", "check_*"]
 
 [[gate]]
 name = "check_then_act_outside_lock"
@@ -227,6 +242,8 @@ kind = "gate"
 entries = ["assert_installed_matches_ci_pin"]
 since = "1.22.0"
 summary = "The py-ci-shared version a consumer's workflows pin (the trailing # vX.Y.Z) differs from the installed one the local hooks run"
+applies_to = ["python", "flutter"]
+subject = [".github/workflows/*"]
 
 [[gate]]
 name = "ci_test_dir_reachability"
@@ -292,6 +309,8 @@ kind = "gate"
 entries = ["assert_command_parity"]
 since = "1.23.28"
 summary = "One command written in several places has the same parts in all of them: Dockerfile, scripts, package.json and documents"
+applies_to = ["python", "flutter"]
+subject = ["*.md"]
 
 [[gate]]
 name = "comment_repo_paths"
@@ -299,6 +318,7 @@ kind = "gate"
 entries = ["assert_comment_repo_paths"]
 since = "1.22.12"
 summary = "A comment naming a tool/, scripts/ or .githooks/ path names a file that exists"
+applies_to = ["python", "flutter"]
 
 [[gate]]
 name = "commit_metadata"
@@ -393,6 +413,8 @@ kind = "gate"
 entries = ["assert_container_builds_are_pinned"]
 since = "1.23.28"
 summary = "A Dockerfile names what it takes from outside by its content: digests, checksums, commits and lock files"
+applies_to = ["python", "flutter"]
+subject = ["Dockerfile*"]
 
 [[gate]]
 name = "content_hash_version_bump_gate"
@@ -415,6 +437,13 @@ since = "1.18.0"
 cli = true
 budget_s = 3600
 summary = "Per-gate finding counts over real consumer repos, and the nightly jumps, drops to zero and new errors between them"
+
+[[gate]]
+name = "cors_exposed_headers"
+kind = "gate"
+entries = ["assert_cors_headers_are_exposed"]
+since = "1.23.28"
+summary = "A header that a service sets for its browser client is named in ``expose_headers`` of ``CORSMiddleware``"
 
 [[gate]]
 name = "coverage_config_parity"
@@ -636,6 +665,7 @@ kind = "gate"
 entries = ["assert_dart_doc_examples_compile"]
 since = "1.23.28"
 summary = "The Dart examples in documents and doc comments still fit the code they show"
+applies_to = ["python", "flutter"]
 
 [[gate]]
 name = "dart_library_reachability"
@@ -643,12 +673,14 @@ kind = "gate"
 entries = ["assert_library_files_are_reached"]
 since = "1.23.28"
 summary = "Every file under lib/ is reached from main.dart, or from a public library of a package, through import, export and part"
+applies_to = ["python", "flutter"]
 
 [[gate]]
 name = "dart_scanners"
 kind = "library"
 since = "1.3.6"
 summary = "Shared structural scanners over Dart/Flutter source"
+applies_to = ["python", "flutter"]
 
 [[gate]]
 name = "dart_statement_deletion"
@@ -663,6 +695,7 @@ kind = "gate"
 entries = ["assert_dart_members_are_tested"]
 since = "1.23.28"
 summary = "No public function, method or getter of a Dart package that no test ever runs, by the coverage of flutter test --coverage"
+applies_to = ["python", "flutter"]
 
 [[gate]]
 name = "dataclass_case_completeness"
@@ -738,6 +771,8 @@ kind = "gate"
 entries = ["assert_disposition_tests_exist"]
 since = "1.17.0"
 summary = "A test an audit disposition names must exist"
+applies_to = ["python", "flutter"]
+subject = ["audits/*.md"]
 
 [[gate]]
 name = "doc_identifier_parity"
@@ -888,11 +923,19 @@ since = "1.23.17"
 summary = "A test module must not call .fit, .fit_transform or .fit_predict at import time (module level, class body, decorators, defaults)"
 
 [[gate]]
+name = "flutter_gates_adopted"
+kind = "gate"
+entries = ["assert_flutter_gates_are_run_or_declined"]
+since = "1.23.28"
+summary = "A Flutter repository runs every gate of this package that fits it, or says why not"
+
+[[gate]]
 name = "flutter_project_files"
 kind = "gate"
 entries = ["assert_flutter_project_files"]
 since = "1.23.28"
 summary = "No unused development dependency, and no colour, orientation or description left over from the template of flutter create"
+applies_to = ["python", "flutter"]
 
 [[gate]]
 name = "format_warn"
@@ -955,6 +998,8 @@ kind = "gate"
 entries = ["assert_no_new_unscrubbed_git_spawns"]
 since = "1.22.8"
 summary = "A test that runs ``git`` in a child process must not inherit the caller's ``GIT_*`` variables (opt-in ratchet over test files)"
+applies_to = ["python", "flutter"]
+subject = ["*.py"]
 
 [[gate]]
 name = "git_dependency_pins"
@@ -997,6 +1042,8 @@ kind = "gate"
 entries = ["assert_every_guard_named_by_a_test"]
 since = "1.22.8"
 summary = "A tool/check* guard that no test file names is never run against bad input (opt-in ratchet)"
+applies_to = ["python", "flutter"]
+subject = ["check-*", "check_*"]
 
 [[gate]]
 name = "hardcoded_seed_in_library"
@@ -1041,11 +1088,20 @@ since = "1.3.6"
 summary = "A git hook fails loudly, stages nothing of its own, and runs what CI runs"
 
 [[gate]]
+name = "hook_script_runs"
+kind = "gate"
+entries = ["assert_release_covers_push"]
+since = "1.23.28"
+summary = "What a push checks, the release checks too, and nothing twice: read from what the scripts start, not from their text"
+
+[[gate]]
 name = "hooks_check_what_is_pushed"
 kind = "gate"
 entries = ["assert_hooks_check_what_is_pushed"]
 since = "1.23.28"
 summary = "A git hook checks the commit that leaves the machine, all of it, and a release cannot be waved through"
+applies_to = ["python", "flutter"]
+subject = [".githooks/*"]
 
 [[gate]]
 name = "id_keyed_cache_validates_identity"
@@ -1301,6 +1357,8 @@ kind = "gate"
 entries = ["assert_nginx_location_headers"]
 since = "1.22.12"
 summary = "An nginx block with its own add_header repeats every header its enclosing blocks set"
+applies_to = ["python", "flutter"]
+subject = ["*nginx*.conf*"]
 
 [[gate]]
 name = "nginx_served_files"
@@ -1308,6 +1366,8 @@ kind = "gate"
 entries = ["assert_nginx_served_files"]
 since = "1.23.28"
 summary = "An nginx location serves what its cache and log lines promise: no stale page, no year of cache without a hash, no silent address"
+applies_to = ["python", "flutter"]
+subject = ["*nginx*.conf*"]
 
 [[gate]]
 name = "njit_fastmath_nan"
@@ -1468,6 +1528,8 @@ kind = "gate"
 entries = ["assert_no_phantom_code_references", "assert_no_count_claim_mismatches", "assert_no_stale_absolute_line_citations"]
 since = "1.3.6"
 summary = "A comment that names a test file, a class or a function must name one that exists"
+applies_to = ["python", "flutter"]
+subject = ["*.md"]
 
 [[gate]]
 name = "phantom_markdown_links"
@@ -1510,6 +1572,13 @@ kind = "gate"
 entries = ["assert_possibly_unbound_local"]
 since = "1.23.10"
 summary = "A local bound only on some paths (one if/try/match arm) and read after the construct raises UnboundLocalError on the other path"
+
+[[gate]]
+name = "predicate_reads_every_collection"
+kind = "gate"
+entries = ["assert_predicates_read_every_collection"]
+since = "1.23.28"
+summary = "An expression that asks whether an object is empty names every collection field of its class"
 
 [[gate]]
 name = "predictable_tmp_path"
@@ -1683,6 +1752,8 @@ kind = "gate"
 entries = ["assert_required_variables_are_called_required"]
 since = "1.23.28"
 summary = "No example, platform file or README calls a variable optional without which the start script of the container stops"
+applies_to = ["python", "flutter"]
+subject = ["*.sh"]
 
 [[gate]]
 name = "resource_leak_checks"
@@ -1730,6 +1801,8 @@ kind = "gate"
 entries = ["assert_russian_agrees"]
 since = "1.23.28"
 summary = "A Russian sentence agrees with itself: «один из ...» has the gender of its noun, and no words stand twice in a row"
+applies_to = ["python", "flutter"]
+subject = ["*_ru.arb"]
 
 [[gate]]
 name = "safe_precommit"
@@ -1766,6 +1839,8 @@ kind = "gate"
 entries = ["assert_script_portability"]
 since = "1.23.28"
 summary = "A tracked script has eol=lf in .gitattributes, and a shell script the mode 100755 in the index"
+applies_to = ["python", "flutter"]
+subject = ["*.sh", ".githooks/*"]
 
 [[gate]]
 name = "secret_assertion_operands"
@@ -1821,6 +1896,8 @@ kind = "gate"
 entries = ["assert_no_new_skip_as_pass"]
 since = "1.22.8"
 summary = "A tool/scripts/.githooks script that prints SKIPPED and exits 0 reports a pass (opt-in ratchet)"
+applies_to = ["python", "flutter"]
+subject = ["*.sh", ".githooks/*"]
 
 [[gate]]
 name = "source_text_ban"
@@ -1997,6 +2074,7 @@ kind = "gate"
 entries = ["assert_partitions_reachable"]
 since = "1.3.6"
 summary = "Every declared test partition is actually selected by some runner"
+applies_to = ["python", "flutter"]
 
 [[gate]]
 name = "thread_lifecycle"
@@ -2065,6 +2143,8 @@ kind = "gate"
 entries = ["assert_translations_agree"]
 since = "1.23.28"
 summary = "A translation says the same as its original: a comparison points the same way, and a term of the project keeps its word"
+applies_to = ["python", "flutter"]
+subject = ["*.arb"]
 
 [[gate]]
 name = "truncating_discretisation"
@@ -2240,4 +2320,11 @@ kind = "gate"
 entries = ["assert_wrapper_protocol_parity"]
 since = "1.21.0"
 summary = "A wrapper that copies some of a protocol's attributes from its inner callable must copy all of them"
+
+[[gate]]
+name = "zero_is_not_unknown"
+kind = "gate"
+entries = ["assert_zero_is_not_unknown"]
+since = "1.23.28"
+summary = "A number that is missing is not printed as 0, and no 0 means \"unknown\""
 

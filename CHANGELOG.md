@@ -4,6 +4,13 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.28)
 
+- New gate `cors_exposed_headers` (additive, `find_unexposed_headers` / `assert_cors_headers_are_exposed`): a header the service sets and `CORSMiddleware` does not name in `expose_headers`, so a page on another origin reads it as missing.
+- New gate `zero_is_not_unknown` (additive, `find_zeros_for_unknown` / `assert_zero_is_not_unknown`): `x.get("price", 0)` that is printed as it is, and a comment that says "0.0 means unpriced".
+- New gate `predicate_reads_every_collection` (additive, `find_predicates_missing_a_collection` / `assert_predicates_read_every_collection`): a test whether an object is empty that leaves out a collection field of its class.
+- New gate `banned_names_exist` (additive, `find_blind_greps` / `assert_guard_greps_tell_an_error` / `assert_banned_names_exist`): a guard whose `grep` passes when it could not read its target, and a forbidden name that exists nowhere.
+- New gate `hook_script_runs` (additive, `recorded_commands` / `assert_release_covers_push`): runs the pre-push hook and the release script with stand-ins for the tools and compares the commands they start.
+- New gate `flutter_gates_adopted` (additive, `assert_flutter_gates_are_run_or_declined`): the gates that fit a Flutter repository and that it neither runs nor declines. `registry.toml` says `applies_to` and `subject` for them.
+- `baseline_hygiene`: with a mapping `{key: what the scan says}` as `current_violations`, a note that only repeats the sentence of the scan is refused, also when the line number in it has moved.
 - New module `answer_invariants` (additive): six assertions over the functions of a service that answers people. The language changes words only (`assert_same_answer_in_every_language`), all names of one thing get one answer (`assert_names_agree`), a category in a deciding table is read by the code (`assert_every_category_decides`), two states never read alike (`assert_states_are_told_apart`), requests with one cache key get one answer (`assert_equal_key_equal_answer`), and no typed text comes into a log line, a warning or an exception (`assert_input_never_logged`).
 - New gate `payload_reader_parity` (additive, `payload_parity` / `assert_payload_is_read`): renders a document once for each value of its payload with that value changed, and names the values that change nothing and the keys the renderer asked for in vain.
 - New gate `record_importer_invariants` (additive, `importer_problems` / `assert_importer_accounts_for_everything`): an importer never crashes on a damaged entry, never drops a fact without a note, and takes over nothing about another person.

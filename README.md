@@ -171,6 +171,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`audit_round_format`](src/py_ci_shared/audit_round_format.py) | gate | 1.9.0 | `assert_tracker_statuses_countable` (+3) | An audit tracker and its round files stay countable by machine |
 | [`audit_wave_filenames`](src/py_ci_shared/audit_wave_filenames.py) | gate | 1.7.0 | `assert_no_new_audit_wave_filenames` | A test file is named after what it covers, not after the audit wave that produced it |
 | [`bandit_warn`](src/py_ci_shared/bandit_warn.py) | cli | 1.0.0 | `main` | Warn-only security-lint check for the pre-commit hook |
+| [`banned_names_exist`](src/py_ci_shared/banned_names_exist.py) | gate | 1.23.28 | `assert_guard_greps_tell_an_error`, `assert_banned_names_exist` | A guard against forbidden names forbids names that exist, and its ``grep`` tells "not found" from "could not look" |
 | [`baseline_hygiene`](src/py_ci_shared/baseline_hygiene.py) | gate | 1.3.6 | `assert_baseline_is_honest` | A baseline of accepted violations stays a decision, not a landfill |
 | [`baseline_ratchet`](src/py_ci_shared/baseline_ratchet.py) | library | 1.3.6 |  | Shared ratchet for structural checks with a pre-existing backlog |
 | [`baseline_trend`](src/py_ci_shared/baseline_trend.py) | cli | 1.3.6 | `main` | How each baselined rule's count has moved over time, read out of git history |
@@ -215,6 +216,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`content_hash_version_bump_gate`](src/py_ci_shared/content_hash_version_bump_gate.py) | gate | 1.3.1 | `assert_version_bumped_with_content` | Shared harness for the "N files feed a version/cache-key constant that must be bumped by hand whenever those files change" meta-test pattern |
 | [`contract_ledger`](src/py_ci_shared/contract_ledger.py) | gate | 1.23.2 | `assert_fixture_fresh` (+2) | Committed ledgers of what an API may emit (literals, status codes, promise strings, value shapes), a stale-fixture check, full-document equality that names added and removed paths, and a before/after writer probe |
 | [`corpus_drift`](src/py_ci_shared/corpus_drift.py) | cli | 1.18.0 | `main` | Per-gate finding counts over real consumer repos, and the nightly jumps, drops to zero and new errors between them |
+| [`cors_exposed_headers`](src/py_ci_shared/cors_exposed_headers.py) | gate | 1.23.28 | `assert_cors_headers_are_exposed` | A header that a service sets for its browser client is named in ``expose_headers`` of ``CORSMiddleware`` |
 | [`coverage_config_parity`](src/py_ci_shared/coverage_config_parity.py) | gate | 1.17.0 | `assert_coverage_config_parity` | Coverage config that a CI run inherits without meaning to: a whole-suite ``fail_under`` on a narrow run, and njit bodies no run can see |
 | [`cross_package_private_names`](src/py_ci_shared/cross_package_private_names.py) | gate | 1.21.1 | `assert_cross_package_private_names` | A package does not import or reach underscore-private names of another package's modules (by bare module name, from-import or alias) |
 | [`cuda_atomic_determinism`](src/py_ci_shared/cuda_atomic_determinism.py) | gate | 1.23.17 | `assert_cuda_atomic_determinism` | Every CUDA kernel with a floating-point atomicAdd carries a written determinism note, because a float atomic sum is order-dependent while integer counts are exact |
@@ -283,6 +285,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`fail_message_quality`](src/py_ci_shared/fail_message_quality.py) | gate | 1.12.0 | `assert_fail_messages_actionable` | Every ``pytest.fail`` message in a meta-test directory tells the reviewer what to do |
 | [`fail_open_handlers`](src/py_ci_shared/fail_open_handlers.py) | gate | 1.17.0 | `assert_no_new_fail_open_handlers` | Fail-open exception handlers in gate code |
 | [`fit_at_test_module_import`](src/py_ci_shared/fit_at_test_module_import.py) | gate | 1.23.17 | `assert_no_fit_at_test_module_import` | A test module must not call .fit, .fit_transform or .fit_predict at import time (module level, class body, decorators, defaults) |
+| [`flutter_gates_adopted`](src/py_ci_shared/flutter_gates_adopted.py) | gate | 1.23.28 | `assert_flutter_gates_are_run_or_declined` | A Flutter repository runs every gate of this package that fits it, or says why not |
 | [`flutter_project_files`](src/py_ci_shared/flutter_project_files.py) | gate | 1.23.28 | `assert_flutter_project_files` | No unused development dependency, and no colour, orientation or description left over from the template of flutter create |
 | [`format_warn`](src/py_ci_shared/format_warn.py) | cli | 1.0.0 | `main` | Warn-only formatting / lint check for the pre-commit hook |
 | [`free_text_in_get_route`](src/py_ci_shared/free_text_in_get_route.py) | gate | 1.22.4 | `assert_free_text_in_get_route` | A GET route must not take free text in its path or query string; text a clinician or customer typed belongs in a POST body |
@@ -305,6 +308,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`hash_key_determinism`](src/py_ci_shared/hash_key_determinism.py) | gate | 1.17.0 | `assert_hash_keys_are_deterministic` | JSON serialised for a hash, a cache key or a dedup comparison without sorting its keys |
 | [`hook_attestation`](src/py_ci_shared/hook_attestation.py) | gate | 1.20.0 | `assert_hook_attestation` | A commit-msg trailer proving the pre-commit hooks ran, and a check of a pushed range for commits without it |
 | [`hook_hygiene`](src/py_ci_shared/hook_hygiene.py) | gate | 1.3.6 | `assert_hooks_are_honest` | A git hook fails loudly, stages nothing of its own, and runs what CI runs |
+| [`hook_script_runs`](src/py_ci_shared/hook_script_runs.py) | gate | 1.23.28 | `assert_release_covers_push` | What a push checks, the release checks too, and nothing twice: read from what the scripts start, not from their text |
 | [`hooks_check_what_is_pushed`](src/py_ci_shared/hooks_check_what_is_pushed.py) | gate | 1.23.28 | `assert_hooks_check_what_is_pushed` | A git hook checks the commit that leaves the machine, all of it, and a release cannot be waved through |
 | [`id_keyed_cache_validates_identity`](src/py_ci_shared/id_keyed_cache_validates_identity.py) | gate | 1.22.3 | `assert_id_keyed_cache_validates_identity` | A module-level cache keyed by id(obj) keeps a weakref to obj or re-checks identity on lookup |
 | [`identity_comparisons`](src/py_ci_shared/identity_comparisons.py) | gate | 1.17.0 | `assert_no_identity_comparisons` | A string constant is compared by value, not by identity |
@@ -372,6 +376,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`plotly_annotation_loop`](src/py_ci_shared/plotly_annotation_loop.py) | gate | 1.17.0 | `assert_no_plotly_annotation_loops` | Plotly ``fig.add_annotation`` or ``add_shape`` called once per item in a loop, which is quadratic in the number of items |
 | [`polars_null_equality`](src/py_ci_shared/polars_null_equality.py) | gate | 1.17.0 | `assert_polars_null_equality` | Advisory: polars comparisons whose null handling silently changes the answer |
 | [`possibly_unbound_local`](src/py_ci_shared/possibly_unbound_local.py) | gate | 1.23.10 | `assert_possibly_unbound_local` | A local bound only on some paths (one if/try/match arm) and read after the construct raises UnboundLocalError on the other path |
+| [`predicate_reads_every_collection`](src/py_ci_shared/predicate_reads_every_collection.py) | gate | 1.23.28 | `assert_predicates_read_every_collection` | An expression that asks whether an object is empty names every collection field of its class |
 | [`predictable_tmp_path`](src/py_ci_shared/predictable_tmp_path.py) | gate | 1.22.13 | `assert_predictable_tmp_path` | A path built under gettempdir() with no per-user component (audit X-12): a predictable lock or cache name another local user can pre-create |
 | [`printed_advice`](src/py_ci_shared/printed_advice.py) | gate | 1.17.0 | `assert_printed_advice_registered` | Log and error messages that tell the reader to do something: each needs a test that follows the advice and sees the promised effect |
 | [`private_imports`](src/py_ci_shared/private_imports.py) | gate | 1.8.0 | `assert_no_private_cross_package_imports` | Production code does not import another package's underscore-prefixed module |
@@ -477,6 +482,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`workflow_runner_labels`](src/py_ci_shared/workflow_runner_labels.py) | gate | 1.20.0 | `assert_workflow_runner_labels_pinned` | Workflows use no moving ``*-latest`` runner label, and pinned actions have a github-actions update channel; ``--fix`` rewrites both |
 | [`worktree_hygiene`](src/py_ci_shared/worktree_hygiene.py) | cli | 1.17.0 | `main` | Which worktrees, branches and leftover directories can go, and which still hold work |
 | [`wrapper_protocol_parity`](src/py_ci_shared/wrapper_protocol_parity.py) | gate | 1.21.0 | `assert_wrapper_protocol_parity` | A wrapper that copies some of a protocol's attributes from its inner callable must copy all of them |
+| [`zero_is_not_unknown`](src/py_ci_shared/zero_is_not_unknown.py) | gate | 1.23.28 | `assert_zero_is_not_unknown` | A number that is missing is not printed as 0, and no 0 means "unknown" |
 
 <!-- gate-catalogue:end -->
 

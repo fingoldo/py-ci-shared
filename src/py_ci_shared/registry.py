@@ -20,6 +20,8 @@ Fields of :class:`GateSpec`:
 - ``budget_s``: runtime budget per call in seconds; the plugin and ``run-all`` warn past it and, in ``fail`` mode,
   fail past it.
 - ``cli``: the module has a ``main`` and a ``__main__`` guard.
+- ``applies_to``: the kinds of repository it was tried on, ``"python"`` (the default) and ``"flutter"``.
+- ``subject``: patterns of the files a Flutter repository must have for the module to say anything about it; empty for every one.
 - ``tests``: test files covering it, when not ``tests/test_<name>.py``.
 """
 
@@ -58,6 +60,8 @@ class GateSpec:
     cli: bool = False
     summary: str = ""
     tests: tuple[str, ...] = ()
+    applies_to: tuple[str, ...] = ("python",)
+    subject: tuple[str, ...] = ()
 
     @property
     def module(self) -> str:
@@ -131,6 +135,8 @@ def load_gates(path: Path = REGISTRY_FILE) -> tuple[GateSpec, ...]:
             cli=bool(g.get("cli", False)),
             summary=g.get("summary", ""),
             tests=tuple(g.get("tests", ())),
+            applies_to=tuple(g.get("applies_to", ("python",))),
+            subject=tuple(g.get("subject", ())),
         )
         for g in data.get("gate", [])
     )

@@ -1,0 +1,7 @@
+#!/bin/sh
+hits=$(grep -rn "seed" "$1")
+case $? in
+  0) echo "$hits"; exit 1 ;;
+  1) ;;
+  *) exit 2 ;;
+esac

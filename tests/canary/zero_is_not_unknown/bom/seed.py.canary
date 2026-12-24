@@ -1,0 +1,2 @@
+﻿def cell(row):
+    return f"{row.get('seed', 0)} EUR"
