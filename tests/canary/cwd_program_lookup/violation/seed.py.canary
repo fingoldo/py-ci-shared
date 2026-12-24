@@ -1,0 +1,4 @@
+import shutil
+
+def find():
+    return shutil.which('claude')

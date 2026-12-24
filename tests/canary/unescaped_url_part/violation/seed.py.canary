@@ -1,0 +1,2 @@
+def engine(password):
+    return f'postgresql://app:{password}@db/main'

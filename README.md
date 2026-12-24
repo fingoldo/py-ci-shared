@@ -244,6 +244,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`cuda_tree_reduction_block`](src/py_ci_shared/cuda_tree_reduction_block.py) | gate | 1.23.17 | `assert_cuda_tree_reduction_block` | A block-size helper whose result feeds a CUDA tree-reduction kernel must return a power of two |
 | [`cuda_warp_intrinsics`](src/py_ci_shared/cuda_warp_intrinsics.py) | gate | 1.23.17 | `assert_cuda_warp_intrinsics` | CUDA kernel strings use no legacy unmasked __shfl* (undefined on sm_70+) and never call a _sync intrinsic with the full warp mask inside a thread-dependent if |
 | [`cuda_wide_load_alignment`](src/py_ci_shared/cuda_wide_load_alignment.py) | gate | 1.23.17 | `assert_cuda_wide_load_alignment` | A CUDA kernel that casts a byte pointer to a wider type must declare a stride, pitch, pad or ld parameter for the alignment |
+| [`cwd_program_lookup`](src/py_ci_shared/cwd_program_lookup.py) | gate | 1.23.28 | `assert_cwd_program_lookup` | shutil.which, which on Windows looks in the current folder first |
 | [`dart_scanners`](src/py_ci_shared/dart_scanners.py) | library | 1.3.6 |  | Shared structural scanners over Dart/Flutter source |
 | [`dataclass_case_completeness`](src/py_ci_shared/dataclass_case_completeness.py) | gate | 1.5.0 | `assert_every_dataclass_has_a_case` | Every dataclass of a given kind has a test case, or an exemption with a reason |
 | [`db_transaction_completeness`](src/py_ci_shared/db_transaction_completeness.py) | gate | 1.17.0 | `assert_no_new_incomplete_transaction` | A function that runs a statement on a database-handle parameter must also close the transaction it opened -- a ``commit()`` or ``rollback()`` on |
@@ -293,6 +294,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`group_blind_split`](src/py_ci_shared/group_blind_split.py) | gate | 1.23.8 | `assert_group_blind_split` | Flags a function that receives groups but builds a KFold/ShuffleSplit/train_test_split without them |
 | [`guard_population`](src/py_ci_shared/guard_population.py) | gate | 1.3.6 | `assert_guards_examine_something` | A guard script is actually looking at something |
 | [`guard_without_fixture`](src/py_ci_shared/guard_without_fixture.py) | gate | 1.22.8 | `assert_every_guard_named_by_a_test` | A tool/check* guard that no test file names is never run against bad input (opt-in ratchet) |
+| [`handler_misses_documented_error`](src/py_ci_shared/handler_misses_documented_error.py) | gate | 1.23.28 | `assert_handler_misses_documented_error` | a try with named handlers that lacks the documented exception of a call inside |
 | [`hardcoded_seed_in_library`](src/py_ci_shared/hardcoded_seed_in_library.py) | gate | 1.22.3 | `assert_hardcoded_seed_in_library` | A function with its own seed parameter that seeds a callee with an int literal, so the caller's seed never arrives |
 | [`hardcoded_token_ceilings`](src/py_ci_shared/hardcoded_token_ceilings.py) | gate | 1.17.0 | `assert_no_hardcoded_token_ceilings` | LLM output ceilings written as a number someone chose by eye |
 | [`hash_fed_by_array_copy`](src/py_ci_shared/hash_fed_by_array_copy.py) | gate | 1.4.0 | `assert_no_hash_fed_by_array_copy` | An array must not be copied just to be hashed |
@@ -439,6 +441,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`tracker_summary_parity`](src/py_ci_shared/tracker_summary_parity.py) | gate | 1.17.0 | `assert_tracker_summaries_agree` | A tracker's summary tables and headings agree with the rows they summarise |
 | [`truncating_discretisation`](src/py_ci_shared/truncating_discretisation.py) | gate | 1.23.8 | `assert_truncating_discretisation` | An ``astype(int)`` guarded only by a distinct-value count, which turns a fractional target into a handful of integer classes |
 | [`uncalled_functions`](src/py_ci_shared/uncalled_functions.py) | gate | 1.4.0 | `assert_no_new_uncalled_function` | A function that production code never calls |
+| [`unescaped_url_part`](src/py_ci_shared/unescaped_url_part.py) | gate | 1.23.28 | `assert_unescaped_url_part` | a value spliced into a URL, a connection string or a glob pattern without escaping |
 | [`unexecuted_function_bodies`](src/py_ci_shared/unexecuted_function_bodies.py) | gate | 1.21.1 | `assert_unexecuted_function_bodies` | A function whose body never runs under the unit coverage run |
 | [`unicode_line_split`](src/py_ci_shared/unicode_line_split.py) | gate | 1.23.28 | `assert_unicode_line_split` | splitlines()/aiter_lines() on JSON records or on source indexed by ast line numbers |
 | [`unpruned_tree_walk`](src/py_ci_shared/unpruned_tree_walk.py) | gate | 1.23.17 | `assert_unpruned_tree_walk` | A function that walks a repository root must prune agent worktrees |

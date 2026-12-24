@@ -617,6 +617,13 @@ since = "1.23.17"
 summary = "A CUDA kernel that casts a byte pointer to a wider type must declare a stride, pitch, pad or ld parameter for the alignment"
 
 [[gate]]
+name = "cwd_program_lookup"
+kind = "gate"
+entries = ["assert_cwd_program_lookup"]
+since = "1.23.28"
+summary = "shutil.which, which on Windows looks in the current folder first"
+
+[[gate]]
 name = "dart_scanners"
 kind = "library"
 since = "1.3.6"
@@ -955,6 +962,13 @@ kind = "gate"
 entries = ["assert_every_guard_named_by_a_test"]
 since = "1.22.8"
 summary = "A tool/check* guard that no test file names is never run against bad input (opt-in ratchet)"
+
+[[gate]]
+name = "handler_misses_documented_error"
+kind = "gate"
+entries = ["assert_handler_misses_documented_error"]
+since = "1.23.28"
+summary = "a try with named handlers that lacks the documented exception of a call inside"
 
 [[gate]]
 name = "hardcoded_seed_in_library"
@@ -1974,6 +1988,13 @@ kind = "gate"
 entries = ["assert_no_new_uncalled_function"]
 since = "1.4.0"
 summary = "A function that production code never calls"
+
+[[gate]]
+name = "unescaped_url_part"
+kind = "gate"
+entries = ["assert_unescaped_url_part"]
+since = "1.23.28"
+summary = "a value spliced into a URL, a connection string or a glob pattern without escaping"
 
 [[gate]]
 name = "unexecuted_function_bodies"

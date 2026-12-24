@@ -1,0 +1,7 @@
+import json
+
+def load(text):
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None

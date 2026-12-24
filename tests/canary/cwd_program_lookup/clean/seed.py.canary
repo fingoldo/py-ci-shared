@@ -1,0 +1,5 @@
+import os, shutil
+
+def find():
+    hit = shutil.which('git')
+    return None if hit and os.path.dirname(hit) == os.getcwd() else hit

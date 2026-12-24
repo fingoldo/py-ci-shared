@@ -4,6 +4,9 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.28)
 
+- New gate `handler_misses_documented_error`: a try with named handlers that lacks the documented exception of a call inside.
+- New gate `unescaped_url_part`: a value spliced into a URL, a connection string or a glob pattern without escaping.
+- New gate `cwd_program_lookup`: shutil.which, which on Windows looks in the current folder first.
 - New gate `retried_write`: a retry that sends a write again without saying why that is safe.
 - New gate `non_finite_float_parse`: `float()` of outside text in a `try` for `ValueError` that lets "nan" and "inf" through.
 - **Behaviour change**: `tool_config_env_vars_set_in_every_tool_job` counts a test that imports a gate which starts the tool, reads continued pytest commands as one and ignores `--isolated` runs. What to do: set the variable in a job it now names.

@@ -1,0 +1,8 @@
+﻿import json
+
+def load(path):
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except OSError:
+        return None

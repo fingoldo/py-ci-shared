@@ -759,6 +759,13 @@ CANARIES: dict[str, Canary] = {
         Canary("blind_decorator", lambda d: _gate("blind_decorator").assert_blind_decorator(d, use_git=False), tokens=("seed.py:6", "sync-only")),
         Canary("non_finite_float_parse", lambda d: _gate("non_finite_float_parse").assert_non_finite_float_parse(d, use_git=False), tokens=("float(text)",)),
         Canary("retried_write", lambda d: _gate("retried_write").assert_retried_write(d, use_git=False), tokens=("cur.execute",)),
+        Canary("cwd_program_lookup", lambda d: _gate("cwd_program_lookup").assert_cwd_program_lookup(d, use_git=False), tokens=("shutil.which",)),
+        Canary("unescaped_url_part", lambda d: _gate("unescaped_url_part").assert_unescaped_url_part(d, use_git=False), tokens=("password",)),
+        Canary(
+            "handler_misses_documented_error",
+            lambda d: _gate("handler_misses_documented_error").assert_handler_misses_documented_error(d, use_git=False),
+            tokens=("json.load",),
+        ),
     ]
 }
 
