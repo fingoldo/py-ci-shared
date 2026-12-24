@@ -148,7 +148,7 @@ def _run_content(lines: list[str]) -> "list[Optional[str]]":
             continue
         value = m.group("value").strip()
         if value[:1] in ("|", ">"):
-            block_indent = indent_width(line)
+            block_indent = line.index("run:")  # the column of the key: the block is deeper, a sibling key of a `- run:` item is not
         else:
             out[i] = value
     return out
