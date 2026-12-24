@@ -766,6 +766,7 @@ CANARIES: dict[str, Canary] = {
             lambda d: _gate("handler_misses_documented_error").assert_handler_misses_documented_error(d, use_git=False),
             tokens=("json.load",),
         ),
+        Canary("ci_installs_skipped_imports", lambda d: _gate("ci_installs_skipped_imports").assert_ci_installs_skipped_imports(d, use_git=False), tokens=("zstandard",)),
     ]
 }
 

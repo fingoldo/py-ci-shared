@@ -111,6 +111,8 @@ BUILTIN_ALIASES: dict[str, str] = {
     "dotenv": "python-dotenv",
     "fitz": "pymupdf",
     "google.protobuf": "protobuf",
+    "google.genai": "google-genai",
+    "cpuinfo": "py-cpuinfo",
     "jose": "python-jose",
     "jwt": "pyjwt",
     "magic": "python-magic",

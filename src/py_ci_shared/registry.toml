@@ -222,6 +222,13 @@ since = "1.22.3"
 summary = "The extras a CI job installs must cover the module-level third-party imports of the python -m or script entry it runs"
 
 [[gate]]
+name = "ci_installs_skipped_imports"
+kind = "gate"
+entries = ["assert_ci_installs_skipped_imports"]
+since = "1.23.28"
+summary = "A package the tests skip on is installed by some CI job that runs pytest"
+
+[[gate]]
 name = "ci_pin_version_skew"
 kind = "gate"
 entries = ["assert_installed_matches_ci_pin"]

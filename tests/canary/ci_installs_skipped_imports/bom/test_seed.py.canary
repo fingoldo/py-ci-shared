@@ -1,0 +1,3 @@
+﻿import pytest
+
+zstd = pytest.importorskip("zstandard")
