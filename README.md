@@ -427,6 +427,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`target_leak_canary`](src/py_ci_shared/target_leak_canary.py) | gate | 1.23.8 | `assert_no_train_target_leak` (+1) | A feature builder that fits on the training rows must not return features that correlate with a pure-noise target on those same rows |
 | [`teeth_sweep`](src/py_ci_shared/teeth_sweep.py) | cli | 1.4.0 | `main` | Does anything actually FAIL if an audit fix is undone? Mutate, run the suite, restore |
 | [`test_partition_reachability`](src/py_ci_shared/test_partition_reachability.py) | gate | 1.3.6 | `assert_partitions_reachable` | Every declared test partition is actually selected by some runner |
+| [`scan_without_floor`](src/py_ci_shared/scan_without_floor.py) | gate | 1.23.28 | `assert_scan_without_floor` | A test that walks a folder for offenders passes when the folder is gone: it needs a floor, and the folder has to exist |
 | [`thread_lifecycle`](src/py_ci_shared/thread_lifecycle.py) | gate | 1.23.17 | `assert_thread_lifecycle` | A threading.Thread must be daemonised, joined, or owned by a context manager |
 | [`timezone_honest`](src/py_ci_shared/timezone_honest.py) | gate | 1.4.1 | `assert_timezone_honest` | Non-test code states its time frame in the expression, and the scan cannot miss a directory |
 | [`toml_compat`](src/py_ci_shared/toml_compat.py) | library | 1.23.10 |  | ``tomllib`` on the interpreters that have it, ``tomli`` (the same parser) on 3.9 and 3.10 that do not |
