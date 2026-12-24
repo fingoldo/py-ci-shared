@@ -22,10 +22,11 @@ logger = logging.getLogger(__name__)
 # tree, or ``getattr(x, "<name>")``. Writes such as ``obj.name = v`` also count, so a field that is only ever assigned is
 # a false negative, never a false positive.
 #
-# A tree that reads its dataclasses generically (``asdict``, ``astuple``, ``fields``, ``__dict__``) reads every field
-# through that path, so nothing is flagged there: the scanner cannot see which fields that path consumes.
+# A dataclass that is read generically (``asdict``, ``astuple``, ``fields``, ``__dict__``) has every field read through that path. That is judged per
+# class: the class body itself, or a function that names the class and reads generically. One such call elsewhere in the tree says nothing about it.
 
 _GENERIC_READ_RE = re.compile(r"\b(?:asdict|astuple|fields)\s*\(|__dict__")
+_OWN_READ_RE = re.compile(r"\b(?:asdict|astuple|fields)\s*\(\s*(?:self|cls|type\(self\))\b|\bself\.__dict__\b(?!\[|\.(?:get|setdefault|pop)\()")
 _ATTR_RE = re.compile(r"\.([A-Za-z_][A-Za-z0-9_]*)\b")
 _GETATTR_RE = re.compile(r"""getattr\s*\([^,]+,\s*["']([A-Za-z_][A-Za-z0-9_]*)["']""")
 _CHECK = "unread_declared_field"
@@ -54,10 +55,49 @@ def _declared_fields(cls: ast.ClassDef) -> list[tuple[str, ast.AnnAssign]]:
     return fields
 
 
-def _corpus_reads(py_files: list[Path]) -> tuple[set[str], bool]:
-    """``(attribute names read anywhere in the tree, whether the tree reads dataclasses generically)``."""
+def _generically_read(trees: "list[ast.Module]") -> set[str]:
+    """Classes read in bulk: one whose body reads generically, or one that a function reading generically takes as an argument or builds."""
+    named: set[str] = set()
+    for tree in trees:
+        for node in walk_tree(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            text = unparse_stable(node)
+            if isinstance(node, ast.ClassDef):
+                if _OWN_READ_RE.search(text):
+                    named.add(node.name)
+            elif _GENERIC_READ_RE.search(text):
+                arguments = node.args
+                for argument in [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs]:
+                    if argument.annotation is not None:
+                        named.update(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", unparse_stable(argument.annotation)))
+                named.update(
+                    call.func.id if isinstance(call.func, ast.Name) else call.func.attr
+                    for call in ast.walk(node)
+                    if isinstance(call, ast.Call) and isinstance(call.func, (ast.Name, ast.Attribute))
+                )
+    return named
+
+
+def _result_types(trees: "list[ast.Module]") -> set[str]:
+    """Names of classes that the tree builds itself and takes nowhere as an argument: what they hold is for the caller to read."""
+    built: set[str] = set()
+    taken: set[str] = set()
+    for tree in trees:
+        for node in walk_tree(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, (ast.Name, ast.Attribute)) and (node.args or node.keywords):
+                built.add(node.func.id if isinstance(node.func, ast.Name) else node.func.attr)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                arguments = node.args
+                for argument in [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs]:
+                    if argument.annotation is not None:
+                        taken.update(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", unparse_stable(argument.annotation)))
+    return built - taken
+
+
+def _corpus_reads(py_files: list[Path]) -> set[str]:
+    """Attribute names read anywhere in the tree."""
     read: set[str] = set()
-    generic = False
     for py in py_files:
         try:
             text = py.read_text(encoding="utf-8", errors="replace")
@@ -66,8 +106,7 @@ def _corpus_reads(py_files: list[Path]) -> tuple[set[str], bool]:
             continue
         read.update(_ATTR_RE.findall(text))
         read.update(_GETATTR_RE.findall(text))
-        generic = generic or _GENERIC_READ_RE.search(text) is not None
-    return read, generic
+    return read
 
 
 def scan_unread_declared_fields(
@@ -76,24 +115,22 @@ def scan_unread_declared_fields(
 ) -> list[Finding]:
     """Find public dataclass fields whose name is never read as ``.<name>`` anywhere in the scanned tree.
 
-    A field read only through a generic path (``asdict`` / ``astuple`` / ``fields`` / ``__dict__`` anywhere in the tree) is
-    not reported at all. Suppress one field with ``# audit-exempt: unread_declared_field -- <reason of 19+ chars>``.
+    A class read through a generic path (``asdict`` / ``astuple`` / ``fields`` / ``__dict__`` in its body, or in a function
+    that names it) is not reported, and neither is a result type: one that the tree builds and no function takes as an argument. Suppress one field with ``# audit-exempt: unread_declared_field -- <reason of 19+ chars>``.
     Severity P2: the declared knob silently does nothing, which is a documentation-versus-behaviour gap, not a crash.
     """
     findings: list[Finding] = []
     py_files = list(_iter_py_files(root, exclude_dirs))
-    read, generic = _corpus_reads(py_files)
-    if generic:
-        return findings
+    read = _corpus_reads(py_files)
+    parsed = [(py, tree) for py in py_files for tree in [_safe_parse(py)] if tree is not None]
+    trees = [tree for _py, tree in parsed]
+    in_bulk = _generically_read(trees) | _result_types(trees)
 
-    for py in py_files:
-        tree = _safe_parse(py)
-        if tree is None:
-            continue
+    for py, tree in parsed:
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
         for node in walk_tree(tree):
-            if not isinstance(node, ast.ClassDef) or not _is_dataclass(node):
+            if not isinstance(node, ast.ClassDef) or not _is_dataclass(node) or node.name in in_bulk:
                 continue
             for name, field in _declared_fields(node):
                 if name in read or is_line_exempt(src_lines, field.lineno, _CHECK):
