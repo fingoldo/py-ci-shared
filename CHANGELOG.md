@@ -36,6 +36,18 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 - `skip_as_pass` also reports a check whose failure is only printed (`if flutter test; then echo OK; else echo WARNING; fi`), and in `pre-push` and `release-check*` a missing tool that is only printed. An existing baseline needs a line for each accepted one.
 
+- New gate `hooks_check_what_is_pushed` (additive, `find_hooks_not_checking_what_is_pushed` / `assert_hooks_check_what_is_pushed`): an exit code lost in a pipe, a `pre-push` that checks the working tree and never compares it with the pushed commit, `--diff-filter=ACM` without `R`, and a variable that turns a check off for a release too.
+
+- New gate `dart_untested_members` (additive, `find_untested_dart_members` / `assert_dart_members_are_tested`): public members with only zeros in `coverage/lcov.info`. It needs a run of `flutter test --coverage`, so it belongs to the check before a release.
+
+- New gate `dart_doc_examples` (additive, `find_broken_dart_doc_examples` / `assert_dart_doc_examples_compile`): fenced `dart` blocks of documents and doc comments, compiled with `dart analyze`.
+
+- New command `python -m py_ci_shared.dart_statement_deletion FILE TESTS... [--lines A-B]` (additive, `find_unnoticed_deletions`): which statements of a Dart file no test misses.
+
+- `flutter_project_files`: with `held_versions={...}` a dependency that no file under `lib/` imports is a finding too, for a package that others depend on.
+
+- **Behaviour change**: `dart_scanners.scan_hardcoded_ui_strings` also reports an English text in the default of a parameter or in a constant whose name ends in `Label`, `Message`, `Title`, `Text`, `Hint`, `Question` or `Html` (`this.loadMoreLabel = 'Load more'`). An existing baseline may need new lines.
+
 - New gate `process_metadata_comments` (additive, `find_process_metadata_comments` / `assert_process_metadata_comments`): comments, docstrings and `.arb` descriptions hold no calendar dates (one that is data stands in backticks), no numbers of findings that this repository's own `audits` folders declare, and no "owner report" or "audit finding 4". Measured on one Flutter app: 1343 places in 361 files, none after the clean-up. An existing repository starts with `baseline_path=`.
 
 - `audit_round_format`: a report that lies both in its round and under `implemented/`, and a dated report directly in `audits/`, are findings.

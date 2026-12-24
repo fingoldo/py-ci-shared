@@ -11,7 +11,9 @@ Reported:
 An entry counts as used when a Dart file or an options file names ``package:<name>/``, when ``analysis_options.yaml``,
 ``build.yaml``, ``dart_test.yaml``, a script, a hook or a workflow has its name, or when it has a section in ``pubspec.yaml`` or a
 file ``<name>.yaml``. A package that brings a builder is used when ``build_runner`` is there. Packages of the SDK are left alone,
-and ``dependencies`` too: a direct one that nothing imports can be there to hold a version.
+and ``dependencies`` too: a direct one that nothing imports can be there to hold a version. A package that others depend on makes
+all of them solve for it, so with *held_versions*, a reason for each entry that only holds a version, those are read as well: what no
+file under ``lib/`` imports is a finding. An empty mapping says that there is none.
 
 *used_elsewhere* names an entry that is used in a way not listed here, with the reason. *orientation_lock* is the reason why
 the app locks its orientation.
@@ -35,6 +37,7 @@ __all__ = ["REFRESH_FLAG", "assert_flutter_project_files", "find_flutter_project
 GATE = "flutter_project_files"
 REFRESH_FLAG = "--refresh-flutter-project-files-baseline"
 RULE_UNUSED = "unused-dev-dependency"
+RULE_DEPENDENCY = "unused-dependency"
 RULE_COLOUR = "manifest-colour"
 RULE_ORIENTATION = "manifest-orientation"
 RULE_TEMPLATE = "template-description"
@@ -76,6 +79,14 @@ def _unused(root: Path, spec: Mapping[str, Any], text: str, known: Mapping[str, 
             continue
         line = _line_of(text, rf"^\s+{re.escape(name)}\s*:")
         yield Finding("pubspec.yaml", line, RULE_UNUSED, f"{name} is imported, included, configured and run nowhere", key=f"{RULE_UNUSED}::{name}")
+
+
+def _not_imported(root: Path, spec: Mapping[str, Any], text: str, held: Mapping[str, str], use_git: Optional[bool]) -> Iterator[Finding]:
+    imports = "\n".join(read_text_if_not_binary(p) or "" for p in iter_files(root / "lib", ("*.dart",), use_git=use_git))
+    for name in spec.get("dependencies") or {}:
+        if name != "flutter" and f"package:{name}/" not in imports and not held.get(name, "").strip():
+            line = _line_of(text, rf"^\s+{re.escape(name)}\s*:")
+            yield Finding("pubspec.yaml", line, RULE_DEPENDENCY, f"no file under lib/ imports {name}", key=f"{RULE_DEPENDENCY}::{name}")
 
 
 def _page_colours(page: str) -> set[str]:
@@ -123,12 +134,17 @@ def _parsed(root: Path, rel: str, text: str, scan: ScanResult) -> Mapping[str, A
     return value if isinstance(value, dict) else {}
 
 
-def _scan(root: Path, known: Mapping[str, str], orientation_lock: str, use_git: Optional[bool]) -> tuple[list[Finding], ScanResult]:
+def _scan(
+    root: Path, known: Mapping[str, str], held: Optional[Mapping[str, str]], orientation_lock: str, use_git: Optional[bool]
+) -> tuple[list[Finding], ScanResult]:
     scan = ScanResult(root=root, min_files=0)
     spec_text, manifest_text, page = (_read(root, rel, scan) for rel in ("pubspec.yaml", "web/manifest.json", "web/index.html"))
     findings: list[Finding] = []
     if spec_text:
-        findings.extend(_unused(root, _parsed(root, "pubspec.yaml", spec_text, scan), spec_text, known, use_git))
+        spec = _parsed(root, "pubspec.yaml", spec_text, scan)
+        findings.extend(_unused(root, spec, spec_text, known, use_git))
+        if held is not None:
+            findings.extend(_not_imported(root, spec, spec_text, held, use_git))
     if manifest_text:
         findings.extend(_manifest(_parsed(root, "web/manifest.json", manifest_text, scan), manifest_text, page, orientation_lock))
     for rel, text in (("pubspec.yaml", spec_text), ("web/manifest.json", manifest_text), ("web/index.html", page)):
@@ -139,10 +155,15 @@ def _scan(root: Path, known: Mapping[str, str], orientation_lock: str, use_git: 
 
 
 def find_flutter_project_file_problems(
-    package_root: Union[str, Path], *, used_elsewhere: Optional[Mapping[str, str]] = None, orientation_lock: str = "", use_git: Optional[bool] = None
+    package_root: Union[str, Path],
+    *,
+    used_elsewhere: Optional[Mapping[str, str]] = None,
+    held_versions: Optional[Mapping[str, str]] = None,
+    orientation_lock: str = "",
+    use_git: Optional[bool] = None,
 ) -> list[Finding]:
     """Every leftover of the template and every unused development dependency of the package at *package_root*."""
-    findings, scan = _scan(Path(package_root), used_elsewhere or {}, orientation_lock, use_git)
+    findings, scan = _scan(Path(package_root), used_elsewhere or {}, held_versions, orientation_lock, use_git)
     return findings + scan.unparsed_findings()
 
 
@@ -150,6 +171,7 @@ def assert_flutter_project_files(
     package_root: Union[str, Path],
     *,
     used_elsewhere: Optional[Mapping[str, str]] = None,
+    held_versions: Optional[Mapping[str, str]] = None,
     orientation_lock: str = "",
     baseline_path: Optional[Union[str, Path]] = None,
     min_files: int = 1,
@@ -158,7 +180,7 @@ def assert_flutter_project_files(
     use_git: Optional[bool] = None,
 ) -> None:
     """Fail on a leftover of the template or an unused development dependency, and without a ``pubspec.yaml``."""
-    findings, scan = _scan(Path(package_root), used_elsewhere or {}, orientation_lock, use_git)
+    findings, scan = _scan(Path(package_root), used_elsewhere or {}, held_versions, orientation_lock, use_git)
     enforce_findings(
         findings,
         scan,

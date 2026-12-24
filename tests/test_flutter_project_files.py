@@ -89,3 +89,11 @@ def test_a_manifest_that_cannot_be_read_is_a_finding(tmp_path):
 def test_a_folder_without_a_pubspec_proves_nothing(tmp_path):
     with pytest.raises(BaseException, match="flutter_project_files"):
         assert_flutter_project_files(tmp_path, use_git=False)
+
+
+def test_a_package_that_others_depend_on_names_no_dependency_it_does_not_use(tmp_path):
+    spec = "name: a\ndependencies:\n  flutter:\n    sdk: flutter\n  http: ^1.0.0\n  meta: ^1.0.0\n"
+    files = {"pubspec.yaml": spec, "lib/a.dart": "import 'package:meta/meta.dart';\n", "test/a_test.dart": "import 'package:http/http.dart';\n"}
+    assert _found(tmp_path, files) == []
+    assert _found(tmp_path, files, held_versions={}) == [("pubspec.yaml", 5, "unused-dependency")]
+    assert _found(tmp_path, files, held_versions={"http": "2.0 breaks the client"}) == []

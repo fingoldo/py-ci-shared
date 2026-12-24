@@ -624,6 +624,13 @@ since = "1.23.17"
 summary = "A CUDA kernel that casts a byte pointer to a wider type must declare a stride, pitch, pad or ld parameter for the alignment"
 
 [[gate]]
+name = "dart_doc_examples"
+kind = "gate"
+entries = ["assert_dart_doc_examples_compile"]
+since = "1.23.28"
+summary = "The Dart examples in documents and doc comments still fit the code they show"
+
+[[gate]]
 name = "dart_library_reachability"
 kind = "gate"
 entries = ["assert_library_files_are_reached"]
@@ -635,6 +642,20 @@ name = "dart_scanners"
 kind = "library"
 since = "1.3.6"
 summary = "Shared structural scanners over Dart/Flutter source"
+
+[[gate]]
+name = "dart_statement_deletion"
+kind = "cli"
+since = "1.23.28"
+cli = true
+summary = "Delete one statement of a Dart file at a time and see whether a test fails"
+
+[[gate]]
+name = "dart_untested_members"
+kind = "gate"
+entries = ["assert_dart_members_are_tested"]
+since = "1.23.28"
+summary = "No public function, method or getter of a Dart package that no test ever runs, by the coverage of flutter test --coverage"
 
 [[gate]]
 name = "dataclass_case_completeness"
@@ -1011,6 +1032,13 @@ kind = "gate"
 entries = ["assert_hooks_are_honest"]
 since = "1.3.6"
 summary = "A git hook fails loudly, stages nothing of its own, and runs what CI runs"
+
+[[gate]]
+name = "hooks_check_what_is_pushed"
+kind = "gate"
+entries = ["assert_hooks_check_what_is_pushed"]
+since = "1.23.28"
+summary = "A git hook checks the commit that leaves the machine, all of it, and a release cannot be waved through"
 
 [[gate]]
 name = "id_keyed_cache_validates_identity"

@@ -405,6 +405,19 @@ CANARIES: dict[str, Canary] = {
             tokens=("seed_lints", "blue of the template", "portrait-primary", "description of the template"),
         ),
         Canary(
+            "hooks_check_what_is_pushed",
+            lambda d: _gate("hooks_check_what_is_pushed").assert_hooks_check_what_is_pushed(d / ".githooks"),
+            token="SKIP_SEED",
+            tokens=("dropped-exit-code", "working-tree-checked", "renames-left-out"),
+            parses=False,
+        ),
+        Canary(
+            "dart_untested_members",
+            lambda d: _gate("dart_untested_members").assert_dart_members_are_tested(d, use_git=False),
+            token="seed is run by no test",
+            parses=False,
+        ),
+        Canary(
             "required_variables_are_called_required",
             lambda d: _gate("required_variables_are_called_required").assert_required_variables_are_called_required(d, use_git=False),
             token="SEED_ORIGIN",
@@ -820,6 +833,7 @@ EXEMPT: dict[str, str] = {
     "njit_twin_parity": "runtime comparison of a caller's numba kernel with its py_func, no source corpus to scan; test_njit_twin_parity.py pins it with fake dispatchers and real numba",
     "launch_dtype_audit": "runtime launch-argument check around a caller's CUDA kernel, no source corpus to scan; test_launch_dtype_audit.py pins it with fake kernels and arrays",
     "target_leak_canary": "runtime statistical check over a caller's transformer factory, no source corpus to scan; test_target_leak_canary.py pins it with toy encoders",
+    "dart_doc_examples": "compiles with the Dart SDK, which this suite does not have; covered by test_dart_doc_examples.py with a played analyzer",
     "recorded_files_manifest": "compares a folder with a second git repository, which a corpus folder cannot hold; covered by test_recorded_files_manifest.py",
     "russian_agreement": "takes a mapping of texts, not a tree; covered by test_russian_agreement.py",
     "translation_contradictions": "reads .arb catalogues keyed by locale, like arb_checks; covered by test_translation_contradictions.py",

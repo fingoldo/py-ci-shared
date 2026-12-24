@@ -89,6 +89,7 @@ __all__ = [
 Reader = Callable[[str], str]
 
 from ._core.shared_helpers import line_of_index as _line_of
+from ._dart_label_defaults import label_defaults
 from ._dart_source import (
     _balanced_body,
     _enclosing_calls,
@@ -227,6 +228,14 @@ def _is_non_ui_literal(clean: str, masked: str, m: re.Match, non_ui_label_calls:
     return innermost in non_ui_label_calls
 
 
+def _display_strings_of_enums(clean: str) -> Iterator[tuple[str, str]]:
+    """Each enum with the first text among its constants, which end at the first `;`: a log message in a method below is none."""
+    for em in _ENUM_HEAD.finditer(clean):
+        body = _balanced_body(clean, clean.find("{", em.end() - 1))
+        if sm := _ENUM_STRING_ARG.search(body.split(";", 1)[0]):
+            yield em.group(1), sm.group(1)
+
+
 def scan_hardcoded_ui_strings(
     files: Iterable[str],
     read: Reader,
@@ -255,16 +264,8 @@ def scan_hardcoded_ui_strings(
         masked = _mask_strings(clean)
         lower = rel.lower()
 
-        for em in _ENUM_HEAD.finditer(clean):
-            body = _balanced_body(clean, clean.find("{", em.end() - 1))
-            # Only the constant list, which ends at the first `;`. A Dart enum may carry methods,
-            # and a log message inside one of them is not a display string.
-            constants = body.split(";", 1)[0]
-            for sm in _ENUM_STRING_ARG.finditer(constants):
-                found[_key(found, rel)] = (
-                    f"enum {em.group(1)} carries the display string {sm.group(1)!r} - an enum is " f"an identity, and a name in it can never be translated"
-                )
-                break
+        for name, text in _display_strings_of_enums(clean):
+            found[_key(found, rel)] = f"enum {name} carries the display string {text!r} - an enum is an identity, and a name in it can never be translated"
 
         for m in _LITERAL_TEXT.finditer(clean):
             if _is_non_ui_literal(clean, masked, m, non_ui_label_calls):
@@ -272,6 +273,9 @@ def scan_hardcoded_ui_strings(
             found[_key(found, rel)] = (
                 f"user-visible literal {m.group(1)[:40]!r} (line {_line_of(clean, m.start())}) - " f"every other string on this screen comes from l10n"
             )
+
+        for start, name, text in label_defaults(clean):
+            found[_key(found, rel)] = f"{name} is {text[:40]!r} unless the caller says otherwise (line {_line_of(clean, start)}) - English in every language"
 
         for m in _CAPITALISED_FALLBACK.finditer(clean):
             if _CODE_LIKE_RE.match(m.group(1)):
