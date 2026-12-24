@@ -22,8 +22,12 @@ def _is_resource_call(call: ast.Call) -> bool:
     * any attribute-form ``.open(...)`` -- ``Path(p).open()`` (the spelling this codebase prefers),
       ``io.open``, ``gzip.open``, ``codecs.open``: each leaks a handle exactly as bare ``open`` does
     * ``socket.socket(...)``
+    * ``urlopen(...)``, ``urllib.request.urlopen(...)`` and wrappers whose name ends in ``_urlopen``: the response holds a socket
     """
     func = call.func
+    name = getattr(func, "attr", None) or getattr(func, "id", "")
+    if name == "urlopen" or str(name).endswith("_urlopen"):
+        return True
     if isinstance(func, ast.Name):
         return func.id == "open"
     if isinstance(func, ast.Attribute):
