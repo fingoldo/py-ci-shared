@@ -4,10 +4,12 @@
 ``os.path.join(tempfile.gettempdir(), sha256(path).lock)``, has a predictable name that another local user can create or symlink
 first, so the owner's lock or cache can be hijacked. The fix is a per-user subdirectory, or ``mkdtemp``/``mkstemp``.
 
-Reported: a join, ``Path(...)`` or ``/`` expression with a ``gettempdir()`` operand, unless a per-user value (``getuid``, ``getlogin``, ``getpass``, ``USERNAME``) flows into the path expression itself
-(directly or through a name assigned from one), or the enclosing function (module, for top-level code) calls ``mkdtemp``/``mkstemp``.
-A bare ``tempfile.mktemp()`` is always reported (a race by design). A merely unused ``uid = os.getuid()`` does not exempt. Nearest correct code, not reported: ``os.path.join(tempfile.gettempdir(), f"app-{os.getuid()}", name)``
-or a ``mkdtemp`` directory. A deliberate site is marked ``# tmp-path-ok: <reason>`` on the line.
+Reported: a join, ``Path(...)`` or ``/`` expression with a ``gettempdir()`` operand, unless the enclosing function (module, for top-level code) calls
+``mkdtemp``/``mkstemp``, or a per-user value (``getuid``, ``getlogin``, ``getpass``, ``USERNAME``) flows into the path expression itself (directly or through
+a name assigned from one) and the same function also checks whose the folder is (``st_uid``) or that it is no link (``islink``). A user name alone is as
+predictable as none: another local user can create the folder first. A bare ``tempfile.mktemp()`` is always reported (a race by design). A merely unused
+``uid = os.getuid()`` does not exempt. Nearest correct code, not reported: a ``mkdtemp`` directory. A deliberate site is marked
+``# tmp-path-ok: <reason>`` on the line.
 
 Usage in a consumer's meta test::
 
@@ -40,6 +42,7 @@ _DOUBLE_MARKERS = ("Mock(", "mock.", "MagicMock", "mocker.", "fake_")
 SUPPRESSION = "# tmp-path-ok:"
 _USER_MARKERS = ("getuid", "getlogin", "getpass", "USERNAME")
 _UNIQUE_MARKERS = ("mkdtemp", "mkstemp")
+_OWNER_CHECKS = ("st_uid", "islink")
 _BUILDER_NAMES = frozenset({"join", "Path", "PurePath"})
 _SOURCE_WORDS = ("tempdir", "/tmp", "mktemp")  # gettempdir and tempfile.tempdir; the literal /tmp and /tmp/...; tempfile.mktemp under any alias
 
@@ -247,8 +250,11 @@ def _findings_in(tree: ast.Module, rel: str, source: str) -> list[Finding]:
         if not is_mktemp(node) and (
             any(marker in enclosing for marker in _UNIQUE_MARKERS)
             or any(marker in enclosing for marker in _DOUBLE_MARKERS)
-            or _has_user_marker(node)
-            or any(isinstance(sub, ast.Name) and sub.id in user_names for sub in shared_walk(node))
+            or (
+                # A user name is no secret: another user can make the folder first, so the code has to check whose it is.
+                any(marker in enclosing for marker in _OWNER_CHECKS)
+                and (_has_user_marker(node) or any(isinstance(sub, ast.Name) and sub.id in user_names for sub in shared_walk(node)))
+            )
         ):
             continue
         out.append(

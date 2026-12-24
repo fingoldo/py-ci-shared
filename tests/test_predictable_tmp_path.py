@@ -14,7 +14,7 @@ BOM = b"\xef\xbb\xbf"
 VIOLATION = "import os\nimport tempfile\n\n\ndef lock_path(name):\n    return os.path.join(tempfile.gettempdir(), name + '.lock')\n"
 CLEAN = (
     "import os\nimport tempfile\n\n\ndef lock_path(name):\n"
-    "    base = os.path.join(tempfile.gettempdir(), f'app-{os.getuid()}')\n    return os.path.join(base, name + '.lock')\n"
+    "    base = os.path.join(tempfile.gettempdir(), f'app-{os.getuid()}')\n    if os.lstat(base).st_uid != os.getuid():\n        raise PermissionError(base)\n    return os.path.join(base, name + '.lock')\n"
 )
 
 
@@ -105,9 +105,11 @@ def test_an_unused_user_mention_does_not_exempt_a_shared_path(tmp_path):
     assert _tmp_lines(tmp_path, body) == [4]
 
 
-def test_a_user_value_flowing_into_the_path_exempts_it(tmp_path):
+def test_a_user_value_in_the_path_needs_an_owner_check(tmp_path):
     body = "import os, tempfile\ndef f():\n    uid = os.getuid()\n    return os.path.join(tempfile.gettempdir(), f'app-{uid}', 'a.lock')\n"
-    assert _tmp_lines(tmp_path, body) == []
+    assert _tmp_lines(tmp_path, body) == [4]
+    checked = body.replace("    return", "    assert not os.path.islink('x')\n    return")
+    assert _tmp_lines(tmp_path, checked) == []
 
 
 def test_format_built_paths_and_mktemp_are_reported(tmp_path):

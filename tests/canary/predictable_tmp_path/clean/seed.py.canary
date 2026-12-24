@@ -4,4 +4,7 @@ import tempfile
 
 def lock_path(name):
     base = os.path.join(tempfile.gettempdir(), f"app-{os.getuid()}")
+    os.makedirs(base, mode=0o700, exist_ok=True)
+    if os.lstat(base).st_uid != os.getuid():
+        raise PermissionError(base)
     return os.path.join(base, name + ".lock")

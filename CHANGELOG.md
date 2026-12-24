@@ -16,6 +16,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 - **Behaviour change.** `standard_stream_restore` also reports a restore guarded by identity when the function closes the stream it installed and counts no depth: two overlapping blocks left `sys.stdout` closed. What to do: share one stream between blocks behind a lock and restore it when the depth returns to zero.
 
+- **Behaviour change.** `predictable_tmp_path`: a user name in the path (`getuid`, `getuser`, `USERNAME`) is accepted only when the same function also checks the owner (`st_uid`) or a link (`islink`); another user can create the folder first. What to do: use `mkdtemp`, check the owner, or mark the line with `# tmp-path-ok: <reason>`.
+
 ## 1.23.27
 
 - New gate `cuda_hw_tuned_literals` (additive, `find_cuda_hw_tuned_literals` / `assert_cuda_hw_tuned_literals`): in modules that mention CUDA, four rules report numbers tuned on one card. `cuda-shared-bytes-literal`: a `*SMEM*`/`*SHARED*` name bound to 4 KB to 256 KB, or any expression folding to 49152 (a factor of a larger literal product, `48 * 1024 * 1024`, is not). `cuda-non-optin-shared-read`: a read of `MaxSharedMemoryPerBlock`/`sharedMemPerBlock` (48 KB on every card; dynamic shared memory up to `MaxSharedMemoryPerBlockOptin` needs the opt-in). `cuda-assumed-hardware`: a non-zero literal default for a device attribute, or an SM count / L2 size variable bound to a literal. `cuda-hw-ratio-literal`: a literal, or a `*PER_SM*`/`*WAVES*`/`*_SHARE` constant, multiplying or dividing an SM count or L2 size (also negated, as in the ceiling idiom `-(-BLOCKS_PER_SM * sms // n)`). Marker `# hw-ok: <reason>` (an empty reason does not suppress). Nothing to do for existing consumers.
