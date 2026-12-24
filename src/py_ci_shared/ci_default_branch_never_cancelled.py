@@ -48,9 +48,9 @@ from typing import Any, Optional, Union
 import yaml
 
 from .ci_workflow_paths import workflow_files
-from ._core import Baseline, EmptyScanError, Finding, SourceError, UnparsedFilesError, read_source
+from ._core import Baseline, EmptyScanError, Finding, SourceError, UnparsedFilesError
 from ._core.markers import has_marker
-from .ci_install_covers_conftest import _LineLoader
+from ._workflow_reader import condition, evaluate, load_yaml, truth, yaml_problem
 
 logger = logging.getLogger(__name__)
 
@@ -65,165 +65,7 @@ RULE = "ci-default-branch-never-cancelled"
 RULE_UNPARSED = "unparsed-file"
 DEFAULT_BRANCHES = ("main", "master")
 _OK_COMMENT = "cancel-ok"
-_EXPR = re.compile(r"\$\{\{((?:(?!\}\}).)*)\}\}", re.DOTALL)
-
-
-# --------------------------------------------------------------------------------------------------------------------
-# a small evaluator for GitHub Actions expressions
-
-
-class _Unknown:
-    """A value this reader cannot know (``inputs.*``, ``vars.*``, an unlisted ``github.*`` field)."""
-
-    def __repr__(self) -> str:
-        return "unknown"
-
-
-UNKNOWN = _Unknown()
 _UNIQUE = "\x00unique-per-run\x00"  # what ``github.run_id`` and friends evaluate to: never equal for two runs
-
-_TOKEN = re.compile(
-    r"""\s*(?:(?P<str>'(?:[^']|'')*')|(?P<num>-?\d+(?:\.\d+)?)|(?P<op>==|!=|<=|>=|&&|\|\||[<>!(),])"""
-    r"""|(?P<name>[A-Za-z_][\w-]*(?:(?:\.|\[\s*'[^']*'\s*\]|\[\s*\d+\s*\]|\.\*)[\w-]*)*))"""
-)
-
-
-def _truthy(value: Any) -> Any:
-    if isinstance(value, _Unknown):
-        return value
-    return not (value is None or value is False or value == "" or (value == 0 and not isinstance(value, str)))
-
-
-def _equal(a: Any, b: Any) -> Any:
-    if isinstance(a, _Unknown) or isinstance(b, _Unknown):
-        return UNKNOWN
-    if isinstance(a, str) and isinstance(b, str):
-        return a.lower() == b.lower()
-    if a is None and b in (None, "", 0, False):
-        return True
-    if b is None and a in ("", 0, False):
-        return True
-    return a == b
-
-
-class _Eval:
-    """Recursive-descent evaluation of one expression against a fixed context; any syntax it cannot read is unknown."""
-
-    def __init__(self, text: str, context: dict[str, Any]) -> None:
-        self.text = text
-        self.context = context
-        self.pos = 0
-        self.tokens: list[tuple[str, str]] = []
-
-    def run(self) -> Any:
-        position = 0
-        while position < len(self.text.rstrip()):
-            match = _TOKEN.match(self.text, position)
-            if not match or match.end() == position:
-                return UNKNOWN
-            position = match.end()
-            kind = match.lastgroup or ""
-            self.tokens.append((kind, match.group(kind)))
-        try:
-            value = self.disjunction()
-        except (IndexError, ValueError) as exc:
-            logger.debug("could not evaluate condition, result unknown: %s", type(exc).__name__)
-            return UNKNOWN
-        return value if self.pos == len(self.tokens) else UNKNOWN
-
-    def peek(self) -> Optional[tuple[str, str]]:
-        return self.tokens[self.pos] if self.pos < len(self.tokens) else None
-
-    def take(self) -> tuple[str, str]:
-        token = self.tokens[self.pos]
-        self.pos += 1
-        return token
-
-    def disjunction(self) -> Any:
-        value = self.conjunction()
-        while self.peek() == ("op", "||"):
-            self.take()
-            right = self.conjunction()
-            truth = _truthy(value)
-            value = value if truth is True else right if truth is False else (right if _truthy(right) is True else UNKNOWN)
-        return value
-
-    def conjunction(self) -> Any:
-        value = self.comparison()
-        while self.peek() == ("op", "&&"):
-            self.take()
-            right = self.comparison()
-            truth = _truthy(value)
-            value = value if truth is False else right if truth is True else (False if _truthy(right) is False else UNKNOWN)
-        return value
-
-    def comparison(self) -> Any:
-        left = self.unary()
-        token = self.peek()
-        if token is not None and token[0] == "op" and token[1] in ("==", "!=", "<", ">", "<=", ">="):
-            self.take()
-            right = self.unary()
-            if token[1] in ("==", "!="):
-                eq = _equal(left, right)
-                return eq if isinstance(eq, _Unknown) else (eq if token[1] == "==" else not eq)
-            return UNKNOWN
-        return left
-
-    def unary(self) -> Any:
-        if self.peek() == ("op", "!"):
-            self.take()
-            truth = _truthy(self.unary())
-            return truth if isinstance(truth, _Unknown) else not truth
-        return self.atom()
-
-    def atom(self) -> Any:
-        kind, value = self.take()
-        if kind == "op" and value == "(":
-            inner = self.disjunction()
-            self.take()
-            return inner
-        if kind == "str":
-            return value[1:-1].replace("''", "'")
-        if kind == "num":
-            return float(value)
-        if kind != "name":
-            raise ValueError(value)
-        if self.peek() == ("op", "("):
-            self.take()
-            args: list[Any] = []
-            while self.peek() != ("op", ")"):
-                args.append(self.disjunction())
-                if self.peek() == ("op", ","):
-                    self.take()
-            self.take()
-            return _call(value.lower(), args)
-        lowered = value.lower()
-        if lowered in ("true", "false", "null"):
-            return {"true": True, "false": False, "null": None}[lowered]
-        return _lookup(self.context, lowered)
-
-
-def _call(name: str, args: list[Any]) -> Any:
-    if name in ("startswith", "endswith", "contains") and len(args) == 2:
-        a, b = args
-        if isinstance(a, _Unknown) or isinstance(b, _Unknown):
-            return UNKNOWN
-        a_text, b_text = str(a if a is not None else "").lower(), str(b if b is not None else "").lower()
-        return a_text.startswith(b_text) if name == "startswith" else a_text.endswith(b_text) if name == "endswith" else b_text in a_text
-    if name in ("always", "success") and not args:
-        return True
-    return UNKNOWN
-
-
-def _lookup(context: dict[str, Any], dotted: str) -> Any:
-    if dotted in context:
-        return context[dotted]
-    parts = dotted.split(".")
-    for end in range(len(parts) - 1, 0, -1):  # github.event.pull_request.number: the nearest known prefix decides
-        prefix = ".".join(parts[:end])
-        if prefix in context and context[prefix] is None:
-            return None
-    return UNKNOWN
 
 
 def _push_context(branch: str) -> dict[str, Any]:
@@ -248,37 +90,6 @@ def _push_context(branch: str) -> dict[str, Any]:
         "github.event.head_commit.id": _UNIQUE,
         "github.event.after": _UNIQUE,
     }
-
-
-def _evaluate(value: Any, context: dict[str, Any]) -> Any:
-    """A workflow value as GitHub would resolve it: a ``${{ }}`` expression evaluated, a mixed string interpolated."""
-    if not isinstance(value, str):
-        return value
-    whole = _EXPR.fullmatch(value.strip())
-    if whole:
-        return _Eval(whole.group(1), context).run()
-    if "${{" not in value:
-        return value
-    unknown = False
-
-    def part(match: re.Match[str]) -> str:
-        nonlocal unknown
-        result = _Eval(match.group(1), context).run()
-        if isinstance(result, _Unknown):
-            unknown = True
-            return ""
-        return "" if result is None else str(result)
-
-    text = _EXPR.sub(part, value)
-    return UNKNOWN if unknown else text
-
-
-def _condition(value: Any, context: dict[str, Any]) -> Any:
-    """A job's ``if:``: an expression with or without the ``${{ }}`` wrapper."""
-    if not isinstance(value, str):
-        return value
-    whole = _EXPR.fullmatch(value.strip())
-    return _Eval(whole.group(1) if whole else value, context).run()
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -367,16 +178,16 @@ def _check_site(site: _Site, branches: Sequence[str], text_lines: list[str], rel
     raw = block["cancel-in-progress"]
     for branch in branches:
         context = _push_context(branch)
-        if site.job_if is not None and _truthy(_condition(site.job_if, context)) is False:
+        if site.job_if is not None and truth(condition(site.job_if, context)) is False:
             continue
         if isinstance(raw, str) and "${{" not in raw:
             cancel: Any = raw.strip().lower() == "true"
         else:
-            cancel = _evaluate(raw, context)
-        verdict = _truthy(cancel)
+            cancel = evaluate(raw, context)
+        verdict = truth(cancel)
         if verdict is False:
             continue
-        group = _evaluate(block.get("group", ""), context)
+        group = evaluate(block.get("group", ""), context)
         if isinstance(group, str) and _UNIQUE in group:
             continue
         shown = raw if isinstance(raw, str) else str(raw).lower()
@@ -397,15 +208,13 @@ def _problem(rel: str, message: str, line: int = 1) -> Finding:
 def _load(path: Path, rel: str) -> tuple[Optional[tuple[str, dict[Any, Any]]], Optional[Finding]]:
     """``((text, document), None)`` for a readable workflow, ``(None, problem)`` otherwise."""
     try:
-        text = read_source(path)
-        doc = yaml.load(text, Loader=_LineLoader)  # deserialize-ok: _LineLoader subclasses yaml.SafeLoader and only adds line numbers
+        text, doc = load_yaml(path)
     except SourceError as exc:
         logger.debug("could not load workflow YAML, reported as a problem: %s", type(exc).__name__)
         return None, _problem(rel, f"{exc.kind}: {exc.message}", (exc.line if exc.line is not None else 1))
     except yaml.YAMLError as exc:
-        mark = getattr(exc, "problem_mark", None)
-        first = str(exc).splitlines()[0] if str(exc) else ""
-        return None, _problem(rel, f"unparsable: {type(exc).__name__}: {first}", (mark.line + 1) if mark is not None else 1)
+        line, message = yaml_problem(exc)
+        return None, _problem(rel, message, line)
     if not isinstance(doc, dict) or not isinstance(doc.get("jobs"), dict):
         return None, _problem(rel, "unparsable: no `jobs:` mapping")
     return (text, doc), None
