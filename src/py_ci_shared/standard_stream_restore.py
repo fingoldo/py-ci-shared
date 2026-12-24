@@ -15,14 +15,17 @@ of them related to the test that leaked.
 
 ``contextlib.redirect_stdout`` and ``redirect_stderr`` restore unconditionally as well.
 
-The safe shape restores only if its own stream is still the one installed::
+Checking that its own stream is still installed is needed but not enough when the block closes that stream. Block A
+enters, block B enters, A leaves (and does nothing, B's stream is installed), B leaves and restores what it found: the
+stream of A, which A has closed. Overlapping blocks need one shared stream, a lock and a depth counter, and the restore
+when the depth returns to zero::
 
-    sys.stderr = devnull
-    try:
-        ...
-    finally:
-        if sys.stderr is devnull:
-            sys.stderr = old
+    with lock:
+        depth -= 1
+        if depth == 0:
+            if sys.stderr is devnull:
+                sys.stderr = old
+            devnull.close()
 
 What is reported is a RESTORE: an assignment to ``sys.stdout``/``sys.stderr`` (``setattr(sys, "stdout", ...)`` and
 ``import sys as _sys`` included) whose value was saved from that stream earlier in the module (``old = sys.stderr``,
@@ -255,16 +258,39 @@ def _own_by_scope(tree: ast.Module) -> dict[int, list[ast.AST]]:
     return out
 
 
+def _installed_keys(tree: ast.Module, sys_names: frozenset[str], saved: frozenset[str]) -> frozenset[str]:
+    """Keys of the values that the module puts in the place of a standard stream, other than the saved streams themselves."""
+    keys: set[str] = set()
+    for node in nodes_of(tree, ast.Assign, ast.AnnAssign, ast.NamedExpr):
+        for target, value in _pairs(node, sys_names):
+            if _stream(target, sys_names) and _key(value) not in saved:
+                keys.add(_key(value))
+        if isinstance(node, ast.Assign) and any(_stream(target, sys_names) for target in node.targets):
+            keys.update(_key(target) for target in node.targets if not _stream(target, sys_names))  # ``sys.stdout = self.sink = open(...)``
+    return frozenset(keys - {""})
+
+
+def _closes_without_a_count(own: list[ast.AST], installed: frozenset[str]) -> bool:
+    """True if the function closes a stream that it installed and counts no depth down (``-=``)."""
+    closes = any(
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "close" and _key(node.func.value) in installed for node in own
+    )
+    closes = closes or any(isinstance(node, ast.withitem) and node.optional_vars is not None and _key(node.optional_vars) in installed for node in own)
+    return closes and not any(isinstance(node, ast.AugAssign) and isinstance(node.op, ast.Sub) for node in own)
+
+
 def _module_findings(path: Path, tree: ast.Module) -> list[Finding]:
     findings: list[Finding] = []
     sys_names = _sys_names(tree)
     saved = _saved_locations(tree, sys_names)
+    installed = _installed_keys(tree, sys_names, saved)
     parent_all = parent_map(tree)  # shared per tree; the scope boundary is kept by _scope_parent
     own_of = tree_memo(tree, "standard_stream_restore.own_by_scope", lambda: _own_by_scope(tree))
     for scope, qualname in _scopes(tree):
         own = list(own_of[id(tree) if scope is tree else id(scope)])
         up = _scope_parent(tree, scope, parent_all)
         guard_names = _guard_names(own, sys_names)
+        closed = _closes_without_a_count(own, installed)
         for node in own:
             if not isinstance(node, _PAIR_NODES):
                 continue
@@ -272,6 +298,9 @@ def _module_findings(path: Path, tree: ast.Module) -> list[Finding]:
                 stream = _stream(target, sys_names)
                 if stream and _key(value) in saved and not _guarded(node, stream, up, sys_names, guard_names):
                     what = f"restores sys.{stream} from a saved value with no check that its own stream is still installed"
+                    findings.append(Finding(path, getattr(node, "lineno", 0), what, qualname))
+                elif stream and _key(value) in saved and closed:
+                    what = f"restores sys.{stream} around a stream that it closes: an overlapping block restores the closed one (share it and count the depth)"
                     findings.append(Finding(path, getattr(node, "lineno", 0), what, qualname))
             if isinstance(node, ast.Call):
                 func = node.func
@@ -336,6 +365,7 @@ def assert_standard_streams_restored_only_if_still_ours(
                     "  'I/O operation on closed file':",
                     "      if sys.stderr is devnull:",
                     "          sys.stderr = old",
+                    "  A block that closes its stream must share it between overlapping blocks and count the depth.",
                     f"  {listing}",
                 ]
             )
