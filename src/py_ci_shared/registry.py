@@ -85,6 +85,7 @@ INTERNAL_MODULES: dict[str, str] = {
     "_ci_markers": "Python versions, PEP 508 markers and which standard library modules an environment has, for the CI install gates and the import scanners",
     "_ci_uv": "private part of the CI install gates: what uv sync and uv run make of the environment of a project",
     "_patch_calls": "reads which name a patch or monkeypatch call replaces and with what, for the gates that judge patches, mocks and stubs",
+    "_numba_compiled": "private part of njit_fastmath_nan and njit_unsupported_calls: which functions of a module numba or torch.jit.script compiles, with which options",
     "_real_functions": "private part of stub_signature_parity: which function of the project a dotted name leads to, and how production code calls it",
     "_effect_inspections": "private part of effect_assertion_parity: which effects a test file inspects on a mock, and whether it runs on a real database",
     "_dart_source": "source-text helpers of dart_scanners: comment stripping, string masking, bracket matching, finding keys",

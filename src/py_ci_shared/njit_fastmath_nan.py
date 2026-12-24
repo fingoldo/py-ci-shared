@@ -7,11 +7,13 @@ passes the finiteness guard, ``min``/``argmax`` over NaN rows are arbitrary and 
 versions and from the numpy twin. Nothing raises; only the selection or score is wrong. mlframe fixed this by hand
 in 1768521c7, ed2bdda1a and e1828f6bd.
 
-What is reported: a function decorated with ``njit``/``jit``/``vectorize``/``guvectorize`` (resolved through
-imports of ``numba``) whose ``fastmath`` keyword is ``True`` or a flag collection with ``nnan``/``ninf``/``fast``,
-and whose own body (nested functions included, callees excluded) mentions ``isnan``/``isfinite``/``isinf``,
-``nan``/``inf`` attributes, ``float("nan")``/``float("inf")`` or a self-comparison ``x != x``. The flag value may be
-a literal, a set/list/tuple literal or a module-level constant naming one. A NaN-safe set such as
+What is reported: a function that ``njit``/``jit``/``vectorize``/``guvectorize`` of ``numba`` compiles, as its decorator or
+called with it (``fast = njit(...)``, ``njit(...)(plain)`` and ``**OPTIONS`` written in the same module are read, and so is
+a module that falls back to another ``njit`` when numba is missing), whose ``fastmath`` option is ``True`` or a flag
+collection with ``nnan``/``ninf``/``fast``, and whose own body (nested functions included, callees excluded) mentions
+``isnan``/``isfinite``/``isinf``, a reducer that skips NaN (``nansum``, ``nanmax``), ``nan``/``inf`` attributes,
+``float("nan")``/``float("inf")`` or compares a value with itself (``x != x``, ``a[i] == a[i]``). The flag value may be a
+literal, a set/list/tuple literal or a constant naming one. A NaN-safe set such as
 ``{"nsz", "arcp", "contract", "afn", "reassoc"}`` is the fix and is never reported.
 
 Suppress a reviewed kernel with ``# fastmath-nan-ok: <reason>`` on the decorator or ``def`` line.
@@ -35,16 +37,19 @@ from typing import Optional, Union
 from ._core import Baseline, Finding, ImportAliases, scan_python
 from ._core import walk as shared_walk
 from ._core.markers import has_marker, own_lines
+from ._core.shared_helpers import value_behind
+from ._numba_compiled import compiled_functions
 
 __all__ = ["RULE", "SUPPRESSION", "assert_njit_fastmath_nan", "find_njit_fastmath_nan"]
 
 RULE = "njit-fastmath-nan"
 SUPPRESSION = "# fastmath-nan-ok:"
 
-_DECORATORS = frozenset({"njit", "jit", "vectorize", "guvectorize", "cfunc", "stencil"})
 _NAN_FLAGS = frozenset({"nnan", "ninf", "fast"})
-_NAN_TESTS = frozenset({"isnan", "isfinite", "isinf", "nan", "inf", "NaN", "Inf", "NAN", "INF"})
-_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+_NAN_REDUCERS = frozenset(
+    f"nan{name}" for name in ("sum", "mean", "min", "max", "std", "var", "prod", "median", "percentile", "quantile", "argmin", "argmax", "cumsum", "cumprod")
+)
+_NAN_TESTS = frozenset({"isnan", "isfinite", "isinf", "nan", "inf", "NaN", "Inf", "NAN", "INF", "nan_to_num"}) | _NAN_REDUCERS
 
 
 def _module_constants(tree: ast.Module) -> dict[str, ast.expr]:
@@ -69,16 +74,6 @@ def _is_full_fastmath(value: ast.expr, constants: dict[str, ast.expr], depth: in
     return False
 
 
-def _numba_call(dec: ast.expr, aliases: ImportAliases) -> Optional[ast.Call]:
-    """The decorator call when it is ``numba.<njit|jit|...>(...)`` with arguments, else ``None``."""
-    if not isinstance(dec, ast.Call):
-        return None
-    name = aliases.qualified_name(dec)
-    if name is None or not name.startswith("numba.") or name.rsplit(".", 1)[-1] not in _DECORATORS:
-        return None
-    return dec
-
-
 def _is_float_literal_call(node: ast.Call) -> bool:
     if not (isinstance(node.func, ast.Name) and node.func.id == "float" and node.args):
         return False
@@ -87,10 +82,13 @@ def _is_float_literal_call(node: ast.Call) -> bool:
 
 
 def _is_self_comparison(node: ast.Compare) -> bool:
-    if len(node.ops) != 1 or not isinstance(node.ops[0], ast.NotEq):
+    """``x != x``, ``a[i] != a[i]`` and, for ``not (x == x)`` and ``if x == x``, the same with ``==``."""
+    if len(node.ops) != 1 or not isinstance(node.ops[0], (ast.NotEq, ast.Eq)):
         return False
     left, right = node.left, node.comparators[0]
-    return isinstance(left, ast.Name) and isinstance(right, ast.Name) and left.id == right.id
+    if not isinstance(left, (ast.Name, ast.Subscript, ast.Attribute)) or any(isinstance(part, ast.Call) for part in shared_walk(left)):
+        return False
+    return ast.dump(left) == ast.dump(right)
 
 
 def _nan_mention(func: ast.AST, aliases: ImportAliases) -> Optional[ast.AST]:
@@ -109,31 +107,22 @@ def _nan_mention(func: ast.AST, aliases: ImportAliases) -> Optional[ast.AST]:
 
 def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, lines: list[str]) -> list[Finding]:
     constants = _module_constants(tree)
-    out: list[Finding] = []
-    for func in (n for n in shared_walk(tree) if isinstance(n, _FUNCTIONS)):
-        for dec in func.decorator_list:
-            call = _numba_call(dec, aliases)
-            if call is None:
-                continue
-            flag = next((kw.value for kw in call.keywords if kw.arg == "fastmath"), None)
-            if flag is None or not _is_full_fastmath(flag, constants):
-                continue
-            hit = _nan_mention(func, aliases)
-            if hit is None:
-                continue
-            if has_marker(lines, SUPPRESSION, *own_lines(func)):
-                continue
-            out.append(
-                Finding(
-                    rel,
-                    func.lineno,
-                    RULE,
-                    f"'{func.name}' is compiled with NaN/inf-assuming fastmath but handles NaN/inf itself (line {getattr(hit, 'lineno', func.lineno)}): "
-                    "use a NaN-safe flag set (nsz, arcp, contract, afn, reassoc) or drop fastmath",
-                )
-            )
-            break
-    return out
+    out: dict[int, Finding] = {}
+    for func, options, at in compiled_functions(tree):
+        flag = options.get("fastmath")
+        if id(func) in out or flag is None or not _is_full_fastmath(value_behind(flag, tree), constants):
+            continue
+        hit = _nan_mention(func, aliases)
+        if hit is None or any(has_marker(lines, SUPPRESSION, *own_lines(place)) for place in (func, at)):
+            continue
+        out[id(func)] = Finding(
+            rel,
+            func.lineno,
+            RULE,
+            f"'{func.name}' is compiled with NaN/inf-assuming fastmath but handles NaN/inf itself (line {getattr(hit, 'lineno', func.lineno)}): "
+            "use a NaN-safe flag set (nsz, arcp, contract, afn, reassoc) or drop fastmath",
+        )
+    return list(out.values())
 
 
 def find_njit_fastmath_nan(

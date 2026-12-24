@@ -46,6 +46,15 @@ def test_cast_warn_logger_and_other_decorators_are_reported(tmp_path):
     assert _lines(tmp_path, src) == [12, 17, 23]
 
 
+def test_a_fallback_import_does_not_hide_the_kernels(tmp_path):
+    fallback = "try:\n    from numba import njit\nexcept ImportError:\n    from ._fallback import njit\n"
+    assert _lines(tmp_path, VIOLATION.replace("from numba import njit\n", fallback)) == [10]
+
+
+def test_a_plain_function_that_is_compiled_below_is_judged(tmp_path):
+    assert _lines(tmp_path, HEAD + "def med(x):\n    return np.median(x)\n\n\nfast = njit(cache=True)(med)\n") == [6]
+
+
 def test_negative_control_the_nearest_correct_code_is_not_reported(tmp_path):
     assert _lines(tmp_path, HEAD + "def med(x):\n    return np.median(x)\n") == []
     assert _lines(tmp_path, HEAD + "@njit\ndef m(x):\n    return np.mean(x)\n") == []

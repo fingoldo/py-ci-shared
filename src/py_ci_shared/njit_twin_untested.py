@@ -181,10 +181,26 @@ def _met(ob: _Obligation, ev: _Evidence) -> bool:
     return False
 
 
+def _says_no_numba(test: ast.expr) -> bool:
+    """``not FLAG``, ``FLAG is False``, ``FLAG is None``, alone or in a longer condition."""
+    for node in walk(test):
+        negated = node.operand if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not) else None
+        if isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], (ast.Is, ast.Eq)):
+            other = node.comparators[0]
+            negated = node.left if isinstance(other, ast.Constant) and not other.value else None
+        if negated is not None and any(_FLAG.match(name) for name in _names_in(negated)):
+            return True
+    return False
+
+
 def _refuses(node: "Union[ast.If, ast.IfExp]") -> bool:
-    """One arm of the test ends in ``raise``: without numba the function does not run, so there is no second implementation behind it."""
-    arms = (node.body, node.orelse) if isinstance(node, ast.If) else ()
-    return any(arm and isinstance(arm[-1], ast.Raise) for arm in arms)
+    """The arm that runs without numba raises and returns nothing before that: there is no second implementation in it."""
+    if not isinstance(node, ast.If):
+        return False
+    arm = node.body if _says_no_numba(node.test) else node.orelse
+    if not arm or not isinstance(arm[-1], ast.Raise):
+        return False
+    return not any(isinstance(part, ast.Return) and part.value is not None for statement in arm for part in walk(statement))
 
 
 def _flag_obligations(parsed: ParsedFile, kernels: "set[str]", lines: "list[str]") -> "list[_Obligation]":

@@ -125,6 +125,20 @@ def test_a_function_that_refuses_to_run_without_numba_has_no_second_implementati
     assert _rules(_corpus(tmp_path, {"m.py": both})) == [(RULE_FLAG, "m.py", both[: both.index("def clipped")].count("\n") + 1)]
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        "    if _HAS_NUMBA:\n        if t.ndim == 1:\n            return _kernel(t, w)\n        raise ValueError('ndim')\n    return t / w\n",
+        "    if _HAS_NUMBA:\n        if w:\n            return _kernel(t, w)\n        raise ValueError(w)\n    else:\n        return t / w\n",
+        "    if not _HAS_NUMBA:\n        if w:\n            return t / w\n        raise ValueError(w)\n    return _kernel(t, w)\n",
+    ],
+    ids=["falls-through", "else", "fallback-ends-in-raise"],
+)
+def test_a_raise_that_leaves_the_fallback_in_place_is_no_refusal(tmp_path, body):
+    kernel, _, _ = FRAC_DIFF.partition("def inverse")
+    assert _rules(_corpus(tmp_path, {"m.py": f"{kernel}def inverse(t, w):\n{body}"})) == [(RULE_FLAG, "m.py", 12)]
+
+
 def test_a_kernel_compiled_under_a_renamed_decorator_is_a_kernel(tmp_path):
     renamed = FRAC_DIFF.replace("import njit\n", "import njit as _njit\n").replace("@njit\n", "@_njit\n")
     assert _rules(_corpus(tmp_path, {"m.py": renamed})) == [(RULE_FLAG, "m.py", 12)]

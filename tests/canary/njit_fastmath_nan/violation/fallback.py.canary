@@ -1,0 +1,10 @@
+import numpy as np
+try:
+    from numba import njit
+except ImportError:
+    from ._numba_fallback import njit
+
+
+@njit(fastmath=True)
+def f(x):
+    return np.nan if np.isnan(x).any() else 0.0
