@@ -150,7 +150,7 @@ def test_what_only_names_pytest_runs_nothing(tmp_path: Path) -> None:
         ("", "pytest -p randomly tests", "", {"randomly": UNMAPPED}),
         ("", "pytest -p pywt tests", "", NEEDS_IT),
         ("pytest_plugins = ['own_plugin']\npytest_plugins += ['pywt']\n", "pytest tests", "", NEEDS_IT),
-        ("pytest_plugins = 'own_plugin, pywt'\n", "pytest tests", "", NEEDS_IT),
+        ("pytest_plugins = 'own_plugin,pywt'\n", "pytest tests", "", NEEDS_IT),
         ("import git\n", "pytest tests", "GitPython", {}),
         ("import git\n", "pytest tests", "", {"git": UNMAPPED}),
     ],

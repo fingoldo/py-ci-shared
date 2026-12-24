@@ -309,8 +309,9 @@ def _safe_parse(path: Path) -> Optional[ast.Module]:
     try:
         return parse_file(path)
     except (SourceReadError, SourceParseError) as exc:
-        # Also a syntactically VALID file with a deeply nested expression (a generated parser table, a long `a + a + ...`): one input's parser-resource failure is handled like an
-        # unparsable file instead of killing the whole run (and, under the process pool, an opaque worker death naming no file).
+        # Also a syntactically VALID file with a deeply nested expression (a generated parser table, a long `a + a + ...`): one input's
+        # parser-resource failure is handled like an unparsable file instead of killing the whole run (and, under the process pool, an
+        # opaque worker death naming no file).
         logger.debug("_safe_parse: %s skipped by the code audit: %s", path, exc)
         return None
 

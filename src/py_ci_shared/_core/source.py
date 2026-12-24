@@ -487,8 +487,9 @@ def _make_room(budget: int) -> None:
 def parse_text(text: str, filename: str = "<unknown>") -> ast.Module:
     """The AST of module *text*, shared between callers while the text is the same (module-sized text only); the tree is READ-ONLY.
 
-    The string counterpart of :func:`parse_source` for a gate that is handed source text. It raises ``SyntaxError`` / ``ValueError`` as ``ast.parse`` does, so a caller keeps
-    its own decision about an unparsable text. *filename* is only for the error message and the nodes' ``filename``; a text that was already parsed returns the first tree.
+    The string counterpart of :func:`parse_source` for a gate that is handed source text. It raises ``SyntaxError`` / ``ValueError`` as
+    ``ast.parse`` does, so a caller keeps its own decision about an unparsable text. *filename* is only for the error message and the nodes'
+    ``filename``; a text that was already parsed returns the first tree.
     """
     if len(text) < _TEXT_MIN_CHARS:
         return quiet_parse(text, filename)
