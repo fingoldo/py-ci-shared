@@ -39,6 +39,7 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any, Callable, Optional, Union
 
+from ._core.ast_try import TRY_NODES
 from ._core import Finding, ImportAliases, ParsedFile, ScanResult, child_nodes
 from ._core import walk as shared_walk
 from ._core.markers import has_marker, own_lines
@@ -108,7 +109,6 @@ _SAFE_WRAPPERS = frozenset({"type", "isinstance", "issubclass", "getattr", "hasa
 #: A call whose name contains one of these scrubs what it is given (``redact_secrets(str(e))``), so it is not a sink.
 DEFAULT_SANITIZERS: tuple[str, ...] = ("redact", "sanitize", "sanitise", "scrub", "mask")
 _TRACEBACK_PRINTERS = frozenset({"print_exc", "format_exc", "print_exception", "format_exception"})
-_TRY_TYPES: tuple[type, ...] = (ast.Try,) + ((getattr(ast, "TryStar"),) if hasattr(ast, "TryStar") else ())
 
 
 def _final_name(func: ast.AST) -> Optional[str]:
@@ -254,7 +254,7 @@ def _file_findings(parsed: ParsedFile, callees: frozenset[str], sinks: frozenset
     lines = parsed.lines
     out: list[Finding] = []
     for node in shared_walk(tree):
-        if not isinstance(node, _TRY_TYPES) or not resolver.in_body(node.body):  # type: ignore[attr-defined]
+        if not isinstance(node, TRY_NODES) or not resolver.in_body(node.body):  # type: ignore[attr-defined]
             continue
         for handler in node.handlers:  # type: ignore[attr-defined]
             if has_marker(lines, MARKER, *own_lines(handler)):

@@ -51,6 +51,7 @@ import ast
 from pathlib import Path
 from typing import Optional, Union
 
+from ._core.ast_try import TRY_NODES
 from ._core.scopes import own_nodes
 from ._core import Baseline, Finding, ImportAliases, scan_python
 from ._core.node_index import walk as _fast_walk
@@ -70,7 +71,6 @@ _DUMPERS = frozenset({"json.dump", "pickle.dump", "yaml.dump", "yaml.safe_dump",
 _FILE_WRITERS = frozenset({"write_text", "write_bytes"})
 _CACHE_WRITERS = frozenset({"set", "put", "save"})
 _CACHE_RECEIVER = ("cache", "store", "persist")
-_TRY_TYPES: tuple[type, ...] = (ast.Try,) + ((getattr(ast, "TryStar"),) if hasattr(ast, "TryStar") else ())
 
 
 def _dotted(node: ast.AST) -> str:
@@ -179,7 +179,7 @@ def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, source: str
     for scope in [tree, *(n for n in _fast_walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)))]:
         trailing = list(own_nodes(scope.body, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)))
         for node in trailing:
-            if not isinstance(node, _TRY_TYPES):
+            if not isinstance(node, TRY_NODES):
                 continue
             body: list[ast.stmt] = getattr(node, "body", [])
             if not _probes_hardware(body, aliases):

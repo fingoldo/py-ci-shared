@@ -36,6 +36,7 @@ import ast
 from collections.abc import Iterator
 from pathlib import Path
 
+from ._core.ast_try import TRY_NODES
 from ._core.node_index import dotted_name
 from ._core import parse_file, qualified_functions
 from ._core.node_index import walk as _fast_walk
@@ -46,8 +47,6 @@ __all__ = [
     "imported_top_level",
     "parse",
 ]
-
-_TRY_TYPES: tuple[type, ...] = (ast.Try,) + ((getattr(ast, "TryStar"),) if hasattr(ast, "TryStar") else ())
 
 
 def parse(path: Path | str) -> ast.Module:
@@ -94,7 +93,7 @@ def _module_scope(body: list[ast.stmt]) -> Iterator[ast.stmt]:
         if isinstance(node, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)):
             stack.extend(node.body)
             stack.extend(getattr(node, "orelse", []))
-        elif isinstance(node, _TRY_TYPES):
+        elif isinstance(node, TRY_NODES):
             stack.extend(getattr(node, "body", []))
             for handler in getattr(node, "handlers", []):
                 stack.extend(handler.body)

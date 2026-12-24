@@ -17,6 +17,7 @@ strings), or a name imported from a module outside the scan (``p.kind is inspect
 from __future__ import annotations
 
 import ast
+from ._core.ast_try import TRY_NODES
 from ._core.unparse import unparse_stable
 import logging
 import os
@@ -31,8 +32,6 @@ from ._core.node_index import walk as _fast_walk
 __all__ = ["assert_no_identity_comparisons", "find_identity_comparisons", "string_constant_names"]
 
 logger = logging.getLogger(__name__)
-
-_TRY_TYPES: tuple[type, ...] = (ast.Try,) + ((getattr(ast, "TryStar"),) if hasattr(ast, "TryStar") else ())
 
 
 def _stringish(node: ast.AST, known: "set[str] | frozenset[str]" = frozenset()) -> bool:
@@ -63,7 +62,7 @@ def _scope_statements(body: list[ast.stmt]) -> Iterator[ast.stmt]:
         if isinstance(node, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)):
             stack.extend(node.body)
             stack.extend(getattr(node, "orelse", []))
-        elif isinstance(node, _TRY_TYPES):
+        elif isinstance(node, TRY_NODES):
             stack.extend(getattr(node, "body", []))
             for handler in getattr(node, "handlers", []):
                 stack.extend(handler.body)

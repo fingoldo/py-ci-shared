@@ -42,6 +42,24 @@ def test_no_isinstance_test_names_plain_ast_try_outside_the_constant() -> None:
     assert not offenders, f"isinstance tests on ast.Try that skip ast.TryStar; use TRY_NODES: {offenders}"
 
 
+def test_no_search_and_no_table_names_plain_ast_try_alone() -> None:
+    """``nodes_of(tree, ast.Try)`` and ``_COMPOUND = (ast.With, ast.Try)`` skip ``except*`` like the isinstance test does."""
+    offenders = []
+    for path in sorted(_SRC.rglob("*.py")):
+        if path.name == "ast_try.py" and path.parent.name == "_core":
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        types = {id(part) for node in ast.walk(tree) if isinstance(node, ast.Subscript) for part in ast.walk(node.slice)}  # `dict[int, ast.Try]`
+        for node in ast.walk(tree):
+            if id(node) in types:
+                continue
+            is_search = isinstance(node, ast.Call) and any(isinstance(arg, ast.Attribute) and arg.attr == "Try" for arg in node.args)
+            is_table = isinstance(node, (ast.Tuple, ast.Set)) and any(isinstance(item, ast.Attribute) and item.attr == "Try" for item in node.elts)
+            if (is_search or is_table) and "TryStar" not in ast.dump(node):
+                offenders.append(f"{path.relative_to(_SRC)}:{node.lineno}")
+    assert offenders == [], f"ast.Try without ast.TryStar; use TRY_NODES: {offenders}"
+
+
 @pytest.mark.skipif(not _EXCEPT_STAR_AVAILABLE, reason="except* needs Python 3.11+")
 def test_broad_except_scanner_finds_a_swallow_in_an_except_star(tmp_path: Path) -> None:
     (tmp_path / "m.py").write_text(

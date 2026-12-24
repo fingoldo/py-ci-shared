@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Baseline, Finding, scan_python, walk
+from ._core.ast_try import TRY_NODES
 from ._core.markers import has_marker
 from ._core.unparse import unparse_stable
 from ._core.source import spelled_out
@@ -82,7 +83,7 @@ _NOT_HW = re.compile(r"penalty|_reg|norm|loss|lambda|alpha|weight", re.IGNORECAS
 #: A count or size name, not a ratio over one (``_BLOCKS_PER_SM`` is reported by the ratio rule).
 _RATIO_NAME = re.compile(r"PER_?SM|PER_|SHARE|FRACTION|MULT|WAVES", re.IGNORECASE)
 _RATIO_CONST = re.compile(r"PER_SM|WAVES|_SHARE$|^SHARE$|BLOCKS_PER|L2_?FRACTION|SM_MULT", re.IGNORECASE)
-_COMPOUND = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try)
+_COMPOUND = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, *TRY_NODES)
 
 
 def _number(node: ast.AST) -> "Optional[float]":

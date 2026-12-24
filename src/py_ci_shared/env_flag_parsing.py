@@ -31,6 +31,7 @@ import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 
+from ._core.ast_try import TRY_NODES
 from ._core import ImportAliases, ScanResult, nodes_of, parent_of, scan_python
 from ._core.node_index import child_nodes
 from ._core.node_index import walk as _fast_walk
@@ -245,7 +246,6 @@ _NUMBER_TESTS = frozenset({"isdigit", "isdecimal", "isnumeric", "fullmatch", "ma
 #: A call that somebody hears of: a log line above debug, a printed line, the end of the program or of a test.
 _HEARD = re.compile(r"warn|error|exception|critical|fatal|info|log|print|write|echo|say|exit|abort|fail|skip|report|notify", re.IGNORECASE)
 _CATCH_A_TYPO = frozenset({"ValueError", "Exception", "BaseException"})
-_TRY = tuple(getattr(ast, name) for name in ("Try", "TryStar") if hasattr(ast, name))
 
 
 def _answers(nodes: Iterable[ast.AST]) -> bool:
@@ -283,7 +283,7 @@ def _around(call: ast.Call, ctx: _Ctx) -> str | None:
     child: ast.AST = call
     parent = parent_of(ctx.tree, call)
     while parent is not None and not isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-        if isinstance(parent, _TRY) and any(child is statement for statement in parent.body):
+        if isinstance(parent, TRY_NODES) and any(child is statement for statement in parent.body):
             handler = next((h for h in parent.handlers if _catches_a_typo(h.type, ctx.tree)), None)
             if handler is not None:
                 return "" if _answers(handler.body) else "the handler takes another value without a word"

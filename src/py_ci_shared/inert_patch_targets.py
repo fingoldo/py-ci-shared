@@ -53,6 +53,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+from ._core.ast_try import TRY_NODES
 from ._core.node_index import names_read
 from ._core import DEFAULT_EXCLUDE, child_nodes, iter_files, nodes_of, relative_posix, scan_python
 from ._core.node_index import walk as _fast_walk
@@ -127,9 +128,6 @@ def _bound_names(target: ast.expr) -> "list[str]":
     return []
 
 
-_TRY_TYPES: tuple[type, ...] = (ast.Try,) + ((getattr(ast, "TryStar"),) if hasattr(ast, "TryStar") else ())
-
-
 def _module_scope(body: "list[ast.stmt]") -> Iterator[ast.stmt]:
     """Statements that bind at MODULE scope: the body and every ``if``/``try``/``with``/loop body in it -- these
     projects put bindings inside `try:`/`if TYPE_CHECKING:`/`if sys.platform` blocks -- but never a function's or a
@@ -141,7 +139,7 @@ def _module_scope(body: "list[ast.stmt]") -> Iterator[ast.stmt]:
         if isinstance(node, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)):
             stack.extend(node.body)
             stack.extend(getattr(node, "orelse", []))
-        elif isinstance(node, _TRY_TYPES):
+        elif isinstance(node, TRY_NODES):
             stack.extend(getattr(node, "body", []))
             for handler in getattr(node, "handlers", []):
                 stack.extend(handler.body)
@@ -174,7 +172,7 @@ def _record_bindings(node: ast.stmt, bound: set[str], imported: set[str]) -> Non
         bound.add(node.name)
     else:
         _record_target_bindings(node, bound)
-    if isinstance(node, _TRY_TYPES):
+    if isinstance(node, TRY_NODES):
         bound.update(h.name for h in getattr(node, "handlers", []) if h.name)
     # A walrus at module scope binds a module name too.
     if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):

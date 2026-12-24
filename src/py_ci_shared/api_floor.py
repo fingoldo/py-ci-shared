@@ -49,6 +49,7 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 from ._core import Baseline, CorpusError, Finding, ImportAliases, ParsedFile, nodes_of, read_source, scan_python
+from ._core.ast_try import TRY_NODES
 from ._core.cache_files import cache_home, drop_old_entries, read_cache_json, user_cache_dir, write_cache_json
 from ._core import walk as shared_walk
 from ._core.shared_helpers import leaves
@@ -173,8 +174,7 @@ def _guarded_spans(tree: ast.Module) -> Iterator[range]:
 
 
 def _try_spans(tree: ast.Module) -> Iterator[range]:
-    try_types: tuple[type, ...] = (ast.Try,) + ((getattr(ast, "TryStar"),) if hasattr(ast, "TryStar") else ())
-    for node in nodes_of(tree, *try_types):
+    for node in nodes_of(tree, *TRY_NODES):
         if any(_handler_names(h) & _GUARD_EXCEPTIONS for h in getattr(node, "handlers")):
             for stmt in getattr(node, "body"):
                 yield _span(stmt)

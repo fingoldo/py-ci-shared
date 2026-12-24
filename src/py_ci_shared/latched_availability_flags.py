@@ -30,6 +30,7 @@ from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Optional, Union
 
+from ._core.ast_try import TRY_NODES
 from ._core.scan import scan_roots_excluding
 from ._core import child_nodes, ImportAliases, qualified_functions, ScanResult, unparsed_listing
 from ._core.node_index import walk as _fast_walk
@@ -51,7 +52,6 @@ _CACHE_DECORATORS = frozenset({"functools.cache", "functools.lru_cache", "functo
 _BROAD = frozenset({"Exception", "BaseException"})
 _BROAD_QUALIFIED = _BROAD | {f"builtins.{name}" for name in _BROAD}
 
-_TRY_TYPES: tuple[type, ...] = (ast.Try,) + ((getattr(ast, "TryStar"),) if hasattr(ast, "TryStar") else ())
 _FunctionNode = Union[ast.FunctionDef, ast.AsyncFunctionDef]
 
 
@@ -87,7 +87,7 @@ def _module_level_names(tree: ast.Module) -> set[str]:
         elif isinstance(node, (ast.If, ast.With, ast.AsyncWith)):
             stack.extend(node.body)
             stack.extend(getattr(node, "orelse", []))
-        elif isinstance(node, _TRY_TYPES):
+        elif isinstance(node, TRY_NODES):
             stack.extend(getattr(node, "body", []))
             for handler in getattr(node, "handlers", []):
                 stack.extend(handler.body)
@@ -151,7 +151,7 @@ def _cached_falsy_returns(path: Path, qualname: str, function: _FunctionNode, ow
         return []
     out: list[Finding] = []
     for node in own:
-        if not isinstance(node, _TRY_TYPES):
+        if not isinstance(node, TRY_NODES):
             continue
         for handler in getattr(node, "handlers", []):
             if not _is_broad(handler, aliases):
@@ -179,7 +179,7 @@ def _findings(scan: ScanResult) -> list[Finding]:
             if not declared_global:
                 continue
             for node in own:
-                if not isinstance(node, _TRY_TYPES):
+                if not isinstance(node, TRY_NODES):
                     continue
                 for handler in getattr(node, "handlers", []):
                     if not _is_broad(handler, aliases):
