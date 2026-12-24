@@ -1725,6 +1725,13 @@ since = "1.21.0"
 summary = "Opt-in pytest plugin: credentials redacted from every report, ``os.environ`` restored after collection and ``.env`` fixtures, per-test env leaks by key"
 
 [[gate]]
+name = "sensitive_reexports"
+kind = "gate"
+entries = ["assert_sensitive_reexports"]
+since = "1.23.28"
+summary = "Flags a sensitive library imported through a sibling module, where the gates that match qualified names cannot see it"
+
+[[gate]]
 name = "sentinel_or_fallback"
 kind = "gate"
 entries = ["assert_no_sentinel_or_fallback"]

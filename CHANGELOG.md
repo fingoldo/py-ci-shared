@@ -4,6 +4,7 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.28)
 
+- New gate `sensitive_reexports`: flags a relative import of a name that the target module got by importing a sensitive library, which other gates cannot resolve.
 - New gate `option_effects`: every optional parameter of a listed function changes the answer, raises or is warned about.
 - `vacuous_assertions` also flags `or True`, `len(x) >= 0` and an `or x is not None` tail whose other operands are all about `x`.
 - `env_flag_parsing` also judges a read whose variable name is not a literal when the value is compared with 1, true or yes.
