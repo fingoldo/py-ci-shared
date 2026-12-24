@@ -100,8 +100,8 @@ class Sample(NamedTuple):
 
 
 def registered() -> "dict[str, Scanner]":
-    """``{registry key: scanner}``, without the ones that the registry binds arguments to."""
-    return {key: scanner for key, scanner in code_audit.get_scanners().items() if not isinstance(scanner, functools.partial)}
+    """``{registry key: scanner}``. Where the registry binds arguments to a scanner, the function itself: that is what its tests call, with their own arguments."""
+    return {key: scanner.func if isinstance(scanner, functools.partial) else scanner for key, scanner in code_audit.get_scanners().items()}
 
 
 def sample_of(key: str, scanner: Scanner, args: "tuple[Any, ...]", options: "dict[str, Any]") -> Optional[Sample]:

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from py_ci_shared.code_audit import (
     scan_llm_call_missing_max_tokens_cap,
 )
@@ -83,3 +85,22 @@ def f():
     return 1
 ''')
     assert scan_llm_call_missing_max_tokens_cap(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    "call, reported",
+    [
+        ("m.generate(p, **{'max_tokens': 2000})", 0),
+        ("opts = {'max_tokens': 2000}\nm.generate(p, **opts)", 0),
+        ("m.generate(p, **kwargs)", 0),
+        ("m.generate(p, **{'max_tokens': 0})", 1),
+        ("m.generate(p, **{'temperature': 1})", 1),
+        ("def use():\n    m.generate(p)", 1),
+        ("def use(m):\n    m.generate(p)", 0),
+        ("def use():\n    m = object()\n    m.generate(p)", 0),
+    ],
+    ids=["dict-display", "named-dict", "unreadable", "zero", "other-keys", "module-name", "parameter", "other-local"],
+)
+def test_a_cap_through_a_spread_and_a_provider_name_of_another_scope(call: str, reported: int, tmp_path: Path) -> None:
+    (tmp_path / "a.py").write_text(f"m = get_llm_provider('x')\n{call}\n", encoding="utf-8")
+    assert len(scan_llm_call_missing_max_tokens_cap(tmp_path)) == reported
