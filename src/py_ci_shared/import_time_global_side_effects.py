@@ -42,6 +42,9 @@ where hundreds of one-off scripts legitimately configure logging and nothing imp
 dotted path from ``root``'s own name (``scripts.lang_onboarding.x``) or by any trailing part of it (``lang_onboarding.x``,
 ``x``), so a ``sys.path`` insert in the importer still resolves.
 
+With ``imported_by`` only, one shape more: ``device-mask``, a write of ``*_VISIBLE_DEVICES``, ``*DISABLE_GPU`` or ``NUMBA_DISABLE_*`` to the environment. A module
+that a test imports hides the device from every later test of the process. A script that nothing imports may hide it from itself.
+
 Usage in a consumer's meta test::
 
     from py_ci_shared.import_time_global_side_effects import assert_import_time_global_side_effects
@@ -53,6 +56,7 @@ Usage in a consumer's meta test::
 from __future__ import annotations
 
 import ast
+import re
 from ._core.ast_try import TRY_NODES
 from collections.abc import Iterator
 from pathlib import Path
@@ -62,6 +66,7 @@ from ._core import Baseline, Finding, ImportAliases, ParsedFile, child_nodes, sc
 from ._core import walk as shared_walk
 from ._core.aliases import resolve_relative
 from ._core.shared_helpers import argument, is_main_guard
+from .import_side_effects import import_time_env_mutations
 
 __all__ = ["RULE", "assert_import_time_global_side_effects", "find_import_time_global_side_effects"]
 
@@ -212,6 +217,17 @@ def _call_locations(call: ast.Call, in_catch: bool, aliases: ImportAliases, boun
                 yield call.lineno, "root-logger", f"mutates root logger .handlers via .{func.attr}(...)"
 
 
+_DEVICE_MASK = re.compile(r"\b(\w*_VISIBLE_DEVICES|\w*DISABLE_GPU|NUMBA_DISABLE_\w+)\b")
+
+
+def _device_masks(parsed: ParsedFile) -> Iterator[Finding]:
+    for line, text in import_time_env_mutations(parsed.tree):
+        named = _DEVICE_MASK.search(text)
+        if named:
+            message = f"{text} hides a device or switches the compiler off at import time; do it in the `__main__` block, or with monkeypatch in the test"
+            yield Finding(parsed.rel, line, RULE, message, key=f"{parsed.rel}::device-mask:{named.group(1)}")
+
+
 def _scan_file(parsed: ParsedFile) -> list[Finding]:
     aliases = ImportAliases.from_tree(parsed.tree)
     bound = _root_logger_names(parsed.tree, aliases)
@@ -321,6 +337,8 @@ def find_import_time_global_side_effects(
         reached = _imported_files(files, list(importer_scan), _dotted_root(Path(root).resolve()))
         files = [f for f in files if f.rel in reached]
     out = [finding for f in files for finding in _scan_file(f)]
+    if imported_by is not None:
+        out += [finding for f in files for finding in _device_masks(f)]
     return sorted(out, key=lambda f: (f.path, f.line))
 
 

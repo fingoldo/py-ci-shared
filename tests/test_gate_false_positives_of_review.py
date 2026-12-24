@@ -180,3 +180,13 @@ def test_a_silenced_patch_of_a_name_the_module_lacks_is_reported(tmp_path, modul
     root = _tree(tmp_path, {"src/pkg/__init__.py": "", "src/pkg/facade.py": module, "tests/test_a.py": test})
     found = find_inert_patches([root / "tests"], [root / "src"], use_git=False)
     assert len(found) == expected, found
+
+
+@pytest.mark.parametrize("imported, expected", [(True, 1), (False, 0)])
+def test_an_imported_module_that_hides_the_gpu_is_reported(tmp_path, imported, expected):
+    from py_ci_shared.import_time_global_side_effects import find_import_time_global_side_effects
+
+    files = {"src/bench.py": "import os\nos.environ['CUDA_VISIBLE_DEVICES'] = ''\nos.environ['TQDM_DISABLE'] = '1'\n", "tests/test_a.py": "import bench\n"}
+    root = _tree(tmp_path, files)
+    found = find_import_time_global_side_effects(root / "src", imported_by=root / "tests" if imported else None, use_git=False)
+    assert len(found) == expected, found
