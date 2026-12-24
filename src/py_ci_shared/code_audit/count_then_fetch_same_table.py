@@ -71,6 +71,10 @@ def _named(piece: ast.expr) -> str:
     return f"{INTERPOLATION}_" + re.sub(r"\W+", "_", unparse_stable(piece))
 
 
+#: A comment of SQL, or a quoted text, which keeps what looks like one.
+_COMMENTS = re.compile(r"""('[^']*'|"[^"]*")|--[^\n]*|/\*.*?\*/""", re.S)
+
+
 def _words(sql: str) -> "tuple[list[str], list[str]]":
     """The words of *sql*, outside quotes in lower case, and the same list with "" for each word that stands in brackets."""
     said, own, depth = [], [], 0
@@ -111,13 +115,13 @@ def _query(call: ast.Call, tree: ast.Module) -> "_Query | None":
     Its rows are decided by all that stands before its own SELECT (a WITH), a DISTINCT, all from its own FROM up to an ORDER BY, and the parameters. A LIMIT
     in brackets bounds a subquery, so it makes no page of this statement; it is part of the text that is compared.
     """
-    sql = executed_sql(call, tree, unknown=_named)
+    sql = _COMMENTS.sub(lambda m: m.group(1) or " ", executed_sql(call, tree, unknown=_named))
     said, own = _words(sql)
     if "select" not in own or "from" not in own[own.index("select") :] or not _PAGINATION.isdisjoint(own):
         return None
     select = own.index("select")
     start = own.index("from", select)
-    end = min(own.index(word, start) if word in own[start:] else len(own) for word in ("order", ";"))
+    end = min(own.index(word, start) if word in own[start:] else len(own) for word in ("order", "for", ";"))
     distinct = said[select + 1 : select + 2] if said[select + 1] == "distinct" else []
     given = [*call.args[1:], *(k.value for k in call.keywords if k.arg in _PARAMETERS)]
     rows = (*said[:select], *distinct, *said[start:end], *map(unparse_stable, given))

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import ast
 import re
 from pathlib import Path
 
 from .._core.corpus import iter_files_pruned
-from .._core.source import code_text, spelled_out
+from .._core.source import SourceReadError, code_text, read_source, spelled_out
 from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, not_ignored
 
 __all__ = ["scan_column_no_write_path"]
@@ -114,13 +115,40 @@ def _collect_sql_declarations(root: Path, sql_root: Path) -> tuple[dict[str, lis
     return declarations, sql_texts
 
 
+def _statements(source: str, tree: ast.Module) -> list[str]:
+    """One piece of code for each function and one for the statements of the module or a class body, each without blank lines: the rules below cut a text
+    there, and a comment between a statement and the names it writes must not part them."""
+    pieces: list[str] = []
+    bodies: "list[list[ast.stmt]]" = [tree.body]
+    while bodies:
+        rest: list[ast.stmt] = []
+        for node in bodies.pop():
+            if isinstance(node, ast.ClassDef):
+                bodies.append([*node.body])
+                rest += [ast.Expr(value=decorator, **_position(decorator)) for decorator in node.decorator_list]
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                pieces.append(code_text(source, node))
+            else:
+                rest.append(node)
+        pieces.append(code_text(source, *rest))
+    return [re.sub(r"\n\s*\n", "\n", piece) for piece in pieces]
+
+
+def _position(node: ast.expr) -> "dict[str, int]":
+    return {"lineno": node.lineno, "col_offset": node.col_offset, "end_lineno": node.end_lineno or node.lineno, "end_col_offset": node.end_col_offset or 0}
+
+
 def _collect_py_corpus(root: Path, exclude_dirs: frozenset[str]) -> tuple[list[str], set[str]]:
     """Every .py source text under root without its comments and docstrings (they write and read nothing), plus the names read by a SELECT in it."""
     corpus: list[str] = []
     read_names: set[str] = set()
     for py in _iter_py_files(root, exclude_dirs):
-        source, tree = py.read_text(encoding="utf-8", errors="replace"), _safe_parse(py)
-        text = spelled_out(source) if tree is None else code_text(source, *tree.body)
+        try:
+            source = read_source(py)  # decoded as the tree is, so that the positions of the one fit the other
+        except SourceReadError:
+            source = py.read_text(encoding="utf-8", errors="replace")
+        tree = _safe_parse(py)
+        text = spelled_out(source) if tree is None else ";".join(_statements(source, tree))
         corpus.append(text)
         read_names.update(_select_names(text))
     return corpus, read_names

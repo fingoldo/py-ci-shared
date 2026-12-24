@@ -143,6 +143,7 @@ v1.23.27 was tagged but never published (its Release run failed on lint and type
 - `sync_and_push` finishes a merge that deletes a file, or that brings more files than fit into one command line, after a hook has rewritten something; and when the line-ending hook rewrote a committed file it stops at once and names the file, since the push takes the commit and every retry failed in the same way.
 - `embedded_postgres.fetch`: of two processes that need the binaries at once, one downloads and the other waits; the cache names its version, so another version replaces it, as a whole or, while a server runs from it, not at all; `fresh_database` returns a URI for a URI.
 - `black_filtered_apply` keeps one-line statements and packed calls also where Black inserts a blank line nearby, and splits its first look into command lines that Windows can run.
+- **Behaviour change** (code audit): the two `getattr` scanners no longer take a foreign class for a class of the tree that shares its name, or an annotated parameter for that class after the function has bound it again. `column_no_write_path` finds a write behind a comment, in another statement of the same function or module, or in a decorator, and reads a file in any declared encoding. A logger, a configuration object, a request parameter and a provider factory count under the name the file gives them, and a comment or `FOR UPDATE` no longer hides a count-then-fetch. Nothing to do; drop baseline lines that are reported stale.
 
 ## 1.23.27
 

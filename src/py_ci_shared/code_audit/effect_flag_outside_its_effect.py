@@ -132,7 +132,10 @@ def _only_logs(block: list[ast.stmt], aliases: ImportAliases) -> bool:
         return False
     for call in calls:
         *_, receiver, function = ["", *(aliases.qualified_name(call) or "").split(".")]
-        if receiver not in _LOGGING_RECEIVERS and (receiver or function not in {"print", "str", "len", "type", "repr"}):
+        owner = call.func.value if isinstance(call.func, ast.Attribute) else None
+        written = owner.id if isinstance(owner, ast.Name) else (owner.attr if isinstance(owner, ast.Attribute) else "")  # ``LOG as logger``
+        logs = any(name.lower() in _LOGGING_RECEIVERS or name.lower().endswith(("logger", "_log")) for name in (receiver, written))
+        if not logs and (receiver or function not in {"print", "str", "len", "type", "repr"}):
             return False
     return True
 

@@ -37,7 +37,8 @@ def _makes_provider(node: ast.AST, aliases: ImportAliases) -> bool:
     in autopsia, where wrapping nine call sites for an attempt archive silently retired a live finding: the
     baselined uncapped call in ``parse.py`` stopped being reported, and nothing about the call had changed.
     """
-    return any(isinstance(inner, ast.Call) and aliases.is_called(inner, "get_llm_provider") for inner in walk_nodes(node))
+    calls = (inner for inner in walk_nodes(node) if isinstance(inner, ast.Call))  # also ``build as get_llm_provider``, the name in this file
+    return any(aliases.is_called(call, "get_llm_provider") or (isinstance(call.func, ast.Name) and call.func.id == "get_llm_provider") for call in calls)
 
 
 def scan_llm_call_missing_max_tokens_cap(

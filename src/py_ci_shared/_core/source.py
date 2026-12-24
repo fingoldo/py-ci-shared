@@ -195,7 +195,9 @@ def code_text(source: str, *nodes: ast.AST) -> str:
         for statement in nodes_of(node, ast.Expr):
             if isinstance(statement.value, ast.Constant) and isinstance(statement.value.value, str):
                 _blank(lines, statement.value)
-    return spelled_out("\n\n".join(_ADJACENT.sub("", segment(lines, node) or "") for node in nodes))
+    # The position of a function or a class begins behind its decorators, and these hold code too: ``@query("UPDATE ...")``.
+    texts = ["\n".join(segment(lines, part) or "" for part in (*getattr(node, "decorator_list", ()), node)) for node in nodes]
+    return spelled_out("\n\n".join(_ADJACENT.sub("", text) for text in texts))
 
 
 _ESCAPED = re.compile(r"\\\\|\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|([0-7]{1,3})|N\{([^}\n]+)\}|\r?\n)")

@@ -31,7 +31,8 @@ def _source_of(node: ast.expr | None, aliases: ImportAliases) -> str:
     """The request source that a call like ``Query(...)`` names, else ``""``; ``Path`` of pathlib is none."""
     if not isinstance(node, ast.Call) or aliases.qualified_name(node) == "pathlib.Path":
         return ""
-    return next((name for name in aliases.called_names(node) if name in _REQUEST_SOURCES), "")
+    written = (node.func.id,) if isinstance(node.func, ast.Name) else ()  # ``QueryParam as Query``
+    return next((name for name in (*aliases.called_names(node), *written) if name in _REQUEST_SOURCES), "")
 
 
 def _annotated_source(annotation: ast.expr | None, aliases: ImportAliases) -> str:

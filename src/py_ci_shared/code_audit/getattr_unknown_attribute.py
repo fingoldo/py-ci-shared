@@ -7,12 +7,12 @@ from pathlib import Path
 
 from .._core.aliases import ImportAliases
 from .._core.node_index import nodes_of
-from .._core.shared_helpers import ASSIGNMENTS, annotated_class, assigned_names, constant_of, name_bindings, value_behind
+from .._core.shared_helpers import ASSIGNMENTS, assigned_names, constant_of, name_bindings, value_behind
 
 from ._base import walk_tree, Finding, _arg_names, module_level_names, setattr_names, walk_nodes, child_nodes
 from ._base import _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse
 from ._batched import corpus_index, merge_sets, merge_tuple
-from ._class_bases import FOREIGN_BASES, ClassFamilies, base_names
+from ._class_bases import FOREIGN_BASES, ClassFamilies, base_names, modules_of, own_annotated, own_class_called, rebound_parameters, tree_modules
 
 __all__ = ["scan_getattr_unknown_attribute"]
 
@@ -70,6 +70,7 @@ def _class_attribute_names(root: Path, exclude_dirs: frozenset[str]) -> set[str]
     survives all four widenings.
     """
     names: set[str] = set()
+    modules = modules_of(root, exclude_dirs)
     for py in _iter_py_files(root, exclude_dirs):
         tree = _safe_parse(py)
         if tree is None:
@@ -81,7 +82,7 @@ def _class_attribute_names(root: Path, exclude_dirs: frozenset[str]) -> set[str]
         for node in nodes_of(tree, ast.ClassDef, ast.Attribute):
             if isinstance(node, ast.ClassDef):
                 _add_class_body_names(node, names)
-                names.update(*(FOREIGN_BASES.get(base, ()) for base in base_names(node, aliases)))
+                names.update(*(FOREIGN_BASES.get(base, ()) for base in base_names(node, aliases, modules)))
             else:
                 names.add(node.attr)
     return names
@@ -131,12 +132,13 @@ def _in_tree_classes(root: Path, exclude_dirs: frozenset[str]) -> tuple[set[tupl
     """``({(class defined in the tree, one of its bases)}, classes with dynamic attribute binding)``."""
     bases: set[tuple[str, str]] = set()
     dynamic: set[str] = set()
+    modules = modules_of(root, exclude_dirs)
     for py in _iter_py_files(root, exclude_dirs):
         tree = _safe_parse(py)
         if tree is None:
             continue
         aliases = ImportAliases.from_tree(tree)
-        bases.update((node.name, base) for node in nodes_of(tree, ast.ClassDef) for base in base_names(node, aliases))
+        bases.update((node.name, base) for node in nodes_of(tree, ast.ClassDef) for base in base_names(node, aliases, modules))
         dynamic |= _dynamic_attribute_classes(tree)
     return bases, dynamic
 
@@ -162,7 +164,7 @@ def _own_classes(root: Path, exclude_dirs: frozenset[str]) -> set[str]:
     return {name for name in names if families.is_own(name, dynamic)}
 
 
-def _receivers_defined_in_tree(tree: ast.Module, classes: set[str]) -> set[int]:
+def _receivers_defined_in_tree(tree: ast.Module, classes: set[str], modules: "frozenset[str]") -> set[int]:
     """``{id(receiver_node)}`` for every ``getattr`` receiver this module can PROVE is an instance
     of one of *classes*, the ones the scanned tree defines completely.
 
@@ -190,7 +192,7 @@ def _receivers_defined_in_tree(tree: ast.Module, classes: set[str]) -> set[int]:
     # overhead, which was ~40s of the audit's ~70s on this repository; this pass is linear with a small constant.
     bound: dict[int, set[str]] = {}
     names: dict[int, list[ast.Name]] = {}
-    _collect_function_scopes(tree, [], classes, ImportAliases.from_tree(tree), bound, names)
+    _collect_function_scopes(tree, [], classes, ImportAliases.from_tree(tree), modules, bound, names)
     resolved: set[int] = set()
     for fid, local in bound.items():
         if local:
@@ -204,28 +206,30 @@ def _collect_function_scopes(
     enclosing: list[int],
     plain: set[str],
     aliases: ImportAliases,
+    modules: "frozenset[str]",
     bound: dict[int, set[str]],
     names: dict[int, list[ast.Name]],
 ) -> None:
     """Fill ``bound`` and ``names`` for every function in ``node``'s subtree, in one traversal."""
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        _open_function(node, plain, aliases, bound, names)
+        _open_function(node, plain, aliases, modules, bound, names)
         enclosing = [*enclosing, id(node)]
     elif isinstance(node, ASSIGNMENTS):
-        targets = _in_tree_bindings(node, plain, aliases)
+        targets = _in_tree_bindings(node, plain, aliases, modules)
         for fid in enclosing:
             bound[fid].update(targets)
     elif isinstance(node, ast.Name):
         for fid in enclosing:
             names[fid].append(node)
     for child in child_nodes(node):
-        _collect_function_scopes(child, enclosing, plain, aliases, bound, names)
+        _collect_function_scopes(child, enclosing, plain, aliases, modules, bound, names)
 
 
 def _open_function(
     node: ast.FunctionDef | ast.AsyncFunctionDef,
     plain: set[str],
     aliases: ImportAliases,
+    modules: "frozenset[str]",
     bound: dict[int, set[str]],
     names: dict[int, list[ast.Name]],
 ) -> None:
@@ -233,15 +237,18 @@ def _open_function(
     own = bound.setdefault(id(node), set())
     names.setdefault(id(node), [])
     args = node.args
+    typed: dict[str, str] = {}
     for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs):
-        if annotated_class(arg.annotation, aliases) in plain:
-            own.add(arg.arg)
+        cls = own_annotated(arg.annotation, aliases, modules)
+        if cls is not None and cls in plain:
+            typed[arg.arg] = cls
+    own.update(typed.keys() - rebound_parameters(node, typed, aliases))
 
 
-def _in_tree_bindings(node: ast.AST, plain: set[str], aliases: ImportAliases) -> set[str]:
+def _in_tree_bindings(node: ast.AST, plain: set[str], aliases: ImportAliases, modules: "frozenset[str]") -> set[str]:
     """The names an annotated assignment or a constructor call binds to an in-tree class instance."""
-    names = {name for name, value in assigned_names(node) if isinstance(value, ast.Call) and aliases.is_called(value, plain)}
-    if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and annotated_class(node.annotation, aliases) in plain:
+    names = {name for name, value in assigned_names(node) if isinstance(value, ast.Call) and own_class_called(value, aliases, modules) in plain}
+    if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and own_annotated(node.annotation, aliases, modules) in plain:
         names.add(node.target.id)
     return names
 
@@ -326,6 +333,7 @@ def scan_getattr_unknown_attribute(
     known = _class_attribute_names(root, exclude_dirs) | set(extra_known)
     classes = _fully_known_classes(*_in_tree_classes(root, exclude_dirs)) if require_known_receiver else set()
     findings: list[Finding] = []
+    modules = tree_modules(root, exclude_dirs) if require_known_receiver else frozenset()
     for py in _iter_py_files(root, exclude_dirs):
         tree = _safe_parse(py)
         if tree is None:
@@ -335,7 +343,7 @@ def scan_getattr_unknown_attribute(
         calls = _unknown_name_getattrs(tree, known)
         if not calls:
             continue  # the receiver maps below exist only to judge such a call
-        resolved = _receivers_defined_in_tree(tree, classes) if require_known_receiver else set()
+        resolved = _receivers_defined_in_tree(tree, classes, modules) if require_known_receiver else set()
         module_receivers = _module_receiver_names(tree) if require_known_receiver else set()
         for node, name in calls:
             if require_known_receiver:

@@ -9,8 +9,14 @@ import ast
 import builtins
 from collections import namedtuple
 from collections.abc import Iterable, Mapping
+from pathlib import Path
+from typing import Optional
 
 from .._core.aliases import ImportAliases
+from .._core.corpus import iter_files_pruned
+from .._core.shared_helpers import annotated_class, assigned_names
+from ._base import walk_nodes
+from ._batched import corpus_index, merge_sets
 
 
 def _attributes(*classes: type) -> "frozenset[str]":
@@ -30,11 +36,60 @@ FOREIGN_BASES: "dict[str, frozenset[str]]" = {
 COMPUTED = "?"
 
 
-def base_names(node: ast.ClassDef, aliases: ImportAliases) -> "set[str]":
-    """The last name of each base of *node*: ``Generic`` for ``Generic[T]``, ``object`` when it has none."""
-    parts = [base.value if isinstance(base, ast.Subscript) else base for base in node.bases]
-    names = {(aliases.called(part) if isinstance(part, (ast.Name, ast.Attribute)) else None) or COMPUTED for part in parts}
+def modules_of(root: Path, exclude_dirs: "frozenset[str]") -> "frozenset[str]":
+    """Every dotted name under which a file of the tree can be imported: each tail of its path, with the name of *root* in front.
+
+    It walks the whole tree also when a scan goes over it in slices."""
+    names: set[str] = set()
+    for file in iter_files_pruned(root, (".py",)):
+        if exclude_dirs.intersection(file.relative_to(root).parts[:-1]):
+            continue
+        parts = (root.resolve().name, *file.relative_to(root).with_suffix("").parts)
+        parts = parts[:-1] if parts[-1] == "__init__" else parts
+        names.update(".".join(parts[start:end]) for start in range(len(parts)) for end in range(start + 1, len(parts) + 1))
+    return frozenset(names)
+
+
+@corpus_index(merge_sets)
+def tree_modules(root: Path, exclude_dirs: "frozenset[str]") -> "frozenset[str]":
+    """:func:`modules_of` as a summary that a scan in slices computes before its loop."""
+    return modules_of(root, exclude_dirs)
+
+
+def is_foreign(qualified: str, modules: "frozenset[str]") -> bool:
+    """Whether *qualified* comes from a module that the tree does not have, so that a class of the same last name in the tree is another class."""
+    module = qualified.rpartition(".")[0]
+    return bool(module) and not module.startswith(".") and module not in modules
+
+
+def own_class_called(node: ast.AST, aliases: ImportAliases, modules: "frozenset[str]") -> Optional[str]:
+    """The last name of what *node* calls or names, when it is not from outside the tree."""
+    qualified = aliases.qualified_name(node)
+    return None if qualified is None or is_foreign(qualified, modules) else qualified.rpartition(".")[2]
+
+
+def own_annotated(annotation: "Optional[ast.expr]", aliases: ImportAliases, modules: "frozenset[str]") -> Optional[str]:
+    """:func:`annotated_class` for a class that is not from outside the tree."""
+    return annotated_class(annotation, aliases, lambda name: is_foreign(name, modules))
+
+
+def base_names(node: ast.ClassDef, aliases: ImportAliases, modules: "frozenset[str]") -> "set[str]":
+    """The last name of each base of *node*: ``Generic`` for ``Generic[T]``, ``object`` when it has none. A base from another package that only shares its last
+    name with something keeps its full name, unless every reader knows what it gives."""
+    names: set[str] = set()
+    for base in node.bases:
+        part = base.value if isinstance(base, ast.Subscript) else base
+        qualified = aliases.qualified_name(part) if isinstance(part, (ast.Name, ast.Attribute)) else None
+        last = qualified.rpartition(".")[2] if qualified else COMPUTED
+        names.add(qualified if qualified and last not in FOREIGN_BASES and is_foreign(qualified, modules) else last)
     return names or {"object"}
+
+
+def rebound_parameters(func: ast.AST, typed: "Mapping[str, str]", aliases: ImportAliases) -> "set[str]":
+    """The parameters in *typed* (name to class) that the function binds again to something else than a new object of that class: ``p = wrap(p)``."""
+    plain = (node for node in walk_nodes(func) if isinstance(node, ast.Assign))
+    bound = (pair for node in plain for pair in assigned_names(node))
+    return {name for name, value in bound if name in typed and not (isinstance(value, ast.Call) and aliases.called(value) == typed[name])}
 
 
 class ClassFamilies:

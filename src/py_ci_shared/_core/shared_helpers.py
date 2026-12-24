@@ -194,11 +194,14 @@ def union_members(annotation: ast.AST, aliases: ImportAliases) -> list[str]:
     return [named or unparse_stable(annotation)]
 
 
-def annotated_class(annotation: Optional[ast.expr], aliases: ImportAliases) -> Optional[str]:
+def annotated_class(annotation: Optional[ast.expr], aliases: ImportAliases, foreign: "Callable[[str], bool]") -> Optional[str]:
     """The one class *annotation* names besides ``None``, without its module: ``Config`` for ``app.Config``, ``Optional[Config]`` and ``"Config | None"``.
-    ``None`` for a union of two."""
-    names = {member.rpartition(".")[2] for member in union_members(annotation, aliases)} - {"None"} if annotation is not None else set()
-    return next(iter(names)) if len(names) == 1 else None
+    ``None`` for a union of two, and for a class that *foreign* says is from elsewhere."""
+    names = set(union_members(annotation, aliases)) - {"None"} if annotation is not None else set()
+    if len(names) != 1:
+        return None
+    name = next(iter(names))
+    return None if foreign(name) else name.rpartition(".")[2]
 
 
 def is_main_guard(node: ast.AST) -> bool:

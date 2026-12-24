@@ -107,6 +107,8 @@ def _callee_names(call: ast.Call, aliases: ImportAliases) -> set[str]:
         if isinstance(target, ast.Attribute):
             names.add(target.attr)
         target = target.func if isinstance(target, ast.Call) else target.value
+    if isinstance(target, ast.Name):
+        names.add(target.id)  # ``from app.conf import CONF as config``: the name in this file says what the object is
     return names.union(aliases.called_names(target))
 
 
