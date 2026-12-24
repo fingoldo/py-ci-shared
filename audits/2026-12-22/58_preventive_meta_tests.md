@@ -396,7 +396,7 @@ to widen" near the end names the place for each one.
   its own audits: run them there first.
 - **Alternative reading:** an old report can be a record of the day it was written, and then only the tracker counts. In that case the gate should
   not read reports at all; today it reads half of them.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in bb717bf. round_filing_problems takes one tracker for all rounds and reports a finding of a listed round that has no row; FIXED, BUILT and the like close a row; mid-line dispositions were already read. Missing rows and disposition lines were written instead of freezing them, and the finished rounds moved under audits/implemented/.
 
 ## 58-U13 (P2) Widen the canary harness: a file that the gate cannot read never turns its violation into a pass
 - **Catches:** 42-U1 (P2), 42-U2, 42-U17 (P3).
