@@ -1,6 +1,6 @@
 # Critique: code_audit consolidation plan, migration and consumer risk
 
-Scope: read-only. Plan read: `audits/2026-10-21/code_audit_consolidation_plan.md`. Search excluded `.claude` and build dirs.
+Scope: read-only. Plan read: `audits/implemented/2026-10-21/code_audit_consolidation_plan.md`. Search excluded `.claude` and build dirs.
 
 ## 1. Consumers found: 4 repositories, 5 files
 

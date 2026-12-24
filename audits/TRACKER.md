@@ -581,6 +581,7 @@ Finding ids of rounds 2026-11-10 (`NN-Rk`), 2026-11-11 (`NN-Sk`) and 2026-11-16 
 | 50-S7 | P3 | text open() without encoding= (Windows locale) | WON'T FIX as a static gate: zero production hits; the real defect is a third-party reader, invisible to a source check; re-use the _ipa.py fix pattern if it recurs |
 | 50-S8 | P3 | while True loop with a sleep and no exit | WON'T FIX: the shape is correct for daemons (2 of 2 hits intentional); a real defect needs a retry-cap detector, a different one |
 | 50-S9 | P3 | dict or set mutated while the same object is iterated | WON'T FIX on the evidence: no real example in five repos; re-open if glossum or social produces a hit |
+| 50-S10 | P3 | handler or command shell-out built from interpolated text | WON'T FIX: bandit covers it; not a new gate. |
 
 ## Round 2026-11-10 - full agent audit of py_ci_shared (dimensions 40-52, dimensions 40-52 complete)
 
@@ -608,10 +609,10 @@ Finding ids of rounds 2026-11-10 (`NN-Rk`), 2026-11-11 (`NN-Sk`) and 2026-11-16 
 | 46-R15 | P2 | ci-green and the release wait loop die on one transient GitHub API error instead of reporting pending | RESOLVED: `wait_for_ci` retries a 5xx or network error three times, then returns pending with "GitHub API unreachable: re-run this job"; a 4xx still raises; `test_wait_for_ci_survives_a_transient_api_error_and_reports_pending_when_it_persists` and `test_wait_for_ci_still_raises_on_a_client_error` pin both |
 | 46-R16 | P2 | rollback fails open: when the releases API is unreadable, the "must be a published release" check is skipped silently | RESOLVED (committed 19fa442): `rollback` refuses when the releases API cannot be read, instead of skipping the published-release check; `test_rollback_refuses_when_the_releases_cannot_be_read` fails on the old guard |
 | 46-R17 | P3 | when the releases API is unreadable, prepare and the verify job fall back to local tags and blame the wrong version | RESOLVED (committed 19fa442): `prepare` refuses with `::error::` when the releases API cannot be read, no fallback to local tags; `test_prepare_refuses_when_the_releases_cannot_be_read` fails on the old guard |
-| 46-R18 | P3 | pinned tool versions have no automated update channel: dependabot covers only github-actions | PARTIAL (owner decision 2026-11-18, mechanism: a dependabot `pip` entry for `.github/constraints`): `.github/dependabot.yml` has a weekly grouped `pip` ecosystem with a 7-day cooldown, so `runtime.txt` and `dev.txt` get update PRs. OPEN: confirm on dependabot's next live run that it recognises those file names; the tool pins in `tool_versions.py` and the workflows' `uvx name==X` lines stay outside its reach. |
+| 46-R18 | P3 | pinned tool versions have no automated update channel: dependabot covers only github-actions | RESOLVED: `.github/dependabot.yml` has a weekly grouped `pip` ecosystem; dependabot's PR #8 updates `.github/constraints/runtime.txt` and `dev.txt`, so it reads those names. The tool pins in `tool_versions.py` stay outside it. |
 | 46-R19 | P3 | the mypy pin is written three times and only one copy is tested against tool_versions | RESOLVED: `test_the_reusable_mypy_workflows_default_to_the_pinned_mypy` holds the two reusable workflows' `mypy-version` defaults to `MYPY_VERSION` (the self-ci pin was already tested) |
 | 46-R20 | P3 | self-ci's black smoke run is unpinned, while black-filtered.yml pins the same invocation | RESOLVED: self-ci's smoke step pins `uvx black==$BLACK_VERSION`; `test_self_ci_never_runs_an_unpinned_black` guards it |
-| 46-R21 | P3 | the Codecov composite action has no caller in this repository, and its CODECOV_TOKEN secret is referenced by no workflow | DOC: kept. The action is a consumer-facing composite: the 2026-09-24 adoption matrix records mlframe and pyutilz calling `action:upload-codecov` (`audits/implemented/2026-09-24/adoption_matrix_2026-09-24.md`), and their CODECOV_TOKEN is their own secret. Deleting it would break both |
+| 46-R21 | P3 | the Codecov composite action has no caller in this repository, and its CODECOV_TOKEN secret is referenced by no workflow | WON'T FIX: kept. The action is a consumer-facing composite: the 2026-09-24 adoption matrix records mlframe and pyutilz calling `action:upload-codecov` (`audits/implemented/2026-09-24/adoption_matrix_2026-09-24.md`), and their CODECOV_TOKEN is their own secret. Deleting it would break both |
 | 47-R6 | P1 | The documented upgrade path (`@v1`) is reported as a failing `moving-pin` by the consumer-pins job | RESOLVED BY POLICY, CONFIRMED by the owner 2026-11-11 (option A: keep) (committed 19fa442): `Pin.moving_pins` in adoption_matrix.py no longer counts a major tag (`@v1`), as README documents; branches and unpinned uses still fail. Tests: test_the_documented_major_tag_is_not_a_moving_pin (fails on the old module), test_a_branch_pin_is_still_a_moving_pin (negative control). To reverse: the owner decides, the code follows |
 | 47-R7 | P1 | The waiver file has no waiver rows, so the "PARTLY RESOLVED" disposition of 47-F1 is not true in the repo | RESOLVED (disposition corrected): the waiver mechanism is built (`adoption_matrix --waivers`); `configs/pin_waivers.toml` has no rows because its header states every pin is within tolerance. The 47-F1 row now says so |
 | 47-R8 | P2 | Running the matrix without `--resolve-in` turns the stale-pin, unresolvable-pin and waiver checks off silently, with exit 0 | RESOLVED: the run without `--resolve-in` exits 1 unless `--advisory` (owner decision (б)); CHANGELOG 'Behaviour change' entry names what to do; `tests/test_adoption_matrix.py` pins the exit |
@@ -1457,14 +1458,14 @@ Details and measurements: `audits/2026-10-19/followups.md`.
 | **RESOLVED** | P1 | `S-6` | busy_retry_loop: the detector honours the marker; the deadline-bounded read in _mutation_runner._reply_to is marked (pyutilz 5372fee) |
 | **RESOLVED** | P1 | `S-7` | sentinel_guard_mismatch: the detector honours the marker; the guard on _git_show_version (None on every failure) is marked in sibling_floor_skew (pyutilz 5372fee) |
 | **RESOLVED** | P2 | `S-8` | drifted duplicates: 13 groups down to 1. Merged since the last note: the two `_dotted` helpers of discarded_model_copy and statement_compilation (dotted_chain), and the two root-based `_workflow_files` (now the shared workflow_files, strict on a lowercase .yml/.yaml suffix; the Windows glob had listed .YML). Left on purpose: `register_refresh_option` in six modules is the public API that each consumer's conftest calls, with its own help text; `_dotted` variants that return other types (persisted_negative_probe keeps call receivers, config_call_site_parity returns lists) |
-| **RESOLVED** | P2 | `S-9` | `default_via_or`: all 182 hits classified by reading each caller (audits/2026-10-21/). Three real traps fixed with regression tests: sql_verifier_coverage (empty exclusion reason), stale_comment_age (explicit empty scan_dirs), _mutation_fingerprint (explicit empty python_files, which pytest collects as nothing; harness 24). The rest are false positives or documented contracts |
+| **RESOLVED** | P2 | `S-9` | `default_via_or`: all 182 hits classified by reading each caller (audits/implemented/2026-10-21/). Three real traps fixed with regression tests: sql_verifier_coverage (empty exclusion reason), stale_comment_age (explicit empty scan_dirs), _mutation_fingerprint (explicit empty python_files, which pytest collects as nothing; harness 24). The rest are false positives or documented contracts |
 | **RESOLVED** | Low | `S-10` | C901 over 10: all 62 functions refactored (bdf3aaa); `complexity_ratchet.json` is empty and enforced by the self-gate test |
 | **RESOLVED** | Med | `S-11` | Corpus gates run on the package itself: 18 more enabled in af7e788, each a self-gate test in tests/test_self_gates.py |
-| **WON'T FIX** | Low | `S-12` | Mutation sweep cost: measured, the cost is cold child pytest starts (about 7 s each). The one fix, PYTEST_DISABLE_PLUGIN_AUTOLOAD for nested runs, changes which plugins a consumer's tests load, so a mutant can look killed for the wrong reason; kept, cost accepted (audits/2026-10-21/mutation_profile.md) |
+| **WON'T FIX** | Low | `S-12` | Mutation sweep cost: measured, the cost is cold child pytest starts (about 7 s each). The one fix, PYTEST_DISABLE_PLUGIN_AUTOLOAD for nested runs, changes which plugins a consumer's tests load, so a mutant can look killed for the wrong reason; kept, cost accepted (audits/implemented/2026-10-21/mutation_profile.md) |
 
 ## Round 2026-10-20 — the attack-surface audit (secrets and CI, deserialization, subprocess and git, hot paths)
 
-39 findings from four read-only agents. Every one dispositioned. Reports: `audits/2026-10-20/audit_*.md`.
+39 findings from four read-only agents. Every one dispositioned. Reports: `audits/implemented/2026-10-20/audit_*.md`.
 
 | Disposition | Sev | Finding | Note |
 |---|---|---|---|
@@ -1510,7 +1511,7 @@ Details and measurements: `audits/2026-10-19/followups.md`.
 
 ## Round 2026-10-21 -- meta-test profile (cProfile of the self-gate tests)
 
-Details and measurements: `audits/2026-10-21/meta_test_profile.md`.
+Details and measurements: `audits/implemented/2026-10-21/meta_test_profile.md`.
 
 | Disposition | Sev | Finding | Note |
 |---|---|---|---|
@@ -1530,8 +1531,8 @@ Every finding in the round has a disposition in its file; the table is the round
 | **RESOLVED** | P2 | `allow_unparsed` / floor for `stale_comment_age` and `test_partition_reachability` | the contract's two baseline entries; additive switches with defaults that keep behaviour (CHANGELOG, Unreleased) |
 | **RESOLVED** | P2 | `gate_entry_contract` baseline | 7 entries to 0: 5 never-parse entries in `NEVER_PARSES`, 2 handed-in entries in `NO_CORPUS`, the rest fixed in code |
 | **RESOLVED** | P2 | `fail_open_handlers` baseline | the best-effort marker covers the silent handlers; the one kept-element handler stays a baseline entry with its reason, by design (an entry that is rejected would vanish from the scan) |
-| **WON'T FIX** | P2 | `DVO-*` FALSE-POSITIVE (163) and INTENTIONAL (17) dispositions | not defects; each has its reason in `audits/2026-10-21/dvo_group_*.md` |
-| **WON'T FIX** | Low | `retrofit` NOT RETROFITTED entries | file names, bytes or runtime checks with no parse step, so `allow_unparsed` has no meaning there (see `audits/2026-10-21/retrofit_group_*.md`) |
+| **WON'T FIX** | P2 | `DVO-*` FALSE-POSITIVE (163) and INTENTIONAL (17) dispositions | not defects; each has its reason in `audits/implemented/2026-10-21/dvo_group_*.md` |
+| **WON'T FIX** | Low | `retrofit` NOT RETROFITTED entries | file names, bytes or runtime checks with no parse step, so `allow_unparsed` has no meaning there (see `audits/implemented/2026-10-21/retrofit_group_*.md`) |
 | **RESOLVED** | P1 | `MUT-1` (`sub14_bounded_output.md`) | bounded worker output; fixed, verdicts unchanged |
 | **RESOLVED** | P2 | `WALL-*`, 1 of 19 (`wallclock_and_failopen.md`) | the one FIXED finding; the other 18 are KEPT with reasons (WON'T FIX) |
 | **RESOLVED** | P2 | `wallclock_test_waits` baseline | 17 accepted entries, all fixture or script text inside string literals; the gate gained `python_mode="ast"` (default `"text"`, so `@v1` consumers are unchanged), py-ci-shared runs in that mode and the baseline is empty; the one real sleep in a moved test became an `os.utime` |

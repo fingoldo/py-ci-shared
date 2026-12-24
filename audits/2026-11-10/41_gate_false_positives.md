@@ -15,6 +15,8 @@ Probes that came back clean (no false positive, so no finding): `possibly_unboun
 - Proposed disposition: RESOLVED-by-fix (proposed). Drop the bare `supply \w+` branch and keep `supply (?:a |an |more )\w+` with the article or "more" required, then add a `tests/` case that asserts "No supply data for %s" yields no PrintedAdvice and "supply more groups" still does. Not applied, because this auditor is read-only.
 - Severity note: P3. It produces a failing meta test on correct code, with a workaround that is cheap but misleading.
 
+**Disposition:** RESOLVED: the `supply` alternative needs an article or "more" before its parameter; `test_supply_as_a_noun_is_not_advice_but_supply_with_a_parameter_is` pins both sides
+
 ## 41-R2 (P3) systemexit_in_library attributes `os._exit()` to SystemExit in its message
 
 - Location: `src/py_ci_shared/systemexit_in_library.py:69` (the `_QUALIFIED_EXITS` map that includes `os._exit`) and `:162` (the message template, which always says "SystemExit passes `except Exception` and ends only the calling thread").
@@ -23,6 +25,8 @@ Probes that came back clean (no false positive, so no finding): `possibly_unboun
 - Correct behaviour: for `os._exit` (and only that call), the message should say that the call ends the process without raising, skipping `finally` and `atexit`, and should not mention SystemExit. The rule itself can remain, since a library calling `os._exit` is still worth flagging.
 - Proposed disposition: RESOLVED-by-fix (proposed). Branch the message on `kind` at line 162: for `os._exit()` use "os._exit() ends the process without raising or running finally/atexit handlers; move it to main()". Add a test that pins the wording for `os._exit` in a library function, and a second test that `sys.exit` still gets the SystemExit wording. Not applied, because this auditor is read-only.
 - Severity note: P3. The finding still fires on code that should be flagged, so the defect is the wrong explanation, not the verdict.
+
+**Disposition:** RESOLVED: `_mechanism` gives `os._exit()` its own explanation (the process ends at once, no finally or atexit); `test_an_os_exit_finding_names_the_process_mechanism_not_systemexit` pins it
 
 ---
 

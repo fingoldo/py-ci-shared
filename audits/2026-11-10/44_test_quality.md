@@ -19,12 +19,16 @@ Checks with no defect found:
 - Scenario: A refactor that drops NotIn from the membership branch, or drops the lower() normalisation, lets `os.environ.get('P_X', '').lower() not in ('0', 'false')` and `os.environ.get('P_X') == 'TRUE'` pass the gate. Both are hand-parsed boolean switches that bypass the shared parser, the exact class the gate exists to reject.
 - Proposed disposition: OPEN. Add two cases to tests/test_env_flag_parsing.py: `if os.environ.get('P_A', '') not in ('0', 'false'):` is reported with shape "membership in a literal collection", and `if os.environ.get('P_B') == 'TRUE':` is reported with shape "compared with 'TRUE'". Each mutant above should then fail one test. Priority low; no false-positive risk.
 
+**Disposition:** RESOLVED: `test_a_negated_membership_in_boolean_words_is_judged_like_a_positive_one` and `test_an_upper_case_boolean_word_is_judged_case_insensitively`; the mutation runs were not repeated after the tests were added
+
 ## 44-R2 (P3) test_a_stable_old_file_is_served_without_reading_it_again asserts a property the fast path alone provides, and passes with the fast path disabled
 
 - Severity: P3 (a named performance property is untested; the test is green on the regression it names).
 - Evidence: tests/test_core_fast_paths.py:30-40. The test name and docstring promise that a repeat request "does not read or hash" the file. The assertions are `again[1] is first[1]` and `not reads`, where `reads` counts `Path.read_bytes` calls. Mutant M8 in src/py_ci_shared/_core/source.py (`stable = _fast_lookup(...)` replaced by `stable = None`, disabling the fast path in parse_source) -> `pytest tests/test_core_fast_paths.py` -> 7 passed. Reason: when the fast path is off, parse_source calls read_bytes_cached, which serves the file from its own process cache (src/py_ci_shared/_core/source.py:74-88) without calling Path.read_bytes, and the parse cache returns the same tree object. So the identity and read-count assertions both still hold, and the blake2b digest is still computed on the cached bytes, which the test does not observe.
 - Scenario: Someone removes or breaks `_fast_lookup` (for example its stat-signature check is always None). The parse path still returns correct trees through the lower cache layers, so every test passes, and the per-call hashing and cache-lookup cost comes back unnoticed in the gate suite (which parses the same package for about forty gates).
 - Proposed disposition: OPEN. Make the test observe the layer it names: monkeypatch `hashlib.blake2b` (as imported in src/py_ci_shared/_core/source.py) or `read_bytes_cached` in the source module, and assert it is not called on the second request. Then re-run the M8 mutant; it must fail. Also add a sibling assertion that a file modified within the racy window is re-read (the test's own docstring covers that case but the file has no such test).
+
+**Disposition:** RESOLVED: the test also asserts the file is in the fast-path table `_FAST`, which only the stat path fills; the teeth check is by construction (no mutation run), see the test's comment
 
 ## Summary
 

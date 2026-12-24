@@ -17,6 +17,8 @@ Clean (demonstrated): all 9 baseline files are `{}` or hold no entries (`complex
 - Proposed disposition: either remove the parameter (`def main() -> int`, and fix any caller passing argv) or parse it with argparse and act on it. Add the parameter-read check (see 52-F12) so the class cannot return. Fix in the code, not by baselining.
 - ast_checkable: True; fp_risk: low (the `argv` names are the entry-point signature, which only a real read clears).
 
+**Disposition:** RESOLVED: stray arguments refused with exit 2; tests in test_install_safe_hook and test_setup_env
+
 ## 52-R12 [P3] Unused-argument class is not enforced anywhere in the repo
 - Evidence: `configs/ruff-base.toml` selects E, W, F, I, N, UP, B, DTZ, A, T20, RUF, G, ISC, PERF, C90, NPY; ARG is not selected. Running ARG001/ARG002 explicitly on `src` gives 37 hits, 0 of them in `tests`. Non-hook hits include `import_cycles.py:160` (`_events(mod, ...)`, `mod` unused), `tool_config_env_vars_set_in_every_tool_job.py:203` (`use_git`, a public keyword), `phantom_code_references.py:588` and `:628` (`token`, `declared`), `source_text_claims.py:278` (`tainted`), `statement_columns_exist_in_ddl.py:125,129` (`line`), `module_reload_safety.py:227` (`tests_dir`), `stale_baseline_sweep.py:130` (`config`), `_mutation_sweep.py:174` (`relative`), `sql_function_privileges.py` (six `stmt` parameters on visitor methods, which may be framework-shaped and are the main false-positive source), and `offline_suite_without_credentials.py:253` (`call`). The 2026-11-07 round fixed two named knobs (52-F7) but found this class by vulture only, and vulture's 100% confidence covers only fully unused names.
 - Failure scenario: each dead parameter is a promise the signature makes and the body breaks; the next reader adds a call that depends on it.
@@ -30,11 +32,15 @@ Clean (demonstrated): all 9 baseline files are `{}` or hold no entries (`complex
 - Proposed disposition: change the default to `None` (or a tuple) in the helper at line 114 and read it as empty when `None`. The two F541 f-strings are trivially fixed with `ruff check --fix` on those two lines only, not repo-wide. Do not reformat other files (repo rule: no repo-wide reformat without approval).
 - ast_checkable: True; fp_risk: low.
 
+**Disposition:** RESOLVED for the F541 part (two placeholder-free f-strings made plain, output identical; ruff F541 clean on both files). WON'T FIX for the B006 part: `test_mutable_list_default_does_not_leak_repr` defines `f(x=[1, 2, 3])` on purpose to test that repr, and nothing mutates it, so no state can leak
+
 ## 52-R14 [P3] Three src modules sit at or near the 1000-LOC budget
 - Evidence: `wc -l` on src: `adoption_matrix.py` 1000 (the `DEFAULT_LOC_LIMIT = 1000` in `loc_budget.py:80` passes only because the check is strictly over), `statement_columns_exist_in_ddl.py` 994, `mutation_teeth.py` 984. `adoption_matrix.py` defines 62 functions in one file.
 - Failure scenario: the next line added to `adoption_matrix.py` fails the budget on an unrelated change, which tempts a rushed split. The owner rule is to split above 1k LOC, so the file is one line from a forced split.
 - Proposed disposition: split `adoption_matrix.py` now along its natural seam (the matrix builders vs the rendering), using the freevar_analysis approach the owner rule names. Leave the other two as watch items; record in the finding that their next growth triggers the split.
 - ast_checkable: True; fp_risk: low.
+
+**Disposition:** WON'T FIX now: all three are under the budget (adoption_matrix 998, statement_columns_exist_in_ddl 994, mutation_teeth 984) and no gate fails. The budget gate forces the split on the next addition that crosses 1000, so the split is not needed before then; adoption_matrix is the one to split first (its messages and summary live in it)
 
 ## Not examined in this pass
 - Duplicated literals and near-duplicate blocks outside the functions covered by 52-F2 (the drift gate was not run on the whole tree in this pass).

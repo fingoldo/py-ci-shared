@@ -247,7 +247,22 @@ def assert_rounds_countable(
 
 # ------------------------------------------------------------------ closed rounds are filed
 #: Words that close a tracker row. A repo passes its own; these are the union two trackers already use.
-DEFAULT_CLOSING: tuple[str, ...] = ("RESOLVED", "DOCUMENTED", "FUTURE", "REJECTED", "WON'T FIX", "DEFERRED", "NOT A DEFECT")
+DEFAULT_CLOSING: tuple[str, ...] = (
+    "RESOLVED",
+    "FIXED",
+    "BUILT",
+    "IMPLEMENTED",
+    "DOCUMENTED",
+    "ACCEPTED",
+    "ACKNOWLEDGED",
+    "FUTURE",
+    "REJECTED",
+    "REFUTED",
+    "WON'T FIX",
+    "DEFERRED",
+    "NOT A DEFECT",
+    "NOT REPRODUCED",
+)
 #: Header names of the column a tracker keeps its disposition in, matched case-insensitively.
 DEFAULT_STATUS_COLUMNS: tuple[str, ...] = ("disposition", "status")
 
@@ -320,6 +335,7 @@ def round_filing_problems(
     status_columns: Iterable[str] = DEFAULT_STATUS_COLUMNS,
     implemented: str = "implemented",
     tracker_glob: str = "TRACKER*.md",
+    tracker: Optional[Path] = None,
 ) -> list[str]:
     """Where a dated round sits must agree with its tracker. Line-number-free strings, so a baseline survives edits.
 
@@ -330,7 +346,13 @@ def round_filing_problems(
 
     Older ``implemented/`` rounds without a tracker are not reported: they predate the tracker convention and were
     filed by hand; requiring one retroactively would only restate history.
+
+    With *tracker*, one file holds the rows of all rounds and a round needs no tracker of its own. A finding is a heading with an id in a report of the
+    round; its state is the cell of its row (``P0-1`` of report ``23_x.md`` may be the row ``23-P0-1``), in *tracker* or in a table of that report. A round the tracker lists is also held to it
+    finding by finding: one without a row is reported. A round with no numbered finding has nothing to count.
     """
+    if tracker is not None:
+        return _filing_against_one_tracker(audits_dir, tracker, tuple(closing), tuple(status_columns), implemented)
     words = tuple(closing)
     columns = tuple(status_columns)
     problems: list[str] = []
@@ -355,6 +377,47 @@ def round_filing_problems(
     return problems
 
 
+def _findings_of_round(rnd: Path, rows: "dict[str, str]", columns: "tuple[str, ...]") -> "tuple[list[tuple[str, str]], list[tuple[str, bool]]]":
+    """``(id, row cell)`` for the findings of *rnd* that have a row, and ``(id, its report states a disposition)`` for those that have none."""
+    from .tracker_summary_parity import report_findings  # that module imports this one
+
+    listed: "list[tuple[str, str]]" = []
+    unlisted: "list[tuple[str, bool]]" = []
+    for report in sorted(rnd.rglob("*.md")):
+        ids, stated = report_findings(_text(report).splitlines())
+        own = {label.strip("*`_ "): cell for label, cell in tracker_status_cells(report, columns) or []}
+        for fid in ids:
+            keys = (fid, f"{report.name.split('_')[0]}-{fid}")
+            cell = next((table[key] for table in (rows, own) for key in keys if key in table), None)
+            if cell is None:
+                unlisted.append((fid, fid in stated))
+            else:
+                listed.append((fid, cell))
+    return listed, unlisted
+
+
+def _filing_against_one_tracker(audits_dir: Path, tracker: Path, words: "tuple[str, ...]", columns: "tuple[str, ...]", implemented: str) -> list[str]:
+    rows = {label.strip("*`_ "): cell for label, cell in tracker_status_cells(tracker, columns) or []}
+    if not rows:
+        return [f"{tracker.name}: no table with a {'/'.join(columns)} column and a row - nothing to count"]
+    problems: list[str] = []
+    for parent, filed in ((audits_dir, False), (audits_dir / implemented, True)):
+        if not parent.is_dir():
+            continue
+        for rnd in sorted(d for d in parent.iterdir() if d.is_dir() and _DATED.match(d.name)):
+            where = rnd.relative_to(audits_dir).as_posix()
+            listed, unlisted = _findings_of_round(rnd, rows, columns)
+            if listed:
+                problems.extend(f"{where}: {fid} has no row in {tracker.name}" for fid, _ in unlisted)
+            open_ids = [fid for fid, cell in listed if closing_word(cell, words) is None]
+            open_ids += [] if listed else [fid for fid, stated_one in unlisted if not stated_one]
+            if filed:
+                problems.extend(f"{where}: {fid} is not closed, yet the round is filed under {implemented}/" for fid in open_ids)
+            elif (listed or unlisted) and not open_ids and not (listed and unlisted):
+                problems.append(f"{where}: every finding is closed - move the round to {implemented}/")
+    return problems
+
+
 def assert_rounds_filed(
     audits_dir: Path,
     *,
@@ -362,6 +425,7 @@ def assert_rounds_filed(
     min_trackers: int = 1,
     implemented: str = "implemented",
     tracker_glob: str = "TRACKER*.md",
+    tracker: Optional[Path] = None,
     **kwargs: Iterable[str],
 ) -> None:
     """`round_filing_problems` as a shrink-only ratchet: a problem not in *known* fails, and so does a *known* entry
@@ -374,10 +438,10 @@ def assert_rounds_filed(
         if parent.is_dir()
         for d in parent.iterdir()
         if d.is_dir() and _DATED.match(d.name)
-    )
+    ) if tracker is None else int(tracker.is_file())
     if count < min_trackers:
         pytest.fail(f"only {count} {tracker_glob} file(s) under {audits_dir}; expected at least {min_trackers} -- the layout moved or the glob broke")
-    found = set(round_filing_problems(audits_dir, implemented=implemented, tracker_glob=tracker_glob, **kwargs))
+    found = set(round_filing_problems(audits_dir, implemented=implemented, tracker_glob=tracker_glob, tracker=tracker, **kwargs))
     baseline = set(known)
     new, stale = sorted(found - baseline), sorted(baseline - found)
     if new or stale:

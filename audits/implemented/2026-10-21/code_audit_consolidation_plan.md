@@ -169,7 +169,7 @@ Why, against the open decisions in section 7:
 Consequences recorded here so they are not forgotten:
 
 - `source_text`: the ban rule and the claims rule are two implementations of one practice, measured in
-  `audits/2026-10-21/source_text_consolidation.md`. Consolidation onto the claims detector with a generated-file exemption
+  `audits/implemented/2026-10-21/source_text_consolidation.md`. Consolidation onto the claims detector with a generated-file exemption
   is the next change; it changes a blocking gate, so it lands with a CHANGELOG entry and the before/after counts.
 - Consumer pins: the three repositories that gained `code_audit` today are pinned at pyutilz 7f4c767. The others keep
   their pins until each one's own rebuild, so one repository's baseline is never refreshed against another's pin.

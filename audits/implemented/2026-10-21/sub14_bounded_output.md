@@ -55,6 +55,6 @@ The elapsed time rose by about a second, from the per-line scan in Python. That 
 - `src/py_ci_shared/_mutation_sweep.py` (harness hash list)
 
 - `tests/test_mutation_output_bounded.py` (new)
-- `audits/2026-10-21/sub14_bounded_output.md` (this report)
+- `audits/implemented/2026-10-21/sub14_bounded_output.md` (this report)
 
 Line endings are LF in HEAD and in the changed files.

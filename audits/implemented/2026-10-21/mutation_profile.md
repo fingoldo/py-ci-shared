@@ -2,7 +2,7 @@
 
 Scope: `tests/test_mutation_teeth.py`, `tests/test_mutation_teeth_regressions.py`, `tests/test_mutation_worker.py`,
 `tests/test_mutation_fingerprint_python_files.py`, `tests/test_mutation_harness_version_is_bumped.py`.
-Baseline durations: `audits/2026-10-21/prof/before_durations.txt` (173 passed in 190.5 s, `-n 0 --no-cov`).
+Baseline durations: `audits/implemented/2026-10-21/prof/before_durations.txt` (173 passed in 190.5 s, `-n 0 --no-cov`).
 Profiles: the binary cProfile dump of the four_workers run was not kept (it was not committed; the figures below are from the run it recorded). Measurement script: `scripts/exp_startup.py`.
 
 ### S-12 (Low) -- Mutation sweep tests spend their time in cold pytest children, not in the harness
@@ -64,10 +64,12 @@ refresh. `HARNESS_VERSION` was not changed.
 **After:** no repository test or source change, so the suite durations are unchanged (four_workers 79.0 s, survivors-order 31.5 s).
 The trimmed-startup numbers above are the expected effect of proposal 1, not a measured repo change.
 
+**Disposition:** DEFERRED: diagnosed; the lever is the start-up of the child process in the harness, and no change was made.
+
 ## Files changed
 
-- `audits/2026-10-21/mutation_profile.md` (this report)
-- `audits/2026-10-21/prof/before_durations.txt`, `scripts/exp_startup.py` (measurement evidence; the four_workers `.prof` dump was lost and is not in git)
+- `audits/implemented/2026-10-21/mutation_profile.md` (this report)
+- `audits/implemented/2026-10-21/prof/before_durations.txt`, `scripts/exp_startup.py` (measurement evidence; the four_workers `.prof` dump was lost and is not in git)
 
 No file under `src/` or `tests/` was modified. No harness content-hash file was touched. Ruff, mypy and the test runs were
 not needed for a changed-file set, since none exists.

@@ -1,6 +1,6 @@
 # Move of pyutilz.dev.meta_test_utils into py_ci_shared (2026-11-05)
 
-Owner-approved, per the Option B decision in `audits/2026-10-21/option_b_migration.md`: py-ci-shared owns the gates and the
+Owner-approved, per the Option B decision in `audits/implemented/2026-10-21/option_b_migration.md`: py-ci-shared owns the gates and the
 meta-test tooling; pyutilz keeps no re-export and every consumer imports `py_ci_shared.meta_test_utils` directly.
 
 ## What moved

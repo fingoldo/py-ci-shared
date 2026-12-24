@@ -35,6 +35,7 @@ __all__ = [
     "DEFAULT_STATUSES",
     "assert_tracker_summaries_agree",
     "disposition_state_problems",
+    "report_findings",
     "heading_status_problems",
     "summary_problems",
     "summary_table_count",
@@ -323,6 +324,12 @@ def _heading_claims(lines: list[str], where: str) -> list[tuple[str, str, str, s
                 claims.append((current, parsed[0], f"{where}:{index + 1}", line.strip()))
                 current = None
     return claims
+
+
+def report_findings(lines: list[str]) -> "tuple[list[str], set[str]]":
+    """``(ids of the finding headings of a report, ids among them whose section states a disposition)``."""
+    found = [m.group(1) for line in lines if line.startswith("#") and (m := _FINDING_HEADING.match(line))]
+    return found, {claim[0] for claim in _heading_claims(lines, "")}
 
 
 def _claim_files(audits_dir: Path) -> list[Path]:

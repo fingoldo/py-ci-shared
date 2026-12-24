@@ -26,6 +26,8 @@ Note on IDs: the tracker already uses `49-F12` (teeth_sweep, 2026-11-07 round, R
 - **Proposed disposition:** Print the banner only when bandit's output contains findings, or split the code: `returncode == 1` means findings (banner), any other nonzero code prints `[bandit-warn] skipped: bandit exited N with no findings; nothing was judged.` on stderr. Pin with a test that stubs a nonzero, no-finding return and asserts the banner is absent. Note: bandit's exit-code contract was not checked against the installed bandit in this round; the disposition should confirm it.
 - **Verified by me:** Yes, code read at the lines above. P3 because the exit code is right and the consequence is a confusing message.
 
+**Disposition:** RESOLVED (committed 19fa442): bandit_warn.py prints the WARNINGS ONLY banner only for exit 1; any other bandit exit is named as bandit failing; tests/test_bandit_warn_exit_codes.py (exit 2 fails on the old module)
+
 ## 49-S13 [P3] `advisory_warn` banner asserts a CI workflow posture a consumer may not have (sibling of 49-F10, not covered by its fix)
 
 - **Where:** `src/py_ci_shared/advisory_warn.py:76-79`.
@@ -33,6 +35,8 @@ Note on IDs: the tracker already uses `49-F12` (teeth_sweep, 2026-11-07 round, R
 - **Why it is wrong:** The same class as 49-F10. The sentence describes a `lint-advisory.yml` in the consumer's CI. A consumer without that workflow is told the hook mirrors a file it does not have. 49-F10 removed the equivalent claim from `bandit_warn` only; this banner was left as is. The "WARNINGS ONLY, commit not blocked" half is true and should stay.
 - **Proposed disposition:** Drop the second sentence (or make it conditional on a config key, as 49-F10 proposed). Add a test next to `test_the_banner_does_not_claim_a_ci_artifact_a_consumer_may_not_have` that covers `advisory_warn`.
 - **Verified by me:** Yes, the text is at `advisory_warn.py:78`.
+
+**Disposition:** RESOLVED (committed 19fa442): advisory_warn.py banner no longer asserts the consumer mirrors lint-advisory.yml; it says the hook does not know whether CI runs these checks; tests/test_advisory_warn_banner.py (the old banner fails it)
 
 ## Checked and fine (not findings)
 

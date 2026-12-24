@@ -67,6 +67,8 @@ package produced a false 14-row mismatch; that was the audit's own error and is 
   registry, README and CHANGELOG agree for 1.23.10.
 - AST/grep-checkable: True; FP risk: low. Verified by hand (grep, and the Unreleased section read).
 
+**Disposition:** RESOLVED (committed 19fa442): CHANGELOG Unreleased now names it (additive entry); tests/test_changelog_mentions_new_gates.py checks every module with since == next version and fails on the old CHANGELOG
+
 ## 43-S10 (P3) The 2026-11-10 round file and TRACKER.md disagree on the disposition of 43-F2
 
 - Evidence: `audits/2026-11-10/43_registry_docs_parity.md`, heading `## 43-F2`, Disposition: "WON'T FIX (the file's own header
@@ -81,6 +83,8 @@ package produced a false 14-row mismatch; that was the audit's own error and is 
   to WON'T FIX matching the round file (round file is right). The owner's decision (б) is cited by the tracker and should
   decide.
 - AST/grep-checkable: True; FP risk: low. Verified by grep (no P0/P1, so no further check was required).
+
+**Disposition:** RESOLVED (committed 19fa442): the 2026-11-10 round file now records 43-F2 as RESOLVED (owner decision (b); both headings are in CHANGELOG.md), matching this tracker; tests/test_changelog_v122_headings.py checks every v1.22 tag has a heading (the synthetic negative control names the missing one)
 
 ## Summary
 

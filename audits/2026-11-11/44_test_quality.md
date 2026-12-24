@@ -31,6 +31,8 @@ mutations only; nothing below was confirmed by a run unless it says so.
   `INTERROGATE=` assignment contains `==` and `$PIN`, or drop the exemption and require that every `uvx` line
   name the variable's pinned value. Then mutate line 254 to an unpinned value; the test must fail.
 
+**Disposition:** RESOLVED (committed 19fa442): the exemption now needs the variable's assignment to pin a package (tests/test_security_supply_chain_workflows.py `_unpinned_install_lines`). The old check was vacuous: its word-boundary `\b` had been committed as a backspace character, so no uvx line could match. The same stray character is fixed in code_audit/credential_logging.py (a comment).
+
 ## 44-S2 (P3) The unpinned-install regex covers only `uvx` and `uv pip install`
 
 - Location: `tests/test_security_supply_chain_workflows.py:46-50`
@@ -41,6 +43,8 @@ mutations only; nothing below was confirmed by a run unless it says so.
   so this is a latent gap, not a live defect.
 - Proposed disposition: OPEN. Widen the pattern to `pip install|uv tool|uv pip install|uvx` and add a negative
   control: a fixture step `pip install ruff` must be reported.
+
+**Disposition:** RESOLVED (committed 19fa442): the install pattern in test_security_supply_chain_workflows.py covers pip install, uv pip install, uv tool, uvx and pipx; test_an_unpinned_install_in_any_shape_is_reported (old pattern misses three of four shapes)
 
 ## Sampled, no finding
 

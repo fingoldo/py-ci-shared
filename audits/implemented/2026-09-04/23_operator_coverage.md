@@ -87,6 +87,8 @@ Guard: skip an `FSTRING_MIDDLE` whose span is only whitespace/newline, or the di
 **Value: very high.** It is the largest single blind region in the swept file, and the blind region
 is the security boundary.
 
+**Disposition:** RESOLVED
+
 ---
 
 ## P1-2 — Regex internals cannot be perturbed; the only regex mutant is "delete the whole pattern"
@@ -134,6 +136,8 @@ already exists) so a nine-pattern table does not explode.
 **Value: very high** for this consumer specifically — `letter_guards.py` and `prompt_safety.py` are
 ~30% regex by line, and both modules' entire job is where the pattern boundary sits.
 
+**Disposition:** RESOLVED
+
 ---
 
 ## P1-3 — The container sampler never fires on an ANNOTATED module constant, so `_BANNED` is exhausted, not sampled
@@ -172,6 +176,8 @@ literals inside a sampled row are actually suppressed.
 
 **Value: high** — it is a correctness bug in an existing operator's noise control, and it makes the
 run summary report a suppression that did not happen.
+
+**Disposition:** RESOLVED
 
 ---
 
@@ -222,6 +228,8 @@ Both are syntactically safe by construction and produce a diff a reader instantl
 **Value: high.** (a) alone covers four sites in one file; (b) covers `word_count.py:49` and `:23-29`,
 where the consequence is a ceiling below a floor in a shipped prompt.
 
+**Disposition:** RESOLVED
+
 ---
 
 ## P1-5 — `continue` / `break` / bare `return` are not mutable, and the loops here are budget loops
@@ -265,6 +273,8 @@ permit it. The `continue`/`break` swap alone is three real sites in three files.
 
 **Value: high.** Cheap to implement, zero syntax risk, and it lands on cap-enforcement loops, which is
 the class the harness has already proven it earns its keep on.
+
+**Disposition:** RESOLVED
 
 ---
 
@@ -319,6 +329,8 @@ Suppress substitution for strings longer than ~40 chars (prose), where emptying 
 **Value: medium-high.** It converts a large, mostly-cheap operator into a discriminating one for
 exactly the literals whose *value*, not existence, is the decision.
 
+**Disposition:** RESOLVED
+
 ---
 
 ## P2-7 — `+=`, `//`, `%`, `**` and the other compound operators are not in `_OP_SWAP`
@@ -355,6 +367,8 @@ Watch out: `+=` on a list is `extend`, `=` is a rebind, still a valid and intere
 
 **Value: medium-high**, driven almost entirely by `+=` -> `=` on the two budget accumulators.
 
+**Disposition:** RESOLVED
+
 ---
 
 ## P2-8 — `max`/`min` cannot be swapped, and the clamps here document what happens when they invert
@@ -386,6 +400,8 @@ site too: `prompt_safety.py:443` `return any(check_dangerous_content(segment) fo
 **Value: medium-high.** Four sites in three files, each one identifier wide, each with a documented
 consequence.
 
+**Disposition:** RESOLVED
+
 ---
 
 ## P3-9 — Slice bounds and direction are unmutable when the bound is a name
@@ -415,6 +431,8 @@ emit `x[b:a]`. Purely syntactic, always valid.
 
 **Value: medium.** Three of the five sites are security-relevant truncations of attacker-controlled
 text; the shape is not otherwise reachable when the bound is a name, which is the normal case.
+
+**Disposition:** RESOLVED
 
 ---
 
@@ -448,6 +466,8 @@ types, drop the last element. Both are one-node AST edits.
 invariant the mutant would break, which is the strongest available evidence that the codebase
 considers this class real.
 
+**Disposition:** WON'T FIX
+
 ---
 
 ## P3-11 — Truthiness guards with no `not` and no comparison cannot be inverted
@@ -474,6 +494,8 @@ worth gating behind the same kind of measured-precision argument the module alre
 statement-call operator.
 
 **Value: low-medium.** Listed because it is a real hole, not because it is a priority.
+
+**Disposition:** RESOLVED
 
 ---
 
@@ -533,6 +555,8 @@ which is the same trade the module already made for `_repr_coupled_lines` by lea
 
 Suggested: treat an implicit-concatenation group as ONE candidate (empty the whole group), and give
 prose literals over a length threshold `category="noise:prose"`. Neither loses a boundary.
+
+**Disposition:** WON'T FIX
 
 ---
 

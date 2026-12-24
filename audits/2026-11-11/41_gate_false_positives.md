@@ -26,6 +26,8 @@ round) for different findings. New findings here start at `41-F15` to avoid coll
 - Proposed disposition: RESOLVED-by-fix (proposed). Replace the `.search` on the raw name with a token check, keep `PASSWORD`/`PASSWD`/`PASSWORDS` and `CREDENTIALS` as tokens, and add a test in `tests/` that `assert os.environ.get("AUTHOR_NAME") == "x"` and `MONKEY_MODE` yield no offenders while `assert os.environ.get("API_KEY") == "x"` and `AUTH_TOKEN` still do. Not applied, because this auditor is read-only. Note the `_URL_NAME` pattern `^DATABASE` and `_UR[LI]$` also match by substring at the start/end and should get the same token treatment (`DATABASE_*` is correct as a token; `URLENCODED_MODE` is not a URL, but `_UR[LI]$` does not match it, so this part is fine).
 - Severity note: P2. It fails a gate on correct test code with a workaround (rename or allowlist) that is cheap but teaches the wrong lesson, and the defect is in a fail-closed secret gate, so over-matching is the safe direction but still produces noise on common names.
 
+**Disposition:** RESOLVED (committed 19fa442): whole-word match in `_secret_name` (`_SECRET_WORDS`); redaction's SECRET_NAME left broad on purpose; `test_an_ordinary_setting_*` fails on the old matcher
+
 ---
 
 ## Probes that came back clean (no finding)

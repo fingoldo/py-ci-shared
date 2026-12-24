@@ -41,6 +41,8 @@ not configured. 2026-11-07 51-F9 is the verified-clean record. Tracked: 14 rows 
   be created.
 - AST-checkable: True (a `run_git`/`subprocess` call whose git subcommand takes a positional URL without a preceding `--`); FP risk: low.
 
+**Disposition:** RESOLVED (committed 19fa442): version_tag_currency._remote_commit passes `--` before the URL to git ls-remote; tests/test_version_tag_currency_remote_args.py (fails on the old module)
+
 ---
 
 ## Examined, no finding (this round)
