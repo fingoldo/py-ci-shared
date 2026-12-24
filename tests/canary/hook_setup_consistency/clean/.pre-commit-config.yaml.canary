@@ -1,0 +1,7 @@
+repos:
+  - repo: local
+    hooks:
+      - id: scan
+        name: scan
+        language: system
+        entry: uvx zizmor==1.0.0 .

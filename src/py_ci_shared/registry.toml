@@ -1027,6 +1027,13 @@ since = "1.3.6"
 summary = "A git hook fails loudly, stages nothing of its own, and runs what CI runs"
 
 [[gate]]
+name = "hook_setup_consistency"
+kind = "gate"
+entries = ["assert_hook_setup_consistency"]
+since = "1.23.28"
+summary = "Hook stages get installed, uvx runs are pinned, python -m modules are declared, MANIFEST.in covers its directories"
+
+[[gate]]
 name = "id_keyed_cache_validates_identity"
 kind = "gate"
 entries = ["assert_id_keyed_cache_validates_identity"]

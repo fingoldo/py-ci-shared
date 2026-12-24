@@ -8,6 +8,7 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 - `wrapper_protocol_parity` reads what a decorator's parameter has from the decorators below its uses.
 - `wallclock_test_waits` accepts `# wallclock-ok: <reason>` on a wait that is the subject of its test.
 - New gate `ci_installs_skipped_imports`: a package the tests skip on is installed by some CI job.
+- New gate `hook_setup_consistency`: hook stages get installed, uvx runs are pinned, hook modules are declared, MANIFEST.in covers.
 - New gate `core_only_import`: with no extra installed every module imports or names the extra it needs.
 - `resource_handle_safety` no longer reports a handle that a later `with name:` closes.
 - `ci_workflow_gate.assert_ci_jobs_agree`: compares the workflow jobs with each other.

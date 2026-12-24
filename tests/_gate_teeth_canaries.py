@@ -767,6 +767,7 @@ CANARIES: dict[str, Canary] = {
             tokens=("json.load",),
         ),
         Canary("ci_installs_skipped_imports", lambda d: _gate("ci_installs_skipped_imports").assert_ci_installs_skipped_imports(d, use_git=False), tokens=("zstandard",)),
+        Canary("hook_setup_consistency", lambda d: _gate("hook_setup_consistency").assert_hook_setup_consistency(d), token="zizmor", tokens=("zizmor",)),
     ]
 }
 

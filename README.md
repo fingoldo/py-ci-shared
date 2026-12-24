@@ -303,6 +303,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`hash_key_determinism`](src/py_ci_shared/hash_key_determinism.py) | gate | 1.17.0 | `assert_hash_keys_are_deterministic` | JSON serialised for a hash, a cache key or a dedup comparison without sorting its keys |
 | [`hook_attestation`](src/py_ci_shared/hook_attestation.py) | gate | 1.20.0 | `assert_hook_attestation` | A commit-msg trailer proving the pre-commit hooks ran, and a check of a pushed range for commits without it |
 | [`hook_hygiene`](src/py_ci_shared/hook_hygiene.py) | gate | 1.3.6 | `assert_hooks_are_honest` | A git hook fails loudly, stages nothing of its own, and runs what CI runs |
+| [`hook_setup_consistency`](src/py_ci_shared/hook_setup_consistency.py) | gate | 1.23.28 | `assert_hook_setup_consistency` | Hook stages get installed, uvx runs are pinned, python -m modules are declared, MANIFEST.in covers its directories |
 | [`id_keyed_cache_validates_identity`](src/py_ci_shared/id_keyed_cache_validates_identity.py) | gate | 1.22.3 | `assert_id_keyed_cache_validates_identity` | A module-level cache keyed by id(obj) keeps a weakref to obj or re-checks identity on lookup |
 | [`identity_comparisons`](src/py_ci_shared/identity_comparisons.py) | gate | 1.17.0 | `assert_no_identity_comparisons` | A string constant is compared by value, not by identity |
 | [`ignore_ratchet`](src/py_ci_shared/ignore_ratchet.py) | gate | 1.17.0 | `assert_ignore_list_only_shrinks` | The codes a blocking lint gate IGNORES may only shrink |
