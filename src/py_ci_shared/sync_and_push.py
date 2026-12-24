@@ -85,7 +85,7 @@ def _ahead_behind(repo: Path, branch: str) -> Optional[tuple[int, int]]:
 
 
 def _conflicted_paths(repo: Path) -> list[str]:
-    return _git(repo, "diff", "--name-only", "--diff-filter=U")[1].split()
+    return [path for path in _git(repo, "diff", "--name-only", "-z", "--diff-filter=U")[1].split("\0") if path]
 
 
 def _merge_in_progress(repo: Path) -> bool:
@@ -98,13 +98,14 @@ def _restage_merge(repo: Path) -> None:
     """Re-stage only the paths the merge already staged (a hook may have rewritten them): ``git add -u`` would also stage another
     session's half-finished edits in a shared working tree and push them inside the merge commit."""
     try:
-        staged = run_git(repo, "diff", "--cached", "--name-only", "-z", env=_ENV).stdout
+        staged = run_git(repo, "diff", "--cached", "--name-only", "-z", "--diff-filter=d", env=_ENV).stdout  # git add knows no file that the merge deletes
     except CoreError as exc:
         _say(f"could not list the staged paths: {exc}")
         return
-    paths = [p for p in git_text(staged).split("\0") if p]
-    if paths:
-        _git(repo, "add", "--", *paths)
+    if staged:  # by stdin: the names of a large merge do not fit into one command line
+        code, out = _git(repo, "--literal-pathspecs", "add", "--pathspec-from-file=-", "--pathspec-file-nul", stdin=staged)
+        if code != 0:
+            _say(f"could not stage what a hook changed in the merge: {out.strip()[:300]}")
 
 
 def _commit_merge(repo: Path, log: Path) -> bool:
@@ -159,17 +160,19 @@ def _push(repo: Path, branch: str, logdir: Path, attempt: int) -> Optional[int]:
     if code == 0:
         _say(_git(repo, "log", "--oneline", "-1")[1].strip())
         return EXIT_OK
-    return _after_failed_push(out, push_log)
+    return _after_failed_push(repo, out, push_log)
 
 
-def _after_failed_push(out: str, push_log: Path) -> Optional[int]:
+def _after_failed_push(repo: Path, out: str, push_log: Path) -> Optional[int]:
     """Decide from a failed push's output: None to try again, otherwise the exit code that stops the loop."""
     if _REMOTE_MOVED.search(out):
         _say("remote moved under the push; retrying")
         return None
     if _only_line_ending_hook_failed(out):
-        _say("line-ending hook autofixed files; retrying")
-        return None
+        # The push takes the commit, and the fix lies in the working tree: every other try would fail in the same way.
+        fixed = [path for path in _git(repo, "diff", "--name-only", "-z")[1].split("\0") if path]
+        _say(f"the line-ending hook rewrote files that are committed ({', '.join(fixed[:20]) or 'see `git status`'}): commit the fix, then push again")
+        return EXIT_HOOK_FAILED
     if _LOCK_MISSING.search(out):
         return _repair_or_stop()
     _say(f"pre-push hook failed; findings (full log: {push_log}):")

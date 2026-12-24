@@ -140,6 +140,7 @@ v1.23.27 was tagged but never published (its Release run failed on lint and type
 - `bump_pin` keeps what stands behind a ref (the `,` of a flow mapping, the `;` of a shell line), leaves the tag of another source alone, moves entries in braces and `# frozen:` comments, names a file it cannot read, write or parse afterwards and goes on with the others, and names a pre-commit entry in a spelling it does not change.
 - `wrap_prepush_hooks` no longer writes invalid YAML for a hook in braces or for `entry :`, keeps two spaces inside quotes, quotes an id with a space, and reads the result again before it keeps an edit.
 - `install_safe_hook` asks for a `pre-commit` hook only when the configuration uses one, and an odd entry of `.pre-commit-config.yaml` no longer ends `py-ci-shared run-all` with a traceback. `stale_baseline_sweep --output` makes the folder of the report before the first consumer.
+- `sync_and_push` finishes a merge that deletes a file, or that brings more files than fit into one command line, after a hook has rewritten something; and when the line-ending hook rewrote a committed file it stops at once and names the file, since the push takes the commit and every retry failed in the same way.
 
 ## 1.23.27
 

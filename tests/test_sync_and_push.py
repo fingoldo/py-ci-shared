@@ -253,3 +253,38 @@ def test_pushing_to_another_branch_than_the_checked_out_one_is_announced(world: 
     assert world.origin_has("f.txt")
     assert sp.sync_and_push(world.b, "master", logdir=world.logs) == sp.EXIT_OK
     assert "checked out here" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("arrives", ["a deletion", "many files"])
+def test_a_merge_is_finished_after_a_hook_has_rewritten_a_file(world: World, arrives: str) -> None:
+    """``git add`` got the name of the deleted file, or more names than fit into a command line, and then staged nothing: "could not commit the merge after 3 tries"."""
+    _commit_file(world.b, "text.txt", "one\n", "text")
+    if arrives == "a deletion":
+        _git(world.b, "rm", "-q", "base.txt")
+    else:
+        folder = world.b / ("long_folder_name_" * 5)
+        folder.mkdir()
+        for number in range(400):
+            (folder / f"file_{number:03}.txt").write_text("x\n", encoding="utf-8")
+        _git(world.b, "add", "-A")
+    _git(world.b, "commit", "-q", "-m", "more")
+    _git(world.b, "push", "-q", "origin", "HEAD:master")
+    _commit_file(world.a, "mine.txt", "mine\n", "mine")
+    hook = world.a / ".git" / "hooks" / "pre-merge-commit"
+    hook.write_bytes(b"#!/bin/sh\ngrep -q fixed text.txt && git diff --quiet -- text.txt && exit 0\necho fixed > text.txt\nexit 1\n")
+    hook.chmod(0o755)
+    commit = world.a / ".git" / "hooks" / "pre-commit"
+    commit.write_bytes(hook.read_bytes())
+    commit.chmod(0o755)
+    assert sp.sync_and_push(world.a, "master", logdir=world.logs) == sp.EXIT_OK
+    assert run_git(world.origin, "show", "master:text.txt").stdout == b"fixed\n" and world.origin_has("mine.txt")
+    assert world.origin_has("base.txt") is (arrives != "a deletion")
+
+
+def test_a_line_ending_hook_that_rewrote_a_committed_file_ends_the_loop_at_once(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    """The push takes the commit, and the fix lies in the working tree: every retry ran all hooks again for the same answer."""
+    _commit_file(world.a, "a.txt", "a\n", "a")
+    world.hook('echo run >> .git/runs\necho fixed > a.txt\necho "mixed line ending....................Failed"\nexit 1\n')
+    assert sp.sync_and_push(world.a, "master", logdir=world.logs) == sp.EXIT_HOOK_FAILED
+    assert "rewrote files that are committed (a.txt): commit the fix" in capsys.readouterr().out
+    assert (world.a / ".git" / "runs").read_text(encoding="utf-8").split() == ["run"]
