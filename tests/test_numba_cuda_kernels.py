@@ -63,6 +63,22 @@ def test_divergent_syncthreads_cases(tmp_path):
     assert not _only(tmp_path, base + "    for i in range(n):\n        cuda.syncthreads()\n", RULE_DIVERGENT_SYNC)
 
 
+@pytest.mark.parametrize("leave", ["return", "raise IndexError", "continue", "break"])
+def test_a_barrier_that_some_threads_have_left_before(tmp_path, leave):
+    base = "@cuda.jit\ndef k(x, n):\n    tid = cuda.threadIdx.x\n    for r in range(4):\n"
+    assert _only(tmp_path, base + f"        if tid >= n:\n            {leave}\n        cuda.syncthreads()\n", RULE_DIVERGENT_SYNC)
+    in_the_other_arm = f"        if tid < n:\n            x[tid] += 1\n        else:\n            {leave}\n        cuda.syncthreads()\n"
+    assert _only(tmp_path, base + in_the_other_arm, RULE_DIVERGENT_SYNC)
+    assert not _only(tmp_path, base + f"        if r >= n:\n            {leave}\n        cuda.syncthreads()\n", RULE_DIVERGENT_SYNC)
+
+
+def test_who_leaves_a_loop_still_reaches_the_barrier_behind_it(tmp_path):
+    base = "@cuda.jit\ndef k(x, n):\n    tid = cuda.threadIdx.x\n    for r in range(4):\n        if tid >= n:\n"
+    assert not _only(tmp_path, base + "            break\n        x[tid] += 1\n    cuda.syncthreads()\n", RULE_DIVERGENT_SYNC)
+    # this ``break`` ends the inner loop alone
+    assert not _only(tmp_path, base + "            for c in range(3):\n                break\n        cuda.syncthreads()\n", RULE_DIVERGENT_SYNC)
+
+
 def test_rmw_cases(tmp_path):
     base = "@cuda.jit\ndef k(x, acc, n):\n    tid = cuda.threadIdx.x\n"
     assert _only(tmp_path, base + "    acc[0] += x[tid]\n", RULE_RMW)
@@ -88,6 +104,8 @@ def test_rmw_cases(tmp_path):
         ("not i >= n", True, True),
         ("0 <= i < n", True, True),
         ("i < x.shape[0]", True, True),
+        ("i < len(x)", True, True),
+        ("i < rows", True, True),
         ("i < n and n > 3", True, True),
         ("i % 64 < n", True, True),
         # one thread, or all but one
@@ -98,6 +116,9 @@ def test_rmw_cases(tmp_path):
         ("tid == 0 or i < n", True, True),
         ("i < n and tid == 0", False, True),
         ("i >= n or tid != 0", True, False),
+        ("tid >= cuda.blockDim.x - 1", False, True),
+        ("cuda.blockDim.x - 1 <= tid", False, True),
+        ("tid < last", True, False),
         # how many threads that is cannot be told from the kernel
         ("tid < 1", False, False),
         ("x[i] > n", False, False),
@@ -108,10 +129,19 @@ def test_rmw_cases(tmp_path):
     ],
 )
 def test_a_test_that_many_threads_pass_does_not_make_the_update_safe(tmp_path, test, passing, failing):
-    base = "@cuda.jit\ndef k(x, acc, n):\n    i = cuda.grid(1)\n    tid = cuda.threadIdx.x\n    value = x[i]\n    t = x[0]\n"
+    base = "@cuda.jit\ndef k(x, acc, n):\n    i = cuda.grid(1)\n    tid = cuda.threadIdx.x\n    value = x[i]\n    t = x[0]\n    rows, columns = x.shape\n"
+    base += "    last = cuda.blockDim.x - 1\n"
     assert bool(_only(tmp_path, base + f"    if {test}:\n        acc[0] += 1\n", RULE_RMW)) is passing
     assert bool(_only(tmp_path, base + f"    if {test}:\n        return\n    acc[0] += 1\n", RULE_RMW)) is failing
     assert bool(_only(tmp_path, base + f"    if {test}:\n        pass\n    else:\n        acc[0] += 1\n", RULE_RMW)) is failing
+    assert bool(_only(tmp_path, base + f"    if {test}:\n        pass\n    else:\n        return\n    acc[0] += 1\n", RULE_RMW)) is passing
+    in_a_loop = f"    for r in range(3):\n        if {test}:\n            continue\n        acc[0] += 1\n"
+    assert bool(_only(tmp_path, base + in_a_loop, RULE_RMW)) is failing
+
+
+def test_a_stride_over_the_data_lets_many_threads_through(tmp_path):
+    src = "@cuda.jit\ndef k(x, acc, n):\n    i = cuda.grid(1)\n    while i < n:\n        acc[0] += x[i]\n        i += cuda.blockDim.x * cuda.gridDim.x\n"
+    assert _only(tmp_path, src, RULE_RMW)
 
 
 @pytest.mark.parametrize("index", ["cuda.grid(1)", "cuda.blockIdx.x * cuda.blockDim.x + cuda.threadIdx.x", "b * cuda.blockDim.x + tid"])
@@ -121,6 +151,49 @@ def test_a_global_index_written_in_the_subscript(tmp_path, index):
     assert not _only(tmp_path, base + f"    if {index} < n:\n        acc[{index}] = 1\n", RULE_UNGUARDED)
     assert not _only(tmp_path, base + f"    i = {index}\n    if {index} >= n:\n        return\n    acc[i] = 1\n", RULE_UNGUARDED)
     assert not _only(tmp_path, base + "    acc[b, tid] = 1\n", RULE_UNGUARDED)  # a row per block and a column per thread: each index has its own bound
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        pytest.param(["tid, bid, bs = cuda.threadIdx.x, cuda.blockIdx.x, cuda.blockDim.x", "i = bid * bs + tid"], id="three names in one line"),
+        pytest.param(["tid: int = cuda.threadIdx.x", "bid: int = cuda.blockIdx.x", "i = bid * cuda.blockDim.x + tid"], id="annotated"),
+        pytest.param(["i = np.int64(cuda.blockIdx.x) * cuda.blockDim.x + cuda.threadIdx.x"], id="a wider type"),
+        pytest.param(["i = int(cuda.blockIdx.x) * int(cuda.blockDim.x) + int(cuda.threadIdx.x)"], id="int"),
+        pytest.param(["i = np.int64(cuda.grid(1))"], id="the whole index in a wider type"),
+        pytest.param(["i = (cuda.blockIdx.x + 1) * cuda.blockDim.x - 1 - cuda.threadIdx.x"], id="from the end of the block"),
+        pytest.param(["i = cuda.threadIdx.x", "i += cuda.blockIdx.x * cuda.blockDim.x"], id="in two steps"),
+        pytest.param(["i, j = cuda.grid(2)"], id="a plane"),
+    ],
+)
+def test_a_global_index_is_known_however_it_is_put_together(tmp_path, lines):
+    head = "@cuda.jit\ndef k(x, out, n):\n" + "".join(f"    {line}\n" for line in lines)
+    assert len(_only(tmp_path, head + "    out[i] = x[i]\n", RULE_UNGUARDED)) == 2
+    assert not _only(tmp_path, head + "    if i < n:\n        out[i] = x[i]\n", RULE_UNGUARDED)
+
+
+@pytest.mark.parametrize(
+    "lines", [["i = min(cuda.grid(1), n - 1)"], ["i = cuda.grid(1) % n"], ["i = cuda.grid(1)", "i = min(i, n - 1)"], ["i = cuda.grid(1)", "i %= n"]]
+)
+def test_an_index_that_is_kept_in_bounds_needs_no_test(tmp_path, lines):
+    head = "@cuda.jit\ndef k(x, out, n):\n" + "".join(f"    {line}\n" for line in lines)
+    assert not _only(tmp_path, head + "    out[i] = x[i]\n", RULE_UNGUARDED)
+    assert _only(tmp_path, head + "    out[i + cuda.grid(1)] = 1\n", RULE_UNGUARDED)
+
+
+def test_the_bound_of_one_index_is_none_for_another(tmp_path):
+    src = "@cuda.jit\ndef k(x, out, n):\n    i = cuda.grid(1)\n    j = min(i, n - 1)\n    out[i] = x[j]\n"
+    assert len(_only(tmp_path, src, RULE_UNGUARDED)) == 1
+    assert not _only(tmp_path, "@cuda.jit\ndef k(x, out, n):\n    i = cuda.grid(1)\n    out[i % n] = x[min(i, n - 1)]\n", RULE_UNGUARDED)
+
+
+@pytest.mark.parametrize("leave", ["return", "raise IndexError", "continue", "break"])
+def test_threads_past_the_end_can_leave_in_four_ways(tmp_path, leave):
+    base = "@cuda.jit\ndef k(x, out, n):\n    i = cuda.grid(1)\n    for r in range(4):\n"
+    assert not _only(tmp_path, base + f"        if i >= n:\n            {leave}\n        out[i] = x[i]\n", RULE_UNGUARDED)
+    assert _only(tmp_path, base + f"        if r >= n:\n            {leave}\n        out[i] = x[i]\n", RULE_UNGUARDED)
+    if leave in {"continue", "break"}:  # behind the loop all threads go on
+        assert _only(tmp_path, base + f"        if i >= n:\n            {leave}\n    out[i] = x[i]\n", RULE_UNGUARDED)
 
 
 @pytest.mark.parametrize(
@@ -145,6 +218,9 @@ def test_only_an_index_over_the_whole_launch_is_a_global_one(tmp_path, index, re
 def test_rmw_shared_array_and_uniform_derived_index(tmp_path):
     src = "@cuda.jit\ndef k(x, n):\n    sh = cuda.shared.array(8, dtype=np.int32)\n    c = n // 2\n    sh[c] += 1\n"
     assert _only(tmp_path, src, RULE_RMW)
+    in_one_line = src.replace("    sh = cuda.shared.array(8, dtype=np.int32)\n    c = n // 2\n", "    sh, c = cuda.shared.array(8, dtype=np.int32), n // 2\n")
+    assert _only(tmp_path, in_one_line, RULE_RMW)
+    assert _only(tmp_path, "@cuda.jit\ndef k(x, acc):\n    rows, columns = x.shape\n    acc[rows - 1] += 1\n", RULE_RMW)
 
 
 def test_float_mix_cases(tmp_path):

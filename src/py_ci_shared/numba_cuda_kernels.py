@@ -11,23 +11,24 @@ Rules (all hard; every one is sound by construction, and narrow: where the code 
 
 * ``numba-cuda-unguarded-grid-index``: a kernel parameter is subscripted with a global thread index (``cuda.grid(1)``, ``blockIdx.x * blockDim.x +
   threadIdx.x``, or a name derived from one, e.g. ``p = tid // n``) and nothing bounds that index: no enclosing ``if``/``while`` or ``for`` whose test or range
-  holds a global index, no earlier ``if`` on one that returns, no ``and``/``or``/conditional expression on one in the same statement. The grid is rounded UP to
-  whole blocks, so the last block's tail threads index past the array end: an illegal memory access, or silent corruption of the next allocation. A kernel
-  launched with exactly as many threads as elements (``n == blocks * threads``) is right without a guard and must say so with the marker. Not reported: the
-  index of a stride (``for i in range(tid, n, width)``: the range bounds it) and ``row * n_columns + tid`` (a launch with a block per row and a thread per
-  column bounds it).
-* ``numba-cuda-divergent-syncthreads``: ``cuda.syncthreads()`` (or ``syncthreads_count/and/or``) inside an ``if``/``while`` whose test depends on ``threadIdx``/``cuda.grid``/``laneid``
-  (or a name derived from them), inside a ``for`` whose range does, or after an ``if`` of that kind that contains a ``return``. A barrier that not every thread of the block reaches is
-  undefined behaviour: a hang, or a barrier that releases early on the surviving threads and lets them read shared memory before it is written. ``blockIdx``-dependent branches are
-  block-uniform and are not reported.
+  holds a global index, no earlier ``if`` on one that leaves (``return``, ``raise``, and ``continue`` or ``break`` in a loop), no ``and``/``or``/conditional
+  expression on one in the same statement, no ``min(i, n - 1)`` and no ``i % n``. The grid is rounded UP to whole blocks, so the last block's tail threads index
+  past the array end: an illegal memory access, or silent corruption of the next allocation. A kernel launched with exactly as many threads as elements (``n ==
+  blocks * threads``) is right without a guard and must say so with the marker. Not reported: the index of a stride (``for i in range(tid, n, width)``: the
+  range bounds it) and ``row * n_columns + tid`` (a launch with a block per row and a thread per column bounds it).
+* ``numba-cuda-divergent-syncthreads``: ``cuda.syncthreads()`` (or ``syncthreads_count/and/or``) inside an ``if``/``while`` whose test depends on
+  ``threadIdx``/``cuda.grid``/``laneid`` (or a name derived from them), inside a ``for`` whose range does, or after an ``if`` of that kind that contains a
+  ``return`` (or a ``continue``, ``break`` or ``raise``). A barrier that not every thread of the block reaches is undefined behaviour: a hang, or a barrier that
+  releases early on the surviving threads and lets them read shared memory before it is written. ``blockIdx``-dependent branches are block-uniform and are not
+  reported.
 * ``numba-cuda-unsynchronised-rmw``: in a kernel, a read-modify-write (``acc[0] += x`` or ``acc[k] = acc[k] + x``) of a kernel parameter or a
-  ``cuda.shared.array`` where the index is built only from constants, kernel parameters that are never rebound, ``blockIdx``/``blockDim``/``gridDim`` and
-  ``.shape`` entries, so EVERY thread of a block hits the same cell, and the statement is not under an ``if``/``while`` on a thread-dependent test (``if lane ==
-  0:``) nor after an early ``return`` on one. A test that lets many threads through is no such test: a bounds check on the index (``if i < n:``, ``if i >= n:
-  return``, with a bound that is not a literal), ``if tid != 0:`` and the threads left after ``if tid == 0: return``. A test on data (``if cls[i] == 2:``) may
-  pick one thread and is not judged. Concurrent plain ``+=`` loses updates; use ``cuda.atomic.add`` or reduce into a per-thread cell first. A plain store that
-  does not read the cell (``out[0] = 1``) is not a read-modify-write and is not reported; a kernel launched with one thread per block is right and must say so
-  with the marker.
+  ``cuda.shared.array`` where the index is built only from constants, kernel parameters that are never rebound, ``blockIdx``/``blockDim``/``gridDim`` and the
+  extents of a parameter (``x.shape[0]``, ``len(x)``), so EVERY thread of a block hits the same cell, and the statement is not under an ``if``/``while`` on a
+  thread-dependent test (``if lane == 0:``) nor after an early ``return`` on one. A test that lets many threads through is no such test: a bounds check on the
+  index (``if i < n:``, ``if i >= n: return``, with a bound that is not a literal), ``if tid != 0:`` and the threads left after ``if tid == 0: return``. A test
+  on data (``if cls[i] == 2:``) and one from the block's size upwards (``if tid >= cuda.blockDim.x - 1:``) may pick one thread and are not judged. Concurrent
+  plain ``+=`` loses updates; use ``cuda.atomic.add`` or reduce into a per-thread cell first. A plain store that does not read the cell (``out[0] = 1``) is not
+  a read-modify-write and is not reported; a kernel launched with one thread per block is right and must say so with the marker.
 * ``numba-cuda-float64-in-float32-kernel``: a function that spells float32 (``np.float32``, ``numba.float32``) AND float64 (``np.float64``, ``numba.float64``, ``np.double``), or whose
   explicit ``cuda.jit`` signature string says float32 with no float64, and then spells float64 in the body: on a consumer card FP64 runs at 1/32 to 1/64 of the FP32 rate, and the
   mix is the signature of a literal that was meant to follow the kernel's float type. Every float64 spelling of such a function is reported. A kernel that spells float64 alone is not
@@ -64,11 +65,13 @@ from __future__ import annotations
 
 import ast
 from ._core.ast_try import TRY_NODES
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple, Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, child_nodes, scan_python, walk
+from ._core.assignments import assigned, assigned_names
 from ._core.markers import has_marker, own_lines
 from ._core.unparse import unparse_stable
 
@@ -98,16 +101,21 @@ _SIZE_SOURCES = ("numba.cuda.blockDim", "numba.cuda.gridDim")
 _UNIFORM_SOURCES = (*_BLOCK_SOURCES, *_SIZE_SOURCES)
 _INDEX_SOURCES = (*_UNIFORM_SOURCES, *_THREAD_SOURCES)
 _ORDERINGS = (ast.Lt, ast.LtE, ast.Gt, ast.GtE)
+#: ``np.int64(cuda.blockIdx.x)`` is the same index in a wider type.
+_INTEGERS = ("int32", "int64", "uint32", "uint64", "intp")
+_CASTS = frozenset({"int", *(f"{module}.{kind}" for module in ("numpy", "numba", "numba.types") for kind in _INTEGERS)})
+_SMALLER_OF = frozenset({"min", "numpy.minimum"})
 _F32 = frozenset({"numpy.float32", "numba.float32", "numba.types.float32", "cupy.float32"})
 _F64 = frozenset({"numpy.float64", "numba.float64", "numba.types.float64", "cupy.float64", "numpy.double"})
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+_Function = Union[ast.FunctionDef, ast.AsyncFunctionDef]
 
 
 def _is(q: Optional[str], prefixes: "tuple[str, ...]") -> bool:
     return q is not None and any(q == p or q.startswith(p + ".") for p in prefixes)
 
 
-def _own_nodes(fn: Union[ast.FunctionDef, ast.AsyncFunctionDef]) -> "list[ast.AST]":
+def _own_nodes(fn: _Function) -> "list[ast.AST]":
     """Every node of the function's own body (nested function, class and lambda bodies are other scopes; the nested definition node itself is included)."""
     out: "list[ast.AST]" = []
     stack: "list[ast.AST]" = list(reversed(fn.body))
@@ -120,12 +128,14 @@ def _own_nodes(fn: Union[ast.FunctionDef, ast.AsyncFunctionDef]) -> "list[ast.AS
     return out
 
 
-def _walk_expr(node: ast.AST) -> "list[ast.AST]":
-    """``ast.walk`` that does not enter a nested lambda."""
+def _walk_expr(node: ast.AST, closed: "Callable[[ast.AST], bool]" = lambda _node: False) -> "list[ast.AST]":
+    """``ast.walk`` that does not enter a nested lambda, nor what *closed* names."""
     out: "list[ast.AST]" = []
     stack = [node]
     while stack:
         cur = stack.pop()
+        if closed(cur):
+            continue
         out.append(cur)
         if isinstance(cur, ast.Lambda):
             continue
@@ -135,7 +145,7 @@ def _walk_expr(node: ast.AST) -> "list[ast.AST]":
 
 @dataclass(frozen=True)
 class _Kernel:
-    node: Union[ast.FunctionDef, ast.AsyncFunctionDef]
+    node: _Function
     device: bool
     signature: str  # the text of an explicit string signature given to cuda.jit, "" when none
 
@@ -181,6 +191,7 @@ class _Parts(NamedTuple):
     block: bool
     size: bool
     glob: bool
+    unbounded: bool  # a global index that no ``min(i, n - 1)`` and no ``i % n`` keeps within bounds
 
 
 @dataclass
@@ -190,26 +201,41 @@ class _Taint:
     block: "set[str]" = field(default_factory=set)
     size: "set[str]" = field(default_factory=set)  # derived from blockDim or gridDim
     glob: "set[str]" = field(default_factory=set)  # a global thread index (cuda.grid, or the sum that _is_grid_sum knows)
+    unbounded: "set[str]" = field(default_factory=set)
+
+
+def _holds(nodes: "list[ast.AST]", sources: "tuple[str, ...]", derived: "set[str]", aliases: ImportAliases) -> bool:
+    """Whether one of *nodes* is a name of *derived* or comes from *sources*."""
+    if any(isinstance(n, ast.Name) and n.id in derived for n in nodes):
+        return True
+    return any(_is(aliases.qualified_name(n), sources) for n in nodes if isinstance(n, (ast.Name, ast.Attribute)))
 
 
 def _parts(expr: ast.AST, taint: _Taint, aliases: ImportAliases) -> _Parts:
     nodes = _walk_expr(expr)
-    names = {n.id for n in nodes if isinstance(n, ast.Name)}
-    known = {aliases.qualified_name(n) for n in nodes if isinstance(n, (ast.Name, ast.Attribute))}
+    thread = _holds(nodes, _THREAD_SOURCES, taint.thread, aliases)
+    block = _holds(nodes, _BLOCK_SOURCES, taint.block, aliases)
+    size = _holds(nodes, _SIZE_SOURCES, taint.size, aliases)
 
-    def holds(sources: "tuple[str, ...]", derived: "set[str]") -> bool:
-        return not names.isdisjoint(derived) or any(_is(q, sources) for q in known)
+    def is_global(parts: "list[ast.AST]", derived: "set[str]") -> bool:
+        return _holds(parts, _GRID_SOURCES, derived, aliases) or (thread and block and size and any(_is_grid_sum(n, taint, aliases) for n in parts))
 
-    thread, block, size = holds(_THREAD_SOURCES, taint.thread), holds(_BLOCK_SOURCES, taint.block), holds(_SIZE_SOURCES, taint.size)
-    glob = holds(_GRID_SOURCES, taint.glob) or (thread and block and size and any(_is_grid_sum(n, taint, aliases) for n in nodes))
-    return _Parts(thread, block, size, glob)
+    glob = is_global(nodes, taint.glob)
+    return _Parts(thread, block, size, glob, glob and is_global(_walk_expr(expr, lambda n: _is_bounding(n, aliases)), taint.unbounded))
+
+
+def _is_bounding(node: ast.AST, aliases: ImportAliases) -> bool:
+    """``min(i, n - 1)`` and ``i % n``."""
+    if isinstance(node, ast.BinOp):
+        return isinstance(node.op, ast.Mod)
+    return isinstance(node, ast.Call) and aliases.qualified_name(node) in _SMALLER_OF
 
 
 def _is_grid_sum(node: ast.AST, taint: _Taint, aliases: ImportAliases) -> bool:
-    """Whether *node* is ``blockIdx.x * blockDim.x + threadIdx.x`` in any order, its parts written out or held in names.
+    """Whether *node* is ``blockIdx.x * blockDim.x + threadIdx.x`` in any order, its parts written out or held in names, or counted from the other end.
 
     ``row * n_columns + tid`` and a stride over ``range(tid, n, blockDim.x)`` are not: the launch or the range can bound them."""
-    if not (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add) and _is_made_of(_INDEX_SOURCES, node, taint.index, aliases)):
+    if not (isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub)) and _is_made_of(_INDEX_SOURCES, node, taint.index, aliases)):
         return False
     whole = [_parts(side, taint, aliases) for side in (node.left, node.right)]
     return any(one.thread and other.block and (one.size or other.size) for one, other in (whole, whole[::-1]))
@@ -226,26 +252,29 @@ def _target_names(target: ast.AST) -> "list[str]":
     return []
 
 
+def _values_given(node: ast.AST) -> "list[tuple[list[str], ast.AST]]":
+    """The names that an assignment binds, with the value they get; ``i += v`` gives ``i + v``."""
+    if isinstance(node, ast.AugAssign):
+        return [(_target_names(node.target), ast.BinOp(node.target, node.op, node.value))]
+    return [(_target_names(target), value) for target, value in assigned(node)]
+
+
 def _taint_of(nodes: "list[ast.AST]", aliases: ImportAliases, index: "set[str]") -> _Taint:
-    sites: "list[tuple[list[str], ast.AST, bool]]" = []  # (names, value, is_loop_target)
-    for n in nodes:
-        if isinstance(n, ast.Assign):
-            sites.append(([name for t in n.targets for name in _target_names(t)], n.value, False))
-        elif isinstance(n, ast.AnnAssign) and n.value is not None:
-            sites.append((_target_names(n.target), n.value, False))
-        elif isinstance(n, ast.AugAssign):
-            sites.append((_target_names(n.target), n.value, False))
-        elif isinstance(n, ast.For):
-            sites.append((_target_names(n.target), n.iter, True))
+    sites = [(names, value, False) for n in nodes for names, value in _values_given(n)]  # (names, value, is_loop_target)
+    sites += [(_target_names(n.target), n.iter, True) for n in nodes if isinstance(n, ast.For)]
+    # ``i = min(i, n - 1)`` and ``i %= n`` bound what the name held before
+    bounded = {name for names, value, _loop in sites if _is_bounding(value, aliases) for name in names if _holds(_walk_expr(value), (), {name}, aliases)}
     taint = _Taint(index)
     changed = True
     while changed:
         changed = False
         for names, value, loop in sites:
             found = _parts(value, taint, aliases)
-            for flag, bag in ((found.thread, taint.thread), (found.block, taint.block), (found.size, taint.size), (found.glob and not loop, taint.glob)):
-                if flag and not set(names) <= bag:
-                    bag.update(names)
+            of_a_block = ((found.thread, taint.thread), (found.block, taint.block), (found.size, taint.size))
+            for flag, bag in (*of_a_block, (found.glob and not loop, taint.glob), (found.unbounded and not loop, taint.unbounded)):
+                new = set(names) - bag - (bounded if bag is taint.unbounded else set())
+                if flag and new:
+                    bag.update(new)
                     changed = True
     return taint
 
@@ -256,19 +285,36 @@ def _taint_of(nodes: "list[ast.AST]", aliases: ImportAliases, index: "set[str]")
 @dataclass(frozen=True)
 class _Ctx:
     conds: "tuple[tuple[str, ast.AST], ...]" = ()  # (kind, expr) of the enclosing if/else/while tests and for iterators
-    exits: "tuple[ast.AST, ...]" = ()  # tests of earlier sibling ifs that contain a return
+    exits: "tuple[_Exit, ...]" = ()  # the earlier sibling ifs that some threads leave by
 
 
-def _has_return(stmt: ast.AST) -> bool:
-    stack = [stmt]
+class _Exit(NamedTuple):
+    """An arm of an ``if`` that ends the way of the threads that take it."""
+
+    test: ast.expr
+    word: str  # ``return``, ``raise``, ``continue`` or ``break``
+    passes: bool  # whether the threads that pass the test go on; else those that fail it
+
+
+_LEAVING = {ast.Return: "return", ast.Raise: "raise", ast.Continue: "continue", ast.Break: "break"}
+
+
+def _way_out(body: "list[ast.stmt]") -> str:
+    """The word by which a thread leaves the block around an ``if`` in this arm of it, or an empty text; ``break`` in a loop of the arm ends that loop alone."""
+    stack: "list[tuple[ast.AST, bool]]" = [(stmt, False) for stmt in reversed(body)]
     while stack:
-        n = stack.pop()
-        if isinstance(n, ast.Return):
-            return True
-        if isinstance(n, _SCOPES):
-            continue
-        stack.extend(child_nodes(n))
-    return False
+        n, in_loop = stack.pop()
+        if type(n) in _LEAVING and not (in_loop and isinstance(n, (ast.Continue, ast.Break))):
+            return _LEAVING[type(n)]
+        if not isinstance(n, _SCOPES):
+            in_loop = in_loop or isinstance(n, (ast.For, ast.While))
+            stack.extend((child, in_loop) for child in reversed(child_nodes(n)))
+    return ""
+
+
+def _exits_of(stmt: ast.If) -> "list[_Exit]":
+    arms = ((stmt.body, False), (stmt.orelse, True))
+    return [_Exit(stmt.test, word, passes) for word, passes in ((_way_out(arm), passes) for arm, passes in arms) if word]
 
 
 def _headers(stmt: ast.stmt) -> "list[ast.AST]":
@@ -295,8 +341,7 @@ def _walk_stmts(stmts: "list[ast.stmt]", ctx: _Ctx, visit) -> None:  # type: ign
             inner = _Ctx((*ctx.conds, ("if", stmt.test)), exits)
             _walk_stmts(stmt.body, inner, visit)
             _walk_stmts(stmt.orelse, _Ctx((*ctx.conds, ("else", stmt.test)), exits), visit)
-            if _has_return(stmt):
-                exits = (*exits, stmt.test)
+            exits = (*exits, *_exits_of(stmt))
         elif isinstance(stmt, ast.While):
             inner = _Ctx((*ctx.conds, ("while", stmt.test)), exits)
             _walk_stmts(stmt.body, inner, visit)
@@ -319,7 +364,7 @@ def _thread_dependent(expr: ast.AST, taint: _Taint, aliases: ImportAliases) -> b
 # ---- the rules -------------------------------------------------------------------------------------------------------------------------
 
 
-def _params(fn: Union[ast.FunctionDef, ast.AsyncFunctionDef]) -> "set[str]":
+def _params(fn: _Function) -> "set[str]":
     a = fn.args
     return {p.arg for p in (*a.posonlyargs, *a.args, *a.kwonlyargs)}
 
@@ -334,55 +379,59 @@ def _stores(nodes: "list[ast.AST]") -> "dict[str, int]":
     return counts
 
 
-def _names_made_of(sources: "tuple[str, ...]", fn: Union[ast.FunctionDef, ast.AsyncFunctionDef], nodes: "list[ast.AST]", aliases: ImportAliases) -> "set[str]":
-    """Parameters never rebound, and names bound once by a plain assignment of an expression made of such names, literals and *sources*.
+def _names_made_of(sources: "tuple[str, ...]", fn: _Function, nodes: "list[ast.AST]", aliases: ImportAliases, *, once: bool) -> "set[str]":
+    """Parameters never rebound, and names that only ever get arithmetic over such names, literals and *sources*; with *once* those that get it once.
 
-    With ``_UNIFORM_SOURCES`` these have the same value in every thread of a block; with ``_INDEX_SOURCES`` they are index arithmetic, never array data."""
+    With ``_UNIFORM_SOURCES`` and *once* these have the same value in every thread of a block (a second value may be given to some threads only), with
+    ``_INDEX_SOURCES`` they are index arithmetic, never array data."""
     stores = _stores(nodes)
     params = _params(fn)
     known = {p for p in params if stores.get(p, 0) == 0}
-    single: "dict[str, ast.expr]" = {}
-    for n in nodes:
-        if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
-            name = n.targets[0].id
-            if name not in params and stores.get(name, 0) == 1:
-                single[name] = n.value
+    values: "dict[str, list[ast.AST]]" = {}
+    for names, value in (pair for n in nodes for pair in _values_given(n)):
+        for name in set(names) - params:
+            values.setdefault(name, []).append(value)
+    # a name that gets a value in another way too (a loop, ``with``) has more stores than values
+    open_names = {name: found for name, found in values.items() if len(found) == stores.get(name, 0) and (len(found) == 1 or not once)}
     changed = True
     while changed:
         changed = False
-        for name, value in single.items():
-            if name not in known and _is_made_of(sources, value, known, aliases):
+        for name, found in open_names.items():
+            if name not in known and all(_is_made_of(sources, value, known | {name}, aliases) for value in found):
                 known.add(name)
                 changed = True
     return known
 
 
+def _is_extent(node: ast.AST, known: "set[str]", aliases: ImportAliases) -> bool:
+    """``x.shape``, ``x.size``, ``x.ndim`` and ``len(x)`` of a *known* array."""
+    if isinstance(node, ast.Call):
+        array: "Optional[ast.expr]" = node.args[0] if len(node.args) == 1 and aliases.qualified_name(node) == "len" else None
+    else:
+        array = node.value if isinstance(node, ast.Attribute) and node.attr in {"shape", "size", "ndim"} else None
+    return isinstance(array, ast.Name) and array.id in known
+
+
 def _is_made_of(sources: "tuple[str, ...]", expr: ast.AST, known: "set[str]", aliases: ImportAliases) -> bool:
-    """Whether *expr* is arithmetic over literals, *known* names, *sources* (``cuda.blockIdx.x``, ``cuda.grid(1)``) and entries of a ``.shape``."""
-    if isinstance(expr, ast.Constant):
-        return True
+    """Whether *expr* is arithmetic over literals, *known* names, *sources* (``cuda.blockIdx.x``, ``cuda.grid(1)``) and the extents of *known* arrays."""
+
+    def all_of(*parts: ast.AST) -> bool:
+        return all(_is_made_of(sources, part, known, aliases) for part in parts)
+
     if isinstance(expr, ast.Name):
         return expr.id in known
+    if isinstance(expr, ast.Call) and len(expr.args) == 1 and not expr.keywords and aliases.qualified_name(expr) in _CASTS:
+        return all_of(expr.args[0])
     if isinstance(expr, (ast.Attribute, ast.Call)):
-        return _is(aliases.qualified_name(expr), sources)
-    if isinstance(expr, ast.Subscript):
-        value = expr.value
-        if _is(aliases.qualified_name(value), sources):
-            return True  # blockIdx.x written as a subscript never occurs, kept for completeness
-        return (
-            isinstance(value, ast.Attribute)
-            and value.attr == "shape"
-            and isinstance(value.value, ast.Name)
-            and value.value.id in known
-            and _is_made_of(sources, expr.slice, known, aliases)
-        )
+        return _is(aliases.qualified_name(expr), sources) or _is_extent(expr, known, aliases)
+    if isinstance(expr, ast.Subscript):  # ``cuda.grid(2)[0]``, ``x.shape[1]``
+        whole = expr.value
+        return isinstance(whole, (ast.Attribute, ast.Call)) and all_of(whole, expr.slice)
     if isinstance(expr, ast.BinOp):
-        return _is_made_of(sources, expr.left, known, aliases) and _is_made_of(sources, expr.right, known, aliases)
+        return all_of(expr.left, expr.right)
     if isinstance(expr, ast.UnaryOp):
-        return _is_made_of(sources, expr.operand, known, aliases)
-    if isinstance(expr, ast.Tuple):
-        return all(_is_made_of(sources, e, known, aliases) for e in expr.elts)
-    return False
+        return all_of(expr.operand)
+    return isinstance(expr, ast.Constant) or (isinstance(expr, ast.Tuple) and all_of(*expr.elts))
 
 
 def _index_elements(sub: ast.Subscript) -> "list[ast.AST]":
@@ -401,7 +450,7 @@ class _KernelInfo:
     uniform: "set[str]"  # names with the same value in every thread of a block, see _names_made_of
 
     @property
-    def fn(self) -> Union[ast.FunctionDef, ast.AsyncFunctionDef]:
+    def fn(self) -> _Function:
         return self.k.node
 
     def divergent(self, expr: ast.AST) -> bool:
@@ -410,6 +459,10 @@ class _KernelInfo:
     def is_global(self, expr: ast.AST) -> bool:
         """Whether *expr* holds a global thread index, by name or written out."""
         return _parts(expr, self.taint, self.aliases).glob
+
+    def is_unbounded(self, expr: ast.AST) -> bool:
+        """Whether *expr* holds a global thread index that nothing in it bounds."""
+        return _parts(expr, self.taint, self.aliases).unbounded
 
     def same_in_block(self, expr: ast.AST) -> bool:
         return _is_made_of(_UNIFORM_SOURCES, expr, self.uniform, self.aliases)
@@ -431,17 +484,26 @@ class _KernelInfo:
         if not all(_is_made_of(_INDEX_SOURCES, side, self.taint.index, self.aliases) for side in sides) or not all(map(self.same_in_block, bounds)):
             return False
         if all(isinstance(op, _ORDERINGS) for op in test.ops):
-            return any(not isinstance(bound, ast.Constant) for bound in bounds)
+            return any(not isinstance(bound, ast.Constant) for bound in bounds) and not self._is_upper_end(test, left_over)
         return len(bounds) == len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq if left_over else ast.NotEq)
+
+    def _is_upper_end(self, test: ast.Compare, left_over: bool) -> bool:
+        """The threads from a bound of the block's size upwards: ``tid >= cuda.blockDim.x - 1`` is the last one alone; also those that fail the opposite."""
+        if len(test.ops) != 1:
+            return False
+        thread_is_left = self.divergent(test.left)
+        bound = test.comparators[0] if thread_is_left else test.left
+        above = isinstance(test.ops[0], (ast.Gt, ast.GtE)) is thread_is_left
+        return above is not left_over and _parts(bound, self.taint, self.aliases).size
 
 
 def _sync_findings(info: _KernelInfo, walked: "list[ast.AST]", ctx: _Ctx) -> "list[Finding]":
     cond_bad = [c for _kind, c in ctx.conds if info.divergent(c)]
-    exit_bad = [c for c in ctx.exits if info.divergent(c)]
+    exit_bad = [one for one in ctx.exits if info.divergent(one.test)]
     if not (cond_bad or exit_bad):
         return []
-    why = "a thread-dependent branch or loop" if cond_bad else "an early `return`"
-    shown = _short((cond_bad or exit_bad)[0])
+    why = "a thread-dependent branch or loop" if cond_bad else f"an early `{exit_bad[0].word}`"
+    shown = _short(cond_bad[0] if cond_bad else exit_bad[0].test)
     return [
         Finding(
             info.rel,
@@ -460,7 +522,7 @@ def _unguarded_findings(info: _KernelInfo, stmt: ast.stmt, walked: "list[ast.AST
         return []
     guarded = (
         any(info.is_global(c) for _kind, c in ctx.conds)
-        or any(info.is_global(c) for c in ctx.exits)
+        or any(info.is_global(one.test) for one in ctx.exits)
         or any(isinstance(n, (ast.BoolOp, ast.IfExp)) and info.is_global(n) for n in walked)
         or isinstance(stmt, ast.Assert)
     )
@@ -470,7 +532,7 @@ def _unguarded_findings(info: _KernelInfo, stmt: ast.stmt, walked: "list[ast.AST
     seen: "set[str]" = set()
     for n in walked:
         if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) and n.value.id in info.params and n.value.id not in seen:
-            if any(info.is_global(e) for e in _index_elements(n)):
+            if any(info.is_unbounded(e) for e in _index_elements(n)):
                 seen.add(n.value.id)
                 out.append(
                     Finding(
@@ -489,7 +551,7 @@ def _rmw_findings(info: _KernelInfo, stmt: ast.stmt, ctx: _Ctx) -> "list[Finding
         return []
     if any(info.picks_threads(c, left_over=kind == "else") for kind, c in ctx.conds if kind != "for"):
         return []
-    if any(info.picks_threads(c, left_over=True) for c in ctx.exits):
+    if any(info.picks_threads(one.test, left_over=not one.passes) for one in ctx.exits):
         return []
     targets = [stmt.target] if isinstance(stmt, ast.AugAssign) else list(stmt.targets)
     out: "list[Finding]" = []
@@ -515,16 +577,10 @@ def _rmw_findings(info: _KernelInfo, stmt: ast.stmt, ctx: _Ctx) -> "list[Finding
 def _kernel_findings(k: _Kernel, aliases: ImportAliases, rel: str) -> "list[Finding]":
     fn = k.node
     nodes = _own_nodes(fn)
-    shared = {
-        n.targets[0].id
-        for n in nodes
-        if isinstance(n, ast.Assign)
-        and len(n.targets) == 1
-        and isinstance(n.targets[0], ast.Name)
-        and isinstance(n.value, ast.Call)
-        and aliases.qualified_name(n.value) == "numba.cuda.shared.array"
-    }
-    uniform, index = (_names_made_of(sources, fn, nodes, aliases) for sources in (_UNIFORM_SOURCES, _INDEX_SOURCES))
+    arrays = [(name, value) for n in nodes for name, value in assigned_names(n) if isinstance(value, ast.Call)]
+    shared = {name for name, call in arrays if aliases.qualified_name(call) == "numba.cuda.shared.array"}
+    uniform = _names_made_of(_UNIFORM_SOURCES, fn, nodes, aliases, once=True)
+    index = _names_made_of(_INDEX_SOURCES, fn, nodes, aliases, once=False)
     info = _KernelInfo(k, aliases, rel, _taint_of(nodes, aliases, index), _params(fn), shared, uniform)
     out: "list[Finding]" = []
 
