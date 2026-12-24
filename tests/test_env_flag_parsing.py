@@ -202,3 +202,11 @@ def test_a_variable_the_file_also_uses_as_a_number_or_path_is_not_a_switch(tmp_p
 )
 def test_aliased_environ_and_int_of_a_flag_compared_with_a_number_are_reported(tmp_path, source):
     assert [r.var for r in find_hand_parsed_env_flags([_write(tmp_path, "m.py", source)], tmp_path, ["P_"])] == ["P_X"]
+
+
+def test_a_flag_whose_name_is_held_in_an_attribute_is_judged_when_compared_with_boolean_words(tmp_path):
+    source = "import os\n\n\nclass C:\n    def offline(self):\n        return os.environ.get(self.name, '').strip().lower() in {'1', 'true', 'yes'}\n\n    def path(self):\n        return os.environ.get(self.name, '') == 'auto'\n"
+    path = tmp_path / "m.py"
+    path.write_text(source, encoding="utf-8")
+    found = find_hand_parsed_env_flags([path], tmp_path, ["MY_"])
+    assert [(r.var, r.function) for r in found] == [("<self.name>", "offline")]

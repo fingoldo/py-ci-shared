@@ -119,6 +119,28 @@ class _Ctx:
             return None
         return name
 
+    def unnamed_read(self, node: ast.AST) -> str | None:
+        """The source of the name, in angle brackets, when ``node`` reads a variable whose name the file does not spell out (held in an attribute or a parameter).
+
+        Only for a comparison with boolean words, which says by itself that the value is a flag.
+        """
+        target = node
+        while isinstance(target, ast.Call) and isinstance(target.func, ast.Attribute) and target.func.attr in {"strip", "lower", "upper", "casefold"}:
+            target = target.func.value
+        key: ast.expr | None = None
+        if isinstance(target, ast.Call) and target.args:
+            func = target.func
+            attr = getattr(func, "attr", getattr(func, "id", None))
+            if (isinstance(func, ast.Name) and func.id in self.getenv_names) or attr == "getenv":
+                key = target.args[0]
+            elif attr == "get" and _is_environ(getattr(func, "value", None), self.environ_names):
+                key = target.args[0]
+        elif isinstance(target, ast.Subscript) and _is_environ(target.value, self.environ_names):
+            key = target.slice
+        if key is None or self._key(key) is not None:
+            return None
+        return f"<{ast.unparse(key)}>"
+
     def _key(self, node: ast.AST) -> str | None:
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             return node.value
@@ -158,7 +180,7 @@ def _compare_shape(node: ast.Compare, ctx: _Ctx) -> list[tuple[str, str]]:
         # `int(os.getenv("FLAG", "0")) > 0`: the ad-hoc 0/1 parse, compared with a number
         var = ctx.read(inner)
         return [(var, f"int(<read>) compared with {right.value!r}")] if var else []
-    var = ctx.read(node.left)
+    var = ctx.read(node.left) or ctx.unnamed_read(node.left)
     if var is None:
         return []
     op = node.ops[0]
