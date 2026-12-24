@@ -6,6 +6,8 @@ assertion about output checks that the matched text is NOT in it.
 
 from __future__ import annotations
 
+import itertools
+import re
 import os
 import subprocess
 from pathlib import Path
@@ -291,14 +293,49 @@ def test_a_shape_that_spells_a_character_as_an_escape_finds_the_committed_text(t
     assert _at(tss.find_tracked_secret_shapes(repo, shapes={"seeded": f"sk{dash}key[0-9a-f]{{20}}"})) == [("a.py", 1)]
 
 
-def test_every_text_a_regex_matches_holds_its_required_literal():
-    import re
+#: ``(a piece of a pattern, a text it matches)``: plain characters, every way to spell one by code, escapes, classes, groups and quantifiers.
+_PIECES = [
+    ("abc", "abc"),
+    ("-", "-"),
+    (r"\x41", "A"),
+    (r"\u0042", "B"),
+    (r"\U00000043", "C"),
+    (r"\104", "D"),
+    (r"\N{DIGIT SEVEN}", "7"),
+    (r"\.", "."),
+    (r"\n", "\n"),
+    (r"\d", "5"),
+    (r"\b", ""),
+    ("[0-9a-f]", "e"),
+    ("[]a]", "]"),
+    ("[^]a]", "q"),
+    (r"[\]x]", "]"),
+    (".", "_"),
+    ("(?:st)", "st"),
+    ("(u|vw)", "vw"),
+    ("y?", ""),
+    ("z*", "zz"),
+    ("k+", "kk"),
+    ("m{2}", "mm"),
+    ("n{0,3}", ""),
+    ("o{,2}", ""),
+    ("p{2,}?", "pp"),
+    ("q{x}", "q{x}"),
+]
 
-    cases = {"sk-or-v1-[0-9a-f]{4,}": "x sk-or-v1-abcd1234 y", "[Bb]earer [A-Za-z0-9]{3,}=*": "Authorization: bearer abc123", r"ab+c{2}d": "zabbbccd", "x*yz[0-9]+k": "yz9k"}
-    for pattern, text in cases.items():
-        assert re.search(pattern, text)
+
+def test_every_text_a_regex_matches_holds_its_required_literal():
+    # ``re`` is the judge: a literal the prefilter asks git for has to be in every text the pattern matches, or the file is never read.
+    wrong = []
+    for parts in itertools.product(_PIECES, repeat=3):
+        pattern, text = "".join(p for p, _ in parts), "".join(t for _, t in parts)
+        match = re.search(pattern, text)
+        if match is None:  # a word boundary the neighbours do not allow
+            continue
         literal = tss.required_literal(pattern)
-        assert literal is None or literal in text
+        if literal is not None and literal not in match.group():
+            wrong.append((pattern, match.group(), literal))
+    assert wrong == []
 
 
 def test_the_prefilter_reads_only_the_blobs_that_can_match_and_counts_the_rest_like_a_full_read(tmp_path, monkeypatch):

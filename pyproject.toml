@@ -89,6 +89,9 @@ dev = [
     "sqlglot>=25.0",
     # The real router judges route_literal_after_catchall (tests/test_route_gate_against_fastapi.py); without it that test skips.
     "fastapi>=0.100",
+    # The signatures of these two judge the timeout rules (tests/test_timeout_rules_against_the_libraries.py).
+    "asyncpg>=0.29",
+    "httpx>=0.27",
 ]
 # api_floor's checker. Optional: a consumer that does not enable api_floor never needs it.
 api = ["vermin>=1.6"]
