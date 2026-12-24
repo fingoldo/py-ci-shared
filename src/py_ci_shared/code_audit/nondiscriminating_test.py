@@ -12,6 +12,7 @@ from collections.abc import Iterator
 from typing import Optional
 
 from .._core.aliases import ImportAliases
+from .._core.shared_helpers import final_name
 from ._base import walk_tree, Finding, is_line_exempt, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes, child_nodes
 
 __all__ = ["DEFAULT_ASSERTING_CALLS", "DEFAULT_TEST_PREFIX", "scan_nondiscriminating_test_functions"]
@@ -79,7 +80,7 @@ def _has_any_check(func: ast.AST, asserting_calls: frozenset[str], aliases: Impo
             # name them assert_..., and matching only the public spelling flagged a whole file of
             # single-line tests that delegate to one such helper -- the exact refactor this scanner
             # should encourage, reported as the defect it is the cure for.
-            if any(name in asserting_calls or name.lstrip("_").startswith("assert") for name in aliases.called_names(node)):
+            if any(name in asserting_calls or name.lstrip("_").startswith("assert") for name in (*aliases.called_names(node), final_name(node.func) or "")):
                 return True
     return False
 

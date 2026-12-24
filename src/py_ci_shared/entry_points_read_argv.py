@@ -146,6 +146,15 @@ def _command_line(function: _Function) -> "Optional[tuple[str, bool]]":
     return next(((arg.arg, _is_none(value)) for arg, value in defaults if value is not None and arg.arg.lstrip("_") in _PARAMETERS), None)
 
 
+def _only_for_a_value(test: ast.expr, name: str) -> bool:
+    """``if argv is not None:``, ``if isinstance(argv, str):``: a branch that does not run while the parameter is ``None``."""
+    if isinstance(test, ast.Call) and final_name(test.func) == "isinstance":
+        return bool(test.args) and isinstance(test.args[0], ast.Name) and test.args[0].id == name
+    if isinstance(test, ast.Compare) and isinstance(test.ops[0], ast.IsNot):
+        return isinstance(test.left, ast.Name) and test.left.id == name and _is_none(test.comparators[0])
+    return isinstance(test, ast.Name) and test.id == name
+
+
 class _Reader:
     """Whether the functions of one module get to see the command line."""
 
@@ -157,6 +166,9 @@ class _Reader:
         """*function*, or a function of the module that it calls, reads ``sys.argv``."""
         if any(self.names.qualified_name(node) == "sys.argv" for node in nodes_of(function, ast.Name, ast.Attribute)):
             return True
+        # `parser.parse_args()` with nothing handed to it reads the command line itself.
+        if any(final_name(call.func) in _PARSERS and not call.args and not call.keywords for call in nodes_of(function, ast.Call)):
+            return True
         called = {final_name(call.func) or "" for call in nodes_of(function, ast.Call)} & set(self.functions) - seen - {function.name}
         return any(self._reads_it(self.functions[name], seen | called | {function.name}) for name in called)
 
@@ -167,6 +179,9 @@ class _Reader:
             if isinstance(target, ast.Name) and _stays_none(value, names):
                 names.add(target.id)
                 same.add(target)
+        for branch in nodes_of(function, ast.If):  # a store that happens only for a value that was given
+            if _only_for_a_value(branch.test, parameter):
+                same.update(node for stmt in branch.body for node in walk(stmt) if isinstance(node, ast.Name))
         stored = [node.lineno for node in nodes_of(function, ast.Name) if node.id == parameter and isinstance(node.ctx, ast.Store) and node not in same]
         for call in nodes_of(function, ast.Call):
             given = [arg for arg in [*call.args, *(k.value for k in call.keywords)] if _stays_none(arg, names)]

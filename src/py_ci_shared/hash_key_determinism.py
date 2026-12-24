@@ -133,6 +133,7 @@ class _Scope:
 
 def _sink_reason(dumps: ast.Call, scope: _Scope, aliases: ImportAliases, tainted_names: dict[str, str]) -> Optional[str]:
     node: ast.AST = dumps
+    below = node
     while id(node) in scope.parents:
         parent = scope.parents[id(node)]
         if isinstance(parent, ast.Call) and node is not parent.func and _is_hash_sink(parent, aliases):
@@ -147,14 +148,14 @@ def _sink_reason(dumps: ast.Call, scope: _Scope, aliases: ImportAliases, tainted
             and node is parent.args[0]
         ):
             return f"used as the key of {unparse_stable(parent.func)}(...)"
-        for name, _ in assigned_names(parent):
+        for name in _names_of(parent, node, below):
             if _KEY_NAME.search(name):
                 return f"assigned to key variable `{name}`"
             if name in tainted_names:
                 return tainted_names[name]
         if isinstance(parent, (ast.stmt,)):
             return None
-        node = parent
+        below, node = node, parent
     return None
 
 
@@ -172,17 +173,25 @@ def _wire_names(scope: _Scope) -> frozenset[str]:
     return frozenset(names)
 
 
+def _names_of(statement: ast.AST, node: ast.AST, below: ast.AST) -> "list[str]":
+    """The names that *statement* binds to what the climb came from: of ``key, payload = str(k), json.dumps(v)`` only ``payload`` gets the dump."""
+    pairs = list(assigned_names(statement))
+    own = [name for name, value in pairs if value is node or value is below]
+    return own or ([] if any(isinstance(value, ast.AST) and isinstance(node, (ast.Tuple, ast.List)) for _, value in pairs) else [name for name, _ in pairs])
+
+
 def _is_exact_bytes(dumps: ast.Call, scope: _Scope, wire: frozenset[str]) -> bool:
     node: ast.AST = dumps
+    below = node
     while id(node) in scope.parents:
         parent = scope.parents[id(node)]
         if isinstance(parent, ast.Call) and node is not parent.func and _is_wire_call(parent):
             return True
-        if any(name in wire for name, _ in assigned_names(parent)):
+        if any(name in wire for name in _names_of(parent, node, below)):
             return True
         if isinstance(parent, ast.stmt):
             return False
-        node = parent
+        below, node = node, parent
     return False
 
 

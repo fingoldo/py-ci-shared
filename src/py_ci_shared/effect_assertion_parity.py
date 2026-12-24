@@ -621,7 +621,7 @@ def _run_for_real_by_a_test(module_tree: ast.Module, module_names: Collection[st
     does neither, and actually CALLS into the module, is running it, and the assertion it makes will be
     about the ROWS, through the module's own reader. See `_owns_its_connection`.
     """
-    return _owns_its_connection(module_tree) and any(suite.calls_into(module_names) and not suite.replaces_the_driver(module_names) for suite in suites)
+    return _owns_its_connection(module_tree) and any(suite.runs_for_real(module_names) for suite in suites)
 
 
 def find_unasserted_effects(

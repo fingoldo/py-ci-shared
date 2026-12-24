@@ -178,7 +178,8 @@ def _boolean_shapes(node: ast.AST, ctx: _Ctx) -> list[tuple[str, str]]:
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
         return _tested(node.operand, "not <read>", ctx)
     if isinstance(node, ast.BoolOp) and not _supplies_a_default(node):
-        return [(var, "truthiness in and/or") for var in map(ctx.read, node.values[:-1]) if var]  # `given or read` hands the last one on, untested
+        # `given or read` hands the last one on, untested; a bracket before it is tested as a whole.
+        return [hit for value in node.values[:-1] for hit in _tested(value, "truthiness in and/or", ctx)]
     if isinstance(node, (ast.If, ast.While, ast.IfExp)):
         return _tested(node.test, "truthiness in a condition", ctx)
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "bool" and len(node.args) == 1:
@@ -248,10 +249,19 @@ _HEARD = re.compile(r"warn|error|exception|critical|fatal|info|log|print|write|e
 _CATCH_A_TYPO = frozenset({"ValueError", "Exception", "BaseException"})
 
 
-def _answers(nodes: Iterable[ast.AST]) -> bool:
+def _is_built_message(node: ast.AST, var: str) -> bool:
+    """``"... %r" % raw``, ``"...{}".format(raw)``, or a text that names the variable *var*."""
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+        return isinstance(node.left, ast.Constant) and isinstance(node.left.value, str)
+    if isinstance(node, ast.Call) and final_name(node.func) == "format":
+        return isinstance(getattr(node.func, "value", None), ast.Constant)
+    return bool(var) and isinstance(node, ast.Constant) and isinstance(node.value, str) and var in node.value
+
+
+def _answers(nodes: Iterable[ast.AST], var: str = "") -> bool:
     """Whether this code tells somebody: an exception, a call such as ``logger.warning``, or a message that is put together."""
     parts = [part for node in nodes for part in _fast_walk(node)]
-    return any(isinstance(p, (ast.Raise, ast.Assert, ast.JoinedStr)) or _is_heard(p) for p in parts)
+    return any(isinstance(p, (ast.Raise, ast.Assert, ast.JoinedStr)) or _is_heard(p) or _is_built_message(p, var) for p in parts)
 
 
 def _is_heard(node: ast.AST) -> bool:
@@ -278,7 +288,7 @@ def _catches_a_typo(kinds: ast.expr | None, tree: ast.Module) -> bool:
     return any(final_name(kind) in _CATCH_A_TYPO for kind in (value.elts if isinstance(value, ast.Tuple) else [value]))
 
 
-def _around(call: ast.Call, ctx: _Ctx) -> str | None:
+def _around(call: ast.Call, var: str, ctx: _Ctx) -> str | None:
     """What the ``try`` or the ``suppress`` around *call* does with a typo: ``""`` when it answers, ``None`` when nothing catches the error."""
     child: ast.AST = call
     parent = parent_of(ctx.tree, call)
@@ -286,7 +296,7 @@ def _around(call: ast.Call, ctx: _Ctx) -> str | None:
         if isinstance(parent, TRY_NODES) and any(child is statement for statement in parent.body):
             handler = next((h for h in parent.handlers if _catches_a_typo(h.type, ctx.tree)), None)
             if handler is not None:
-                return "" if _answers(handler.body) else "the handler takes another value without a word"
+                return "" if _answers(handler.body, var) else "the handler takes another value without a word"
         if isinstance(parent, (ast.With, ast.AsyncWith)):
             managers = [item.context_expr for item in parent.items if isinstance(item.context_expr, ast.Call)]
             if any(ctx.aliases.is_called(m, "suppress") and any(_catches_a_typo(kind, ctx.tree) for kind in m.args) for m in managers):
@@ -349,7 +359,7 @@ def _unanswered_numbers(tree: ast.Module, prefixes: Sequence[str]) -> Iterable[t
         scope: ast.AST = call
         while not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.Module)):
             scope = parent_of(tree, scope) or tree
-        what = _around(call, ctx)
+        what = _around(call, var, ctx)
         if what is None:
             what = _tested_before(scope, var, ctx)
         if what is None:

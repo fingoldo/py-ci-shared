@@ -10,7 +10,7 @@ from collections.abc import Iterator
 from .._core.aliases import ImportAliases
 from .._core.node_index import nodes_of
 from .._core.scopes import own_nodes
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, child_nodes, file_in_tree, walk_nodes
+from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, child_nodes, file_in_tree, module_level_names, walk_nodes
 
 __all__ = ["scan_unreachable_import_fallback"]
 
@@ -145,7 +145,11 @@ def _cannot_fail(wanted: "_Imported", certain: "set[_Imported]", root: Path) -> 
         return False
     if not name or name == "*" or wanted in certain:
         return True
-    return file_in_tree(module, root) is not None and file_in_tree(f"{module}.{name}", root) is None
+    own = file_in_tree(module, root)
+    if own is None or file_in_tree(f"{module}.{name}", root) is not None:
+        return False
+    tree = _safe_parse(own)
+    return tree is not None and not {name, "*"}.isdisjoint(module_level_names(tree))
 
 
 def scan_unreachable_import_fallback(

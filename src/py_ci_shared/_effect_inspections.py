@@ -657,31 +657,60 @@ class SuiteFile:
         constant."""
         return any(self.calls_into(module_names, function) for function in self._tests_on_a_database)
 
-    @functools.cached_property
-    def _replaced(self) -> "set[str]":
-        """The dotted names that this file puts something else in the place of."""
+    def _replaced(self, root: ast.AST) -> "set[str]":
+        """The dotted names that the code under *root* puts something else in the place of. A function that keeps the real opener (``real = sqlite3.connect``)
+        stands a spy or a redirection in its place, not a mock."""
         found: "set[str]" = set()
-        for node in walk(self.tree):
+        keeps = any(
+            isinstance(node, ast.Assign) and isinstance(node.value, ast.Attribute) and node.value.attr in _OPENERS for node in walk(root)
+        ) and root is not self.tree
+        for node in walk(root):
             if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):  # sqlite3.connect = fake
                 found.add(self.aliases.qualified_name(node) or "")
             elif isinstance(node, ast.Call):
                 for replaced in replaced_names(node, self.tree):
                     owner = replaced.owner if isinstance(replaced.owner, str) else self.aliases.qualified_name(replaced.owner)
                     found.add(f"{owner}.{replaced.name}")
-        return found | self._replaced_modules
+        if keeps:
+            found = {dotted for dotted in found if dotted.rpartition(".")[2] not in _OPENERS}
+        return found | self._replaced_modules(root)
 
-    @functools.cached_property
-    def _replaced_modules(self) -> "set[str]":
+    def _replaced_modules(self, root: ast.AST) -> "set[str]":
         """The drivers that a statement about ``sys.modules`` names: ``monkeypatch.setitem(sys.modules, "psycopg2", fake)``."""
-        about = [node for node in nodes_of(self.tree, ast.Attribute) if self.aliases.qualified_name(node) == "sys.modules"]
+        about = [node for node in walk(root) if isinstance(node, ast.Attribute) and self.aliases.qualified_name(node) == "sys.modules"]
         around = [parent for node in about for parent in (parent_of(self.tree, node),) if parent is not None]
         strings = {inner.value for node in around for inner in walk(node) if isinstance(inner, ast.Constant) and isinstance(inner.value, str)}
         return strings & DRIVERS
 
-    def replaces_the_driver(self, module_names: Collection[str]) -> bool:
-        """Whether this file mocks the database away: it replaces a driver, the driver's ``connect``, or the ``connect`` that the module imported from it."""
-        for dotted in self._replaced:
-            owner, _, name = dotted.rpartition(".")
-            if name in DRIVERS or (name in _OPENERS and (owner in module_names or not DRIVERS.isdisjoint(owner.split(".")))):
+    def replaces_the_driver(self, module_names: Collection[str], roots: "Optional[Iterable[ast.AST]]" = None) -> bool:
+        """Whether the code under *roots* (the whole file without them) mocks the database away: it replaces a driver, the driver's ``connect``, or the
+        ``connect`` that the module imported from it."""
+        for root in (self.tree,) if roots is None else roots:
+            for dotted in self._replaced(root):
+                owner, _, name = dotted.rpartition(".")
+                if name in DRIVERS or (name in _OPENERS and (owner in module_names or not DRIVERS.isdisjoint(owner.split(".")))):
+                    return True
+        return False
+
+    def runs_for_real(self, module_names: Collection[str]) -> bool:
+        """Whether ONE test calls into the module and neither it, its fixtures nor its class replaces the driver. Where no test function calls the module
+        directly, the file as a whole is asked."""
+        functions = {}
+        for scope in iter_scopes(self.tree):
+            function = _function_of(scope)
+            if function is not None:
+                functions[function] = _class_of(scope)
+        fixtures = {function.name: function for function in functions if any("fixture" in ast.dump(d) for d in function.decorator_list)}
+        autouse = [function for function in fixtures.values() if any("autouse" in ast.dump(d) for d in function.decorator_list)]
+        top = [node for node in self.tree.body if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+        tests = [function for function in functions if function.name.startswith("test") and self.calls_into(module_names, function)]
+        if not tests:
+            return self.calls_into(module_names) and not self.replaces_the_driver(module_names)
+        for function in tests:
+            inside = functions[function]
+            around: "list[ast.AST]" = [function, *top, *autouse, *(fixtures[name] for name in _parameters(function) if name in fixtures)]
+            if inside is not None:
+                around += [*inside.decorator_list, *(n for n in inside.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in _SET_UPS)]
+            if not self.replaces_the_driver(module_names, around):
                 return True
         return False

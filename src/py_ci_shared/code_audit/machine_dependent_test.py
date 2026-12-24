@@ -10,7 +10,7 @@ import ast
 from .._core.aliases import ImportAliases
 from .._core.ast_try import TRY_NODES
 from .._core.node_index import nodes_of
-from .._core.shared_helpers import argument, constant_of, final_name, name_bindings
+from .._core.shared_helpers import argument, constant_of, final_name, name_bindings, stored_targets
 from pathlib import Path
 from typing import Optional, Union
 
@@ -20,7 +20,6 @@ from ._base import (
     file_in_tree,
     is_line_exempt,
     is_test_file,
-    module_level_names,
     _DEFAULT_EXCLUDE_DIRS,
     _iter_py_files,
     _line_text,
@@ -74,7 +73,9 @@ def _is_timer_call(node: ast.AST, aliases: ImportAliases) -> bool:
     """Whether ``node`` is a ``<module>.perf_counter()`` / ``.time()`` / ... clock reading, or the function imported from ``time``."""
     if not isinstance(node, ast.Call) or not aliases.is_called(node, _TIMER_FUNCS):
         return False
-    return isinstance(node.func, ast.Attribute) or (aliases.qualified_name(node) or "").startswith("time.")
+    dotted = aliases.qualified_name(node) or ""
+    # `clock.monotonic()` of a test's own fake clock is not one; `loop.time()` of an event loop is.
+    return dotted.startswith("time.") or (isinstance(node.func, ast.Attribute) and "loop" in dotted.rpartition(".")[0].lower())
 
 
 def _is_timer_difference(node: ast.AST, readings: set[str], aliases: ImportAliases) -> bool:
@@ -273,7 +274,16 @@ def _is_always_there(owner: ast.AST, attr: str, aliases: ImportAliases, root: Pa
     module = aliases.qualified_name(owner)
     file = file_in_tree(module, root) if module else None
     tree = _safe_parse(file) if file is not None else None
-    return tree is not None and attr in module_level_names(tree)
+    if tree is None:
+        return False
+    # Direct statements only: a name bound under `if` or `try` can be absent.
+    defined = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    return any(
+        (isinstance(stmt, defined) and stmt.name == attr)
+        or (isinstance(stmt, (ast.Import, ast.ImportFrom)) and any((a.asname or a.name.split(".")[0]) == attr for a in stmt.names))
+        or any(isinstance(target, ast.Name) and target.id == attr for target in stored_targets(stmt))
+        for stmt in tree.body
+    )
 
 
 def _guarded_lines(fn: ast.AST) -> set[int]:

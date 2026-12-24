@@ -248,25 +248,37 @@ def _branch_paths(func: ast.AST) -> "dict[int, _BranchPath]":
     """
     paths: dict[int, _BranchPath] = {}
     bound = Counter(node.id for node in walk_nodes(func) if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load))
+    bound.update(node.arg for node in walk_nodes(func) if isinstance(node, ast.arg))
+    in_loops = {
+        part.id
+        for loop in walk_nodes(func)
+        if isinstance(loop, (ast.For, ast.AsyncFor, ast.While))
+        for part in walk_nodes(loop)
+        if isinstance(part, ast.Name) and not isinstance(part.ctx, ast.Load)
+    }
+    bound.update(in_loops)  # one binding in a loop is a new one on every pass
 
-    def visit(node: ast.AST, path: _BranchPath) -> None:
+    def visit(node: ast.AST, path: _BranchPath, looping: bool = False) -> None:
         """Walks the tree, tagging every statement with the branch arms it sits under."""
         paths[id(node)] = path
+        looping = looping or isinstance(node, (ast.For, ast.AsyncFor, ast.While))
         arms: list[list] = []
         conditional: Union[int, str] = id(node)
         if isinstance(node, ast.If):
-            visit(node.test, path)
+            visit(node.test, path, looping)
             conditional, negated = _tested(node, bound)
-            arms = [node.orelse, node.body] if negated else [node.body, node.orelse]
+            # A later pass of the loop can take the other arm, when what the condition reads is bound anew on each pass.
+            if not (looping and any(isinstance(part, ast.Name) and part.id in in_loops for part in walk_nodes(node.test))):
+                arms = [node.orelse, node.body] if negated else [node.body, node.orelse]
         elif isinstance(node, TRY_NODES):
             arms = [node.body, *[h.body for h in node.handlers], node.orelse, node.finalbody]
         if arms:
             for index, arm in enumerate(arms):
                 for stmt in arm:
-                    visit(stmt, (*path, (conditional, index)))
+                    visit(stmt, (*path, (conditional, index)), looping)
             return
         for child in child_nodes(node):
-            visit(child, path)
+            visit(child, path, looping)
 
     visit(func, ())
     return paths

@@ -52,7 +52,7 @@ from ._core import Baseline, CorpusError, Finding, ImportAliases, ParsedFile, no
 from ._core.ast_try import TRY_NODES
 from ._core.cache_files import cache_home, drop_old_entries, read_cache_json, user_cache_dir, write_cache_json
 from ._core import walk as shared_walk
-from ._core.shared_helpers import leaves
+from ._core.shared_helpers import leaves, head_name
 from ._core.source import no_compiler_warnings, read_bytes_cached, resolve_cached
 from ._toml_compat import tomllib
 
@@ -130,8 +130,20 @@ def _known_when_false(test: ast.AST, aliases: ImportAliases) -> "set[str]":
     if isinstance(test, ast.Compare) and len(test.ops) == 1:
         older = test.left if isinstance(test.ops[0], (ast.Lt, ast.LtE)) else test.comparators[0] if isinstance(test.ops[0], (ast.Gt, ast.GtE)) else None
         if older is not None and any(isinstance(n, (ast.Name, ast.Attribute)) and aliases.is_called(n, "version_info") for n in shared_walk(older)):
-            return {"*"}
+            newer = test.comparators[0] if older is test.left else test.left
+            return {"*" + _exit_bound(older, newer, isinstance(test.ops[0], (ast.LtE, ast.GtE)))}
     return set()
+
+
+def _exit_bound(version: ast.AST, other: ast.AST, or_equal: bool) -> str:
+    """The oldest Python that gets behind ``if version_info < other: exit``, as ``"3.8"``; ``""`` when the source does not tell."""
+    try:
+        bound = ast.literal_eval(other)
+    except (ValueError, TypeError, SyntaxError):  # best-effort: a name or a call on the other side tells no version
+        return ""
+    if isinstance(bound, int) and (isinstance(version, ast.Subscript) or getattr(version, "attr", "") == "major"):
+        return str(bound + or_equal)
+    return ".".join(map(str, bound)) if isinstance(bound, tuple) and all(isinstance(part, int) for part in bound) else ""
 
 
 def _behind_exits(tree: ast.Module, aliases: ImportAliases) -> "Iterator[tuple[ast.AST, list[ast.stmt]]]":
@@ -149,21 +161,28 @@ def _behind_exits(tree: ast.Module, aliases: ImportAliases) -> "Iterator[tuple[a
                     yield stmt.test, block[i + 1 :]
 
 
-def _after_exit_spans(tree: ast.Module, aliases: ImportAliases) -> Iterator[range]:
+def _version(text: str) -> "tuple[int, ...]":
+    return tuple(int(part) for part in text.split(",")[-1].strip().split("."))
+
+
+def _after_exit_spans(tree: ast.Module, aliases: ImportAliases, minimum: Optional[str] = None) -> Iterator[range]:
+    """The spans that an exit guards, for a feature of Python *minimum*: an exit for Pythons older than 3.8 says nothing about one of 3.9."""
     for test, statements in _behind_exits(tree, aliases):
         known = _known_when_false(test, aliases)
-        if "*" in known:
-            yield from map(_span, statements)
+        bounds = [text[1:] for text in known if text.startswith("*")]
+        if bounds:
+            if minimum is None or any(not bound or _version(minimum) <= _version(bound) for bound in bounds):
+                yield from map(_span, statements)
         elif known:
             yield from (_span(node) for stmt in statements for node in nodes_of(stmt, ast.Attribute) if getattr(node, "attr") in known)
 
 
-def _guarded_spans(tree: ast.Module) -> Iterator[range]:
+def _guarded_spans(tree: ast.Module, minimum: Optional[str] = None) -> Iterator[range]:
     aliases = ImportAliases.from_tree(tree)
     for branch in nodes_of(tree, ast.If, ast.IfExp, ast.While):
         if _is_version_test(branch.test, aliases):
             yield _span(branch)
-    yield from _after_exit_spans(tree, aliases)
+    yield from _after_exit_spans(tree, aliases, minimum)
     for node in nodes_of(tree, ast.BoolOp):
         if isinstance(node.op, ast.And):
             for i, value in enumerate(node.values[:-1]):
@@ -180,9 +199,9 @@ def _try_spans(tree: ast.Module) -> Iterator[range]:
                 yield _span(stmt)
 
 
-def guarded_lines(tree: ast.Module) -> set[int]:
+def guarded_lines(tree: ast.Module, minimum: Optional[str] = None) -> set[int]:
     """Every line of *tree* that sits behind a version guard (see the module doc)."""
-    return {line for span in _guarded_spans(tree) for line in span}
+    return {line for span in _guarded_spans(tree, minimum) for line in span}
 
 
 def parse_vermin_output(text: str) -> list[tuple[str, int, str, str]]:
@@ -350,12 +369,35 @@ def _passes(call: ast.Call, argument: "Optional[tuple[str, int]]") -> bool:
     return argument is None or len(call.args) > argument[1] or any(kw.arg == argument[0] for kw in call.keywords)
 
 
+#: Methods that take one argument: a call with more is not theirs.
+_ONE_ARGUMENT = frozenset({"removeprefix", "removesuffix", "with_stem", "hardlink_to"})
+
+
+def _is_another_function(call: ast.Call, func: ast.Attribute, aliases: ImportAliases, own: "dict[str, set[str]]", defined: "set[str]") -> bool:
+    """Whether the call is one of a function or method of the same name: of a module (``compat.removeprefix(name, "x")``) or of a class of this file."""
+    receiver = func.value
+    if func.attr in _ONE_ARGUMENT and len(call.args) > 1:
+        return True
+    if isinstance(receiver, ast.Name) and receiver.id in ("self", "cls"):
+        return func.attr in defined
+    if isinstance(receiver, ast.Call) and isinstance(receiver.func, ast.Name):
+        return func.attr in own.get(receiver.func.id, ())
+    head = head_name(receiver)
+    # A module is spelled in lower case; `ROOT` or `Path` imported from one is a value or a class.
+    return head is not None and aliases.is_imported(head) and (aliases.qualified_name(receiver) or "").rpartition(".")[2].islower()
+
+
 def _method_hits(parsed: ParsedFile, target: str) -> Iterator[tuple[str, int, str, str]]:
     """The calls of ``_METHODS`` newer than *target*, whatever they are called on (pandas' ``series.str.removeprefix`` is not the one of ``str``)."""
     floor = tuple(map(int, target.split(".")))
+    aliases = ImportAliases.from_tree(parsed.tree)
+    own = {c.name: {n.name for n in c.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))} for c in nodes_of(parsed.tree, ast.ClassDef)}
+    defined = set().union(*own.values()) if own else set()
     for call in nodes_of(parsed.tree, ast.Call):
         func = call.func
         if not isinstance(func, ast.Attribute) or func.attr not in _METHODS or getattr(func.value, "attr", "") == "str":
+            continue
+        if _is_another_function(call, func, aliases, own, defined):
             continue
         argument, minimum, feature = _METHODS[func.attr]
         if tuple(map(int, minimum.split("."))) > floor and _passes(call, argument):
@@ -364,15 +406,15 @@ def _method_hits(parsed: ParsedFile, target: str) -> Iterator[tuple[str, int, st
 
 def _findings(files: Iterable[ParsedFile], hits: Iterable[tuple[str, int, str, str]], target: str) -> list[Finding]:
     by_path = {str(resolve_cached(f.path)): f for f in files}
-    guards: dict[str, set[int]] = {}
+    guards: "dict[tuple[str, str], set[int]]" = {}
     out = []
     for path, line, minimum, feature in hits:
         parsed = by_path.get(str(resolve_cached(path)))
         if parsed is None:
             continue
-        if parsed.rel not in guards:
-            guards[parsed.rel] = guarded_lines(parsed.tree)
-        if line in guards[parsed.rel]:
+        if (parsed.rel, minimum) not in guards:
+            guards[parsed.rel, minimum] = guarded_lines(parsed.tree, minimum)
+        if line in guards[parsed.rel, minimum]:
             continue
         message = f"{feature} requires Python {minimum}, above the floor {target}; guard it (sys.version_info / hasattr / try-except) or raise the floor"
         out.append(Finding(parsed.rel, line, RULE, message))
@@ -399,9 +441,15 @@ def find_api_floor(
         return [Finding("<environment>", 1, RULE_UNAVAILABLE, message)]
     files = list(scan)
     hits = _run_vermin([str(resolve_cached(f.path)) for f in files], floor, allow_unparsed=allow_unparsed)
-    seen = set(hits)
-    hits += [hit for parsed in files for hit in _method_hits(parsed, floor) if hit not in seen]
+    seen = {(path, line, _member(feature)) for path, line, _, feature in hits}
+    hits += [hit for parsed in files for hit in _method_hits(parsed, floor) if (hit[0], hit[1], _member(hit[3])) not in seen]
     return sorted(_findings(files, hits, floor), key=lambda f: (f.path, f.line, f.message))
+
+
+def _member(feature: str) -> str:
+    """The method name of a feature such as ``'bytes.removeprefix' member``, or the whole text: vermin and the gate name the receiver differently."""
+    quoted = feature.split("'")
+    return quoted[1].rpartition(".")[2] if len(quoted) > 2 else feature
 
 
 def assert_api_floor(

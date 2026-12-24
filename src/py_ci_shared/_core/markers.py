@@ -36,8 +36,8 @@ def _name(marker: str) -> str:
 @functools.lru_cache(maxsize=512)
 def _pattern(marker: str, comment: str) -> "re.Pattern[str]":
     """The marker at the start of a comment, whether a colon follows, and the reason: the text up to the next comment on the line (``#123`` is an
-    issue number, not a comment)."""
-    opener, until = ("#[#:!]*", r"#(?!\d)") if comment == "#" else (r"(?://|/\*)[/*!<]*", r"//|\*/")
+    issue number and ``C#`` a name, not a comment)."""
+    opener, until = ("#[#:!]*", r"(?<!\w)#(?!\d)") if comment == "#" else (r"(?://|/\*)[/*!<]*", r"//|\*/")
     return re.compile(rf"{opener}[ \t]*{re.escape(_name(marker))}(?![\w-])[ \t]*(?P<colon>:?)(?P<reason>(?:(?!{until}).)*)")
 
 

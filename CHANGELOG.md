@@ -154,6 +154,10 @@ v1.23.27 was tagged but never published (its Release run failed on lint and type
 - Fix: `identity_comparisons` no longer takes a lower-case class attribute read through an instance (`node.func`) for a string constant.
 - Fix: `disposition_test_references` also reads paths under the folder that `tests_dir` names, not only `tests/`.
 - Fix: the findings of a review round may be numbered `R4-1`; `audit_round_format` counts such an id as one.
+- Fix: nine code-audit scanners' false positives and misses found in review (standard library constants, fake clocks, conditional names, changing loop conditions, `#` in an exemption reason).
+- Fix: `effect_assertion_parity` asks per test whether the database driver is replaced, so one failing-`connect` test no longer discredits the others.
+- Fix: `api_floor` lets an exit for an old Python guard only what the surviving versions have, and no longer takes own functions for new `str` or `Path` methods.
+- Fix: `env_flag_parsing`, `entry_points_read_argv` and `hash_key_determinism` judge inner brackets, built messages, self-parsing commands and unpacked assignments correctly.
 
 ## 1.23.27
 

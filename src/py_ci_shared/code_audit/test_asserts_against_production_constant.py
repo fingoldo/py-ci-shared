@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import sys
 from pathlib import Path
 from typing import Optional
 
@@ -39,6 +40,10 @@ _UNITTEST_ASSERT_HELPERS = frozenset({"assertEqual", "assertAlmostEqual", "asser
 _TOOLKIT = frozenset({"pytest", "unittest", "typing", "collections", "dataclasses", "pathlib", "os", "sys", "re", "json", "math", "datetime"})
 
 
+# A constant of the standard library (an exit signal, a file mode, a lock flag) is nobody's code under test. 3.9 has no list of its own.
+_STDLIB: frozenset[str] = getattr(sys, "stdlib_module_names", frozenset({"os", "re", "select", "signal", "socket", "sqlite3", "ssl", "stat", "string", "subprocess", "sys", "tarfile", "termios", "zipfile", "asyncio", "codecs", "ctypes", "errno", "fcntl", "http", "io", "logging", "math", "mmap"}))
+
+
 def _production_constant(node: ast.AST, aliases: ImportAliases) -> Optional[str]:
     """The imported constant *node* names, as its module spells it: ``BASE_DELAY`` for ``DELAY`` after ``from prod import BASE_DELAY as DELAY`` and for
     ``prod.BASE_DELAY``; ``None`` for anything else and for the standard test toolkit."""
@@ -47,7 +52,8 @@ def _production_constant(node: ast.AST, aliases: ImportAliases) -> Optional[str]
         return None
     module, _, name = (aliases.qualified_name(node) or "").rpartition(".")
     # Constants only. A function or class imported for use is not an expected value.
-    return name if module and module.split(".")[0] not in _TOOLKIT and name.isupper() else None
+    top = module.split(".")[0]
+    return name if module and top not in _TOOLKIT and top not in _STDLIB and name.isupper() else None
 
 
 def _arithmetic_over(node: ast.expr, aliases: ImportAliases) -> set[str]:
