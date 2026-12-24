@@ -1296,6 +1296,13 @@ since = "1.17.0"
 summary = "An xfail or skip may mark a limit outside the repository, never park a bug inside it"
 
 [[gate]]
+name = "non_finite_float_parse"
+kind = "gate"
+entries = ["assert_non_finite_float_parse"]
+since = "1.23.28"
+summary = "float() of outside text in a try for ValueError that lets nan and inf through"
+
+[[gate]]
 name = "nondiscriminating_shapes"
 kind = "library"
 since = "1.17.0"

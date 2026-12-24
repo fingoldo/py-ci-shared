@@ -1,0 +1,6 @@
+def limit(text):
+    try:
+        value = float(text)
+    except ValueError:
+        return None
+    return value if value == value and is_finite(value) else None
