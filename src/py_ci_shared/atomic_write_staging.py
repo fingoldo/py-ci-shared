@@ -1,6 +1,6 @@
-"""Write-then-rename staging that does not stage what it renames, and cache/baseline files rewritten in place.
+"""Write-then-rename staging that does not stage what it renames, and files rewritten in place.
 
-Two rules, per function:
+Three rules, per function:
 
 * ``npsave-suffix``: ``np.save(tmp, a)`` appends ``.npy`` to a path that does not already end in it (``np.savez`` and
   ``np.savez_compressed`` append ``.npz``), so a later ``os.replace(tmp, final)`` renames a file that does not exist.
@@ -13,6 +13,9 @@ Two rules, per function:
   place. A reader (another process, a concurrent test) can see the file truncated, and a crash mid-write leaves it
   corrupt; write a temporary sibling and ``os.replace`` it (``_core.atomic_write_text`` does this). A call whose line
   carries ``# atomic-ok: <reason>`` is exempt.
+* ``argument-overwrite``: the same writes, and ``gzip``/``bz2``/``lzma.open`` for writing, on a path built from an argument
+  of the function, whatever it is called: a write that fails half-way leaves the caller's file broken. A rename counts only
+  when it moves this very path. A path named ``.tmp``, ``.part`` or ``.partial`` is itself the staging half, and a path below ``tempfile.mkdtemp``/``mkstemp``/``TemporaryDirectory`` is left out.
 
 Existing findings are ratcheted by the baseline.
 """
@@ -36,6 +39,11 @@ REFRESH_FLAG = "--refresh-atomic-write-staging-baseline"
 GATE = "atomic-write-staging"
 RULE_NPSAVE = "npsave-suffix"
 RULE_REWRITE = "in-place-rewrite"
+RULE_ARGUMENT = "argument-overwrite"
+_ALL_RULES = (RULE_NPSAVE, RULE_REWRITE, RULE_ARGUMENT)
+_OPENERS = ("open", "io.open", "gzip.open", "bz2.open", "lzma.open")
+_STAGING_NAME = re.compile(r"\.(?:tmp|part|partial)\b")
+_SCRATCH = re.compile(r"\b(mkdtemp|mkstemp|TemporaryDirectory|NamedTemporaryFile|gettempdir)\b")
 _DEFAULT_EXCLUDE = frozenset({"tests", "test", "testing", "benchmarks", "_benchmarks", "bench", "examples", "scripts", "probes"})
 _SAVERS = {"numpy.save": ".npy", "numpy.savez": ".npz", "numpy.savez_compressed": ".npz"}
 _RENAMERS = frozenset({"os.replace", "os.rename", "shutil.move"})
@@ -133,7 +141,9 @@ def _npsave_findings(f: ParsedFile, fn: _FunctionNode, nodes: list[ast.AST], ali
         tail = _suffix_of(target, assigned)
         if tail is None or tail.endswith(want):
             continue
-        message = f"{fn.name}: np.save-family writes `{unparse_stable(target)}` + '{want}' (its path ends {tail[-24:]!r}), then renames `{unparse_stable(target)}`"
+        message = (
+            f"{fn.name}: np.save-family writes `{unparse_stable(target)}` + '{want}' (its path ends {tail[-24:]!r}), then renames `{unparse_stable(target)}`"
+        )
         out.append(Finding(f.rel, n.lineno, RULE_NPSAVE, message))
     return out
 
@@ -147,7 +157,7 @@ def _write_target(call: ast.Call) -> Optional[ast.expr]:
     func = call.func
     if isinstance(func, ast.Attribute) and func.attr in ("write_text", "write_bytes"):
         return func.value
-    if _call_is(call, ("open", "io.open")) and call.args:
+    if _call_is(call, _OPENERS) and call.args:
         mode = call.args[1] if len(call.args) > 1 else next((k.value for k in call.keywords if k.arg == "mode"), None)
         if isinstance(mode, ast.Constant) and isinstance(mode.value, str) and "w" in mode.value:
             return call.args[0]
@@ -178,13 +188,65 @@ def _rewrite_findings(f: ParsedFile, fn: _FunctionNode, nodes: list[ast.AST], al
     return out
 
 
+def _origin(expr: ast.expr, assigned: dict[str, ast.expr]) -> tuple[set[str], str]:
+    """``(names the path is built from, the source of every expression on the way)``, through the function's assignments."""
+    names: set[str] = set()
+    texts: list[str] = []
+    todo = [expr]
+    while todo:
+        current = todo.pop()
+        texts.append(unparse_stable(current))
+        for node in ast.walk(current):
+            if isinstance(node, ast.Name) and node.id not in names:
+                names.add(node.id)
+                if node.id in assigned:
+                    todo.append(assigned[node.id])
+    return names, " ".join(texts)
+
+
+def _scratch_names(nodes: list[ast.AST]) -> set[str]:
+    """Names bound to a temporary file or folder, by assignment (tuples too) or ``with ... as``."""
+    out: set[str] = set()
+    for node in nodes:
+        if isinstance(node, ast.Assign) and _SCRATCH.search(unparse_stable(node.value)):
+            out.update(n.id for t in node.targets for n in ast.walk(t) if isinstance(n, ast.Name))
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            out.update(i.optional_vars.id for i in node.items if isinstance(i.optional_vars, ast.Name) and _SCRATCH.search(unparse_stable(i.context_expr)))
+    return out
+
+
+def _argument_findings(f: ParsedFile, fn: _FunctionNode, nodes: list[ast.AST], aliases: ImportAliases, lines: list[str]) -> list[Finding]:
+    a = fn.args
+    params = {p.arg for p in a.posonlyargs + a.args + a.kwonlyargs} - {"self", "cls"}
+    if not params:
+        return []
+    assigned, _ = _assignments(nodes)
+    renamed = _renamed_sources(nodes, aliases)
+    scratch = _scratch_names(nodes)
+    out: list[Finding] = []
+    for n in nodes:
+        if not isinstance(n, ast.Call):
+            continue
+        target = _write_target(n)
+        if target is None or unparse_stable(target) in renamed or _names_cache(target, assigned):
+            continue  # a cache or baseline path is the business of in-place-rewrite
+        names, text = _origin(target, assigned)
+        if not names & params or names & scratch or _SCRATCH.search(text) or _STAGING_NAME.search(text):
+            continue
+        if 1 <= n.lineno <= len(lines) and _MARKER.search(lines[n.lineno - 1]):
+            continue
+        message = f"{fn.name}: overwrites `{unparse_stable(target)}`, a path from an argument, in place; write a sibling and os.replace it"
+        out.append(Finding(f.rel, n.lineno, RULE_ARGUMENT, message))
+    return out
+
+
 def _can_fire(source: str) -> bool:
-    """Whether the text spells what either rule needs, so a file that does not is not walked.
+    """Whether the text spells what a rule needs, so a file that does not is not walked.
 
     ``npsave-suffix`` needs an np.save-family call (``save``) whose first argument is renamed (``replace``, ``rename`` or ``move``);
     ``in-place-rewrite`` needs a ``write_text``/``write_bytes``/``open`` write to a path that mentions cache or baseline."""
     saves_and_renames = "save" in source and ("replace" in source or "rename" in source or "move" in source)
-    rewrites = ("write_text" in source or "write_bytes" in source or "open" in source) and _CACHE_WORD.search(source) is not None
+    rewrites = "write_text" in source or "write_bytes" in source or "open" in source
     return saves_and_renames or rewrites
 
 
@@ -192,7 +254,7 @@ def find_atomic_write_staging(
     root: Union[str, Path, Iterable[Union[str, Path]]],
     *,
     exclude_parts: Iterable[str] = _DEFAULT_EXCLUDE,
-    rules: Iterable[str] = (RULE_NPSAVE, RULE_REWRITE),
+    rules: Iterable[str] = _ALL_RULES,
     use_git: Optional[bool] = None,
 ) -> tuple[list[Finding], ScanResult]:
     """``(findings, scan)`` over the production files under *root*."""
@@ -210,6 +272,8 @@ def find_atomic_write_staging(
                 findings.extend(_npsave_findings(f, fn, nodes, aliases))
             if RULE_REWRITE in wanted:
                 findings.extend(_rewrite_findings(f, fn, nodes, aliases, lines))
+            if RULE_ARGUMENT in wanted:
+                findings.extend(_argument_findings(f, fn, nodes, aliases, lines))
     findings.sort(key=lambda x: (x.path, x.line))
     return findings, scan
 
@@ -219,7 +283,7 @@ def assert_atomic_write_staging(
     *,
     baseline_path: Optional[Union[str, Path]] = None,
     exclude_parts: Iterable[str] = _DEFAULT_EXCLUDE,
-    rules: Iterable[str] = (RULE_NPSAVE, RULE_REWRITE),
+    rules: Iterable[str] = _ALL_RULES,
     min_files: int = 1,
     allow_unparsed: bool = False,
     refresh: Optional[bool] = None,

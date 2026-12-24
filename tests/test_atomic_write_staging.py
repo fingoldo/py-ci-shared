@@ -122,7 +122,7 @@ class TestInPlaceRewrite:
             def marked(cache_file, data):
                 cache_file.write_text(data)  # atomic-ok: single-process scratch file
         """
-        assert _found(tmp_path, body) == []
+        assert _found(tmp_path, body, rules=[RULE_NPSAVE, RULE_REWRITE]) == []  # ``report`` is a case for argument-overwrite
 
     def test_rules_can_be_selected_and_dev_directories_are_out_of_scope(self, tmp_path):
         (tmp_path / "scripts").mkdir()
