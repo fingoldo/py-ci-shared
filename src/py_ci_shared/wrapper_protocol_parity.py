@@ -12,7 +12,8 @@ of the protocol that ``I`` has must then be set on ``W`` in the same module (``W
 ``setattr(W, "b", ...)``, or a decorator on ``W`` that provides it). What ``I`` has is read from the decorators on
 its ``def`` through *providers* (decorator name -> attributes it sets; default :data:`DEFAULT_PROVIDERS`), plus any
 ``I.b`` the module reads. An ``I`` whose decorators are all unknown is taken to have the whole protocol: pass the
-project's decorators in *providers* rather than let a wrapper go unchecked.
+project's decorators in *providers* rather than let a wrapper go unchecked. An ``I`` that is the parameter of a decorator of the module has what the
+decorators below that decorator's uses give it.
 
 A deliberate omission goes in the baseline with its reason. The run-time complement is
 :func:`py_ci_shared.protocol_attributes.assert_satisfies_protocol`, which a consumer calls at registration (the warm-target registry, a cache-clearer
@@ -133,10 +134,32 @@ def _attribute_facts(tree: ast.Module) -> tuple[dict[str, set[str]], dict[str, s
     return set_on, read_on, copies
 
 
+def _decorated_by(tree: ast.Module, providers: Mapping[str, frozenset[str]]) -> dict[str, set[str]]:
+    """Parameter name -> what it has, for the parameter of a decorator of this module that wraps only callables of known decorators.
+
+    ``def keeps(cached): ...`` applied as ``@keeps`` above ``@lru_cache`` gets an ``lru_cache`` object, not an unknown one.
+    """
+    defs = [n for n in shared_walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    applied: dict[str, list[Optional[set[str]]]] = {}
+    for node in defs:
+        labels = [_decorator_label(d) for d in node.decorator_list]
+        for index, label in enumerate(labels):
+            applied.setdefault(label, []).append(_provided(labels[index + 1 :], providers))
+    out: dict[str, set[str]] = {}
+    for node in defs:
+        uses = applied.get(node.name, [])
+        known = [use for use in uses if use is not None]
+        params = node.args.posonlyargs + node.args.args
+        if params and uses and len(known) == len(uses):
+            out[params[0].arg] = set().union(*known)
+    return out
+
+
 def _findings_in(tree: ast.Module, rel: str, protocols: Iterable[frozenset[str]], providers: Mapping[str, frozenset[str]]) -> list[Finding]:
     protocols = list(protocols)  # consumed on more than one path below; a generator would be empty the second time
     decorators = _decorators(tree)
     set_on, read_on, copies = _attribute_facts(tree)
+    parameters = _decorated_by(tree, providers)
     out: list[Finding] = []
     reported: set[tuple[str, str, frozenset[str]]] = set()
     for line, wrapper, inner, attr in sorted(copies):
@@ -144,6 +167,8 @@ def _findings_in(tree: ast.Module, rel: str, protocols: Iterable[frozenset[str]]
             if attr not in protocol or (wrapper, inner, protocol) in reported:
                 continue
             provided = _provided(decorators.get(inner.split(".")[-1], []), providers)
+            if provided is None and inner not in decorators:
+                provided = parameters.get(inner)
             inner_has = (set(protocol) if provided is None else provided | (read_on.get(inner, set()) & protocol)) & protocol
             wrapper_has = set_on.get(wrapper, set()) | (_provided(decorators.get(wrapper, []), providers) or set())
             missing = sorted(inner_has - wrapper_has)

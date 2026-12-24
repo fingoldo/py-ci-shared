@@ -316,3 +316,37 @@ def test_removal_after_a_test_in_a_different_lock_block_without_recheck_is_a_rac
                 del _C[key]
     """
     assert len(_lines(tmp_path, _module(body))) == 1
+
+
+_RECHECKED = """
+    _CACHE = {}
+
+    def remember(key, value):
+        with _guard:
+            if key in _CACHE:
+                return _CACHE[key]
+        with _guard:
+            %s
+                _CACHE[key] = value
+        return value
+"""
+
+
+def test_a_write_that_tests_the_key_again_in_its_own_lock_block_passes(tmp_path):
+    assert _lines(tmp_path, _module(_RECHECKED % "if key not in _CACHE:")) == []
+
+
+def test_a_write_under_an_if_that_tests_something_else_is_still_found(tmp_path):
+    assert len(_lines(tmp_path, _module(_RECHECKED % "if value:"))) == 1
+
+
+def test_a_membership_test_that_only_feeds_a_log_message_decides_nothing(tmp_path):
+    body = """
+        _CACHE = {}
+
+        def renew(key, value, logger):
+            logger.warning("failed; %s", "old one kept" if key in _CACHE else "none")
+            with _guard:
+                _CACHE[key] = value
+    """
+    assert _lines(tmp_path, _module(body)) == []

@@ -14,7 +14,8 @@ Condition somewhere, or the function itself holds one: a module with no locks is
 ``module_cache_thread_safety`` owns that case.
 
 Not judged: a helper documented as called with the lock held (``*_unlocked``/``*_locked``, or a docstring "caller holds ..."); an idempotent
-``d.pop(k, default)``; a removal that sits under an ``if`` inside a lock block whose earlier check was also under a lock (it re-decides under the lock); a check and an act in the same lock-with block (both are then under one lock), a key that is not a dict in this
+``d.pop(k, default)``; a removal that sits under an ``if`` inside a lock block whose earlier check was also under a lock (it re-decides under the lock),
+or a write there when the same block tests the key again; a check inside a logging call; a check and an act in the same lock-with block (both are then under one lock), a key that is not a dict in this
 module (a parameter, a call result), and anything across a function call.
 
 Usage::
@@ -56,7 +57,8 @@ class _Access:
     key: _Key
     line: int
     locks: frozenset[int]  # ids of the lock-with blocks that enclose the access
-    guarded: bool = False  # a removal under a lock, itself inside an `if` of that block: it re-decides under the lock
+    guarded: bool = False  # a write under a lock, itself inside an `if` of that block: it re-decides under the lock
+    removal: bool = True  # a ``del`` or mutator call; False for a subscript write
 
 
 def _is_dict_value(value: ast.AST) -> bool:
@@ -116,7 +118,7 @@ def _record_call(node: ast.Call, locks: frozenset[int], module_dicts: frozenset[
 def _record_write(
     node: Union[ast.Delete, ast.Assign, ast.AugAssign, ast.AnnAssign], locks: frozenset[int], module_dicts: frozenset[str], acts: list[_Access], guarded: bool
 ) -> None:
-    """A ``del d[k]`` (guarded when it re-decides under the lock) or a subscript assignment."""
+    """A ``del d[k]`` or a subscript assignment (guarded when it re-decides under the lock)."""
     if isinstance(node, ast.Delete):
         keys = (_key_of(t.value, module_dicts) for t in node.targets if isinstance(t, ast.Subscript))
         acts.extend(_Access(key, node.lineno, locks, guarded and bool(locks)) for key in keys if key is not None)
@@ -126,7 +128,7 @@ def _record_write(
         if isinstance(target, ast.Subscript):
             key = _key_of(target.value, module_dicts)
             if key is not None:
-                acts.append(_Access(key, node.lineno, locks))
+                acts.append(_Access(key, node.lineno, locks, guarded and bool(locks), removal=False))
 
 
 def _record(node: ast.AST, locks: frozenset[int], module_dicts: frozenset[str], checks: list[_Access], acts: list[_Access], guarded: bool = False) -> None:
@@ -137,6 +139,29 @@ def _record(node: ast.AST, locks: frozenset[int], module_dicts: frozenset[str], 
         _record_call(node, locks, module_dicts, checks, acts, guarded)
     elif isinstance(node, (ast.Delete, ast.Assign, ast.AugAssign, ast.AnnAssign)):
         _record_write(node, locks, module_dicts, acts, guarded)
+
+
+_LOG_METHODS = frozenset({"debug", "info", "warning", "error", "exception", "critical", "log"})
+
+
+def _is_log_call(node: ast.Call) -> bool:
+    """``logger.warning(...)`` and its siblings, on a receiver whose name says it is a logger."""
+    func = node.func
+    if not isinstance(func, ast.Attribute) or func.attr not in _LOG_METHODS:
+        return False
+    owner = func.value
+    name = owner.id if isinstance(owner, ast.Name) else owner.attr if isinstance(owner, ast.Attribute) else ""
+    return "log" in name.lower()
+
+
+def _redecided(act: _Access, checks: list[_Access]) -> bool:
+    """Whether the act sits under an ``if`` of a lock block that decides it anew, after an earlier check made under a lock.
+
+    A removal needs nothing more; a subscript write also needs a check of the same key inside its own lock block.
+    """
+    if not act.guarded:
+        return False
+    return act.removal or any(c.key == act.key and c.line <= act.line and c.locks & act.locks for c in checks)
 
 
 def _accesses(fn: ast.AST, module_dicts: frozenset[str], lock_names: frozenset[str]) -> tuple[list[_Access], list[_Access], bool]:
@@ -152,6 +177,8 @@ def _accesses(fn: ast.AST, module_dicts: frozenset[str], lock_names: frozenset[s
                 continue
             inner = locks
             branch = guarded or (isinstance(node, ast.If) and child is not node.test and bool(locks))
+            if isinstance(child, ast.Call) and _is_log_call(child):
+                continue  # what a log message says decides nothing
             if isinstance(child, _WITH) and any(is_lock_like(item.context_expr, lock_names) for item in child.items):
                 inner = locks | {id(child)}
                 holds_lock = True
@@ -185,7 +212,7 @@ def _findings_in_function(fn: ast.AST, rel: str, module_dicts: frozenset[str], l
     name = getattr(fn, "name", "<function>")
     for act in acts:
         for check in checks:
-            if act.guarded and check.locks:
+            if check.locks and _redecided(act, checks):
                 continue  # `with L: e = d.get(k)` ... `with L: if e.refcount == 0: del d[k]`: the removal re-decides under the lock
             if check.key == act.key and check.line <= act.line and not (check.locks & act.locks):
                 out.append(

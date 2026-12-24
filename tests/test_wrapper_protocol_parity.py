@@ -106,3 +106,13 @@ def test_teeth_reverting_the_core_condition_loses_the_motivating_case(tmp_path, 
     monkeypatch.setitem(sys.modules, mutant.__name__, mutant)
     exec(compile(source.replace(old, "            missing: list[str] = []\n"), gate.__file__, "exec"), mutant.__dict__)
     assert mutant.find_wrapper_protocol_parity(root, use_git=False) == [], "the mutant still bites"
+
+
+def test_the_parameter_of_a_decorator_has_what_the_decorators_below_it_give(tmp_path):
+    src = (
+        "from functools import lru_cache\n\ndef again(cached):\n    def probe():\n        return cached()\n\n"
+        "    probe.cache_clear = cached.cache_clear\n    return probe\n\n@again\n@lru_cache\ndef ask():\n    return 1\n"
+    )
+    assert _one(tmp_path / "a", src) == []
+    unknown = src.replace("@lru_cache\n", "@magic\n")
+    assert len(_one(tmp_path / "b", unknown)) == 1
