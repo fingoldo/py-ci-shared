@@ -24,9 +24,11 @@ is accepted when any of these holds:
 * its distribution is in ``[project.dependencies]`` (environment markers included);
 * it sits in a ``try`` whose handlers catch ``ImportError``/``ModuleNotFoundError`` (or ``Exception``, ``BaseException``,
   a bare ``except``), or under ``with contextlib.suppress(ImportError)``;
-* it sits under ``if TYPE_CHECKING:``, under ``if <flag>:`` where ``<flag>`` is a module-level name assigned inside such a
-  ``try`` (``_HAS_CATBOOST``), or under a test that calls ``find_spec``;
-* it is inside a function body (lazy by construction);
+* it does not run where only ``[project.dependencies]`` is installed: under ``if TYPE_CHECKING:``, under ``if <flag>:`` where
+  ``<flag>`` tells that an optional package is there (``_HAS_CATBOOST``, set in a ``try``, by ``find_spec`` or by a function, in
+  this file or in another one of the project), behind ``pytest.importorskip``, or in the handler of an import that a core
+  dependency serves. A flag for a core dependency is always true, so an import behind it does run;
+* it is inside a function body (lazy by construction) or under ``if __name__ == "__main__":``;
 * a line of the statement carries ``# optional-import-ok: <reason>``;
 * the module's path contains an ``ignore`` fragment (``_benchmarks``, ``_vendored``, ``benchmarks`` and ``profiling`` by
   default: scripts and vendored code nobody imports), or an ``extra_namespaces`` fragment that lists the import name
@@ -37,7 +39,8 @@ usual mismatches (``yaml`` -> ``pyyaml``, ``PIL`` -> ``pillow``), the normalised
 declared distributions installed in the running interpreter. An import whose distribution is declared nowhere in
 ``pyproject.toml`` (not a dependency, not in any extra) is reported too, as undeclared, unless ``flag_undeclared=False``;
 list its distribution in ``name_map`` when the project gets it transitively (``{"llvmlite": "numba"}``). A sibling file next
-to the importing one (a script run as ``python dir/script.py``) is first-party.
+to the importing one (a script run as ``python dir/script.py``) is first-party. A folder without an ``__init__.py`` is not,
+when it is called like the import of a declared distribution (``docker/`` with the Dockerfile): Python prefers the package.
 
 By default every module under the packages is judged. ``reachable_from=["mypkg"]`` narrows that to the modules that
 ``import mypkg`` pulls in through module-level first-party imports: the files a core-only user actually loads, which is where
@@ -55,11 +58,11 @@ from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._ci_install_parts import is_stdlib
-from ._core import Baseline, CorpusError, Finding, ParsedFile, ScanResult, parse_source, scan_python
+from ._core import Baseline, CorpusError, Finding, UnparsedFilesError, scan_python
 from ._core.gate_contract import check_scan
-from ._core.source import text_lines
-from ._import_graph import Declared, ModuleImport, ModuleIndex, distributions, is_sibling, module_level_imports, reach, read_declared
+from ._core.shared_helpers import normalize_distribution_name as norm
+from ._import_graph import Declared, Loader, ModuleIndex, Needed, Sources, read_declared
+from ._import_names import distributions, installed_top_levels
 
 __all__ = [
     "DEFAULT_IGNORE",
@@ -91,34 +94,24 @@ def _package_dirs(root: Path, packages: Optional[Sequence[Union[str, Path]]]) ->
     return found
 
 
-def _first_party(root: Path, pkgs: Sequence[Path], project: str) -> frozenset[str]:
-    names = {project.replace("-", "_")} | {p.name for p in pkgs}
-    for base in (root, root / "src"):
-        if base.is_dir():
-            names.update(c.stem for c in base.iterdir() if not c.name.startswith(".") and (c.is_dir() or c.suffix == ".py"))
-    return frozenset(names)
+def _candidates(module: str, declared: Declared, table: Mapping[str, Any]) -> list[str]:
+    """The distributions that can provide *module*; the metadata of this interpreter is asked last, for a declared one that is called otherwise."""
+    found = distributions(module, table, declared.known)
+    top = module.partition(".")[0]
+    if found == [norm(top)] and found[0] not in declared.known:
+        found += [name for name in installed_top_levels(declared.known).get(top, ()) if name not in found]
+    return found
 
 
-def _reachable(base: Path, pkgs: Sequence[Path], scan: ScanResult, modules: Sequence[str]) -> frozenset[Path]:
-    """The scanned files that importing each of *modules* loads through module-level first-party imports."""
-    index = ModuleIndex([base, base / "src", *(p.parent for p in pkgs)])
-    parsed = {p.path.resolve(): p for p in scan}
-
-    def imports_of(path: Path) -> list[ModuleImport]:
-        known = parsed.get(path)
-        if known is not None:
-            return module_level_imports(known.tree, known.lines)
-        source, tree = parse_source(path)
-        return module_level_imports(tree, text_lines(source))
-
+def _reachable(base: Path, loader: Loader, modules: Sequence[str]) -> frozenset[Path]:
+    """The files that importing each of *modules* loads through module-level first-party imports."""
     starts: list[Path] = []
     for dotted in modules:
-        files = index.resolve(dotted)
+        files = loader.index.resolve(dotted)
         if not files:
             raise CorpusError(f"reachable_from names {dotted!r}, which is not a module under {base}")
         starts.extend(files)
-    parents, _ = reach(index, starts, imports_of)
-    return frozenset(parents)
+    return frozenset(loader.load(starts).parents)
 
 
 def find_unguarded_optional_imports(
@@ -149,34 +142,45 @@ def find_unguarded_optional_imports(
     scan = scan_python(pkgs, root=base, use_git=use_git)
     check_scan(scan, min_files=min_files, allow_unparsed=allow_unparsed)
     skipped = tuple(ignore)
-    local = _first_party(base, pkgs, declared.project)
     table = dict(name_map or {})
     namespaces = {fragment: frozenset(names) for fragment, names in (extra_namespaces or {}).items()}
-    reached = _reachable(base, pkgs, scan, reachable_from) if reachable_from is not None else None
+    unread: list[str] = []
+    loader = _core_only(base, pkgs, declared, table, unread)
+    reached = _reachable(base, loader, reachable_from) if reachable_from is not None else None
     findings: list[Finding] = []
     for parsed in scan:
-        if any(fragment in f"/{parsed.rel}" for fragment in skipped) or (reached is not None and parsed.path.resolve() not in reached):
+        path = parsed.path.resolve()
+        if any(fragment in f"/{parsed.rel}" for fragment in skipped) or (reached is not None and path not in reached):
             continue
-        allowed = frozenset().union(*(names for fragment, names in namespaces.items() if fragment in parsed.rel))
-        findings.extend(_module_findings(parsed, declared, local, table, allowed, flag_undeclared))
+        allowed = frozenset({declared.project.replace("-", "_")}).union(*(names for fragment, names in namespaces.items() if fragment in parsed.rel))
+        needs = [need for need in loader.steps(path)[0] if need.module.partition(".")[0] not in allowed]
+        findings.extend(_module_findings(parsed.rel, needs, declared, table, flag_undeclared))
+    if unread and not allow_unparsed:
+        raise UnparsedFilesError(f"{len(unread)} file(s) that the packages load could not be read:\n  " + "\n  ".join(unread))
     return sorted(findings, key=lambda f: (f.path, f.line, f.message))
 
 
-def _module_findings(
-    parsed: ParsedFile, declared: Declared, local: frozenset[str], table: Mapping[str, Any], allowed: frozenset[str], flag_undeclared: bool
-) -> list[Finding]:
+def _core_only(base: Path, pkgs: Sequence[Path], declared: Declared, table: Mapping[str, Any], unread: list[str]) -> Loader:
+    """Loads the modules of the project where only its core dependencies are installed, on any Python and system."""
+
+    def is_core(module: str) -> bool:
+        return any(name in declared.core for name in _candidates(module, declared, table))
+
+    def is_declared(top: str) -> bool:
+        return any(name in declared.known for name in distributions(top, table, declared.known))
+
+    index = ModuleIndex([base, base / "src", *(p.parent for p in pkgs)], is_declared)
+    sources = Sources(index, lambda path, exc: unread.append(f"{path}: {exc.kind}: {exc.message}"))
+    return Loader(sources, index, is_core, exact=False)
+
+
+def _module_findings(rel: str, needs: Sequence[Needed], declared: Declared, table: Mapping[str, Any], flag_undeclared: bool) -> list[Finding]:
     out: list[Finding] = []
-    every_extra = declared.every_extra
-    for imp in module_level_imports(parsed.tree, parsed.lines):
-        if imp.level or not imp.module:
-            continue
-        top = imp.module.split(".")[0]
-        if top == "__future__" or top in allowed or top in local or is_stdlib(top) or is_sibling(parsed.path, top):
-            continue
-        candidates = distributions(imp.module, declared, table)
+    for need in needs:
+        candidates = _candidates(need.module, declared, table)
         if any(c in declared.core for c in candidates):
             continue
-        in_extras = [c for c in candidates if c in every_extra]
+        in_extras = [c for c in candidates if c in declared.every_extra]
         if in_extras:
             extras = ", ".join(repr(e) for e in declared.extras_of(in_extras[0]))
             why = f"distribution {in_extras[0]!r} is only in the {extras} extra"
@@ -185,11 +189,11 @@ def _module_findings(
         else:
             continue
         message = (
-            f"module-level import of {top!r}: {why}, so importing this module fails with ModuleNotFoundError for a user who did not "
+            f"module-level import of {need.module.partition('.')[0]!r}: {why}, so importing this module fails with ModuleNotFoundError for a user who did not "
             "install it. Import it inside the function that needs it, guard it with try/except ImportError, or mark the line "
             "`# optional-import-ok: <reason>`"
         )
-        out.append(Finding(parsed.rel, imp.line, RULE, message))
+        out.append(Finding(rel, need.line, RULE, message))
     return out
 
 

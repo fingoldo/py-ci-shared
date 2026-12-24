@@ -16,8 +16,9 @@ from py_ci_shared import _mutation_runner, contract_ledger, dart_scanners, defer
 from py_ci_shared._core.corpus import iter_files_pruned
 from py_ci_shared._core.open_audit import count_opens
 from py_ci_shared._mutation_speed import expand_test_files
-from py_ci_shared.ci_install_covers_entry_imports import _Entry, _pytest_files
 from py_ci_shared._ci_install_parts import Repo
+from py_ci_shared._import_guards import Env
+from py_ci_shared._pytest_config import PytestReader
 from py_ci_shared.code_audit import _todo_markers
 from py_ci_shared.code_audit.column_no_write_path import _collect_sql_declarations
 from py_ci_shared.code_audit.redundant_test_fit import scan_redundant_test_fit_calls
@@ -121,11 +122,11 @@ def test_snapshot_files_still_skips_the_dirs_the_caller_names(tmp_path):
     assert contract_ledger.snapshot_files(tmp_path, skip_dirs=["cache"]) == {"store/a.bin": 3}
 
 
-def test_ci_install_pytest_files(tmp_path, listed):
+def test_what_a_pytest_command_collects(tmp_path, listed):
     write(tmp_path, "tests/test_a.py")
     write(tmp_path, f"{DECOY_DIR}/tests/test_b.py")
-    entry = _Entry("pytest", ".", ["."], tmp_path, 1, None, "pytest .")  # type: ignore[arg-type]
-    assert _pytest_files(Repo(tmp_path), entry) == [tmp_path / "tests" / "test_a.py"]
+    reader = PytestReader(Repo(tmp_path), lambda conftest: None)
+    assert reader.collection(tmp_path, ["."], "", Env((3, 11), "linux", lambda path, imp: True)).files == [tmp_path / "tests" / "test_a.py"]
     assert_never_entered(listed)
 
 

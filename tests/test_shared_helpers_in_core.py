@@ -52,7 +52,7 @@ CASES = {
     "_line_of": ("line_of_index", ["edge_function_hygiene"]),
     "_module_statements": ("module_statements", ["id_keyed_cache_validates_identity", "module_cache_thread_safety"]),
     "_norm": ("normalize_distribution_name", ["sibling_floor_skew", "uv_lock_parity"]),
-    "_tokens": ("shell_tokens", ["ci_install_covers_conftest", "coverage_config_parity"]),
+    "_tokens": ("shell_tokens", ["coverage_config_parity"]),
     "_toml_str": ("toml_quoted", ["_consumers", "_scaffold"]),
 }
 

@@ -1,161 +1,27 @@
-"""Private helpers of :mod:`py_ci_shared.optional_imports_guarded` and :mod:`py_ci_shared.ci_install_covers_entry_imports`.
-
-What runs when a module is imported (its module-level imports, minus the guarded ones), which first-party files that pulls in,
-what the project declares (``[project.dependencies]`` and each extra) and which distribution an import name belongs to.
+"""Private helpers of :mod:`py_ci_shared.optional_imports_guarded`, :mod:`py_ci_shared.ci_install_covers_entry_imports` and
+:mod:`py_ci_shared.ci_install_covers_conftest`: which files of the repository a start loads, which packages it does not get along without, and what the project
+declares (``[project.dependencies]`` and each extra).
 """
 
 from __future__ import annotations
 
-import ast
-from ._core.ast_try import TRY_NODES
-from ._core.unparse import unparse_stable
 import functools
-import re
+import os
 from collections import deque
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Container, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, NamedTuple, Optional, Union
+from typing import Callable, NamedTuple, Optional
 
-from ._ci_install_parts import Provided, Repo, add_project, catches_import_error, is_stdlib, is_type_checking, norm
-from ._core import UnparsedFilesError
-from ._core import walk as shared_walk
-from ._core.markers import has_marker, own_lines
-from ._core.source import resolve_cached
-from .ci_install_covers_conftest import _ALTERNATIVES, BUILTIN_ALIASES
-
-ALLOW = "optional-import-ok"
-
-
-class ModuleImport(NamedTuple):
-    """One import statement name that runs at module level: ``from ..a import b, c`` is ``(line, "a", 2, ("b", "c"))``."""
-
-    line: int
-    module: str
-    level: int
-    names: tuple[str, ...]
-
+from ._ci_install_parts import Provided, Repo, add_project, extra_names
+from ._ci_markers import Version, ever_stdlib, in_stdlib
+from ._core import SourceError, UnparsedFilesError, parse_source
+from ._core.source import parse_text
+from ._import_guards import RUNS, Env, ModuleImport, ModuleReader, read_module
+from ._import_names import asked_for
 
 # --------------------------------------------------------------------------------------------------------------------
-# module-level imports
-
-
-def _is_flag_test(test: ast.expr, flags: frozenset[str]) -> bool:
-    if is_type_checking(test):
-        return True
-    for node in shared_walk(test):
-        if isinstance(node, ast.Name) and (node.id in flags or node.id == "TYPE_CHECKING"):
-            return True
-        if isinstance(node, ast.Attribute) and node.attr == "TYPE_CHECKING":
-            return True
-        if isinstance(node, ast.Call):
-            func = node.func
-            if (isinstance(func, ast.Attribute) and func.attr == "find_spec") or (isinstance(func, ast.Name) and func.id == "find_spec"):
-                return True
-    return False
-
-
-def _is_try(node: ast.AST) -> bool:
-    return isinstance(node, TRY_NODES)
-
-
-def _import_flags(tree: ast.Module) -> frozenset[str]:
-    """Module-level names assigned inside a ``try`` that catches ImportError: availability flags such as ``_HAS_CATBOOST``."""
-    flags: set[str] = set()
-    for node in tree.body:
-        if _is_try(node) and catches_import_error(node):  # type: ignore[arg-type]
-            for sub in shared_walk(node):
-                if isinstance(sub, ast.Assign):
-                    flags.update(t.id for t in sub.targets if isinstance(t, ast.Name))
-                elif isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name):
-                    flags.add(sub.target.id)
-    return frozenset(flags)
-
-
-def _suppresses_import_error(node: Union[ast.With, ast.AsyncWith]) -> bool:
-    for item in node.items:
-        call = item.context_expr
-        if isinstance(call, ast.Call) and unparse_stable(call.func).split(".")[-1] == "suppress":
-            if any(unparse_stable(a).split(".")[-1] in ("ImportError", "ModuleNotFoundError", "Exception", "BaseException") for a in call.args):
-                return True
-    return False
-
-
-def _importorskip_names(node: ast.stmt) -> list[str]:
-    """``pytest.importorskip("x")`` as a statement or as ``x = pytest.importorskip("x")``: the file is skipped when ``x`` is missing,
-    so a later module-level import of ``x`` cannot fail."""
-    value = node.value if isinstance(node, (ast.Expr, ast.Assign, ast.AnnAssign)) else None
-    if not isinstance(value, ast.Call) or not value.args:
-        return []
-    func = value.func
-    called = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
-    first = value.args[0]
-    if called != "importorskip" or not isinstance(first, ast.Constant) or not isinstance(first.value, str):
-        return []
-    return [first.value.split(".")[0]]
-
-
-class _Collector:
-    """Walks a module body keeping whether an enclosing construct guards each import."""
-
-    def __init__(self, tree: ast.Module, lines: Sequence[str]) -> None:
-        self.flags = _import_flags(tree)
-        self.lines = lines
-        self.found: list[ModuleImport] = []
-        self.skipped: set[str] = set()  # top-level names a module-level ``pytest.importorskip`` has already vouched for
-
-    def visit(self, body: Sequence[ast.stmt], guarded: bool) -> None:
-        for node in body:
-            self.node(node, guarded)
-
-    def node(self, node: ast.stmt, guarded: bool) -> None:
-        self.skipped.update(_importorskip_names(node))
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            self.record(node, guarded)
-        elif _is_try(node):
-            self.try_(node, guarded)
-        elif isinstance(node, ast.If):
-            self.visit(node.body, guarded or _is_flag_test(node.test, self.flags))
-            self.visit(node.orelse, guarded)
-        elif isinstance(node, (ast.With, ast.AsyncWith)):
-            self.visit(node.body, guarded or _suppresses_import_error(node))
-        elif isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
-            self.visit([*node.body, *node.orelse], guarded)
-        elif isinstance(node, ast.ClassDef):
-            self.visit(node.body, guarded)
-
-    def record(self, node: Union[ast.Import, ast.ImportFrom], guarded: bool) -> None:
-        if guarded or has_marker(self.lines, ALLOW, *own_lines(node)):
-            return
-        if isinstance(node, ast.ImportFrom):
-            imports = [ModuleImport(node.lineno, node.module or "", node.level, tuple(a.name for a in node.names))]
-        else:
-            imports = [ModuleImport(node.lineno, a.name, 0, ()) for a in node.names]
-        self.found.extend(i for i in imports if i.level or i.module.split(".")[0] not in self.skipped)
-
-    def try_(self, node: ast.stmt, guarded: bool) -> None:
-        caught = catches_import_error(node)  # type: ignore[arg-type]
-        self.visit(node.body, guarded or caught)  # type: ignore[attr-defined]
-        for handler in node.handlers:  # type: ignore[attr-defined]
-            self.visit(handler.body, guarded)
-        self.visit(node.orelse, guarded)  # type: ignore[attr-defined]
-        self.visit(node.finalbody, guarded)  # type: ignore[attr-defined]
-
-
-def module_level_imports(tree: ast.Module, lines: Sequence[str]) -> list[ModuleImport]:
-    """Every import that runs when the module is imported and that no guard covers.
-
-    Guards: a ``try`` whose handlers catch ``ImportError`` (``Exception``, bare ``except`` included), ``if TYPE_CHECKING``,
-    ``if <flag>`` where the flag is assigned in such a ``try``, a ``find_spec`` test, ``with contextlib.suppress(ImportError)``,
-    a function body (never visited) and a ``# optional-import-ok: <reason>`` comment on the statement.
-    """
-    collector = _Collector(tree, lines)
-    collector.visit(tree.body, False)
-    return collector.found
-
-
-# --------------------------------------------------------------------------------------------------------------------
-# what the project declares, and which distribution an import is
+# what the project declares
 
 
 @dataclass(frozen=True)
@@ -185,23 +51,15 @@ def read_declared(root: Path, pyproject: Path) -> Declared:
     if repo.problems or not data:
         what = "; ".join(p.render() for p in repo.problems) or f"{pyproject} is missing or empty"
         raise UnparsedFilesError(f"cannot read the project's dependencies, so no import can be judged: {what}")
-    raw_project = data.get("project")
-    project: dict[str, Any] = raw_project if isinstance(raw_project, dict) else {}
     directory = pyproject.resolve().parent
-    names: list[str] = [str(n) for n in (project.get("optional-dependencies") or {})]
-    tool = data.get("tool")
-    setuptools = tool.get("setuptools") if isinstance(tool, dict) else None
-    dynamic = setuptools.get("dynamic") if isinstance(setuptools, dict) else None
-    dynamic_extras = dynamic.get("optional-dependencies") if isinstance(dynamic, dict) else None
-    names += [str(n) for n in (dynamic_extras if isinstance(dynamic_extras, dict) else {})]
     base = Provided()
     if not add_project(repo, directory, [], base):
         raise UnparsedFilesError(f"{pyproject} has no [project] table with a name, so its dependencies cannot be read")
-    own = norm(str(project.get("name")))
+    own = repo.project_name(directory)
     core = frozenset(set(base.dists) - {own})
     extras: dict[str, frozenset[str]] = {}
     problems = list(base.unresolved)
-    for name in dict.fromkeys(names):
+    for name in extra_names(repo, directory):
         provided = Provided()
         add_project(repo, directory, [name], provided)
         problems.extend(provided.unresolved)
@@ -209,169 +67,160 @@ def read_declared(root: Path, pyproject: Path) -> Declared:
     return Declared(core, extras, own, tuple(dict.fromkeys(problems)))
 
 
-#: import name -> distribution for packages whose two names differ and that ``BUILTIN_ALIASES`` of the conftest gate does not list.
-MORE_ALIASES: dict[str, str] = {
-    "Bio": "biopython",
-    "Crypto": "pycryptodome",
-    "docx": "python-docx",
-    "git": "gitpython",
-    "imblearn": "imbalanced-learn",
-    "iterstrat": "iterative-stratification",
-    "mpl_toolkits": "matplotlib",
-    "nacl": "pynacl",
-    "pptx": "python-pptx",
-    "pywt": "pywavelets",
-    "ruamel": "ruamel-yaml",
-    "sksurv": "scikit-survival",
-    "umap": "umap-learn",
-    "usb": "pyusb",
-    "wx": "wxpython",
-}
-
-
-def _table_hit(module: str, name_map: Mapping[str, Any]) -> Optional[list[str]]:
-    dotted = module.split(".")
-    keys = [".".join(dotted[:depth]) for depth in range(len(dotted), 0, -1)]
-    for table in (name_map, BUILTIN_ALIASES, MORE_ALIASES):
-        hit = next((table[k] for k in keys if k in table), None)
-        if hit is not None:
-            named = [hit] if isinstance(hit, str) else list(hit)
-            out: list[str] = []
-            for name in named:
-                out.extend(norm(alt) for alt in _ALTERNATIVES.get(norm(name), (name,)) if norm(alt) not in out)
-            return out
-    return None
-
-
-@functools.lru_cache(maxsize=8)
-def installed_top_levels(dists: tuple[str, ...]) -> dict[str, tuple[str, ...]]:
-    """Import name -> the declared distributions among *dists* that provide it, from the running interpreter's metadata.
-
-    Only the declared distributions are read (``importlib.metadata.packages_distributions`` walks every installed one and takes
-    half a minute on a large environment); it is the last resort after the name map, the built-in table and the normalised
-    name, because the verdict must not depend on what happens to be installed where the gate runs."""
-    from importlib import metadata
-
-    out: dict[str, set[str]] = {}
-    for name in dists:
-        try:
-            dist = metadata.distribution(name)
-        except metadata.PackageNotFoundError:
-            continue
-        listed = (str(f) for f in (dist.files or []))
-        tops = set((dist.read_text("top_level.txt") or "").split()) or {
-            re.split(r"[\\/]", f)[0].removesuffix(".py") for f in listed if re.search(r"[\\/]", f) or f.endswith(".py")
-        }
-        for top in tops:
-            out.setdefault(top, set()).add(name)
-    return {k: tuple(sorted(v)) for k, v in out.items()}
-
-
-def distributions(module: str, declared: Declared, name_map: Mapping[str, Any]) -> list[str]:
-    """The candidate distributions of an import: the name map, the built-in table, the normalised name, then the metadata
-    of the declared distributions installed in this interpreter."""
-    named = _table_hit(module, name_map)
-    if named is not None:
-        return named
-    top = module.split(".")[0]
-    candidates = [norm(top)]
-    if candidates[0] not in declared.core and candidates[0] not in declared.every_extra:
-        candidates.extend(d for d in installed_top_levels(declared.known).get(top, ()) if d not in candidates)
-    return candidates
-
-
 # --------------------------------------------------------------------------------------------------------------------
 # first-party modules
 
 
-class ThirdPartyImport(NamedTuple):
-    path: Path
-    line: int
-    module: str
+class _Folder(NamedTuple):
+    files: frozenset[str]
+    folders: frozenset[str]
+
+
+class Own(NamedTuple):
+    """What an import statement finds in the repository."""
+
+    files: list[Path]  # that run: the ``__init__`` of each package on the way, the module, and each name that is a submodule
+    complete: bool  # False when a part of it is not there: a module that is built or generated, or an attribute
+
+
+class Folders:
+    """What lies in each folder, listed once for one run of a gate. Names count exactly: a file system that takes ``Mod.py`` for ``mod.py`` does not decide."""
+
+    def __init__(self) -> None:
+        self._listed: dict[Path, _Folder] = {}
+        self._found: dict[tuple[Path, str], tuple[tuple[Path, ...], Optional[Path]]] = {}
+
+    def listed(self, folder: Path) -> _Folder:
+        if folder not in self._listed:
+            files: set[str] = set()
+            folders: set[str] = set()
+            try:
+                with os.scandir(folder) as entries:
+                    for entry in entries:
+                        (files if entry.name.endswith(".py") else folders if entry.is_dir() else set()).add(entry.name)
+            except (FileNotFoundError, NotADirectoryError):  # best-effort: a folder that is not there holds no module
+                files, folders = set(), set()
+            self._listed[folder] = _Folder(frozenset(files), frozenset(folders))
+        return self._listed[folder]
+
+    def is_package(self, folder: Path) -> bool:
+        return "__init__.py" in self.listed(folder).files
+
+    def below(self, base: Path, dotted: str) -> tuple[tuple[Path, ...], Optional[Path]]:
+        """The files that run for ``import a.b`` with ``a`` in *base*, and what ``a.b`` is: a file, a folder, or None when it is not there."""
+        key = (base, dotted)
+        if key not in self._found:
+            self._found[key] = self._search(base, dotted.split(".")) if dotted else ((), base)
+        return self._found[key]
+
+    def _search(self, base: Path, parts: Sequence[str]) -> tuple[tuple[Path, ...], Optional[Path]]:
+        files: list[Path] = []
+        folder = base
+        for at, part in enumerate(parts, 1):
+            listed, inner = self.listed(folder), folder / part
+            is_package = part in listed.folders and self.is_package(inner)
+            if f"{part}.py" in listed.files and not is_package:
+                files.append(folder / f"{part}.py")
+                return tuple(files), files[-1] if at == len(parts) else None
+            if part not in listed.folders:
+                return tuple(files), None
+            folder = inner
+            if is_package:
+                files.append(folder / "__init__.py")
+        return tuple(files), folder
+
+    def package_files(self, path: Path) -> list[Path]:
+        """The ``__init__.py`` files of the packages around *path*, the outermost first."""
+        found: list[Path] = []
+        for folder in path.parents:
+            if not self.is_package(folder):
+                break
+            found.insert(0, folder / "__init__.py")
+        return [one for one in found if one != path]
+
+    def package_root(self, path: Path) -> Path:
+        """The folder that has to stand on ``sys.path`` for *path* to be imported: the first one upwards that is no package."""
+        return next(folder for folder in path.parents if not self.is_package(folder))
 
 
 class ModuleIndex:
-    """Where first-party modules live: each root is a directory that ``sys.path`` can start from."""
+    """Where first-party modules live: each root is a directory that ``sys.path`` can start from.
 
-    def __init__(self, roots: Iterable[Path]) -> None:
+    *is_known* tells for an import name whether a distribution that the project names brings it. A folder of that name without an ``__init__.py`` (``docker/``
+    with the Dockerfile) is no module then: Python prefers an installed package to such a folder."""
+
+    def __init__(self, roots: Iterable[Path], is_known: Callable[[str], bool] = lambda _: False, folders: Optional[Folders] = None) -> None:
+        self.folders = folders if folders is not None else Folders()
         self.roots = [r for r in dict.fromkeys(Path(r).resolve() for r in roots) if r.is_dir()]
-        self._first_party: dict[str, bool] = {}
-        self._resolved: dict[str, list[Path]] = {}
+        self._is_known = is_known
+        self._homes: dict[str, Optional[Path]] = {}
         self._siblings: dict[tuple[Path, str], bool] = {}
+
+    def extend(self, roots: Iterable[Path]) -> None:
+        """Look in *roots* too, after the ones that are known already."""
+        new = [root for root in roots if root not in self.roots]
+        if new:
+            self.roots += new
+            self._homes = {top: home for top, home in self._homes.items() if home is not None}
 
     def is_sibling(self, path: Path, top: str) -> bool:
         """:func:`is_sibling`, asked once per (directory, name) for the life of this index: each import statement of a file paid its three file-system probes again."""
         key = (path.parent, top)
         if key not in self._siblings:
-            self._siblings[key] = is_sibling(path, top)
+            self._siblings[key] = is_sibling(path, top) and self._holds(path.parent, top)
         return self._siblings[key]
 
+    def _holds(self, folder: Path, top: str) -> bool:
+        listed = self.folders.listed(folder)
+        return f"{top}.py" in listed.files or (top in listed.folders and (self.folders.is_package(folder / top) or not self._is_known(top)))
+
+    def home_of(self, top: str) -> Optional[Path]:
+        """The first root that holds the module *top*."""
+        if top not in self._homes:
+            self._homes[top] = next((root for root in self.roots if self._holds(root, top)), None)
+        return self._homes[top]
+
     def is_first_party(self, top: str) -> bool:
-        if top not in self._first_party:
-            self._first_party[top] = any((root / f"{top}.py").is_file() or (root / top).is_dir() for root in self.roots)
-        return self._first_party[top]
+        return self.home_of(top) is not None
 
     def resolve(self, dotted: str) -> list[Path]:
         """The files that run when *dotted* is imported: each parent package's ``__init__`` and the module itself."""
-        if dotted not in self._resolved:
-            self._resolved[dotted] = self._locate(dotted)
-        return list(self._resolved[dotted])
+        home = self.home_of(dotted.partition(".")[0])
+        return list(self.folders.below(home, dotted)[0]) if home is not None else []
 
-    def _locate(self, dotted: str) -> list[Path]:
-        parts = dotted.split(".")
-        files: list[Path] = []
-        for root in self.roots:
-            if not ((root / f"{parts[0]}.py").is_file() or (root / parts[0]).is_dir()):
-                continue
-            current = root
-            for part in parts:
-                package = current / part
-                module = current / f"{part}.py"
-                if package.is_dir():
-                    init = package / "__init__.py"
-                    if init.is_file():
-                        files.append(init)
-                    current = package
-                elif module.is_file():
-                    files.append(module)
-                    break
-                else:
-                    break
-            break
-        return files
+    def _base(self, current: Path, level: int, module: str) -> Optional[Path]:
+        """The folder in which the first part of an imported name is looked up."""
+        if level:
+            return current.parents[level - 1] if level <= len(current.parents) else None
+        top = module.partition(".")[0]
+        return current.parent if self.is_sibling(current, top) else self.home_of(top)
 
-    def dotted_of(self, path: Path) -> Optional[tuple[str, bool]]:
-        """``(dotted name, is a package)`` of a file under a root; None outside every root."""
-        resolved = resolve_cached(path)
-        for root in self.roots:
-            try:
-                rel = resolved.relative_to(root)
-            except ValueError:
-                continue
-            parts = list(rel.with_suffix("").parts)
-            is_package = bool(parts) and parts[-1] == "__init__"
-            if is_package:
-                parts.pop()
-            return ".".join(parts), is_package
-        return None
+    def module_file(self, current: Path, level: int, module: str) -> Optional[Path]:
+        """The file of the module that *current* names, None when it is not in the repository."""
+        base = self._base(current, level, module)
+        end = self.folders.below(base, module)[1] if base is not None else None
+        if end is None or end.name.endswith(".py"):
+            return end
+        return end / "__init__.py" if self.folders.is_package(end) else None
 
-    def absolute_targets(self, current: Path, imp: ModuleImport) -> list[str]:
-        """The dotted names an import statement loads: the module and, for ``from m import x``, ``m.x`` when that names a module."""
-        base = imp.module
-        if imp.level:
-            located = self.dotted_of(current)
-            if located is None:
-                return []
-            dotted, is_package = located
-            package = [p for p in (dotted.split(".") if is_package else dotted.split(".")[:-1]) if p]
-            keep = len(package) - (imp.level - 1)
-            if keep < 0:
-                return []
-            package = package[:keep]
-            base = ".".join([*package, *([imp.module] if imp.module else [])])
-        if not base:
-            return []
-        return [base, *(f"{base}.{n}" for n in imp.names if n != "*")]
+    def find(self, current: Path, imp: ModuleImport) -> Optional[Own]:
+        """What an import statement of *current* finds in the repository, None when it asks for a package from outside."""
+        base = self._base(current, imp.level, imp.module)
+        if base is None:
+            return Own([], False) if imp.level else None
+        files, end = self.folders.below(base, imp.module)
+        if end is None or end.name.endswith(".py") or not imp.names:
+            return Own(list(files), end is not None)
+        parts = [self.folders.below(end, name) for name in imp.names]
+        return Own([*files, *(path for found, _ in parts for path in found)], all(there is not None for _, there in parts))
+
+    def name_of(self, path: Path) -> str:
+        """The dotted name of a file under the nearest root, its file name when that says nothing."""
+        roots = [root for root in self.roots if root in path.parents]
+        if not roots:
+            return path.name
+        parts = path.relative_to(max(roots, key=lambda root: len(root.parts))).with_suffix("").parts
+        return ".".join(parts[:-1] if parts[-1] == "__init__" else parts) or path.name
 
 
 def is_sibling(path: Path, top: str) -> bool:
@@ -380,64 +229,178 @@ def is_sibling(path: Path, top: str) -> bool:
     return not (folder / "__init__.py").is_file() and ((folder / f"{top}.py").is_file() or (folder / top).is_dir())
 
 
-def _third_party(index: ModuleIndex, current: Path, imp: ModuleImport, top: str) -> bool:
-    """Is the import a third-party package (not stdlib, not first-party, not a sibling script module)?"""
-    if imp.level or index.is_sibling(current, top) or index.is_first_party(top):
-        return False
-    return top != "__future__" and not is_stdlib(top)
+# --------------------------------------------------------------------------------------------------------------------
+# loading
 
 
-def _followed(index: ModuleIndex, current: Path, targets: Sequence[str], top: str, level: int) -> list[Path]:
-    found: list[Path] = []
-    for target in targets:
-        found.extend(index.resolve(target))
-    if level == 0 and index.is_sibling(current, top):
-        found.extend(p for p in (current.parent / f"{top}.py", current.parent / top / "__init__.py") if p.is_file())
-    return found
+class Loads(NamedTuple):
+    """What the statements of a file load."""
+
+    imports: tuple[ModuleImport, ...] = ()
+    stubs: frozenset[str] = frozenset()  # top-level names that the file puts into sys.modules by itself
 
 
-def reach(
-    index: ModuleIndex,
-    starts: Iterable[Path],
-    imports_of: Callable[[Path], Sequence[ModuleImport]],
-) -> tuple[dict[Path, Optional[Path]], list[ThirdPartyImport]]:
-    """Walk the first-party files that *starts* import at module level.
+class Sources:
+    """Reads each file of the repository once. A file that cannot be read goes to *unreadable* and loads nothing."""
 
-    *imports_of* maps a file to its :class:`ModuleImport` list (raising on a file it cannot read). Returns ``(parents, third
-    party imports)``: ``parents[file]`` is the file that first imported it (None for a start), for the chain in a message.
-    """
-    parents: dict[Path, Optional[Path]] = {}
-    queue: deque[Path] = deque()
-    for start in starts:
-        resolved = resolve_cached(start)
-        if resolved not in parents:
-            parents[resolved] = None
-            queue.append(resolved)
-    third: list[ThirdPartyImport] = []
-    while queue:
-        current = queue.popleft()
-        for imp in imports_of(current):
-            targets = index.absolute_targets(current, imp)
-            if not targets:
+    _KEPT = 64  # whole readers, each of which holds the syntax tree of its file
+
+    def __init__(self, index: ModuleIndex, unreadable: Callable[[Path, SourceError], None]) -> None:
+        self._index = index  # in which a flag of another file is looked up
+        self._unreadable = unreadable
+        self._loads: dict[tuple[Path, bool], Loads] = {}
+        self._readers: dict[tuple[Path, bool], Optional[ModuleReader]] = {}
+
+    def loads(self, path: Path, pytest_file: bool = False) -> Loads:
+        key = (path, pytest_file)
+        if key not in self._loads:
+            reader = self.reader(path, pytest_file)
+            self._loads[key] = Loads(tuple(reader.imports), frozenset(reader.stubs)) if reader is not None else Loads()
+        return self._loads[key]
+
+    def reader(self, path: Path, pytest_file: bool = False) -> Optional[ModuleReader]:
+        key = (path, pytest_file)
+        if key not in self._readers:
+            reader = None
+            try:
+                source, tree = parse_source(path)
+                reader = read_module(path, source, tree, self.foreign, pytest_file=pytest_file)
+            except SourceError as exc:
+                self._unreadable(path, exc)
+            while len(self._readers) >= self._KEPT:
+                del self._readers[next(iter(self._readers))]
+            self._readers[key] = reader
+        return self._readers[key]
+
+    def code(self, path: Path, source: str) -> ModuleReader:
+        """The reader of code that stands in no file: *path* is where it would lie. ``SyntaxError`` or ``ValueError`` when it is no Python."""
+        return read_module(path, source, parse_text(source, str(path)), self.foreign)
+
+    def foreign(self, path: Path, level: int, module: str) -> Optional[ModuleReader]:
+        """The reader of the module that *path* names, for a flag that is imported from there."""
+        file = self._index.module_file(path, level, module)
+        return self.reader(file) if file is not None else None
+
+
+class Needed(NamedTuple):
+    """An import of a package from outside the repository without which the start fails."""
+
+    path: Path
+    line: int
+    module: str
+
+
+@dataclass
+class Loading:
+    """What a start loads."""
+
+    parents: dict[Path, Optional[Path]] = field(default_factory=dict)  # each file -> the one that imported it first, None for a start
+    needs: list[Needed] = field(default_factory=list)
+
+
+class Loader:
+    """Loads files as Python does in one environment, without running them: only what runs there and is not guarded is followed.
+
+    *provides* answers for the import name of a package from outside the repository whether the environment has it, None when nobody can tell. An import marked
+    with ``# optional-import-ok: <reason>`` is not followed, unless *marker* is False."""
+
+    def __init__(
+        self,
+        sources: Sources,
+        index: ModuleIndex,
+        provides: Callable[[str], Optional[bool]],
+        *,
+        python: Version = None,
+        system: Optional[str] = None,
+        exact: bool = True,
+        marker: bool = True,
+    ) -> None:
+        self.index = index
+        self._marker = marker
+        self._sources = sources
+        self._provides = provides
+        self._env = Env(python, system, self.has, False, exact)
+        self._steps: dict[tuple[Path, bool, bool], tuple[list[Needed], list[Path]]] = {}
+        self._works: dict[Path, Optional[bool]] = {}
+
+    def load(self, starts: Iterable[Path], *, main: Optional[Path] = None, pytest_files: Container[Path] = ()) -> Loading:
+        """Load *starts* one after the other. *main* is the one of them that is run, *pytest_files* are read as pytest does."""
+        found = Loading()
+        stubs: set[str] = set()
+        for path, parent, needs in self._walk(starts, main, pytest_files):
+            found.parents[path] = parent
+            found.needs += needs
+            stubs |= self._sources.loads(path, path in pytest_files).stubs
+        found.needs = [need for need in found.needs if need.module.partition(".")[0] not in stubs]
+        return found
+
+    def _walk(self, starts: Iterable[Path], main: Optional[Path], pytest_files: Container[Path]) -> Iterator[tuple[Path, Optional[Path], list[Needed]]]:
+        seen = set()
+        queue: deque[tuple[Path, Optional[Path]]] = deque((start, None) for start in starts)
+        while queue:
+            path, parent = queue.popleft()
+            if path not in seen:
+                seen.add(path)
+                needs, files = self.steps(path, path == main, path in pytest_files)
+                yield path, parent, needs
+                queue.extend((file, path) for file in files if file not in seen)
+
+    def steps(self, path: Path, main: bool = False, pytest_file: bool = False) -> tuple[list[Needed], list[Path]]:
+        """What *path* itself asks for when it is loaded: packages from outside, and files of the repository."""
+        key = (path, main, pytest_file)
+        if key not in self._steps:
+            self._steps[key] = self.steps_of(path, self._sources.loads(path, pytest_file).imports, main)
+        return self._steps[key]
+
+    def steps_of(self, path: Path, imports: Iterable[ModuleImport], main: bool = False) -> tuple[list[Needed], list[Path]]:
+        env = self._env if not main else Env(self._env.python, self._env.system, self.has, True, self._env.exact)
+        needs: list[Needed] = []
+        files: list[Path] = []
+        for imp in imports:
+            if (self._marker and imp.marked) or imp.when(env) != RUNS:
                 continue
-            top = targets[0].split(".")[0]
-            if _third_party(index, current, imp, top):
-                third.append(ThirdPartyImport(current, imp.line, imp.module))
-                continue
-            for nxt in _followed(index, current, targets, top, imp.level):
-                resolved = resolve_cached(nxt)
-                if resolved not in parents:
-                    parents[resolved] = current
-                    queue.append(resolved)
-    return parents, third
+            own = self.index.find(path, imp)
+            if own is not None:
+                files += own.files
+            elif not ever_stdlib(imp.module.partition(".")[0]):
+                needs += [Needed(path, imp.line, module) for module in asked_for(imp.module, imp.names)]
+        return needs, files
+
+    def has(self, path: Path, imp: ModuleImport) -> Optional[bool]:
+        """Does this import, written in *path*, succeed in the environment? None when nobody can tell."""
+        own = self.index.find(path, imp)
+        if own is not None:
+            return all_of(self._loads_well(file) for file in own.files) if own.complete else None
+        top = imp.module.partition(".")[0]
+        if ever_stdlib(top):
+            there = in_stdlib(top, self._env.python, self._env.system)
+            return None if there and imp.names else there  # a name of the standard library can be newer than its module
+        return all_of(self._provides(module) for module in asked_for(imp.module, imp.names))
+
+    def _loads_well(self, path: Path) -> Optional[bool]:
+        """Can this file of the repository be loaded: True when everything that it needs is there."""
+        if path not in self._works:
+            self._works[path] = None  # for a circle of questions
+            answers = (self._provides(need.module) for _, _, needs in self._walk([path], None, ()) for need in needs)
+            self._works[path] = all_of(answers)
+        return self._works[path]
+
+
+def all_of(answers: Iterable[Optional[bool]]) -> Optional[bool]:
+    """False when one of them is False, else None when nobody can tell one of them."""
+    result: Optional[bool] = True
+    for answer in answers:
+        if answer is False:
+            return False
+        result = result if answer else None
+    return result
 
 
 def chain(parents: Mapping[Path, Optional[Path]], leaf: Path, index: ModuleIndex) -> str:
     """``a -> b -> c``: how the entry reaches *leaf*, as dotted module names."""
     names: list[str] = []
-    cursor: Optional[Path] = resolve_cached(leaf)
+    cursor: Optional[Path] = leaf
     while cursor is not None and len(names) < 12:
-        located = index.dotted_of(cursor)
-        names.append(located[0] if located and located[0] else cursor.name)
+        names.append(index.name_of(cursor))
         cursor = parents.get(cursor)
     return " -> ".join(reversed(names))

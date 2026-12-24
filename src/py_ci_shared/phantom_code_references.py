@@ -56,7 +56,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Optional
 
-from ._ci_install_parts import is_stdlib
+from ._ci_markers import is_stdlib
 from ._core import DEFAULT_EXCLUDE, SourceError, iter_files, load_json, parse_source, read_source, relative_posix
 from ._core.node_index import nodes_of, walk as _fast_walk
 from ._core.shared_helpers import is_test_path

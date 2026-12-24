@@ -33,7 +33,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from ._ci_install_parts import is_stdlib
+from ._ci_markers import is_stdlib
 
 logger = logging.getLogger(__name__)
 

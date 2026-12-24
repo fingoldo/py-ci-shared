@@ -880,15 +880,18 @@ def test_ci_continue_on_error_steps_are_reviewed():
 ## CI installs what conftest imports (`ci_install_covers_conftest`)
 
 Fails when a workflow job runs pytest without installing a third-party package that a `conftest.py` it loads imports at
-collection: at module level or inside a session hook such as `pytest_addoption`, outside a `try/except ImportError` and
-`if TYPE_CHECKING`. Such a job dies with `ModuleNotFoundError` before any test runs (pyutilz's `numba-coverage.yml`
-installed `-e ".[...,dev]"` without the `-r requirements-dev.txt` that carries the py-ci-shared pin, and was red for five
-days). Static: it reads `.github/workflows/*.yml`, local composite actions, py-ci-shared's `install-pyutilz` action and
-local shell scripts; `pip`/`uv pip install` names, `-r` files, `--group`, `-e .[extras]` (expanded from `pyproject.toml`),
-`name @ git+...`; `uv sync`/`uv export`/`uv run` count every package in `uv.lock`. `if sys.version_info` guards in the
-conftest and `; python_version` markers on installs are evaluated against the job's `setup-python` versions (matrix
-included). Findings are `ci-install-missing`, `ci-install-unmapped` (no distribution known for an import: add an alias)
-and `ci-install-unevaluated` (something is missing and an install form could not be read: acknowledge it per job).
+collection: at module level or inside a session hook such as `pytest_addoption`. Such a job dies with
+`ModuleNotFoundError` before any test runs (pyutilz's `numba-coverage.yml` installed `-e ".[...,dev]"` without the
+`-r requirements-dev.txt` that carries the py-ci-shared pin, and was red for five days). Static: it reads
+`.github/workflows/*.yml` as the shell runs them (variables, functions, `cd`, `bash -c`), once for each combination of the
+matrix, with local composite actions, py-ci-shared's `install-pyutilz` action and local shell scripts; `pip`/`uv pip
+install` names, `-r` files, `--group`, `-e .[extras]` (expanded from `pyproject.toml`), `name @ git+...`; `uv sync`/`uv
+export`/`uv run` count every package in `uv.lock`. Which conftests a command loads follows pytest: its arguments,
+`testpaths`, `--ignore`, `norecursedirs`, `collect_ignore`. An import behind a guard (`try/except ImportError` that goes on,
+`find_spec`, an availability flag, `TYPE_CHECKING`, a test of the Python version or the platform) is needed only where the
+guard lets it run, and an install with a marker counts only where the marker holds. Findings are `ci-install-missing`,
+`ci-install-unmapped` (no distribution known for an import: add an alias) and `ci-install-unevaluated` (something is missing
+and an install form could not be read: acknowledge it per job).
 
 ```python
 from pathlib import Path
@@ -901,6 +904,12 @@ def test_ci_jobs_install_what_conftest_imports():
         acknowledge={"gpu.yml::gpu-tests": "CUDA extra chosen at run time; installs py-ci-shared via the image"},
     )
 ```
+
+`ci_install_covers_entry_imports` asks the same of everything else that a job starts: `python -m module`, a script, `python -c`,
+a console script, and the test files of a pytest command. It follows the module-level imports through the repository and reports a
+package that `pyproject.toml` declares (in an extra, as a rule) and the job never installed. What it cannot judge is named with the
+reason in the note of the green gate; `scan_ci_entries(root)` returns the list, and `acknowledge=` leaves out a job whose image
+holds the packages.
 
 ## CI test-dir reachability check (`ci_test_dir_reachability`)
 

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Optional
 
 import pytest
+from _ci_project import PACKAGE, PYPROJECT
 
 from py_ci_shared._core import Baseline, EmptyScanError, UnparsedFilesError
 from py_ci_shared.ci_install_covers_entry_imports import (
@@ -17,25 +18,6 @@ from py_ci_shared.ci_install_covers_entry_imports import (
 )
 
 BOM = b"\xef\xbb\xbf"
-PYPROJECT = """[project]
-name = "mypkg"
-version = "0.1.0"
-dependencies = ["numpy>=1.20"]
-
-[project.optional-dependencies]
-dev = ["pytest"]
-signal = ["pywavelets"]
-db = ["zstandard"]
-all = ["mypkg[signal,db]"]
-
-[dependency-groups]
-dev = ["pytest", "ruff"]
-"""
-PACKAGE = {
-    "mypkg/__init__.py": "",
-    "mypkg/nightly.py": "from . import features\n\n\ndef main():\n    return features.transform([1])\n",
-    "mypkg/features.py": "import numpy\nimport pywt\n\n\ndef transform(x):\n    return pywt.dwt(numpy.asarray(x), 'haar')\n",
-}
 
 
 def _workflow(steps: list[str], *, name: str = "nightly", extra: str = "") -> str:
@@ -272,8 +254,8 @@ def test_pytest_entries_follow_each_test_file_unless_switched_off_or_ignored(tmp
     one_file = _repo(tmp_path / "c", ['pip install -e ".[dev]"', "python -m pytest tests/slow/test_b.py::test_x -q -k expr"], files=files)
     (single,) = find_ci_install_covers_entry_imports(one_file)
     assert "'zstandard'" in single.message and "tests/slow/test_b.py" in single.message
-    no_paths = _repo(tmp_path / "d", ['pip install -e ".[dev]"', "pytest -q"], files=files)
-    assert find_ci_install_covers_entry_imports(no_paths) == []
+    no_paths = _repo(tmp_path / "d", ['pip install -e ".[dev]"', "pytest -q"], files=files)  # it searches the folder it is started in
+    assert len(find_ci_install_covers_entry_imports(no_paths)) == 2
 
 
 def _justify_entries(path: Path, where: str, branch: str) -> None:
