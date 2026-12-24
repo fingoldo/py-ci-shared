@@ -75,6 +75,41 @@ def _try_has_sleep_or_continue(node: ast.AST) -> bool:
     return False
 
 
+def _handler_falls_into_next_pass(loop: ast.While) -> bool:
+    """True if the loop ends in a ``try`` with a handler whose end can be reached: the next pass starts, as after ``continue``.
+
+    A handler with a ``raise`` or ``break`` somewhere in it is not counted, nor one that returns on every path, and neither is a loop that passes a counter to a call,
+    which may count the attempts and raise."""
+    last = loop.body[-1] if loop.body else None
+    if not isinstance(last, TRY_NODES) or last.finalbody or _passes_a_counter_to_a_call(loop):
+        return False
+    return any(
+        _reaches_its_end(handler.body) and not any(isinstance(n, (ast.Raise, ast.Break)) for statement in handler.body for n in walk_nodes(statement))
+        for handler in last.handlers
+    )
+
+
+def _reaches_its_end(body: list[ast.stmt]) -> bool:
+    """False if every path through ``body`` leaves it with ``return``, seen through ``if``/``else``."""
+    last = body[-1]
+    if isinstance(last, ast.Return):
+        return False
+    if isinstance(last, ast.If) and last.orelse:
+        return _reaches_its_end(last.body) or _reaches_its_end(last.orelse)
+    return True
+
+
+def _passes_a_counter_to_a_call(loop: ast.While) -> bool:
+    """True if a name the loop counts up with ``+=`` is an argument of a call."""
+    counters = {node.target.id for node in _own_nodes(loop) if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name)}
+    return any(
+        isinstance(argument, ast.Name) and argument.id in counters
+        for node in _own_nodes(loop)
+        if isinstance(node, ast.Call)
+        for argument in [*node.args, *(keyword.value for keyword in node.keywords)]
+    )
+
+
 def _except_has_sleep(handler: ast.ExceptHandler) -> bool:
     """True if ``handler``'s body contains a call to a function/method named ``sleep``."""
     for n in walk_nodes(handler):
@@ -134,7 +169,7 @@ def scan_retry_loops(
             try_nodes = [n for n in walk_nodes(node) if isinstance(n, TRY_NODES)]
             if not try_nodes:
                 continue
-            has_retry_shape = any(_try_has_sleep_or_continue(t) for t in try_nodes)
+            has_retry_shape = any(_try_has_sleep_or_continue(t) for t in try_nodes) or _handler_falls_into_next_pass(node)
             if not has_retry_shape:
                 continue
             any_except_has_sleep = any(_except_has_sleep(h) for t in try_nodes for h in t.handlers)
