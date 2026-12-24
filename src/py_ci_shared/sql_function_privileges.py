@@ -409,11 +409,16 @@ def _migration_files(migrations_dir: Path) -> list[Path]:
 def _read_migration(path: Path, allow_unparsed: bool, problems: list[str]) -> "str | None":
     """The migration's text, or ``None`` after recording why it was not replayed (unless *allow_unparsed*)."""
     try:
-        return read_source(path)
+        text = read_source(path)
     except SourceReadError as exc:
-        if not allow_unparsed:
-            problems.append(f"{path.name}: {exc.message} - its statements were not replayed, so no function in it was checked.")
-        return None
+        why = exc.message
+    else:
+        if "\0" not in text:
+            return text
+        why = "holds a NUL byte, which no SQL statement may"
+    if not allow_unparsed:
+        problems.append(f"{path.name}: {why} - its statements were not replayed, so no function in it was checked.")
+    return None
 
 
 def _allowed_key(name: str, fn: _Function) -> bool:

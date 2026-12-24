@@ -174,6 +174,9 @@ v1.23.27 was tagged but never published (its Release run failed on lint and type
 - **Behaviour change:** `skip_as_pass.SKIP_DIRS` is `TOOLING_DIRS`, the folders that the gate scans. What to do: rename an import of it, if you have one.
 - Copied helpers have one definition each, the shared word sets are in `_core/vocabulary.py`, and the drifted-copies gate allows nothing. Nothing to do.
 - The CUDA gates share their kernel readers through internal modules, not through private names of each other. Nothing to do.
+- **Behaviour change:** `tracked_secret_shapes` reads UTF-16 and UTF-32 files with a byte-order mark instead of counting them as binary. What to do: fix a new finding.
+- **Behaviour change:** `sql_function_privileges` reports a migration that holds a NUL byte as not replayed. What to do: save the file without it.
+- **Behaviour change:** `import_side_effects` and `sibling_floor_skew` fail on a folder they cannot list instead of passing. What to do: make it readable.
 
 ## 1.23.27
 

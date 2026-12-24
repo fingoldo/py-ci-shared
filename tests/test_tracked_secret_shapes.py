@@ -321,3 +321,11 @@ def test_the_prefilter_reads_only_the_blobs_that_can_match_and_counts_the_rest_l
     assert fast.summary() == full.summary()
     assert (fast.skipped_binary, fast.skipped_large) == (1, 1)
     assert read[0] <= 3 and read[0] < read[-1] / 4  # the NUL holders, then the candidates; the full read took every blob
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-32"])
+def test_a_secret_in_a_wide_encoding_is_reported_and_is_not_counted_as_binary(encoding, tmp_path):
+    repo = _repo(tmp_path, {"out.log": f"x = 1\n{FAKE}\n".encode(encoding)})
+    for files in (None, ["out.log"]):
+        report = tss.scan_tracked_secret_shapes(repo, shapes=ONE, files=files)
+        assert (_at(report.findings), report.skipped_binary, report.scanned) == ([("out.log", 2)], 0, 1)

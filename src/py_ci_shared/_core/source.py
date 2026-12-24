@@ -329,7 +329,7 @@ _BINARY_PROBE_BYTES = 8000
 _WIDE_MARKS = ((codecs.BOM_UTF32_LE, "utf-32"), (codecs.BOM_UTF32_BE, "utf-32"), (codecs.BOM_UTF16_LE, "utf-16"), (codecs.BOM_UTF16_BE, "utf-16"))
 
 
-def _wide_text(raw: bytes) -> Optional[str]:
+def wide_text(raw: bytes) -> Optional[str]:
     """The text of UTF-16 or UTF-32 bytes that start with a byte-order mark (what a redirect in Windows PowerShell 5.1 writes), else ``None``."""
     for mark, encoding in _WIDE_MARKS:
         if raw.startswith(mark):
@@ -350,7 +350,7 @@ def read_text_if_not_binary(path: PathLike) -> Optional[str]:
     p = Path(path)
     raw = _read_scanned(p)
     if b"\x00" in raw[:_BINARY_PROBE_BYTES]:
-        return _wide_text(raw)
+        return wide_text(raw)
     return _decode(p, raw)
 
 

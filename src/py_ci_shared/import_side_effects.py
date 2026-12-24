@@ -41,7 +41,6 @@ from typing import Any, Optional
 from ._core import (
     DEFAULT_EXCLUDE,
     BaselineGrowthError,
-    CorpusError,
     ImportAliases,
     child_nodes,
     iter_files,
@@ -135,11 +134,10 @@ def import_time_env_mutations(tree: ast.Module) -> list[tuple[int, str]]:
 
 def _scan_env(root: Path, pattern: str) -> tuple[int, list[str], list[str]]:
     """``(files parsed, keys, unparsable "path:line: why")`` under *root*."""
-    try:
-        files = iter_files(root, (pattern,), exclude=DEFAULT_EXCLUDE)
-    except CorpusError as exc:
-        logger.warning("could not list files to probe, nothing examined: %s", type(exc).__name__)
+    if not root.is_dir():
+        logger.warning("%s is not a directory, nothing examined", root)
         return 0, [], []
+    files = iter_files(root, (pattern,), exclude=DEFAULT_EXCLUDE)  # a folder that cannot be listed raises: it must not read as clean
     scan = scan_python(files, root=root)
     keys: list[str] = []
     for parsed in scan:

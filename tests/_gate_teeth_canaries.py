@@ -149,7 +149,7 @@ CANARIES: dict[str, Canary] = {
         Canary(
             "machine_specific_paths",
             lambda d: _gate("machine_specific_paths").assert_no_machine_specific_paths(d, use_git=False),
-            tokens=("[user-home-path]", "[model-cache-path]", "[db-url]", "[drive-path]"),
+            tokens=("[user-home-path]", "[model-cache-path]", "[db-url]", "[drive-path]", "run.ps1"),
         ),
         Canary(
             "swallowed_exceptions",

@@ -34,6 +34,7 @@ or from CI: ``python -m py_ci_shared.sibling_floor_skew . --resolve-in pyutilz=.
 
 from __future__ import annotations
 from ._core.paths import display_root
+from ._core.corpus import iter_files_pruned
 from ._core.console import write_text
 
 import argparse
@@ -225,7 +226,7 @@ def find_install_sites(repo_root: PathLike, siblings: Iterable[str] = DEFAULT_SI
     wanted = {_norm(s): s for s in siblings}
     out: list[InstallSite] = []
     wf_dir = root / ".github" / "workflows"
-    for path in sorted([*wf_dir.glob("*.yml"), *wf_dir.glob("*.yaml")]) if wf_dir.is_dir() else []:
+    for path in [p for p in iter_files_pruned(wf_dir, (".yml", ".yaml"), ()) if p.parent == wf_dir]:  # unlike ``glob``, raises for a folder it cannot list
         out += _yaml_sites(read_source(path), path.relative_to(root).as_posix(), wanted, owner)
     pyproject = root / "pyproject.toml"
     if pyproject.is_file():
