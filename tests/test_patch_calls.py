@@ -194,11 +194,15 @@ def _functions_put_there(source: str) -> "list[str]":
         "def other():\n    def fake(a, b): ...\ndef fake(a): ...\ndef test(monkeypatch):\n    monkeypatch.setattr(mod, 'there', fake)\n    return mod.there\n",
         "def test(monkeypatch):\n    def fake(a): ...\n    def put():\n        monkeypatch.setattr(mod, 'there', fake)\n    put()\n    return mod.there\n",
         # a name of a class body is no name of its methods
-        "def fake(a): ...\nclass T:\n    def fake(self, a, b): ...\n    def run(self, monkeypatch):\n        monkeypatch.setattr(mod, 'there', fake)\n"
-        "def test(monkeypatch):\n    T().run(monkeypatch)\n    return mod.there\n",
+        (
+            "def fake(a): ...\nclass T:\n    def fake(self, a, b): ...\n    def run(self, monkeypatch):\n        monkeypatch.setattr(mod, 'there', fake)\n"
+            "def test(monkeypatch):\n    T().run(monkeypatch)\n    return mod.there\n"
+        ),
         # a decorator runs outside the function
-        "def fake(a): ...\n@patch.object(mod, 'there', fake)\ndef run():\n    def fake(a, b): ...\n    return mod.there\n"
-        "def test(monkeypatch):\n    return run()\n",
+        (
+            "def fake(a): ...\n@patch.object(mod, 'there', fake)\ndef run():\n    def fake(a, b): ...\n    return mod.there\n"
+            "def test(monkeypatch):\n    return run()\n"
+        ),
         "def fake(a): ...\ndef test(monkeypatch):\n    with patch('patched.there', new=fake):\n        return mod.there\n",
         "def fake(a): ...\ndef test(monkeypatch):\n    with patch.multiple(mod, there=fake):\n        return mod.there\n",
         # behind a mock

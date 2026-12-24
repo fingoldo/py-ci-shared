@@ -159,8 +159,10 @@ def is_locals_or_globals_call(node: ast.expr) -> bool:
 
 
 def setattr_names(tree: ast.Module) -> "set[str]":
-    """The attribute names that ``setattr(anything, "name", value)`` binds somewhere in *tree*."""
-    named = (constant_of(argument(call, 1), tree) for call in nodes_of(tree, ast.Call) if final_name(call.func) == "setattr")
+    """The attribute names that ``setattr(anything, "name", value)`` or ``__setattr__`` binds somewhere in *tree*."""
+    calls = (call for call in nodes_of(tree, ast.Call) if final_name(call.func) in ("setattr", "__setattr__"))
+    # ``super().__setattr__("name", value)`` names no object in front of the name.
+    named = (constant_of(argument(call, 0 if final_name(call.func) == "__setattr__" and len(call.args) == 2 else 1), tree) for call in calls)
     return {name.value for name in named if name is not None and isinstance(name.value, str)}
 
 

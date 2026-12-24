@@ -196,8 +196,10 @@ def test_record_field_flow_judges_the_attributes_of_our_own_objects(tmp_path: Pa
         "from providers import Provider\n\n\ndef cap(prov: Provider):\n    return getattr(prov, 'model_name', None)\n",
         "def cap():\n    prov = make_provider()\n    return getattr(prov, 'model_name', None)\n",
         "from typing import Protocol\n\n\nclass Provider(Protocol): ...\n\n\ndef cap(prov: Provider):\n    return getattr(prov, 'model_name', None)\n",
-        "class Settings:\n    def __init__(self, **options):\n        for name, value in options.items():\n            setattr(self, name, value)\n\n"
-        "    def cap(self):\n        return getattr(self, 'model_name', None)\n",
+        (
+            "class Settings:\n    def __init__(self, **options):\n        for name, value in options.items():\n            setattr(self, name, value)\n\n"
+            "    def cap(self):\n        return getattr(self, 'model_name', None)\n"
+        ),
     ],
 )
 def test_record_field_flow_does_not_know_what_an_object_from_elsewhere_has(tmp_path: Path, reader: str):

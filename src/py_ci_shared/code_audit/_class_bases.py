@@ -81,7 +81,10 @@ def base_names(node: ast.ClassDef, aliases: ImportAliases, modules: "frozenset[s
         part = base.value if isinstance(base, ast.Subscript) else base
         qualified = aliases.qualified_name(part) if isinstance(part, (ast.Name, ast.Attribute)) else None
         last = qualified.rpartition(".")[2] if qualified else COMPUTED
-        names.add(qualified if qualified and last not in FOREIGN_BASES and is_foreign(qualified, modules) else last)
+        if qualified and "." in qualified and last == node.name:
+            names.add(COMPUTED)  # ``class Thread(threading.Thread)``: by its last name the base would be the class itself
+        else:
+            names.add(qualified if qualified and last not in FOREIGN_BASES and is_foreign(qualified, modules) else last)
     return names or {"object"}
 
 

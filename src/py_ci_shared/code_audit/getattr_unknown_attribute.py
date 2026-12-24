@@ -124,7 +124,10 @@ def _dynamic_attribute_classes(tree: ast.Module) -> set[str]:
     long tail of false ``getattr_unknown_attribute`` hits for its own, live fields.
     """
     classes = nodes_of(tree, ast.ClassDef)
-    return {cls.name for cls in classes if any(isinstance(node, ast.Call) and _binds_computed_names(node, tree) for node in walk_nodes(cls))}
+    computed = {cls.name for cls in classes if any(isinstance(node, ast.Call) and _binds_computed_names(node, tree) for node in walk_nodes(cls))}
+    functions = (ast.FunctionDef, ast.AsyncFunctionDef)
+    answering = {cls.name for cls in classes if any(isinstance(node, functions) and node.name in ("__getattr__", "__getattribute__") for node in cls.body)}
+    return computed | answering
 
 
 @corpus_index(merge_tuple(merge_sets, merge_sets))
@@ -192,8 +195,11 @@ def _receivers_defined_in_tree(tree: ast.Module, classes: set[str], modules: "fr
     # overhead, which was ~40s of the audit's ~70s on this repository; this pass is linear with a small constant.
     bound: dict[int, set[str]] = {}
     names: dict[int, list[ast.Name]] = {}
-    _collect_function_scopes(tree, [], classes, ImportAliases.from_tree(tree), modules, bound, names)
-    resolved: set[int] = set()
+    aliases = ImportAliases.from_tree(tree)
+    _collect_function_scopes(tree, [], classes, aliases, modules, bound, names)
+    # ``getattr(Sheet(path), "x", None)``: the object is made where it is read.
+    read = (call.args[0] for call in nodes_of(tree, ast.Call) if isinstance(call.func, ast.Name) and call.func.id == "getattr" and call.args)
+    resolved = {id(made) for made in read if isinstance(made, ast.Call) and own_class_called(made, aliases, modules) in classes}
     for fid, local in bound.items():
         if local:
             resolved |= {id(node) for node in names.get(fid, ()) if node.id in local}

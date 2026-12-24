@@ -3,10 +3,23 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Iterator
 from pathlib import Path
 
+from .._core.aliases import ImportAliases
 from .._core.shared_helpers import bindings, name_bindings
-from ._base import walk_tree, Finding, module_level_names, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import (
+    _DEFAULT_EXCLUDE_DIRS,
+    Finding,
+    _iter_py_files,
+    _line_text,
+    _read_src_lines,
+    _safe_parse,
+    is_cached,
+    module_level_names,
+    walk_nodes,
+    walk_tree,
+)
 
 __all__ = ["DEFAULT_PRIMITIVE_NAMES", "scan_async_primitive_reinit_per_call"]
 
@@ -111,6 +124,35 @@ def _module_backed_local_names(func: ast.AST, module_names: frozenset[str]) -> f
     return frozenset(names)
 
 
+def _held_calls(value: ast.AST) -> "set[ast.AST]":
+    """*value* and every call written inside it: ``lock or asyncio.Lock()``, a dict or a list of primitives. A ``lambda`` builds a new one on each call."""
+    held: set[ast.AST] = set()
+    todo = [value]
+    while todo:
+        node = todo.pop()
+        if isinstance(node, ast.Lambda):
+            continue
+        if isinstance(node, ast.Call):
+            held.add(node)
+        todo.extend(ast.iter_child_nodes(node))
+    return held
+
+
+def _waited_on_at_once(func: ast.AST) -> "set[ast.AST]":
+    """The primitives of a statement ``await asyncio.Event().wait()``: the idiom for waiting until cancelled, which nobody else is meant to reach."""
+    found: set[ast.AST] = set()
+    for node in walk_nodes(func):
+        if not isinstance(node, ast.Expr):
+            continue
+        value = node.value.value if isinstance(node.value, ast.Await) else node.value
+        if isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute) and value.func.attr == "wait":
+            found.add(value.func.value)
+    # The same through a name that nothing else reads: nobody can set such an event.
+    names = [node.id for node in walk_nodes(func) if isinstance(node, ast.Name)]
+    waited = {node.id for node in found if isinstance(node, ast.Name) and names.count(node.id) == 2}
+    return found.union(value for name, value in name_bindings(func) if name in waited)
+
+
 def _attribute_assigned_primitive_calls(func: ast.AST, module_names: frozenset[str] = frozenset()) -> set[ast.AST]:
     """Primitive-constructor call nodes that eventually reach a persistent
     target (see ``_is_persistent_target``) ANYWHERE inside ``func`` --
@@ -130,13 +172,13 @@ def _attribute_assigned_primitive_calls(func: ast.AST, module_names: frozenset[s
     persisted_var_names: set[str] = set()
     for target, value in bindings(func):
         if _is_persistent_target(target, global_names, module_names):
-            direct.add(value)
+            direct.update(_held_calls(value))
             if isinstance(value, ast.Name):
                 persisted_var_names.add(value.id)
         if isinstance(target, ast.Name):
             local_var_of_call[target.id] = value
     aliased = {local_var_of_call[name] for name in persisted_var_names if name in local_var_of_call}
-    return direct | aliased
+    return direct.union(*map(_held_calls, aliased))
 
 
 def _fanout_limiter_calls(
@@ -173,7 +215,36 @@ def _fanout_limiter_calls(
     handed_off = [arg for node in walk_nodes(func) if isinstance(node, ast.Call) for arg in [*node.args, *(kw.value for kw in node.keywords)]]
     consumed_elsewhere = closure_reads | {arg.id for arg in handed_off if isinstance(arg, ast.Name)}
     built_in_place = {arg for arg in handed_off if isinstance(arg, ast.Call)}  # helper(session, asyncio.Semaphore(4))
-    return built_in_place | {value for name, value in name_bindings(func) if name in consumed_elsewhere}
+    return built_in_place.union(*(_held_calls(value) for name, value in name_bindings(func) if name in consumed_elsewhere))
+
+
+def _private_to_one_call(
+    func: ast.FunctionDef | ast.AsyncFunctionDef,
+    module_names: frozenset[str],
+    spellings: "tuple[frozenset[str], frozenset[str], frozenset[str]]",
+) -> Iterator[ast.Call]:
+    """The primitive constructions of *func*'s own body that no other caller can reach; *spellings* are those of :func:`_is_asyncio_primitive_call`."""
+    # Only the function's OWN body -- a nested def's primitive calls are
+    # reported when THAT nested def is visited on its own turn of the
+    # outer ast.walk, so don't double-report by walking into it here.
+    nested_defs = {n for n in walk_nodes(func) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n is not func}
+    attr_assigned = _attribute_assigned_primitive_calls(func, module_names)
+    fanout_exempt = _fanout_limiter_calls(func, nested_defs) | _waited_on_at_once(func)
+    # A default argument is evaluated ONCE, at `def` time, so such a primitive IS shared by
+    # every call -- the opposite of this scanner's defect, and its advice would break it.
+    default_nodes = {id(sub) for default in [*func.args.defaults, *func.args.kw_defaults] if default is not None for sub in walk_nodes(default)}
+    # Precomputed ONCE per function: `node in ast.walk(nested)` inside the node loop re-walked
+    # every nested def from scratch for every node of the enclosing function, which is
+    # quadratic in function size -- worst on exactly the large async orchestration functions
+    # this scanner exists to audit. 3.80 s -> 2.30 s over src/pyutilz, identical findings.
+    nested_node_ids = {id(n) for nested in nested_defs for n in walk_nodes(nested)}
+    for node in walk_nodes(func):
+        if id(node) in nested_node_ids or id(node) in default_nodes:
+            continue
+        if not isinstance(node, ast.Call) or not _is_asyncio_primitive_call(node, *spellings):
+            continue
+        if node not in attr_assigned and node not in fanout_exempt:
+            yield node
 
 
 def scan_async_primitive_reinit_per_call(
@@ -228,33 +299,14 @@ def scan_async_primitive_reinit_per_call(
         rel = py.relative_to(root).as_posix()
         module_names = module_level_names(tree)
         module_aliases, direct_names = _asyncio_bindings(tree, primitive_names)
+        aliases = ImportAliases.from_tree(tree)
 
         for func in walk_tree(tree):
             if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
-            # Only the function's OWN body -- a nested def's primitive calls are
-            # reported when THAT nested def is visited on its own turn of the
-            # outer ast.walk, so don't double-report by walking into it here.
-            nested_defs = {n for n in walk_nodes(func) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n is not func}
-            attr_assigned = _attribute_assigned_primitive_calls(func, module_names)
-            fanout_exempt = _fanout_limiter_calls(func, nested_defs)
-            # A default argument is evaluated ONCE, at `def` time, so such a primitive IS shared by
-            # every call -- the opposite of this scanner's defect, and its advice would break it.
-            default_nodes = {id(sub) for default in [*func.args.defaults, *func.args.kw_defaults] if default is not None for sub in walk_nodes(default)}
-            # Precomputed ONCE per function: `node in ast.walk(nested)` inside the node loop re-walked
-            # every nested def from scratch for every node of the enclosing function, which is
-            # quadratic in function size -- worst on exactly the large async orchestration functions
-            # this scanner exists to audit. 3.80 s -> 2.30 s over src/pyutilz, identical findings.
-            nested_node_ids = {id(n) for nested in nested_defs for n in walk_nodes(nested)}
-            for node in walk_nodes(func):
-                if id(node) in nested_node_ids:
-                    continue
-                if id(node) in default_nodes:
-                    continue
-                if not isinstance(node, ast.Call) or not _is_asyncio_primitive_call(node, primitive_names, module_aliases, direct_names):
-                    continue
-                if node in attr_assigned or node in fanout_exempt:
-                    continue
+            if is_cached(func, aliases):
+                continue  # one object for every caller: the cached factory that the message asks for
+            for node in _private_to_one_call(func, module_names, (primitive_names, module_aliases, direct_names)):
                 callee = node.func
                 primitive = callee.attr if isinstance(callee, ast.Attribute) else getattr(callee, "id", "?")
                 findings.append(

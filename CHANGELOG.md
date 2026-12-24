@@ -144,6 +144,8 @@ v1.23.27 was tagged but never published (its Release run failed on lint and type
 - `embedded_postgres.fetch`: of two processes that need the binaries at once, one downloads and the other waits; the cache names its version, so another version replaces it, as a whole or, while a server runs from it, not at all; `fresh_database` returns a URI for a URI.
 - `black_filtered_apply` keeps one-line statements and packed calls also where Black inserts a blank line nearby, and splits its first look into command lines that Windows can run.
 - **Behaviour change** (code audit): the two `getattr` scanners no longer take a foreign class for a class of the tree that shares its name, or an annotated parameter for that class after the function has bound it again. `column_no_write_path` finds a write behind a comment, in another statement of the same function or module, or in a decorator, and reads a file in any declared encoding. A logger, a configuration object, a request parameter and a provider factory count under the name the file gives them, and a comment or `FOR UPDATE` no longer hides a count-then-fetch. Nothing to do; drop baseline lines that are reported stale.
+- **Behaviour change** (code audit): fewer false findings from `async_primitive_reinit_per_call` (a primitive kept in a container or a conditional, a cached factory, `Event().wait()`), `count_then_fetch_same_table` (one row, another branch or database, a write between), the `getattr` scanners (`__setattr__`, `__getattr__`, a base named like its class) and `console_unicode` (a file or a buffer, streams already set up). Nothing to do.
+- `record_field_flow` no longer crashes on a file that calls `getattr`, and follows a value through a name.
 
 ## 1.23.27
 

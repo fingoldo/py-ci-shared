@@ -8,7 +8,8 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import NamedTuple
 
-from .._core.shared_helpers import value_behind
+from .._core.aliases import ImportAliases
+from .._core.shared_helpers import leaves, value_behind
 from .._core.sql_text import INTERPOLATION, executed_sql
 from .._core.unparse import unparse_stable
 from ._base import (
@@ -54,7 +55,11 @@ _AGGREGATES = frozenset(
 )
 _PARAMETERS = frozenset({"params", "parameters", "args", "vars", "values", "bindings"})
 _EXECUTORS = frozenset({"execute", "execute_query", "fetch", "fetchall", "fetchone", "query", "scalar"})
-_TAKES_ONE_ROW = frozenset({"fetchone", "first", "one", "one_or_none", "scalar", "scalar_one", "scalar_one_or_none"})
+_TAKES_ONE_ROW = frozenset({"fetchmany", "fetchone", "first", "one", "one_or_none", "scalar", "scalar_one", "scalar_one_or_none"})
+#: The methods of an answer that give the same answer in another shape.
+_SAME_ANSWER = frozenset({"mappings", "scalars", "unique"})
+#: The first word of a statement that changes what a table holds.
+_WRITES = frozenset({"delete", "insert", "merge", "truncate", "update", "upsert"})
 
 
 class _Query(NamedTuple):
@@ -73,6 +78,11 @@ def _named(piece: ast.expr) -> str:
 
 #: A comment of SQL, or a quoted text, which keeps what looks like one.
 _COMMENTS = re.compile(r"""('[^']*'|"[^"]*")|--[^\n]*|/\*.*?\*/""", re.S)
+
+
+def _statement_of(call: ast.Call, tree: ast.Module) -> str:
+    """The text of the statement that *call* executes, without its comments."""
+    return _COMMENTS.sub(lambda m: m.group(1) or " ", executed_sql(call, tree, unknown=_named))
 
 
 def _words(sql: str) -> "tuple[list[str], list[str]]":
@@ -115,7 +125,7 @@ def _query(call: ast.Call, tree: ast.Module) -> "_Query | None":
     Its rows are decided by all that stands before its own SELECT (a WITH), a DISTINCT, all from its own FROM up to an ORDER BY, and the parameters. A LIMIT
     in brackets bounds a subquery, so it makes no page of this statement; it is part of the text that is compared.
     """
-    sql = _COMMENTS.sub(lambda m: m.group(1) or " ", executed_sql(call, tree, unknown=_named))
+    sql = _statement_of(call, tree)
     said, own = _words(sql)
     if "select" not in own or "from" not in own[own.index("select") :] or not _PAGINATION.isdisjoint(own):
         return None
@@ -134,25 +144,69 @@ def _method_calls(func: ast.AST) -> "list[tuple[ast.expr, str, ast.Call]]":
     return sorted(calls, key=lambda found: (found[2].end_lineno or 0, found[2].end_col_offset or 0))
 
 
-def _takes_one_row(query: ast.Call, calls: "list[tuple[ast.expr, str, ast.Call]]", tree: ast.Module) -> bool:
-    """Whether the code reads one row of the answer: ``db.scalar(q)``, ``db.execute(q).fetchone()`` (also through a name for the answer), or
-    ``cur.fetchone()`` as the next call on ``cur``."""
+def _answer_of(expr: ast.expr, tree: ast.Module) -> ast.AST:
+    """The call whose answer *expr* holds: through a name, ``await`` and ``.scalars()``."""
+    seen: set[int] = set()
+    while id(expr) not in seen:
+        seen.add(id(expr))
+        if isinstance(expr, ast.Await):
+            expr = expr.value
+        elif isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute) and expr.func.attr in _SAME_ANSWER:
+            expr = expr.func.value
+        else:
+            expr = value_behind(expr, tree)
+    return expr
+
+
+def _takes_one_row(query: ast.Call, calls: "list[tuple[ast.expr, str, ast.Call]]", func: ast.AST, tree: ast.Module) -> bool:
+    """Whether the code reads one row of the answer, or a part of them: ``db.scalar(q)``, ``db.execute(q).fetchone()`` (also through a name for the answer),
+    ``next(db.execute(q))``, or ``cur.fetchone()`` as the next call on ``cur``."""
     place, (cursor, method) = next((i, found[:2]) for i, found in enumerate(calls) if found[2] is query)
     name = unparse_stable(cursor)
-    following = next((attr for receiver, attr, _ in calls[place + 1 :] if value_behind(receiver, tree) is query or unparse_stable(receiver) == name), "")
-    return method in _TAKES_ONE_ROW or following in _TAKES_ONE_ROW
+    later = (attr for receiver, attr, _ in calls[place + 1 :] if _answer_of(receiver, tree) is query or unparse_stable(receiver) == name)
+    following = next((attr for attr in later if attr not in _SAME_ANSWER), "")
+    nexts = (node for node in walk_nodes(func) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "next")
+    firsts = (node.args[0] for node in nexts if node.args)
+    return method in _TAKES_ONE_ROW or following in _TAKES_ONE_ROW or any(_answer_of(first, tree) is query for first in firsts)
 
 
-def _redundant_counts(func: ast.AST, tree: ast.Module) -> "Iterator[tuple[int, str, int]]":
+def _never_both(first: ast.Call, second: ast.Call, func: ast.AST, aliases: ImportAliases) -> bool:
+    """Whether one run of *func* does not reach both calls: they stand in two arms of one ``if``, or one stands in an arm that leaves."""
+    for node in walk_nodes(func):
+        if not isinstance(node, ast.If):
+            continue
+        body, orelse = ({id(inner) for statement in arm for inner in walk_nodes(statement)} for arm in (node.body, node.orelse))
+        for one, other in ((first, second), (second, first)):
+            if id(one) in body and id(other) in orelse:
+                return True
+            for arm, block in ((body, node.body), (orelse, node.orelse)):
+                if id(one) in arm and id(other) not in body | orelse and other.lineno > one.lineno and leaves(block, aliases):
+                    return True
+    return False
+
+
+def _written_between(first: int, second: int, calls: "list[tuple[ast.expr, str, ast.Call]]", tree: ast.Module) -> bool:
+    """Whether a statement that writes is executed between the two lines."""
+    low, high = sorted((first, second))
+    executed = (call for _, method, call in calls if method in _EXECUTORS and low < call.lineno < high)
+    return any(not _WRITES.isdisjoint(_words(_statement_of(call, tree))[0][:1]) for call in executed)
+
+
+def _redundant_counts(func: ast.AST, tree: ast.Module, aliases: ImportAliases) -> "Iterator[tuple[int, str, int]]":
     """(line, table, line of the fetch) of every COUNT in *func* that a fetch of the same rows answers.
 
     The fetch may stand before the COUNT as well: the redundancy and the TOCTOU race are the same.
     """
     calls = _method_calls(func)
     queries = [query for query in (_query(call, tree) for _, method, call in calls if method in _EXECUTORS) if query is not None]
+    receivers = {id(call): unparse_stable(receiver) for receiver, _, call in calls}
     for count in queries:
-        fetches = (query.call for query in queries if count.counts and query.counts is False and query.rows == count.rows)
-        fetch = next((call for call in fetches if not _takes_one_row(call, calls, tree)), None)
+        same = (query.call for query in queries if count.counts and query.counts is False and query.rows == count.rows)
+        fetches = (call for call in same if receivers[id(call)] == receivers[id(count.call)] and not _never_both(count.call, call, func, aliases))
+        fetch = next(
+            (call for call in fetches if not _takes_one_row(call, calls, func, tree) and not _written_between(count.call.lineno, call.lineno, calls, tree)),
+            None,
+        )
         if fetch is not None and count.table is not None:
             yield count.call.lineno, count.table, fetch.lineno
 
@@ -197,6 +251,7 @@ def scan_count_then_fetch_same_table(
             continue
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
+        aliases = ImportAliases.from_tree(tree)
 
         # Nested functions are walked as part of their parent too, so the same site is visited
         # more than once; one finding per (file, count line, fetch line, table).
@@ -204,7 +259,7 @@ def scan_count_then_fetch_same_table(
         for func in walk_tree(tree):
             if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
-            for line, table, other_line in _redundant_counts(func, tree):
+            for line, table, other_line in _redundant_counts(func, tree, aliases):
                 key = (rel, line, other_line, table)
                 if key in reported:
                     continue

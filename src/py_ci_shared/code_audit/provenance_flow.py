@@ -12,6 +12,7 @@ from .._core.aliases import ImportAliases
 from .._core.assignments import ASSIGNMENTS, assigned
 from .._core.node_index import docstring_ids, nodes_of
 from .._core.shared_helpers import argument, constant_of, final_name, value_behind
+from ._class_bases import modules_of
 from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, _subscript_index, module_level_names
 from .getattr_unknown_attribute import _class_attribute_names, _own_classes, _receivers_defined_in_tree
 
@@ -114,9 +115,20 @@ _Reads = dict[object, set[int]]  # the texts by which each field is read through
 
 
 def _hands_on(name: str, value: "ast.expr | None", reads: _Reads, tree: ast.Module) -> bool:
-    """Whether *value*, which the field *name* gets, reads that field itself: ``Record(k=raw.get("k", ""))``."""
+    """Whether *value*, which the field *name* gets, reads that field itself: ``Record(k=raw.get("k", ""))``, also through names for parts of it."""
     texts = reads.get(name)
-    return bool(texts) and value is not None and any(id(constant_of(node, tree)) in texts for node in nodes_of(value, ast.Constant, ast.Name))
+    if not texts or value is None:
+        return False
+    todo, seen = [value], {id(value)}
+    while todo:
+        for node in nodes_of(todo.pop(), ast.Constant, ast.Name):
+            if id(constant_of(node, tree)) in texts:
+                return True
+            behind = value_behind(node, tree) if isinstance(node, ast.Name) else node
+            if behind is not node and id(behind) not in seen:
+                seen.add(id(behind))
+                todo.append(behind)
+    return False
 
 
 def _stored_attributes(tree: ast.Module, reads: _Reads) -> "Iterator[str]":
@@ -127,13 +139,13 @@ def _stored_attributes(tree: ast.Module, reads: _Reads) -> "Iterator[str]":
             yield node.attr
 
 
-def _collect(tree: ast.Module, own_classes: set[str]) -> _Fields:
+def _collect(tree: ast.Module, own_classes: set[str], modules: "frozenset[str]") -> _Fields:
     """Every place of the file that gives a field, names it or asks for it."""
     found = _Fields()
     asked: set[int] = set()  # the strings that only ask: row.get("k"), "k" in row
     reads: _Reads = {}
     calls = nodes_of(tree, ast.Call)
-    ours = _receivers_defined_in_tree(tree, own_classes) if any(final_name(call.func) == "getattr" for call in calls) else set()
+    ours = _receivers_defined_in_tree(tree, own_classes, modules) if any(final_name(call.func) == "getattr" for call in calls) else set()
     for call in calls:
         key = _asked_for(call, found, tree, ours)
         asked.add(id(key))
@@ -220,6 +232,7 @@ def scan_record_field_flow(
     code behind it is unreachable), P2 for a written key nothing reads.
     """
     own_classes = _own_classes(root, exclude_dirs)
+    modules = modules_of(root, exclude_dirs)
     fields = _Tree()
     lines_by_file: dict[str, list[str]] = {}
     for py in _iter_py_files(root, exclude_dirs):
@@ -227,7 +240,7 @@ def scan_record_field_flow(
         if tree is not None:
             rel = py.relative_to(root).as_posix()
             lines_by_file[rel] = _read_src_lines(py)
-            fields.add(rel, _collect(tree, own_classes))
+            fields.add(rel, _collect(tree, own_classes, modules))
 
     there = set(fields.written) | set(fields.plain) | fields.given | fields.named | known_external_fields
     findings: list[Finding] = []

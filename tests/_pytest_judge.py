@@ -75,4 +75,4 @@ def _shown(found: "Iterable[Path]", root: Path) -> "list[str]":
 if __name__ == "__main__":
     os.environ["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     projects = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-    print(json.dumps([judged(Path(one["root"]).resolve(), Path(one["cwd"]).resolve(), one["args"], one["addopts"]) for one in projects]))
+    sys.stdout.write(json.dumps([judged(Path(one["root"]).resolve(), Path(one["cwd"]).resolve(), one["args"], one["addopts"]) for one in projects]) + "\n")

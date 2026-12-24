@@ -57,7 +57,10 @@ _READER = "cur.execute('SELECT retries FROM runs')\n"
     "writer",
     [
         '_COLS = "id, retries"\n_INSERT = f"INSERT INTO runs ({_COLS}) VALUES (%s, %s)"\n',
-        "def save(cur, row):\n    values = {'retries': row.retries}\n    # one row per run\n\n    cur.execute(f\"INSERT INTO runs ({', '.join(values)}) VALUES (%s)\")\n",
+        (
+            "def save(cur, row):\n    values = {'retries': row.retries}\n    # one row per run\n"
+            "\n    cur.execute(f\"INSERT INTO runs ({', '.join(values)}) VALUES (%s)\")\n"
+        ),
         '@query("UPDATE runs SET retries = $1")\ndef finish(retries):\n    ...\n',
         'class Store:\n    @query("UPDATE runs SET retries = $1")\n    def finish(self, retries):\n        ...\n',
     ],
@@ -90,7 +93,10 @@ def test_a_comment_or_a_lock_does_not_make_another_row_set(tmp_path, second):
 @pytest.mark.parametrize("imported", ["from app.log import LOG as logger", "from app.log import root_logger as log", "from app.log import LOG"])
 def test_a_logger_under_any_name_is_a_logger(tmp_path, imported):
     name = imported.rsplit(" ", 1)[1]
-    code = f"{imported}\n\n\ndef run(names, verbose=False):\n    seen = set()\n    for name in names:\n        if verbose:\n            {name}.info(name)\n        seen.add(name)\n"
+    code = (
+        f"{imported}\n\n\ndef run(names, verbose=False):\n    seen = set()\n    for name in names:\n"
+        f"        if verbose:\n            {name}.info(name)\n        seen.add(name)\n"
+    )
     found = scan_effect_flag_outside_its_effect(_tree(tmp_path, {"m.py": code}))
     assert found == []
 

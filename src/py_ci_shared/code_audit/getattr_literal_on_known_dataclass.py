@@ -14,6 +14,7 @@ from .._core.aliases import ImportAliases
 from .._core.node_index import nodes_of
 from .._core.shared_helpers import ASSIGNMENTS, assigned_names, constant_of
 from .._core.unparse import unparse_stable
+from .getattr_unknown_attribute import _dynamic_attribute_classes
 from ._base import walk_tree, Finding, module_level_names, setattr_names, walk_nodes
 from ._base import _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse
 from ._class_bases import FOREIGN_BASES, ClassFamilies, base_names, own_annotated, own_class_called, rebound_parameters, tree_modules
@@ -44,15 +45,16 @@ def _class_shapes(tree: ast.Module, modules: "frozenset[str]") -> tuple[dict[str
     return members, bases, decorated
 
 
-def _known_members(decorated: set[str], members: dict[str, set[str]], bases: dict[str, set[str]]) -> dict[str, set[str]]:
-    """``{dataclass -> every member an object known as that dataclass can have}``, without the dataclasses that have a base from another package.
+def _known_members(decorated: set[str], members: dict[str, set[str]], bases: dict[str, set[str]], dynamic: set[str]) -> dict[str, set[str]]:
+    """``{dataclass -> every member an object known as that dataclass can have}``, without the dataclasses that have a base from another package
+    or that take names which only the running program knows (*dynamic*).
 
     The members of a class derived from it count: ``getattr(event, "user_id", None)`` with ``event: Event`` asks whether this event is a ``UserEvent``."""
     families = ClassFamilies(bases)
     return {
         cls: {member for one in families.family(cls) for member in (*members.get(one, ()), *FOREIGN_BASES.get(one, ()))}
         for cls in decorated
-        if families.is_known(cls)
+        if families.is_known(cls, dynamic)
     }
 
 
@@ -198,6 +200,7 @@ def scan_getattr_literal_on_known_dataclass(
     all_bases: dict[str, set[str]] = {}
     decorated: set[str] = set()
     dynamic_attrs: set[str] = set()
+    dynamic: set[str] = set()
     modules = tree_modules(root, exclude_dirs)
     for py in _iter_py_files(root, exclude_dirs):
         tree = _safe_parse(py)
@@ -211,9 +214,10 @@ def scan_getattr_literal_on_known_dataclass(
             all_bases.setdefault(cls, set()).update(parents)
         decorated |= module_decorated
         dynamic_attrs |= _attribute_store_names(tree)
+        dynamic |= _dynamic_attribute_classes(tree)
 
     # Base classes resolve across the whole scanned tree, not just within one module.
-    known = _known_members(decorated, all_members, all_bases)
+    known = _known_members(decorated, all_members, all_bases, dynamic)
 
     findings: list[Finding] = []
     for py, tree in trees.items():

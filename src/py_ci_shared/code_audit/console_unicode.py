@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Optional
 
 from .._core.aliases import ImportAliases
-from .._core.shared_helpers import value_behind
+from .._core.shared_helpers import bindings, final_name, value_behind
 from .._core.source import parse_text
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
@@ -28,20 +28,24 @@ _TEXT_KEYWORDS = {"print": ("sep", "end"), "echo": ("message",), **dict.fromkeys
 
 
 _PRINTS = frozenset({"print", "builtins.print", "rich.print"})
+_CONSOLE_FILES = {"sys.stdout": "stdout", "sys.__stdout__": "stdout", "sys.stderr": "stderr", "sys.__stderr__": "stderr"}
 _STREAM_WRITES = {"sys.stdout.write": "stdout", "sys.stderr.write": "stderr"}
 
 
 def _console_stream(call: ast.Call, aliases: ImportAliases) -> Optional[str]:
     """``"stdout"`` or ``"stderr"`` for a call that writes to the console, else ``None``.
 
-    Covers ``print`` (stdout unless ``file=sys.stderr``), logging methods (the default handler writes
+    Covers ``print`` (with no ``file=``, or ``file=None``, or one of the two streams; a file or a buffer is not the console), logging
+    methods (the default handler writes
     to stderr), ``sys.stdout.write``/``sys.stderr.write``, ``click.echo`` (stderr with ``err=True``)
     and ``Console().print`` (rich, stdout), under whatever name the function was imported.
     """
     name = aliases.qualified_name(call.func) or ""
     if name in _PRINTS:
         file_kw = next((kw.value for kw in call.keywords if kw.arg == "file"), None)
-        return "stderr" if file_kw is not None and aliases.qualified_name(file_kw) == "sys.stderr" else "stdout"
+        if file_kw is None or (isinstance(file_kw, ast.Constant) and file_kw.value is None):
+            return "stdout"
+        return _CONSOLE_FILES.get(aliases.qualified_name(file_kw) or "")
     if name in _STREAM_WRITES:
         return _STREAM_WRITES[name]
     if name == "click.echo":
@@ -110,11 +114,30 @@ def _has_non_ascii(s: str) -> bool:
     return any(ord(c) > 127 for c in s)
 
 
+def _cannot_raise(call: ast.Call) -> bool:
+    """Whether the keywords of *call* set an encoding, or a way of handling errors other than raising."""
+    given = {kw.arg: kw.value for kw in call.keywords}
+    if final_name(call.func) == "TextIOWrapper":  # its encoding and its handling of errors can also be passed by position
+        given.update(zip(("encoding", "errors"), call.args[1:]))
+    errors = given.get("errors")
+    return "encoding" in given or (errors is not None and not (isinstance(errors, ast.Constant) and errors.value in (None, "strict")))
+
+
+def _loop_streams(tree: ast.AST, aliases: ImportAliases) -> "dict[str, list[str]]":
+    """``{name -> streams}`` for ``for name in (sys.stdout, sys.stderr):``."""
+    found: dict[str, list[str]] = {}
+    for node in walk_nodes(tree):
+        if isinstance(node, ast.For) and isinstance(node.target, ast.Name) and isinstance(node.iter, (ast.Tuple, ast.List)):
+            found[node.target.id] = [aliases.qualified_name(item) or "" for item in node.iter.elts]
+    return found
+
+
 def _live_reconfigured_streams(tree: ast.AST) -> frozenset[str]:
     """The streams (``"stdout"``/``"stderr"``) that the module really reconfigures to an encoding.
 
-    A structural test: a ``sys.<stream>.reconfigure(...)`` call with an ``encoding=`` keyword, found in the
-    AST, so a comment, a string literal or a ``reconfigure(line_buffering=...)`` never counts. A call inside
+    A structural test: a ``sys.<stream>.reconfigure(...)`` call with an ``encoding=`` or ``errors=`` keyword (also on the variable of a loop over the
+    streams), or an assignment to ``sys.<stream>`` of a call with such a keyword, found in the AST, so a comment, a string literal or a
+    ``reconfigure(line_buffering=...)`` never counts. A call inside
     a ``def`` whose name nothing in the module references (never called, never passed on) does not run,
     so it does not count either. Calls at module level, under ``if __name__ == "__main__":``, or inside a
     called ``main()`` do count: they run before the print/log calls that follow them.
@@ -124,9 +147,20 @@ def _live_reconfigured_streams(tree: ast.AST) -> frozenset[str]:
     for node in walk_nodes(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name not in referenced:
             dead.update(id(inner) for inner in walk_nodes(node))
-    calls = [node for node in walk_nodes(tree) if isinstance(node, ast.Call) and id(node) not in dead and any(kw.arg == "encoding" for kw in node.keywords)]
-    called = {ImportAliases.from_tree(tree).qualified_name(call.func) for call in calls}
-    return frozenset(stream for stream in ("stdout", "stderr") if f"sys.{stream}.reconfigure" in called)
+    aliases = ImportAliases.from_tree(tree)
+    loops = _loop_streams(tree, aliases)
+    forced: set[str] = set()
+    for node in walk_nodes(tree):
+        if id(node) in dead:
+            continue
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "reconfigure" and _cannot_raise(node):
+            receiver = node.func.value
+            looped = loops.get(receiver.id) if isinstance(receiver, ast.Name) else None
+            forced.update(looped or [aliases.qualified_name(receiver) or ""])
+    for target, value in bindings(tree):
+        if id(value) not in dead and isinstance(value, ast.Call) and _cannot_raise(value):
+            forced.add(aliases.qualified_name(target) or "")
+    return frozenset(stream for stream in ("stdout", "stderr") if f"sys.{stream}" in forced)
 
 
 def _has_stdio_utf8_reconfigure(source: str) -> bool:

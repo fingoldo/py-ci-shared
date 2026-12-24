@@ -262,8 +262,8 @@ class _Judge:
     def _warns_beside(self, guard: _Guard) -> bool:
         """Whether the function logs at WARNING or above outside of the ``try`` and its handlers."""
         function: ast.AST = guard.around
-        for _, function in self._around(guard.around):
-            pass
+        for _, outer in self._around(guard.around):
+            function = outer
         inside = {id(node) for node in walk(guard.around)}
         return any(isinstance(node, ast.Call) and id(node) not in inside and self.is_log_call(node) and not _is_quiet(node) for node in walk(function))
 
