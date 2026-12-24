@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from py_ci_shared.code_audit import (
     scan_tautological_is_not_none_only_tests,
     scan_vacuous_assertions,
@@ -121,4 +123,19 @@ def test_vacuous_assertions_uses_test_glob_as_a_glob(tmp_path: Path):
 
 def test_vacuous_assertions_default_glob_skips_production_modules(tmp_path: Path):
     _write(tmp_path, "prod.py", "def test_y():\n    assert True\n")
+    assert scan_vacuous_assertions(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    "condition",
+    ["'a' in r or 'b' in r or r is not None", "f(r) or True", "len(r) >= 0", "r == [] or len(r) >= 0"],
+)
+def test_an_operand_that_is_always_true_or_a_not_none_tail_is_flagged(tmp_path, condition):
+    (tmp_path / "test_x.py").write_text(f"def test_x():\n    r = []\n    assert {condition}\n", encoding="utf-8")
+    assert len(scan_vacuous_assertions(tmp_path)) == 1
+
+
+@pytest.mark.parametrize("condition", ["config is None or r is not None", "len(r) >= 1", "r.a == 1 or r.b is not None"])
+def test_a_disjunction_that_can_fail_is_not_flagged(tmp_path, condition):
+    (tmp_path / "test_x.py").write_text(f"def test_x():\n    r = []\n    assert {condition}\n", encoding="utf-8")
     assert scan_vacuous_assertions(tmp_path) == []

@@ -113,7 +113,6 @@ def test_pid_reuse_with_other_create_time_is_stale(tmp_path: Path) -> None:
     b = w.lock(tmp_path, 12)
     b.alive = lambda pid, ct: pid != 11 or ct is None  # pid 11 now belongs to another process
     t = a.tickets()[0]
-    assert t.create_time is not None or True
     assert b.is_stale(t) is (t.create_time is not None)
 
 

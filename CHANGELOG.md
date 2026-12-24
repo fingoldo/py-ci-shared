@@ -4,6 +4,7 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.28)
 
+- `vacuous_assertions` also flags `or True`, `len(x) >= 0` and an `or x is not None` tail whose other operands are all about `x`.
 - `env_flag_parsing` also judges a read whose variable name is not a literal when the value is compared with 1, true or yes.
 - `ci_workflow_gate` sees the steps of a `steps:` list whose items are at the indentation of the key; `continue-on-error` there passed unreviewed.
 - `uncached_constant_cost_probe` flags `cpuinfo.get_cpu_info` and honours the `# audit-exempt:` marker.

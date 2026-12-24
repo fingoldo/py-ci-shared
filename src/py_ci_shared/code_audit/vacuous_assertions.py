@@ -61,6 +61,34 @@ def _vacuous_operand_target(operand: ast.expr) -> str | None:
     return None
 
 
+def _always_true(expr: ast.expr) -> bool:
+    """``True``, or a length compared as at least zero."""
+    if isinstance(expr, ast.Constant):
+        return expr.value is True
+    return (
+        isinstance(expr, ast.Compare)
+        and len(expr.ops) == 1
+        and isinstance(expr.ops[0], ast.GtE)
+        and isinstance(expr.left, ast.Call)
+        and isinstance(expr.left.func, ast.Name)
+        and expr.left.func.id == "len"
+        and isinstance(expr.comparators[0], ast.Constant)
+        and expr.comparators[0].value == 0
+    )
+
+
+def _weak_tail(node: ast.BoolOp) -> bool:
+    """``<something about X> or X is not None``: whatever the other operands say about X, the whole only says that X is not None."""
+    for index, operand in enumerate(node.values):
+        if not (isinstance(operand, ast.Compare) and _is_bare_is_not_none(operand)):
+            continue
+        subject = ast.dump(operand.left)
+        others = node.values[:index] + node.values[index + 1 :]
+        if all(any(isinstance(sub, ast.expr) and ast.dump(sub) == subject for sub in ast.walk(other)) for other in others):
+            return True
+    return False
+
+
 def _is_empty_literal(right: ast.expr) -> bool:
     """True for ``{}``, ``[]``, ``None``, ``""`` and ``0`` -- the literals a vacuous "any empty" shape compares to."""
     if isinstance(right, ast.Dict):
@@ -176,6 +204,15 @@ def scan_vacuous_assertions(
                     line=node.lineno,
                     snippet=_line_text(src_lines, node.lineno),
                     detail="`assert True` -- verifies nothing; if this follows a try/except that already pytest.fail()s on error, the assert is dead weight.",
+                ))
+            elif _always_true(test) or (isinstance(test, ast.BoolOp) and isinstance(test.op, ast.Or) and (any(map(_always_true, test.values)) or _weak_tail(test))):
+                findings.append(Finding(
+                    check="vacuous_assertion",
+                    severity="P2",
+                    file=rel,
+                    line=node.lineno,
+                    snippet=_line_text(src_lines, node.lineno),
+                    detail="an operand is always true (`True`, `len(x) >= 0`), or the assertion says no more than `x is not None`. Assert the expected value instead.",
                 ))
             elif isinstance(test, ast.BoolOp) and _looks_like_full_domain_or(test):
                 findings.append(Finding(
