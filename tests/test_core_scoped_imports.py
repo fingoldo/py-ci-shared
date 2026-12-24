@@ -87,6 +87,20 @@ def test_unsafe_deserialization_follows_a_module_alias_and_a_function_alias(tmp_
     assert _unsafe(tmp_path, src) == [6, 11]
 
 
+@pytest.mark.parametrize(
+    "lazy",
+    [
+        "torch = None\n\n\ndef _lazy():\n    global torch\n    import torch\n",
+        "\n\n\ndef _lazy():\n    global torch\n    import torch\n",
+        "torch = None\n\n\ndef _lazy():\n    global torch; import torch as t\n    torch = t\n",
+    ],
+    ids=["over None", "nothing in the module", "through another name"],
+)
+def test_unsafe_deserialization_follows_a_lazy_import_into_the_module(tmp_path, lazy):
+    """``global torch`` and then ``import torch`` binds the name of the module; the ``None`` that keeps its place hid the import."""
+    assert _unsafe(tmp_path, f"{lazy}\n\ndef load(p):\n    _lazy()\n    return torch.load(p)\n") == [11]
+
+
 def test_naive_utcnow_aware_library_exemption_requires_a_real_import(tmp_path):
     (tmp_path / "m.py").write_text("import datetime\n\n\ndef f(arrow=datetime.datetime):\n    return arrow.utcnow()\n", encoding="utf-8")
     assert len(find_naive_utcnow(tmp_path, use_git=False)) == 1

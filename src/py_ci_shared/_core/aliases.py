@@ -20,7 +20,7 @@ import ast
 import weakref
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Optional
+from typing import NamedTuple, Optional
 
 from .assignments import assigned
 from .node_index import child_nodes, nodes_of, parent_map, tree_memo
@@ -148,6 +148,18 @@ def _chain(node: ast.AST) -> "tuple[Optional[ast.Name], str]":
     return (node if isinstance(node, ast.Name) else None), tail
 
 
+class _Own(NamedTuple):
+    """The bindings that stand in the body of one scope."""
+
+    imports: "dict[str, tuple[str, ...]]"  # name -> targets
+    others: "dict[str, list[Optional[ast.expr]]]"  # name -> assigned values, None for a binding that has no single value (a parameter, a loop)
+    declared: "dict[str, type]"  # the names that live in a scope around this one -> ast.Global or ast.Nonlocal
+
+
+def _is_none(value: "Optional[ast.expr]") -> bool:
+    return isinstance(value, ast.Constant) and value.value is None
+
+
 class ImportAliases:
     """``local name -> qualified dotted target`` for one module."""
 
@@ -159,10 +171,11 @@ class ImportAliases:
         #: kept in the memo of its tree, and a strong one would keep every tree it was asked about for the whole run.
         self._tree_ref = weakref.ref(tree) if tree is not None else None
         self._package = package
+        self._owns: "dict[int, _Own]" = {}
         self._scans: "dict[int, tuple[dict[str, tuple[str, ...]], dict[str, list[Optional[ast.expr]]]]]" = {}
-        self._scope_bindings: "dict[int, dict[str, tuple[str, ...]]]" = {}
+        self._bound: "dict[tuple[int, str], Optional[tuple[str, ...]]]" = {}
         self._chains: "dict[int, Optional[list[ast.AST]]]" = {}  # a chain depends only on the tree: computed once per node, the tree itself left out
-        self._rebound_elsewhere: "Optional[frozenset[str]]" = None
+        self._from_inside: "Optional[dict[int, dict[tuple[str, ast.AST], None]]]" = None
 
     @classmethod
     def from_tree(cls, tree: ast.AST, *, package: Optional[str] = None, scoped: bool = False) -> "ImportAliases":
@@ -170,8 +183,8 @@ class ImportAliases:
         without it a relative import is recorded with its leading dots (``.sub.x``) so it stays matchable.
 
         ``scoped=True`` makes :meth:`qualified_name` follow Python's scoping for nodes of *tree*: an import binds only the
-        scope it is written in, and a parameter or a non-import assignment of the same name in a nearer scope SHADOWS the
-        import (the name then resolves to ``None``, unless it is a one-hop alias such as ``p = pickle``). The flat default
+        scope it is written in (or the one that a ``global`` or ``nonlocal`` beside it names), and a parameter or a non-import assignment of the same name
+        in a nearer scope SHADOWS the import (the name then resolves to ``None``, unless it is a one-hop alias such as ``p = pickle``). The flat default
         errs toward finding (a stray import anywhere binds the name everywhere) and is kept for existing callers."""
         def build() -> "ImportAliases":
             targets = cls._collect(nodes_of(tree, ast.Import, ast.ImportFrom), package)
@@ -275,22 +288,28 @@ class ImportAliases:
 
     def _visible_scopes(self, name: ast.Name) -> "Iterator[ast.AST]":
         """The scopes in which Python looks *name* up, innermost first; none for a name of another tree."""
-        for i, scope in enumerate(self._enclosing_scopes(name) or ()):
-            if i == 0 or not isinstance(scope, ast.ClassDef):  # a class body is invisible to the functions written inside it
-                yield scope
+        scopes = self._enclosing_scopes(name) or []
+        for i, scope in enumerate(scopes):
+            if i and isinstance(scope, ast.ClassDef):  # a class body is invisible to the functions written inside it
+                continue
+            yield scope
+            if self._own(scope).declared.get(name.id) is ast.Global:
+                if isinstance(scopes[-1], ast.Module):
+                    yield scopes[-1]
+                return
 
-    def _scanned(self, scope: ast.AST) -> "tuple[dict[str, tuple[str, ...]], dict[str, list[Optional[ast.expr]]]]":
-        if id(scope) not in self._scans:
-            self._scans[id(scope)] = self._scan_scope(scope)
-        return self._scans[id(scope)]
+    def _own(self, scope: ast.AST) -> _Own:
+        if id(scope) not in self._owns:
+            self._owns[id(scope)] = self._read_scope(scope)
+        return self._owns[id(scope)]
 
-    def _scan_scope(self, scope: ast.AST) -> "tuple[dict[str, tuple[str, ...]], dict[str, list[Optional[ast.expr]]]]":
-        """``(imports, other bindings)`` of *scope*'s own body: name -> targets for imports, name -> assigned values for the rest."""
-        imports: "dict[str, tuple[str, ...]]" = {}
+    def _read_scope(self, scope: ast.AST) -> _Own:
+        """What stands in *scope*'s own body."""
         import_statements: "list[ast.AST]" = []
         others: "dict[str, list[Optional[ast.expr]]]" = {}
+        declared: "dict[str, type]" = {}
         if isinstance(scope, _COMPREHENSIONS):  # it binds its loop targets and nothing else: a walrus inside binds in the function around it
-            return {}, {name: [None] for generator in scope.generators for name, _ in _target_names(generator.target, None)}
+            return _Own({}, {name: [None] for generator in scope.generators for name, _ in _target_names(generator.target, None)}, {})
         for arg in _scope_params(scope):
             others.setdefault(arg, []).append(None)
         stack: "list[ast.AST]" = _scope_roots(scope)
@@ -298,29 +317,64 @@ class ImportAliases:
             n = stack.pop()
             if isinstance(n, (ast.Import, ast.ImportFrom)):
                 import_statements.append(n)
-            elif isinstance(n, (ast.Global, ast.Nonlocal)):  # declared elsewhere: not a local shadow
-                imports.update({name: self._targets.get(name, (name,)) for name in n.names})
+            elif isinstance(n, (ast.Global, ast.Nonlocal)) and not isinstance(scope, ast.Module):  # in the module itself it changes nothing
+                declared.update(dict.fromkeys(n.names, type(n)))
             for name, bound in _names_bound_by(n):
                 others.setdefault(name, []).append(bound)
             if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):  # their bodies are scopes of their own
                 stack.extend(reversed(child_nodes(n)))
-        imports.update(self._collect(import_statements, self._package))
-        return imports, others
+        return _Own(self._collect(import_statements, self._package), others, declared)
 
-    def _bindings_of(self, scope: ast.AST) -> "dict[str, tuple[str, ...]]":
-        """``name -> qualified targets`` bound in *scope*'s own body; no target marks a shadowing, non-resolvable binding."""
-        cached = self._scope_bindings.get(id(scope))
-        if cached is not None:
-            return cached
-        imports, others = self._scanned(scope)
-        out: "dict[str, tuple[str, ...]]" = dict(imports)  # an import beats a plain rebind (`try: import x` / `except: x = None`)
-        self._scope_bindings[id(scope)] = out  # registered before alias resolution, which may look names up in this scope
-        for name, values in others.items():
-            if name in imports:
-                continue
-            one = values[0] if len(values) == 1 else None
-            out[name] = self._alias_of(one, name) if isinstance(one, (ast.Name, ast.Attribute)) else ()
-        return out
+    def _bound_from_inside(self) -> "dict[int, dict[tuple[str, ast.AST], None]]":
+        """For each scope the names that a function below it may bind there, with that function: it says ``global torch`` or ``nonlocal torch``."""
+        if self._from_inside is None:
+            tree = self._tree()
+            found: "dict[int, dict[tuple[str, ast.AST], None]]" = {}
+            for statement in nodes_of(tree, ast.Global, ast.Nonlocal) if tree is not None else []:
+                scopes = self._enclosing_scopes(statement) or []
+                for name in statement.names if len(scopes) > 1 else []:
+                    home = self._home_of(name, isinstance(statement, ast.Global), scopes[1:])
+                    if home is not None:
+                        found.setdefault(id(home), {})[name, scopes[0]] = None
+            self._from_inside = found
+        return self._from_inside
+
+    def _home_of(self, name: str, is_global: bool, around: "list[ast.AST]") -> Optional[ast.AST]:
+        """The scope of *around*, innermost first, that holds a *name* declared in a function inside it: the module, or the nearest function that binds it."""
+        if is_global:
+            return around[-1] if isinstance(around[-1], ast.Module) else None
+        functions = [scope for scope in around if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))]
+        owns = ((scope, self._own(scope)) for scope in functions)
+        return next((scope for scope, own in owns if (name in own.imports or name in own.others) and name not in own.declared), None)
+
+    def _scanned(self, scope: ast.AST) -> "tuple[dict[str, tuple[str, ...]], dict[str, list[Optional[ast.expr]]]]":
+        """``(imports, other bindings)`` of the names that live in *scope*: name -> targets for imports, name -> assigned values for the rest. What a function
+        inside it binds here by ``global`` or ``nonlocal`` belongs to them, and what *scope* itself declares so does not."""
+        if id(scope) not in self._scans:
+            own = self._own(scope)
+            imports = {name: targets for name, targets in own.imports.items() if name not in own.declared}
+            others = {name: list(values) for name, values in own.others.items() if name not in own.declared}
+            for name, inner in self._bound_from_inside().get(id(scope), ()):
+                there = self._own(inner)
+                if name in there.imports:
+                    imports[name] = tuple(dict.fromkeys((*imports.get(name, ()), *there.imports[name])))
+                if name in there.others:
+                    others.setdefault(name, []).extend(there.others[name])
+            self._scans[id(scope)] = (imports, others)
+        return self._scans[id(scope)]
+
+    def _targets_in(self, scope: ast.AST, name: str) -> "Optional[tuple[str, ...]]":
+        """The qualified targets of *name* as *scope* binds it: no target for a binding that shadows and cannot be followed, ``None`` when there is none."""
+        key = (id(scope), name)
+        if key not in self._bound:
+            imports, others = self._scanned(scope)
+            values = others.get(name, [])
+            # An import beats a plain rebind (`try: import x` / `except: x = None`). This is also the answer while an alias is looked up: `a = b`, `b = a` ends.
+            self._bound[key] = imports.get(name, () if values else None)
+            known = [value for value in values if not _is_none(value)]  # `p = None` keeps the place until a function sets `p`
+            if name not in imports and len(known) == 1 and isinstance(known[0], (ast.Name, ast.Attribute)):
+                self._bound[key] = self._alias_of(known[0], name)
+        return self._bound[key]
 
     def _alias_of(self, value: ast.expr, own_name: str) -> "tuple[str, ...]":
         """One-hop alias: ``p = pickle`` / ``L = pickle.loads`` resolve to what the right-hand side resolves to."""
@@ -331,25 +385,16 @@ class ImportAliases:
         if self._enclosing_scopes(name) is None:
             return self._targets.get(name.id, (name.id,))
         for scope in self._visible_scopes(name):
-            bound = self._bindings_of(scope)
-            if name.id in bound:
-                return bound[name.id]
+            bound = self._targets_in(scope, name.id)
+            if bound is not None:
+                return bound
         return (name.id,)  # bound nowhere: a builtin (or a name from `import *`), spelled as itself
-
-    def _names_rebound_elsewhere(self) -> "frozenset[str]":
-        """The names that a function declares ``global`` or ``nonlocal``: their scope does not hold every assignment to them."""
-        if self._rebound_elsewhere is None:
-            tree = self._tree()
-            declared = nodes_of(tree, ast.Global, ast.Nonlocal) if tree is not None else []
-            self._rebound_elsewhere = frozenset(name for statement in declared for name in statement.names)
-        return self._rebound_elsewhere
 
     def value_of(self, name: ast.Name) -> Optional[ast.expr]:
         """The expression that *name* holds where it is read: ``5`` for ``wait`` below ``wait = 5``. Only for ``scoped=True``.
 
-        ``None`` when the scope that binds the name does so in more than one place, by an import, a loop, a parameter or the like."""
-        if name.id in self._names_rebound_elsewhere():
-            return None
+        ``None`` when the name is bound in more than one place (a function that declares it ``global`` and assigns it is one), by an import, a loop, a
+        parameter or the like."""
         for scope in self._visible_scopes(name):
             imports, others = self._scanned(scope)
             if name.id in imports or name.id in others:
