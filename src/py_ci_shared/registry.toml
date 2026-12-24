@@ -31,6 +31,13 @@ since = "1.8.0"
 summary = "An Alembic migration runs ``CONCURRENTLY`` only inside ``autocommit_block()``"
 
 [[gate]]
+name = "answer_invariants"
+kind = "gate"
+entries = ["assert_same_answer_in_every_language", "assert_names_agree", "assert_every_category_decides", "assert_states_are_told_apart", "assert_equal_key_equal_answer", "assert_input_never_logged"]
+since = "1.23.28"
+summary = "Assertions over the functions of a service that answers people: what may change an answer, and what may not"
+
+[[gate]]
 name = "api_floor"
 kind = "gate"
 entries = ["assert_api_floor"]
@@ -1442,6 +1449,13 @@ since = "1.22.9"
 summary = "A monkeypatch of a module-level name that the module only re-exports is inert: the code under test reads its own binding"
 
 [[gate]]
+name = "payload_reader_parity"
+kind = "gate"
+entries = ["assert_payload_is_read"]
+since = "1.23.28"
+summary = "Everything a document is given stands in it, and everything it asks for is given"
+
+[[gate]]
 name = "persisted_negative_probe"
 kind = "gate"
 entries = ["assert_persisted_negative_probe"]
@@ -1614,6 +1628,13 @@ since = "1.3.0"
 summary = "Every environment variable production code reads via ``os.environ.get(...)``/``os.getenv(...)``/``os.environ[...]`` is documented in the project's"
 
 [[gate]]
+name = "record_importer_invariants"
+kind = "gate"
+entries = ["assert_importer_accounts_for_everything"]
+since = "1.23.28"
+summary = "An importer of records from another system accounts for every entry it is given"
+
+[[gate]]
 name = "recorded_files_manifest"
 kind = "gate"
 entries = ["assert_recorded_files_are_current"]
@@ -1626,6 +1647,13 @@ kind = "gate"
 entries = ["assert_no_reiterated_iterable_params"]
 since = "1.17.0"
 summary = "A parameter typed ``Iterable`` (or ``Iterator``/``Generator``) consumed more than once"
+
+[[gate]]
+name = "rendered_text"
+kind = "gate"
+entries = ["assert_rendered_text_is_readable"]
+since = "1.23.28"
+summary = "A rendered document holds nothing that only a program or a reader of another language understands"
 
 [[gate]]
 name = "repo_hygiene"
