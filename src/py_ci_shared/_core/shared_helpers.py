@@ -27,7 +27,8 @@ from .unparse import unparse_stable
 logger = logging.getLogger(__name__)
 
 _LEAVING = (ast.Return, ast.Raise, ast.Continue, ast.Break)
-_LEAVING_CALLS = frozenset({"skip", "skipTest", "exit"})  # pytest.skip, unittest's self.skipTest, sys.exit
+#: ``pytest.skip``, ``pytest.xfail``, ``pytest.fail``, unittest's ``self.skipTest`` and ``self.fail``, ``sys.exit``, ``os._exit``, ``os.abort``.
+_LEAVING_CALLS = frozenset({"skip", "xfail", "fail", "skipTest", "exit", "_exit", "abort"})
 
 
 def exported_by(node: ast.AST) -> Optional[ast.expr]:
@@ -236,6 +237,8 @@ def leaves(block: "list[ast.stmt]", aliases: ImportAliases) -> bool:
     last = block[-1] if block else None
     if isinstance(last, ast.Expr) and isinstance(last.value, ast.Call):
         return aliases.called(last.value) in _LEAVING_CALLS
+    if isinstance(last, ast.If):
+        return leaves(last.body, aliases) and leaves(last.orelse, aliases)
     return isinstance(last, _LEAVING)
 
 

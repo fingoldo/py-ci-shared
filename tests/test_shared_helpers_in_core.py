@@ -18,6 +18,7 @@ from py_ci_shared._core.shared_helpers import (
     assigned_names,
     constant_of,
     exported_by,
+    leaves,
     name_bindings,
     stored_targets,
     text_of,
@@ -282,3 +283,37 @@ def test_the_one_class_an_annotation_names(annotation, name):
 
 def test_no_annotation_names_no_class():
     assert annotated_class(None, ImportAliases.from_tree(ast.parse(""))) is None
+
+
+#: The body of an ``if`` -> whether what stands behind the ``if`` can still run after it.
+BLOCKS = {
+    "return": True,
+    "raise OSError": True,
+    "continue": True,
+    "print('old')\nreturn": True,
+    "sys.exit(1)": True,
+    "leave(1)": True,  # `from sys import exit as leave`
+    "os._exit(1)": True,
+    "os.abort()": True,
+    "pytest.skip('old')": True,
+    "pytest.xfail('old')": True,
+    "pytest.fail('old')": True,
+    "self.skipTest('old')": True,
+    "self.fail('old')": True,
+    "if a:\n    return\nelse:\n    raise OSError": True,
+    "if a:\n    return\nelif b:\n    pytest.skip('old')\nelse:\n    raise OSError": True,
+    "if a:\n    return": False,
+    "if a:\n    return\nelif b:\n    raise OSError": False,
+    "if a:\n    print('old')\nelse:\n    return": False,
+    "return\nprint('never')": False,  # the last statement decides, and nobody writes this
+    "print('old')": False,
+    "with suppress(OSError):\n    raise OSError": False,
+    "pytest.importorskip('tomllib')": False,
+    "skip": False,
+}
+
+
+@pytest.mark.parametrize("block", BLOCKS)
+def test_a_block_that_never_lets_the_rest_run(block):
+    aliases = ImportAliases.from_tree(ast.parse("import os\nimport sys\nimport pytest\nfrom sys import exit as leave\n"))
+    assert leaves(ast.parse(block).body, aliases) is BLOCKS[block]

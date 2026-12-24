@@ -88,7 +88,7 @@ class TestGuards:
     def test_an_unrelated_if_is_not_a_guard(self):
         assert _guarded("if debug:\n    new()\n") == set()
 
-    @pytest.mark.parametrize("leaves", ["return", "raise OSError", "pytest.skip('old')", "self.skipTest('old')", "sys.exit(1)"])
+    @pytest.mark.parametrize("leaves", ["return", "raise OSError", "pytest.skip('old')", "pytest.xfail('old')", "self.skipTest('old')", "sys.exit(1)"])
     def test_an_exit_for_an_old_python_guards_the_rest_of_the_block(self, leaves):
         lines = _guarded(f"""
             import sys
