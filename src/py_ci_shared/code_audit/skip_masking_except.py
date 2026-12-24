@@ -29,12 +29,31 @@ def _except_body_calls_pytest_skip(handler: ast.ExceptHandler) -> bool:
     return False
 
 
-def _body_is_imports_only(body: list[ast.stmt]) -> bool:
-    """True if every statement in ``body`` is an Import/ImportFrom -- the legitimate optional-dep
-    guard shape, where masking an ImportError as a skip is the whole point."""
-    if not body:
+def _first_party_names(root: Path) -> frozenset[str]:
+    """The top-level names that belong to the project: its packages under ``root`` or ``root/src``. A folder without ``__init__.py`` is not counted."""
+    names: set[str] = set()
+    for base in (root, root / "src"):
+        if base.is_dir():
+            names.update(entry.name for entry in base.iterdir() if (entry / "__init__.py").is_file())
+    return frozenset(names - {"test", "tests"})
+
+
+def _imported_top_names(statement: ast.stmt) -> list[str]:
+    """The top-level names an import statement loads; a relative import is given as ``"."``."""
+    if isinstance(statement, ast.Import):
+        return [alias.name.split(".")[0] for alias in statement.names]
+    if isinstance(statement, ast.ImportFrom):
+        return ["." if statement.level else str(statement.module).split(".")[0]]
+    return []
+
+
+def _body_is_optional_imports(body: list[ast.stmt], first_party: frozenset[str]) -> bool:
+    """True if every statement in ``body`` imports a third-party module -- the optional-dep guard shape, where masking an ImportError as a skip is the point.
+
+    For the project's own modules a failed import is the defect, not a missing option."""
+    if not body or not all(isinstance(s, (ast.Import, ast.ImportFrom)) for s in body):
         return False
-    return all(isinstance(s, (ast.Import, ast.ImportFrom)) for s in body)
+    return not any(name == "." or name in first_party for s in body for name in _imported_top_names(s))
 
 
 def scan_except_skip_masks_call_under_test(
@@ -48,9 +67,10 @@ def scan_except_skip_masks_call_under_test(
     identical to a missing optional dependency, and the test suite goes green while the regression
     it exists to catch ships unnoticed.
 
-    The legitimate shape -- ``try: import optional_dep \\n except ImportError: pytest.skip(...)``
-    -- is exempted: a try body that is ONLY Import/ImportFrom statements is never flagged, since
-    masking an import failure as a skip is exactly the point of that pattern.
+    The legitimate shape, a try body that ONLY imports third-party modules, is exempted: masking
+    that import failure as a skip is the point of the pattern. An import of the project's own
+    package (found as a package under ``root`` or ``root/src``) is reported: a renamed function
+    would turn its tests into skips.
 
     Severity: P1 -- this is the same class of bug as a defensive test wrapper hiding a real
     regression, confirmed in the wild (mlframe repository, audits/full_audit_2026-07-21/x_test_suite_architecture.md
@@ -58,6 +78,7 @@ def scan_except_skip_masks_call_under_test(
     genuine kwarg-contract break in a public training API instead of failing loudly).
     """
     findings: list[Finding] = []
+    first_party = _first_party_names(root)
     for py in _iter_py_files(root, exclude_dirs):
         if not is_test_file(py, root):
             continue
@@ -69,7 +90,7 @@ def scan_except_skip_masks_call_under_test(
         for node in walk_tree(tree):
             if not isinstance(node, TRY_NODES):
                 continue
-            if _body_is_imports_only(node.body):
+            if _body_is_optional_imports(node.body, first_party):
                 continue
             for handler in node.handlers:
                 if not _except_body_calls_pytest_skip(handler):
