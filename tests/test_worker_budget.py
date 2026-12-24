@@ -34,7 +34,7 @@ def test_a_share_that_is_none_is_a_usage_error(wrong, capsys):
 
 
 def test_the_command_prints_the_count_for_the_share_it_is_given(monkeypatch, capsys):
-    monkeypatch.setattr(wb, "available_workers", lambda share: int(share * 8))
+    monkeypatch.setattr(wb, "available_workers", lambda share, **_limits: int(share * 8))
     assert (wb.main([]), wb.main(["0.25"])) == (0, 0)
     assert capsys.readouterr().out.split() == ["4", "2"]
 

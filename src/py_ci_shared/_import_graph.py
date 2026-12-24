@@ -6,9 +6,8 @@ declares (``[project.dependencies]`` and each extra).
 from __future__ import annotations
 
 import functools
-import os
 from collections import deque
-from collections.abc import Container, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Container, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, NamedTuple, Optional
@@ -16,6 +15,7 @@ from typing import Callable, NamedTuple, Optional
 from ._ci_install_parts import Provided, Repo, add_project, extra_names
 from ._ci_markers import Version, ever_stdlib, in_stdlib
 from ._core import SourceError, UnparsedFilesError, parse_source
+from ._core.folders import Folders
 from ._core.source import parse_text
 from ._import_guards import RUNS, Env, ModuleImport, ModuleReader, read_module
 from ._import_names import asked_for
@@ -71,76 +71,11 @@ def read_declared(root: Path, pyproject: Path) -> Declared:
 # first-party modules
 
 
-class _Folder(NamedTuple):
-    files: frozenset[str]
-    folders: frozenset[str]
-
-
 class Own(NamedTuple):
     """What an import statement finds in the repository."""
 
     files: list[Path]  # that run: the ``__init__`` of each package on the way, the module, and each name that is a submodule
     complete: bool  # False when a part of it is not there: a module that is built or generated, or an attribute
-
-
-class Folders:
-    """What lies in each folder, listed once for one run of a gate. Names count exactly: a file system that takes ``Mod.py`` for ``mod.py`` does not decide."""
-
-    def __init__(self) -> None:
-        self._listed: dict[Path, _Folder] = {}
-        self._found: dict[tuple[Path, str], tuple[tuple[Path, ...], Optional[Path]]] = {}
-
-    def listed(self, folder: Path) -> _Folder:
-        if folder not in self._listed:
-            files: set[str] = set()
-            folders: set[str] = set()
-            try:
-                with os.scandir(folder) as entries:
-                    for entry in entries:
-                        (files if entry.name.endswith(".py") else folders if entry.is_dir() else set()).add(entry.name)
-            except (FileNotFoundError, NotADirectoryError):  # best-effort: a folder that is not there holds no module
-                files, folders = set(), set()
-            self._listed[folder] = _Folder(frozenset(files), frozenset(folders))
-        return self._listed[folder]
-
-    def is_package(self, folder: Path) -> bool:
-        return "__init__.py" in self.listed(folder).files
-
-    def below(self, base: Path, dotted: str) -> tuple[tuple[Path, ...], Optional[Path]]:
-        """The files that run for ``import a.b`` with ``a`` in *base*, and what ``a.b`` is: a file, a folder, or None when it is not there."""
-        key = (base, dotted)
-        if key not in self._found:
-            self._found[key] = self._search(base, dotted.split(".")) if dotted else ((), base)
-        return self._found[key]
-
-    def _search(self, base: Path, parts: Sequence[str]) -> tuple[tuple[Path, ...], Optional[Path]]:
-        files: list[Path] = []
-        folder = base
-        for at, part in enumerate(parts, 1):
-            listed, inner = self.listed(folder), folder / part
-            is_package = part in listed.folders and self.is_package(inner)
-            if f"{part}.py" in listed.files and not is_package:
-                files.append(folder / f"{part}.py")
-                return tuple(files), files[-1] if at == len(parts) else None
-            if part not in listed.folders:
-                return tuple(files), None
-            folder = inner
-            if is_package:
-                files.append(folder / "__init__.py")
-        return tuple(files), folder
-
-    def package_files(self, path: Path) -> list[Path]:
-        """The ``__init__.py`` files of the packages around *path*, the outermost first."""
-        found: list[Path] = []
-        for folder in path.parents:
-            if not self.is_package(folder):
-                break
-            found.insert(0, folder / "__init__.py")
-        return [one for one in found if one != path]
-
-    def package_root(self, path: Path) -> Path:
-        """The folder that has to stand on ``sys.path`` for *path* to be imported: the first one upwards that is no package."""
-        return next(folder for folder in path.parents if not self.is_package(folder))
 
 
 class ModuleIndex:
@@ -198,10 +133,7 @@ class ModuleIndex:
     def module_file(self, current: Path, level: int, module: str) -> Optional[Path]:
         """The file of the module that *current* names, None when it is not in the repository."""
         base = self._base(current, level, module)
-        end = self.folders.below(base, module)[1] if base is not None else None
-        if end is None or end.name.endswith(".py"):
-            return end
-        return end / "__init__.py" if self.folders.is_package(end) else None
+        return self.folders.module(base, module) if base is not None else None
 
     def find(self, current: Path, imp: ModuleImport) -> Optional[Own]:
         """What an import statement of *current* finds in the repository, None when it asks for a package from outside."""

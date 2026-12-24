@@ -180,7 +180,7 @@ def test_a_file_without_an_except_or_a_key_like_name_is_not_walked(tmp_path, mon
     )
     seen: list[str] = []
     real = module._findings_in
-    monkeypatch.setattr(module, "_findings_in", lambda tree, rel, *a: seen.append(rel) or real(tree, rel, *a))
+    monkeypatch.setattr(module, "_findings_in", lambda tree, rel, *a, **k: seen.append(rel) or real(tree, rel, *a, **k))
     found = find_constant_fallback_cache_key(root, use_git=False)
     assert sorted(f.path for f in found) == ["bad.py", "decorated.py"]
     assert sorted(seen) == ["bad.py", "decorated.py"]

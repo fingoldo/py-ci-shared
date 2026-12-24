@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from py_ci_shared.code_audit import (
     scan_stale_test_spy_arity,
 )
@@ -322,3 +324,77 @@ def test_it():
         pass
 """)
     assert scan_stale_test_spy_arity(tmp_path) == []
+
+
+# ---- which function the patch puts there, and which calls it reaches ---------------------------
+
+
+_BUILD_ROWS = "def build_rows(tables, cid, node, memo=None):\n    pass\n"
+
+
+def _spies(tmp_path: Path, test: str, caller: str = "import prod\n\n\ndef go():\n    prod.build_rows(1, 2, 3, 4)\n") -> "list[int]":
+    """The lines of the stale spies in the test file *test*, beside ``prod.build_rows`` and a caller of it."""
+    tmp_path.mkdir(exist_ok=True)
+    _write(tmp_path, "prod.py", _BUILD_ROWS)
+    _write(tmp_path, "caller.py", caller)
+    _write(tmp_path, "test_caller.py", test)
+    return [finding.line for finding in scan_stale_test_spy_arity(tmp_path)]
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        "with patch('prod.build_rows', side_effect=spy): ...",
+        "with patch('prod.build_rows', new=spy): ...",
+        "with patch('prod.build_rows', spy): ...",
+        "with patch.object(prod, 'build_rows', spy): ...",
+        "with mock.patch.object(prod, 'build_rows', side_effect=spy): ...",
+        "monkeypatch.setattr(prod, 'build_rows', spy)",
+        "monkeypatch.setattr('prod.build_rows', spy)",
+    ],
+)
+def test_every_way_to_put_a_spy_there(tmp_path: Path, patch: str):
+    head = "import prod\nfrom unittest import mock\nfrom unittest.mock import patch\n"
+    assert _spies(tmp_path, f"{head}def spy(tables, cid, node): ...\n\n\ndef test_go(monkeypatch):\n    {patch}\n") == [4]
+
+
+@pytest.mark.parametrize(("stub", "expected"), [("lambda tables, cid: None", [5]), ("lambda *rows: None", []), ("lambda a, b, c, d=1: None", [])])
+def test_a_lambda_is_a_spy_too(tmp_path: Path, stub: str, expected: "list[int]"):
+    test = f"from unittest.mock import patch\n\n\ndef test_go():\n    with patch('prod.build_rows', side_effect={stub}): ...\n"
+    assert _spies(tmp_path, test) == expected
+
+
+def test_two_tests_with_a_spy_of_one_name_each_have_their_own(tmp_path: Path):
+    """Most spies of a real suite share their name with another one of the same file: ``fake``, ``spy``, ``_record``."""
+    short = "    def spy(tables, cid, node): ...\n"
+    long = "    def spy(tables, cid, node, memo=None): ...\n"
+    put = "    monkeypatch.setattr('prod.build_rows', spy)\n"
+    before = f"def test_a(monkeypatch):\n{short}{put}\n\ndef test_b(monkeypatch):\n{long}{put}"
+    after = f"def test_a(monkeypatch):\n{long}{put}\n\ndef test_b(monkeypatch):\n{short}{put}"
+    assert (_spies(tmp_path / "a", before), _spies(tmp_path / "b", after)) == ([2], [7])
+
+
+@pytest.mark.parametrize(
+    ("caller", "target", "stale"),
+    [
+        # the name is looked up where the caller imported it, so a patch of the original does not reach the call
+        ("from prod import build_rows\n\n\ndef go():\n    build_rows(1, 2, 3, 4)\n", "caller.build_rows", True),
+        ("from prod import build_rows\n\n\ndef go():\n    build_rows(1, 2, 3, 4)\n", "prod.build_rows", False),
+        ("from prod import build_rows as rows\n\n\ndef go():\n    rows(1, 2, 3, 4)\n", "caller.rows", True),
+        # an import inside the function reads the original at each call
+        ("def go():\n    from prod import build_rows\n\n    build_rows(1, 2, 3, 4)\n", "prod.build_rows", True),
+        ("import prod as p\n\n\ndef go():\n    p.build_rows(1, 2, 3, 4)\n", "prod.build_rows", True),
+        ("import prod\n\n\ndef go():\n    prod.build_rows(1, 2, 3)\n", "prod.build_rows", False),
+    ],
+)
+def test_a_patch_reaches_the_calls_that_look_the_name_up_there(tmp_path: Path, caller: str, target: str, stale: bool):
+    test = f"from unittest.mock import patch\n\n\ndef spy(tables, cid, node): ...\n\n\ndef test_go():\n    with patch('{target}', side_effect=spy): ...\n"
+    assert _spies(tmp_path, test, caller) == ([4] if stale else [])
+
+
+def test_what_the_spy_is_has_to_be_known(tmp_path: Path):
+    head = "import prod\n\n\ndef spy(tables): ...\n\n\n"
+    fixture = "def test_a(monkeypatch, spy):\n    monkeypatch.setattr(prod, 'build_rows', spy)\n"
+    made = "def test_b(monkeypatch):\n    spy = make()\n    monkeypatch.setattr(prod, 'build_rows', spy)\n"
+    of_an_object = "def test_c(monkeypatch, thing):\n    monkeypatch.setattr(thing, 'build_rows', spy)\n"
+    assert _spies(tmp_path, f"{head}{fixture}\n\n{made}\n\n{of_an_object}") == []

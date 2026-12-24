@@ -11,7 +11,8 @@ from pathlib import Path
 import pytest
 
 from py_ci_shared._core import SourceError
-from py_ci_shared._import_graph import Folders, Loader, ModuleIndex, Sources, chain
+from py_ci_shared._core.folders import Folders
+from py_ci_shared._import_graph import Loader, ModuleIndex, Sources, chain
 
 _HAS = "try:\n    import absent_a\n    HAS_A = True\nexcept ImportError:\n    HAS_A = False\n"
 

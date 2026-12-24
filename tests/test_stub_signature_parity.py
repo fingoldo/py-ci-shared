@@ -12,6 +12,7 @@ import pytest
 
 import py_ci_shared.stub_signature_parity as gate
 from py_ci_shared._core import EmptyScanError, UnparsedFilesError
+from py_ci_shared._core.outcome import collect_notes
 from py_ci_shared.stub_signature_parity import (
     assert_stub_signature_parity,
     find_stub_signature_parity,
@@ -239,6 +240,166 @@ def _justify_entries(path, seeded_by, branch):
     path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
+# ---- a scan of the tests alone -------------------------------------------------------------------------------------
+
+
+_STORE = """
+def fetch(conn, *, limit=10): ...
+
+
+def put(conn, row, *, fast=False): ...
+
+
+def drop(conn, key): ...
+
+
+class Store:
+    def load(self, key, *, fresh=False): ...
+
+
+class Cached(Store):
+    pass
+"""
+
+_BRANCH = """
+import sys
+
+if sys.platform == "win32":
+
+    def lock(path, *, timeout=1): ...
+
+else:
+
+    def lock(path, *, timeout=1, mode=0): ...
+
+
+try:
+    from fast import scan
+except ImportError:
+
+    def scan(path): ...
+"""
+
+
+def _project(tmp_path: Path, test: str, **more: str) -> Path:
+    """The ``tests`` folder of a project with a ``src`` layout; *more* are further files of the project, ``__`` for a slash."""
+    files = {
+        "pyproject.toml": "",
+        "src/pkg/__init__.py": "",
+        "src/pkg/store.py": _STORE,
+        "src/pkg/branch.py": _BRANCH,
+        "src/pkg/service.py": "import pkg.store as db\nfrom pkg.store import *\n",
+        "tests/test_x.py": test,
+        **{rel.replace("__", "/") + ".py": text for rel, text in more.items()},
+    }
+    return _corpus(tmp_path, files) / "tests"
+
+
+@pytest.mark.parametrize(
+    ("patch", "missing"),
+    [
+        ("monkeypatch.setattr(store, 'fetch', lambda conn: 1)", "limit"),
+        ("monkeypatch.setattr('pkg.store.fetch', lambda conn: 1)", "limit"),
+        ("monkeypatch.setattr(store.Store, 'load', lambda self, key: 1)", "fresh"),
+        # a module that another module imported, as an attribute and in a text
+        ("monkeypatch.setattr(service.db, 'fetch', lambda conn: 1)", "limit"),
+        ("monkeypatch.setattr('pkg.service.db.fetch', lambda conn: 1)", "limit"),
+        # a star import, an inherited method
+        ("monkeypatch.setattr(service, 'fetch', lambda conn: 1)", "limit"),
+        ("monkeypatch.setattr(store.Cached, 'load', lambda self, key: 1)", "fresh"),
+        # a ``def`` below ``if``: neither of the two takes the stub, one of them does
+        ("monkeypatch.setattr(branch, 'lock', lambda path: 1)", "timeout"),
+        ("monkeypatch.setattr(branch, 'lock', lambda path, timeout=1: 1)", ""),
+        # one may come from a package that nobody can look into
+        ("monkeypatch.setattr(branch, 'scan', lambda: 1)", ""),
+        ("monkeypatch.setattr(store, 'fetch', lambda conn, limit=1: 1)", ""),
+        ("other.setattr(store, 'fetch', lambda conn: 1)", ""),
+        ("setattr(store, 'fetch', lambda conn: 1)", ""),
+    ],
+)
+def test_the_real_function_is_found_from_the_tests_folder(tmp_path, patch, missing):
+    root = _project(tmp_path, f"from pkg import branch, service, store\n\n\ndef test_a(monkeypatch):\n    {patch}\n")
+    found = find_stub_signature_parity(root, use_git=False)
+    assert [f.message.rpartition("cannot accept ")[2] for f in found] == ([missing] if missing else [])
+
+
+def test_a_finding_names_the_file_of_the_test_and_the_function_by_its_module(tmp_path):
+    root = _project(tmp_path, "from pkg import service\n\n\ndef test_a(monkeypatch):\n    monkeypatch.setattr(service, 'fetch', lambda conn: 1)\n")
+    (found,) = find_stub_signature_parity(root, use_git=False)
+    assert (found.path, found.line) == ("test_x.py", 5)
+    assert found.message == "test_a: stub lambda(conn) replaces pkg.store.fetch(conn, *, limit=...) but cannot accept limit"
+
+
+@pytest.mark.parametrize(
+    ("stub", "caller", "missing"),
+    [
+        # every caller passes the parameter by keyword, and ``**kwargs`` takes it
+        ("lambda conn, **kw: 1", "from pkg.store import drop\ndrop(1, key=2)\ndrop(conn=1, key=2)\n", ""),
+        ("lambda **kw: 1", "from pkg.store import drop\ndrop(conn=1, key=2)\n", ""),
+        # one passes it by its place, one hands the function on, nobody calls it
+        ("lambda conn, **kw: 1", "from pkg.store import drop\ndrop(1, 2)\ndrop(1, key=2)\n", "key"),
+        ("lambda **kw: 1", "from pkg.store import drop\ndrop(1, key=2)\n", "conn"),
+        ("lambda conn, **kw: 1", "from pkg.store import drop\ndrop(1, key=2)\nrun(drop)\n", "key"),
+        ("lambda conn, **kw: 1", "", "key"),
+        # without ``**kwargs`` the callers do not matter
+        ("lambda conn: 1", "from pkg.store import drop\ndrop(1, key=2)\n", "key"),
+    ],
+)
+def test_a_required_parameter_that_kwargs_takes_is_judged_by_the_callers(tmp_path, stub, caller, missing):
+    test = f"from pkg import store\n\n\ndef test_a(monkeypatch):\n    monkeypatch.setattr(store, 'drop', {stub})\n"
+    found = find_stub_signature_parity(_project(tmp_path, test, src__pkg__caller=caller), use_git=False)
+    assert [f.message.rpartition("cannot accept ")[2] for f in found] == ([missing] if missing else [])
+
+
+def test_the_stub_is_the_one_that_the_name_means_there(tmp_path):
+    test = (
+        "from pkg import store\n\n\n"
+        "def test_a(monkeypatch):\n    def fake(conn, *, limit=1): ...\n    monkeypatch.setattr(store, 'fetch', fake)\n\n\n"
+        "def test_b(monkeypatch):\n    def fake(conn): ...\n    monkeypatch.setattr(store, 'fetch', fake)\n\n\n"
+        "def test_c(monkeypatch, fake):\n    monkeypatch.setattr(store, 'fetch', fake)\n"
+    )
+    found = find_stub_signature_parity(_project(tmp_path, test), use_git=False)
+    assert [f.message.partition(":")[0] for f in found] == ["test_b"]
+
+
+def test_a_module_that_a_patch_leads_to_has_to_parse(tmp_path):
+    test = "from pkg import bad\n\n\ndef test_a(monkeypatch):\n    monkeypatch.setattr(bad, 'fetch', lambda conn: 1)\n"
+    root = _project(tmp_path, test, src__pkg__bad="def fetch(:\n", src__pkg__worse="def nobody_leads_here(:\n")
+    with pytest.raises(UnparsedFilesError, match=r"src/pkg/bad\.py"):
+        find_stub_signature_parity(root, use_git=False)
+    assert find_stub_signature_parity(root, use_git=False, allow_unparsed=True) == []
+
+
+def test_a_folder_that_imports_start_from_can_be_named(tmp_path):
+    test = "import shared.store\n\n\ndef test_a(monkeypatch):\n    monkeypatch.setattr('shared.store.fetch', lambda conn: 1)\n"
+    root = _project(tmp_path, test, vendor__lib__shared__store=_STORE)
+    assert find_stub_signature_parity(root, use_git=False) == []
+    assert len(find_stub_signature_parity(root, use_git=False, package_roots=[tmp_path / "vendor" / "lib"])) == 1
+
+
+_TWO_STUBS = (
+    "import subprocess\n\nfrom pkg import store\n\n\ndef test_a(monkeypatch):\n"
+    "    monkeypatch.setattr(store, 'fetch', lambda conn, limit=1: 1)\n"
+    "    monkeypatch.setattr('pkg.store.put', lambda conn, row, **kw: 1)\n"
+    "    monkeypatch.setattr(store, 'LIMIT', lambda: 1)\n"
+    "    monkeypatch.setattr(subprocess, 'run', lambda *a, **k: 1)\n"
+)
+
+
+def test_the_floor_of_stubs_that_lead_to_a_function_of_the_project(tmp_path):
+    root = _project(tmp_path, _TWO_STUBS)
+    assert_stub_signature_parity(root, use_git=False, min_judged=2)
+    with pytest.raises(EmptyScanError, match=r"only 2 stub\(s\) under .* expected at least 3: check package_roots"):
+        assert_stub_signature_parity(root, use_git=False, min_judged=3)
+
+
+def test_the_pass_says_how_many_stubs_were_held_against_a_function(tmp_path):
+    root = _project(tmp_path, _TWO_STUBS)
+    with collect_notes() as notes:
+        assert_stub_signature_parity(root, use_git=False)
+    assert notes == ["2 stub(s) held against the real function, 1 more replace something of the project that is no plain def"]
+
+
 def test_a_file_with_neither_setattr_nor_patch_is_not_walked(tmp_path, monkeypatch):
     """A patch site is `<patcher>.setattr(...)` or a `patch` call; a file spelling neither is skipped before its calls are visited."""
     (tmp_path / "real.py").write_text("def fetch(url, timeout):\n    return url\n", encoding="utf-8")
@@ -248,7 +409,7 @@ def test_a_file_with_neither_setattr_nor_patch_is_not_walked(tmp_path, monkeypat
     )
     seen: list[str] = []
     real_findings = gate._findings_in
-    monkeypatch.setattr(gate, "_findings_in", lambda tree, rel, *a: seen.append(rel) or real_findings(tree, rel, *a))
+    monkeypatch.setattr(gate, "_findings_in", lambda tree, rel, *a, **k: seen.append(rel) or real_findings(tree, rel, *a, **k))
     found = find_stub_signature_parity(tmp_path, use_git=False)
     assert [f.path for f in found] == ["test_patch.py"]
     assert sorted(seen) == ["test_patch.py"]

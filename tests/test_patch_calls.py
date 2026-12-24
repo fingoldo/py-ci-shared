@@ -1,15 +1,17 @@
-"""``_patch_calls`` says which name a call replaces and whether it needs the name to be there. The calls themselves are the judge: each sample also runs."""
+"""``_patch_calls`` says which name a call replaces, whether it needs the name to be there, and which function of the file it puts there. The calls themselves
+are the judge: each sample also runs."""
 
 from __future__ import annotations
 
 import ast
+import inspect
 import sys
 import types
 from unittest import mock
 
 import pytest
 
-from py_ci_shared._patch_calls import Replaced, injects_a_mock, replaced_names
+from py_ci_shared._patch_calls import Replaced, injects_a_mock, replaced_names, stand_ins
 
 _IMPORTS = """
 from unittest import mock
@@ -96,6 +98,7 @@ def test_a_call_creates_the_name_when_it_does_not_need_it(patched, line: str, na
         ("monkeypatch.setattr('a.b.new', fake)", "a.b", "fake"),
         ("monkeypatch.setattr(mod, 'new', fake)", "mod", "fake"),
         ("monkeypatch.delattr(mod, 'new')", "mod", None),
+        ("monkeypatch.delattr(mod, 'new', False)", "mod", None),
         ("mocker.patch('a.b.new')", "a.b", None),
         ("mocker.patch.object(mod, 'new', fake)", "mod", "fake"),
         ("self.monkeypatch.setattr(mod, 'new', fake)", "mod", "fake"),
@@ -163,3 +166,69 @@ def test_other_decorators_hand_in_nothing(decorator: str):
     function = tree.body[-1]
     assert isinstance(function, ast.FunctionDef)
     assert injects_a_mock(function.decorator_list[0], tree) is (decorator == "app.patch('/items')")
+
+
+# ---- which function of the file is put there -----------------------------------------------------------------------
+
+
+def _functions_put_there(source: str) -> "list[str]":
+    """The parameters of each function that the calls of *source* put in the place of a name."""
+    tree = ast.parse(_IMPORTS + source)
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+    return [f"({ast.unparse(function.args)})" for call in calls for _, function in stand_ins(call, tree)]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def fake(a): ...\ndef test(monkeypatch):\n    monkeypatch.setattr(mod, 'there', fake)\n    return mod.there\n",
+        "def test(monkeypatch):\n    monkeypatch.setattr(mod, 'there', fake)\n    return mod.there\ndef fake(a): ...\n",
+        "def test(monkeypatch):\n    monkeypatch.setattr(mod, 'there', lambda a, b=1: a)\n    return mod.there\n",
+        "fake = lambda a, *b: a\ndef test(monkeypatch):\n    monkeypatch.setattr('patched.there', fake)\n    return mod.there\n",
+        # a function of the test hides that of the module, and of two the one above the call is meant
+        "def fake(a): ...\ndef test(monkeypatch):\n    def fake(a, b): ...\n    monkeypatch.setattr(mod, 'there', fake)\n    return mod.there\n",
+        "def test(monkeypatch):\n    def fake(a): ...\n    monkeypatch.setattr(mod, 'there', fake)\n    def fake(a, b): ...\n    return mod.there\n",
+        "def fake(a): ...\ndef fake(a, b): ...\ndef test(monkeypatch):\n    monkeypatch.setattr(mod, 'there', fake)\n    return mod.there\n",
+        "fake = 1\ndef fake(a): ...\ndef test(monkeypatch):\n    monkeypatch.setattr(mod, 'there', fake)\n    return mod.there\n",
+        # that of another test is none of this one's
+        "def other():\n    def fake(a, b): ...\ndef fake(a): ...\ndef test(monkeypatch):\n    monkeypatch.setattr(mod, 'there', fake)\n    return mod.there\n",
+        "def test(monkeypatch):\n    def fake(a): ...\n    def put():\n        monkeypatch.setattr(mod, 'there', fake)\n    put()\n    return mod.there\n",
+        # a name of a class body is no name of its methods
+        "def fake(a): ...\nclass T:\n    def fake(self, a, b): ...\n    def run(self, monkeypatch):\n        monkeypatch.setattr(mod, 'there', fake)\n"
+        "def test(monkeypatch):\n    T().run(monkeypatch)\n    return mod.there\n",
+        # a decorator runs outside the function
+        "def fake(a): ...\n@patch.object(mod, 'there', fake)\ndef run():\n    def fake(a, b): ...\n    return mod.there\n"
+        "def test(monkeypatch):\n    return run()\n",
+        "def fake(a): ...\ndef test(monkeypatch):\n    with patch('patched.there', new=fake):\n        return mod.there\n",
+        "def fake(a): ...\ndef test(monkeypatch):\n    with patch.multiple(mod, there=fake):\n        return mod.there\n",
+        # behind a mock
+        "def fake(a): ...\ndef test(monkeypatch):\n    with patch('patched.there', side_effect=fake):\n        return mod.there.side_effect\n",
+        "def test(monkeypatch):\n    with mock.patch.object(mod, 'there', side_effect=lambda a: a):\n        return mod.there.side_effect\n",
+    ],
+)
+def test_the_function_that_is_put_there_is_the_one_that_python_finds(patched, source: str):
+    names: "dict[str, object]" = {}
+    exec(compile(_IMPORTS + source, "sample.py", "exec"), names)
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        put_there = names["test"](monkeypatch)  # type: ignore[operator]
+    assert _functions_put_there(source) == [str(inspect.signature(put_there))]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def fake(a): ...\ndef test(monkeypatch, fake):\n    monkeypatch.setattr(mod, 'there', fake)\n",  # a fixture
+        "def fake(a): ...\ndef test(monkeypatch):\n    fake = make()\n    monkeypatch.setattr(mod, 'there', fake)\n",
+        "def fake(a): ...\ndef test(monkeypatch):\n    from elsewhere import fake\n    monkeypatch.setattr(mod, 'there', fake)\n",
+        "def fake(a): ...\ndef test(monkeypatch):\n    for fake in FAKES:\n        monkeypatch.setattr(mod, 'there', fake)\n",
+        "def fake(a): ...\ndef test(monkeypatch):\n    with make() as fake:\n        monkeypatch.setattr(mod, 'there', fake)\n",
+        "def fake(a): ...\ndef test(monkeypatch):\n    fake, other = make()\n    monkeypatch.setattr(mod, 'there', fake)\n",
+        "class fake: ...\ndef test(monkeypatch):\n    monkeypatch.setattr(mod, 'there', fake)\n",
+        "def test(monkeypatch):\n    monkeypatch.setattr(mod, 'there', unknown)\n",
+        "def test(monkeypatch):\n    monkeypatch.setattr(mod, 'there', 5)\n",
+        "def test(monkeypatch):\n    monkeypatch.delattr(mod, 'there', False)\n",
+        "def fake(a): ...\ndef test():\n    run(fake, side_effect=fake)\n",
+    ],
+)
+def test_what_is_put_there_is_no_function_that_the_file_tells(source: str):
+    assert _functions_put_there(source) == []

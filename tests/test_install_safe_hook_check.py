@@ -31,7 +31,7 @@ def _hooks(tmp_path, monkeypatch, text=_TEMPLATE):
     hooks = tmp_path / "hooks"
     hooks.mkdir()
     (hooks / "pre-commit").write_text(text, encoding="utf-8")
-    monkeypatch.setattr(mod, "_hooks_dir", lambda: hooks)
+    monkeypatch.setattr(mod, "_hooks_dir", lambda repo=None: hooks)
     monkeypatch.chdir(tmp_path)  # not a repository, so no .pre-commit-config.yaml says which hooks are in use
     return hooks / "pre-commit"
 

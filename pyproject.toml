@@ -482,6 +482,7 @@ root = "tests"
 
 [tool.py_ci_shared.gates.stub_signature_parity]
 root = "tests"
+min_judged = 100  # the stubs that lead to a function of src; far fewer mean that the gate no longer finds src from the tests
 
 [tool.py_ci_shared.gates.unread_function_params]
 root = "tests"

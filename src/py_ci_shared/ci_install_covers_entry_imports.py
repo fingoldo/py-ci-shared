@@ -65,8 +65,9 @@ from ._ci_install_parts import Repo
 from ._ci_jobs import Job, Started, read_jobs, rows_text
 from ._ci_markers import Version, ever_stdlib
 from ._core import Baseline, EmptyScanError, Finding, UnparsedFilesError
+from ._core.folders import Folders
 from ._core.outcome import add_note
-from ._import_graph import Declared, Folders, Loader, ModuleIndex, Needed, Sources, chain, read_declared
+from ._import_graph import Declared, Loader, ModuleIndex, Needed, Sources, chain, read_declared
 from ._import_guards import Env, ModuleImport
 from ._import_names import BUILTIN_ALIASES, MORE_ALIASES, distributions, imports_of, installed_top_levels
 from ._pytest_config import PytestReader

@@ -68,8 +68,9 @@ from ._ci_jobs import KNOWN_ACTIONS as KNOWN_ACTIONS  # the remote actions whose
 from ._ci_jobs import Job, read_jobs, rows_text
 from ._ci_markers import Version, ever_stdlib
 from ._core import Baseline, Finding, refresh_requested
+from ._core.folders import Folders
 from ._core.outcome import refreshed_skip
-from ._import_graph import Folders, Loader, ModuleIndex, Needed, Sources
+from ._import_graph import Loader, ModuleIndex, Needed, Sources
 from ._import_guards import Env, ModuleImport, ModuleReader
 from ._import_names import BUILTIN_ALIASES, MORE_ALIASES, distributions, table_hit
 from ._pytest_config import PytestReader

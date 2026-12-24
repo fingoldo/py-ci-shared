@@ -295,7 +295,7 @@ list[Finding]):
   omits it in another, the strongest signal available without
   understanding what the operation actually does.
 - ``scan_stale_test_spy_arity``: a test's hand-written spy/recorder
-  function, passed as ``patch(..., side_effect=<local def>)`` in place of
+  function, put by a patch (as the new value or as ``side_effect=``) in place of
   a real production function, whose own positional-arg arity has fallen
   behind that production function's real call sites -- the production
   function grew a new parameter (safe for real callers, since it has a

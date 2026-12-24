@@ -74,12 +74,7 @@ def test_only_selects_one_consumer_for_a_shard(tmp_path, monkeypatch):
         encoding="utf-8",
     )
     seen = []
-
-    def fake_checkout(consumers, dest, *, token=None):
-        seen.extend(c.name for c in consumers)
-        raise SystemExit(0)
-
-    monkeypatch.setattr(_consumers, "checkout", lambda consumers, dest, token=None: _FakeResult(consumers, seen))
+    monkeypatch.setattr(_consumers, "checkout", lambda consumers, dest, *, token, clone=None: _FakeResult(consumers, seen))
     rc = _consumers.main(["checkout", str(cfg), "--dest", str(tmp_path / "d"), "--repos-file", str(tmp_path / "r.toml"), "--only", "c"])
     assert rc in (0, 1)
     assert seen == ["c"]
