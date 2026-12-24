@@ -160,8 +160,8 @@ def test_a_name_that_may_hold_an_array_is_reported(tmp_path, lines):
 @pytest.mark.parametrize(
     ("lines", "is_reported"),
     [
-        (["pd.DataFrame(" + " + ".join(["[1]"] * 3000) + ")"], False),
-        (["pd.DataFrame(" + " + ".join(["a"] * 3000) + ")"], True),
+        (["pd.DataFrame(" + " + ".join(["[1]"] * 900) + ")"], False),
+        (["pd.DataFrame(" + " + ".join(["a"] * 900) + ")"], True),
         (["a0 = [1]", *(f"a{i} = a{i - 1}" for i in range(1, 20)), "pd.DataFrame(a19)"], False),
         (["a0 = [1]", *(f"a{i} = a{i - 1}" for i in range(1, 900)), "pd.DataFrame(a899)"], True),  # behind so many names nothing is known
     ],

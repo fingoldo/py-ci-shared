@@ -15,10 +15,10 @@ by importing the module: no import side effects, no GPU needed, and the same cor
 * A kernel that is written out anywhere else is keyed by the enclosing function name (``<module>`` at module level), with ``#2``, ``#3`` for further ones in the
   same function: the argument of a ``RawKernel`` / ``RawModule`` call that is not itself the value of an assignment (``return cp.RawKernel(<triple-quoted text>,
   "k")``, audit 53-T6), the text that a function returns, a default value. In ``"__global__ void " + name + "(...) {...}"`` each operand that is no literal
-  becomes ``{__FSTRING__}``.
+  becomes ``{__FSTRING__}``; one in front of the kernel or behind it is left out. A message or a pattern that names ``__global__`` is no kernel.
 * A concatenation whose operands are string literals and module-level string constants (``SRC = HEAD + BODY``) is one source: the operands are joined, so the
   kernel is not truncated to the literal that holds ``__global__``. A concatenation with an operand this reader cannot resolve (an attribute of another module,
-  a call) keeps the literals it has.
+  a call) keeps the literals it has. The items of ``"\\n".join([...])`` are joined as well.
 
 Not found: a kernel assembled from non-literal parts only, a source in a file under an *exclude* path part (benchmarks, prototypes), and the body of an
 ``ElementwiseKernel`` or a ``ReductionKernel``: cupy writes the kernel around it, so it cannot be compiled alone.
@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import nodes_of, parent_of, parse_file, scan_python
+from ._core.node_index import binop_operands
 from ._core.shared_helpers import ASSIGNMENTS, assigned, final_name, target_parts
 from ._core.source import spelled_out
 from ._core.unparse import unparse_stable
@@ -48,8 +49,8 @@ __all__ = ["find_cuda_kernel_sources", "module_str_constant"]
 
 _MARK = "__global__"
 _HOLE = "{__FSTRING__}"  # stands for a part of a text that is not known here
-#: A kernel with its body: a header alone, a pattern (``__global__\\s+void``) and a message are none.
-_DEFINITION = re.compile(r"__global__(?:[^;{\\]|\{\w+\})*\{(?!\w+\})")
+_PLACEHOLDER = re.compile(r"\{\w+\}")
+_PARAMETERS = re.compile(r"\w\s*\(")
 
 
 def _target_name(target: ast.expr) -> str:
@@ -79,13 +80,11 @@ def _literal_nodes(value: ast.AST) -> "list[tuple[ast.expr, str]]":
 
 
 def _text(node: ast.AST) -> str:
-    """The text of a literal, of an f-string and of a sum of texts, ``{__FSTRING__}`` for each part that is none of these."""
+    """The text of a literal and of an f-string, ``{__FSTRING__}`` for each part that is none of these."""
     if isinstance(node, ast.Constant):
         return str(node.value) if isinstance(node.value, str) else _HOLE
     if isinstance(node, ast.JoinedStr):
         return "".join(map(_text, node.values))
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        return _text(node.left) + _text(node.right)
     return _HOLE
 
 
@@ -141,7 +140,10 @@ def _assignment_sources(tree: ast.Module, shown: str, taken: "set[int]") -> "dic
             literals = [(lit, text) for lit, text in _literal_nodes(value) if id(lit) not in taken]
             taken.update(id(lit) for lit, _text in literals)
             joined = _concatenation(value, consts)
-            texts = [joined] if joined is not None and _MARK in joined else [text for _lit, text in literals]
+            if _joined_items(value) is not None:
+                texts = _texts(value, consts)
+            else:
+                texts = [joined] if joined is not None and _MARK in joined else [text for _lit, text in literals]
             for i, text in enumerate(texts):
                 found.setdefault(f"{shown}::{_target_name(target)}" + (f"#{i + 1}" if i else ""), text)
     return found
@@ -153,29 +155,88 @@ def _other_sources(tree: ast.Module, shown: str, taken: "set[int]", found: "dict
     for fn in sorted(nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef), key=lambda f: (f.lineno, f.col_offset)):
         for sub in nodes_of(fn, ast.Constant, ast.JoinedStr):
             owner[id(sub)] = fn.name  # the innermost function wins: it starts later than the one around it
-    for lit, text in _literal_nodes(tree):
+    consts = _module_strings(tree)
+    for lit, _ in _literal_nodes(tree):
         whole = _whole_sum(lit, tree)
         if id(lit) in taken or isinstance(parent_of(tree, whole), ast.Expr):  # a docstring, or a kernel that is switched off
             continue
         taken.update(id(part) for part, _text in _literal_nodes(whole))
-        if whole is not lit:
-            text = _text(whole)
-        if not _DEFINITION.search(text):
-            continue
         stem = f"{shown}::{owner.get(id(lit), '<module>')}"
-        key, n = stem, 1
-        while key in found:
-            n += 1
-            key = f"{stem}#{n}"
-        found[key] = text
+        for text in filter(_is_kernel, _texts(whole, consts)):
+            key, n = stem, 1
+            while key in found:
+                n += 1
+                key = f"{stem}#{n}"
+            found[key] = text
 
 
 def _whole_sum(node: ast.AST, tree: ast.Module) -> ast.AST:
-    """The outermost ``a + b + c`` that *node* is an operand of, *node* itself when there is none."""
-    above = parent_of(tree, node)
-    while isinstance(above, ast.BinOp) and isinstance(above.op, ast.Add):
-        node, above = above, parent_of(tree, above)
-    return node
+    """The outermost sum or ``"\\n".join([...])`` that *node* is a part of, *node* itself when there is none."""
+    while True:
+        above = parent_of(tree, node)
+        if isinstance(above, (ast.List, ast.Tuple)):  # the items of a join; any other list holds texts of their own
+            above = parent_of(tree, above)
+            if above is None or _joined_items(above) is None:
+                return node
+        elif not (isinstance(above, ast.BinOp) and isinstance(above.op, ast.Add)):
+            return node
+        node = above
+
+
+def _joined_items(node: ast.AST) -> "Optional[tuple[str, list[ast.expr]]]":
+    """The separator and the items of ``"\\n".join([a, b])``."""
+    if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "join" and len(node.args) == 1):
+        return None
+    separator, items = node.func.value, node.args[0]
+    if isinstance(separator, ast.Constant) and isinstance(separator.value, str) and isinstance(items, (ast.List, ast.Tuple)):
+        return separator.value, items.elts
+    return None
+
+
+def _parts(node: ast.AST, consts: "dict[str, str]") -> "list[Optional[str]]":
+    """The texts that a sum or a join is made of, in order, ``None`` for a part that is not known here."""
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return [part for operand in binop_operands(node, (ast.Add,)) for part in _parts(operand, consts)]
+    joined = _joined_items(node)
+    if joined is not None:
+        separator, items = joined
+        return [part for i, item in enumerate(items) for part in ([separator] if i else []) + _parts(item, consts)]
+    if isinstance(node, ast.JoinedStr) or (isinstance(node, ast.Constant) and isinstance(node.value, str)):
+        return [_text(node)]
+    return [consts.get(node.id) if isinstance(node, ast.Name) else None]
+
+
+def _texts(node: ast.AST, consts: "dict[str, str]") -> "list[str]":
+    """The kernels that *node* is written out as. A part that is not known is ``{__FSTRING__}`` inside of a kernel; in front of one it cuts off
+    what stands before it, and behind one it ends the text, as nothing is known of either side."""
+    out: "list[str]" = []
+    before, kernel = "", ""
+    for part in _parts(node, consts):
+        if not kernel:
+            before = "" if part is None else before + part
+            kernel = before if _MARK in before else ""
+        elif part is None and _is_whole(kernel):
+            out.append(kernel)
+            before, kernel = "", ""
+        else:
+            kernel += _HOLE if part is None else part
+    return [*out, kernel] if kernel else out
+
+
+def _is_kernel(text: str) -> bool:
+    """Whether *text* holds a kernel with its parameters and its body, or the start of one up to a ``}``. A header alone, a pattern (``__global__\\s+void``)
+    and a message are none."""
+    for behind in _PLACEHOLDER.sub("X", text).split(_MARK)[1:]:
+        head, brace, body = behind.partition("{")
+        parameters = _PARAMETERS.search(head)
+        if brace and "}" in body and parameters and ")" in head[parameters.end() :] and not {";", "\\"} & set(head):
+            return True
+    return False
+
+
+def _is_whole(text: str) -> bool:
+    code = _PLACEHOLDER.sub("", text)
+    return _is_kernel(text) and code.count("{") == code.count("}")
 
 
 def _tree_sources(tree: ast.Module, shown: str) -> "dict[str, str]":

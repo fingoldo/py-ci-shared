@@ -209,3 +209,54 @@ def test_text_about_a_kernel_is_no_kernel(tmp_path, row):
 def test_a_concatenation_with_an_unresolvable_name_keeps_the_literals_it_has(tmp_path):
     body = "SRC = '__global__ void parts(float* x) {' + other_module.TAIL\n"
     assert _find(_corpus(tmp_path, {"m.py": body})) == {"m.py::SRC": "__global__ void parts(float* x) {"}
+
+
+HEAD_ROW = 'H = "#define N 3\\n"'
+
+
+@pytest.mark.parametrize(
+    ("expression", "sources"),
+    [
+        (f'H + "{KERNEL}"', ["#define N 3\n" + KERNEL]),
+        (f'helpers() + "{KERNEL}"', [KERNEL]),
+        (f'H + helpers() + "#define M 4\\n" + "{KERNEL}"', ["#define M 4\n" + KERNEL]),
+        (f'"{KERNEL}" + helpers()', [KERNEL]),
+        (f'"{KERNEL}" + helpers() + "{OTHER}"', [KERNEL, OTHER]),
+        (f'"{KERNEL}" + "{OTHER}"', [KERNEL + OTHER]),
+        ('"\\n".join([H, "__global__ void k(int n) {", "  int a = n;", "}"])', ["#define N 3\n\n__global__ void k(int n) {\n  int a = n;\n}"]),
+        ('"\\n".join(["__global__ void k(int n) {", body, "}"])', ["__global__ void k(int n) {\n{__FSTRING__}\n}"]),
+        (f'["{KERNEL}"] + ["{OTHER}"]', [KERNEL, OTHER]),
+        (
+            'f"__global__ __launch_bounds__(128) void {name}(int* x) {{ {body} }}"',
+            ["__global__ __launch_bounds__(128) void {__FSTRING__}(int* x) { {__FSTRING__} }"],
+        ),
+    ],
+)
+def test_the_parts_of_a_kernel_are_joined_as_far_as_they_are_known(tmp_path, expression, sources):
+    found = _find(_corpus(tmp_path, {"m.py": _lines(HEAD_ROW, "def f(cp, name, body, helpers):", f"    return cp.RawKernel({expression})")}))
+    assert list(found.values()) == sources
+
+
+def test_an_assigned_join_is_one_source(tmp_path):
+    row = 'SRC = "\\n".join(["__global__ void k(int n) {", "  int a = n;", "}"])'
+    assert _find(_corpus(tmp_path, {"m.py": _lines(row)})) == {"m.py::SRC": "__global__ void k(int n) {\n  int a = n;\n}"}
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        'f"no `__global__ void {name}` in the source: expected `__global__ void {name}(...) {{`"',
+        're.search(r"__global__[^{]*{", body)',
+        '"__global__ void k(int n) {"',
+        '"write __global__ in front {like so}"',
+        '"__global__ " + "a ( " * 9',
+    ],
+)
+def test_a_message_or_a_pattern_is_no_kernel(tmp_path, expression):
+    assert _find(_corpus(tmp_path, {"m.py": _lines("def f(name, body):", f"    return {expression}")})) == {}
+
+
+def test_a_long_text_without_a_kernel_is_read_in_a_moment(tmp_path):
+    """No nested repetition: a pattern that tries every way to split this text does not come to an end."""
+    text = "__global__ " + "a () " * 20_000
+    assert _find(_corpus(tmp_path, {"m.py": _lines("def f():", f'    return "{text}"')})) == {}
