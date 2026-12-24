@@ -236,52 +236,52 @@ Finding ids of rounds 2026-11-10 (`NN-Rk`), 2026-11-11 (`NN-Sk`) and 2026-11-16 
 | 57-U22 | P2 | A hook run that is killed leaves every unstaged edit out of the worktree, and not even the next run reports it | RESOLVED in 11f4d29. A killed run is reported by every later run. |
 | 57-U23 | P3 | The restore command printed by the banner stages everything it restores, so the next commit takes other sessions' unfinished edits | RESOLVED in 22797d1. `--restore <patch>` replaces the git commands of the banner and does not stage. |
 | 57-U24 | P3 | The stash round trip changes the line endings of dirty files when autocrlf is `input`, so the report's 'every worktree file identical' result holds on | RESOLVED in 11f4d29. The stashed bytes are kept and written back. |
-| 58-U1 | P1 | New rule for `entry_points_resolvable`: a command that checks its `argv` parameter but is started without one | OPEN. |
-| 58-U2 | P1 | New gate `signal_zero_probe`: `os.kill(pid, 0)` used as a liveness test | OPEN. |
-| 58-U3 | P1 | `release_guard.py prepare` should refuse a tree that the repo's own fast hooks reject, and a clone without hooks | OPEN. |
+| 58-U1 | P1 | New rule for `entry_points_resolvable`: a command that checks its `argv` parameter but is started without one | RESOLVED in aa69410. The proposed check or fix is in place. |
+| 58-U2 | P1 | New gate `signal_zero_probe`: `os.kill(pid, 0)` used as a liveness test | RESOLVED in aa69410. The proposed check or fix is in place. |
+| 58-U3 | P1 | `release_guard.py prepare` should refuse a tree that the repo's own fast hooks reject, and a clone without hooks | RESOLVED in 1697196. The proposed check or fix is in place. |
 | 58-U4 | P2 | New test: a cached gate reads nothing that the cache key does not hold | OPEN. |
-| 58-U5 | P2 | New tests for `safe_precommit`: no line of the worktree disappears, and a real commit does what the tool says | OPEN. |
-| 58-U6 | P2 | Widen the canary harness: the same code in another everyday spelling gets the same verdict | OPEN. |
-| 58-U7 | P2 | New defect: eight gates do not see an assignment with a type annotation, and a ninth reports correct code because of it | OPEN. |
-| 58-U8 | P2 | New test over all gates with an opt-out marker: one grammar, tested once | OPEN. |
-| 58-U9 | P2 | Widen `tests/test_bump_pin.py`: every pin that the reader finds, the writer moves, and back again | OPEN. |
-| 58-U10 | P2 | Widen `tests/test_wrap_prepush_hooks.py`: the YAML parser is the oracle for the line editor | OPEN. |
-| 58-U11 | P2 | New test: every tool gives the same answer to "which releases are published?" | OPEN. |
+| 58-U5 | P2 | New tests for `safe_precommit`: no line of the worktree disappears, and a real commit does what the tool says | RESOLVED in 22797d1. The proposed check or fix is in place. |
+| 58-U6 | P2 | Widen the canary harness: the same code in another everyday spelling gets the same verdict | RESOLVED in e7011d2. The proposed check or fix is in place. |
+| 58-U7 | P2 | New defect: eight gates do not see an assignment with a type annotation, and a ninth reports correct code because of it | RESOLVED in fb6f17f. The proposed check or fix is in place. |
+| 58-U8 | P2 | New test over all gates with an opt-out marker: one grammar, tested once | RESOLVED in b88fbc5. The proposed check or fix is in place. |
+| 58-U9 | P2 | Widen `tests/test_bump_pin.py`: every pin that the reader finds, the writer moves, and back again | RESOLVED in 7c3f611. The proposed check or fix is in place. |
+| 58-U10 | P2 | Widen `tests/test_wrap_prepush_hooks.py`: the YAML parser is the oracle for the line editor | RESOLVED in 7a19cab. The proposed check or fix is in place. |
+| 58-U11 | P2 | New test: every tool gives the same answer to "which releases are published?" | RESOLVED in c357b67. The proposed check or fix is in place. |
 | 58-U12 | P2 | Widen `tracker_summary_parity` and `round_filing_problems`: the reports, the tracker and the folders tell one story | OPEN. |
 | 58-U13 | P2 | Widen the canary harness: a file that the gate cannot read never turns its violation into a pass | OPEN. |
 | 58-U14 | P2 | Widen the canary harness: the same shell command in another everyday spelling gets the same verdict | OPEN. |
-| 58-U15 | P2 | Widen `tests/test_route_literal_after_catchall.py`: the real FastAPI router is the oracle | OPEN. |
-| 58-U16 | P2 | Widen the canary harness: the same kernel in another everyday C spelling gets the same verdict | OPEN. |
-| 58-U17 | P2 | New defect: `cuda_coalesced_reads` does not see a row index that is built from a copy of `threadIdx.x` | OPEN. |
-| 58-U18 | P2 | New test: the ordinary life of a baseline ends green, and its readers agree | OPEN. |
-| 58-U19 | P2 | Widen `tests/test_tool_pin_docs.py`: a version that the update bot moves is written in one place, and a pinned tool never runs unpinned | OPEN. |
-| 58-U20 | P2 | New helper and test: a tool or an audit step that reads sibling clones says how old they are | OPEN. |
-| 58-U21 | P2 | New test for `host_gate_lock`: nothing that was started under the lock outlives it | OPEN. |
-| 58-U22 | P2 | Widen `tests/test_sync_and_push.py`: what a hook prints does not change what the tool does | OPEN. |
+| 58-U15 | P2 | Widen `tests/test_route_literal_after_catchall.py`: the real FastAPI router is the oracle | RESOLVED in 8e5fab1. The proposed check or fix is in place. |
+| 58-U16 | P2 | Widen the canary harness: the same kernel in another everyday C spelling gets the same verdict | RESOLVED in e7011d2. The proposed check or fix is in place. |
+| 58-U17 | P2 | New defect: `cuda_coalesced_reads` does not see a row index that is built from a copy of `threadIdx.x` | RESOLVED in fa03e7c. The proposed check or fix is in place. |
+| 58-U18 | P2 | New test: the ordinary life of a baseline ends green, and its readers agree | RESOLVED in 7ce9aa4. The proposed check or fix is in place. |
+| 58-U19 | P2 | Widen `tests/test_tool_pin_docs.py`: a version that the update bot moves is written in one place, and a pinned tool never runs unpinned | RESOLVED in 7253dc9. The proposed check or fix is in place. |
+| 58-U20 | P2 | New helper and test: a tool or an audit step that reads sibling clones says how old they are | RESOLVED in c357b67. The proposed check or fix is in place. |
+| 58-U21 | P2 | New test for `host_gate_lock`: nothing that was started under the lock outlives it | RESOLVED in 649e9d9. The proposed check or fix is in place. |
+| 58-U22 | P2 | Widen `tests/test_sync_and_push.py`: what a hook prints does not change what the tool does | RESOLVED in 6d2c6d7. The proposed check or fix is in place. |
 | 58-U23 | P3 | New tests: where a gate describes another program, that program is the judge | OPEN. |
-| 58-U24 | P3 | New defect: `missing_network_timeout` says that a bare httpx call can hang forever, but httpx stops after 5 seconds | OPEN. |
-| 58-U25 | P3 | Widen the canary harness: text that Python reads as the same code gets the same verdict | OPEN. |
-| 58-U26 | P3 | The same-meaning test for the `code_audit` scanners, with their own tests as the samples | OPEN. |
-| 58-U27 | P3 | New defect: `code_audit` scanners miss a violation when the function was imported by name | OPEN. |
-| 58-U28 | P3 | Widen `test_audit_exempt_marker_scanners.py`: one contract for `# audit-exempt`, for every scanner | OPEN. |
-| 58-U29 | P3 | New defect: a busy retry loop cannot be exempted, because the marker turns it into another finding | OPEN. |
+| 58-U24 | P3 | New defect: `missing_network_timeout` says that a bare httpx call can hang forever, but httpx stops after 5 seconds | RESOLVED in 69e39ed. The proposed check or fix is in place. |
+| 58-U25 | P3 | Widen the canary harness: text that Python reads as the same code gets the same verdict | RESOLVED in e7011d2. The proposed check or fix is in place. |
+| 58-U26 | P3 | The same-meaning test for the `code_audit` scanners, with their own tests as the samples | RESOLVED in e7011d2. The proposed check or fix is in place. |
+| 58-U27 | P3 | New defect: `code_audit` scanners miss a violation when the function was imported by name | RESOLVED in e356296. The proposed check or fix is in place. |
+| 58-U28 | P3 | Widen `test_audit_exempt_marker_scanners.py`: one contract for `# audit-exempt`, for every scanner | RESOLVED in 515b963. The proposed check or fix is in place. |
+| 58-U29 | P3 | New defect: a busy retry loop cannot be exempted, because the marker turns it into another finding | RESOLVED in 515b963. The proposed check or fix is in place. |
 | 58-U30 | P3 | New tests for `host_gate_lock`: one fault at every file operation, and every order of two gates | OPEN. |
-| 58-U31 | P3 | New defect: two gates can hold the host lock at the same time | OPEN. |
-| 58-U32 | P3 | New defect: `HostGateLock.release()` leaves its ticket in the queue when one `unlink` fails | OPEN. |
-| 58-U33 | P3 | New defect: a word in a comment silences `truncating_discretisation` | OPEN. |
-| 58-U34 | P3 | New defect: two gates report correct code when the guard has another import form | OPEN. |
-| 58-U35 | P3 | New defect: `raw_write_row_count` does not see a statement that is held in a name | OPEN. |
-| 58-U36 | P3 | New defect: two gates judge a method call only when its object is built in the same expression | OPEN. |
-| 58-U37 | P3 | New test: the documented setup installs what the hooks start | OPEN. |
+| 58-U31 | P3 | New defect: two gates can hold the host lock at the same time | RESOLVED in ad32605. The proposed check or fix is in place. |
+| 58-U32 | P3 | New defect: `HostGateLock.release()` leaves its ticket in the queue when one `unlink` fails | RESOLVED in ad32605. The proposed check or fix is in place. |
+| 58-U33 | P3 | New defect: a word in a comment silences `truncating_discretisation` | RESOLVED in fb6f17f. The proposed check or fix is in place. |
+| 58-U34 | P3 | New defect: two gates report correct code when the guard has another import form | RESOLVED in a747b47. The proposed check or fix is in place. |
+| 58-U35 | P3 | New defect: `raw_write_row_count` does not see a statement that is held in a name | RESOLVED in 899443a. The proposed check or fix is in place. |
+| 58-U36 | P3 | New defect: two gates judge a method call only when its object is built in the same expression | RESOLVED in 899443a. The proposed check or fix is in place. |
+| 58-U37 | P3 | New test: the documented setup installs what the hooks start | RESOLVED in 5d15a0d. The proposed check or fix is in place. |
 | 58-U38 | P3 | Enable `drifted_duplicate_functions` on this repo and test for equal bodies too: one question, one definition | OPEN. |
-| 58-U39 | P3 | Widen `env_flag_parsing` to numbers: a value that is no number gets an answer | OPEN. |
-| 58-U40 | P3 | New test: what a user can set or start is named in a README | OPEN. |
-| 58-U41 | P3 | New defect: a typo in `PY_CI_SHARED_MAX_SCANNED_BYTES` stops every pytest run, also where no gate is enabled | OPEN. |
+| 58-U39 | P3 | Widen `env_flag_parsing` to numbers: a value that is no number gets an answer | RESOLVED in 42090fa. The proposed check or fix is in place. |
+| 58-U40 | P3 | New test: what a user can set or start is named in a README | RESOLVED in f297fd8. The proposed check or fix is in place. |
+| 58-U41 | P3 | New defect: a typo in `PY_CI_SHARED_MAX_SCANNED_BYTES` stops every pytest run, also where no gate is enabled | RESOLVED in 42090fa. The proposed check or fix is in place. |
 | 58-U42 | P3 | Widen `stale_source_citations`: no bare line number, and a cited section must exist | OPEN. |
-| 58-U43 | P3 | Widen `tests/test_python_classifiers_match_ci.py`: a version range in the prose names the blocking versions | OPEN. |
-| 58-U44 | P3 | Widen `uncalled_functions`: a module-level name that nothing reads | OPEN. |
-| 58-U45 | P3 | New defect: `uv_lock_parity` blames `uv.lock` for a syntax error in `pyproject.toml` | OPEN. |
-| 58-U46 | P3 | New defect: `ci_workflow_paths` does not check a script path in quotes | OPEN. |
+| 58-U43 | P3 | Widen `tests/test_python_classifiers_match_ci.py`: a version range in the prose names the blocking versions | RESOLVED in 7253dc9. The proposed check or fix is in place. |
+| 58-U44 | P3 | Widen `uncalled_functions`: a module-level name that nothing reads | RESOLVED in 5c29159. The proposed check or fix is in place. |
+| 58-U45 | P3 | New defect: `uv_lock_parity` blames `uv.lock` for a syntax error in `pyproject.toml` | RESOLVED in 0178dc8. The proposed check or fix is in place. |
+| 58-U46 | P3 | New defect: `ci_workflow_paths` does not check a script path in quotes | RESOLVED in c142679. The proposed check or fix is in place. |
 | R1-1 | P1 | five gates crash with `ReferenceError` as soon as the corpus does not fit the parse budget | RESOLVED in 9382075. Fixed; the commit says how. |
 | R1-2 | P2 | gates give a wrong verdict when the corpus does not fit the parse budget | RESOLVED in 9382075. Fixed; the commit says how. |
 | R1-3 | P2 | the gate cache replays PASSED after an edit in a tracked package named `venv` or `node_modules` | RESOLVED in dbad6fc. Fixed; the commit says how. |

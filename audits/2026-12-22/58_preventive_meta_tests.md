@@ -73,7 +73,7 @@ to widen" near the end names the place for each one.
   Add one table test in this repo that starts every `python -m py_ci_shared.<tool>` with an unknown flag, in a throwaway repository and with a
   temporary home, and expects exit 2. Do not run that test before the two entry points are fixed: today both commands act on the real machine
   whatever flag they get. BEHAVIOUR CHANGE only for a consumer that has such an entry point; none was found in the four scanned.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in aa69410. The proposed check or fix is in place.
 
 ## 58-U2 (P1) New gate `signal_zero_probe`: `os.kill(pid, 0)` used as a liveness test
 - **Catches:** 45-U3 = 57-U11 (P1), 45-U2 (P3).
@@ -93,7 +93,7 @@ to widen" near the end names the place for each one.
   names `_probe_os`: the lock's tests inject `alive` or install a fake psutil. A static rule does not need the missing test.
 - **Proposed fix:** a small shared gate with a canary, and `_probe_os` rewritten with `OpenProcess` on Windows. The two copies of the module are
   equal byte for byte, so both change. BEHAVIOUR CHANGE for a consumer that has the unguarded call; none was found.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in aa69410. The proposed check or fix is in place.
 
 ## 58-U3 (P1) `release_guard.py prepare` should refuse a tree that the repo's own fast hooks reject, and a clone without hooks
 - **Catches:** 56-U1 (P1) = 46-U1 = 43-U4, 46-U10 (P2), 56-U2 (P2), and with the stage comparison 57-U20 (P2).
@@ -120,7 +120,7 @@ to widen" near the end names the place for each one.
   stdlib only, so it should start `python -m pre_commit run ruff-blocking --all-files` and not parse YAML itself as the prototype does. Leave
   mypy to `release_local.py`: one module alone took 94 s with a cold cache. For the hook files, repair `install_safe_hook --check` (58-U1), let it
   read the stages from the configuration, and call it here. No effect on consumers.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in 1697196. The proposed check or fix is in place.
 
 ## 58-U4 (P2) New test: a cached gate reads nothing that the cache key does not hold
 - **Catches:** 42-U10, 42-U11, 42-U18, 42-U19, 40-U19, 46-U3 (all P2).
@@ -181,7 +181,7 @@ to widen" near the end names the place for each one.
   green are in the four findings: save the copy before the first checkout, compare content before the rollback checkout at
   `safe_precommit.py:148`, and record HEAD and the index at the start. BEHAVIOUR CHANGE only from 57-U19: a commit that would take an unchecked
   file is refused, as plain pre-commit refuses it.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in 22797d1. The proposed check or fix is in place.
 
 ## 58-U6 (P2) Widen the canary harness: the same code in another everyday spelling gets the same verdict
 - **Catches:** 40-U12, 40-U24 (P2), 40-U2, 40-U17, 40-U27, 49-U8 = 54-U8, 53-U2, 53-U6 (P3), and the new defects 58-U7, 58-U34,
@@ -231,7 +231,7 @@ to widen" near the end names the place for each one.
   Two more rewrites are possible, only as a report: tuple assignment (`x, _pad = v, None`, 34 gates, 40-U9), which hardly anybody writes, and an
   f-string written with `%`, which loses the finding in both canaries that have one (atomic_write_staging, save_failure_markers). The
   `code_audit` scanners have no canary, so this test does not reach them; 58-U26 does.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in e7011d2. The proposed check or fix is in place.
 
 ## 58-U7 (P2) New defect: eight gates do not see an assignment with a type annotation, and a ninth reports correct code because of it
 - **Evidence:** the same few lines twice, plain and with the annotation a person would write (`proto/annotated_forms.py`, number of findings):
@@ -257,7 +257,7 @@ to widen" near the end names the place for each one.
   positives make a correct file red.
 - **Proposed fix:** one `_core` helper that yields (target, value) for both node types, used by these ten gates; then look at the other modules
   of the 52. 58-U6 holds it afterwards. BEHAVIOUR CHANGE: a consumer can get new findings from the eight gates.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in fb6f17f. The proposed check or fix is in place.
 
 ## 58-U8 (P2) New test over all gates with an opt-out marker: one grammar, tested once
 - **Catches:** 49-U6 (P2), 49-U7, 49-U2, 41-U4, 40-U8 (P3).
@@ -298,7 +298,7 @@ to widen" near the end names the place for each one.
   ```
   Not judged: connect_error_echo, cuda_wide_load_alignment, ddl_lock_safety, save_failure_markers. The marker of the `code_audit` scanners has its
   own check, 58-U28.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in b88fbc5. The proposed check or fix is in place.
 
 ## 58-U9 (P2) Widen `tests/test_bump_pin.py`: every pin that the reader finds, the writer moves, and back again
 - **Catches:** 47-U7 = 57-U4 (P2), 57-U13 = 44-U29, 47-U8, 44-U28, 44-U17 = 51-U5, 44-U14, 44-U15 (P3).
@@ -319,7 +319,7 @@ to widen" near the end names the place for each one.
 - **Impact:** after a bump that reports success the consumer runs two versions, and `adoption_matrix` reports `pins-disagree` for it.
 - **Proposed fix:** the test first. Then let `bump_pin` ask `find_pins` for file and line and edit only those lines, so there is one list. No
   BEHAVIOUR CHANGE for a green consumer.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in 7c3f611. The proposed check or fix is in place.
 
 ## 58-U10 (P2) Widen `tests/test_wrap_prepush_hooks.py`: the YAML parser is the oracle for the line editor
 - **Catches:** 57-U3, 57-U12 (P2), 57-U7 (P3).
@@ -340,7 +340,7 @@ to widen" near the end names the place for each one.
 - **Impact:** the gate says that no heavy hook runs without the lock, and one does. In the `command-changed` case the tool makes a gate weaker.
 - **Proposed fix:** the test first. Then find hooks with PyYAML (already used by other gates) and keep the regular expression only to locate the
   line to edit; refuse to edit a form it does not know. BEHAVIOUR CHANGE: a consumer that calls `find_unwrapped` in a test can turn red, rightly.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in 7a19cab. The proposed check or fix is in place.
 
 ## 58-U11 (P2) New test: every tool gives the same answer to "which releases are published?"
 - **Catches:** 47-U1 (P2), 46-U6, 51-U4, 51-U6 (P3).
@@ -361,7 +361,7 @@ to widen" near the end names the place for each one.
   `bump_pin`; without network, the tag that `v1` names is the best local answer. The test above holds them together. BEHAVIOUR CHANGE:
   `releases behind` becomes smaller for a consumer on an old pin.
 - **Alternative reading:** for "no release at all" the right answer can also be `v0.0.0`. It cannot be a tag that has no release.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in c357b67. The proposed check or fix is in place.
 
 ## 58-U12 (P2) Widen `tracker_summary_parity` and `round_filing_problems`: the reports, the tracker and the folders tell one story
 - **Catches:** 52-U14 (P2), 52-U9, 52-U15, 52-U11, 52-U13 (P3).
@@ -464,7 +464,7 @@ to widen" near the end names the place for each one.
 - **Proposed fix:** the test, with `importorskip("fastapi")` and FastAPI in the `[dev]` extra so that CI does not skip it. Then fix
   `_shadows`, `_PARAM` and the reading of the registration, with the fix notes of 44-U5 and 44-U22 together. BEHAVIOUR CHANGE: a consumer can get
   findings for `api_route`, `path=` and `{name:str}`.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in 8e5fab1. The proposed check or fix is in place.
 
 ## 58-U16 (P2) Widen the canary harness: the same kernel in another everyday C spelling gets the same verdict
 - **Catches:** 53-U3 (P2) and the new defect 58-U17 (P2). It holds only one finding of the earlier reports; I keep it because it found the second.
@@ -482,7 +482,7 @@ to widen" near the end names the place for each one.
   that use `threadIdx.x` (origin/master, bbf3a7f7a).
 - **Proposed fix:** the test, with the `local`, `shift` and `suffix` rewrites as blocking and `paren` as a report. Give each clean canary every form
   that its docstring calls "not reported"; that is a good rule for all gates. BEHAVIOUR CHANGE: see 58-U17.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in e7011d2. The proposed check or fix is in place.
 
 ## 58-U17 (P2) New defect: `cuda_coalesced_reads` does not see a row index that is built from a copy of `threadIdx.x`
 - **Evidence:** the same kernel body twice (rules that `find_cuda_coalesced_reads` returns):
@@ -499,7 +499,7 @@ to widen" near the end names the place for each one.
 - **Impact:** a hard rule passes the kernels it was written for when they use the usual idiom.
 - **Proposed fix:** let `_global_ids` accept a name whose expression holds a copy of `threadIdx.x`, with the same exclusion of `/`, `%` and `>>`.
   BEHAVIOUR CHANGE: mlframe gets at least this one finding; the kernel then needs a column-major copy or a `coalescing-ok` reason.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in fa03e7c. The proposed check or fix is in place.
 
 ## 58-U18 (P2) New test: the ordinary life of a baseline ends green, and its readers agree
 - **Catches:** 42-U16 (P2), 42-U6 (P3).
@@ -519,7 +519,7 @@ to widen" near the end names the place for each one.
   file does not hold. No BEHAVIOUR CHANGE for a green consumer.
 - **Alternative reading:** the last line may be a decision and not a defect: 42-T1 says that blank notes in `_core` stay green. Then the test
   should hold only the docstring of `findings_ratchet`, which says that an entry with no note raises.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in 7ce9aa4. The proposed check or fix is in place.
 
 ## 58-U19 (P2) Widen `tests/test_tool_pin_docs.py`: a version that the update bot moves is written in one place, and a pinned tool never runs unpinned
 - **Catches:** 46-U4 (P2), 46-U11 (P3).
@@ -536,7 +536,7 @@ to widen" near the end names the place for each one.
   than CI.
 - **Proposed fix:** the test; `ignore:` entries for black, mypy and ruff; the version in `release_local.py:183`. Moving the three tools stays a
   manual change, as `dev.txt` says already. No effect on consumers.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in 7253dc9. The proposed check or fix is in place.
 
 ## 58-U20 (P2) New helper and test: a tool or an audit step that reads sibling clones says how old they are
 - **Catches:** 50-U2 (P2), 47-U9 (P3).
@@ -557,7 +557,7 @@ to widen" near the end names the place for each one.
   clone.
 - **Proposed fix:** the helper next to `_consumers`, one line per old clone from `adoption_matrix` and the import census. Print it, do not fail:
   a branch in work is behind for good reasons. Put the same command into the audit brief as a first step and let miners read `origin/HEAD`.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in c357b67. The proposed check or fix is in place.
 
 ## 58-U21 (P2) New test for `host_gate_lock`: nothing that was started under the lock outlives it
 - **Catches:** 57-U1 (P2), 57-U8 (P3, until now "read, not run").
@@ -578,7 +578,7 @@ to widen" near the end names the place for each one.
   Without psutil, run `taskkill /T /F` before the direct child is killed. Both copies of the lock change together. BEHAVIOUR CHANGE: after a
   killed wrapper the next gate waits for the orphan, and can end with exit 75 where it used to run.
 - **Limits:** Ctrl-C is a `KeyboardInterrupt` raised from the wrapper's own wait, and psutil is hidden, not uninstalled. POSIX was not run.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in 649e9d9. The proposed check or fix is in place.
 
 ## 58-U22 (P2) Widen `tests/test_sync_and_push.py`: what a hook prints does not change what the tool does
 - **Catches:** 57-U6 (P2), 57-U16 (P3).
@@ -602,7 +602,7 @@ to widen" near the end names the place for each one.
   No BEHAVIOUR CHANGE for a push that succeeds today, except that refusal.
 - **Alternative reading:** the module docstring can be read so that `--branch X` is meant to push HEAD to X (57-U16 says so too). Then the
   last story goes, and the help text needs one sentence.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in 6d2c6d7. The proposed check or fix is in place.
 
 ## 58-U23 (P3) New tests: where a gate describes another program, that program is the judge
 - **Catches:** 40-U5, 44-U24, 44-U7, 44-U8, 44-U9, 44-U25 (SQL), 41-U1, 41-U2, 41-U3, 41-U5 (pandas), 40-U6, 40-U16, 40-U26 (library signatures),
@@ -660,7 +660,7 @@ to widen" near the end names the place for each one.
   none, and neither have the two folders of social that use httpx most.
 - **Proposed fix:** report an httpx call only for `timeout=None`, which the scanner can already tell. No green consumer turns red.
 - **Alternative reading:** the docstring names httpx, so the rule may be a wish for an explicit value. Then change the reason in the message.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in 69e39ed. The proposed check or fix is in place.
 
 ## 58-U25 (P3) Widen the canary harness: text that Python reads as the same code gets the same verdict
 - **Catches:** 48-U4, 48-U5, 48-U9, 40-U1 (P3), and the new defect 58-U33.
@@ -684,7 +684,7 @@ to widen" near the end names the place for each one.
   literals or a letter outside ASCII in a name. Then the harness test with the first three rewrites. No BEHAVIOUR CHANGE in practice; the gates
   read a few files more.
 - **Limits:** nobody writes the NFKC form by accident, so do not block on that row. 48-U3 was not reproduced: its canary holds the word in another place.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in e7011d2. The proposed check or fix is in place.
 
 ## 58-U26 (P3) The same-meaning test for the `code_audit` scanners, with their own tests as the samples
 - **Catches:** 40-U13, 40-U14, 40-U15 (P3), and the new defect 58-U27.
@@ -709,7 +709,7 @@ to widen" near the end names the place for each one.
   No sample has to be written: a new scanner brings its own.
 - **Limits:** 67 test files were not run. The 28 are not judged one by one; 58-U27 lists what I confirmed by direct calls. A rewrite can also
   change what a scanner is about, for example a moved import for `unreachable_import_fallback`; such pairs stay on the list with a reason.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in e7011d2. The proposed check or fix is in place.
 
 ## 58-U27 (P3) New defect: `code_audit` scanners miss a violation when the function was imported by name
 - **Evidence:** the same lines in two spellings, given to the registered scanner by a direct call (`proto/scanner_forms.py`, number of findings, and
@@ -734,7 +734,7 @@ to widen" near the end names the place for each one.
   which fixed this class in one scanner and left it in the others.
 - **Proposed fix:** a callee helper in `code_audit/_base.py` on top of `ImportAliases.qualified_name`, used by the scanners that compare a callee name;
   58-U26 shows which are left. BEHAVIOUR CHANGE: consumers can get new findings, so release it with a note and run it on them first.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in e356296. The proposed check or fix is in place.
 
 ## 58-U28 (P3) Widen `test_audit_exempt_marker_scanners.py`: one contract for `# audit-exempt`, for every scanner
 - **Catches:** 44-U1, 44-U18, 44-U19, 44-U20 (P3), and the new defect 58-U29.
@@ -759,7 +759,7 @@ to widen" near the end names the place for each one.
 - **Limits:** 20 of the 23 scanners that read the marker themselves were judged. The plugin leaves out calls with extra arguments (import cycles, near
   duplicates) and lines that are comments (comment_names_missing_symbol). One more line of the output, `unthrottled_hot_loop_log` with 20
   characters, is an artefact: that sample holds a file that does not parse on purpose.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in 515b963. The proposed check or fix is in place.
 
 ## 58-U29 (P3) New defect: a busy retry loop cannot be exempted, because the marker turns it into another finding
 - **Evidence:** `while True:` with `try: return do_connect()` and `except ConnectionError: continue`, and each marker that a user can write on the
@@ -776,7 +776,7 @@ to widen" near the end names the place for each one.
   at findings with the id it exempted (line 119).
 - **Impact:** a reasoned exemption is refused; only the baseline is left. The loop must have no `break` and no bounding `raise`.
 - **Proposed fix:** decide the shape first and test the marker for that shape after it. The contract of 58-U28 holds it. No green consumer turns red.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in 515b963. The proposed check or fix is in place.
 
 ## 58-U30 (P3) New tests for `host_gate_lock`: one fault at every file operation, and every order of two gates
 - **Catches:** 57-U9, 57-U14, 57-U17 (P3), and the new defects 58-U31 and 58-U32.
@@ -817,7 +817,7 @@ to widen" near the end names the place for each one.
   ticket's name; it is stale when that ticket is gone. Older copies of the module do not know the file, so both copies must be updated together.
   A one-line step that shortens the window about 30 times but does not close it: call `_process_create_time` before the clock is read. No
   BEHAVIOUR CHANGE for a consumer.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in ad32605. The proposed check or fix is in place.
 
 ## 58-U32 (P3) New defect: `HostGateLock.release()` leaves its ticket in the queue when one `unlink` fails
 - **Evidence:** `host_gate_lock.py:353-358`: `self._path(self._ticket).unlink()`, `except OSError: pass`, `self._ticket = None`. Every other file
@@ -829,7 +829,7 @@ to widen" near the end names the place for each one.
   exits soon after, so the next waiter removes the ticket as dead. A process that lives on, such as a test session that uses `held()`, keeps all
   others waiting for up to 180 s, because the heartbeat has stopped and the name is forgotten.
 - **Proposed fix:** `self._retry(lambda: path.unlink(missing_ok=True), ...)`, and print a line when it fails for good. No BEHAVIOUR CHANGE.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in ad32605. The proposed check or fix is in place.
 
 ## 58-U33 (P3) New defect: a word in a comment silences `truncating_discretisation`
 - **Evidence:** `truncating_discretisation.py:39` is a pattern of words such as `round`, `floor`, `is_integer`, `isclose` and `integer`. Lines 74-76
@@ -848,7 +848,7 @@ to widen" near the end names the place for each one.
 - **Impact:** a comment that describes the defect hides it. The docstring does not mention comments.
 - **Proposed fix:** search the names and calls of the block (`ast.unparse` of the node, or its identifiers), not its lines. 58-U25 holds it.
   BEHAVIOUR CHANGE: a consumer can get a finding that a comment hid.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in fb6f17f. The proposed check or fix is in place.
 
 ## 58-U34 (P3) New defect: two gates report correct code when the guard has another import form
 - **Evidence:** both were found by 58-U6 on the gates' own clean controls:
@@ -862,7 +862,7 @@ to widen" near the end names the place for each one.
   `from tests._live_dsn import throwaway_dsn as dsn` is not seen, although line 254 resolves aliases for `connects`.
 - **Impact:** correct code turns a gate red. The first form is common in libraries that support old Python versions.
 - **Proposed fix:** resolve both names through `ImportAliases`, which the second gate already has at hand. No BEHAVIOUR CHANGE for a green consumer.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in a747b47. The proposed check or fix is in place.
 
 ## 58-U35 (P3) New defect: `raw_write_row_count` does not see a statement that is held in a name
 - **Evidence:** 58-U6 found it. Both findings of the gate's own canary disappear when the SQL goes through a local variable:
@@ -881,7 +881,7 @@ to widen" near the end names the place for each one.
   gates to look at, so it would decide on the 6.
 - **Proposed fix:** follow a name that is bound once, in the function or at module level. `psycopg2_param_arity` has that lookup for module-level names
   (`_module_texts`, line 87); make it one `_core` helper. BEHAVIOUR CHANGE: more findings, 18 more in social.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in 899443a. The proposed check or fix is in place.
 
 ## 58-U36 (P3) New defect: two gates judge a method call only when its object is built in the same expression
 - **Evidence:** direct calls on 9c77ed4, both gates on two spellings of the same code:
@@ -900,7 +900,7 @@ to widen" near the end names the place for each one.
   `pl.col(...)` for this rule. Neither docstring says that the held form is out of scope.
 - **Proposed fix:** both gates accept a name that is assigned once in the function from such a call. The last-but-one row of the table in
   58-U6 holds it. BEHAVIOUR CHANGE: a consumer with the two-line form gets a finding.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in 899443a. The proposed check or fix is in place.
 
 ## 58-U37 (P3) New test: the documented setup installs what the hooks start
 - **Catches:** 56-U3, 56-U6 (P3).
@@ -919,7 +919,7 @@ to widen" near the end names the place for each one.
 - **Impact:** after the documented setup every pre-push hook fails. That is one more reason to work without hooks, as in 56-U2.
 - **Proposed fix:** the test, next to `tests/test_python_classifiers_match_ci.py`. Then add `mypy` to `[dev]`, and write one setup line in both
   documents that also installs `packages/host_gate_lock`. No effect on consumers.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in 5d15a0d. The proposed check or fix is in place.
 
 ## 58-U38 (P3) Enable `drifted_duplicate_functions` on this repo and test for equal bodies too: one question, one definition
 - **Catches:** 52-U2, 52-U3, 42-U8, 40-U30 (P3).
@@ -985,7 +985,7 @@ to widen" near the end names the place for each one.
   the value). Make it one `_core` helper and use it for these variables. Add the rule to `env_flag_parsing`, which leaves numbers out today and
   says so, with the same `prefixes=`. No BEHAVIOUR CHANGE for a valid value; a consumer has to turn the new rule on.
 - **Limits:** a value that first goes through another function is not followed.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in 42090fa. The proposed check or fix is in place.
 
 ## 58-U40 (P3) New test: what a user can set or start is named in a README
 - **Catches:** 43-U3, 47-U4 (P3).
@@ -1008,7 +1008,7 @@ to widen" near the end names the place for each one.
   consumers.
 - **Alternative reading:** some of the variables are for this repo's own developers (`PY_CI_SHARED_STALE_SWEEP_OUT`, `PY_CI_SHARED_CLI`). One line that
   says so is enough for them.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in f297fd8. The proposed check or fix is in place.
 
 ## 58-U41 (P3) New defect: a typo in `PY_CI_SHARED_MAX_SCANNED_BYTES` stops every pytest run, also where no gate is enabled
 - **Evidence:** `_core/source.py:83` runs at import: `MAX_SCANNED_BYTES = int(os.environ.get("PY_CI_SHARED_MAX_SCANNED_BYTES") or 16 * 1024 * 1024)`. The
@@ -1020,7 +1020,7 @@ to widen" near the end names the place for each one.
 - **Impact:** every project in the same environment is affected. README.md:480-482 says that the plugin "does nothing until this table exists". The
   README does not name the variable (58-U40), so its unit is a guess.
 - **Proposed fix:** read the value at first use, through the helper of 58-U39: a warning and the default. No BEHAVIOUR CHANGE.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in 42090fa. The proposed check or fix is in place.
 
 ## 58-U42 (P3) Widen `stale_source_citations`: no bare line number, and a cited section must exist
 - **Catches:** 48-U8, 54-U4 (P3).
@@ -1053,7 +1053,7 @@ to widen" near the end names the place for each one.
   ```
 - **Impact:** README says that a red 3.14 cannot stop a release. It can.
 - **Proposed fix:** about 15 more lines in the existing test. Better for CLAUDE.md: write "every Python of self-ci's matrix", then nothing can go stale.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in 7253dc9. The proposed check or fix is in place.
 
 ## 58-U44 (P3) Widen `uncalled_functions`: a module-level name that nothing reads
 - **Catches:** 52-U5, 52-U6, 52-U17, 42-U12 (P3).
@@ -1070,7 +1070,7 @@ to widen" near the end names the place for each one.
 - **Impact:** a dead pattern reads like a rule that is applied. For `forget_tree_digests` the missing call was the defect.
 - **Proposed fix:** an option of `uncalled_functions` for constants and classes, on in this repo and off by default. Remove the 17 names, or give a
   reason for each public one. BEHAVIOUR CHANGE only for a consumer that turns the option on.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in 5c29159. The proposed check or fix is in place.
 
 ## 58-U45 (P3) New defect: `uv_lock_parity` blames `uv.lock` for a syntax error in `pyproject.toml`
 - **Evidence:** a folder with a valid `uv.lock` and a `pyproject.toml` whose `dependencies = ["numpy>=1"` has no closing bracket. Actual output of
@@ -1082,7 +1082,7 @@ to widen" near the end names the place for each one.
   `uv_lock_parity.py:213-215` loads both files in one `try` and names the lock (`rel`) in both cases. 58-U13 found it.
 - **Impact:** the user looks for the error in the wrong file. The verdict (red) is right.
 - **Proposed fix:** load the two files one after the other and name the one that failed. No BEHAVIOUR CHANGE.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in 0178dc8. The proposed check or fix is in place.
 
 ## 58-U46 (P3) New defect: `ci_workflow_paths` does not check a script path in quotes
 - **Evidence:** the violation canary has `- run: python tools/seed_gone.py` and gives 5 findings, one of them
@@ -1092,7 +1092,7 @@ to widen" near the end names the place for each one.
 - **Impact:** a step that runs a deleted script passes when the path is quoted.
 - **Proposed fix:** allow an optional quote in `_RUN_SCRIPT_RE`, or use the shared command splitter of 58-U14. BEHAVIOUR CHANGE: a consumer with
   such a dead path turns red.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in c142679. The proposed check or fix is in place.
 
 ## What to widen
 
