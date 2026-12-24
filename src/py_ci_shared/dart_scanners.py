@@ -826,14 +826,32 @@ def scan_empty_catch(files: Iterable[str], read: Reader) -> dict:
 
 
 _SOURCE_TEXT_ASSERTION = re.compile(r"(File\(|Directory\()[^\n]*\.(readAsString|readAsLines)")
+_TEXT_IS_SUBJECT = re.compile(r"\s*//+ .*\bthe text is the subject: (.+)")
+
+
+def _text_is_subject(source: str, index: int) -> bool:
+    """Whether the comment directly above the line of *index* says that the text is the subject, and why."""
+    for line in reversed(source[:index].split("\n")[:-1]):
+        if not line.lstrip().startswith("//"):
+            return False
+        marker = _TEXT_IS_SUBJECT.match(line)
+        if marker:
+            return len(marker.group(1).strip()) >= _INLINE_REASON_MIN_CHARS
+    return False
 
 
 def scan_source_text_assertions(files: Iterable[str], read: Reader) -> dict:
-    """Tests (pass the TEST files) that read source text: they check a line exists, not that the behaviour holds."""
+    """Tests (pass the TEST files) that read source text: they check a line exists, not that the behaviour holds.
+
+    A contract between two languages, or a list that only the source has, is about the text itself. The comment above
+    the line then says ``// the text is the subject: why``; it moves with the code, which a baseline entry does not.
+    """
     found: dict[str, str] = {}
     for rel in files:
         source = read(rel)
         for m in _SOURCE_TEXT_ASSERTION.finditer(source):
+            if _text_is_subject(source, m.start()):
+                continue
             found[_key(found, rel)] = f"test reads source on it (line {_line_of(source, m.start())}): `{' '.join(m.group(0).split())[:80]}`"
     return _rekey(found)
 
