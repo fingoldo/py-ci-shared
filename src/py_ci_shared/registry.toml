@@ -804,6 +804,13 @@ since = "1.23.17"
 summary = "An sklearn mixin listed after BaseEstimator in a class statement silently breaks is_classifier/is_regressor"
 
 [[gate]]
+name = "exact_container_type"
+kind = "gate"
+entries = ["assert_exact_container_type"]
+since = "1.23.28"
+summary = "type(x) compared with a builtin container, and type(x)(generator): subclasses are turned away"
+
+[[gate]]
 name = "external_fact_tables"
 kind = "gate"
 entries = ["assert_external_fact_tables_current"]

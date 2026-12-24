@@ -1,0 +1,4 @@
+def walk(obj):
+    if isinstance(obj, dict):
+        return obj
+    return type(obj)([walk(item) for item in obj])

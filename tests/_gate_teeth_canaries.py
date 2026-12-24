@@ -752,6 +752,7 @@ CANARIES: dict[str, Canary] = {
             tokens=("seed.py:5", "fit_items"),
         ),
         Canary("unicode_line_split", lambda d: _gate("unicode_line_split").assert_unicode_line_split(d, use_git=False), tokens=("seed.py:5", "splitlines")),
+        Canary("exact_container_type", lambda d: _gate("exact_container_type").assert_exact_container_type(d, use_git=False), tokens=("seed.py:2", "isinstance")),
     ]
 }
 
