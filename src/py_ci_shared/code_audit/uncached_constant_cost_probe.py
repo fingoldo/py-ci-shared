@@ -5,7 +5,19 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-from ._base import walk_tree, Finding, is_cached, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _own_nodes, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import (
+    walk_tree,
+    Finding,
+    is_cached,
+    _DEFAULT_EXCLUDE_DIRS,
+    _iter_py_files,
+    _own_nodes,
+    _line_text,
+    _read_src_lines,
+    _safe_parse,
+    walk_nodes,
+    is_line_exempt,
+)
 
 __all__ = ["scan_uncached_constant_cost_probe"]
 
@@ -19,6 +31,7 @@ __all__ = ["scan_uncached_constant_cost_probe"]
 # (dotted-call fragment, what it costs) -- the probe families whose cost is effectively constant
 # per process, so paying it on every call is pure waste.
 _PROBES: tuple[tuple[str, str], ...] = (
+    ("cpuinfo.get_cpu_info", "runs a full CPU probe, which takes seconds"),
     ("subprocess.run", "spawns a process"),
     ("subprocess.check_output", "spawns a process"),
     ("subprocess.check_call", "spawns a process"),
@@ -194,7 +207,7 @@ def scan_uncached_constant_cost_probe(
                 if not isinstance(node, ast.Call):
                     continue
                 hit = _probe_call(node, probe_imports)
-                if hit is None:
+                if hit is None or is_line_exempt(src_lines, node.lineno, "uncached_constant_cost_probe"):
                     continue
                 dotted, cost = hit
                 findings.append(

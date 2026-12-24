@@ -4,6 +4,7 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.28)
 
+- `uncached_constant_cost_probe` flags `cpuinfo.get_cpu_info` and honours the `# audit-exempt:` marker.
 - `check_then_act_outside_lock` accepts a write that tests the key again in its own lock block, and ignores a test inside a log call.
 - `wrapper_protocol_parity` reads what a decorator's parameter has from the decorators below its uses.
 - `wallclock_test_waits` accepts `# wallclock-ok: <reason>` on a wait that is the subject of its test.

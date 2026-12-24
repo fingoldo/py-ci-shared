@@ -37,7 +37,7 @@ def gpu_capability_summary():
 '''
 
 # 10/F04 [High]: is_cuda_available() re-probes numba on every call (18-24 us per dispatch decision).
-_CUDA_PROBE_DEFECTIVE = '''
+_CUDA_PROBE_DEFECTIVE = """
 import importlib
 
 
@@ -47,20 +47,20 @@ def is_cuda_available():
     except ImportError:
         return False
     return cuda.is_available()
-'''
+"""
 
 # 10/F09: cache_dir() makedirs(exist_ok=True) on every call for a directory that already exists.
-_CACHE_DIR_DEFECTIVE = '''
+_CACHE_DIR_DEFECTIVE = """
 import os
 
 
 def cache_dir(root="/var/cache"):
     os.makedirs(root, exist_ok=True)
     return root
-'''
+"""
 
 # The module-level-memo form of the same fix must be recognised as cached.
-_CACHE_DIR_MEMOIZED = '''
+_CACHE_DIR_MEMOIZED = """
 import os
 
 _CACHE_DIR = None
@@ -72,12 +72,12 @@ def cache_dir(root="/var/cache"):
         os.makedirs(root, exist_ok=True)
         _CACHE_DIR = root
     return _CACHE_DIR
-'''
+"""
 
 # 10/F11: _pid_alive constructs a fresh ctypes.WinDLL("kernel32") on every call. The scanner flags
 # the function even though the pid check itself genuinely must re-run -- documented in the scanner's
 # own docstring as exactly why it warns rather than blocks.
-_PID_ALIVE_DEFECTIVE = '''
+_PID_ALIVE_DEFECTIVE = """
 import ctypes
 
 
@@ -85,16 +85,16 @@ def _pid_alive(pid=0):
     kernel32 = ctypes.WinDLL("kernel32")
     handle = kernel32.OpenProcess(0x1000, False, pid)
     return bool(handle)
-'''
+"""
 
 # A function whose answer varies with a REQUIRED argument is out of scope by construction.
-_REQUIRED_ARG = '''
+_REQUIRED_ARG = """
 import subprocess
 
 
 def run_tool(tool_name):
     return subprocess.run([tool_name], capture_output=True)
-'''
+"""
 
 
 def _scan(tmp_path: Path, name: str, source: str):
@@ -146,7 +146,7 @@ def test_function_with_a_required_argument_is_out_of_scope(tmp_path: Path) -> No
 
 def test_one_finding_per_function(tmp_path: Path) -> None:
     """Two probes in one body are one triage item, not two."""
-    source = '''
+    source = """
     import os
     import subprocess
 
@@ -154,7 +154,7 @@ def test_one_finding_per_function(tmp_path: Path) -> None:
     def bootstrap():
         os.makedirs("/tmp/x", exist_ok=True)
         return subprocess.run(["true"])
-    '''
+    """
     assert len(_scan(tmp_path, "boot.py", source)) == 1
 
 
@@ -164,3 +164,14 @@ def test_scanner_is_opt_in_only() -> None:
 
     assert "uncached_constant_cost_probe" in get_scanners()
     assert "uncached_constant_cost_probe" in OPT_IN_ONLY
+
+
+def test_flags_cpu_probe(tmp_path: Path) -> None:
+    findings = _scan(tmp_path, "hw.py", "import cpuinfo\n\n\ndef cpu():\n    return cpuinfo.get_cpu_info()\n")
+    assert len(findings) == 1
+    assert "cpuinfo.get_cpu_info" in findings[0].detail
+
+
+def test_a_reasoned_marker_exempts_the_line(tmp_path: Path) -> None:
+    source = "import os\n\n\ndef prepare():\n    os.makedirs('x', exist_ok=True)  # audit-exempt: uncached_constant_cost_probe -- the folder can be removed between calls\n"
+    assert _scan(tmp_path, "paths.py", source) == []
