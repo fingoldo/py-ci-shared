@@ -139,6 +139,15 @@ FLOATING = {
     "a branch": [f"{CLONE}", "git -C lib checkout main"],
     "a file taken back": [f"{CLONE}", 'git -C lib checkout -- "$FILE"'],
 }
+#: Lines in front of a clone that a shell does not read as commands.
+NO_COMMANDS = {
+    "an apostrophe in a comment": ["# that's what the tests need"],
+    "an apostrophe behind a command": ["set -e  # don't go on after a failure"],
+    "a comment that ends in a backslash": ["# C:\\deps\\"],
+    "a heredoc with an apostrophe": ["cat <<'EOF'", "it's text", "EOF"],
+    "a heredoc in a substitution": ["note=\"$(cat <<'EOF'", "it's text", "EOF", ')"'],
+    "an array over two lines": ["DEPS=(numpy", "  'pandas')"],
+}
 
 
 def _step(*commands: str) -> str:
@@ -154,6 +163,12 @@ def test_a_clone_that_goes_to_a_commit_is_clean_in_every_spelling(tmp_path, comm
 def test_a_clone_that_floats_is_reported_in_every_spelling(tmp_path, commands):
     found = find_workflow_installs_pinned(_wf(tmp_path, _step(*commands)))
     assert [finding.line for finding in found] == [3]
+
+
+@pytest.mark.parametrize("before", NO_COMMANDS.values(), ids=NO_COMMANDS)
+def test_a_floating_clone_is_found_behind_lines_that_are_no_commands(tmp_path, before):
+    found = find_workflow_installs_pinned(_wf(tmp_path, _step(*before, CLONE)))
+    assert [finding.line for finding in found] == [3 + len(before)]
 
 
 @pytest.mark.parametrize("key", ["run: ", "run: >\n        ", "run: >-\n        "])

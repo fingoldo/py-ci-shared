@@ -9,7 +9,9 @@ This module reads a script into :class:`Statement` records, each with the id of 
   the body that encloses the ``if``;
 * a command list is split at ``;``, ``&&``, ``||``, ``|``, ``&`` and newlines outside quotes, ``$(...)``, backticks and heredoc bodies;
   a statement that follows ``&&`` or ``||`` is marked ``conditional``;
-* a backslash newline and a newline inside an open quote join the physical lines; ``#`` comments are dropped.
+* a backslash newline, a newline inside an open quote and one inside ``NAME=( ... )`` join the physical lines; ``#`` comments are dropped;
+* a command also knows its raw words, the body of its heredoc, the function, the bodies and the subshells around it, and whether the script goes on
+  when it fails.
 
 Approximation: this is a lexer for the shapes guard scripts use, not a POSIX shell; ``eval``, ``source``d helpers and aliases are not followed.
 """
@@ -18,7 +20,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional
 
 from ._core.shared_helpers import shell_tokens
@@ -50,6 +52,18 @@ class Statement:
     block: int
     conditional: bool
     in_function: bool
+    #: the words of ``text`` as they are written: quotes, ``$(...)`` and backslashes included
+    words: "tuple[str, ...]" = ()
+    #: the text that ``<<EOF`` feeds to the command
+    heredoc: str = ""
+    #: every body around the command, outermost first; its own ``block`` is the last one, and ``TOP_LEVEL`` is not among them
+    within: "tuple[int, ...]" = ()
+    #: those of ``within`` that are a ``( ... )`` subshell, whose ``cd`` and assignments end with it
+    subshells: "tuple[int, ...]" = ()
+    #: the innermost function whose body holds the command
+    function: str = ""
+    #: the script goes on when the command fails: it is a condition, stands behind ``!`` or in front of ``||``
+    handled: bool = False
 
     @property
     def head(self) -> str:
@@ -110,17 +124,16 @@ class _Lexer:
         if c == "\\":
             self.cur.append(text[i : i + 2])
             return i + 2
-        if c == "$" and text[i + 1 : i + 2] == "(":
-            self.cur.append("$(")
-            self.par = 1
-            return i + 2
+        if text.startswith(("$(", "${"), i):
+            return self.expansion()
         if c == "`":
             end = text.find("`", i + 1)
             end = len(text) - 1 if end < 0 else end
             self.cur.append(text[i : end + 1])
             return end + 1
         if c == "#" and not self.cur:
-            return len(text)
+            end = text.find("\n", i)
+            return len(text) if end < 0 else end
         if c.isspace():
             self.flush()
             if c == "\n":
@@ -131,13 +144,22 @@ class _Lexer:
         self.cur.append(c)
         return i + 1
 
-    def quoted(self, quote: str) -> int:
+    def expansion(self) -> int:
+        """``${NAME:-a b}`` and the ``${{ a || b }}`` of a workflow are one word, white space and operators included."""
         text, i = self.text, self.i
-        j = i + 1
-        while j < len(text) and text[j] != quote:
-            j += 2 if (quote == '"' and text[j] == "\\") else 1
-        self.cur.append(text[i : j + 1])
-        return j + 1
+        if text[i + 1] == "(":
+            self.cur.append("$(")
+            self.par = 1
+            return i + 2
+        end = brace_end(text, i + 1)
+        end = end if end <= len(text) else i + 2
+        self.cur.append(text[i:end])
+        return end
+
+    def quoted(self, quote: str) -> int:
+        end = quote_end(self.text, self.i, quote)
+        self.cur.append(self.text[self.i : end])
+        return end
 
     def in_substitution(self, c: str) -> int:
         if c in "'\"":
@@ -172,6 +194,9 @@ class _Lexer:
         if c == ")":
             self.sep(")")
             return i + 1
+        if two == "()" and not self.cur and self.tokens and self.tokens[-1][0] == "word":  # name () { ...; }
+            self.tokens.append(("word", two))
+            return i + 2
         if two == "((" or (self.cur and self.cur[-1] in ("<", ">")):
             self.cur.append(two if two == "((" else "(")
             self.par = 2 if two == "((" else 1
@@ -183,61 +208,161 @@ class _Lexer:
         return i + 1
 
 
-_HEREDOC = re.compile(r"<<(-?)\s*(?:\"([^\"]+)\"|'([^']+)'|\\?([A-Za-z_]\w*))")
-
-
-def _quote_state(text: str, quote: str = "") -> str:
-    """The unclosed quote (``'``, ``"`` or ``""``) at the end of *text*, scanning on from the quote state *quote*."""
-    i = 0
+def substitution_end(text: str, start: int) -> int:
+    """The index behind the ``)`` that closes the ``$(`` or ``<(`` at *start*, past every quote and nested bracket (the end of *text* when it is open)."""
+    depth, i = 0, start + 1
     while i < len(text):
         c = text[i]
-        if quote:
-            if c == "\\" and quote == '"':
-                i += 1
-            elif c == quote:
-                quote = ""
-        elif c == "\\":
+        if c == "\\":
             i += 1
         elif c in "'\"":
-            quote = c
+            i = quote_end(text, i, c) - 1
+        elif c in "()":
+            depth += 1 if c == "(" else -1
+            if depth == 0:
+                return i + 1
         i += 1
-    return quote
+    return len(text)
 
 
-def _heredoc_delimiters(text: str) -> "list[tuple[str, bool]]":
-    return [(m.group(2) or m.group(3) or m.group(4), m.group(1) == "-") for m in _HEREDOC.finditer(text) if text[m.start() - 1 : m.start()] != "<"]
+def brace_end(text: str, start: int) -> int:
+    """The index behind the ``}`` that closes the ``{`` at *start*, past quotes and nested braces; one more than the length of *text* when none does."""
+    depth, i = 0, start
+    while i < len(text):
+        c = text[i]
+        if c in "'\"":
+            i = quote_end(text, i, c)
+            continue
+        depth += {"{": 1, "}": -1}.get(c, 0)
+        i += 2 if c == "\\" else 1
+        if depth == 0:
+            return i
+    return len(text) + 1
+
+
+def quote_end(text: str, start: int, quote: str) -> int:
+    """The index behind the quote that closes the one at *start*; a ``$(...)`` inside double quotes has quotes of its own."""
+    escapes = quote == '"' or text[max(start - 1, 0) : start] == "$"  # "..." and $'...'
+    i = start + 1
+    while i < len(text) and text[i] != quote:
+        if quote == '"' and text.startswith("$(", i):
+            i = substitution_end(text, i)
+        else:
+            i += 2 if escapes and text[i] == "\\" else 1
+    return min(i, len(text)) + 1
+
+
+_HEREDOC = re.compile(r"<<(-?)[ \t]*(?:\"([^\"]+)\"|'([^']+)'|\\?([^\s;&|<>()'\"`\\]+))")
+_MARKS = re.compile(r"""[\\'"$#<()]""")
+_ARRAY = re.compile(r"(?:^|[\s;&|(])\w+\+?=$")
+_QUOTES = ("'", '"', "$'")
+
+
+class _Reader:
+    """Reads a script line by line and knows what is open: a quote, a ``$(...)`` with quotes and comments of its own, the brackets of an array."""
+
+    def __init__(self) -> None:
+        self.open: "list[str]" = []  # one of _QUOTES, "(" for a substitution, "[" for an array
+        self.heredocs: "list[tuple[str, bool]]" = []  # their delimiters and whether tabs go; the bodies follow behind the line
+
+    def line(self, text: str, before: str = "") -> "tuple[str, bool]":
+        """*text* without its comment, and whether a backslash at its end continues it. *before* is the character that it continues."""
+        i = 0
+        while True:
+            mark = _MARKS.search(text, i)
+            if mark is None:
+                return text, False
+            i = mark.start()
+            quote = self.open[-1] if self.open and self.open[-1] in _QUOTES else ""
+            if text[i] == "\\" and quote != "'":
+                if i + 1 == len(text):
+                    return text[:i], True
+                i += 2
+            elif text[i] == "#" and not quote and (text[i - 1] if i else before or " ") in " \t;&|()<>":
+                return text[:i], False
+            elif quote:
+                i = self._quoted(text, i, quote)
+            else:
+                i = self._bare(text, i)
+
+    def _quoted(self, text: str, i: int, quote: str) -> int:
+        if text[i] == quote[-1]:
+            self.open.pop()
+        elif quote == '"' and text.startswith("$(", i):
+            return self._substitution(text, i)
+        return i + 1
+
+    def _bare(self, text: str, i: int) -> int:
+        c = text[i]
+        if c in "'\"":
+            self.open.append("$'" if c == "'" and text[max(i - 1, 0) : i] == "$" else c)
+        elif text.startswith(("$(", "<("), i):
+            return self._substitution(text, i)
+        elif c == "<":
+            return self._redirection(text, i)
+        elif c == "(" and self.open:
+            self.open.append("(")
+        elif c == "(" and _ARRAY.search(text[max(i - 80, 0) : i]):
+            self.open.append("[")
+        elif c == ")" and self.open:
+            self.open.pop()
+        return i + 1
+
+    def _substitution(self, text: str, i: int) -> int:
+        if text.startswith("$((", i):  # arithmetic: a << b opens no heredoc
+            return substitution_end(text, i)
+        self.open.append("(")
+        return i + 2
+
+    def _redirection(self, text: str, i: int) -> int:
+        if text.startswith("<<<", i):
+            return i + 3
+        heredoc = _HEREDOC.match(text, i)
+        if heredoc is None:
+            return i + 1
+        self.heredocs.append((heredoc.group(2) or heredoc.group(3) or heredoc.group(4), heredoc.group(1) == "-"))
+        return heredoc.end()
+
+    def joint(self) -> str:
+        """What stands for the end of the line when something is open that goes on behind it, "" when nothing is."""
+        return "\n" if any(one in _QUOTES for one in self.open) else " " if "[" in self.open else ""
+
+
+def _heredoc_count(text: str) -> int:
+    return sum(text[max(m.start() - 1, 0) : m.start()] != "<" for m in _HEREDOC.finditer(text))
 
 
 def logical_lines(lines: "list[str]") -> Iterator[tuple[int, str]]:
-    """``(first physical index, text)`` per logical line: continuations and open quotes joined, heredoc bodies skipped."""
+    """``(first physical index, text)`` per logical line: continuations, open quotes and arrays joined, comments and heredoc bodies left out."""
+    for start, text, _ in _lines_and_heredocs(lines):
+        yield start, text
+
+
+def _lines_and_heredocs(lines: "list[str]") -> "Iterator[tuple[int, str, list[str]]]":
+    """:func:`logical_lines` with the bodies of the heredocs that each line opens."""
     i = 0
     while i < len(lines):
-        start = i
-        # pieces are collected and joined once: a quote left open over a long file joins every line after it, and joining
-        # by repeated concatenation copied the whole text per line (quadratic in the file size)
-        parts = [lines[i]]
-        quote = _quote_state(lines[i])
-        ends_backslash = lines[i].endswith("\\")
-        while (ends_backslash or quote) and i + 1 < len(lines):
+        start, reader, before = i, _Reader(), ""
+        parts: "list[str]" = []  # joined once: a quote left open over a long file joins every line behind it
+        bodies: "list[str]" = []
+        while i < len(lines):
+            code, continued = reader.line(lines[i], before)
             i += 1
-            if ends_backslash:
-                # a continuation drops the backslash, which changes the scan, so the joined text is scanned afresh
-                joined = "".join(parts)[:-1] + lines[i]
-                parts = [joined]
-                quote = _quote_state(joined)
-                ends_backslash = joined.endswith("\\")
-            else:
-                # inside an open quote the next line continues the scan from where the last one stopped
-                parts.append("\n" + lines[i])
-                quote = _quote_state(lines[i], quote)
-                ends_backslash = lines[i].endswith("\\")
-        i += 1
-        text = "".join(parts)
-        yield start, text
-        for delim, strip_tabs in _heredoc_delimiters(text):
-            while i < len(lines) and (lines[i].lstrip("\t") if strip_tabs else lines[i]).rstrip() != delim:
+            parts.append(code)
+            before = code[-1:] or before if continued else ""
+            if continued:
+                continue
+            for delim, strip_tabs in reader.heredocs:  # their bodies stand right behind this line, also when the command goes on behind them
+                first = i
+                while i < len(lines) and (lines[i].lstrip("\t") if strip_tabs else lines[i]).rstrip() != delim:
+                    i += 1
+                bodies.append("\n".join(line.lstrip("\t") if strip_tabs else line for line in lines[first:i]))
                 i += 1
-            i += 1
+            reader.heredocs.clear()
+            if i == len(lines) or not reader.joint():
+                break
+            parts.append(reader.joint())
+        yield start, "".join(parts), bodies
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------------------
@@ -249,7 +374,8 @@ def logical_lines(lines: "list[str]") -> Iterator[tuple[int, str]]:
 class _Frame:
     kind: str
     body: Optional[int] = None
-    func: bool = False
+    func: str = ""  # the name of the function whose body this is
+    first: int = 0  # the first statement of the command list that this body stands in
 
 
 _OPENS_WITH_CONDITION = frozenset({"if", "while", "until"})
@@ -261,7 +387,9 @@ class _Builder:
         self.stack: "list[_Frame]" = []
         self.statements: "list[Statement]" = []
         self.next_block = 1
-        self.pending_func = False
+        self.pending_func = ""
+        self.first = 0  # the first statement of the present ``a && b || c`` list
+        self.heredocs: "list[str]" = []  # bodies of the present line that no command has taken yet
 
     def new_body(self) -> int:
         self.next_block += 1
@@ -274,17 +402,28 @@ class _Builder:
         return TOP_LEVEL
 
     def push(self, kind: str, body: bool = False) -> None:
-        func = kind == "brace" and self.pending_func
-        self.pending_func = self.pending_func and not func
-        self.stack.append(_Frame(kind, self.new_body() if body else None, func))
+        func = self.pending_func if kind in ("brace", "sub") else ""
+        self.pending_func = "" if func else self.pending_func
+        self.stack.append(_Frame(kind, self.new_body() if body else None, func, self.first))
 
-    def pop(self) -> None:
-        if self.stack:
-            self.stack.pop()
+    def pop(self) -> str:
+        """Leave the innermost body; its kind, "" when none is open."""
+        if not self.stack:
+            return ""
+        frame = self.stack.pop()
+        self.first = frame.first
+        return frame.kind
 
     def pop_through(self, kind: str) -> None:
-        while self.stack and self.stack.pop().kind != kind:
+        while self.stack and self.pop() != kind:
             pass
+
+    def separated(self, sep: str) -> None:
+        """A command ended with *sep*: the failure of what stands in front of ``||`` is handled, and ``;`` begins a new list."""
+        if sep == "||":
+            self.statements[self.first :] = [replace(statement, handled=True) for statement in self.statements[self.first :]]
+        elif sep not in ("&&", "|", ")"):
+            self.first = len(self.statements)
 
     def keyword(self, words: "list[str]") -> "Optional[list[str]]":
         """Apply the structural keyword at the head of *words*; the words left, or None when the head is no keyword."""
@@ -314,13 +453,13 @@ class _Builder:
     def function_header(self, words: "list[str]") -> "Optional[list[str]]":
         head = words[0]
         if head == "function" and len(words) > 1:
-            self.pending_func = True
+            self.pending_func = words[1].removesuffix("()")
             return words[3:] if words[2:3] == ["()"] else words[2:]
-        if head.endswith("()") and len(head) > 2:
-            self.pending_func = True
+        if head.endswith("()") and len(head) > 2 and "=" not in head:  # NAME=() is an empty array
+            self.pending_func = head[:-2]
             return words[1:]
         if words[1:2] == ["()"]:
-            self.pending_func = True
+            self.pending_func = head
             return words[2:]
         return None
 
@@ -331,8 +470,17 @@ class _Builder:
     def emit(self, line: int, words: "list[str]", conditional: bool) -> None:
         if not words:
             return
-        in_function = any(f.func for f in self.stack)
-        self.statements.append(Statement(line, " ".join(words), self.current_block(), conditional, in_function))
+        function = next((f.func for f in reversed(self.stack) if f.func), "")
+        handled = words[0] == "!" or any(f.kind in _OPENS_WITH_CONDITION and f.body is None for f in self.stack)
+        text = " ".join(words)
+        opened = _heredoc_count(text)
+        fed, self.heredocs = self.heredocs[:opened], self.heredocs[opened:]
+        within = tuple(f.body for f in self.stack if f.body is not None)
+        subshells = tuple(f.body for f in self.stack if f.body is not None and f.kind == "sub")
+        heredoc = fed[-1] if fed else ""
+        self.statements.append(
+            Statement(line, text, self.current_block(), conditional, bool(function), tuple(words), heredoc, within, subshells, function, handled)
+        )
 
     def segment(self, line: int, words: "list[str]", sep: str, conditional: bool) -> None:
         while words:
@@ -350,13 +498,16 @@ class _Builder:
             return
         if words == ["}"] or words == [")"]:
             return
-        self.emit(line, words, conditional)
+        closes = words[-1:] == ["}"] and bool(self.stack) and self.stack[-1].kind == "brace"  # PowerShell: `if (...) { command }`
+        self.emit(line, words[:-1] if closes else words, conditional)
+        if closes:
+            self.pop()
 
     def case_pattern(self, words: "list[str]", sep: str) -> None:
         if words and words[0] == "esac":
             self.pop_through("case")
         elif sep == ")":
-            self.stack.append(_Frame("clause", self.new_body()))
+            self.push("clause", body=True)
 
 
 def _close_after(builder: _Builder, sep: str) -> None:
@@ -366,13 +517,14 @@ def _close_after(builder: _Builder, sep: str) -> None:
     elif sep == ")" and top is not None and top.kind == "sub":
         builder.pop()
     elif sep == "(":
-        builder.stack.append(_Frame("sub", builder.new_body()))
+        builder.push("sub", body=True)
 
 
 def parse_shell(lines: "list[str]") -> "list[Statement]":
     """The simple commands of a shell script in source order, each with the body it sits in (see the module docstring)."""
     builder = _Builder()
-    for start, text in logical_lines(lines):
+    for start, text, bodies in _lines_and_heredocs(lines):
+        builder.heredocs = bodies
         words: "list[str]" = []
         conditional = False
         for kind, value in _Lexer(text).run():
@@ -384,9 +536,12 @@ def parse_shell(lines: "list[str]") -> "list[Statement]":
             else:
                 builder.segment(start, words, value, conditional)
                 _close_after(builder, value)
+            builder.separated(value)
             conditional = value in ("&&", "||")
             words = []
         builder.segment(start, words, "\n", conditional)
+        if words:
+            builder.separated("\n")
     return builder.statements
 
 
