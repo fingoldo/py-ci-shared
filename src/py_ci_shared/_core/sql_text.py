@@ -49,7 +49,7 @@ class _StatementReader(TextReader):
             return node.left
         if not isinstance(node, ast.Call):
             return node
-        if node.args and ImportAliases.from_tree(self.tree).called(node) in _WRAPPERS:
+        if node.args and ImportAliases.from_tree(self.tree).is_called(node, _WRAPPERS):
             return node.args[0]
         # text("...").bindparams(...), SQL("...").format(...); of ", ".join(columns) the receiver is only the separator
         return node.func.value if isinstance(node.func, ast.Attribute) and node.func.attr != "join" else node

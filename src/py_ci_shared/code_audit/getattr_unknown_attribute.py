@@ -240,7 +240,7 @@ def _open_function(
 
 def _in_tree_bindings(node: ast.AST, plain: set[str], aliases: ImportAliases) -> set[str]:
     """The names an annotated assignment or a constructor call binds to an in-tree class instance."""
-    names = {name for name, value in assigned_names(node) if isinstance(value, ast.Call) and aliases.called(value) in plain}
+    names = {name for name, value in assigned_names(node) if isinstance(value, ast.Call) and aliases.is_called(value, plain)}
     if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and annotated_class(node.annotation, aliases) in plain:
         names.add(node.target.id)
     return names
@@ -261,7 +261,7 @@ def _module_receiver_names(tree: ast.Module) -> set[str]:
     the same provable miss as reading it off an in-tree class, since the module's globals are all
     written here."""
     aliases = ImportAliases.from_tree(tree)
-    return {name for name, value in name_bindings(tree) if isinstance(value, ast.Subscript) and aliases.called(value.value) == "modules"}
+    return {name for name, value in name_bindings(tree) if isinstance(value, ast.Subscript) and aliases.is_called(value.value, "modules")}
 
 
 def _unknown_name_getattrs(tree: ast.AST, known: set[str]) -> list[tuple[ast.Call, str]]:

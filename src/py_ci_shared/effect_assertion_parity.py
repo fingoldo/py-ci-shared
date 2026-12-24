@@ -247,8 +247,7 @@ class _Performed:
         else:
             effect = self._of_function(func if isinstance(func, ast.Name) else call.func, call)
         handed = []
-        runner = self.aliases.called(call) or ""
-        if runner in _RUNNERS or "retry" in runner.lower():
+        if any(runner in _RUNNERS or "retry" in runner.lower() for runner in self.aliases.called_names(call)):
             handed = [self._of_method(arg, call.args[position:], call.keywords) for position, arg in enumerate(call.args, 1)]
             handed += [self._of_method(keyword.value, (), call.keywords) for keyword in call.keywords]
         yield from filter(None, [effect, *handed])
@@ -257,7 +256,7 @@ class _Performed:
         """``(conn, "commit")`` for ``conn.commit`` and for ``getattr(conn, "commit")``."""
         if isinstance(func, ast.Attribute):
             return func.value, func.attr
-        if isinstance(func, ast.Call) and self.aliases.called(func) == "getattr" and len(func.args) > 1:
+        if isinstance(func, ast.Call) and self.aliases.is_called(func, "getattr") and len(func.args) > 1:
             return func.args[0], text_of(func.args[1], self.tree) or ""
         return None
 
@@ -285,7 +284,7 @@ class _Performed:
         """Whether ``base.name`` is no driver's: *base* is a module of this repository, or an object of a class of this file that defines the method itself."""
         if isinstance(base, ast.Name) and base.id in ("self", "cls"):
             return any(base in _own_code(cls) for cls in self._classes_with(name))
-        if isinstance(base, ast.Call) and self.aliases.called(base) == "super":  # super().commit() is the driver's, unless the base class stands in this file
+        if isinstance(base, ast.Call) and self.aliases.is_called(base, "super"):  # super().commit() is the driver's, unless the base class stands in this file
             names = {cls.name for cls in self._classes_with(name)}
             return any(base in _own_code(cls) and any(final_name(parent) in names for parent in cls.bases) for cls in nodes_of(self.tree, ast.ClassDef))
         made_by = value_behind(base, self.tree)

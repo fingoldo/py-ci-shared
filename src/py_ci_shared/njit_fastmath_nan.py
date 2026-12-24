@@ -98,7 +98,7 @@ def _nan_mention(func: ast.AST, aliases: ImportAliases) -> Optional[ast.AST]:
         if isinstance(node, ast.Attribute) and node.attr in _NAN_TESTS:
             return node
         # `from numpy import isnan`; a local `inf` is a name like any other.
-        if isinstance(node, ast.Name) and aliases.is_imported(node.id) and aliases.called(node) in _NAN_TESTS:
+        if isinstance(node, ast.Name) and aliases.is_imported(node.id) and aliases.is_called(node, _NAN_TESTS):
             return node
         if isinstance(node, ast.Compare) and _is_self_comparison(node):
             return node

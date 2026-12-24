@@ -26,7 +26,7 @@ def _is_resource_call(call: ast.Call, aliases: ImportAliases) -> bool:
       ``io.open``, ``gzip.open``, ``codecs.open``: each leaks a handle exactly as bare ``open`` does
     * ``socket.socket(...)``
     """
-    if aliases.called(call) in {"open", "Popen", "NamedTemporaryFile", "TemporaryFile", "SpooledTemporaryFile"}:
+    if aliases.is_called(call, {"open", "Popen", "NamedTemporaryFile", "TemporaryFile", "SpooledTemporaryFile"}):
         return True
     # `socket.socket(...)` only -- a bare `socket(...)` that no import explains is too ambiguous to claim.
     return aliases.qualified_name(call) == "socket.socket"

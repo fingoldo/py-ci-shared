@@ -91,10 +91,10 @@ def _filled_outside(mapping: ast.expr, tree: ast.Module) -> bool:
     seen = [mapping, value]
     if isinstance(value, ast.BoolOp):  # response.headers or {}
         seen += value.values
-    elif isinstance(value, ast.Call) and aliases.called(value) in {"dict", "copy"}:
+    elif isinstance(value, ast.Call) and aliases.is_called(value, {"dict", "copy"}):
         copied = argument(value, 0) or (value.func.value if isinstance(value.func, ast.Attribute) else value)
         seen += [copied, value_behind(copied, tree)]
-    return any(aliases.called(node) in _FILLED_OUTSIDE for node in seen)
+    return any(aliases.is_called(node, _FILLED_OUTSIDE) for node in seen)
 
 
 def _asked_for(call: ast.Call, found: _Fields, tree: ast.Module, ours: set[int]) -> "ast.Constant | None":

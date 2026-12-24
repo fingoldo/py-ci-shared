@@ -47,13 +47,12 @@ def _assertion_nodes(func: ast.AST, aliases: ImportAliases) -> list[ast.AST]:
         if isinstance(node, ast.Assert):
             found.append(node)
         elif isinstance(node, ast.Call):
-            name = aliases.called(node) or ""
-            if any(name.startswith(prefix) or name == prefix for prefix in _ASSERT_CALLS):
+            if any(name.startswith(_ASSERT_CALLS) for name in aliases.called_names(node)):
                 found.append(node)
         elif isinstance(node, (ast.With, ast.AsyncWith)):
             for item in node.items:
                 call = item.context_expr
-                if isinstance(call, ast.Call) and aliases.called(call) in {"raises", "warns"}:
+                if isinstance(call, ast.Call) and aliases.is_called(call, {"raises", "warns"}):
                     found.append(node)
     return found
 
@@ -83,7 +82,7 @@ def _cannot_be_empty(node: ast.expr, known: set[str], aliases: ImportAliases) ->
     if _is_nonempty_literal(node):
         return True
     if isinstance(node, (ast.Name, ast.Attribute)):
-        return aliases.called(node) in known
+        return aliases.is_called(node, known)
     if isinstance(node, ast.Call):
         func = node.func
         # `REGISTRY.items()` is as non-empty as `REGISTRY`.

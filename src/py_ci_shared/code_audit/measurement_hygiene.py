@@ -66,7 +66,7 @@ def scan_regex_integer_parse(
             if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
             for call in walk_nodes(fn):
-                if not (isinstance(call, ast.Call) and ImportAliases.from_tree(tree).called(call) in {"search", "match", "findall", "fullmatch"}):
+                if not (isinstance(call, ast.Call) and ImportAliases.from_tree(tree).is_called(call, {"search", "match", "findall", "fullmatch"})):
                     continue
                 pattern = constant_of(argument(call, 0, "pattern"), tree)
                 if pattern is None or not isinstance(pattern.value, str) or not _BARE_DIGITS_RE.match(pattern.value.replace("\\\\", "\\")):

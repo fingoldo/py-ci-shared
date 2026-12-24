@@ -101,7 +101,7 @@ def _is_this_module(node: ast.expr, tree: ast.Module) -> bool:
     if isinstance(node, ast.Subscript):
         key: "ast.expr | None" = node.slice if getattr(node.value, "attr", getattr(node.value, "id", "")) == "modules" else None
     else:
-        key = argument(node, 0, "name") if isinstance(node, ast.Call) and ImportAliases.from_tree(tree).called(node) == "import_module" else None
+        key = argument(node, 0, "name") if isinstance(node, ast.Call) and ImportAliases.from_tree(tree).is_called(node, "import_module") else None
     return isinstance(key, ast.Name) and key.id == "__name__"
 
 

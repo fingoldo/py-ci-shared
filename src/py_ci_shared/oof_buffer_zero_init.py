@@ -56,14 +56,14 @@ def _buffers(func: ast.AST, aliases: ImportAliases) -> dict[str, tuple[int, str]
     out: dict[str, tuple[int, str]] = {}
     for node in nodes_of(func, *ASSIGNMENTS):
         for name, value in assigned_names(node):
-            ctor = aliases.called(value) if isinstance(value, ast.Call) else None
-            if ctor in _BUFFER_CTORS and _OOF_NAME.search(name):
-                out[name] = (getattr(node, "lineno", 0), ctor or "")
+            ctor = next((known for known in aliases.called_names(value) if known in _BUFFER_CTORS), None) if isinstance(value, ast.Call) else None
+            if ctor is not None and _OOF_NAME.search(name):
+                out[name] = (getattr(node, "lineno", 0), ctor)
     return out
 
 
 def _is_full_partition(node: ast.AST, aliases: ImportAliases) -> bool:
-    return isinstance(node, ast.Call) and aliases.called(node) in _FULL_PARTITION
+    return isinstance(node, ast.Call) and aliases.is_called(node, _FULL_PARTITION)
 
 
 def _local_partition_names(func: ast.AST, aliases: ImportAliases) -> set[str]:

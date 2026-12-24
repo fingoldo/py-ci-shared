@@ -43,7 +43,7 @@ def _kind(call: ast.Call, aliases: ImportAliases) -> Optional[str]:
     """``patch``, ``object``, ``multiple``, ``setattr`` or ``delattr``; ``None`` for any other call."""
     called = aliases.called(call)
     if called in ("object", "multiple"):
-        return called if isinstance(call.func, ast.Attribute) and aliases.called(call.func.value) == "patch" else None
+        return called if isinstance(call.func, ast.Attribute) and aliases.is_called(call.func.value, "patch") else None
     return called if called in ("patch", "setattr", "delattr") else None
 
 
@@ -57,7 +57,7 @@ def _creates(call: ast.Call, kind: str, name: str, tree: ast.AST) -> bool:
 
 def _put_there(value: Optional[ast.expr], aliases: ImportAliases) -> Optional[ast.expr]:
     """*value*, without ``DEFAULT``, which asks ``patch`` for a mock."""
-    return None if value is None or aliases.called(value) == "DEFAULT" else value
+    return None if value is None or aliases.is_called(value, "DEFAULT") else value
 
 
 def _dotted(text: Optional[str]) -> "Optional[tuple[str, str]]":

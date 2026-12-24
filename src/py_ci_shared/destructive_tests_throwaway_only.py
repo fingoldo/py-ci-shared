@@ -251,7 +251,7 @@ def _call_facts(
     if name in accessors or (name == "usefixtures" and any(isinstance(a, ast.Constant) and a.value in accessors for a in node.args)):
         facts.throwaway_calls += 1
         facts.dsn_evidence = True
-    elif name in forbidden:
+    elif aliases.is_called(node, forbidden):
         facts.production.append((node.lineno, f"calls `{name}()`, the production DSN"))
         facts.dsn_evidence = True
 
@@ -349,7 +349,7 @@ def _guarded_dirs(roots: Sequence[Path], repo_root: Path, guards: frozenset[str]
             for node in shared_walk(tree):
                 if not (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("pytest_")):
                     continue
-                if any(isinstance(c, ast.Call) and aliases.called(c) in guards for c in shared_walk(node)):
+                if any(isinstance(c, ast.Call) and aliases.is_called(c, guards) for c in shared_walk(node)):
                     rel = conftest.resolve().relative_to(repo_root.resolve()).as_posix()
                     dirs.add(posixpath.dirname(rel))
     return dirs

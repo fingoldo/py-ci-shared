@@ -50,7 +50,7 @@ def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases) -> list[Fin
         if any(isinstance(n, ast.Attribute) and n.attr == "rowcount" for n in walk(scope)):
             continue
         for call in walk(scope):
-            if not isinstance(call, ast.Call) or aliases.called(call) not in _RUNNERS:
+            if not isinstance(call, ast.Call) or not aliases.is_called(call, _RUNNERS):
                 continue
             match = _WRITE.match(executed_sql(call, tree, unknown=""))
             if match and (call.lineno, call.col_offset) not in seen:

@@ -53,11 +53,11 @@ def _rank_like(name: str) -> bool:
 
 
 def _is_order_call(node: ast.AST, aliases: ImportAliases) -> bool:
-    return isinstance(node, ast.Call) and aliases.called(node) in _ORDER_CALLS
+    return isinstance(node, ast.Call) and aliases.is_called(node, _ORDER_CALLS)
 
 
 def _has_range(node: ast.AST, aliases: ImportAliases) -> bool:
-    return any(isinstance(n, ast.Call) and aliases.called(n) in _RANGE_CALLS for n in shared_walk(node))
+    return any(isinstance(n, ast.Call) and aliases.is_called(n, _RANGE_CALLS) for n in shared_walk(node))
 
 
 def _scattered(func: ast.AST, aliases: ImportAliases) -> Iterator[tuple[ast.stmt, str]]:

@@ -117,7 +117,7 @@ class _Ctx:
         return name.lower().startswith(self.prefixes)
 
     def is_environ(self, node: ast.expr) -> bool:
-        return self.aliases.called(value_behind(node, self.tree)) == "environ"
+        return self.aliases.is_called(value_behind(node, self.tree), "environ")
 
 
 def _boolean_literals(node: ast.AST) -> bool:
@@ -289,7 +289,7 @@ def _around(call: ast.Call, ctx: _Ctx) -> str | None:
                 return "" if _answers(handler.body) else "the handler takes another value without a word"
         if isinstance(parent, (ast.With, ast.AsyncWith)):
             managers = [item.context_expr for item in parent.items if isinstance(item.context_expr, ast.Call)]
-            if any(ctx.aliases.called(m) == "suppress" and any(_catches_a_typo(kind, ctx.tree) for kind in m.args) for m in managers):
+            if any(ctx.aliases.is_called(m, "suppress") and any(_catches_a_typo(kind, ctx.tree) for kind in m.args) for m in managers):
                 return "suppress() drops the value without a word"
         child, parent = parent, parent_of(ctx.tree, parent)
     return None

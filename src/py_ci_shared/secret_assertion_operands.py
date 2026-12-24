@@ -145,7 +145,7 @@ def _harmless_env_read(node: ast.AST, literals: "dict[str, list[str]]", aliases:
     a non-secret name is harmless. A secret-shaped name, or a read whose name is not a literal, stays tainted."""
     if isinstance(node, ast.Subscript) and _is_environ(node.value, aliases):
         key: ast.AST = node.slice
-    elif isinstance(node, ast.Call) and node.args and (aliases.called(node) in _ENV_GETTERS or _is_method_of_environ(node, frozenset({"get"}), aliases)):
+    elif isinstance(node, ast.Call) and node.args and (aliases.is_called(node, _ENV_GETTERS) or _is_method_of_environ(node, frozenset({"get"}), aliases)):
         key = node.args[0]
     else:
         return False
@@ -198,7 +198,7 @@ class _Taint:
 
     def _call_tainted(self, node: ast.Call) -> bool:
         name = _call_name(node.func)
-        if self._is_resolver(name) or self._is_resolver(self.aliases.called(node)):
+        if self._is_resolver(name) or any(map(self._is_resolver, self.aliases.called_names(node))):
             return True
         if isinstance(node.func, ast.Name) and name in _CARRYING_BUILTINS:
             return any(self.is_tainted(a) for a in node.args)

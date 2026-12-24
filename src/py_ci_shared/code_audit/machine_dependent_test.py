@@ -72,7 +72,7 @@ _WALL_CLOCK_SLEEP_SECONDS = 0.1
 
 def _is_timer_call(node: ast.AST, aliases: ImportAliases) -> bool:
     """Whether ``node`` is a ``<module>.perf_counter()`` / ``.time()`` / ... clock reading, or the function imported from ``time``."""
-    if not isinstance(node, ast.Call) or aliases.called(node) not in _TIMER_FUNCS:
+    if not isinstance(node, ast.Call) or not aliases.is_called(node, _TIMER_FUNCS):
         return False
     return isinstance(node.func, ast.Attribute) or (aliases.qualified_name(node) or "").startswith("time.")
 
@@ -188,7 +188,7 @@ def scan_wall_clock_assertion(
 
 def _is_wall_clock_sleep(node: ast.AST, tree: ast.Module) -> bool:
     """A ``time.sleep``-style call whose literal argument (or the constant it names) is a real wall-clock interval."""
-    if not isinstance(node, ast.Call) or ImportAliases.from_tree(tree).called(node) != "sleep":
+    if not isinstance(node, ast.Call) or not ImportAliases.from_tree(tree).is_called(node, "sleep"):
         return False
     interval = constant_of(argument(node, 0, "delay"), tree)
     if interval is None or not isinstance(interval.value, (int, float)) or isinstance(interval.value, bool):

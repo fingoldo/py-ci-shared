@@ -257,6 +257,31 @@ def test_called_is_the_last_name_as_the_module_spells_it(source, last):
     assert aliases.called(call) == aliases.called(call.func if last else call) == last
 
 
+@pytest.mark.parametrize(
+    "imports, here_and_there, there",
+    [
+        ("from numba import njit as fast\n", ("fast", "njit"), ("njit",)),
+        ("from ._jit import cached_njit as fast\n", ("fast", "cached_njit"), ("cached_njit",)),
+        ("try:\n    from numba import njit as fast\nexcept ImportError:\n    from ._compat import noop as fast\n", ("fast", "njit", "noop"), ("njit", "noop")),
+        ("", ("fast",), ("fast",)),
+    ],
+)
+def test_a_function_goes_by_its_name_here_and_in_each_module_it_can_come_from(imports, here_and_there, there):
+    tree = ast.parse(imports + "fast(f)\n")
+    call, aliases = tree.body[-1].value, ImportAliases.from_tree(tree)
+    assert aliases.called_names(call) == aliases.called_names(call.func) == here_and_there
+    assert aliases.defined_names(call) == there
+    assert all(aliases.is_called(call, name) and aliases.is_called(call, {name, "other"}) for name in here_and_there)
+    assert not aliases.is_called(call, "fas") and not aliases.is_called(call, "faster")  # a text is one name, not a set of letters
+
+
+def test_what_has_no_name_goes_by_none():
+    call = ast.parse("table[0](1)").body[0].value
+    aliases = ImportAliases()
+    assert aliases.called_names(call) == aliases.defined_names(call) == ()
+    assert not aliases.is_called(call, "table")
+
+
 @pytest.mark.parametrize("asked", ["never", "by qualified_name", "by value_of"])
 def test_a_tree_is_freed_once_nobody_holds_it(asked):
     """The scoped aliases lie in the memo of their tree. When they held the tree as well, each tree that a gate had asked about stayed for the whole run, and

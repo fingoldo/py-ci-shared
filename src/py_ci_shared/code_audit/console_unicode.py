@@ -51,7 +51,7 @@ def _console_stream(call: ast.Call, aliases: ImportAliases) -> Optional[str]:
     if method in _LOG_METHOD_NAMES and (isinstance(call.func, ast.Attribute) or name.startswith("logging.")):
         return "stderr"
     if method == "print" and isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Call):
-        return "stdout" if aliases.called(call.func.value) == "Console" else None
+        return "stdout" if aliases.is_called(call.func.value, "Console") else None
     return None
 
 

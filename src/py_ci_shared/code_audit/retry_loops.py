@@ -66,7 +66,7 @@ def _loop_has_bounding_raise(loop: ast.While) -> bool:
 
 def _is_sleep(node: ast.AST, aliases: ImportAliases) -> bool:
     """True for a call of a function or method named ``sleep``."""
-    return isinstance(node, ast.Call) and aliases.called(node) == "sleep"
+    return isinstance(node, ast.Call) and aliases.is_called(node, "sleep")
 
 
 def _try_has_sleep_or_continue(node: ast.AST, aliases: ImportAliases) -> bool:

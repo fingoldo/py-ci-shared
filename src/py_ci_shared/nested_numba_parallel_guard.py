@@ -67,7 +67,7 @@ def _is_parallel_true(call: ast.Call) -> bool:
 
 
 def _is_kernel(fn: "ast.FunctionDef | ast.AsyncFunctionDef", aliases: ImportAliases) -> bool:
-    return any(isinstance(d, ast.Call) and aliases.called(d) in _JIT_NAMES and _is_parallel_true(d) for d in fn.decorator_list)
+    return any(isinstance(d, ast.Call) and aliases.is_called(d, _JIT_NAMES) and _is_parallel_true(d) for d in fn.decorator_list)
 
 
 def _guarded_calls(fn: ast.AST, guard: str, aliases: ImportAliases) -> "set[int]":
@@ -76,7 +76,7 @@ def _guarded_calls(fn: ast.AST, guard: str, aliases: ImportAliases) -> "set[int]
     for node in walk(fn):
         if not isinstance(node, (ast.With, ast.AsyncWith)):
             continue
-        if any(isinstance(i.context_expr, ast.Call) and aliases.called(i.context_expr) == guard for i in node.items):
+        if any(isinstance(i.context_expr, ast.Call) and aliases.is_called(i.context_expr, guard) for i in node.items):
             out.update(id(c) for c in walk(node) if isinstance(c, ast.Call))
     return out
 
@@ -89,22 +89,20 @@ def _joblib_threads(call: ast.Call) -> bool:
 
 
 def _pool_rule(call: ast.Call, aliases: ImportAliases) -> Optional[str]:
-    name = aliases.called(call)
-    if name in _EXECUTORS:
+    if aliases.is_called(call, _EXECUTORS):
         return RULE_EXECUTOR
-    if name == "Thread":
+    if aliases.is_called(call, "Thread"):
         return RULE_THREAD
-    return RULE_JOBLIB if name == "Parallel" and _joblib_threads(call) else None
+    return RULE_JOBLIB if aliases.is_called(call, "Parallel") and _joblib_threads(call) else None
 
 
 def _callees(fn: ast.AST, guard: str, aliases: ImportAliases) -> "set[str]":
     """Names called in *fn* outside the guard, plus bare names handed to any call (`pool.map(work, xs)`, `Thread(target=work)`, `delayed(work)`): a pool worker calls them."""
     guarded = _guarded_calls(fn, guard, aliases)
     calls = [c for c in walk(fn) if isinstance(c, ast.Call)]
-    out = {aliases.called(c) or "" for c in calls if id(c) not in guarded}
+    out = {name for c in calls if id(c) not in guarded for name in aliases.defined_names(c)}
     for c in calls:
-        out |= {aliases.called(value) or "" for value in (*c.args, *(k.value for k in c.keywords)) if isinstance(value, ast.Name)}
-    out.discard("")
+        out |= {name for value in (*c.args, *(k.value for k in c.keywords)) if isinstance(value, ast.Name) for name in aliases.defined_names(value)}
     return out
 
 

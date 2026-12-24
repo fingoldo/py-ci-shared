@@ -18,9 +18,9 @@ from __future__ import annotations
 
 import ast
 import weakref
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from pathlib import Path
-from typing import NamedTuple, Optional
+from typing import NamedTuple, Optional, Union
 
 from .assignments import assigned
 from .node_index import child_nodes, nodes_of, parent_map, tree_memo
@@ -232,11 +232,34 @@ class ImportAliases:
         """The last name of a callee (or of its ``Call``) as the module it comes from spells it: ``_njit`` is ``njit`` after
         ``from numba import njit as _njit``, ``np.sort`` is ``sort``. ``None`` for a subscript or a call result.
 
-        For a rule that knows a function by its name wherever it comes from. The name a function has in THIS file is ``call_names.func_name``."""
+        For a text, and for a name that is looked up where it is defined. A rule that knows a function by its name asks :meth:`is_called`: a file can
+        import a wrapper of its own under that name. The name a function has in THIS file is ``call_names.func_name``."""
         func = node.func if isinstance(node, ast.Call) else node
         if isinstance(func, ast.Name):
             return self.mapping.get(func.id, func.id).rpartition(".")[2]
         return func.attr if isinstance(func, ast.Attribute) else None
+
+    def called_names(self, node: ast.AST) -> "tuple[str, ...]":
+        """Every last name a callee (or its ``Call``) goes by: the one in this file, then the one in each module that it can come from. Empty for a
+        subscript or a call result."""
+        func = node.func if isinstance(node, ast.Call) else node
+        if isinstance(func, ast.Name):
+            return (func.id, *(target.rpartition(".")[2] for target in self._targets.get(func.id, ())))
+        return (func.attr,) if isinstance(func, ast.Attribute) else ()
+
+    def defined_names(self, node: ast.AST) -> "tuple[str, ...]":
+        """The last name of a callee (or its ``Call``) in each module that it can come from; its own name when no import binds it. For a look-up among
+        functions that are known by the name of their ``def``."""
+        names = self.called_names(node)
+        return names[1:] or names
+
+    def is_called(self, node: ast.AST, known: "Union[str, Collection[str]]") -> bool:
+        """Whether a callee (or its ``Call``) goes by a *known* name, here or in a module that it can come from.
+
+        ``_njit`` is ``njit`` after ``from numba import njit as _njit``, and ``njit`` is one after ``from ._jit import cached_njit as njit`` and after
+        ``try: from numba import njit`` / ``except ImportError: from ._compat import noop as njit``."""
+        names = (known,) if isinstance(known, str) else known
+        return any(name in names for name in self.called_names(node))
 
     def qualified_names(self, node: ast.AST) -> "tuple[str, ...]":
         """Every dotted target the chain can have, in source order: more than one when the name is imported more than once where it is bound.

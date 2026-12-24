@@ -435,7 +435,7 @@ class Project:
         aliases = ImportAliases.from_tree(tree, package=module.package or None)
         for node in nodes_of(tree, ast.Name, ast.Attribute):
             around = parent_of(tree, node)
-            if aliases.called(node) not in names or not isinstance(node.ctx, ast.Load) or isinstance(around, ast.Attribute):
+            if not aliases.is_called(node, names) or not isinstance(node.ctx, ast.Load) or isinstance(around, ast.Attribute):
                 continue
             if aliases.is_imported(head_name(node) or ""):
                 found = self.functions(aliases.qualified_name(node) or "", module.folder)

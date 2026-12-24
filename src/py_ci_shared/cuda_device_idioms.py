@@ -79,7 +79,7 @@ def _value_of(expr: Optional[ast.expr], tree: ast.AST) -> Optional[ast.AST]:
 
 
 def _device_id_hit(call: ast.Call, aliases: ImportAliases, tree: ast.AST) -> bool:
-    device = _value_of(argument(call, 0, "device", "device_id"), tree) if aliases.called(call) in _DEVICE_CALLS else None
+    device = _value_of(argument(call, 0, "device", "device_id"), tree) if aliases.is_called(call, _DEVICE_CALLS) else None
     return device is not None and _int(device) is not None
 
 

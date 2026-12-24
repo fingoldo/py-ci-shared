@@ -107,7 +107,7 @@ def _max_length(annotation: Optional[ast.AST], default: Optional[ast.AST], alias
     if annotation is not None:
         nodes.extend(n for n in shared_walk(annotation) if isinstance(n, ast.Call))
     for node in nodes:
-        if isinstance(node, ast.Call) and aliases.called(node) in _BOUND_FACTORIES:
+        if isinstance(node, ast.Call) and aliases.is_called(node, _BOUND_FACTORIES):
             for kw in node.keywords:
                 if kw.arg == "max_length" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, int):
                     return int(kw.value.value)
@@ -116,10 +116,10 @@ def _max_length(annotation: Optional[ast.AST], default: Optional[ast.AST], alias
 
 def _is_non_url_source(annotation: Optional[ast.AST], default: Optional[ast.AST], aliases: ImportAliases) -> bool:
     """A parameter FastAPI reads from the body, a header, a cookie or a dependency is not text in the URL."""
-    if default is not None and aliases.called(default) in _NOT_URL_PARAMS:
+    if default is not None and aliases.is_called(default, _NOT_URL_PARAMS):
         return True
     if annotation is not None:
-        return any(isinstance(n, ast.Call) and aliases.called(n) in _NOT_URL_PARAMS for n in shared_walk(annotation))
+        return any(isinstance(n, ast.Call) and aliases.is_called(n, _NOT_URL_PARAMS) for n in shared_walk(annotation))
     return False
 
 

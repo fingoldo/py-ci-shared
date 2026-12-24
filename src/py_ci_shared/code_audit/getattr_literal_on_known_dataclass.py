@@ -39,7 +39,7 @@ def _class_shapes(tree: ast.Module) -> tuple[dict[str, set[str]], dict[str, set[
         # win, so an unrelated namesake can never make a correct read look like a miss.
         members.setdefault(node.name, set()).update(module_level_names(node))
         bases.setdefault(node.name, set()).update(base_names(node, aliases))
-        if any(aliases.called(dec) == "dataclass" for dec in node.decorator_list):
+        if any(aliases.is_called(dec, "dataclass") for dec in node.decorator_list):
             decorated.add(node.name)
     return members, bases, decorated
 

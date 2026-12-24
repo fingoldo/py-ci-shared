@@ -44,15 +44,14 @@ def _findings_in(tree: ast.Module, rel: str, lines: "list[str]") -> "list[Findin
     aliases = ImportAliases.from_tree(tree)
     for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
         calls = list(nodes_of(fn, ast.Call))
-        if not any(aliases.called(c) in SORTS for c in calls):
+        if not any(aliases.is_called(c, SORTS) for c in calls):
             continue
         for call in calls:
-            name = aliases.called(call)
-            if name not in BLOCK_SIZERS or any(kw.arg == "slack" for kw in call.keywords):
+            if not aliases.is_called(call, BLOCK_SIZERS) or any(kw.arg == "slack" for kw in call.keywords):
                 continue
             if has_marker(lines, MARKER, *own_lines(call)):
                 continue
-            message = f"{name}(...) sizes a block in a function that sorts on the device without declaring the sort's scratch: pass `slack=<factor>` or mark `# slack-ok: <reason>`"
+            message = f"{aliases.called(call)}(...) sizes a block in a function that sorts on the device without declaring the sort's scratch: pass `slack=<factor>` or mark `# slack-ok: <reason>`"
             found.setdefault(call.lineno, Finding(rel, call.lineno, RULE, message))
     return list(found.values())
 

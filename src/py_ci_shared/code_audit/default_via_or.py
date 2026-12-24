@@ -359,7 +359,7 @@ def _lhs_is_documented_safe(lhs: ast.AST, aliases: ImportAliases) -> bool:
     ``abs``) so ``int(os.cpu_count() or 1)`` and
     ``max(1, np.std(arr) or 1.0)`` both resolve correctly."""
     lhs = _unwrap_lhs(lhs)
-    return isinstance(lhs, ast.Call) and aliases.called(lhs) in _DOCUMENTED_SAFE_LHS_FUNCS
+    return isinstance(lhs, ast.Call) and aliases.is_called(lhs, _DOCUMENTED_SAFE_LHS_FUNCS)
 
 
 # --- boolean-context exclusion ------------------------------------------

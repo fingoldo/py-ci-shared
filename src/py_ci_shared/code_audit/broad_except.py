@@ -30,7 +30,7 @@ def _is_log_call(node: ast.AST, methods: frozenset[str], aliases: ImportAliases)
     happens to be called ``error`` is neither."""
     if not isinstance(node, ast.Call) or not (isinstance(node.func, ast.Attribute) or aliases.is_imported(getattr(node.func, "id", ""))):
         return False
-    return aliases.called(node) in methods
+    return aliases.is_called(node, methods)
 
 
 def _has_log_call(stmts: list[ast.stmt], aliases: ImportAliases, methods: frozenset[str] = _LOG_METHODS) -> bool:
@@ -194,7 +194,7 @@ def _try_body_is_best_effort_op(try_body: list[ast.stmt], aliases: ImportAliases
     if len(try_body) != 1:
         return False
     s = try_body[0]
-    return isinstance(s, ast.Expr) and isinstance(s.value, ast.Call) and aliases.called(s.value) in _BEST_EFFORT_OPS
+    return isinstance(s, ast.Expr) and isinstance(s.value, ast.Call) and aliases.is_called(s.value, _BEST_EFFORT_OPS)
 
 
 _DOCUMENTED_RATIONALE_MARKERS = (

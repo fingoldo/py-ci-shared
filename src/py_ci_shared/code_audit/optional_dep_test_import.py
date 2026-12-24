@@ -28,7 +28,7 @@ def _importorskip_roots(stmt: ast.stmt, aliases: ImportAliases, tree: ast.Module
     """The top-level package names a statement guards with ``importorskip("<name>")``; a call inside a function does not run when the module is imported."""
     if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
         return set()
-    calls = [node for node in walk_nodes(stmt) if isinstance(node, ast.Call) and aliases.called(node) == "importorskip"]
+    calls = [node for node in walk_nodes(stmt) if isinstance(node, ast.Call) and aliases.is_called(node, "importorskip")]
     names = [constant_of(argument(call, 0, "modname"), tree) for call in calls]
     return {name.value.split(".")[0] for name in names if name is not None and isinstance(name.value, str)}
 

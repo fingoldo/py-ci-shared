@@ -135,7 +135,7 @@ def _bound_kernels(values: "list[ast.AST]", functions: "dict[str, ast.AST]", tre
 
 def _is_unchecked(call: ast.Call, tree: ast.Module, aliases: ImportAliases) -> bool:
     """Whether *call* asks for a block size that need not be a power of two."""
-    return aliases.called(call) == _HELPER and bool(call.args) and not _pow2_arg(call, tree)
+    return aliases.is_called(call, _HELPER) and bool(call.args) and not _pow2_arg(call, tree)
 
 
 def _goes_on_as_it_is(call: ast.Call, tree: ast.Module, local: "dict[str, list[ast.AST]]") -> bool:

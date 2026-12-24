@@ -74,13 +74,12 @@ def _has_any_check(func: ast.AST, asserting_calls: frozenset[str], aliases: Impo
         if isinstance(node, ast.Assert):
             return True
         if isinstance(node, ast.Call):
-            name = aliases.called(node) or ""
             # lstrip("_") so a PRIVATE assertion helper counts. Test suites name their shared
             # checkers _assert_traceback_preserved / _assert_np_state_equal as often as they
             # name them assert_..., and matching only the public spelling flagged a whole file of
             # single-line tests that delegate to one such helper -- the exact refactor this scanner
             # should encourage, reported as the defect it is the cure for.
-            if name in asserting_calls or name.lstrip("_").startswith("assert"):
+            if any(name in asserting_calls or name.lstrip("_").startswith("assert") for name in aliases.called_names(node)):
                 return True
     return False
 
@@ -99,7 +98,7 @@ def _swallows_assertion_error(func: ast.AST, aliases: ImportAliases, nodes: "Opt
         if any(isinstance(inner, ast.Assert) for inner in walk_nodes(node)):
             continue
         # `pytest.fail(...)` / `self.fail(...)` fails HARDER than the assertion it replaces.
-        if any(isinstance(inner, ast.Call) and aliases.called(inner) == "fail" for inner in walk_nodes(node)):
+        if any(isinstance(inner, ast.Call) and aliases.is_called(inner, "fail") for inner in walk_nodes(node)):
             continue
         return True
     return False

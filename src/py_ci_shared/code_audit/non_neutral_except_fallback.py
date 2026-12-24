@@ -151,7 +151,7 @@ def _is_audible(handler: ast.ExceptHandler, log_methods: frozenset[str], functio
         fn = node.func
         if isinstance(fn, ast.Attribute) and fn.attr in log_methods:
             return True
-        if isinstance(fn, ast.Name) and not functions.isdisjoint({fn.id, aliases.called(fn)}):
+        if isinstance(fn, ast.Name) and aliases.is_called(fn, functions):
             return True
     return False
 
@@ -162,7 +162,7 @@ def _infinity(value: ast.AST, aliases: ImportAliases) -> str | None:
         text = value.args[0] if isinstance(value.func, ast.Name) and value.func.id == "float" and len(value.args) == 1 else None
         spelled = text.value.strip().lower() if isinstance(text, ast.Constant) and isinstance(text.value, str) else ""
         return {"inf": "inf", "+inf": "inf", "infinity": "inf", "-inf": "-inf", "-infinity": "-inf"}.get(spelled)
-    return "inf" if aliases.called(value) in {"inf", "Inf", "infty"} else None
+    return "inf" if aliases.is_called(value, {"inf", "Inf", "infty"}) else None
 
 
 def _describe_literal(value: ast.AST, aliases: ImportAliases) -> str | None:

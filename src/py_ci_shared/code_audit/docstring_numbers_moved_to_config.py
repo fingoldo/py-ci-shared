@@ -107,7 +107,7 @@ def _callee_names(call: ast.Call, aliases: ImportAliases) -> set[str]:
         if isinstance(target, ast.Attribute):
             names.add(target.attr)
         target = target.func if isinstance(target, ast.Call) else target.value
-    return names | {aliases.called(target) or ""}
+    return names.union(aliases.called_names(target))
 
 
 def _reads_configuration(func: ast.AST, aliases: ImportAliases) -> bool:
@@ -115,7 +115,7 @@ def _reads_configuration(func: ast.AST, aliases: ImportAliases) -> bool:
     for node in walk_nodes(func):
         # `os.environ["PRUNE"]` is the normal spelling for `environ`, which is in _CONFIG_READERS;
         # only matching Call nodes saw the `.get(...)` form and nothing else.
-        if isinstance(node, ast.Subscript) and aliases.called(node.value) in _CONFIG_READERS:
+        if isinstance(node, ast.Subscript) and aliases.is_called(node.value, _CONFIG_READERS):
             return True
         if isinstance(node, ast.Call) and not _CONFIG_READERS.isdisjoint(_callee_names(node, aliases)):
             return True

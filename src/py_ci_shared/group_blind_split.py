@@ -86,7 +86,7 @@ def _findings_in(
         parents = {id(c): p for p in shared_walk(func) for c in child_nodes(p)}
         for call in (n for n in shared_walk(func) if isinstance(n, ast.Call)):
             name = aliases.called(call)
-            if name not in splitters or call.lineno in seen:
+            if not aliases.is_called(call, splitters) or call.lineno in seen:
                 continue
             if any(kw.arg == "groups" for kw in call.keywords) or _mentions(call, mine):
                 continue

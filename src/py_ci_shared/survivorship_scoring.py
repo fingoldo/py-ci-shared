@@ -71,7 +71,7 @@ class SurvivorshipScore:
 def _is_finite_mask(node: ast.AST, masks: set[str], aliases: ImportAliases) -> bool:
     """Whether *node* is computed from ``isfinite(...)`` or from one of *masks*."""
     parts = list(_fast_walk(node))
-    return any((isinstance(n, ast.Call) and aliases.called(n) == "isfinite") or (isinstance(n, ast.Name) and n.id in masks) for n in parts)
+    return any((isinstance(n, ast.Call) and aliases.is_called(n, "isfinite")) or (isinstance(n, ast.Name) and n.id in masks) for n in parts)
 
 
 def _finite_masks(func: ast.AST, aliases: ImportAliases) -> set[str]:
@@ -122,7 +122,7 @@ def _find(parsed: Iterable[ParsedFile], metric_names: Sequence[str] | frozenset[
             if _has_remedy(func):
                 continue
             for node in _fast_walk(func):
-                if not (isinstance(node, ast.Call) and aliases.called(node) in metrics and len(node.args) >= 2):
+                if not (isinstance(node, ast.Call) and aliases.is_called(node, metrics) and len(node.args) >= 2):
                     continue
                 first, second = _masked_arg(node.args[0], masks, aliases), _masked_arg(node.args[1], masks, aliases)
                 if first is not None and second is not None:

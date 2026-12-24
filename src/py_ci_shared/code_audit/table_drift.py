@@ -64,7 +64,7 @@ def _dictwriter_headers(fn: ast.AST, aliases: ImportAliases) -> "tuple[dict[str,
     writers: "dict[str, _Header]" = {}
     anonymous: "list[_Header]" = []
     for call in walk_nodes(fn):
-        if not (isinstance(call, ast.Call) and aliases.called(call) == "DictWriter"):
+        if not (isinstance(call, ast.Call) and aliases.is_called(call, "DictWriter")):
             continue
         header = (_literal_str_list(argument(call, 1, "fieldnames")), call.lineno)
         if id(call) in names:

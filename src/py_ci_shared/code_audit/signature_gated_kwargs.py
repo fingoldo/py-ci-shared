@@ -23,7 +23,7 @@ def _signature_parameter_names(node: ast.AST, aliases: ImportAliases) -> bool:
     if isinstance(node, ast.Call):
         return any(_signature_parameter_names(arg, aliases) for arg in node.args)
     if isinstance(node, ast.Attribute) and node.attr == "parameters":
-        return isinstance(node.value, ast.Call) and aliases.called(node.value) == "signature"
+        return isinstance(node.value, ast.Call) and aliases.is_called(node.value, "signature")
     return False
 
 
@@ -69,7 +69,7 @@ def _passes_the_value_on(body: list[ast.stmt], name: str) -> bool:
 def _says_something(body: list[ast.stmt], aliases: ImportAliases) -> bool:
     """True if *body* reports the drop: a log/warn/print call, or a raise."""
     for node in walk_nodes(ast.Module(body=body, type_ignores=[])):
-        if isinstance(node, ast.Raise) or (isinstance(node, ast.Call) and aliases.called(node) in _REPORTING_CALLS):
+        if isinstance(node, ast.Raise) or (isinstance(node, ast.Call) and aliases.is_called(node, _REPORTING_CALLS)):
             return True
     return False
 

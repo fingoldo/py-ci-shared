@@ -18,7 +18,7 @@ _CONTAINERS = frozenset({"list", "set", "frozenset", "dict", "tuple", "List", "S
 
 def _split_annotated(ann: ast.expr, aliases: ImportAliases) -> tuple[ast.expr, list[ast.expr]]:
     """``Annotated[X, m1, m2]`` -> (X, [m1, m2]); anything else -> (ann, [])."""
-    if isinstance(ann, ast.Subscript) and aliases.called(ann.value) == "Annotated":
+    if isinstance(ann, ast.Subscript) and aliases.is_called(ann.value, "Annotated"):
         index = _subscript_index(ann)  # 3.8 wraps the tuple in ast.Index; reading .slice directly never saw it
         if isinstance(index, ast.Tuple) and index.elts:
             return index.elts[0], list(index.elts[1:])
@@ -42,7 +42,7 @@ def _is_container(ann: ast.expr, aliases: ImportAliases) -> bool:
             # A shape _split_annotated cannot open comes back unchanged; recursing on it again never terminated.
             return inner is not ann and _is_container(inner, aliases)
         return False
-    return aliases.called(ann) in _CONTAINERS
+    return aliases.is_called(ann, _CONTAINERS)
 
 
 def _has_nodecode(ann: ast.expr, aliases: ImportAliases) -> bool:
@@ -50,7 +50,7 @@ def _has_nodecode(ann: ast.expr, aliases: ImportAliases) -> bool:
     if isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr):
         return _has_nodecode(ann.left, aliases) or _has_nodecode(ann.right, aliases)
     _, meta = _split_annotated(ann, aliases)
-    return any(aliases.called(m) == "NoDecode" for m in meta)
+    return any(aliases.is_called(m, "NoDecode") for m in meta)
 
 
 def _keyword(call: ast.Call, name: str) -> ast.expr | None:
@@ -106,7 +106,7 @@ def _settings_classes(tree: ast.Module, aliases: ImportAliases) -> list[ast.Clas
         for cls in classes:
             if cls.name in settings:
                 continue
-            if any(aliases.called(b) == "BaseSettings" or aliases.called(b) in settings for b in cls.bases):
+            if any(aliases.is_called(b, "BaseSettings") or aliases.is_called(b, settings) for b in cls.bases):
                 settings[cls.name] = cls
                 changed = True
     return list(settings.values())
@@ -157,7 +157,7 @@ def scan_settings_container_field_needs_nodecode(
                 name = item.target.id
                 if name not in validated or not _is_container(item.annotation, aliases) or _has_nodecode(item.annotation, aliases):
                     continue
-                if isinstance(item.value, ast.Call) and aliases.called(item.value) == "Field" and _is_true(_keyword(item.value, "exclude")):
+                if isinstance(item.value, ast.Call) and aliases.is_called(item.value, "Field") and _is_true(_keyword(item.value, "exclude")):
                     continue
                 findings.append(Finding(
                     check="settings_container_field_needs_nodecode",

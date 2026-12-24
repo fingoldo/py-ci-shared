@@ -43,7 +43,7 @@ def _is_type_checking_guard(test: ast.expr, aliases: ImportAliases) -> bool:
     may well execute at runtime, and treating it as type-only would hide a
     genuinely dead handler -- the thing this rule exists to find.
     """
-    return aliases.called(test) == "TYPE_CHECKING"
+    return aliases.is_called(test, "TYPE_CHECKING")
 
 
 def _package_of(rel: str) -> str:

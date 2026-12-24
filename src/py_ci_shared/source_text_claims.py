@@ -683,7 +683,7 @@ def _file_claim_kind(det: _Detector, test: ast.AST, scope: _Scope, positions: se
 
 def _fails_in_body(node: ast.If, aliases: ImportAliases) -> bool:
     """``pytest.fail(...)``, ``self.fail(...)`` or an imported ``fail(...)`` under the condition: the test claims that it does not hold."""
-    return any(isinstance(s, ast.Expr) and isinstance(s.value, ast.Call) and aliases.called(s.value) == "fail" for s in node.body)
+    return any(isinstance(s, ast.Expr) and isinstance(s.value, ast.Call) and aliases.is_called(s.value, "fail") for s in node.body)
 
 
 def _source_claim_kind(det: _Detector, test: ast.AST, scope: _Scope, matches: set[str]) -> Optional[str]:

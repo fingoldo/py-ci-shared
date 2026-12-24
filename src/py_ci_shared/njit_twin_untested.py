@@ -74,7 +74,7 @@ _Func = Union[ast.FunctionDef, ast.AsyncFunctionDef]
 
 
 def _is_njit(fn: _Func, aliases: ImportAliases) -> bool:
-    return any(aliases.called(d) in _JIT_NAMES for d in fn.decorator_list)
+    return any(aliases.is_called(d, _JIT_NAMES) for d in fn.decorator_list)
 
 
 def _norm(name: str) -> str:
@@ -107,7 +107,7 @@ def _module_defs(body: "list[ast.stmt]") -> "list[_Func]":
 def _kernel_assign_names(tree: ast.Module) -> "set[str]":
     """``k = njit(...)(f)`` and ``k = njit(f)`` bind a kernel with no ``def`` of its own."""
     aliases = ImportAliases.from_tree(tree)
-    return {name for name, value in name_bindings(tree) if isinstance(value, ast.Call) and aliases.called(value.func) in _JIT_NAMES}
+    return {name for name, value in name_bindings(tree) if isinstance(value, ast.Call) and aliases.is_called(value.func, _JIT_NAMES)}
 
 
 def _names_in(node: ast.AST) -> "set[str]":
@@ -196,7 +196,7 @@ def _flag_obligations(parsed: ParsedFile, kernels: "set[str]", lines: "list[str]
             continue
         tests = [n.test for n in scope.nodes if isinstance(n, (ast.If, ast.IfExp)) and not _refuses(n)]
         flags = {name for test in tests for name in _names_in(test) if _FLAG.match(name)}
-        called = {c for c in (aliases.called(n) for n in scope.nodes if isinstance(n, ast.Call)) if c in kernels}
+        called = {name for n in scope.nodes if isinstance(n, ast.Call) for name in aliases.defined_names(n) if name in kernels}
         flag_lines = [t.lineno for t in tests if any(_FLAG.match(n) for n in _names_in(t))]
         waived = has_marker(lines, WAIVER, *own_lines(fn)) or any(has_marker(lines, WAIVER, line) for line in flag_lines)
         if flags and called and not waived:

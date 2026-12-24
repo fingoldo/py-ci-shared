@@ -58,7 +58,7 @@ def _target_name(node: ast.AST) -> Optional[str]:
 
 
 def _is_clock_value(value: ast.AST, aliases: ImportAliases) -> bool:
-    return any(isinstance(n, ast.Call) and aliases.called(n) in _CLOCKS for n in walk(value))
+    return any(isinstance(n, ast.Call) and aliases.is_called(n, _CLOCKS) for n in walk(value))
 
 
 def _calls(stmt: ast.stmt) -> list:
@@ -127,7 +127,7 @@ def _findings_in(parsed_tree: ast.Module, rel: str, lines: list, stamp: "re.Patt
                 continue
             nxt_calls = _calls(nxt)
             if kind == "stamp":
-                risky = [c for c in nxt_calls if aliases.called(c) not in _CLOCKS and aliases.called(c) not in _NOISE]
+                risky = [c for c in nxt_calls if not aliases.is_called(c, _CLOCKS) and not aliases.is_called(c, _NOISE)]
                 if not risky or _restored(fn, name):
                     continue
                 what = f"{_final(risky[0].func)}(...)"

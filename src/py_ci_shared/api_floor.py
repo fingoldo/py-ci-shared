@@ -99,7 +99,7 @@ def target_from_pyproject(pyproject: PathLike) -> str:
 
 def _is_version_test(test: ast.AST, aliases: ImportAliases) -> bool:
     for node in shared_walk(test):
-        if isinstance(node, (ast.Name, ast.Attribute)) and aliases.called(node) in ("version_info", "TYPE_CHECKING"):
+        if isinstance(node, (ast.Name, ast.Attribute)) and aliases.is_called(node, {"version_info", "TYPE_CHECKING"}):
             return True
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _GUARD_CALLS:
             return True
@@ -124,11 +124,11 @@ def _known_when_false(test: ast.AST, aliases: ImportAliases) -> "set[str]":
     OLD Python."""
     if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.Or):
         return set().union(*(_known_when_false(value, aliases) for value in test.values))
-    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not) and isinstance(test.operand, ast.Call) and aliases.called(test.operand) == "hasattr":
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not) and isinstance(test.operand, ast.Call) and aliases.is_called(test.operand, "hasattr"):
         return {arg.value for arg in test.operand.args[1:2] if isinstance(arg, ast.Constant) and isinstance(arg.value, str)}
     if isinstance(test, ast.Compare) and len(test.ops) == 1:
         older = test.left if isinstance(test.ops[0], (ast.Lt, ast.LtE)) else test.comparators[0] if isinstance(test.ops[0], (ast.Gt, ast.GtE)) else None
-        if older is not None and any(isinstance(n, (ast.Name, ast.Attribute)) and aliases.called(n) == "version_info" for n in shared_walk(older)):
+        if older is not None and any(isinstance(n, (ast.Name, ast.Attribute)) and aliases.is_called(n, "version_info") for n in shared_walk(older)):
             return {"*"}
     return set()
 
@@ -138,7 +138,7 @@ def _behind_exits(tree: ast.Module, aliases: ImportAliases) -> "Iterator[tuple[a
     ``@pytest.mark.skipif(<test>, ...)``."""
     for holder in shared_walk(tree):
         for decorator in getattr(holder, "decorator_list", ()):
-            if isinstance(decorator, ast.Call) and decorator.args and aliases.called(decorator) in ("skipif", "skipIf"):
+            if isinstance(decorator, ast.Call) and decorator.args and aliases.is_called(decorator, {"skipif", "skipIf"}):
                 yield decorator.args[0], getattr(holder, "body")
         for field in ("body", "orelse", "finalbody"):
             value = getattr(holder, field, None)

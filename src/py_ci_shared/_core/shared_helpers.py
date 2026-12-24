@@ -236,7 +236,7 @@ def leaves(block: "list[ast.stmt]", aliases: ImportAliases) -> bool:
     """The last statement of *block*, the body of an ``if``, never lets the statement after the ``if`` run."""
     last = block[-1] if block else None
     if isinstance(last, ast.Expr) and isinstance(last.value, ast.Call):
-        return aliases.called(last.value) in _LEAVING_CALLS
+        return aliases.is_called(last.value, _LEAVING_CALLS)
     if isinstance(last, ast.If):
         return leaves(last.body, aliases) and leaves(last.orelse, aliases)
     return isinstance(last, _LEAVING)

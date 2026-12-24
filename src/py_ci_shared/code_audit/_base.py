@@ -150,7 +150,7 @@ CACHING_DECORATOR_NAMES = frozenset({"lru_cache", "cache", "cached_property", "c
 
 def is_cached(func: "ast.FunctionDef | ast.AsyncFunctionDef", aliases: ImportAliases) -> bool:
     """True if ``func`` carries a decorator that memoizes its result (``@lru_cache``, ``@functools.lru_cache(maxsize=1)``), so repeated calls cost nothing."""
-    return any(aliases.called(decorator) in CACHING_DECORATOR_NAMES for decorator in func.decorator_list)
+    return any(aliases.is_called(decorator, CACHING_DECORATOR_NAMES) for decorator in func.decorator_list)
 
 
 def is_locals_or_globals_call(node: ast.expr) -> bool:

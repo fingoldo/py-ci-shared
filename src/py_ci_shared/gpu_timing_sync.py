@@ -148,7 +148,7 @@ def _contains_timer_read(node: ast.AST, aliases: ImportAliases) -> bool:
 
 
 def _call_makes_kernel(node: ast.AST, aliases: ImportAliases) -> bool:
-    return isinstance(node, ast.Call) and aliases.called(node) in _KERNEL_CONSTRUCTORS
+    return isinstance(node, ast.Call) and aliases.is_called(node, _KERNEL_CONSTRUCTORS)
 
 
 def _kernel_object_names(tree: ast.AST, aliases: ImportAliases) -> frozenset:
@@ -216,13 +216,13 @@ def _is_sync_call(node: ast.Call, aliases: ImportAliases) -> bool:
     """Judged on the called name itself, so a call earlier in the chain does not hide it
     (``torch.cuda.current_stream().synchronize()``)."""
     func = node.func
-    if aliases.called(node) in _BLOCKING_COPIES and _gpu_call_name(node, aliases):
+    if aliases.is_called(node, _BLOCKING_COPIES) and _gpu_call_name(node, aliases):
         return True
     if isinstance(func, ast.Attribute):
         if func.attr in _IMPLICIT_SYNC_METHODS:
             return True
         return _is_sync_method(func)
-    return isinstance(func, ast.Name) and _is_sync_name(aliases.called(func) or func.id)
+    return isinstance(func, ast.Name) and any(map(_is_sync_name, aliases.called_names(func)))
 
 
 def _timed_regions(body: list[ast.stmt], aliases: ImportAliases) -> list[tuple[int, list[ast.stmt]]]:

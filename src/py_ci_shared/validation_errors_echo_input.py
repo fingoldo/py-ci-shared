@@ -200,7 +200,7 @@ def _helper_seeds(fn: _FuncDef, args: tuple[set[int], set[str]]) -> set[str]:
 
 
 def _is_rve(node: ast.AST, aliases: ImportAliases) -> bool:
-    return aliases.called(node) == "RequestValidationError"
+    return aliases.is_called(node, "RequestValidationError")
 
 
 def _handlers(tree: ast.Module, aliases: ImportAliases) -> set[str]:
@@ -329,7 +329,7 @@ def _settings_methods(tree: ast.Module, aliases: ImportAliases) -> set[int]:
     """ids of the methods of a BaseSettings class (or a class named *Settings): read from the environment at startup, not per request."""
     out: set[int] = set()
     for node in shared_walk(tree):
-        if isinstance(node, ast.ClassDef) and any((aliases.called(b) or "").endswith("Settings") for b in node.bases):
+        if isinstance(node, ast.ClassDef) and any(name.endswith("Settings") for b in node.bases for name in aliases.called_names(b)):
             out.update(id(m) for m in node.body if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)))
     return out
 

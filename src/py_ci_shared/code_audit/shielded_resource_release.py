@@ -7,7 +7,7 @@ from .._core.ast_try import TRY_NODES
 from pathlib import Path
 
 from .._core.aliases import ImportAliases
-from .._core.shared_helpers import argument, final_name
+from .._core.shared_helpers import argument
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["DEFAULT_RELEASE_CALL_NAMES", "scan_shielded_resource_release_race"]
@@ -55,7 +55,7 @@ def _release_call_args_in_finally_blocks(func_node: ast.AST, exclude_subtree: as
                 if call in exclude_nodes or not isinstance(call, ast.Call):
                     continue
                 given = [*call.args[:1], *(kw.value for kw in call.keywords)]
-                if not release_call_names.isdisjoint({final_name(call.func), aliases.called(call)}) and given and isinstance(given[0], ast.Name):
+                if aliases.is_called(call, release_call_names) and given and isinstance(given[0], ast.Name):
                     found.add(given[0].id)
     return found
 

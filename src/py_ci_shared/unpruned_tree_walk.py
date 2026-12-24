@@ -77,7 +77,7 @@ def _named(expr: ast.expr, imports: ImportAliases) -> str:
     """The name whose directory *expr* is: ``p`` for ``p``, ``Path(p)``, ``p.resolve()`` and ``Path(os.fspath(p)).absolute()``, ``""`` for a subpath."""
     while isinstance(expr, ast.Call):
         func = expr.func
-        if imports.called(func) not in _CONVERSIONS:
+        if not imports.is_called(func, _CONVERSIONS):
             return ""
         if expr.args:
             expr = expr.args[0]

@@ -31,13 +31,12 @@ def _source_of(node: ast.expr | None, aliases: ImportAliases) -> str:
     """The request source that a call like ``Query(...)`` names, else ``""``; ``Path`` of pathlib is none."""
     if not isinstance(node, ast.Call) or aliases.qualified_name(node) == "pathlib.Path":
         return ""
-    name = aliases.called(node) or ""
-    return name if name in _REQUEST_SOURCES else ""
+    return next((name for name in aliases.called_names(node) if name in _REQUEST_SOURCES), "")
 
 
 def _annotated_source(annotation: ast.expr | None, aliases: ImportAliases) -> str:
     """The request source named in ``Annotated[T, Query(...)]`` metadata, else ``""``."""
-    if not isinstance(annotation, ast.Subscript) or aliases.called(annotation.value) != "Annotated":
+    if not isinstance(annotation, ast.Subscript) or not aliases.is_called(annotation.value, "Annotated"):
         return ""
     index = _subscript_index(annotation)  # 3.8 wraps the tuple in ast.Index; reading .slice directly never saw it
     sources = [_source_of(item, aliases) for item in index.elts[1:]] if isinstance(index, ast.Tuple) else []

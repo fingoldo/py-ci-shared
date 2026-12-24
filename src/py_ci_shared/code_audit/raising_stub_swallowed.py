@@ -74,7 +74,7 @@ def _asserts_on_a_raise(func: ast.AST, aliases: ImportAliases) -> bool:
     call's RETURN VALUE, which means the test exercises the degradation path on purpose -- is
     decided separately by :func:`_spy_style_assertions`, not here.
     """
-    return any(isinstance(node, ast.Call) and aliases.called(node) == "raises" for node in walk_nodes(func))
+    return any(isinstance(node, ast.Call) and aliases.is_called(node, "raises") for node in walk_nodes(func))
 
 
 def _spy_style_assertions(func: ast.AST) -> bool:
@@ -145,7 +145,7 @@ def _patched_targets_of_raising_stubs(func: ast.AST, raising_stubs: set[str], tr
     aliases = ImportAliases.from_tree(tree)
     out: list[tuple[str, int]] = []
     for node in walk_nodes(func):
-        if not isinstance(node, ast.Call) or aliases.called(node) not in _PATCH_FUNCS or not _installs_raiser(node, raising_stubs):
+        if not isinstance(node, ast.Call) or not aliases.is_called(node, _PATCH_FUNCS) or not _installs_raiser(node, raising_stubs):
             continue
         attr = _patched_attr_of(node, tree)
         if attr:

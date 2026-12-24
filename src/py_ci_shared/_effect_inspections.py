@@ -124,7 +124,7 @@ def _bindings(node: ast.AST) -> "Iterator[tuple[ast.expr, ast.expr]]":
 def fixture_name(function: ast.AST, aliases: ImportAliases) -> Optional[str]:
     """The name under which a test asks for the fixture that *function* defines; ``None`` for a function that is no fixture."""
     for decorator in getattr(function, "decorator_list", ()):
-        if aliases.called(decorator) == "fixture":
+        if aliases.is_called(decorator, "fixture"):
             keywords = decorator.keywords if isinstance(decorator, ast.Call) else []
             given = next((keyword.value for keyword in keywords if keyword.arg == "name"), None)
             return str(given.value) if isinstance(given, ast.Constant) else str(function.name)  # type: ignore[attr-defined]
@@ -235,7 +235,7 @@ class Mocks:
         """``(name, value)`` for what *call* puts under a name: ``setattr(conn, "commit", m)``, ``MagicMock(commit=m)``, ``conn.attach_mock(m, "commit")``."""
         yield from ((replaced.name, replaced.given) for replaced in replaced_names(call, self.tree))
         yield from ((keyword.arg, keyword.value) for keyword in call.keywords)
-        if self.aliases.called(call) == "attach_mock":
+        if self.aliases.is_called(call, "attach_mock"):
             yield text_of(argument(call, 1, "attribute"), self.tree), argument(call, 0, "mock")
 
     @functools.cached_property
@@ -594,11 +594,14 @@ def _asks_for(function: _Function) -> "set[str]":
     return {*_parameters(function), *(str(arg.value) for call in marks for arg in call.args if isinstance(arg, ast.Constant))}
 
 
-def _on_a_database(function: _Function, aliases: ImportAliases, databases: "Collection[str]") -> bool:
+def _on_a_database(function: _Function, aliases: ImportAliases, databases: "set[str]") -> bool:
     """Whether *function* opens a real database, or takes or calls one of *databases*, which do."""
     if not _asks_for(function).isdisjoint(databases):
         return True
-    return any(opens_a_database(call, aliases) or aliases.called(call) in _ENGINES or aliases.called(call) in databases for call in _calls(function))
+    calls = list(_calls(function))
+    if any(opens_a_database(call, aliases) or aliases.is_called(call, _ENGINES) for call in calls):
+        return True
+    return any(not databases.isdisjoint(aliases.defined_names(call)) for call in calls)
 
 
 def database_functions(tree: ast.Module, known: "Collection[str]" = ()) -> "set[str]":

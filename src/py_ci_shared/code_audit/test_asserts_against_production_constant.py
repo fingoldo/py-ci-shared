@@ -101,12 +101,12 @@ def _is_path_construction(node: ast.BinOp, aliases: ImportAliases) -> bool:
     left = node.left
     if isinstance(left, ast.BinOp):
         return _is_path_construction(left, aliases)
-    return (aliases.called(left) or "").upper().endswith(_PATH_NAME_SUFFIXES)
+    return any(name.upper().endswith(_PATH_NAME_SUFFIXES) for name in aliases.called_names(left))
 
 
 def _unwrap_approx(node: ast.expr, aliases: ImportAliases) -> ast.expr:
     """`pytest.approx(x)` / `approx(x)` -> `x`; anything else unchanged."""
-    return node.args[0] if isinstance(node, ast.Call) and node.args and aliases.called(node) == "approx" else node
+    return node.args[0] if isinstance(node, ast.Call) and node.args and aliases.is_called(node, "approx") else node
 
 
 def _constants_in(node: ast.expr, aliases: ImportAliases) -> set[str]:

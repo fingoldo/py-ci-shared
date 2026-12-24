@@ -47,7 +47,7 @@ def _tested_names(test: ast.expr, aliases: ImportAliases) -> set[str]:
     for node in shared_walk(test):
         if isinstance(node, ast.Call):
             func = node.func
-            if _DISTINCT.search(aliases.called(node) or ""):
+            if any(map(_DISTINCT.search, aliases.called_names(node))):
                 if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
                     names.add(func.value.id)
                 names.update(a.id for a in node.args if isinstance(a, ast.Name))
@@ -74,7 +74,7 @@ def _compared_with_its_cast(sides: "list[ast.expr]", aliases: ImportAliases) -> 
 def _checks_integrality(guard: ast.If, aliases: ImportAliases) -> bool:
     """The code of *guard* tests for whole numbers: by a name, by ``% 1``, or by comparing the values with their cast."""
     for node in shared_walk(guard):
-        if _INTEGRALITY.search((aliases.called(node) or "") if isinstance(node, (ast.Name, ast.Attribute)) else ""):
+        if isinstance(node, (ast.Name, ast.Attribute)) and any(map(_INTEGRALITY.search, aliases.called_names(node))):
             return True
         if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Mod, ast.FloorDiv)) and isinstance(node.right, ast.Constant) and node.right.value == 1:
             return True

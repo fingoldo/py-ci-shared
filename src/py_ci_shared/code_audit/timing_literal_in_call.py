@@ -58,7 +58,7 @@ def _timing_literals_in_calls(tree: ast.Module) -> list[ast.Constant]:
     for node in walk_tree(tree):
         if not isinstance(node, ast.Call):
             continue
-        if aliases.called(node) in _SLEEP_CALLS:
+        if aliases.is_called(node, _SLEEP_CALLS):
             for arg in [*node.args, *(kw.value for kw in node.keywords if kw.arg in _SLEEP_KEYWORDS)]:
                 hits.extend(_nonzero_numbers(arg))
         for kw in node.keywords:

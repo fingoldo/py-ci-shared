@@ -44,7 +44,7 @@ def _is_stub(func: "ast.FunctionDef | ast.AsyncFunctionDef", aliases: ImportAlia
     Nothing inherits such a signature at run time -- every subclass must supply its own -- so a
     subclass parameter the declaration lacks cannot produce the ``TypeError`` this rule is about.
     """
-    if any(aliases.called(decorator) == "abstractmethod" for decorator in func.decorator_list):
+    if any(aliases.is_called(decorator, "abstractmethod") for decorator in func.decorator_list):
         return True
     body = [stmt for stmt in func.body if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant))]
     if not body:
@@ -54,7 +54,7 @@ def _is_stub(func: "ast.FunctionDef | ast.AsyncFunctionDef", aliases: ImportAlia
     only = body[0]
     if isinstance(only, ast.Pass):
         return True
-    return isinstance(only, ast.Raise) and only.exc is not None and aliases.called(only.exc) == "NotImplementedError"
+    return isinstance(only, ast.Raise) and only.exc is not None and aliases.is_called(only.exc, "NotImplementedError")
 
 
 def _declared_params(func: "ast.FunctionDef | ast.AsyncFunctionDef") -> set[str]:
@@ -86,7 +86,7 @@ def _methods(klass: _Class) -> "dict[str, ast.FunctionDef | ast.AsyncFunctionDef
             continue
         if node.name.startswith("__") and node.name.endswith("__"):
             continue
-        if any(klass.aliases.called(decorator) == "overload" for decorator in node.decorator_list):
+        if any(klass.aliases.is_called(decorator, "overload") for decorator in node.decorator_list):
             continue
         found[node.name] = node
     return found

@@ -88,7 +88,7 @@ def _reject_rule(body: "list[ast.stmt]") -> Optional[str]:
 
 def _has_float_evidence(fn: ast.AST, aliases: ImportAliases) -> bool:
     for node in walk(fn):
-        if isinstance(node, (ast.Name, ast.Attribute)) and aliases.called(node) in _FLOAT_NAMES:
+        if isinstance(node, (ast.Name, ast.Attribute)) and aliases.is_called(node, _FLOAT_NAMES):
             return True
         if isinstance(node, ast.arg) and isinstance(node.annotation, ast.Name) and node.annotation.id == "float":
             return True
@@ -100,7 +100,7 @@ def _checks_nan_before(fn: ast.AST, name: str, line: int, aliases: ImportAliases
     for node in walk(fn):
         if getattr(node, "lineno", line) >= line:
             continue
-        if isinstance(node, ast.Call) and aliases.called(node) in _NAN_TESTS:
+        if isinstance(node, ast.Call) and aliases.is_called(node, _NAN_TESTS):
             if any(_identifier(a) == name for a in node.args):
                 return True
         if isinstance(node, ast.Compare) and isinstance(node.left, ast.Name) and node.left.id == name:

@@ -57,7 +57,7 @@ def _patched_targets(tree: ast.Module) -> list[tuple[str, str, int]]:
     out: list[tuple[str, str, int]] = []
     for node in nodes_of(tree, ast.Call):
         target, attr = argument(node, 0, "target"), constant_of(argument(node, 1, "name", "attribute"), tree)
-        if aliases.called(node) not in _PATCH_CALLS or target is None or attr is None or not isinstance(attr.value, str):
+        if not aliases.is_called(node, _PATCH_CALLS) or target is None or attr is None or not isinstance(attr.value, str):
             continue
         module = aliases.qualified_name(target) if aliases.is_imported(head_name(target) or "") else None
         if module:
