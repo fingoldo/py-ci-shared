@@ -28,10 +28,10 @@ from collections.abc import Sized
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Finding, ParsedFile, nodes_of, scan_python
+from ._core import Finding, ImportAliases, ParsedFile, nodes_of, scan_python
 from ._core import walk as shared_walk
 from ._core.markers import marker_hint, marker_reason
-from ._core.shared_helpers import final_name
+from ._core.shared_helpers import assigned_names, final_name
 
 __all__ = ["RULE_MISSING", "RULE_NO_FLOOR", "assert_scan_without_floor", "assert_scanned_enough", "find_scans_without_floor"]
 
@@ -49,26 +49,31 @@ def assert_scanned_enough(scanned: "Union[int, Sized]", what: str, minimum: int 
         raise AssertionError(f"scanned {count} {what}, at least {minimum} expected: is the folder still where the test looks?")
 
 
-def _folder(node: ast.expr, file: Path, names: "dict[str, Path]") -> Optional[Path]:
+def _called(func: ast.expr, aliases: ImportAliases) -> Optional[str]:
+    """The last name of what is called, under the name it was defined with: ``P(...)`` below ``from pathlib import Path as P`` is ``Path``."""
+    return (aliases.qualified_name(func) or "").rsplit(".", 1)[-1] or final_name(func)
+
+
+def _folder(node: ast.expr, file: Path, names: "dict[str, Path]", aliases: ImportAliases) -> Optional[Path]:
     """The path that ``Path(__file__).resolve().parents[1] / "src"`` stands for, or None when the source does not tell."""
     if isinstance(node, ast.Name):
         return file if node.id == "__file__" else names.get(node.id)
     if isinstance(node, ast.Call):
-        name = final_name(node.func)
+        name = _called(node.func, aliases)
         if name in ("Path", "str") and len(node.args) == 1:
-            return _folder(node.args[0], file, names)
+            return _folder(node.args[0], file, names, aliases)
         if name in ("resolve", "absolute") and isinstance(node.func, ast.Attribute):
-            return _folder(node.func.value, file, names)
+            return _folder(node.func.value, file, names, aliases)
         return None
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
-        base = _folder(node.left, file, names)
+        base = _folder(node.left, file, names, aliases)
         part = node.right.value if isinstance(node.right, ast.Constant) else None
         return base / part if base is not None and isinstance(part, str) else None
     if isinstance(node, ast.Attribute) and node.attr == "parent":
-        base = _folder(node.value, file, names)
+        base = _folder(node.value, file, names, aliases)
         return None if base is None else base.parent
     if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Attribute) and node.value.attr == "parents":
-        base = _folder(node.value.value, file, names)
+        base = _folder(node.value.value, file, names, aliases)
         index = node.slice.value if isinstance(node.slice, ast.Constant) else getattr(getattr(node.slice, "value", None), "value", None)
         if base is None or not isinstance(index, int) or not 0 <= index < len(base.parents):
             return None
@@ -76,23 +81,23 @@ def _folder(node: ast.expr, file: Path, names: "dict[str, Path]") -> Optional[Pa
     return None
 
 
-def _constants(body: "list[ast.stmt]", file: Path, known: "dict[str, Path]") -> "dict[str, Path]":
+def _constants(body: "list[ast.stmt]", file: Path, known: "dict[str, Path]", aliases: ImportAliases) -> "dict[str, Path]":
     names = dict(known)
     for stmt in body:
-        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
-            path = _folder(stmt.value, file, names)
+        for target, value in assigned_names(stmt):
+            path = _folder(value, file, names, aliases)
             if path is not None:
-                names[stmt.targets[0].id] = path
+                names[target] = path
     return names
 
 
-def _walked(node: ast.Call, file: Path, names: "dict[str, Path]") -> Optional[Path]:
-    name = final_name(node.func)
+def _walked(node: ast.Call, file: Path, names: "dict[str, Path]", aliases: ImportAliases) -> Optional[Path]:
+    name = _called(node.func, aliases)
     if name not in _WALKS:
         return None
     if name == "walk" and node.args:  # os.walk(folder)
-        return _folder(node.args[0], file, names)
-    return _folder(node.func.value, file, names) if isinstance(node.func, ast.Attribute) else None
+        return _folder(node.args[0], file, names, aliases)
+    return _folder(node.func.value, file, names, aliases) if isinstance(node.func, ast.Attribute) else None
 
 
 def _passes_when_empty(test: ast.expr) -> bool:
@@ -117,13 +122,14 @@ def _has_floor(func: ast.AST) -> bool:
 
 def _findings_in(parsed: ParsedFile, root: Path) -> "list[Finding]":
     file = root / parsed.rel
-    module = _constants(parsed.tree.body, file, {})
+    aliases = ImportAliases.from_tree(parsed.tree)
+    module = _constants(parsed.tree.body, file, {}, aliases)
     out: list[Finding] = []
     for func in nodes_of(parsed.tree, ast.FunctionDef, ast.AsyncFunctionDef):
         if not func.name.startswith("test"):
             continue
-        names = _constants(func.body, file, module)
-        walks = [(call, path) for call in nodes_of(func, ast.Call) for path in (_walked(call, file, names),) if path is not None]
+        names = _constants(func.body, file, module, aliases)
+        walks = [(call, path) for call in nodes_of(func, ast.Call) for path in (_walked(call, file, names, aliases),) if path is not None]
         judged = any(isinstance(node, ast.Assert) for node in shared_walk(func))
         floor = _has_floor(func)
         for call, path in walks:
