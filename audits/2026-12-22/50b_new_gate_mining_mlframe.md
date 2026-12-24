@@ -270,7 +270,7 @@ deserves a new gate.
   shims for a library function (`X.to_pandas(split_blocks=...)`, `to_numpy(allow_copy=...)`, `shutdown(cancel_futures=...)`), where the retry is right.
 - **Limit:** d960b76ed (falls back to `estimator.score`, another callable) and da7111e92 (`except Exception` around another path) belong to the class but
   not to the shape; both stay unseen.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in 76958ea. A code audit scanner reports the retry; a repair by signature or re-raise stays silent.
 
 ## 50-U11 (P2) `ca.unread_declared_field` gives up on the whole tree at the first `asdict`, `vars` or `__dict__`: it can report nothing in any of the six consumers
 
@@ -404,7 +404,7 @@ deserves a new gate.
   modules (`training/__init__.py:93`, `training/lgb_shim.py:84-85`). BEHAVIOUR CHANGE: 2 findings in mlframe with the present root, 6 with `src/mlframe`.
 - **Alternative reading:** both docstrings state their limits, so neither gate breaks its own contract. The defect is in the sum: the second gate names the first
   as the place where the case is handled, and the first never reads these modules.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in 1e32429. With imported_by, a write that hides a device is reported.
 
 ## 50-U15 (P2) A patch of a name that the module does not have, with the error switched off (`raising=False`, `create=True`), is seen by neither patch gate
 
@@ -621,7 +621,7 @@ deserves a new gate.
   `@pytest.mark.parametrize` over an empty `glob`, which pytest skips.
 - **Alternative reading:** a missing folder breaks other tests too, first of all the import of the package. That is true for the package, not for a constant with a wrong `N` or a folder that moved
   inside the repository; the case above had both, a working import and a dead gate.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in f04fde2. A new gate with both rules and the helper assert_scanned_enough.
 
 ## Considered and not raised
 
