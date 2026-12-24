@@ -440,7 +440,7 @@ to widen" near the end names the place for each one.
 - **Proposed fix:** the test in `tests/test_gate_teeth.py`. In the gates: join continuation lines and split each command with `shlex` once, in one
   `_core` helper, and compare words. BEHAVIOUR CHANGE: `git -c ... clone` becomes a finding; the false reports go away.
 - **Limits:** lines with a trailing comment are left alone. `ci_install_covers_conftest` is not in the run, because it takes 24 s.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in 8251423. `tests/test_gate_teeth_shell_spellings.py`; the earlier disagreements were fixed before, one more was found and fixed.
 
 ## 58-U15 (P2) Widen `tests/test_route_literal_after_catchall.py`: the real FastAPI router is the oracle
 - **Catches:** 40-U4, 44-U22 (P2), 40-U28 = 44-U5, 40-U29, 44-U4 (P3).
