@@ -6,7 +6,8 @@ import ast
 from pathlib import Path
 from typing import Any, Optional
 
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _arg_names, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes, child_nodes
+from .._core.assignments import assigned
+from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes, child_nodes
 
 __all__ = ["scan_late_binding_closures"]
 
@@ -152,11 +153,12 @@ def _closure_escapes_iteration(closure_node: ast.AST, loop_body: list[ast.stmt])
     """Conservative check: does ``closure_node`` look like it escapes
     this iteration of the loop body?
 
-    Walk up the ancestor chain from ``closure_node`` toward the
-    enclosing statement. The closure escapes iff the FIRST enclosing
-    Call passes it to a known storage method (``append``, ``register``,
-    ``functools.partial``, etc.), OR there is no enclosing Call at all
-    and the enclosing statement is an Assign / Return / Yield.
+    The closure escapes iff the FIRST enclosing Call passes it to a known
+    storage method (``append``, ``register``, ``functools.partial``, etc.),
+    OR there is no enclosing Call at all and it is yielded or assigned (to a
+    plain name only when the loop body does more with the name than call it).
+    The innermost statement counts, so an ``if`` or ``try`` around the store
+    changes nothing. A ``return`` ends the loop, so what it returns is safe.
 
     Importantly: if the FIRST enclosing Call is a synchronous consumer
     (``sorted``, ``min``, ``max``, ``filter``, ``map``, ``functools.reduce``,
@@ -171,15 +173,40 @@ def _closure_escapes_iteration(closure_node: ast.AST, loop_body: list[ast.stmt])
         enclosing_call, kw_name = _enclosing_call(chain)
         if enclosing_call is not None:
             return _call_escape_verdict(enclosing_call, kw_name)
-        # No enclosing Call: look at the enclosing statement type.
-        if isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+        if any(isinstance(node, (ast.Yield, ast.YieldFrom)) for node in chain):
             return True
-        if isinstance(stmt, (ast.Return, ast.Yield, ast.YieldFrom)):
-            return True
-        if isinstance(stmt, ast.Expr):
+        inner = next((node for node in reversed(chain) if isinstance(node, ast.stmt)), closure_node)
+        if not isinstance(inner, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
             return False
-        return False
+        target = next((target for target, value in assigned(inner) if value is closure_node), None)
+        return not (isinstance(target, ast.Name) and _only_used_up(target.id, loop_body))
     return False
+
+
+def _only_used_up(name: str, loop_body: list[ast.stmt]) -> bool:
+    """Whether the loop body reads *name*, and only calls it or gives it to a function that is done with it before the next iteration."""
+    nodes = [node for statement in loop_body for node in walk_nodes(statement)]
+    reads = {id(node) for node in nodes if isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, ast.Load)}
+    used: set[int] = set()
+    for call in (node for node in nodes if isinstance(node, ast.Call)):
+        used.add(id(call.func))
+        used.update(id(kw.value) for kw in call.keywords if kw.arg == "key")
+        if isinstance(call.func, ast.Name) and call.func.id in _SYNCHRONOUS_CONSUMERS:
+            used.update(map(id, call.args))
+    return bool(reads) and reads <= used
+
+
+def _captured_by(closure: "ast.Lambda | ast.FunctionDef | ast.AsyncFunctionDef", loop_vars: set) -> set:
+    """The loop variables that *closure* reads from around it: not its parameters, and not what it binds itself."""
+    body = [closure.body] if isinstance(closure, ast.Lambda) else closure.body
+    nodes = [node for part in body for node in walk_nodes(part)]
+    args = closure.args
+    own = {arg.arg for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg) if arg is not None}
+    own |= {node.id for node in nodes if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)}
+    referenced: set = set()
+    for part in body:
+        referenced |= _names_referenced(part)
+    return (referenced & loop_vars) - own
 
 
 def _loop_closure_findings(node: Any, loop_vars: set, rel: str, src_lines: list) -> list[Finding]:
@@ -193,9 +220,7 @@ def _loop_closure_findings(node: Any, loop_vars: set, rel: str, src_lines: list)
             continue
         if not isinstance(sub, ast.Lambda):
             continue
-        own_defaults = {a.arg for a in (*sub.args.posonlyargs, *sub.args.args, *sub.args.kwonlyargs)}
-        referenced = _names_referenced(sub.body)
-        captured = (referenced & loop_vars) - own_defaults
+        captured = _captured_by(sub, loop_vars)
         if not captured:
             continue
         if not _closure_escapes_iteration(sub, node.body):
@@ -220,11 +245,7 @@ def _loop_closure_findings(node: Any, loop_vars: set, rel: str, src_lines: list)
 
 def _loop_def_finding(node: Any, sub: Any, loop_vars: set, rel: str, src_lines: list) -> list[Finding]:
     """Return a one-item list with the finding for a nested ``def`` capturing loop variables that escape, else []."""
-    own_args = set(_arg_names(sub))
-    referenced: set = set()
-    for inner in sub.body:
-        referenced |= _names_referenced(inner)
-    captured = (referenced & loop_vars) - own_args
+    captured = _captured_by(sub, loop_vars)
     if not captured:
         return []
     # Heuristic for escape: the nested def is decorated or assigned.
@@ -250,15 +271,13 @@ def _comprehension_lambda_findings(node: Any, loop_vars: set, rel: str, src_line
         for sub in walk_nodes(elt):
             if not isinstance(sub, ast.Lambda):
                 continue
-            own_defaults = {a.arg for a in (*sub.args.posonlyargs, *sub.args.args, *sub.args.kwonlyargs)}
-            referenced = _names_referenced(sub.body)
-            captured = (referenced & loop_vars) - own_defaults
+            captured = _captured_by(sub, loop_vars)
             if not captured:
                 continue
-            # A comprehension/generator lambda's closure is, by construction, stored
-            # into the resulting list/set/dict/generator -- it always escapes the
-            # iteration that created it, unlike a bare `for` loop where escape depends
-            # on what the loop body does with the closure.
+            # Without a call around it the lambda is the element itself, stored in the result; a call that uses it up (a sort key) lets nothing out.
+            call, kw_name = _enclosing_call(_ancestor_chain(sub, elt))
+            if call is not None and not _call_escape_verdict(call, kw_name):
+                continue
             found.append(
                 Finding(
                     check="late_binding_closure",
