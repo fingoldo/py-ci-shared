@@ -17,7 +17,7 @@ failing `connect`, a spy around the real `connect`, or a `connect` of the module
 - Fix: ask per test function, as `runs_on_a_database` does: the module is run for real when ONE test calls into it and neither this test, its fixtures nor its class replaces the driver. Count `store.connect` only when the module imports `connect` from a
   driver (`ImportAliases.qualified_name` in the module's tree), and take no replacement for a mock whose function calls the real `connect` (`real = sqlite3.connect`).
 
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in ea4798e. Fixed; the commit says how.
 
 ### R6-2 (P1, REGRESSION, silent pass): an exit for ANY old Python guards the rest of the block, also when the floor is above it
 `api_floor.py:141` (`_known_when_false`) returns `{"*"}` for every comparison with `sys.version_info`, whatever the version in it. `:173` (`_after_exit_spans`) then marks all the statements behind the exit as guarded.
@@ -28,7 +28,7 @@ failing `connect`, a spy around the real `connect`, or a `connect` of the module
   (`tests/conftest.py:9`, `tests/test_llm_no_artificial_output_cap.py:15`, `tests/test_printed_advice_coverage_meta.py:35`, three under `tests/test_meta/`): behind these every 3.10 to 3.14 API passes now.
 - Fix: keep the version of the comparison (`ast.literal_eval` of the other side; an index `[0]` or `.major` compares the first number only) and let the span guard only features whose `minimum` is not above it; `_findings` has the `minimum` of each hit.
 
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in ea4798e. Fixed; the commit says how.
 
 ### R6-3 (P1, REGRESSION, false positive): a function of the repository that has the name of a new method is taken for that method
 `api_floor.py:374` (`_method_hits`) judges every `x.removeprefix(...)`, `x.is_relative_to(...)`, `x.with_stem(...)`, `x.read_text(a, b, c)` by the name alone, whatever `x` is.
@@ -42,7 +42,7 @@ failing `connect`, a spy around the real `connect`, or a `connect` of the module
 - Fix: leave out a receiver that an import binds to a module (`ImportAliases.from_tree(tree, scoped=True)`: the root of the chain is imported), a name or `self` whose class or module in the tree defines the method, and a call with more positional
   arguments than the method takes (`removeprefix`, `removesuffix`, `with_stem`, `hardlink_to` take one). Compare a hit of the gate with vermin's by path, line and method name, not by the whole feature text.
 
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in ea4798e. Fixed; the commit says how.
 
 ### R6-4 (P2, REGRESSION, false negative): a switch in the inner bracket of a condition is no longer seen
 `env_flag_parsing.py:168` (`_tested`) and `:187` (`_boolean_shapes`): the last operand of an `and`/`or` is judged only by way of the test it closes. A bracket that is not itself the last operand has a last operand that nobody judges.
@@ -51,7 +51,7 @@ failing `connect`, a spy around the real `connect`, or a `connect` of the module
 - Expected: 1 ("truthiness in and/or"): `MY_F=0` turns the switch on. The comment at `:168` says "the other operands are judged with that node", which holds for no last operand of an inner bracket.
 - Fix: in the `ast.BoolOp` arm of `_boolean_shapes` pass each operand but the last through `_tested(value, "truthiness in and/or", ctx)` and not through `ctx.read` alone: an operand that is a bracket is tested as a whole, so its last operand is.
 
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in ea4798e. Fixed; the commit says how.
 
 ### R6-5 (P2, new check, false positive): a message that is built with `%` or `.format`, collected or returned, is called "without a word"
 `env_flag_parsing.py:243` (`_answers`) takes an f-string, a `raise`, an `assert` and a call with a telling name for an answer. The docstring promises "a message that is built, in the handler".
@@ -60,7 +60,7 @@ failing `connect`, a spy around the real `connect`, or a `connect` of the module
 - Expected: 0 for the first three at least; `ruff`'s UP031/UP032 is no part of this gate.
 - Fix: count `ast.BinOp` with `ast.Mod` and a string on the left, `.format(...)` of a string, and a string constant in the handler that names the variable (`var in constant.value`); also a call that is handed the variable's name as a constant.
 
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in ea4798e. Fixed; the commit says how.
 
 ### R6-6 (P2, new gate, false positive): a command whose parameter is the parsed namespace is reported although its options work
 `entry_points_read_argv.py:192` (`_reads_it`) looks for the text `sys.argv` alone, and `:199` (`_handed_on`) for a call that is GIVEN the `None`. `parse_args()` without an argument reads `sys.argv` too, and so does a function that calls it.
@@ -74,7 +74,7 @@ failing `connect`, a spy around the real `connect`, or a `connect` of the module
 - Fix: in `_reads_it` count a call of `_PARSERS` with no argument (and `docopt(__doc__)`, `getopt` stays out), and a value that `main` gives the parameter when it is `None` and that comes from a function of another module, as the docstring does for one that is
   handed the `None`; in `_handed_on` leave out a store in a branch that does not run while the parameter is `None` (`true_when_none(test, names) is False`, `isinstance(<name>, ...)`).
 
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in ea4798e. Fixed; the commit says how.
 
 
 ### R6-7 (P2, REGRESSION, false positive): of `cache_key, payload = str(k), json.dumps(v)` the gate takes the dump for the key
@@ -85,4 +85,4 @@ failing `connect`, a spy around the real `connect`, or a `connect` of the module
 - The other way round (`a, key = 1, json.dumps(v)`, `s.send(a)`, `hashlib.md5(key.encode())`) the sent name `a` clears the hashed dump: 0 in both versions, expected 1.
 - Fix: in both loops skip the pairs whose value does not hold the node the climb came from (`value is node`: the climb goes through every parent, so the value of the right pair is `node`, or the tuple is).
 
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in ea4798e. Fixed; the commit says how.

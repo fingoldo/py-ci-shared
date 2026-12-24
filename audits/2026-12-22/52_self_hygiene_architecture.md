@@ -66,7 +66,7 @@ Method: AST scans written to the scratch folder and run once each. (a) exact dup
 - **Impact:** the tracker is the only place the state of a round is readable (its own header says so). 37-F35 is the only record that a partial fix of a P2 claim exists.
 - **Proposed fix:** add tracker rows for `50-S10` and `37-F35` with their dispositions copied from the report text (50-S10's disposition has to be read in the report and was not checked here). Disposition: OPEN.
 - **Verdict (skeptic):** PARTLY, P3. 50-S10 has no tracker row. For round 2026-11-04 the whole file 37 is absent from the tracker: all 40 ids 37-F1 to 37-F40, not only 37-F35. That file is its own tracker (a table with a status on each row). Fix note: Add a 50-S10 row (WON'T FIX: covered by bandit). For file 37 add one pointer line in the 2026-11-04 section of the tracker, not a single 37-F35 row. If a 37-F35 row is added, it must open with PARTIALLY RESOLVED or PARTIAL, otherwise tests/test_tracker_summary_parity.py::test_this_repositorys_own_audits_agree turns red.
-- **Disposition:** OPEN. waits for the commit whose subject starts `Audit trail:`
+- **Disposition:** RESOLVED in 15a9284. 50-S10 has its row, and the round of 2026-11-04 points to file 37.
 
 ## 52-U10 (P3) Four fully-tracked rounds were not moved to `implemented/`, as the README requires
 - **Evidence:** `audits/README.md:33-34`: "A file whose findings are all dispositioned moves to `implemented/<date>/`." `audits/implemented/` holds only `2026-09-24` and `2026-10-03`. The rounds `audits/2026-11-07` (121 ids), `2026-11-10` (57), `2026-11-11` (28) and `2026-11-16` (151) have every id in TRACKER, and no tracker row is a plain `OPEN`. Two rows are PARTIAL with an "OPEN:" tail that names work still pending: `49-T5` and `46-R18` (`audits/TRACKER.md` lines 94 and 223).
@@ -74,14 +74,14 @@ Method: AST scans written to the scratch folder and run once each. (a) exact dup
 - **Caveat:** the README does not define `PARTIAL`, which several rows carry (`49-T5`, `52-S15`, `47-T7`, `47-T9`), and `52-S15` is PARTIAL with DEFERRED parts. A round with such rows may be "dispositioned" or not; the rule needs a definition before the move. Round folders 2026-09-04 to 2026-11-06 and 2026-11-20 were not checked (their ids are not in the `NN-Xk` form).
 - **Proposed fix:** define in the README whether DEFERRED and PARTIAL count as dispositioned, then `git mv` the finished rounds into `audits/implemented/<date>/`. No code behaviour change; the tracker rows stay. Disposition: OPEN.
 - **Verdict (skeptic):** PARTLY, P3. No round from 2026-11-07 on was moved to implemented/, although the 2026-11-07 PLAN step 5 says to move its files. But the four rounds are not 'finished' as they stand: rows 49-T5, 46-R18 and 44-F1 are PARTIAL (44-F1 is missed by the report), and several 2026-11-10 and 2026-11-11 files still say OPEN or carry no disposition in the finding itself. Fix note: First write the dispositions into the round files, then move. A plain git mv breaks references: CLAUDE.md:82 (audits/2026-11-07/51_security_supply_chain.md), the tracker, the docstring of tests/test_audit_20261116_registry_docs.py, the manifest paths in 50_new_gate_mining.md, and many cross-references between rounds. After the move closed_audit_rounds treats the files as append-only, so later corrections need an Audit-Edit trailer. Use the DEFAULT_CLOSING definition in the README text.
-- **Disposition:** OPEN. waits for the commit whose subject starts `Audit trail:`
+- **Disposition:** RESOLVED in 15a9284. The dispositions stand in the files now, and finished rounds are moved.
 
 ## 52-U11 (P3) Two round reports sit loose in `audits/` outside a round folder
 - **Evidence:** `audits/2026-11-05_meta_test_utils_move.md` and `audits/2026-12-12_repo_symbols_cost.md`. `audits/README.md:12-13` says "ONE FOLDER PER ROUND, named for the day it ran", and the layout block shows no loose files.
 - **Impact:** a reader who lists the round folders misses these two reports.
 - **Proposed fix:** move each into a `<date>/` folder (a round folder, or a named subfolder of `2026-11-05` and `2026-12-12`), or document the exception in the README. Disposition: OPEN.
 - **Verdict (skeptic):** CONFIRMED, P3. Fix note: One README line ('a dated single file is a change report, not a round') is the cheapest fix. If they are moved instead, grep for the two paths first: CHANGELOG.md lines 17 and 573 describe the same changes (I saw the lines truncated and did not confirm whether they cite the paths).
-- **Disposition:** OPEN. waits for the commit whose subject starts `Audit trail:`
+- **Disposition:** RESOLVED in 15a9284. audits/README.md says what a single dated file is.
 
 ## 52-U12 (P3) Stale linked worktrees and fully merged branches are still registered
 - **Evidence:** `git worktree list` shows five linked worktrees outside the repo: `D:/Temp/pcs_117` (HEAD 6a8e382, 2026-09-25, detached), `D:/Temp/pcs_118` (f6aa24a, 2026-09-26, detached), `D:/Temp/pcs_6cde3dc` (6cde3dc, 2026-11-17, detached), `D:/Temp/pcs_pin` (5264e5d, 2026-11-13, detached), `D:/Temp/pcs_work` (branch `migrate-shared-traversal`, 2026-10-19). Five local branches have zero commits outside master (`git rev-list --count master..<b>` = 0 and `merge-base --is-ancestor` yes): `black-batch-on-v1.18.0`, `fix-cuda-launch-geometry-cross-file-resolution`, `master-sync` (behind origin/master by 1073), `migrate-shared-traversal`, `pmt03-fail-open` (behind by 1101). `printed-advice-on-8cebcfd` is the only branch with unmerged work (3 commits), and it is checked out in a scratch worktree.
@@ -95,7 +95,7 @@ Method: AST scans written to the scratch folder and run once each. (a) exact dup
 - **Impact:** a reader following the branch name finds nothing. The commits are still reachable, so the record is recoverable, but only by hunting.
 - **Proposed fix:** replace the branch names with the commit ids that the rows also cite, in those three rows. Comment-only change to the tracker. Disposition: OPEN.
 - **Verdict (skeptic):** PARTLY, P3. The three rows (TRACKER lines 85, 105 and 112) name branches that do not exist any more, but they do NOT cite commit ids. The four hashes in the report belong to other rows, so the fix as written cannot be done. Fix note: The right ids, found with git log: 48-T1 -> 5b03228 ('Close audit 48 performance findings T1-T5'), 50-T5 and 50-T12 -> e3e9aec ('Add gates append_only_log_shrink (50-T12) and fit_at_test_module_import (50-T5)'). The same branch names are in audits/2026-11-16/48_performance.md:71 and 50_new_gate_mining.md:210 and 343; change them there too and keep the leading state word, because the state-parity test compares both places.
-- **Disposition:** OPEN. waits for the commit whose subject starts `Audit trail:`
+- **Disposition:** RESOLVED in 15a9284. The three rows name the commits: 5b03228 and e3e9aec.
 
 ## Considered and not raised
 - `mutation_teeth.py` is 999 lines against the 1000 budget (`loc_budget.py:80`). This is the known near-budget case already WON'T FIX in 52-R14; no new finding.
@@ -120,7 +120,7 @@ Method: AST scans written to the scratch folder and run once each. (a) exact dup
 
 ## 52-U15 (P3) Round files of 2026-11-10 and 2026-11-11 were never updated with their dispositions
 - **Evidence:** audits/2026-11-10/{41,42,44,47,50,51,52}_*.md, audits/2026-11-11/{41,43,44,45,47,49,51,52}_*.md. audits/README.md:28 says the disposition is written into the finding itself. My scan of the '## NN-Xk' sections: 47-R6..R12 and 47-S13..S15 still read 'Disposition: OPEN', 45-S11 and 45-S12 have only a proposed disposition, and about 25 other sections have no disposition line (for example 51-R1..R5, 42-R12..R14, 52-S15..S17), while the tracker rows I opened are RESOLVED, PARTIAL or DEFERRED. The regex scan may miss a disposition written in a table of the same file.
-- **Disposition:** OPEN. waits for the commit whose subject starts `Audit trail:`
+- **Disposition:** RESOLVED in 15a9284. See 52-U10.
 
 ## 52-U16 (P3) corpus_drift counts the length of the ptxas path as a finding count
 - **Evidence:** src/py_ci_shared/corpus_drift.py:68 (NON_CORPUS has no entry) and :232 (count_of); src/py_ci_shared/cuda_offline_report.py:138. 'cuda_offline_report.find_ptxas' is in corpus_drift.runnable_finders() and is not listed in NON_CORPUS. bind() returns {} and count_of(find_ptxas()) printed 27 for 'D:\\CUDA\\v12.9\\bin\\ptxas.exe'. A snapshot on a host with CUDA records 27 'findings' for each repo and a host without it records 0, so a snapshot taken on another machine or after a toolkit move shows a false drift. On a CI runner without CUDA the value is a constant 0. No test catches it: unbound_finders() returns [] because the function has no required argument.

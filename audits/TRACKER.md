@@ -72,7 +72,7 @@ Finding ids of rounds 2026-11-10 (`NN-Rk`), 2026-11-11 (`NN-Sk`) and 2026-11-16 
 | 43-U2 | P3 | two comments still say that GitHub Actions cannot run on this account | RESOLVED in 7253dc9. All four places are reworded: Actions does run, `release_local.py` is the path for the time when it does not. The entry in the CHANGELOG stays, it was true when written. |
 | 43-U3 | P3 | four user-facing tools are in no user-facing document | RESOLVED in f297fd8. The README has a section for `host_gate_lock`, `wrap_prepush_hooks` and `sync_and_push`; the last two are registered. tests/test_documented_surface.py fails for a command line that no document names. |
 | 43-U4 | P2 | The audited commit fails the repo's own blocking ruff check, so release v1.23.27 was tagged but never published, while the README install line and the | RESOLVED in 7f62754. The errors are gone, and the version text says which release is the newest published one. The dead tag stays, so the fix ships as 1.23.28. |
-| 43-U5 | P3 | CHANGELOG 1.23.18 carries the same 'Heavy gates are sized and queued by live machine load' entry twice | OPEN. waits for the commit whose subject starts `Changelog: one entry for the queue` |
+| 43-U5 | P3 | CHANGELOG 1.23.18 carries the same 'Heavy gates are sized and queued by live machine load' entry twice | RESOLVED in 79e0d26. The older of the two lines is deleted; everything it says stands in the other one. |
 | 44-U1 | P3 | optional_dep_test_import: the `# audit-exempt` suppression path is untested | RESOLVED in e7011d2. The scanner has a sample with the marker, and the test fails when the exemption is taken out. |
 | 44-U2 | P3 | thread_lifecycle: the context-manager owner rule is not tested on its own | RESOLVED in fb6f17f. The test uses a class whose `__exit__` joins the thread, not one that leaks it. The rule itself became stricter: `__exit__` alone is no proof. |
 | 44-U3 | P3 | thread_lifecycle: the min_files floor has no test that it raises | OPEN. waits for the commit whose subject starts `Tests: the file floor` |
@@ -175,13 +175,13 @@ Finding ids of rounds 2026-11-10 (`NN-Rk`), 2026-11-11 (`NN-Sk`) and 2026-11-16 
 | 52-U6 | P3 | Eight module-level constants are defined and never used | RESOLVED in 5c29159. Deleted, and `constants = true` keeps new ones out. |
 | 52-U7 | P3 | Stale and broken comments in `arb_checks.py` | RESOLVED in 5c29159. The constant and its comment are deleted; the other comment is right. |
 | 52-U8 | P3 | `find_*` names in the cuda family do not all return findings | RESOLVED in 90fa4ea. The names stay, they are public. The drift check no longer counts what they return. |
-| 52-U9 | P3 | Tracker has no row for two findings that are in the audit reports | OPEN. waits for the commit whose subject starts `Audit trail:` |
-| 52-U10 | P3 | Four fully-tracked rounds were not moved to `implemented/`, as the README requires | OPEN. waits for the commit whose subject starts `Audit trail:` |
-| 52-U11 | P3 | Two round reports sit loose in `audits/` outside a round folder | OPEN. waits for the commit whose subject starts `Audit trail:` |
+| 52-U9 | P3 | Tracker has no row for two findings that are in the audit reports | RESOLVED in 15a9284. 50-S10 has its row, and the round of 2026-11-04 points to file 37. |
+| 52-U10 | P3 | Four fully-tracked rounds were not moved to `implemented/`, as the README requires | RESOLVED in 15a9284. The dispositions stand in the files now, and finished rounds are moved. |
+| 52-U11 | P3 | Two round reports sit loose in `audits/` outside a round folder | RESOLVED in 15a9284. audits/README.md says what a single dated file is. |
 | 52-U12 | P3 | Stale linked worktrees and fully merged branches are still registered | RESOLVED. Removed with the owner's consent: the worktrees pcs_117, pcs_118, pcs_6cde3dc, pcs_pin and pcs_work (all clean, nothing outside origin/master) and five merged branches. |
-| 52-U13 | P3 | TRACKER cites branch names that no longer exist | OPEN. waits for the commit whose subject starts `Audit trail:` |
+| 52-U13 | P3 | TRACKER cites branch names that no longer exist | RESOLVED in 15a9284. The three rows name the commits: 5b03228 and e3e9aec. |
 | 52-U14 | P2 | tracker_summary_parity does not see a 'Disposition:' that is not at the start of its line, so the repo's own state-parity test passes over contradicti | OPEN. waits for the commit whose subject starts `tracker_summary_parity:` |
-| 52-U15 | P3 | Round files of 2026-11-10 and 2026-11-11 were never updated with their dispositions | OPEN. waits for the commit whose subject starts `Audit trail:` |
+| 52-U15 | P3 | Round files of 2026-11-10 and 2026-11-11 were never updated with their dispositions | RESOLVED in 15a9284. See 52-U10. |
 | 52-U16 | P3 | corpus_drift counts the length of the ptxas path as a finding count | RESOLVED in 90fa4ea. `find_ptxas` is listed as a finder that finds no findings. |
 | 52-U17 | P3 | More dead module-level names than 52-U6 lists, one of them public with a wrong comment | RESOLVED in 5c29159. 33 names are deleted, and the gate judges a name by the module that defines it, which had hidden them. |
 | 52-U18 | P3 | Stale comment gives a false reason for a lazy import | RESOLVED in ab03f96. The comment is gone. |
@@ -375,23 +375,23 @@ Finding ids of rounds 2026-11-10 (`NN-Rk`), 2026-11-11 (`NN-Sk`) and 2026-11-16 
 | R4-29 | P3 | a token cap that arrives through `**` | OPEN. Not fixed: a cap passed through `**` and a provider name of another function are still reported. |
 | R4-30 | P3 | a flag whose own action does the work is a dead flag | RESOLVED in 5acb100. Fixed; the commit says how. |
 | R4-31 | P3 | an accumulator of one class "owned" by a helper of an unrelated class | RESOLVED in 5acb100. Fixed; the commit says how. |
-| R5-1 | P1 | test_asserts_against_production_constant.py:39: constants of the standard library count as constants of the code under test | OPEN. |
-| R5-2 | P2 | mutable_defaults.py:233: a condition that changes is taken as unchanging, a caller mutation is missed | OPEN. |
-| R5-3 | P2 | nondiscriminating_test.py `_has_any_check` (finding made at line 182): an own assertion helper is judged by its name in the other module | OPEN. |
-| R5-4 | P2 | machine_dependent_test.py:77: a test with its own fake clock is reported as depending on the machine | OPEN. |
-| R5-5 | P2 | machine_dependent_test.py:276: an attribute bound only under `if` or `try` counts as present everywhere | OPEN. |
-| R5-6 | P3 | resource_handle_safety.py (finding made at line 115): `from webbrowser import open as open_browser` is reported as an unclosed file | OPEN. |
-| R5-7 | P2 | mutable_defaults.py:275: the two arms of one `if` inside a loop count as exclusive | OPEN. |
-| R5-8 | P3 | unreachable_import_fallback.py:148: the guard around an own compiled submodule is called dead | OPEN. |
+| R5-1 | P1 | test_asserts_against_production_constant.py:39: constants of the standard library count as constants of the code under test | RESOLVED in ea4798e. Fixed; the commit says how. |
+| R5-2 | P2 | mutable_defaults.py:233: a condition that changes is taken as unchanging, a caller mutation is missed | RESOLVED in ea4798e. Fixed; the commit says how. |
+| R5-3 | P2 | nondiscriminating_test.py `_has_any_check` (finding made at line 182): an own assertion helper is judged by its name in the other module | RESOLVED in ea4798e. Fixed; the commit says how. |
+| R5-4 | P2 | machine_dependent_test.py:77: a test with its own fake clock is reported as depending on the machine | RESOLVED in ea4798e. Fixed; the commit says how. |
+| R5-5 | P2 | machine_dependent_test.py:276: an attribute bound only under `if` or `try` counts as present everywhere | RESOLVED in ea4798e. Fixed; the commit says how. |
+| R5-6 | P3 | resource_handle_safety.py (finding made at line 115): `from webbrowser import open as open_browser` is reported as an unclosed file | RESOLVED in ea4798e. Fixed; the commit says how. |
+| R5-7 | P2 | mutable_defaults.py:275: the two arms of one `if` inside a loop count as exclusive | RESOLVED in ea4798e. Fixed; the commit says how. |
+| R5-8 | P3 | unreachable_import_fallback.py:148: the guard around an own compiled submodule is called dead | RESOLVED in ea4798e. Fixed; the commit says how. |
 | R5-9 | P3 | salted_hash_seed.py: 0.70 s before, 6.62 s now on pyutilz | OPEN. |
-| R5-10 | P3 | _base.py:385: a `#` inside the reason of an exemption cuts it off | OPEN. |
-| R6-1 | P1 | one test that replaces `connect` makes every other test of the file no evidence | OPEN. |
-| R6-2 | P1 | an exit for ANY old Python guards the rest of the block, also when the floor is above it | OPEN. |
-| R6-3 | P1 | a function of the repository that has the name of a new method is taken for that method | OPEN. |
-| R6-4 | P2 | a switch in the inner bracket of a condition is no longer seen | OPEN. |
-| R6-5 | P2 | a message that is built with `%` or `.format`, collected or returned, is called "without a word" | OPEN. |
-| R6-6 | P2 | a command whose parameter is the parsed namespace is reported although its options work | OPEN. |
-| R6-7 | P2 | of `cache_key, payload = str(k), json.dumps(v)` the gate takes the dump for the key | OPEN. |
+| R5-10 | P3 | _base.py:385: a `#` inside the reason of an exemption cuts it off | RESOLVED in ea4798e. Fixed; the commit says how. |
+| R6-1 | P1 | one test that replaces `connect` makes every other test of the file no evidence | RESOLVED in ea4798e. Fixed; the commit says how. |
+| R6-2 | P1 | an exit for ANY old Python guards the rest of the block, also when the floor is above it | RESOLVED in ea4798e. Fixed; the commit says how. |
+| R6-3 | P1 | a function of the repository that has the name of a new method is taken for that method | RESOLVED in ea4798e. Fixed; the commit says how. |
+| R6-4 | P2 | a switch in the inner bracket of a condition is no longer seen | RESOLVED in ea4798e. Fixed; the commit says how. |
+| R6-5 | P2 | a message that is built with `%` or `.format`, collected or returned, is called "without a word" | RESOLVED in ea4798e. Fixed; the commit says how. |
+| R6-6 | P2 | a command whose parameter is the parsed namespace is reported although its options work | RESOLVED in ea4798e. Fixed; the commit says how. |
+| R6-7 | P2 | of `cache_key, payload = str(k), json.dumps(v)` the gate takes the dump for the key | RESOLVED in ea4798e. Fixed; the commit says how. |
 
 ## Round 2026-11-16 - full agent audit of py_ci_shared (dimensions 40-55, 53-55 are the CUDA dimensions; reports in audits/2026-11-16/)
 

@@ -55,4 +55,4 @@ Not covered: whether the prose of each README gate section describes the gate's 
 
 ## 43-U5 (P3) CHANGELOG 1.23.18 carries the same 'Heavy gates are sized and queued by live machine load' entry twice
 - **Evidence:** CHANGELOG.md:186-187. Both lines sit under the '## 1.23.18' heading (line 158) and share their opening and most of their text, from 'Heavy gates are sized and queued by live machine load' to 'offers `assert_pre_push_hooks_under_lock` for a consumer's meta test'. Line 187 (1523 bytes, blame 6781c735) adds the standalone host-gate-lock package; line 186 (1194 bytes, blame db4494a7) is the earlier wording that was left behind. Fix: delete line 186, after moving into 187 any closing sentence that 187 lacks.
-- **Disposition:** OPEN. waits for the commit whose subject starts `Changelog: one entry for the queue`
+- **Disposition:** RESOLVED in 79e0d26. The older of the two lines is deleted; everything it says stands in the other one.
