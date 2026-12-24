@@ -40,7 +40,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from ._core.git import git_env
-from ._core.scratch import copy_tree
+from ._core.scratch import copy_tree, remove_tree
 
 __all__ = ["assert_a_copy_imports_itself", "assert_modules_resolve_to_checkout", "module_resolution_problems", "resolved_in_a_copy"]
 
@@ -71,7 +71,7 @@ def _fresh_copy(repo_root: Path, workdir: Path) -> Path:
     if copy.exists():
         if not (copy / _COPY_MARK).is_file():
             raise RuntimeError(f"{copy} was not made by this check, so it is not deleted; pass a work folder without a `copy` in it")
-        shutil.rmtree(copy)
+        remove_tree(copy)  # a repository may hold read-only files
     copy.mkdir(parents=True)
     (copy / _COPY_MARK).touch()
     # symlinks=True copies a link as a link. The default copies the TARGET's content, so a repo symlink to a home directory would put

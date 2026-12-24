@@ -97,3 +97,16 @@ def test_the_probe_does_not_get_the_repository_of_a_git_hook(tmp_path, monkeypat
     monkeypatch.setattr(checkout_resolution.subprocess, "run", run)
     checkout_resolution.resolved_in_a_copy(_repo(tmp_path), "pkg", tmp_path / "work", plugin_autoload=plugin_autoload)
     assert "GIT_DIR" not in seen and seen.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD") == (None if plugin_autoload else "1")
+
+
+def test_an_earlier_copy_with_a_read_only_file_is_replaced(tmp_path):
+    """Windows does not delete such a file. The mark was gone by then, so the next call refused the folder as one of the user's."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    locked = repo / "locked.bin"
+    locked.write_bytes(b"x")
+    locked.chmod(0o444)
+    copy = checkout_resolution._fresh_copy(repo, tmp_path / "work")
+    assert checkout_resolution._fresh_copy(repo, tmp_path / "work") == copy and (copy / "locked.bin").is_file()
+    locked.chmod(0o644)
+    (copy / "locked.bin").chmod(0o644)

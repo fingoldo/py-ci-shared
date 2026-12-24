@@ -117,15 +117,18 @@ def test_silent_holder_heartbeat_is_recovered_but_beating_holder_is_not(tmp_path
     assert [t.pid for t in beating._prune()] == [12]
 
 
-def test_pid_reuse_with_other_create_time_is_stale(tmp_path: Path) -> None:
+def test_pid_reuse_with_other_create_time_is_stale(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(hgl, "_process_create_time", lambda _pid: 100.0)
     w = World()
     a = w.lock(tmp_path, 11)
     a.acquire()
     b = w.lock(tmp_path, 12)
-    b.alive = lambda pid, ct: pid != 11 or ct is None  # pid 11 now belongs to another process
     t = a.tickets()[0]
-    assert t.create_time is not None or True
-    assert b.is_stale(t) is (t.create_time is not None)
+    assert t.create_time == 100.0
+    b.alive = lambda pid, started: (pid, started) != (11, 100.0)  # pid 11 now belongs to another process
+    assert b.is_stale(t)
+    b.alive = lambda pid, started: (pid, started) == (11, 100.0)
+    assert not b.is_stale(t)
 
 
 def test_nested_acquire_passes_through_when_env_names_live_head(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
