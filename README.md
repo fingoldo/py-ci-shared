@@ -167,7 +167,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`atomic_write_staging`](src/py_ci_shared/atomic_write_staging.py) | gate | 1.17.0 | `assert_atomic_write_staging` | Write-then-rename staging that does not stage what it renames, and cache/baseline files rewritten in place |
 | [`audit_disposition_parity`](src/py_ci_shared/audit_disposition_parity.py) | gate | 1.4.0 | `assert_dispositions_name_real_artefacts` | A finding marked RESOLVED names artefacts that exist |
 | [`audit_path_references`](src/py_ci_shared/audit_path_references.py) | gate | 1.17.0 | `assert_no_open_round_paths` | Code never pins the path of an OPEN audit round |
-| [`audit_round_format`](src/py_ci_shared/audit_round_format.py) | gate | 1.9.0 | `assert_tracker_statuses_countable` (+3) | An audit tracker and its round files stay countable by machine |
+| [`audit_round_format`](src/py_ci_shared/audit_round_format.py) | gate | 1.9.0 | `assert_tracker_statuses_countable` (+4) | An audit tracker and its round files stay countable by machine |
 | [`audit_wave_filenames`](src/py_ci_shared/audit_wave_filenames.py) | gate | 1.7.0 | `assert_no_new_audit_wave_filenames` | A test file is named after what it covers, not after the audit wave that produced it |
 | [`bandit_warn`](src/py_ci_shared/bandit_warn.py) | cli | 1.0.0 | `main` | Warn-only security-lint check for the pre-commit hook |
 | [`baseline_hygiene`](src/py_ci_shared/baseline_hygiene.py) | gate | 1.3.6 | `assert_baseline_is_honest` | A baseline of accepted violations stays a decision, not a landfill |

@@ -53,6 +53,8 @@ __all__ = [
     "is_whole_file_read",
     "round_files",
     "round_filing_problems",
+    "assert_closed_findings_name_siblings",
+    "sibling_problems",
     "status_problems",
     "table_cells",
     "tracker_rows",
@@ -242,6 +244,54 @@ def assert_rounds_countable(
         problems.extend(f"tracker row {fid} names no finding section" for fid in sorted(tracked - set(ids)))
     if problems:
         pytest.fail(f"{len(problems)} problem(s) that keep the rounds from being counted:\n  " + "\n  ".join(problems[:40]))
+
+
+# ------------------------------------------------------------------ a fix says where else the defect stands
+_CLOSED_BY_FIX_RE = re.compile(r"\*\*Disposition(?:\*\*)?:(?:\*\*)?\s*RESOLVED")
+#: ``Siblings: <the search that was made> -> <number of further places>``; bold and a list dash are optional.
+_SIBLINGS_RE = re.compile(r"^\s*(?:[-*]\s+)?\**Siblings\**:\**[ \t]*(.*)$", re.MULTILINE)
+
+
+def sibling_problems(audits_dir: Path, *, since: str, finding_id_re: "re.Pattern[str]" = FINDING_ID_RE) -> "tuple[list[str], int]":
+    """``(problems, closed findings looked at)`` for the rounds whose directory is dated *since* or later.
+
+    A fix changes the reported line; whether the same construct stands elsewhere is otherwise asked only by the next audit. So a finding closed as
+    RESOLVED carries a line ``Siblings:`` with the search that was made and the number of further places it found, 0 included.
+    """
+    problems: list[str] = []
+    looked = 0
+    for path in round_files(audits_dir):
+        if path.parent.name[:10] < since or not _DATED.match(path.parent.name):
+            continue
+        text = _text(path)
+        for match in _HEADING_RE.finditer(text):
+            found = finding_id_re.match(match.group(1).strip())
+            if not found:
+                continue
+            end = text.find("\n### ", match.end())
+            body = text[match.end() : end if end != -1 else len(text)]
+            if not _CLOSED_BY_FIX_RE.search(body):
+                continue
+            looked += 1
+            line = _SIBLINGS_RE.search(body)
+            words = line.group(1) if line else ""
+            if not (line and re.search(r"\b\d+\b", words) and len(re.sub(r"[\d\W_]+", "", words)) >= 8):
+                reason = "has no `Siblings:` line" if not line else "has a `Siblings:` line without the search and the number of places"
+                problems.append(f"{path.parent.name}/{path.name}: {found.group(1)} is RESOLVED and {reason}")
+    return problems, looked
+
+
+def assert_closed_findings_name_siblings(audits_dir: Path, *, since: str, finding_id_re: "re.Pattern[str]" = FINDING_ID_RE) -> None:
+    """Every finding closed by a fix, in a round dated *since* (``YYYY-MM-DD``) or later, says where else the defect was looked for."""
+    import pytest
+
+    if not _DATED.match(since):
+        raise ValueError(f"since must be a date YYYY-MM-DD, not {since!r}")
+    if not audits_dir.is_dir():
+        pytest.fail(f"no audits directory at {audits_dir}")
+    problems, _looked = sibling_problems(audits_dir, since=since, finding_id_re=finding_id_re)
+    if problems:
+        pytest.fail(f"{len(problems)} closed finding(s) without the search for siblings:\n  " + "\n  ".join(problems[:40]))
 
 
 # ------------------------------------------------------------------ closed rounds are filed

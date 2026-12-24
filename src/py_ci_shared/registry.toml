@@ -75,7 +75,7 @@ summary = "Code never pins the path of an OPEN audit round"
 [[gate]]
 name = "audit_round_format"
 kind = "gate"
-entries = ["assert_tracker_statuses_countable", "assert_rounds_countable", "assert_rounds_filed", "assert_no_whole_file_absence_claims"]
+entries = ["assert_tracker_statuses_countable", "assert_rounds_countable", "assert_rounds_filed", "assert_closed_findings_name_siblings", "assert_no_whole_file_absence_claims"]
 since = "1.9.0"
 summary = "An audit tracker and its round files stay countable by machine"
 

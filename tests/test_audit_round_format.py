@@ -283,3 +283,18 @@ def test_a_standalone_status_word_outside_the_bold_form_is_still_reported(tmp_pa
     problems, parsed = status_problems(tracker, ("DOC", "CLOSED", "PARTIAL"))
     assert parsed == ["Partial"]
     assert len(problems) == 3 and all("`**WORD**`" in p for p in problems[:2]) and "'Partial'" in problems[2]
+
+
+def test_a_finding_closed_by_a_fix_says_where_else_the_defect_was_looked_for(tmp_path):
+    from py_ci_shared.audit_round_format import assert_closed_findings_name_siblings, sibling_problems
+
+    body = "### AB-1 (P2) -- x\n- **Disposition**: RESOLVED - fixed\n%s\n### AB-2 (P2) -- y\n- **Disposition**: OPEN\n"
+    for name, line in (("2030-01-01", ""), ("2030-01-02", "Siblings: several"), ("2030-01-03", "- **Siblings**: grep for open( in src -> 0")):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "01-a.md").write_text(body % line, encoding="utf-8")
+    problems, looked = sibling_problems(tmp_path, since="2030-01-01")
+    assert looked == 3
+    assert [p.split("/")[0] for p in problems] == ["2030-01-01", "2030-01-02"]
+    assert sibling_problems(tmp_path, since="2030-01-03") == ([], 1)
+    with pytest.raises(pytest.fail.Exception, match="AB-1"):
+        assert_closed_findings_name_siblings(tmp_path, since="2030-01-01")
