@@ -4,6 +4,7 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.28)
 
+- **Behaviour change**: `kwarg_forwarding` no longer takes a call with the caller's own `**kwargs` to pass a declared option on, and follows an option through one helper that lacks it. What to do: pass the option by name, or list a deliberate omission in the baseline.
 - **Behaviour change.** `except_skip_masks_call_under_test` also reports a skip around an import of the project's own package (a package under the root or `root/src`, or a relative import): a renamed function turned its tests into skips. A try that imports only third-party modules is still accepted. What to do: import the project's own names at module level, and guard the third-party package with `pytest.importorskip`.
 
 - **Behaviour change.** `retry_loops` also reads a `while True` loop that ends in a `try` as a retry loop when a handler can reach its end: the next pass starts just as after `continue`. A loop that hands a counter to a call is not counted. What to do: bound the loop, or add the line marker the finding names.
