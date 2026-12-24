@@ -164,7 +164,7 @@ v1.23.27 was tagged but never published (its Release run failed on lint and type
 - **Behaviour change:** `patch_target_read_at_call` also reports a patch with `raising=False` or `create=True` of a name the module does not have. What to do: patch where the code now is, or mark the line `# audit-exempt: patch_target_read_at_call -- <reason>`.
 - **Behaviour change:** `import_time_global_side_effects(imported_by=...)` also reports a module-level write that hides a GPU (`*_VISIBLE_DEVICES`, `*DISABLE_GPU`, `NUMBA_DISABLE_*`). What to do: move it under `__main__`.
 - **Behaviour change:** new code audit scanner `typeerror_retry_with_fewer_arguments`: a call repeated with fewer arguments after `except TypeError`. What to do: decide by signature, or mark the handler `# audit-exempt: typeerror_retry_with_fewer_arguments -- <reason>`.
-- New gate `scan_without_floor`: a test that walks a folder for offenders and would pass when the folder is gone, with the helper `assert_scanned_enough`.
+- New gate `scan_without_floor`: a test that walks a folder for offenders and would pass when the folder is gone, with the helper `require_scanned`.
 - Fix: a quoted `Disposition:` is no finding state, and a `**` glob in the settings fails on a folder that cannot be listed.
 - `host_gate_lock` is tested with a fault and an interrupt at every file operation of `held()`. Nothing to do.
 - `stale_source_citations` has an off-by-default rule `bare-line-citation` for "at line 612" with no file or name. Nothing to do.

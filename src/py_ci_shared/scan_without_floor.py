@@ -9,7 +9,7 @@ Two rules, over the test files (``test_*.py`` and ``*_test.py``):
     A walked folder that the file builds from ``__file__`` and literals does not exist.
 ``scan-without-floor``
     A test walks such a folder and every judgement in it passes on an empty walk (``assert not offenders``, ``assert offenders == []``), with no floor:
-    ``assert files``, ``assert len(files) >= 3``, ``assert FOLDER.is_dir()`` or :func:`assert_scanned_enough`. Skipping a missing folder is no floor.
+    ``assert files``, ``assert len(files) >= 3``, ``assert FOLDER.is_dir()`` or :func:`require_scanned`. Skipping a missing folder is no floor.
 
 A scan that may be empty is accepted in place: ``# scan-floor-ok: <reason>`` on the line of the walk.
 
@@ -33,16 +33,16 @@ from ._core import walk as shared_walk
 from ._core.markers import marker_hint, marker_reason
 from ._core.shared_helpers import assigned_names, final_name
 
-__all__ = ["RULE_MISSING", "RULE_NO_FLOOR", "assert_scan_without_floor", "assert_scanned_enough", "find_scans_without_floor"]
+__all__ = ["RULE_MISSING", "RULE_NO_FLOOR", "assert_scan_without_floor", "require_scanned", "find_scans_without_floor"]
 
 RULE_NO_FLOOR = "scan-without-floor"
 RULE_MISSING = "scan-folder-missing"
 MARKER = "scan-floor-ok"
 _WALKS = frozenset({"glob", "rglob", "iterdir", "walk"})
-_EXISTS = frozenset({"is_dir", "exists", "assert_scanned_enough"})
+_EXISTS = frozenset({"is_dir", "exists", "require_scanned"})
 
 
-def assert_scanned_enough(scanned: "Union[int, Sized]", what: str, minimum: int = 1) -> None:
+def require_scanned(scanned: "Union[int, Sized]", what: str, minimum: int = 1) -> None:
     """Fail when a scan saw less than *minimum* of *what*: an empty scan must not read as a clean one."""
     count = scanned if isinstance(scanned, int) else len(scanned)
     if count < minimum:
@@ -140,7 +140,7 @@ def _findings_in(parsed: ParsedFile, root: Path) -> "list[Finding]":
                 message = f"{func.name}() walks {path.as_posix()}, which does not exist, so it checks nothing"
                 out.append(Finding(parsed.rel, call.lineno, RULE_MISSING, message + marker_hint(MARKER, reason)))
             elif judged and not floor and path not in file.parents:
-                message = f"{func.name}() passes when the walk of {path.name}/ finds nothing; add assert_scanned_enough(count, what) or assert the folder exists"
+                message = f"{func.name}() passes when the walk of {path.name}/ finds nothing; add require_scanned(count, what) or assert the folder exists"
                 out.append(Finding(parsed.rel, call.lineno, RULE_NO_FLOOR, message + marker_hint(MARKER, reason)))
     return out
 

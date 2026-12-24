@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from py_ci_shared.scan_without_floor import assert_scanned_enough, find_scans_without_floor
+from py_ci_shared.scan_without_floor import require_scanned, find_scans_without_floor
 
 HEAD = "from pathlib import Path\n\nSRC = Path(__file__).resolve().parents[1] / 'src'\n\n\n"
 
@@ -33,6 +33,6 @@ def test_each_shape(tmp_path, body, expected):
 
 
 def test_the_helper_names_what_was_not_found():
-    assert_scanned_enough([1], "modules")
+    require_scanned([1], "modules")
     with pytest.raises(AssertionError, match="scanned 0 modules"):
-        assert_scanned_enough(0, "modules")
+        require_scanned(0, "modules")
