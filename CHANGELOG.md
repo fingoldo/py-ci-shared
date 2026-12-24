@@ -132,6 +132,8 @@ v1.23.27 was tagged but never published (its Release run failed on lint and type
 - **Behaviour change**: `njit_fastmath_nan` also reports `a[i] != a[i]`, `x == x` and the reducers that skip NaN (`np.nansum`, `np.nanmax`) under full fastmath, which compiles the test for NaN away. What to do: use a NaN-safe flag set.
 - **Behaviour change**: `gpu_timing_sync` accepts `z.get()`, `float(z)`, `int(z)` and `bool(z)` of a cupy value as the end of a timed region: they copy to the host and wait for the device. Nothing to do.
 - `gpu_timing_sync` and `cuda_device_idioms` know cupy that a project module hands on (`from ._facade import cupy`). `find_unsynchronized_gpu_timings` takes a single path as well as a list.
+- **Behaviour change**: `cuda_fallback_logged` has a second rule, `cuda-fallback-logged-below-warning`: the device work fails, the host code below runs instead and only a DEBUG or INFO line says so. `quiet_log_is_silent=True` treats every log line below WARNING as silence. What to do: log the fallback at WARNING, or refresh the baseline.
+- **Behaviour change**: `cuda_fallback_logged` no longer takes a logarithm (`np.log(p)`, `log_loss(...)`) for a log line, and judges `except*`, `contextlib.suppress`, a `*_cupy` function and cupy that a project module hands on. What to do: treat a new finding as one of the plain form.
 
 ## 1.23.27
 
