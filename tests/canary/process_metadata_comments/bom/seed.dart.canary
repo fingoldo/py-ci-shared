@@ -1,0 +1,8 @@
+﻿// The badge is outlined, because a fill is read as a warning (2026-08-23 state audit).
+final badge = 1;
+
+/// The guard is armed before the first request (SEC-17).
+final guard = 2;
+
+// Dim labels are hard to read (owner report).
+final label = 3;

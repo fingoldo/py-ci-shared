@@ -1449,6 +1449,13 @@ since = "1.8.0"
 summary = "Production code does not import another package's underscore-prefixed module"
 
 [[gate]]
+name = "process_metadata_comments"
+kind = "gate"
+entries = ["assert_process_metadata_comments"]
+since = "1.23.28"
+summary = "Comments and message descriptions carry no review dates, no numbers of audit findings and no note of who reported what"
+
+[[gate]]
 name = "prompt_field_parity"
 kind = "library"
 since = "1.5.0"

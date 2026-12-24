@@ -751,6 +751,11 @@ CANARIES: dict[str, Canary] = {
             lambda d: _gate("cuda_block_slack_declared").assert_cuda_block_slack_declared(d, use_git=False),
             tokens=("seed.py:5", "fit_items"),
         ),
+        Canary(
+            "process_metadata_comments",
+            lambda d: _gate("process_metadata_comments").assert_process_metadata_comments(d, use_git=False),
+            tokens=("the date 2026-08-23", "SEC-17", "owner report"),
+        ),
     ]
 }
 
