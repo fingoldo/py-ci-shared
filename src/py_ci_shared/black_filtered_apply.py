@@ -363,7 +363,7 @@ class _WronglyAlignedError(Exception):
 def _opcodes(old: Sequence[str], new: Sequence[str]) -> "list[tuple[str, int, int, int, int]]":
     """The steps from *old* to *new*. Black takes no statement away and adds none. A step that does says that a blank line which Black inserts was matched with
     one further down. The statement between them looks deleted then, which is always taken, and the hunk with its new form is no exploded call any more."""
-    steps = difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes()
+    steps: "list[tuple[str, int, int, int, int]]" = [(str(t), a, b, c, d) for t, a, b, c, d in difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes()]
     lone = (old[i1:i2] or new[j1:j2] for tag, i1, i2, j1, j2 in steps if tag in ("delete", "insert"))
     if any(norm("".join(block)) for block in lone):  # a comma or a bracket on its own line may come and go
         raise _WronglyAlignedError

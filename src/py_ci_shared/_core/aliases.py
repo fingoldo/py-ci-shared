@@ -87,7 +87,8 @@ _CAPTURES = tuple(getattr(ast, name) for name in ("MatchAs", "MatchStar", "Match
 
 
 def _runs_in(scope: ast.AST, child: ast.AST, below: Optional[ast.AST]) -> bool:
-    """Whether code in *child*, a child of *scope*, runs in the scope that *scope* opens (False when it opens none). *below* is the child of *child* it is in."""
+    """Whether code in *child*, a child of *scope*, runs in the scope that *scope* opens (False when it opens none). *below* is the child of *child* it is
+    in."""
     if isinstance(scope, ast.Lambda):
         return child is scope.body
     if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):

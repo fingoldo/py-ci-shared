@@ -299,12 +299,12 @@ _CASES = [
     _Case(
         "pytest forms",
         ["pytest\npython -m pytest -q\ncoverage run -m pytest tests\npytest --version\ncommand -v pytest\nwhich pytest"],
-        ["pytest", "pytest  -q", "pytest  tests"],
+        ["pytest", "pytest -q", "pytest tests"],
     ),
     _Case(
         "pytest in code",
         ['python - <<PY\nimport subprocess, sys\nsubprocess.call([sys.executable, "-m", "pytest", "-m", "gpu"])\nPY'],
-        ['code import subprocess, sys\nsubprocess.call([sys.executable, "-m"', "pytest  -m gpu"],
+        ['code import subprocess, sys\nsubprocess.call([sys.executable, "-m"', "pytest -m gpu"],
     ),
     _Case("no shell cycle", ["bash scripts/go.sh"], ["module mypkg.nightly"], files={"scripts/go.sh": "python -m mypkg.nightly\nbash scripts/go.sh\n"}),
     _Case("recursive function", ["f() { f; python -m mypkg.nightly; }\nf"], ["module mypkg.nightly"]),
@@ -381,7 +381,7 @@ def _jobs(root: Path, steps: "list[Union[str, dict[str, Any]]]", files: "Optiona
 def _starts(root: Path, jobs: "list[Job]") -> "Iterator[str]":
     for job in jobs:
         for found in job.starts:
-            words = [found.start.kind, shown(found.start.target), *map(shown, found.start.args)]
+            words = [found.start.kind, shown(found.start.target)[:60], *map(shown, found.start.args)]  # a whole script is a target too
             folder = found.cwd.as_posix().replace(root.resolve().as_posix(), "")
             yield " ".join(word for word in words if word) + (f" @{folder}" if folder else "") + (" ?" if found.probe else "")
 
@@ -462,7 +462,7 @@ def test_a_start_names_the_line_of_its_command(tmp_path: Path) -> None:
     text = f"on: push\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n{steps}"
     root = _project(tmp_path, {}, {})
     (root / ".github/workflows/ci.yml").write_bytes(text.encode())
-    ((job,), _) = read_jobs(Repo(root, []))
+    (job,), _ = read_jobs(Repo(root, []))
     assert [(start.line, start.command) for start in job.starts] == [(9, "python -m a")]
 
 

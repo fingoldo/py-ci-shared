@@ -178,7 +178,7 @@ def test_a_key_of_some_rows_is_empty_for_the_others_and_a_key_of_none_is_unknown
 
 
 def test_a_matrix_can_come_from_an_expression() -> None:
-    assert _rows("${{ fromJSON('{\"os\": [\"a\", \"b\"]}') }}") == [{"os": "a"}, {"os": "b"}]
+    assert _rows('${{ fromJSON(\'{"os": ["a", "b"]}\') }}') == [{"os": "a"}, {"os": "b"}]
     assert _rows({"extra": "${{ matrix.extras }}"}) == [{"extra": "dev"}, {"extra": "signal"}]
     assert _rows({"platform": [{"target": "x64"}]}) == [{"platform": {"target": "x64"}, "platform.target": "x64"}]
     assert _rows("${{ fromJSON(needs.plan.outputs.matrix) }}") == [{}] == matrix_contexts({}, {})

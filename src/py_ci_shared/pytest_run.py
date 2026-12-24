@@ -98,7 +98,8 @@ def run_pytest(
     cwd: Optional[Union[str, Path]] = None,
     env: Optional[dict] = None,
 ) -> int:
-    """Run pytest on *args* with the mandatory flags, all of its output in *out_file*, and return its exit code (also written as the file's last line, ``exit=<code>``).
+    """Run pytest on *args* with the mandatory flags, all of its output in *out_file*, and return its exit code (also written as the file's last line,
+    ``exit=<code>``).
 
     Raises ``ValueError`` for an *out_file* that is an option, a test or a directory, and for ``-q``.
     """

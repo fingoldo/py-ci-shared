@@ -230,9 +230,18 @@ NESTED_DEEPLY = {
 }
 
 
+@pytest.fixture
+def usual_recursion_limit():
+    """How deep the parser goes follows the recursion limit, which a plugin of the running pytest may have raised."""
+    before = sys.getrecursionlimit()
+    sys.setrecursionlimit(1000)
+    yield
+    sys.setrecursionlimit(before)
+
+
 @pytest.mark.skipif(sys.version_info < (3, 11), reason="an older parser may end the process on such a text (41-T1)")
 @pytest.mark.parametrize("text", list(NESTED_DEEPLY.values()), ids=list(NESTED_DEEPLY))
-def test_a_file_nested_too_deeply_is_named_and_does_not_end_the_scan(tmp_path, text):
+def test_a_file_nested_too_deeply_is_named_and_does_not_end_the_scan(tmp_path, text, usual_recursion_limit):
     _write(tmp_path, text.encode(), "deep.py")
     _write(tmp_path, b"x = 1\n", "ok.py")
     scan = scan_python(tmp_path, use_git=False)

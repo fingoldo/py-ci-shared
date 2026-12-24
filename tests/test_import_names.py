@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from py_ci_shared._core.shared_helpers import normalize_distribution_name
-from py_ci_shared._import_names import _ALTERNATIVES, BUILTIN_ALIASES, MORE_ALIASES, asked_for, distributions, imports_of, installed_top_levels, table_hit
+from py_ci_shared._import_names import _ALTERNATIVES, _SHARED, BUILTIN_ALIASES, MORE_ALIASES, asked_for, distributions, imports_of, installed_top_levels, table_hit
 
 
 @pytest.mark.parametrize(
@@ -39,7 +39,7 @@ _LISTED_AS = dict(
     kafka=kafka-python confluent_kafka=confluent-kafka redis=redis discord=discord.py markdown=Markdown jinja2=Jinja2
     sentence_transformers=sentence-transformers pytorch_lightning=pytorch-lightning tabpfn=tabpfn dash_bootstrap_components=dash-bootstrap-components
     cupy=cupy-cuda12x onnxruntime=onnxruntime-gpu tensorflow=tensorflow-cpu psycopg=psycopg[binary] osgeo=GDAL wandb=wandb talib=TA-Lib
-    hdbscan=hdbscan tlz=toolz ortools=ortools fasttext=fasttext-wheel Crypto=pycryptodomex pythoncom=pywin32 win32com.client=pywin32 dns=dnspython
+    hdbscan=hdbscan tlz=toolz ortools=ortools fasttext=fasttext-wheel Cryptodome=pycryptodomex pythoncom=pywin32 win32com.client=pywin32 dns=dnspython
     nvidia_smi=nvidia-ml-py3 pynvml=nvidia-ml-py xdist=pytest-xdist sqlalchemy=SQLAlchemy attrs=attrs jwt=PyJWT grpc=grpcio graphviz=graphviz
     pygit2=pygit2 github=PyGithub gitlab=python-gitlab jira=jira mdit_py_plugins=mdit-py-plugins editdistance=editdistance community=python-louvain
     igraph=python-igraph vtk=vtk sounddevice=sounddevice speech_recognition=SpeechRecognition unidecode=Unidecode websocket=websocket-client
@@ -84,7 +84,8 @@ def test_the_tables_name_distributions_by_their_normal_names_and_do_not_repeat_e
     assert not set(MORE_ALIASES) & set(BUILTIN_ALIASES)
     assert set(_ALTERNATIVES) <= set(BUILTIN_ALIASES.values())
     # an import that is called like its distribution needs no row, unless other distributions bring it too
-    assert not [name for name, dists in MORE_ALIASES.items() if dists == (normalize_distribution_name(name),)]
+    # a part of a shared package does need its row: without one the import is looked for under the package's first name
+    assert not [name for name, dists in MORE_ALIASES.items() if dists == (normalize_distribution_name(name),) and name.partition(".")[0] not in _SHARED]
 
 
 def test_the_names_of_an_installed_distribution_are_importable_names() -> None:

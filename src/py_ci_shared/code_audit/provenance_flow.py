@@ -139,6 +139,18 @@ def _stored_attributes(tree: ast.Module, reads: _Reads) -> "Iterator[str]":
             yield node.attr
 
 
+def _note_the_keys(tree: ast.Module, found: _Fields, asked: "set[int]") -> None:
+    """The keys of subscripts and of dict literals, and the strings that only ask whether a key is there."""
+    for test in nodes_of(tree, ast.Compare):
+        if isinstance(test.ops[0], (ast.In, ast.NotIn)):
+            asked.add(id(constant_of(test.left, tree)))
+    for item in nodes_of(tree, ast.Subscript):
+        asked.add(id(_note(found.plain if isinstance(item.ctx, ast.Load) else found.written, _subscript_index(item), tree, item.lineno)))
+    for record in nodes_of(tree, ast.Dict):
+        for key in record.keys:
+            _note(found.written, key, tree)  # the key's own line, not the literal's opening brace
+
+
 def _collect(tree: ast.Module, own_classes: set[str], modules: "frozenset[str]") -> _Fields:
     """Every place of the file that gives a field, names it or asks for it."""
     found = _Fields()
@@ -153,14 +165,7 @@ def _collect(tree: ast.Module, own_classes: set[str], modules: "frozenset[str]")
             reads.setdefault(key.value, set()).add(id(key))
         if final_name(call.func) == "setdefault":
             _note(found.written, argument(call, 0), tree, call.lineno)
-    for test in nodes_of(tree, ast.Compare):
-        if isinstance(test.ops[0], (ast.In, ast.NotIn)):
-            asked.add(id(constant_of(test.left, tree)))
-    for item in nodes_of(tree, ast.Subscript):
-        asked.add(id(_note(found.plain if isinstance(item.ctx, ast.Load) else found.written, _subscript_index(item), tree, item.lineno)))
-    for record in nodes_of(tree, ast.Dict):
-        for key in record.keys:
-            _note(found.written, key, tree)  # the key's own line, not the literal's opening brace
+    _note_the_keys(tree, found, asked)
     found.named.update(word.arg for call in calls for word in call.keywords if word.arg and not _hands_on(word.arg, word.value, reads, tree))
     found.given.update(_stored_attributes(tree, reads))
     found.given.update(*(module_level_names(node) for node in nodes_of(tree, ast.ClassDef)))

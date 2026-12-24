@@ -147,6 +147,8 @@ v1.23.27 was tagged but never published (its Release run failed on lint and type
 - **Behaviour change** (code audit): fewer false findings from `async_primitive_reinit_per_call` (a primitive kept in a container or a conditional, a cached factory, `Event().wait()`), `count_then_fetch_same_table` (one row, another branch or database, a write between), the `getattr` scanners (`__setattr__`, `__getattr__`, a base named like its class) and `console_unicode` (a file or a buffer, streams already set up). Nothing to do.
 - `record_field_flow` no longer crashes on a file that calls `getattr`, and follows a value through a name.
 - **Behaviour change** (code audit): fewer false findings from `locals_globals_as_output` (writes that arrive), `docstring_names_a_caller_that_does_not_call` (denials, handed-over functions) and `late_binding_closure`, which now also sees closures stored inside a block or yielded. Nothing to do.
+- `baseline_ratchet` reads the file that `_core.Baseline` writes, so a refresh by one no longer leaves the other unable to read it.
+- The CI install gates know that `import pywt` needs `pywavelets`, and no longer take `unknown && 'a' || 'b'` in a workflow expression for `'b'`.
 
 ## 1.23.27
 

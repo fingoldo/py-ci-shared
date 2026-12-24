@@ -18,7 +18,8 @@ The result counts when it goes on as it is: assigned to a name, returned, or wri
 Not reported: ``pow2=True`` or any non-literal ``pow2=`` argument, a result that is assigned more than once in its function (the caller adjusts it), a call wrapped in another call
 (``min(cap, block_size_for(...))``), a name that cannot be bound, a kernel declaring its contract.
 
-Suppression: ``# pow2-ok: <reason>`` on a line of the call (how the host guarantees a power of two); ``// pow2-ok: <reason>`` in the kernel, or alone above it, declares the contract there. An empty reason does not suppress.
+Suppression: ``# pow2-ok: <reason>`` on a line of the call (how the host guarantees a power of two); ``// pow2-ok: <reason>`` in the kernel, or alone above
+it, declares the contract there. An empty reason does not suppress.
 
 Measured on the mlframe snapshot of 2026-11-16: 0 hits. This is a cheap regression guard (documented as such, canary proves it fires); the one candidate the first draft reported, a warp-shuffle
 `for (off = 16; off > 0; off >>= 1)` in `_pairs_analytic_gpu.py`, is why a literal start is excluded.

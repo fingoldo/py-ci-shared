@@ -11,8 +11,10 @@ finding 54-T6.
 * ``cuda-float-atomic-unresolved`` (only with ``include_unresolved``): an ``atomicAdd`` whose target type cannot be read from the declarations (a ternary or arithmetic pointer, a member). In the
   measured corpus 69 of 185 atomic sites were unresolved, so they are not counted by default.
 
-Suppression, the determinism note: ``// atomic-fp-ok: <reason>`` anywhere in the kernel text (one reason per kernel source), ``# atomic-fp-ok: <reason>`` as a Python comment, or a line of the
-module docstring that starts with ``atomic-fp-ok: <reason>``, in the file that holds the source. The reason says why the order does not matter or why the tolerance covers it; an empty reason does not suppress.
+Suppression, the determinism note: ``// atomic-fp-ok: <reason>`` anywhere in the kernel text (one reason per kernel source), ``# atomic-fp-ok: <reason>`` as
+a Python comment, or a line of the
+module docstring that starts with ``atomic-fp-ok: <reason>``, in the file that holds the source. The reason says why the order does not matter or why the
+tolerance covers it; an empty reason does not suppress.
 
 Measured (the audit's prototype, mlframe, 208 kernels): 10 kernels in 9 sources / 6 files with a resolvable floating-point atomic, 5 of 5 judged true; none carried a note. The non-associativity of
 float addition is NVIDIA's documented fact; that the project should document it is a project claim (CUDA.md), hence the gate is meant to be used with a baseline or markers, not as a ban.

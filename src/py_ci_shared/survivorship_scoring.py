@@ -77,7 +77,8 @@ _OVER_AN_AXIS = frozenset({"all", "any"})
 
 
 def _operands(node: ast.AST, aliases: ImportAliases) -> "list[ast.expr]":
-    """The parts that make *node* a mask when one of them is: ``a & b``, ``~a``, ``np.logical_and(a, b)``, ``np.isfinite(X).all(axis=1)``. A count (``a.sum()``),
+    """The parts that make *node* a mask when one of them is: ``a & b``, ``~a``, ``np.logical_and(a, b)``, ``np.isfinite(X).all(axis=1)``. A count
+    (``a.sum()``),
     a position (``np.argmin(...)``) and a choice of values (``np.where(a, x, y)``) have none."""
     if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.BitAnd, ast.BitOr, ast.BitXor)):
         return [node.left, node.right]

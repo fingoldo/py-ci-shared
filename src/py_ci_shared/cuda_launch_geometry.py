@@ -123,7 +123,8 @@ def _fixed_sizes(
     names: ImportAliases,
     corpus_scopes: "dict[str, dict[str, Optional[int]]]",
 ) -> "list[int]":
-    """The block sizes (other than 1) of a launch call: an integer literal, a name that the scope it is read from binds once, to such a literal, or a name imported from
+    """The block sizes (other than 1) of a launch call: an integer literal, a name that the scope it is read from binds once, to such a literal, or a name
+    imported from
     another module of the same corpus whose OWN module-level binding is one (one hop; a re-exported alias of an alias is not followed).
     """
     sizes = []

@@ -185,9 +185,7 @@ _SAMPLES: "list[tuple[str, str, Optional[int]]]" = [
 _BY_NAME = {name: (source, level) for name, source, level in _SAMPLES}
 
 
-def _env(
-    *present: str, python: "Optional[tuple[int, int]]" = (3, 11), system: Optional[str] = "linux", main: bool = False, exact: bool = True
-) -> Env:
+def _env(*present: str, python: "Optional[tuple[int, int]]" = (3, 11), system: Optional[str] = "linux", main: bool = False, exact: bool = True) -> Env:
     def has(path: Path, imp: ModuleImport) -> Optional[bool]:
         top = imp.module.partition(".")[0]
         if top == "tomllib":

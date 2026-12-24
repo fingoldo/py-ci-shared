@@ -14,9 +14,12 @@ that logs (the inner handler is best-effort inside an outer one that already sai
 
 A logarithm (``np.log(p)``, ``log_loss``) is no log line. ``except*`` and ``contextlib.suppress`` around GPU work are judged like ``except``.
 
-* ``cuda-fallback-logged-below-warning`` (the same ratchet): the handler does nothing but log at DEBUG or INFO, the ``try`` returns the result of device work (or stores it under a
-  name that is compared with ``None`` below), and the host code below runs instead. Production logging does not show such a line. A function that only answers ``None`` or ``False``
-  afterwards leaves the fallback to its caller and is not reported; with ``quiet_log_is_silent=True`` a log line below WARNING counts nowhere as logging, and it is.
+* ``cuda-fallback-logged-below-warning`` (the same ratchet): the handler does nothing but log at DEBUG or INFO, the ``try`` returns the result of device work
+(or stores it under a
+  name that is compared with ``None`` below), and the host code below runs instead. Production logging does not show such a line. A function that only
+  answers ``None`` or ``False``
+  afterwards leaves the fallback to its caller and is not reported; with ``quiet_log_is_silent=True`` a log line below WARNING counts nowhere as logging, and
+  it is.
 
 Suppression: ``# fallback-logged-ok: <reason>`` on the ``except`` line or inside the handler; the reason (non-empty) says where the fallback is logged. An empty reason does not suppress.
 

@@ -92,7 +92,8 @@ def test_the_assert_names_every_unregistered_factory(tmp_path):
 
 
 def test_a_factory_built_by_a_helper_and_bound_to_the_name_is_a_factory(tmp_path):
-    """``kernel = code_width_kernel(_kernel)`` is the factory the registry compiles, built by a shared helper: reported when unregistered, silent when listed; an assignment of something else, or to another name, is not one."""
+    """``kernel = code_width_kernel(_kernel)`` is the factory the registry compiles, built by a shared helper: reported when unregistered, silent when
+    listed; an assignment of something else, or to another name, is not one."""
     lines = ["from helpers import code_width_kernel", "", "", "def _kernel(cp, narrow):", "    return 1", "", "", "kernel = code_width_kernel(_kernel)", "kernel_rows = code_width_kernel(_kernel)", ""]
     built = chr(10).join(lines).encode()
     root = _corpus(tmp_path / "a", {"pkg/m.py": built})

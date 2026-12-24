@@ -89,7 +89,7 @@ def test_the_system_and_the_version_of_the_job_decide(tmp_path: Path) -> None:
     root = project(tmp_path, steps, {"tests/conftest.py": conftest}, strategy=strategy, **{"runs-on": "${{ matrix.os }}"})
     findings, _, _ = gate.collect_ci_install_gaps(root)
     assert [finding.rule for finding in findings] == [MISSING]
-    assert "3.12" in findings[0].message and "3.11" not in findings[0].message and "win32" in findings[0].message
+    assert "3.12" in findings[0].message and "3.11" not in findings[0].message and "Windows" in findings[0].message
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -229,7 +229,7 @@ def test_tests_in_an_environment_of_their_own_are_not_passed_over(tmp_path: Path
 def test_a_run_inside_a_composite_action_is_reported_at_the_step_that_uses_it(tmp_path: Path) -> None:
     action = "name: t\nruns:\n  using: composite\n  steps:\n    - run: echo\n      shell: bash\n    - run: pytest tests\n      shell: bash\n"
     root = project(tmp_path, [DEV, {"uses": "./.github/actions/tests"}], {"tests/conftest.py": "import pywt\n", ".github/actions/tests/action.yml": action})
-    ((finding,), _, _) = gate.collect_ci_install_gaps(root)
+    (finding,), _, _ = gate.collect_ci_install_gaps(root)
     lines = (root / WORKFLOW).read_text(encoding="utf-8").splitlines()
     assert finding.path == WORKFLOW and "./.github/actions/tests" in lines[finding.line - 1]
 

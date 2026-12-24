@@ -50,7 +50,8 @@ def _is_factory(node: ast.FunctionDef) -> bool:
 
 
 def _factory_names(node: ast.stmt) -> "list[str]":
-    """The names a module-level statement defines as ``kernel(cp, real)`` factories: a ``def`` of that shape, or ``kernel = <call>`` (a name ``kernel`` / ``kernel_*`` bound to the result of a call: the factory a helper built)."""
+    """The names a module-level statement defines as ``kernel(cp, real)`` factories: a ``def`` of that shape, or ``kernel = <call>`` (a name ``kernel`` /
+    ``kernel_*`` bound to the result of a call: the factory a helper built)."""
     if isinstance(node, ast.FunctionDef):
         return [node.name] if _is_factory(node) else []
     return [name for name, value in assigned_names(node) if isinstance(value, ast.Call) and (name == "kernel" or name.startswith("kernel_"))]

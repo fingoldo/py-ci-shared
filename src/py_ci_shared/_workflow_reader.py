@@ -151,7 +151,8 @@ class _Eval:
             self.take()
             right = self.conjunction()
             left = truth(value)
-            value = value if left is True else right if left is False else (right if truth(right) is True else UNKNOWN)
+            # After an unknown left side only ``|| true`` is certain: with a text on the right the value is one of the two.
+            value = value if left is True else right if left is False else (True if right is True else UNKNOWN)
         return value
 
     def conjunction(self) -> Any:
@@ -281,6 +282,8 @@ def condition(value: Any, context: Mapping[str, Any]) -> Any:
     """The value of an ``if:``, an expression with or without the ``${{ }}`` around it."""
     if not isinstance(value, str):
         return value
+    if not value.strip():
+        return False  # ``if: ""``
     whole = _EXPRESSION.fullmatch(value.strip())
     return _Eval(whole.group(1) if whole else value, context).run()
 

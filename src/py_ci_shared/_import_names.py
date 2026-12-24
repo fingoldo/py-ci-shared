@@ -36,6 +36,7 @@ BUILTIN_ALIASES: dict[str, str] = {
     "psycopg2": "psycopg2-binary",
     "py_ci_shared": "py-ci-shared",
     "pytest_asyncio": "pytest-asyncio",
+    "pywt": "pywavelets",
     "serial": "pyserial",
     "skimage": "scikit-image",
     "sklearn": "scikit-learn",
@@ -133,7 +134,6 @@ python-snappy: snappy
 python-socketio: socketio
 python-whois: whois
 pyusb: usb
-pywavelets: pywt
 pywin32 pypiwin32: pythoncom pywintypes win32clipboard win32com win32event win32file win32gui win32job win32pdh win32pipe win32print win32process
 pywin32 pypiwin32: win32security win32service win32serviceutil win32ui winerror
 rdkit rdkit-pypi: rdkit

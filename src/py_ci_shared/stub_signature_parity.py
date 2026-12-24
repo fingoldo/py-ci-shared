@@ -295,9 +295,7 @@ def find_stub_signature_parity(
     ``pyproject.toml``, and in *package_roots*, which are more folders that imports start from. Raises ``EmptyScanError`` when fewer than *min_files* files
     parsed and ``UnparsedFilesError`` for a file that cannot be read or parsed (unless *allow_unparsed*), one that a patch leads to included: a gate that
     cannot read the code must not pass it."""
-    return _scan(
-        root, patcher_names=patcher_names, package_roots=package_roots, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git
-    )[0]
+    return _scan(root, patcher_names=patcher_names, package_roots=package_roots, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)[0]
 
 
 def assert_stub_signature_parity(

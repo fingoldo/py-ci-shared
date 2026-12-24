@@ -25,7 +25,8 @@ from ._base import Finding, _iter_py_files, clear_parse_cache, pinned_files
 
 logger = logging.getLogger(__name__)
 
-#: Built-in scanners whose result for a file never depends on another file (each is one loop over ``_iter_py_files`` with nothing carried between files, which ``tests/test_code_audit_batched.py`` checks on the source).
+#: Built-in scanners whose result for a file never depends on another file (each is one loop over ``_iter_py_files`` with nothing carried between files,
+#: which ``tests/test_code_audit_batched.py`` checks on the source).
 PER_FILE_SCANNERS: frozenset[str] = frozenset(
     {
         "additive_epsilon_denominator",

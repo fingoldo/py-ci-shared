@@ -64,7 +64,8 @@ def _root_name(node: ast.AST) -> str:
 
 
 def _from_aware_library(node: ast.AST, aliases: ImportAliases) -> bool:
-    """Whether *node* comes from a library whose ``utcnow`` is aware, whichever of its imports ran (``try: import arrow`` / ``except: import datetime as arrow``)."""
+    """Whether *node* comes from a library whose ``utcnow`` is aware, whichever of its imports ran (``try: import arrow`` / ``except: import datetime as
+    arrow``)."""
     names = aliases.qualified_names(node)
     return bool(names) and all(name.split(".", 1)[0] in _AWARE_LIBRARIES for name in names) and aliases.is_imported(_root_name(node))
 

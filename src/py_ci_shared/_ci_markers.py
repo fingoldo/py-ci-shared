@@ -194,9 +194,7 @@ _UNTIL = {
     (3, 10): _names("formatter parser symbol"),
     (3, 11): _names("binhex"),
     (3, 12): _names("asynchat asyncore distutils imp smtpd"),
-    (3, 13): _names(
-        "aifc audioop cgi cgitb chunk crypt imghdr lib2to3 mailcap msilib nis nntplib ossaudiodev pipes sndhdr spwd sunau telnetlib uu xdrlib"
-    ),
+    (3, 13): _names("aifc audioop cgi cgitb chunk crypt imghdr lib2to3 mailcap msilib nis nntplib ossaudiodev pipes sndhdr spwd sunau telnetlib uu xdrlib"),
 }
 _POSIX_ONLY = _names("crypt fcntl grp nis ossaudiodev posix pty pwd readline resource spwd syslog termios tty")
 _WINDOWS_ONLY = _names("_winapi msilib msvcrt nt winreg winsound")

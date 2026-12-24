@@ -38,6 +38,21 @@ SHOWN = {
         "c.py": f"def host(rows, limit):\n{_COPIED}{_MORE}    return results\n",
     },
     ("possibly_dead_import", "local"): {"mod.py": "from helper import used, dead\n\n\ndef f():\n    return used()\n"},
+    **{
+        ("stale_test_spy_arity", kind): {
+            "caller.py": "from prod import build_rows\n\n\ndef go():\n    build_rows(1, 2, 3, 4)\n",
+            "prod.py": "def build_rows(tables, cid, node, memo=None):\n    pass\n",
+            "test_caller.py": "from unittest.mock import patch\n\n\ndef spy(tables, cid, node):\n    ...\n\n\ndef test_go():\n"
+            "    with patch('caller.build_rows', side_effect=spy):\n        ...\n",
+        }
+        for kind in ("alias", "from-as", "local")
+    },
+    ("stale_test_spy_arity", "from"): {
+        "caller.py": "import prod\n\n\ndef go():\n    prod.build_rows(1, 2, 3, 4)\n",
+        "prod.py": "def build_rows(tables, cid, node, memo=None):\n    pass\n",
+        "test_caller.py": "from unittest.mock import patch\n\n\ndef spy(tables, cid, node):\n    ...\n\n\ndef test_go():\n"
+        "    with patch('prod.build_rows', side_effect=spy):\n        ...\n",
+    },
     ("stale_source_citation", "strings"): {"db/helpers.py": "a = 1\n", "user.py": 'def f():\n    """Kept in step with db/gone.py:10."""\n'},
     ("timing_literal_in_call", "extract"): {"client.py": "def make():\n    return Retrying(backoff=2.5)\n"},
     ("undeclared_import", "local"): {"web/bad.py": "import pandas as pd\n\n\ndef f():\n    return pd.DataFrame()\n"},

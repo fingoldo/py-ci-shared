@@ -130,7 +130,7 @@ _SCRIPTS = {
     "the number of arguments": "say $#\nsay two\n",
     "arithmetic with a shift": "n=2\nsay $((1 << n))\nsay two\n",
     "arithmetic with a base": "say $((16#ff)) x\nsay two\n",
-    "a here-string": "cat <<<\"it's\" >/dev/null\nsay two\n",
+    "a here-string": 'cat <<<"it\'s" >/dev/null\nsay two\n',
     "a heredoc": "cat >/dev/null <<EOF\nit's\nsay no\nEOF\nsay two\n",
     "a heredoc with a dash": "cat >/dev/null <<-EOF\n\tit's\n\tEOF\nsay two\n",
     "a heredoc with a number in its name": "cat >/dev/null <<EOF1\nit's\nEOF1\nsay two\n",
@@ -142,7 +142,7 @@ _SCRIPTS = {
     "a heredoc in front of a pipe": "cat <<EOF | cat >/dev/null\nit's\nEOF\nsay two\n",
     "a string over two lines": "say 'a\n# b'\nsay two\n",
     "a string over two lines with a substitution": 'say "$(echo "a b"\necho c)"\nsay two\n',
-    "a comment in a quoted substitution": "say \"$(echo a # it's\n)\"\nsay two\n",
+    "a comment in a quoted substitution": 'say "$(echo a # it\'s\n)"\nsay two\n',
     "a comment in a substitution": "say $(echo a # it's\n)\nsay two\n",
     "a hash in a nested quote": 'say "$(printf "%s # %s" a b)"\nsay two\n',
     "a hash in a nested quote over two lines": 'say "$(printf "%s # %s" a b |\n cat)"\nsay two\n',
@@ -153,14 +153,14 @@ _SCRIPTS = {
     "two backslashes at the end": "say one\\\\\nsay two\n",
     "ansi quotes": "say $'it\\'s'\nsay two\n",
     "an escaped quote": "say it\\'s\nsay two\n",
-    "an array over several lines": "A=(\n  --frozen  # it's\n  --extra dev\n)\nsay \"${A[@]}\"\nsay two\n",
+    "an array over several lines": 'A=(\n  --frozen  # it\'s\n  --extra dev\n)\nsay "${A[@]}"\nsay two\n',
     "an array that grows": 'A=(-q)\nA+=(\n  --extra\n  dev\n)\nsay "${A[@]}"\n',
-    "an array of strings": "A=(\"a b\"\n'c # d')\nsay \"${A[@]}\"\nsay two\n",
+    "an array of strings": 'A=("a b"\n\'c # d\')\nsay "${A[@]}"\nsay two\n',
     "a subshell over lines": "(\n  say one  # it's\n)\nsay two\n",
     "a comment behind a bracket": "(say one)# it's\nsay two\n",
     "a comment behind a semicolon": "say one;# it's\nsay two\n",
     "a comment behind an and": "say one &&# it's\nsay two\n",
-    "process substitution": "cat <(echo \"it's\") >/dev/null\nsay two\n",
+    "process substitution": 'cat <(echo "it\'s") >/dev/null\nsay two\n',
     "a group": "{ say one; } # it's\nsay two\n",
     "a case": "case x in\n  x) say one ;; # it's\nesac\nsay two\n",
     "empty lines": "\n\nsay one\n\n   # it's\n\nsay two\n",
@@ -263,5 +263,5 @@ def test_a_command_knows_its_heredoc_and_the_brackets_around_it() -> None:
 
 
 def test_the_commands_behind_a_comment_with_a_quote_are_seen_inside_a_string_too() -> None:
-    script = ["bash -c 'one", "# it\"s open", "two'", "three"]
+    script = ["bash -c 'one", '# it"s open', "two'", "three"]
     assert [words[0] for _, words in shell_commands(script)] == ["bash", "one", "two", "three"]

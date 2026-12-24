@@ -132,9 +132,7 @@ def _relative_roots(repo_root: Path, roots: Sequence[Union[str, Path]]) -> list[
     return ["" if name == "." else name for name in names]
 
 
-def _scan(
-    repo_root: Path, files: Optional[Iterable[Path]], roots: Sequence[Union[str, Path]], use_git: Optional[bool]
-) -> tuple[list[Finding], ScanResult]:
+def _scan(repo_root: Path, files: Optional[Iterable[Path]], roots: Sequence[Union[str, Path]], use_git: Optional[bool]) -> tuple[list[Finding], ScanResult]:
     folders = _relative_roots(repo_root, roots)
     pattern = _token_re(folders)
     paths = [Path(p) for p in files] if files is not None else _candidates(repo_root, folders, use_git)

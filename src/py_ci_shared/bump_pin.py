@@ -240,6 +240,19 @@ def _entries_at_another_ref(text: str, ref: str) -> list[str]:
     return [str(repo.get("rev")) for repo in ours if str(repo.get("rev")) != ref]
 
 
+def _text_to_move(name: str, rel: str, content: bytes, files: _Files) -> Optional[str]:
+    """The text of a file whose pin can be moved; None for a lock file and for what is not UTF-8, which *files* records when it names the package."""
+    named = b"py-ci-shared" in content.replace(b"\0", b"")  # UTF-16 keeps the letters, with a zero byte beside each
+    if name in LOCK_FILES:
+        files.locks += [rel] if named else []
+        return None
+    try:
+        return content.decode("utf-8")
+    except UnicodeDecodeError:
+        files.untouched += [f"{rel} names py-ci-shared but is not UTF-8"] if named else []
+        return None
+
+
 def _move_pins(root: Path, ref: str, release: Optional[str], write: bool) -> _Files:
     """Print the diff of every file under *root* whose pin moves to *ref*, and rewrite it with *write*."""
     files = _Files()
@@ -250,14 +263,8 @@ def _move_pins(root: Path, ref: str, release: Optional[str], write: bool) -> _Fi
         except OSError as exc:
             files.untouched.append(f"{rel} cannot be read ({exc.strerror or exc})")
             continue
-        named = b"py-ci-shared" in content.replace(b"\0", b"")  # UTF-16 keeps the letters, with a zero byte beside each
-        if path.name in LOCK_FILES:
-            files.locks += [rel] if named else []
-            continue
-        try:
-            old = content.decode("utf-8")
-        except UnicodeDecodeError:
-            files.untouched += [f"{rel} names py-ci-shared but is not UTF-8"] if named else []
+        old = _text_to_move(path.name, rel, content, files)
+        if old is None:
             continue
         new = rewrite(old, ref, release)
         if new != old and _parses(rel, old) and not _parses(rel, new):

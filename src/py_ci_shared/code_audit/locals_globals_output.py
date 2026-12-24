@@ -72,16 +72,16 @@ def _never_arrives(tree: ast.Module) -> "set[int]":
     owner: dict[int, "ast.FunctionDef | ast.AsyncFunctionDef"] = {}
     for func in walk_tree(tree):  # an inner function is visited after the outer one, and wins
         if isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            owner.update((id(node), func) for statement in func.body for node in walk_nodes(statement) if is_locals_or_globals_call(node))
+            owner.update((id(node), func) for statement in func.body for node in walk_nodes(statement) if isinstance(node, ast.Call) and is_locals_or_globals_call(node))
     found: set[int] = set()
     for call in walk_tree(tree):
         if not isinstance(call, ast.Call):
             continue
         for given in [*call.args, *(kw.value for kw in call.keywords)]:
-            func = owner.get(id(given))
-            if func is None:
+            function = owner.get(id(given))
+            if function is None:
                 continue
-            if cast(ast.Name, cast(ast.Call, given).func).id == "locals" or _spelled(call, tree) & _local_names(func):
+            if cast(ast.Name, cast(ast.Call, given).func).id == "locals" or _spelled(call, tree) & _local_names(function):
                 found.add(id(given))
     return found
 

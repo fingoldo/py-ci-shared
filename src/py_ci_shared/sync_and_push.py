@@ -13,7 +13,8 @@ Usage::
     python -m py_ci_shared.sync_and_push [--branch NAME] [--max-attempts N] [--log-dir DIR]
 
 The branch defaults to the checked-out one. With ``--branch`` what is pushed is still the checked-out commit (``HEAD:<branch>``): that is how a worktree
-on a branch of its own lands its commits on ``master``, and the run says so before it pushes. The log of each attempt goes to ``<log-dir>/sync_and_push_<attempt>_*.log``; without ``--log-dir`` that is a fresh directory the run prints with its findings.
+on a branch of its own lands its commits on ``master``, and the run says so before it pushes. The log of each attempt goes to
+``<log-dir>/sync_and_push_<attempt>_*.log``; without ``--log-dir`` that is a fresh directory the run prints with its findings.
 """
 
 from __future__ import annotations

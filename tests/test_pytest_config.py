@@ -318,4 +318,3 @@ def test_the_last_of_several_options_counts() -> None:
     read = read_arguments(["-c", "a.ini", "--config-file=b.ini", "-c", "c.ini"])
     assert read.last("-c") == "c.ini" and read.values("-c", "--config-file") == ["a.ini", "c.ini", "b.ini"]
     assert read.has("-c") and not read.has("-k") and read.last("-k") == ""
-

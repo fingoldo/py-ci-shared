@@ -1,16 +1,22 @@
 """Three CUDA device idioms that are each one line, each with a documented replacement, and each a regression to catch the moment it is written.
 
-* ``cuda-literal-device-id`` (hard): ``gpu_capability_summary(0)``, ``cp.cuda.Device(0)``, ``getDeviceProperties(0)``, ``setDevice(0)``, ``select_device(0)`` with an integer literal as the device,
+* ``cuda-literal-device-id`` (hard): ``gpu_capability_summary(0)``, ``cp.cuda.Device(0)``, ``getDeviceProperties(0)``, ``setDevice(0)``, ``select_device(0)``
+with an integer literal as the device,
   by position or as ``device=`` / ``device_id=``.
-  The launch geometry is derived from the device the kernel runs on; a literal 0 reads another card's limits on a multi-GPU host. A name that is bound once, to a literal (``card = 0``),
+  The launch geometry is derived from the device the kernel runs on; a literal 0 reads another card's limits on a multi-GPU host. A name that is bound once,
+  to a literal (``card = 0``),
   is that literal; any other name, a call (``launch_device_id()``) and ``get_current_device()`` are not reported.
 
-* ``cuda-cupy-small-power`` (hard): ``cp.power(x, e)`` / ``xp.power(x, e)`` with an exponent of 2, 3, -1, -2 or -3 (a literal such as ``2`` or ``2.0``, positional or keyword). CUDA.md 19.7: the
-  product (``x * x``) is the same value with fewer instructions and an exact rounding; ``power`` is kept for every other exponent and for an integer array, whose dtype is not visible here: mark
+* ``cuda-cupy-small-power`` (hard): ``cp.power(x, e)`` / ``xp.power(x, e)`` with an exponent of 2, 3, -1, -2 or -3 (a literal such as ``2`` or ``2.0``,
+positional or keyword). CUDA.md 19.7: the
+  product (``x * x``) is the same value with fewer instructions and an exact rounding; ``power`` is kept for every other exponent and for an integer array,
+  whose dtype is not visible here: mark
   that call ``# power-ok: integer dtype``. ``x ** 2`` on a cupy array is not statically typed and is not reported.
 
-* ``cuda-direct-device-sort`` (hard): ``cp.sort(a, axis=0)`` / ``cp.argsort(a, 0)`` written directly. CUDA.md 16: above roughly 80000 rows the library sort along axis 0 is
-  slower than the wrapper ``device_argsort`` / ``device_sort``. The row count is not known statically, so every device sort whose axis is the literal 0 is reported unless it is marked; the bodies of
+* ``cuda-direct-device-sort`` (hard): ``cp.sort(a, axis=0)`` / ``cp.argsort(a, 0)`` written directly. CUDA.md 16: above roughly 80000 rows the library sort
+along axis 0 is
+  slower than the wrapper ``device_argsort`` / ``device_sort``. The row count is not known statically, so every device sort whose axis is the literal 0 is
+  reported unless it is marked; the bodies of
   the wrappers themselves are exempt. A 1-D sort (no ``axis``) and ``axis=1`` (the contiguous direction) are not reported.
 
 Suppression: ``# <word>-ok: <reason>`` on the first or last line of the call, with ``device-ok`` for the device id, ``power-ok`` for the power, ``sort-ok`` for the sort. A marker with an
@@ -68,7 +74,8 @@ def _int(node: ast.AST) -> Optional[int]:
 
 
 def _is_array_function(call: ast.Call, functions: "frozenset[str]", aliases: ImportAliases) -> bool:
-    """*call* calls one of *functions* of cupy, however it was imported (``cp.sort``, ``from cupy import sort``, ``from ._gpu import cp``), or of an ``xp`` handed in."""
+    """*call* calls one of *functions* of cupy, however it was imported (``cp.sort``, ``from cupy import sort``, ``from ._gpu import cp``), or of an ``xp``
+    handed in."""
     parts = [name.rpartition(".") for name in aliases.qualified_names(call.func)]
     return any(module.rpartition(".")[2] in _ARRAY_MODULES and name in functions for module, _, name in parts)
 

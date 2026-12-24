@@ -118,6 +118,8 @@ class Baseline:
             if not isinstance(accepted, dict):
                 raise ValueError(f"{self.path}: 'accepted' must be a JSON object, got {type(accepted).__name__}")
             data = accepted
+        elif "schema" in data and isinstance(data.get("entries"), dict):
+            data = data["entries"]  # the shape that ``_core.Baseline`` writes: a refresh by it must not leave this reader unable to read the file
         # Only the metadata names are dropped; a real key starting with "_" is an entry (42-T2), as in _core.
         # A {"count", "note"} entry (the _core shape) is read by its note, so the marker and blank checks see it (42-T4).
         return {k: _note_text(self.path, k, v) for k, v in data.items() if k not in _META_KEYS}

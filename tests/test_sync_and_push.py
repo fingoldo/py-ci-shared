@@ -257,7 +257,8 @@ def test_pushing_to_another_branch_than_the_checked_out_one_is_announced(world: 
 
 @pytest.mark.parametrize("arrives", ["a deletion", "many files"])
 def test_a_merge_is_finished_after_a_hook_has_rewritten_a_file(world: World, arrives: str) -> None:
-    """``git add`` got the name of the deleted file, or more names than fit into a command line, and then staged nothing: "could not commit the merge after 3 tries"."""
+    """``git add`` got the name of the deleted file, or more names than fit into a command line, and then staged nothing: "could not commit the merge after 3
+    tries"."""
     _commit_file(world.b, "text.txt", "one\n", "text")
     if arrives == "a deletion":
         _git(world.b, "rm", "-q", "base.txt")

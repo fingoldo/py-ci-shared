@@ -54,8 +54,6 @@ def write(root: Path, files: Mapping[str, Union[str, bytes]]) -> Path:
     return root
 
 
-def project(
-    root: Path, steps: Sequence[Step], files: Optional[Mapping[str, Union[str, bytes]]] = None, *, pyproject: str = PYPROJECT, **more: Any
-) -> Path:
+def project(root: Path, steps: Sequence[Step], files: Optional[Mapping[str, Union[str, bytes]]] = None, *, pyproject: str = PYPROJECT, **more: Any) -> Path:
     """The sample project below *root*, with *files* laid over it and one job ``nightly`` of *steps*; *more* goes to :func:`workflow`."""
     return write(root, {**PACKAGE, "pyproject.toml": pyproject, WORKFLOW: workflow({"nightly": steps}, **more), **(files or {})})

@@ -350,7 +350,8 @@ class Stash:
         raise OSError(errno.EBUSY, "another program saves this file again and again", name)
 
     def _take_away(self, name: str, held: str) -> None:
-        """Move the file to *held*. What was saved after an earlier try takes the place of that version, as any save does. An index version does not: another run
+        """Move the file to *held*. What was saved after an earlier try takes the place of that version, as any save does. An index version does not: another
+        run
         has put it there, and *held* may be the only copy of the change."""
         if not os.path.lexists(held):
             if not take_file(name, held):

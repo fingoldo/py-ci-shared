@@ -116,7 +116,8 @@ def test_the_budget_in_megabytes_is_the_one_that_is_kept(tmp_path, monkeypatch):
 
 
 def test_a_file_never_has_two_trees_in_use(tmp_path, no_room):
-    """What was learned from one tree (``id(node)``) means nothing in another: as long as somebody holds the tree of an unchanged file, everybody gets that one."""
+    """What was learned from one tree (``id(node)``) means nothing in another: as long as somebody holds the tree of an unchanged file, everybody gets that
+    one."""
     first, *others = _corpus(tmp_path, 12, 20)
     tree = parse_file(first)
     for path in others:

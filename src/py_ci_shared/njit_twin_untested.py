@@ -8,7 +8,8 @@ An obligation exists only where the code itself says a second implementation of 
 touch ``py_func``; an inventory of all of them is noise that nobody pays down). Rules, by how the twin shows itself:
 
 * ``njit-flag-fallback-untested``: a plain function with an ``if``/conditional expression on a numba flag (``_HAS_NUMBA``, ``_NUMBA_AVAILABLE``, ``numba_available()`` ...) that also calls an ``@njit`` function of the
-  corpus: the other arm is the fallback (the frac-diff shape). An arm that ends in ``raise`` is none: without numba the function refuses to run. Tested when one test file refers to the function
+  corpus: the other arm is the fallback (the frac-diff shape). An arm that ends in ``raise`` is none: without numba the function refuses to run. Tested when
+  one test file refers to the function
   (or a kernel it calls) and either toggles the flag by name or compares through ``py_func``.
 * ``njit-twin-name-untested``: an ``@njit`` function and a plain function of the same module whose names differ by a twin word (``foo`` / ``foo_py``, ``_foo_python``, ``py_foo``, ``foo_numpy``, ``foo_reference``, ``foo_ref``,
   ``foo_fallback``, ``foo_pure``; or ``foo_njit`` / ``foo`` when ``foo`` does not call the kernel). Tested when one test file refers to both names, or reaches the kernel through ``py_func``.

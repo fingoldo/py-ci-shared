@@ -182,7 +182,8 @@ _ALIAS_RE = re.compile(r"[\w}]+\s*\*\s*(\w+)\s*=\s*(?:\([^()]*\*\s*\)\s*)?\(?\s*
 
 
 def _without_shared_subscripts(body: str) -> str:
-    """*body* with every access to a ``__shared__`` array, and to one declared in the kernel itself, blanked: neither is a global read. A store into a statically sized shared buffer is dropped as a whole statement (its global read is bounded by the size)."""
+    """*body* with every access to a ``__shared__`` array, and to one declared in the kernel itself, blanked: neither is a global read. A store into a
+    statically sized shared buffer is dropped as a whole statement (its global read is bounded by the size)."""
     static_names = {n for decl in _STATIC_SHARED_DECL_RE.findall(body) for n in _SHARED_NAME_RE.findall(decl)}
     for name in static_names:
         body = re.sub(rf"\b{re.escape(name)}\s*\[[^\]]*\]\s*=(?!=)[^;]*;", ";", body)
