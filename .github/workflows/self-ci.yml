@@ -117,8 +117,6 @@ jobs:
         run: |
           if [ "$COVERAGE" = "true" ]; then
             # pytest-cov 6.x under pytest-xdist 3.8 raises INTERNALERROR ('Central' has no configure_node) on every worker; one process avoids the xdist controller.
-            # outside the checkout: a test that starts Python in this folder leaves a .coverage file without branches, and combining the two is an error
-            export COVERAGE_FILE="$RUNNER_TEMP/.coverage"
             PY_CI_WORKERS=1 python -m pytest tests/ -v -ra --junitxml=junit.xml --cov=py_ci_shared --cov-report=term --cov-report=xml
           else
             python -m pytest tests/ -v -ra --junitxml=junit.xml

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -215,7 +216,9 @@ def judged(tmp_path_factory: pytest.TempPathFactory) -> "dict[str, dict[str, Any
         projects.append({"root": str(root), "cwd": str(root / case.cwd), "args": shlex.split(case.args), "addopts": case.addopts})
     (base / "projects.json").write_text(json.dumps(projects), encoding="utf-8")
     judge = Path(__file__).with_name("_pytest_judge.py")
-    done = subprocess.run([sys.executable, str(judge), str(base / "projects.json")], capture_output=True, text=True, encoding="utf-8", timeout=280)
+    # this fixture outlives a test, so conftest has not taken the coverage variables out yet: a run here with --cov would write into the data of this suite
+    env = {name: value for name, value in os.environ.items() if not name.startswith(("COV_CORE_", "COVERAGE_"))}
+    done = subprocess.run([sys.executable, str(judge), str(base / "projects.json")], capture_output=True, text=True, encoding="utf-8", timeout=280, env=env)
     assert done.returncode == 0, done.stderr
     answers = json.loads(done.stdout.splitlines()[-1])
     return {case.name: {**answer, "root": project["root"]} for case, answer, project in zip(_CASES, answers, projects)}
