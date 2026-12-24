@@ -441,7 +441,8 @@ decision a project takes rather than inherits on upgrade. Name them in
   contract. ``field_read_never_written`` (P1) is a ``.get(k, default)``
   or ``getattr(o, k, default)`` for a key nothing writes -- the default
   wins on every run. Restricted to NEAR MISSES by default, because
-  "this dict came from outside" is not statically decidable.
+  "this dict came from outside" is not statically decidable; an attribute
+  is judged on objects of the tree's own classes only.
   ``field_written_never_read`` (P2) is off by default; it measured 732
   hits on the source project, which is an allowlist longer than the rule.
 

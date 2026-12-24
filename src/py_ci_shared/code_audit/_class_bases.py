@@ -56,11 +56,14 @@ class ClassFamilies:
     def is_protocol(self, name: str) -> bool:
         return "Protocol" in self._bases.get(name, ())
 
+    def is_own(self, name: str, unreadable: "Iterable[str]" = ()) -> bool:
+        """Whether the tree shows all that it gives itself to an object known as *name*; a base from another package may give it more. *unreadable*: the classes
+        that set attributes by computed names."""
+        return not self.is_protocol(name) and not any(one in unreadable for one in self.family(name))
+
     def is_known(self, name: str, unreadable: "Iterable[str]" = ()) -> bool:
-        """Whether every attribute of an object known as *name* stands in the tree. *unreadable*: the classes that set attributes by computed names."""
-        if self.is_protocol(name):
-            return False
-        return all((one in self._bases or one in FOREIGN_BASES) and one not in unreadable for one in self.family(name))
+        """Whether every attribute of an object known as *name* stands in the tree."""
+        return self.is_own(name, unreadable) and all(one in self._bases or one in FOREIGN_BASES for one in self.family(name))
 
 
 def _reachable(start: str, edges: "Mapping[str, set[str]]") -> "set[str]":

@@ -141,13 +141,25 @@ def _in_tree_classes(root: Path, exclude_dirs: frozenset[str]) -> tuple[set[tupl
     return bases, dynamic
 
 
-def _fully_known_classes(pairs: set[tuple[str, str]], dynamic: set[str]) -> set[str]:
-    """The classes of the tree whose objects have no attribute from anywhere else, see ``_class_bases``."""
+def _families(pairs: set[tuple[str, str]]) -> tuple[ClassFamilies, set[str]]:
+    """The classes of the tree with their bases, and the names of these classes."""
     bases: dict[str, set[str]] = {}
     for name, base in pairs:
         bases.setdefault(name, set()).add(base)
-    families = ClassFamilies(bases)
-    return {name for name in bases if families.is_known(name, dynamic)}
+    return ClassFamilies(bases), set(bases)
+
+
+def _fully_known_classes(pairs: set[tuple[str, str]], dynamic: set[str]) -> set[str]:
+    """The classes of the tree whose objects have no attribute from anywhere else, see ``_class_bases``."""
+    families, names = _families(pairs)
+    return {name for name in names if families.is_known(name, dynamic)}
+
+
+def _own_classes(root: Path, exclude_dirs: frozenset[str]) -> set[str]:
+    """The classes of the tree whose objects have every attribute that the tree gives them in plain sight, those with a base from another package included."""
+    pairs, dynamic = _in_tree_classes(root, exclude_dirs)
+    families, names = _families(pairs)
+    return {name for name in names if families.is_own(name, dynamic)}
 
 
 def _receivers_defined_in_tree(tree: ast.Module, classes: set[str]) -> set[int]:

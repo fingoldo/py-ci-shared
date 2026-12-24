@@ -5,13 +5,15 @@ from __future__ import annotations
 import ast
 import difflib
 import re
+from collections.abc import Iterator
 from pathlib import Path
 
 from .._core.aliases import ImportAliases
+from .._core.assignments import ASSIGNMENTS, assigned
 from .._core.node_index import docstring_ids, nodes_of
 from .._core.shared_helpers import argument, constant_of, final_name, value_behind
 from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, _subscript_index, module_level_names
-from .getattr_unknown_attribute import _class_attribute_names
+from .getattr_unknown_attribute import _class_attribute_names, _own_classes, _receivers_defined_in_tree
 
 __all__ = ["scan_record_field_flow"]
 
@@ -39,14 +41,19 @@ __all__ = ["scan_record_field_flow"]
 # "Nothing writes it" is a claim about the whole tree, so every way to give a field counts, not only a dict: an attribute
 # (`self.k = v`), a field or a method of a class, a keyword argument (`Record(k=v)`), the name as a value (a column in a list, an
 # option, a word that a Counter counts), and a query or a sample of JSON that names it (`SELECT a AS k`, `{ k other }`, `"k": 1`).
-# So does a read without a default elsewhere, `row["k"]` or `o.k`: it would raise. Prose does not count.
+# So does a read without a default elsewhere, `row["k"]` or `o.k`: it would raise. Prose does not count, and neither does an adapter
+# that hands the default on, `Record(k=raw.get("k", ""))`: the read cannot be its own proof.
+#
+# `getattr(o, "k", default)` is judged when `o` is known to be one of ours: `self`, a name annotated with a class of the tree or built from one.
+# What an object of another package has, this tree cannot tell: a provider's `model_name` is no misspelling of our `module_name`.
 
 _MIN_KEY_LEN = 3  # single letters and two-letter keys are loop variables and axis labels, not record fields
 #: Mappings that somebody else fills: the environment, and what the other side of a connection sends.
 _FILLED_OUTSIDE = frozenset({"environ", "env", "headers", "cookies"})
 
-#: SQL, or a selection of GraphQL: every word of it can be a field of the answer. ``{count}`` in a message is none.
-_QUERY = re.compile(r"\bselect\b.+\bfrom\b|\{\s+\w|\{\w+\s+\w", re.IGNORECASE | re.DOTALL)
+_SELECT, _FROM = re.compile(r"\bselect\b", re.IGNORECASE), re.compile(r"\bfrom\b", re.IGNORECASE)
+#: A selection of GraphQL. ``{count}`` in a message is none.
+_SELECTION = re.compile(r"\{\s+\w|\{\w+\s+\w")
 _WORD = re.compile(r"\w+")
 _JSON_KEY = re.compile(r"""["'](\w+)["']\s*:""")
 
@@ -90,24 +97,48 @@ def _filled_outside(mapping: ast.expr, tree: ast.Module) -> bool:
     return any(aliases.called(node) in _FILLED_OUTSIDE for node in seen)
 
 
-def _asked_for(call: ast.Call, found: _Fields, tree: ast.Module) -> "ast.Constant | None":
-    """Record the field that *call* reads with a default; the name that it asks for with or without one, which is no sign that the field is there."""
+def _asked_for(call: ast.Call, found: _Fields, tree: ast.Module, ours: set[int]) -> "ast.Constant | None":
+    """Record the field that *call* reads with a default; the name that it asks for with or without one, which is no sign that the field is there. *ours* are
+    the expressions that stand for an object of this tree."""
     first, second = argument(call, 0), argument(call, 1)
     if isinstance(call.func, ast.Name) and call.func.id in {"getattr", "hasattr"}:
-        return _note(found.attributes if len(call.args) == 3 else {}, second, tree, call.lineno)
+        judged = len(call.args) == 3 and id(first) in ours
+        return _note(found.attributes if judged else {}, second, tree, call.lineno)
     if not isinstance(call.func, ast.Attribute) or call.func.attr not in {"get", "pop"}:
         return None
     judged = call.func.attr == "get" and len(call.args) == 2 and not _filled_outside(call.func.value, tree)
     return _note(found.keys if judged else {}, first, tree, call.lineno)
 
 
-def _collect(tree: ast.Module) -> _Fields:
+_Reads = dict[object, set[int]]  # the texts by which each field is read through get, pop or getattr
+
+
+def _hands_on(name: str, value: "ast.expr | None", reads: _Reads, tree: ast.Module) -> bool:
+    """Whether *value*, which the field *name* gets, reads that field itself: ``Record(k=raw.get("k", ""))``."""
+    texts = reads.get(name)
+    return bool(texts) and value is not None and any(id(constant_of(node, tree)) in texts for node in nodes_of(value, ast.Constant, ast.Name))
+
+
+def _stored_attributes(tree: ast.Module, reads: _Reads) -> "Iterator[str]":
+    """The attributes that the file gives to an object, without those that get what a read of the same field gave."""
+    values = {id(target): value for node in nodes_of(tree, *ASSIGNMENTS) for target, value in assigned(node)}
+    for node in nodes_of(tree, ast.Attribute):
+        if isinstance(node.ctx, ast.Store) and not _hands_on(node.attr, values.get(id(node)), reads, tree):
+            yield node.attr
+
+
+def _collect(tree: ast.Module, own_classes: set[str]) -> _Fields:
     """Every place of the file that gives a field, names it or asks for it."""
     found = _Fields()
     asked: set[int] = set()  # the strings that only ask: row.get("k"), "k" in row
-    for call in nodes_of(tree, ast.Call):
-        asked.add(id(_asked_for(call, found, tree)))
-        found.named.update(keyword.arg for keyword in call.keywords if keyword.arg)
+    reads: _Reads = {}
+    calls = nodes_of(tree, ast.Call)
+    ours = _receivers_defined_in_tree(tree, own_classes) if any(final_name(call.func) == "getattr" for call in calls) else set()
+    for call in calls:
+        key = _asked_for(call, found, tree, ours)
+        asked.add(id(key))
+        if key is not None and final_name(call.func) != "hasattr":
+            reads.setdefault(key.value, set()).add(id(key))
         if final_name(call.func) == "setdefault":
             _note(found.written, argument(call, 0), tree, call.lineno)
     for test in nodes_of(tree, ast.Compare):
@@ -118,7 +149,8 @@ def _collect(tree: ast.Module) -> _Fields:
     for record in nodes_of(tree, ast.Dict):
         for key in record.keys:
             _note(found.written, key, tree)  # the key's own line, not the literal's opening brace
-    found.given.update(node.attr for node in nodes_of(tree, ast.Attribute) if isinstance(node.ctx, ast.Store))
+    found.named.update(word.arg for call in calls for word in call.keywords if word.arg and not _hands_on(word.arg, word.value, reads, tree))
+    found.given.update(_stored_attributes(tree, reads))
     found.given.update(*(module_level_names(node) for node in nodes_of(tree, ast.ClassDef)))
     prose = docstring_ids(tree)
     for text in nodes_of(tree, ast.Constant):
@@ -127,11 +159,17 @@ def _collect(tree: ast.Module) -> _Fields:
     return found
 
 
+def _is_query(text: str) -> bool:
+    """SQL, or a selection of GraphQL: every word of it can be a field of the answer."""
+    select = _SELECT.search(text)
+    return (select is not None and _FROM.search(text, select.end()) is not None) or _SELECTION.search(text) is not None
+
+
 def _names_in(text: str) -> list[str]:
     """The fields that a text names: the text itself when it is one word, those of a query and of a sample of JSON; none for prose."""
     if _is_field_like(text):
         return [text]
-    return (_WORD if _QUERY.search(text) else _JSON_KEY).findall(text)
+    return (_WORD if _is_query(text) else _JSON_KEY).findall(text)
 
 
 class _Tree:
@@ -181,6 +219,7 @@ def scan_record_field_flow(
     Severity: P1 for a defaulted read of a key nothing writes (the default wins on every run, so the
     code behind it is unreachable), P2 for a written key nothing reads.
     """
+    own_classes = _own_classes(root, exclude_dirs)
     fields = _Tree()
     lines_by_file: dict[str, list[str]] = {}
     for py in _iter_py_files(root, exclude_dirs):
@@ -188,7 +227,7 @@ def scan_record_field_flow(
         if tree is not None:
             rel = py.relative_to(root).as_posix()
             lines_by_file[rel] = _read_src_lines(py)
-            fields.add(rel, _collect(tree))
+            fields.add(rel, _collect(tree, own_classes))
 
     there = set(fields.written) | set(fields.plain) | fields.given | fields.named | known_external_fields
     findings: list[Finding] = []
