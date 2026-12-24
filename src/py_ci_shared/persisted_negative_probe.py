@@ -27,7 +27,8 @@ holds ``gpu``) and whose handler writes, in one of these shapes, a payload carry
 A negative marker is a string holding ``no-gpu``/``no_gpu``/``nogpu``/``no gpu``/``cpu``/``unavailable``/``none``/``0 devices``, or
 the constant ``False``/``None``, found anywhere in the written expression, or in a local the handler bound to one. The
 same defect one step removed is reported too: the handler binds such a verdict to a name that a persisting call AFTER the
-``try`` in the same function writes.
+``try`` in the same function writes, also through one more assignment and through a helper whose name says write, save, store, persist or dump; there
+any string constant the handler binds counts, a placeholder included.
 
 Not reported: a handler that only logs or re-raises, a handler that persists nothing, a negative verdict kept in a local
 that is never written, and a bare ``ImportError`` handler. Not followed: a verdict returned to a caller that persists it
@@ -48,6 +49,7 @@ Usage in a consumer's meta test::
 from __future__ import annotations
 
 import ast
+import re
 from pathlib import Path
 from typing import Optional, Union
 
@@ -68,6 +70,7 @@ _DUMPERS = frozenset({"json.dump", "pickle.dump", "yaml.dump", "yaml.safe_dump",
 _FILE_WRITERS = frozenset({"write_text", "write_bytes"})
 _CACHE_WRITERS = frozenset({"set", "put", "save"})
 _CACHE_RECEIVER = ("cache", "store", "persist")
+_WRITER_NAME = re.compile(r"(?:^|_)(?:write|save|store|persist|dump)s?(?:_|$)")
 _TRY_TYPES: tuple[type, ...] = (ast.Try,) + ((getattr(ast, "TryStar"),) if hasattr(ast, "TryStar") else ())
 
 
@@ -209,6 +212,17 @@ def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, source: str
     return out
 
 
+def _named_writers(nodes: list[ast.stmt]) -> list[tuple[ast.Call, str, list[ast.expr]]]:
+    """Calls of a helper whose name says that it writes (``_write_fingerprint_to_disk``)."""
+    out: list[tuple[ast.Call, str, list[ast.expr]]] = []
+    for node in own_nodes(nodes, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+        if isinstance(node, ast.Call):
+            name = _dotted(node.func).rsplit(".", 1)[-1]
+            if _WRITER_NAME.search(name):
+                out.append((node, name, [*node.args, *(k.value for k in node.keywords)]))
+    return out
+
+
 def _verdict(handler: ast.ExceptHandler, aliases: ImportAliases, later: list[ast.stmt]) -> Optional[tuple[ast.Call, str, str]]:
     """The first persisting call that writes a negative verdict for this handler, or ``None``."""
     bound = _handler_bindings(handler)
@@ -217,12 +231,23 @@ def _verdict(handler: ast.ExceptHandler, aliases: ImportAliases, later: list[ast
             marker = _negative_in(expr, bound)
             if marker:
                 return call, shape, marker
-    negative_names = {name for name, value in bound.items() if _negative_in(value, {})}
-    if negative_names:
-        for call, shape, written in _persist_calls(later, aliases):
-            shared = _names_in(written) & negative_names
-            if shared:
-                return call, shape, f"{sorted(shared)[0]} = {_negative_in(bound[sorted(shared)[0]], {})}"
+    # after the try, any constant the handler bound stands for "the probe failed": a placeholder such as "dx" as much as "no-gpu"
+    markers = {
+        name: _negative_in(value, {}) or (repr(value.value)[:40] if isinstance(value, ast.Constant) and isinstance(value.value, str) else "")
+        for name, value in bound.items()
+    }
+    carried = {name: name for name, marker in markers.items() if marker}  # name -> the handler's name it comes from
+    if not carried:
+        return None
+    for statement in sorted((n for n in later if isinstance(n, ast.Assign)), key=lambda n: n.lineno):
+        shared = _names_in([statement.value]) & set(carried)
+        if shared:
+            carried.update({target.id: carried[sorted(shared)[0]] for target in statement.targets if isinstance(target, ast.Name) and target.id not in carried})
+    for call, shape, written in [*_persist_calls(later, aliases), *_named_writers(later)]:
+        shared = _names_in(written) & set(carried)
+        if shared:
+            origin = carried[sorted(shared)[0]]
+            return call, shape, f"{origin} = {markers[origin]}"
     return None
 
 

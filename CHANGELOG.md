@@ -26,6 +26,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 - **Behaviour change.** `unread_declared_field` no longer switches itself off for the whole tree at the first `asdict(`, `fields(` or `__dict__`: a generic read exempts the class whose body has it, or a class named in the function that has it; result types (built by the tree, taken by no function) are exempt. What to do: wire the field, remove it, or add the line marker.
 
+- **Behaviour change.** `persisted_negative_probe` follows any string a handler binds around a hardware probe through one more assignment into a write, also by a helper named write, save, store, persist or dump. What to do: store only what the probe returned, or mark `# probe-ok: <reason>`.
+
 ## 1.23.27
 
 - New gate `cuda_hw_tuned_literals` (additive, `find_cuda_hw_tuned_literals` / `assert_cuda_hw_tuned_literals`): in modules that mention CUDA, four rules report numbers tuned on one card. `cuda-shared-bytes-literal`: a `*SMEM*`/`*SHARED*` name bound to 4 KB to 256 KB, or any expression folding to 49152 (a factor of a larger literal product, `48 * 1024 * 1024`, is not). `cuda-non-optin-shared-read`: a read of `MaxSharedMemoryPerBlock`/`sharedMemPerBlock` (48 KB on every card; dynamic shared memory up to `MaxSharedMemoryPerBlockOptin` needs the opt-in). `cuda-assumed-hardware`: a non-zero literal default for a device attribute, or an SM count / L2 size variable bound to a literal. `cuda-hw-ratio-literal`: a literal, or a `*PER_SM*`/`*WAVES*`/`*_SHARE` constant, multiplying or dividing an SM count or L2 size (also negated, as in the ceiling idiom `-(-BLOCKS_PER_SM * sms // n)`). Marker `# hw-ok: <reason>` (an empty reason does not suppress). Nothing to do for existing consumers.
