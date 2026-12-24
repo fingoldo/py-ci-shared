@@ -29,10 +29,13 @@ from fnmatch import fnmatch
 from pathlib import Path
 from typing import Optional
 
+import yaml
+
 from ._adoption_pins import LOCK_FILES, PRECOMMIT_FILES, PYPROJECT_FILES, REQUIREMENTS_FILES, WORKFLOW_FILES, Pin, classify_ref, find_pins
 from ._core.corpus import iter_files_pruned
 from ._core.rewrite import FileChangedError, rewrite_file
 from ._shell_blocks import YAML_KEY, same_mapping
+from .toml_compat import tomllib
 
 __all__ = ["main", "rewrite"]
 
@@ -41,10 +44,13 @@ def _say(message: str, *, err: bool = False) -> None:
     (sys.stderr if err else sys.stdout).write(message + "\n")
 
 
-#: ``fingoldo/py-ci-shared[/path][.git]@REF``, in a ``uses:`` line or a git URL. A ``$`` starts a variable or an expression, which is not a pin.
-_PIN = re.compile(r"(fingoldo/py-ci-shared(?:\.git)?(?:/[\w.\-/]*)?@)(?P<ref>[^\s\"'#$]+)")
+#: A whole ref inside a line. It ends where no ref can go on, so the ``,`` of a flow mapping or the ``;`` of a shell line stays. A ``$`` starts a variable or an
+#: expression, and a ref that holds one is not a pin.
+_REF_HERE = r"(?P<ref>[A-Za-z0-9._/\-]*[A-Za-z0-9_/\-])(?![\w/$-]|\.[\w$])"
+#: ``fingoldo/py-ci-shared[/path][.git]@REF``, in a ``uses:`` line or a git URL.
+_PIN = re.compile(r"(fingoldo/py-ci-shared(?:\.git)?(?:/[\w.\-/]*)?@)" + _REF_HERE)
 #: ``py-ci-shared-ref: REF`` on a reusable workflow's input.
-_INPUT = re.compile(r"(py-ci-shared-ref:[ \t]*['\"]?)(?P<ref>[^\s\"'#$]+)")
+_INPUT = re.compile(r"(py-ci-shared-ref:[ \t]*['\"]?)" + _REF_HERE)
 #: ``git clone --branch REF ... fingoldo/py-ci-shared``. git takes a branch or a tag there, never a commit.
 _CLONE = re.compile(r"\bgit\s+clone\b.*fingoldo/py-ci-shared\b")
 _CLONE_REF = re.compile(r"((?:--branch|-b)[=\s]+['\"]?)[^\s'\"$]+")
@@ -54,8 +60,12 @@ _REF_KEY_OF = {"repo": "rev", "repository": "ref"}
 #: ``git = "...fingoldo/py-ci-shared"`` of a uv or poetry source, and the key beside it that holds the ref.
 _SOURCE_GIT = re.compile(r"""\bgit\s*=\s*["'][^"']*fingoldo/py-ci-shared(?:\.git)?/?["']""")
 _SOURCE_REF = re.compile(r"""\b(?P<key>tag|rev|branch)(?P<eq>\s*=\s*)(?P<quote>["'])[^"']*(?P=quote)""")
-#: The trailing comment that names the pinned release, or a commit that an earlier bump wrote there.
-_VERSION_COMMENT = re.compile(r"#[ \t]*(?:v\d+\.\d+\.\d+|[0-9a-f]{40})(?![\w.\-])")
+#: The key of the source that a ``git`` or a ``tag`` line belongs to, when the table spells its entries with dots: ``py-ci-shared.git = ...``.
+_DOTTED = re.compile(r"""^\s*(?P<source>(?:[\w"'.\- ]+\.)?)\s*(?:git|tag|rev|branch)\s*=""")
+#: The same two keys in a YAML mapping in flow style: ``{repo: https://github.com/fingoldo/py-ci-shared, rev: v1.23.9}``.
+_FLOW_REPO = re.compile(r"""\b(?P<key>repo|repository):\s*["']?[^\s"',{}]*\bfingoldo/py-ci-shared(?:\.git)?/?["']?(?=\s*[,}])""")
+#: The trailing comment that names the pinned release, or a commit that an earlier bump wrote there. ``pre-commit autoupdate --freeze`` puts a word before it.
+_VERSION_COMMENT = re.compile(r"#[ \t]*(?P<frozen>frozen:[ \t]*)?(?:v\d+\.\d+\.\d+|[0-9a-f]{40})(?![\w.\-])")
 #: What starts with a dash is an option to every git command the ref is handed to, and no branch or tag can have such a name.
 _REF = re.compile(r"(?!-)[A-Za-z0-9._/\-]+")
 _RELEASE = re.compile(r"v\d+\.\d+\.\d+")
@@ -89,23 +99,69 @@ def _rewrite_source(line: str, ref: str) -> str:
     return _SOURCE_REF.sub(lambda m: f"{'rev' if m['key'] == 'rev' else _source_ref(ref)}{m['eq']}{m['quote']}{ref}{m['quote']}", line, count=1)
 
 
+def _source_of(line: str) -> Optional[str]:
+    """The dotted key in front of ``git``, ``tag``, ``rev`` or ``branch`` on a line of a table, "" when there is none. None for every other line."""
+    found = _DOTTED.match(line)
+    return re.sub(r"[\s\"']", "", found["source"]) if found else None
+
+
+def _braces_around(line: str, at: int) -> "tuple[int, int] | None":
+    """Where the braces that enclose position *at* open and close on this line; None when one of the two is not on it."""
+    ends = []
+    for places, closing, opening in ((range(at - 1, -1, -1), "}", "{"), (range(at, len(line)), "{", "}")):
+        depth = 0
+        for place in places:
+            if line[place] == closing:
+                depth += 1
+            elif line[place] == opening:
+                depth -= 1
+            if depth < 0:
+                ends.append(place)
+                break
+    return (ends[0], ends[1]) if len(ends) == 2 else None
+
+
+def _rewrite_braces(line: str, ref: str) -> str:
+    """*line* with the ref moved in every ``{...}`` that names py-ci-shared as its repository: an inline table of TOML, or a flow mapping of YAML."""
+    for pattern in (_SOURCE_GIT, _FLOW_REPO):
+        for found in reversed(list(pattern.finditer(line))):
+            braces = _braces_around(line, found.start())
+            if braces is None:
+                continue
+            inside = line[braces[0] : braces[1]]
+            if pattern is _SOURCE_GIT:
+                inside = _rewrite_source(inside, ref)
+            else:
+                inside = re.sub(rf"(\b{_REF_KEY_OF[found['key']]}:\s*[\"']?)" + _REF_HERE, lambda m: m.group(1) + ref, inside, count=1)
+            line = line[: braces[0]] + inside + line[braces[1] :]
+    return line
+
+
+def _new_comment(found: "re.Match[str]", ref: str, label: Optional[str]) -> str:
+    """The comment that names what *ref* is. A tag is not frozen."""
+    return f"# {(found['frozen'] or '') if classify_ref(ref) == 'sha' else ''}{label or ref}"
+
+
 def rewrite(text: str, ref: str, label: Optional[str] = None) -> str:
     """*text* with every py-ci-shared pin moved to *ref*, and the ``# vX.Y.Z`` comment beside it to *label* (default: *ref*).
 
     Lines that carry no pin are returned byte for byte.
     """
     old = text.splitlines(keepends=True)
-    new = [_rewrite_line(line, ref) for line in old]
+    new = [_rewrite_braces(_rewrite_line(line, ref), ref) for line in old]
     for index, line in enumerate(old):
         found = YAML_KEY.match(line)
         if found is not None and found["key"] in _REF_KEY_OF and _OUR_REPOSITORY.search(found["value"]):
             for at, other in same_mapping(old, index):
                 if other["key"] == _REF_KEY_OF[found["key"]] and other["value"]:
                     new[at] = old[at][: other.start("value")] + ref + old[at][other.end("value") :]
-        elif _SOURCE_GIT.search(line):
-            for at in (index,) if "{" in line else _same_table(old, index):
-                new[at] = _rewrite_source(old[at], ref)
-    return "".join(after if after == before else _VERSION_COMMENT.sub(f"# {label or ref}", after, count=1) for before, after in zip(old, new))
+        elif "{" not in line and _SOURCE_GIT.search(line):
+            source = _source_of(line)
+            for at in _same_table(old, index):
+                if source is not None and _source_of(old[at]) == source:
+                    new[at] = _rewrite_source(old[at], ref)
+    changed = (after if after == before else _VERSION_COMMENT.sub(lambda m: _new_comment(m, ref, label), after, count=1) for before, after in zip(old, new))
+    return "".join(changed)
 
 
 def _candidates(root: Path) -> Iterator[Path]:
@@ -143,9 +199,11 @@ def _report_left_behind(files: "_Files", ref: str) -> int:
     for pin in left:
         what = "takes its ref from a variable, check where that is set" if "$" in str(pin.ref) else "was NOT moved, change it by hand"
         _say(f"bump_pin: {pin.path}:{pin.line} ({pin.target} at {pin.ref}) {what}", err=True)
-    for problem in files.untouched:
+    seen = {(pin.path, str(pin.ref)) for pin in left}
+    entries = [f"{rel} has py-ci-shared at {at} in a spelling this tool does not change" for rel, at in files.unmoved if (rel, at) not in seen]
+    for problem in files.untouched + entries:
         _say(f"bump_pin: {problem}: NOT moved, change it by hand", err=True)
-    return 1 if files.untouched or any("$" not in str(pin.ref) for pin in left) else 0
+    return 1 if files.untouched or entries or any("$" not in str(pin.ref) for pin in left) else 0
 
 
 @dataclass
@@ -156,6 +214,30 @@ class _Files:
     changed: int = 0
     locks: "list[str]" = field(default_factory=list)
     untouched: "list[str]" = field(default_factory=list)  # a file and why it was left alone although it names py-ci-shared
+    unmoved: "list[tuple[str, str]]" = field(default_factory=list)  # a pre-commit file and the other ref at which it still has our repository
+
+
+def _parses(rel: str, text: str) -> bool:
+    """Whether *text* is still a file of its kind. Of a file that is neither YAML nor TOML nobody can say, so the answer is yes."""
+    try:
+        if rel.endswith((".yml", ".yaml")):
+            yaml.compose(text, Loader=yaml.SafeLoader)
+        elif rel.endswith(".toml"):
+            tomllib.loads(text)
+    except (yaml.YAMLError, tomllib.TOMLDecodeError):  # best-effort: False is the answer
+        return False
+    return True
+
+
+def _entries_at_another_ref(text: str, ref: str) -> list[str]:
+    """The refs other than *ref* at which a pre-commit file has our repository, in whatever way YAML spells the entry."""
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError:  # best-effort: pre-commit does not run with such a file either
+        return []
+    repos = data.get("repos") if isinstance(data, dict) else None
+    ours = [repo for repo in repos or [] if isinstance(repo, dict) and _OUR_REPOSITORY.search(str(repo.get("repo")))] if isinstance(repos, list) else []
+    return [str(repo.get("rev")) for repo in ours if str(repo.get("rev")) != ref]
 
 
 def _move_pins(root: Path, ref: str, release: Optional[str], write: bool) -> _Files:
@@ -163,7 +245,11 @@ def _move_pins(root: Path, ref: str, release: Optional[str], write: bool) -> _Fi
     files = _Files()
     for path in _candidates(root):
         rel = path.relative_to(root).as_posix()
-        content = path.read_bytes()
+        try:
+            content = path.read_bytes()
+        except OSError as exc:
+            files.untouched.append(f"{rel} cannot be read ({exc.strerror or exc})")
+            continue
         named = b"py-ci-shared" in content.replace(b"\0", b"")  # UTF-16 keeps the letters, with a zero byte beside each
         if path.name in LOCK_FILES:
             files.locks += [rel] if named else []
@@ -174,13 +260,21 @@ def _move_pins(root: Path, ref: str, release: Optional[str], write: bool) -> _Fi
             files.untouched += [f"{rel} names py-ci-shared but is not UTF-8"] if named else []
             continue
         new = rewrite(old, ref, release)
+        if new != old and _parses(rel, old) and not _parses(rel, new):
+            files.untouched.append(f"{rel} would not be readable any more")
+            continue
         try:
             if write and new != old:
                 rewrite_file(path, content, new.encode("utf-8"))
         except FileChangedError:
             files.untouched.append(f"{rel} was changed by another program meanwhile")
             continue
+        except OSError as exc:
+            files.untouched.append(f"{rel} cannot be written ({exc.strerror or exc})")
+            continue
         files.after[rel] = new
+        if path.name in PRECOMMIT_FILES:
+            files.unmoved += [(rel, at) for at in _entries_at_another_ref(new, ref)]
         if new != old:
             files.changed += 1
             sys.stdout.writelines(difflib.unified_diff(old.splitlines(keepends=True), new.splitlines(keepends=True), f"a/{rel}", f"b/{rel}"))

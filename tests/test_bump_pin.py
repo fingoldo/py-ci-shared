@@ -253,3 +253,82 @@ def test_a_pin_the_tool_does_not_own_and_a_uv_lock_are_named(tmp_path: Path, cap
 
 def test_release_must_be_a_release_tag(tmp_path: Path) -> None:
     assert bump_pin.main([SHA, str(tmp_path), "--release", "1.23"]) == 2
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "with: {{py-ci-shared-ref: {ref}, python-version: '3.12'}}\n",
+        "with: {{py-ci-shared-ref: {ref}}}\n",
+        "run: pip install git+https://github.com/fingoldo/py-ci-shared@{ref}; py-ci-shared run-all\n",
+        "run: pip install git+https://github.com/fingoldo/py-ci-shared@{ref}. Then go on\n",
+        "- {{repo: https://github.com/fingoldo/py-ci-shared, hooks: [{{id: a}}, {{id: b}}], rev: {ref}}}  # {ref}\n",
+        "- {{uses: actions/checkout@v7, with: {{ref: {ref}, repository: fingoldo/py-ci-shared}}}}\n",
+    ],
+)
+def test_what_stands_behind_a_ref_stays(line: str) -> None:
+    """The ``,`` of a flow mapping and the ``;`` of a shell line went with the old ref, and the tool said "rewrote 1 file(s)"."""
+    assert bump_pin.rewrite(line.format(ref="v1.23.9"), "v1.23.11") == line.format(ref="v1.23.11")
+
+
+def test_a_ref_with_a_variable_in_it_is_not_a_pin() -> None:
+    text = "pip install git+https://github.com/fingoldo/py-ci-shared@v${VERSION}\npip install git+https://github.com/fingoldo/py-ci-shared@v1.$MINOR\n"
+    assert bump_pin.rewrite(text, "v1.23.11") == text
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        'py-ci-shared.git = "https://github.com/fingoldo/py-ci-shared"\npy-ci-shared.tag = "{ref}"\nother.git = "https://github.com/x/other"\nother.tag = "v1.23.9"\n',
+        'other.tag = "v1.23.9"\n"py-ci-shared".tag = "{ref}"\npy-ci-shared.git = "https://github.com/fingoldo/py-ci-shared"\n',
+        'x = {{ other = {{git = "https://github.com/x/other", tag = "v1.23.9"}}, py-ci-shared = {{git = "https://github.com/fingoldo/py-ci-shared", tag = "{ref}"}} }}\n',
+        'py-ci-shared = [{{git = "https://github.com/fingoldo/py-ci-shared", tag = "{ref}"}}, {{tag = "{ref}", git = "https://github.com/fingoldo/py-ci-shared"}}]\n',
+    ],
+    ids=["dotted keys", "dotted keys, ours last", "one line", "two sources"],
+)
+def test_the_tag_of_another_source_stays(table: str) -> None:
+    text = "[tool.uv.sources]\n" + table
+    assert bump_pin.rewrite(text.format(ref="v1.23.9"), "v1.23.11") == text.format(ref="v1.23.11")
+
+
+def test_a_frozen_comment_moves_with_its_pin() -> None:
+    """``pre-commit autoupdate --freeze`` writes it, and it went on naming the old release."""
+    text = "repos:\n  - repo: https://github.com/fingoldo/py-ci-shared\n    rev: {}  # {}\n"
+    old = text.format(OLD_SHA, "frozen: v1.23.9")
+    assert bump_pin.rewrite(old, "v1.23.11") == text.format("v1.23.11", "v1.23.11")
+    assert bump_pin.rewrite(old, SHA, "v1.23.11") == text.format(SHA, "frozen: v1.23.11")
+
+
+@pytest.mark.parametrize("step", ["read", "write"])
+def test_a_file_that_cannot_be_read_or_written_is_named_and_the_others_move(tmp_path, capsys, monkeypatch, step):
+    pin = "py-ci-shared @ git+https://github.com/fingoldo/py-ci-shared@{}\n"
+    root = _repo(tmp_path, {f"{name}/requirements.txt": pin.format("v1.23.9") for name in "abc"})
+    refused = root / "b" / "requirements.txt"
+    owner, name = (Path, "read_bytes") if step == "read" else (bump_pin, "rewrite_file")
+    real = getattr(owner, name)
+
+    def refuses(path, *args):
+        if path == refused:
+            raise PermissionError(13, "the file is read-only")
+        return real(path, *args)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(owner, name, refuses)
+        assert bump_pin.main(["v1.23.11", str(root), "--write"]) == 1
+    assert "b/requirements.txt cannot be" in capsys.readouterr().err
+    assert [(root / name / "requirements.txt").read_text(encoding="utf-8") == pin.format("v1.23.11") for name in "abc"] == [True, False, True]
+
+
+def test_an_entry_over_several_lines_in_braces_is_named(tmp_path, capsys):
+    entry = "repos:\n  - {repo: https://github.com/fingoldo/py-ci-shared,\n     rev: v1.23.9, hooks: [{id: a}]}\n"
+    root = _repo(tmp_path, {".pre-commit-config.yaml": entry})
+    assert bump_pin.main(["v1.23.11", str(root), "--write"]) == 1
+    assert ".pre-commit-config.yaml has py-ci-shared at v1.23.9 in a spelling this tool does not change: NOT moved" in capsys.readouterr().err
+
+
+def test_a_file_that_would_not_parse_any_more_is_left_alone(tmp_path, capsys, monkeypatch):
+    root = _repo(tmp_path, {".github/workflows/ci.yml": WORKFLOW})
+    monkeypatch.setattr(bump_pin, "rewrite", lambda text, ref, label=None: text + "}")
+    assert bump_pin.main(["v1.23.11", str(root), "--write"]) == 1
+    assert "ci.yml would not be readable any more: NOT moved" in capsys.readouterr().err
+    assert (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8") == WORKFLOW
