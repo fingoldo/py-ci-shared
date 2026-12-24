@@ -95,6 +95,7 @@ def test_a_built_message_is_an_answer(tmp_path, answer, expected):
     [
         "    if args is None:\n        args = parse_args()\n    print(args.x)\n",
         "    if args is not None:\n        args = [str(a) for a in args]\n    print(parser.parse_args(args))\n",
+        "    from cli import get_args\n    args = args if args is not None else get_args()\n    print(args.x)\n",
         "    if isinstance(args, str):\n        args = args.split()\n    print(parser.parse_args(args))\n",
     ],
 )

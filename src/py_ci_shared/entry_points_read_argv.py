@@ -40,7 +40,7 @@ from typing import Optional, Union
 from ._core import DEFAULT_EXCLUDE, Baseline, CorpusError, Finding, ImportAliases, ParsedFile, ScanResult, nodes_of, read_source, relative_posix, scan_python, walk
 from ._core.aliases import file_in_tree, package_of
 from ._core.markers import marker_hint, marker_reason
-from ._core.shared_helpers import ASSIGNMENTS, argument, assigned, final_name, is_main_guard, true_when_none
+from ._core.shared_helpers import ASSIGNMENTS, argument, assigned, final_name, head_name, is_main_guard, true_when_none
 from ._core.source import spelled_out
 from ._toml_compat import tomllib
 
@@ -188,8 +188,20 @@ class _Reader:
             if given and call.lineno <= min(stored, default=call.lineno):
                 yield call, given[0]
 
+    def _asks_another_module(self, function: _Function, parameter: str) -> bool:
+        """``args = get_args()`` with a function of another module and nothing handed to it: that function reads the command line."""
+        for target, value in (pair for node in nodes_of(function, *ASSIGNMENTS) for pair in assigned(node)):
+            if isinstance(target, ast.Name) and target.id == parameter:
+                for call in (n for n in walk(value) if isinstance(n, ast.Call) and not n.args and not n.keywords):
+                    head = head_name(call.func)
+                    if head is not None and self.names.is_imported(head):
+                        return True
+        return False
+
     def sees_it(self, function: _Function, parameter: str, none: bool, seen: "frozenset[str]" = frozenset()) -> bool:
         """Whether *function*, started with *none* in its *parameter*, gets what the user typed."""
+        if none and self._asks_another_module(function, parameter):
+            return True
         return self._reads_it(function) or (none and any(self._takes_it(*handed, seen | {function.name}) for handed in self._handed_on(function, parameter)))
 
     def _takes_it(self, call: ast.Call, given: ast.expr, seen: "frozenset[str]") -> bool:
