@@ -73,6 +73,15 @@ def _committed_line_endings_canary(d: Path) -> None:
     _gate("committed_line_endings").assert_committed_line_endings(d)
 
 
+def _script_portability_canary(d: Path) -> None:
+    """The gate reads modes and attributes from git: put the corpus into an index first."""
+    from py_ci_shared._core.git import run_git
+
+    for args in (("init", "-q"), ("config", "core.filemode", "false"), ("config", "core.safecrlf", "false"), ("add", "-A")):
+        run_git(d, *args, check=True)
+    _gate("script_portability").assert_script_portability(d)
+
+
 def _tracked_secret_shapes_canary(d: Path) -> None:
     """The gate reads git index blobs: commit the corpus first. ``{TOKEN}`` in a fixture becomes a fake token built here, so no
     token-shaped text sits in this repository's own files."""
@@ -362,6 +371,24 @@ CANARIES: dict[str, Canary] = {
             tokens=("state-not-excluded", "unpicklable-without-getstate", "_seed_cache", "_seed_pool"),
         ),
         Canary("api_floor", lambda d: _gate("api_floor").assert_api_floor(d, use_git=False), token="write_text", tokens=("write_text", "usedforsecurity")),
+        Canary(
+            "check_scripts_do_not_write",
+            lambda d: _gate("check_scripts_do_not_write").assert_check_scripts_do_not_write(d, use_git=False),
+            token="writes test/seed.json",
+        ),
+        Canary(
+            "container_builds_are_pinned",
+            lambda d: _gate("container_builds_are_pinned").assert_container_builds_are_pinned(d, use_git=False),
+            tokens=("without a digest", "without a checksum", "40 digits of a commit", "npm install"),
+            parses=False,
+        ),
+        Canary(
+            "required_variables_are_called_required",
+            lambda d: _gate("required_variables_are_called_required").assert_required_variables_are_called_required(d, use_git=False),
+            token="SEED_ORIGIN",
+            parses=False,
+        ),
+        Canary("script_portability", _script_portability_canary, tokens=("no eol=lf", "mode 100644"), parses=False),
         Canary("committed_line_endings", _committed_line_endings_canary, token="seed.txt", parses=False),  # bytes, not syntax
         Canary(
             "sibling_floor_skew", lambda d: _gate("sibling_floor_skew").assert_sibling_floor_skew(d, network=False), token="pyutilz@v1.0.0", empty=False

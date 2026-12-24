@@ -4,7 +4,17 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.28)
 
+- New gate `check_scripts_do_not_write` (additive, `find_writing_checks` / `assert_check_scripts_do_not_write`): a script called `check...` under `tool`, `tools`, `scripts` or `.githooks`, shell or Python, that writes a tracked file outside of `--record`, `--refresh`, `--fix`, `--write` or `--update`. One such script recorded the interface of a server over the committed copy and compared the two afterwards. A target it cannot work out is counted in the note of the passing gate.
+
+- New gate `container_builds_are_pinned` (additive, `find_unpinned_container_builds` / `assert_container_builds_are_pinned`): images without a digest, downloads without a checksum in the same instruction, git repositories without a commit, installs past the lock file, and a `wait*.sh` that waits for a version number instead of a commit. Packages of `apt` and `apk` are left alone.
+
+- New gate `required_variables_are_called_required` (additive, `find_required_called_optional` / `assert_required_variables_are_called_required`): a variable that the start script of a Dockerfile demands, and that a README, an `.env.example` or the file of a hosting platform calls optional.
+
+- New gate `script_portability` (additive, `find_unportable_scripts` / `assert_script_portability`): read from git and never from the disk. An existing repository repairs it with one line in `.gitattributes` and `git update-index --chmod=+x`.
+
 - New gate `process_metadata_comments` (additive, `find_process_metadata_comments` / `assert_process_metadata_comments`): comments, docstrings and `.arb` descriptions hold no calendar dates (one that is data stands in backticks), no numbers of findings that this repository's own `audits` folders declare, and no "owner report" or "audit finding 4". Measured on one Flutter app: 1343 places in 361 files, none after the clean-up. An existing repository starts with `baseline_path=`.
+
+- `audit_round_format`: a report that lies both in its round and under `implemented/`, and a dated report directly in `audits/`, are findings.
 
 - `dart_scanners.scan_tappable_semantics` accepts the role or the label announced by a project's own widget whose name ends in `Semantics` (`ControlSemantics(button: true, child: ...)` of flutter_app_core), not only by `Semantics` itself; `MergeSemantics`, `ExcludeSemantics` and `BlockSemantics` announce neither and still do not count. `link: true` counts as a role. A tooltip that repeats the label is no finding when the project's own tooltip widget passes `excludeFromSemantics: true` in its definition. The ink inside the definition of a verified `target_wrappers` widget needs no target around it. A considered exception a repository recorded only because of one of these becomes stale and is reported as such: remove it.
 

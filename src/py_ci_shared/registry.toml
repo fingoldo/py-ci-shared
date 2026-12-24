@@ -157,6 +157,13 @@ since = "1.3.1"
 summary = "Shared checks for the \"a CHANGELOG bullet promises something, does the promise ever get kept\" consistency pattern"
 
 [[gate]]
+name = "check_scripts_do_not_write"
+kind = "gate"
+entries = ["assert_check_scripts_do_not_write"]
+since = "1.23.28"
+summary = "A script called check... writes no tracked file, unless an option such as --record asks for it"
+
+[[gate]]
 name = "check_then_act_outside_lock"
 kind = "gate"
 entries = ["assert_no_check_then_act_outside_lock"]
@@ -365,6 +372,13 @@ since = "1.20.0"
 cli = true
 budget_s = 300
 summary = "A library checkout still resolves every name its consumer repos import from it, honouring its module alias map"
+
+[[gate]]
+name = "container_builds_are_pinned"
+kind = "gate"
+entries = ["assert_container_builds_are_pinned"]
+since = "1.23.28"
+summary = "A Dockerfile names what it takes from outside by its content: digests, checksums, commits and lock files"
 
 [[gate]]
 name = "content_hash_version_bump_gate"
@@ -1573,6 +1587,13 @@ budget_s = 300
 summary = "Consumer branch protection requires only check contexts their recent commits produce; unreadable protection is reported loudly"
 
 [[gate]]
+name = "required_variables_are_called_required"
+kind = "gate"
+entries = ["assert_required_variables_are_called_required"]
+since = "1.23.28"
+summary = "No example, platform file or README calls a variable optional without which the start script of the container stops"
+
+[[gate]]
 name = "resource_leak_checks"
 kind = "library"
 since = "1.20.0"
@@ -1640,6 +1661,13 @@ kind = "gate"
 entries = ["assert_script_entry_points"]
 since = "1.22.0"
 summary = "Flat top-level scripts: an entry point imported by bare name registers itself in sys.modules, and no script puts the cwd on sys.path"
+
+[[gate]]
+name = "script_portability"
+kind = "gate"
+entries = ["assert_script_portability"]
+since = "1.23.28"
+summary = "A tracked script has eol=lf in .gitattributes, and a shell script the mode 100755 in the index"
 
 [[gate]]
 name = "secret_assertion_operands"

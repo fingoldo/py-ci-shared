@@ -72,6 +72,7 @@ DISPOSITION_RE = re.compile(r"\*\*Disposition")
 #: ``| STATUS | SEV | `ID` | ...``: a tracker row's own id, reached through the status and severity cells.
 TRACKER_ROW_RE = re.compile(r"^\|\s*[^|]+\|\s*(?:P\d|Low|Med|High|Info)\s*\|\s*`([A-Z]+-\d+)`", re.MULTILINE)
 _HEADING_RE = re.compile(r"^### (.+)$", re.MULTILINE)
+_DATE_IN_NAME = re.compile(r"20\d\d-\d\d-\d\d")
 _DATED = re.compile(r"^\d{4}-\d{2}-\d{2}")
 
 
@@ -325,7 +326,9 @@ def round_filing_problems(
     * a round filed under ``implemented/`` whose tracker has a row that is not closed;
     * a round still in the open tree whose every tracker row IS closed - it should have been moved;
     * a tracker with no table carrying a status column, which nothing can count;
-    * an open-tree round with no tracker at all, whose closure therefore cannot be shown either way.
+    * an open-tree round with no tracker at all, whose closure therefore cannot be shown either way;
+    * a file name that stands both in the open round and in the filed round of the same name: two copies drift apart;
+    * a dated Markdown file directly in the audits folder, which belongs to no round and which no tracker counts.
 
     Older ``implemented/`` rounds without a tracker are not reported: they predate the tracker convention and were
     filed by hand; requiring one retroactively would only restate history.
@@ -351,6 +354,19 @@ def round_filing_problems(
                     problems.extend(f"{where}/{tracker.name}: row {label!r} is not closed, yet the round is filed under {implemented}/" for label in open_rows)
                 elif not open_rows:
                     problems.append(f"{where}: every row of {tracker.name} is closed - move the round to {implemented}/")
+    problems.extend(_misplaced_reports(audits_dir, implemented))
+    return problems
+
+
+def _misplaced_reports(audits_dir: Path, implemented: str) -> list[str]:
+    if not audits_dir.is_dir():
+        return []
+    entries = sorted(audits_dir.iterdir())
+    problems = [f"{f.name}: a dated report outside of a round - move it into its folder" for f in entries if f.suffix == ".md" and _DATE_IN_NAME.search(f.name)]
+    for rnd in (d for d in entries if d.is_dir() and _DATED.match(d.name)):
+        filed = audits_dir / implemented / rnd.name
+        twice = sorted(f.name for f in rnd.iterdir() if f.is_file() and (filed / f.name).is_file())
+        problems.extend(f"{rnd.name}/{name}: stands in {implemented}/{rnd.name}/ too - keep one of them" for name in twice)
     return problems
 
 

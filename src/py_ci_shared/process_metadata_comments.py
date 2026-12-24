@@ -1,4 +1,6 @@
-"""A comment says what the code does and why, not when it was written, which review asked for it or who reported it.
+"""Comments and message descriptions carry no review dates, no numbers of audit findings and no note of who reported what.
+
+A comment says what the code does and why.
 
 One Flutter app carried 1272 lines of that kind in 391 files: ``// (2026-08-23 state audit, finding 1)`` behind a reason
 that was useful without it. The reader has to read past them, the next round makes them stale, and the version history and
