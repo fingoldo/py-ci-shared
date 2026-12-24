@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -708,3 +709,43 @@ def test_the_command_is_named_in_the_ticket_while_it_runs(tmp_path: Path, monkey
     named = next(line for line in ticket if line.startswith("child="))[len("child=") :].split(" ")
     assert named[0] in pids.split(), "the ticket names the started process (the venv launcher of the interpreter, or the interpreter itself)"
     assert named[1] != "None" or sys.platform != "win32"
+
+
+@pytest.mark.parametrize("fault", [PermissionError, KeyboardInterrupt], ids=["fails", "interrupted"])
+@pytest.mark.parametrize("nth", range(3))
+@pytest.mark.parametrize(
+    "owner, operation",
+    [(Path, "mkdir"), (Path, "write_text"), (os, "utime"), (Path, "replace"), (Path, "glob"), (Path, "stat"), (Path, "read_text"), (Path, "unlink")],
+    ids=["mkdir", "write", "utime", "rename", "list", "stat", "read", "remove"],
+)
+def test_one_fault_at_a_file_operation_leaves_no_ticket_and_no_heartbeat(
+    owner: Any, operation: str, nth: int, fault: type[BaseException], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    w = World()
+    lock = w.lock(tmp_path, 11)
+    lock.start_heartbeat = True
+    real = getattr(owner, operation)
+    seen: list[object] = []
+
+    def faulty(target: Any, *args: Any, **kwargs: Any) -> Any:
+        if str(target).startswith(str(tmp_path)):
+            seen.append(target)
+            if len(seen) == nth + 1:
+                raise fault("injected")
+        return real(target, *args, **kwargs)
+
+    monkeypatch.setattr(owner, operation, faulty)
+    before = w.now
+    try:
+        with lock.held():
+            pass
+    except (KeyboardInterrupt, hgl.GateLockTimeoutError):
+        pass
+    monkeypatch.undo()
+    assert nth or seen or operation == "stat"  # the first call of each operation is made, so the fault was injected; an empty queue has no file to stat
+    for thread in threading.enumerate():
+        if thread.name == "gate-lock-heartbeat":
+            thread.join(5)
+            assert not thread.is_alive()
+    assert [p.name for p in tmp_path.iterdir()] == []
+    assert w.now - before < lock.stale_s  # an empty queue never makes it wait for something of its own to age out
