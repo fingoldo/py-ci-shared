@@ -83,3 +83,14 @@ def test_without_the_packages_nothing_was_compiled(tmp_path):
     (tmp_path / "lib").mkdir()
     with pytest.raises(AssertionError, match="dart pub get"):
         assert_dart_doc_examples_compile(tmp_path, analyze=_analyzer, use_git=False)
+
+
+def test_reports_and_generated_files_are_left_out(tmp_path):
+    example = f"/// {FENCE}dart\n/// Grid(colour: 1);\n/// {FENCE}\nclass Grid {{}}\n"
+    files = {
+        "audits/2026-01-01/a.md": f"{FENCE}dart\nGrid(colour: 1);\n{FENCE}\n",
+        "lib/l10n.dart": f"import 'a.dart';\n\n// ignore_for_file: type=lint\n\n{example}",
+        "lib/m.g.dart": example,
+        "lib/own.dart": example,
+    }
+    assert _found(tmp_path, files) == [("lib/own.dart", 2, "example-does-not-fit")]

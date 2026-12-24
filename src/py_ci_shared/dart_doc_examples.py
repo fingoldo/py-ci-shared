@@ -12,6 +12,8 @@ A name that the example does not define (``MyApp``, ``context``) is no finding, 
 not reported either. Reported is what is wrong about names that exist: a parameter, a member or a constant that is not there, a
 missing argument, a value of the wrong type, and a block that cannot be parsed in any reading. Three dots for what is left out
 are fine: as a line, a body or a value. ```` ```dart no-compile ```` leaves a block out.
+
+Audit reports (``audits/``) quote code as it was on their day, and nobody edits a generated file: both are left out.
 """
 
 from __future__ import annotations
@@ -25,10 +27,12 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple, Optional, Union
 
-from ._core import Finding, ParsedFile, ScanResult, iter_files, read_text_if_not_binary, relative_posix
+from ._core import DEFAULT_EXCLUDE, Finding, ParsedFile, ScanResult, iter_files, read_text_if_not_binary, relative_posix
 from ._core.outcome import add_note
 from ._gate_run import enforce_findings
 from .comment_repo_paths import _EMPTY_TREE
+from .dart_library_reachability import GENERATED
+from .dart_scanners import GENERATED_MARKERS
 
 __all__ = ["REFRESH_FLAG", "assert_dart_doc_examples_compile", "find_broken_dart_doc_examples"]
 
@@ -58,6 +62,9 @@ _ABOUT_KNOWN_NAMES = frozenset(
     "instantiate_abstract_class invalid_override uri_does_not_exist".split()
 )
 _TIMEOUT_S = 600
+_REPORTS = "audits"
+# `flutter gen-l10n` writes no word about itself, only this line.
+_GENERATED_HEAD = (*GENERATED_MARKERS, "// ignore_for_file: type=lint")
 
 
 class _Block(NamedTuple):
@@ -146,17 +153,26 @@ def _judge(block: _Block, readings: Sequence[tuple[list[_Error], int]]) -> Itera
         yield Finding(block.rel, line, rule, f"{error.message} ({error.code})", key=f"{rule}::{error.code}::{error.message}")
 
 
+def _is_generated(rel: str, text: str) -> bool:
+    return rel.endswith(GENERATED) or (rel.endswith(".dart") and any(marker in text[:400] for marker in _GENERATED_HEAD))
+
+
 def _scan(
     root: Path, lib_dir: str, documents: Sequence[str], imports: Sequence[str], analyze: Analyze, use_git: Optional[bool]
 ) -> tuple[list[Finding], ScanResult, int]:
     scan = ScanResult(root=root, min_files=0)
     blocks: list[_Block] = []
-    paths = [*iter_files(root / lib_dir, ("*.dart",), use_git=use_git), *iter_files(root, tuple(documents), use_git=use_git)]
+    paths = [
+        *iter_files(root / lib_dir, ("*.dart",), use_git=use_git),
+        *iter_files(root, tuple(documents), exclude=DEFAULT_EXCLUDE | {_REPORTS}, use_git=use_git),
+    ]
     for path in dict.fromkeys(paths):
         text = read_text_if_not_binary(path)
         if text is None:
             continue
         rel = relative_posix(path, root)
+        if _is_generated(rel, text):
+            continue
         scan.files.append(ParsedFile(path, rel, _EMPTY_TREE, ""))
         blocks.extend(_blocks(rel, text.replace("\r\n", "\n")))
     if not blocks:

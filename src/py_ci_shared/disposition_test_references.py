@@ -12,7 +12,8 @@ the next blank line):
 * ``tests/<path>.py`` -- the file must exist; with ``::Name`` (or ``::Class::name``) each part must be
   defined in that file.
 * a backticked ``TestSomething`` or ``test_something`` -- must be defined in some test file of the
-  project.
+  project. ``test_plan_test`` may also be the Dart test file ``test_plan_test.dart``, and a gate of this
+  package whose name begins with ``test_`` is the gate.
 
 Problem strings carry no line numbers, so a baseline of historical references (renamed since) survives
 edits to the round files.
@@ -40,6 +41,7 @@ _DISPOSITION_START = re.compile(r"^\s*(?:-\s*)?(?:\*\*Disposition|Disposition:)"
 _TABLE_DISPOSITION = re.compile(r"^\s*\|(?:.*\|)?\s*(?:\*\*)?Disposition\b")
 # `.py` must end the path (`x.pyi` is not `x.py`); a parametrised id (`::test_x[case]`) keeps its name.
 _TEST_PATH = re.compile(r"(?<![\w/])((?:[\w.\-]+/)*tests/[\w./\-]+?\.py)(?![\w])(?:::(\w+)(?:\[[^\]`\s]*\])?)?(?:::(\w+)(?:\[[^\]`\s]*\])?)?")
+_GATE_NAMES = frozenset(p.stem for p in Path(__file__).parent.glob("test_*.py"))
 _TEST_NAME = re.compile(r"`((?:Test[A-Z]\w*)|(?:test_\w+))(?:\[[^\]`]*\])?(?:::(\w+)(?:\[[^\]`]*\])?)?`")
 
 
@@ -171,7 +173,10 @@ def find_missing_test_references(
     """
     siblings = tuple(other_roots)
     test_files = [f for r in (project_root, *siblings) if (r / tests_dir).is_dir() for f in iter_files(r / tests_dir, ("*.py",), exclude=DEFAULT_EXCLUDE)]
-    all_names: set[str] = set()
+    all_names: set[str] = set(_GATE_NAMES)
+    for r in (project_root, *siblings):
+        if (r / tests_dir).is_dir():
+            all_names |= {f.stem for f in iter_files(r / tests_dir, ("test_*_test.dart",), exclude=DEFAULT_EXCLUDE)}
     class_members: dict[str, set[str]] = {}
     problems: set[str] = set()
     for f in test_files:
