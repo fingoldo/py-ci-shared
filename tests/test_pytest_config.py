@@ -221,10 +221,17 @@ def judged(tmp_path_factory: pytest.TempPathFactory) -> "dict[str, dict[str, Any
     return {case.name: {**answer, "root": project["root"]} for case, answer, project in zip(_CASES, answers, projects)}
 
 
+#: Arguments that name a file or folder twice over: pytest 8, the last for Python 3.9, resolves them otherwise.
+_OVERLAP_AS_PYTEST_9 = frozenset(
+    ("a folder and a file below it", "a given file in an ignored folder of a given folder", "a given file in a folder that is not entered")
+)
+
 @pytest.mark.parametrize("case", _CASES, ids=lambda case: case.name)
 def test_the_reader_finds_the_files_that_pytest_loads(case: _Case, judged: "dict[str, dict[str, Any]]") -> None:
     if case.name in _SINCE_9 and pytest.version_tuple < (9,):
         pytest.skip("this configuration file is new in pytest 9")
+    if case.name in _OVERLAP_AS_PYTEST_9 and pytest.version_tuple < (9,):
+        pytest.skip("pytest 8 collects less for arguments that overlap; the reader follows pytest 9")
     if "\\" in case.args and sys.platform != "win32":
         pytest.skip("a backslash separates folders on Windows only")
     if "-n0" in case.args:

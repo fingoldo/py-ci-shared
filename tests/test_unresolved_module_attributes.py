@@ -432,7 +432,7 @@ def test_the_init_file_of_a_directory_is_looked_for_once_per_scan(tmp_path, monk
     real = Path.is_file
 
     def counting(self, *args, **kwargs):
-        if self.name == "__init__.py":
+        if self.name == "__init__.py" and tmp_path in self.parents:  # the interpreter looks for packages of its own too
             asked.append(str(self))
         return real(self, *args, **kwargs)
 
