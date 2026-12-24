@@ -131,4 +131,4 @@ def test_a_marked_wait_passes_and_a_marker_without_a_reason_does_not(tmp_path):
     folder.mkdir()
     lines = ["import time", "time.sleep(1)  # wallclock-ok: the server must answer late", "time.sleep(2)  # wallclock-ok:", ""]
     (folder / "test_w.py").write_text("\n".join(lines), encoding="utf-8")
-    assert [key.split(": ", 1)[1].split("  ")[0] for key in find_wallclock_test_waits(tmp_path)] == ["time.sleep(2)"]
+    assert [key.split(": ", 1)[1].split(" #")[0] for key in find_wallclock_test_waits(tmp_path)] == ["time.sleep(2)"]
