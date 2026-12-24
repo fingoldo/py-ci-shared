@@ -173,6 +173,7 @@ v1.23.27 was tagged but never published (its Release run failed on lint and type
 - **Behaviour change:** `cuda_parity_test_shape` and `hardcoded_seed_in_library` also read `rng_seed` as a seed keyword. What to do: mark or fix a new finding.
 - **Behaviour change:** `skip_as_pass.SKIP_DIRS` is `TOOLING_DIRS`, the folders that the gate scans. What to do: rename an import of it, if you have one.
 - Copied helpers have one definition each, the shared word sets are in `_core/vocabulary.py`, and the drifted-copies gate allows nothing. Nothing to do.
+- The CUDA gates share their kernel readers through internal modules, not through private names of each other. Nothing to do.
 
 ## 1.23.27
 

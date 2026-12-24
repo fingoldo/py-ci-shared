@@ -41,7 +41,7 @@ from typing import Optional, Union
 from ._core import Baseline, Finding, ImportAliases, nodes_of, walk
 from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import ASSIGNMENTS, assigned_names, value_behind
-from .cuda_launch_geometry import _int_literal, _launch_block
+from ._cuda_units import int_literal, launch_block
 from ._core.scan import by_line, findings_under
 from ._core import ParsedFile
 from ._core.shared_helpers import identifiers_in
@@ -65,7 +65,7 @@ def _is_sm_aware(node: ast.AST) -> bool:
 
 def _grid_elements(call: ast.Call) -> "list[ast.AST]":
     """The grid expressions of a launch call, or ``[]`` when *call* is not a launch."""
-    if _launch_block(call) is None:
+    if launch_block(call) is None:
         return []
     func = call.func
     if isinstance(func, ast.Subscript) and isinstance(func.slice, ast.Tuple) and func.slice.elts:
@@ -102,7 +102,7 @@ class _Module:
 
 def _cap(node: ast.AST) -> Optional[int]:
     """The integer *node* is, when it lies in the window of a cap tuned on one card."""
-    value = _int_literal(node)
+    value = int_literal(node)
     return value if value is not None and _MIN_CAP <= value <= _MAX_CAP else None
 
 

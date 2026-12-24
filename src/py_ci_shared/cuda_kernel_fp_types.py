@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, scan_python
-from .cuda_kernel_integer_width import _Unit, _strip_comments, _units, kernel_marked
+from ._cuda_units import KernelUnit, strip_comments, kernel_units, kernel_marked
 
 __all__ = ["MARKER", "RULE_BARE", "RULE_BARE_UNTYPED", "RULE_LITERAL", "assert_cuda_kernel_fp_types", "find_cuda_kernel_fp_types"]
 
@@ -86,8 +86,8 @@ def _literal_findings(code: str, rel: str, first_line: int) -> list[Finding]:
     return out
 
 
-def _unit_findings(unit: _Unit, rel: str, py_lines: list[str], include_advisory: bool, include_untyped: bool) -> list[Finding]:
-    code = _strip_comments(unit.text)
+def _unit_findings(unit: KernelUnit, rel: str, py_lines: list[str], include_advisory: bool, include_untyped: bool) -> list[Finding]:
+    code = strip_comments(unit.text)
     typed = _PLACEHOLDER_USE.search(code) is not None
     if (not typed and not include_untyped) or kernel_marked(unit, py_lines, MARKER):
         return []
@@ -132,7 +132,7 @@ def find_cuda_kernel_fp_types(
     for parsed in scan:
         py_lines = parsed.lines
         aliases = ImportAliases.from_tree(parsed.tree)
-        for unit in _units(parsed.tree, aliases):
+        for unit in kernel_units(parsed.tree, aliases):
             out.extend(_unit_findings(unit, parsed.rel, py_lines, include_advisory, include_untyped))
     return sorted(out, key=lambda f: (f.path, f.line, f.rule))
 

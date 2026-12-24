@@ -53,7 +53,7 @@ from ._core.node_index import walk as _fast_walk
 from ._core.scopes import function_param_names as _param_names
 from ._core.source import spelled_out, text_lines
 from ._core.shared_helpers import ASSIGNMENTS, assigned
-from .cuda_launch_geometry import _is_launch
+from ._cuda_units import is_launch
 from ._core.vocabulary import CUPY_NAMES
 
 __all__ = ["GpuTimingFinding", "SUPPRESSION_MARKER", "assert_no_unsynchronized_gpu_timings", "find_unsynchronized_gpu_timings"]
@@ -184,7 +184,7 @@ def _gpu_call_name(node: ast.Call, aliases: ImportAliases, bound: _Bound = _NOTH
         return None
     if _call_makes_kernel(node.func, aliases):
         return "<kernel object>"  # module.get_function("k")(...) called inline
-    if _is_launch(node):
+    if is_launch(node):
         return f"{_dotted_name(node.func) or '<kernel>'}(grid, block, args)"
     name = _dotted_name(node.func)
     if not name:

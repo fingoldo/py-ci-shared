@@ -40,7 +40,7 @@ from typing import Optional, Union
 from ._core import Baseline, Finding, ImportAliases, nodes_of, scan_python
 from ._core.markers import has_marker, own_lines
 from ._core.source import spelled_out
-from .cuda_kernel_integer_width import _Unit, _strip_comments, _units, kernel_marked
+from ._cuda_units import KernelUnit, strip_comments, kernel_units, kernel_marked
 
 __all__ = ["MARKER", "RULE_DOUBLE", "RULE_FLOAT", "RULE_PROBE", "assert_cuda_kernel_pointer_types", "find_cuda_kernel_pointer_types"]
 
@@ -78,8 +78,8 @@ def _param_names(params: str, pattern: "re.Pattern[str]") -> list[str]:
     return names
 
 
-def _unit_findings(unit: _Unit, rel: str, py_lines: list[str], include_float: bool, float32_module: bool = False) -> list[Finding]:
-    code = _strip_comments(unit.text)
+def _unit_findings(unit: KernelUnit, rel: str, py_lines: list[str], include_float: bool, float32_module: bool = False) -> list[Finding]:
+    code = strip_comments(unit.text)
     out: list[Finding] = []
     for match in _KERNEL.finditer(code):
         name, params = match.group(1), match.group(2)
@@ -170,7 +170,7 @@ def find_cuda_kernel_pointer_types(
         py_lines = parsed.lines
         aliases = ImportAliases.from_tree(parsed.tree)
         float32_module = "float32" in text  # the module says it deals in float32 buffers: its `float*` kernels are deliberate (53-T13)
-        for unit in _units(parsed.tree, aliases):
+        for unit in kernel_units(parsed.tree, aliases):
             out.extend(_unit_findings(unit, parsed.rel, py_lines, include_advisory, float32_module))
         out.extend(_probe_findings(parsed.tree, parsed.rel, py_lines))
     return sorted(out, key=lambda f: (f.path, f.line, f.rule))

@@ -33,7 +33,7 @@ from typing import Optional, Union
 from ._core import Baseline, Finding, ImportAliases, scan_python
 from ._core.markers import has_marker
 from .cuda_atomic_determinism import Func, functions, match, prepare
-from .cuda_kernel_integer_width import _units
+from ._cuda_units import kernel_units
 
 __all__ = ["MARKER", "RULE", "assert_cuda_const_restrict", "find_cuda_const_restrict"]
 
@@ -135,7 +135,7 @@ def find_cuda_const_restrict(
     out: "list[Finding]" = []
     for parsed in scan:
         aliases = ImportAliases.from_tree(parsed.tree)
-        for unit in _units(parsed.tree, aliases):
+        for unit in kernel_units(parsed.tree, aliases):
             if "__global__" not in unit.text:
                 continue
             code = prepare(unit.text)

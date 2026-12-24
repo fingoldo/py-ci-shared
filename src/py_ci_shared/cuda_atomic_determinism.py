@@ -37,7 +37,7 @@ from typing import NamedTuple, Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, scan_python
 from ._core.markers import has_marker
-from .cuda_kernel_integer_width import _strip_comments, _units, kernel_marked
+from ._cuda_units import strip_comments, kernel_units, kernel_marked
 
 __all__ = [
     "MARKER",
@@ -73,7 +73,7 @@ class Func(NamedTuple):
 
 def prepare(text: str) -> str:
     """Kernel text with comments blanked (newlines kept, so line numbers hold) and ``{WORD}`` placeholders turned into ``@WORD@`` so brace matching works."""
-    return _PLACEHOLDER.sub(lambda m: f"@{m.group(1)}@", _strip_comments(text))
+    return _PLACEHOLDER.sub(lambda m: f"@{m.group(1)}@", strip_comments(text))
 
 
 def match(code: str, start: int, open_ch: str, close_ch: str) -> int:
@@ -189,7 +189,7 @@ def find_cuda_atomic_determinism(
     for parsed in scan:
         aliases = ImportAliases.from_tree(parsed.tree)
         noted_file: "Optional[bool]" = None
-        for unit in _units(parsed.tree, aliases):
+        for unit in kernel_units(parsed.tree, aliases):
             if "atomicAdd" not in unit.text or kernel_marked(unit, (), MARKER):
                 continue
             if noted_file is None:

@@ -34,18 +34,11 @@ from pathlib import Path
 from typing import Callable, Optional, Union
 
 from ._core import Baseline, Finding
-from .cuda_kernel_integer_width import _Unit, kernel_marked, statement_marked
-from .cuda_warp_intrinsics import (
-    UNIFORM,
-    _Call,
-    _Func,
-    _prepare_unit,
-    line_offset,
-    walk_functions,
-)
+from ._cuda_units import KernelUnit, kernel_marked, statement_marked
+from ._cuda_walk import UNIFORM, KernelCall, KernelFunc, prepare_unit, line_offset, walk_functions
 from ._core.scan import by_message, findings_under
 from functools import partial
-from .cuda_warp_intrinsics import _findings_of_kernels
+from ._cuda_walk import findings_of_kernels
 
 __all__ = ["MARKER", "RULE_BRANCH", "RULE_RETURN", "assert_cuda_barrier_divergence", "find_cuda_barrier_divergence"]
 
@@ -55,10 +48,10 @@ MARKER = "barrier-ok:"
 _BARRIERS = frozenset({"__syncthreads", "__syncthreads_count", "__syncthreads_and", "__syncthreads_or"})
 
 
-def _unit_findings(unit: _Unit, rel: str, py_lines: list[str], include_advisory: bool) -> list[Finding]:
+def _unit_findings(unit: KernelUnit, rel: str, py_lines: list[str], include_advisory: bool) -> list[Finding]:
     if statement_marked(unit, py_lines, MARKER):
         return []
-    prep = _prepare_unit(unit.text)
+    prep = prepare_unit(unit.text)
     out: list[Finding] = []
 
     def add(rule: str, off: int, message: str, cause_off: int) -> None:
@@ -67,8 +60,8 @@ def _unit_findings(unit: _Unit, rel: str, py_lines: list[str], include_advisory:
             return
         out.append(Finding(rel, unit.line + line, rule, message.format(cause=unit.line + cause)))
 
-    def make(func: _Func) -> Callable[[_Call], None]:
-        def on_call(call: _Call) -> None:
+    def make(func: KernelFunc) -> Callable[[KernelCall], None]:
+        def on_call(call: KernelCall) -> None:
             if call.name not in _BARRIERS:
                 return
             divergent = [c for c in call.ctrl if c[0] != UNIFORM]
@@ -108,7 +101,7 @@ def find_cuda_barrier_divergence(
     Sorted by path and line. Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that cannot be read or parsed
     (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    return findings_under(root, partial(_findings_of_kernels, unit_findings=_unit_findings, include_advisory=include_advisory), order=by_message, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, unique=True)
+    return findings_under(root, partial(findings_of_kernels, unit_findings=_unit_findings, include_advisory=include_advisory), order=by_message, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, unique=True)
 
 
 def assert_cuda_barrier_divergence(

@@ -44,7 +44,7 @@ from ._core.markers import has_marker, own_lines
 from ._core.source import text_lines
 from ._core.node_index import parent_of
 from ._core.shared_helpers import assigned_names, constant_of, name_bindings
-from .cuda_kernel_integer_width import _strip_comments
+from ._cuda_units import strip_comments
 from ._core.scan import by_line, findings_under
 from ._core import ParsedFile
 
@@ -88,7 +88,7 @@ def _tree_kernels(tree: ast.Module) -> "set[str]":
     names: "set[str]" = set()
     for node in nodes_of(tree, ast.Constant):
         if isinstance(node.value, str) and "__global__" in node.value:
-            code = _strip_comments(node.value)
+            code = strip_comments(node.value)
             names.update(name for name, span in _kernel_spans(code).items() if _needs_pow2(node.value, code, *span))
     return names
 

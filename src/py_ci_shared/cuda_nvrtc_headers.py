@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, scan_python
-from .cuda_kernel_integer_width import _Unit, _strip_comments, _units, kernel_marked
+from ._cuda_units import KernelUnit, strip_comments, kernel_units, kernel_marked
 
 __all__ = ["FIXES", "MARKER", "RULE_MACRO", "assert_cuda_nvrtc_headers", "find_cuda_nvrtc_headers"]
 
@@ -63,8 +63,8 @@ _MATH_CONSTANTS = re.compile(r"^[ \t]*#[ \t]*include[ \t]*[<\"]math_constants\.h
 _STRING = re.compile(r'"(?:[^"\\\n]|\\.)*"')
 
 
-def _unit_findings(unit: _Unit, rel: str, py_lines: list[str]) -> list[Finding]:
-    code = _STRING.sub('""', _strip_comments(unit.text))
+def _unit_findings(unit: KernelUnit, rel: str, py_lines: list[str]) -> list[Finding]:
+    code = _STRING.sub('""', strip_comments(unit.text))
     defined = set(_DEFINE.findall(code))
     has_constants = _MATH_CONSTANTS.search(code) is not None
     seen: set[str] = set()
@@ -104,7 +104,7 @@ def find_cuda_nvrtc_headers(
     for parsed in scan:
         py_lines = parsed.lines
         aliases = ImportAliases.from_tree(parsed.tree)
-        for unit in _units(parsed.tree, aliases):
+        for unit in kernel_units(parsed.tree, aliases):
             out.extend(_unit_findings(unit, parsed.rel, py_lines))
     return sorted(out, key=lambda f: (f.path, f.line, f.rule))
 

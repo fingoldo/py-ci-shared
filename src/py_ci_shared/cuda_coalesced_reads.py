@@ -38,7 +38,7 @@ from typing import Optional, Union
 from ._core import Baseline, Finding, ImportAliases, scan_python
 from ._core.markers import marker_reason
 from ._core.source import spelled_out
-from .cuda_kernel_integer_width import _units
+from ._cuda_units import kernel_units
 
 __all__ = ["MARKER", "RULE_INDIRECT", "RULE_STRIDED", "assert_cuda_coalesced_reads", "find_cuda_coalesced_reads", "uncoalesced_kernels"]
 
@@ -338,7 +338,7 @@ def find_cuda_coalesced_reads(
         # the kernel strings of the AST, not the raw file text: a comment or a docstring holding a kernel is not a kernel, and the line is the string's own (53-T5)
         hits = sorted(
             (unit.line + unit.text.count("\n", 0, at), name, rule)
-            for unit in _units(parsed.tree, ImportAliases.from_tree(parsed.tree))
+            for unit in kernel_units(parsed.tree, ImportAliases.from_tree(parsed.tree))
             for name, rule, at in _scan_kernels(unit.text)
         )
         seen: "dict[str, int]" = {}

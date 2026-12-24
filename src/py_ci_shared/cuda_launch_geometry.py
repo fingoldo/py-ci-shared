@@ -30,14 +30,12 @@ Usage in a consumer's meta test::
 from __future__ import annotations
 
 import ast
-from collections.abc import Iterable
 from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, nodes_of, scan_python
 from ._core.markers import has_marker, own_lines
-from ._core.shared_helpers import assigned_names
-from ._core.vocabulary import CUPY_NAMES
+from ._cuda_units import launch_bindings, int_literal, launch_block
 
 __all__ = ["MARKER", "RULE", "assert_cuda_launch_geometry", "find_cuda_launch_geometry"]
 
@@ -45,78 +43,9 @@ RULE = "cuda-literal-block-size"
 MARKER = "launch-ok:"
 
 
-def _int_literal(node: ast.AST) -> Optional[int]:
-    """The integer a node is made of alone: a literal, ``int(<literal expression>)`` or ``+ - * //`` over such literals (``(2 * 128,)`` is a literal block size spelled with arithmetic); ``None`` otherwise."""
-    if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
-        return node.value
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "int" and len(node.args) == 1 and not node.keywords:
-        return _int_literal(node.args[0])
-    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv)):
-        left, right = _int_literal(node.left), _int_literal(node.right)
-        if left is None or right is None:
-            return None
-        if isinstance(node.op, ast.Add):
-            return left + right
-        if isinstance(node.op, ast.Sub):
-            return left - right
-        if isinstance(node.op, ast.Mult):
-            return left * right
-        return left // right if right else None
-    return None
-
-
-def _bindings(nodes: "Iterable[ast.AST]") -> "dict[str, Optional[int]]":
-    """``{name: integer literal}`` for every name that the assignments among *nodes* bind exactly once, to an integer literal; a name bound twice, or
-    to anything else, maps to ``None``."""
-    seen: "dict[str, list[Optional[int]]]" = {}
-    for node in nodes:
-        for name, value in assigned_names(node):
-            seen.setdefault(name, []).append(_int_literal(value))
-    return {name: (values[0] if len(values) == 1 else None) for name, values in seen.items()}
-
-
-def _is_launch(call: ast.Call) -> bool:
-    """``kernel((grid...), (block...), (args...))``: the grid and the block hold sizes, so a string or float constant among them (``itertools.product(("a", "b"), (3, 5), ...)``) is not a launch."""
-    return (
-        len(call.args) >= 3
-        and isinstance(call.args[0], ast.Tuple)
-        and isinstance(call.args[1], ast.Tuple)
-        and bool(call.args[1].elts)
-        and isinstance(call.args[2], (ast.Tuple, ast.List))
-        and not any(isinstance(e, ast.Constant) and not isinstance(e.value, int) for e in (*call.args[0].elts, *call.args[1].elts))
-    )
-
-
-_ARRAY_MODULES = CUPY_NAMES | {"np", "numpy", "jnp", "torch", "pd", "pandas", "itertools"}
 _MIN_LOOSE_BLOCK = (
     32  # a loose launch (below) is reported only for a block of at least a warp: a tuple of 2 or 3 in the second slot of a call is usually a shape
 )
-
-
-def _launch_block(call: ast.Call) -> "Optional[tuple[list[ast.AST], bool]]":
-    """``(block elements, strict)`` when *call* is a launch, else ``None``.
-
-    Strict is the shape ``f((grid...), (block...), (args...))``. A loose launch is what the strict test missed, found in the repository this gate was written for: ``kern(grid, (256,), (x,))`` with the grid in a
-    variable, ``kern((n,), (256,), args)`` with the arguments built first, and a numba launch ``kern[blocks, 256](x)``. A loose launch is reported only for a block of at least 32 threads, and a call on a numpy or
-    cupy module (``np.zeros(n, (256,), dtype)``) is never one."""
-    func = call.func
-    if isinstance(func, ast.Subscript) and isinstance(func.slice, ast.Tuple) and len(func.slice.elts) >= 2:
-        block = func.slice.elts[1]
-        return (list(block.elts) if isinstance(block, ast.Tuple) else [block]), False
-    if _is_launch(call):
-        return list(call.args[1].elts), True  # type: ignore[attr-defined]
-    if (
-        len(call.args) >= 3
-        and isinstance(call.args[1], ast.Tuple)
-        and 1 <= len(call.args[1].elts) <= 3
-        and not (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id in _ARRAY_MODULES)
-        and not any(
-            isinstance(e, ast.Constant) and not isinstance(e.value, int)
-            for e in (*(call.args[0].elts if isinstance(call.args[0], ast.Tuple) else ()), *call.args[1].elts)
-        )
-    ):
-        return list(call.args[1].elts), False
-    return None
 
 
 def _fixed_sizes(
@@ -129,15 +58,15 @@ def _fixed_sizes(
     another module of the same corpus whose OWN module-level binding is one (one hop; a re-exported alias of an alias is not followed).
     """
     sizes = []
-    shape = _launch_block(call)
+    shape = launch_block(call)
     assert shape is not None
     elements, strict = shape
     for element in elements:
-        value = _int_literal(element)
+        value = int_literal(element)
         if value is None and isinstance(element, ast.Name):
             bound = names.value_of(element)
             module, _, attr = (names.qualified_name(element) or "").rpartition(".")
-            value = _int_literal(bound) if bound is not None else corpus_scopes.get(module, {}).get(attr)
+            value = int_literal(bound) if bound is not None else corpus_scopes.get(module, {}).get(attr)
         if value is not None and value != 1 and (strict or value >= _MIN_LOOSE_BLOCK):
             sizes.append(value)
     return sizes
@@ -152,7 +81,7 @@ def _findings_in(
     names = ImportAliases.from_tree(tree, scoped=True)
     out: "list[Finding]" = []
     for call in nodes_of(tree, ast.Call):
-        if _launch_block(call) is None:
+        if launch_block(call) is None:
             continue
         sizes = _fixed_sizes(call, names, corpus_scopes)
         if sizes and not has_marker(py_lines, MARKER, *own_lines(call)):
@@ -187,7 +116,7 @@ def find_cuda_launch_geometry(
     for parsed in scan:
         dotted = "." + parsed.rel[:-3].replace("/", ".").rsplit(".", 1)[-1] if parsed.rel.endswith(".py") else None
         if dotted:
-            corpus_scopes[dotted] = _bindings(parsed.tree.body)
+            corpus_scopes[dotted] = launch_bindings(parsed.tree.body)
     out: "list[Finding]" = []
     for parsed in scan:
         out.extend(_findings_in(parsed.tree, parsed.rel, parsed.lines, corpus_scopes))
