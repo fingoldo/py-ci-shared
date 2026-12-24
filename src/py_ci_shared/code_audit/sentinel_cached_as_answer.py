@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Iterator
 from pathlib import Path
 
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt, walk_nodes
 
 __all__ = ["scan_sentinel_cached_as_answer"]
 
@@ -132,6 +133,98 @@ def _failure_path_scopes(tree: ast.AST) -> list[tuple[list[ast.stmt], int, str]]
     return scopes
 
 
+def _is_default(node: ast.expr) -> bool:
+    """A failure value: a sentinel, another constant, or a module constant such as ``_DEFAULT_ENCODING``."""
+    return _is_failure_sentinel(node) is not None or isinstance(node, ast.Constant) or (isinstance(node, ast.Name) and node.id.isupper())
+
+
+def _is_broad(handler: ast.ExceptHandler) -> bool:
+    return handler.type is None or (isinstance(handler.type, ast.Name) and handler.type.id in {"Exception", "BaseException"})
+
+
+def _tests_the_name(node: ast.AST, name: str) -> bool:
+    return isinstance(node, ast.If) and any(isinstance(n, ast.Name) and n.id == name for n in walk_nodes(node.test))
+
+
+def _kept_defaults(function: ast.AST, module_dicts: frozenset[str]) -> "Iterator[tuple[ast.stmt, str, int]]":
+    """``(statement, name, line of the handler)`` where a name that a broad handler binds to a default is stored for later calls.
+
+    Stored means: assigned to a ``global`` name, to an entry of a module-level dict, or to an attribute, later in the same function.
+    A store under an ``if`` that tests the name, or after one that leaves the function, is left out: the code tells the default from an answer."""
+    nodes = list(walk_nodes(function))
+    global_names = {name for node in nodes if isinstance(node, ast.Global) for name in node.names}
+    bound: list[tuple[str, int, int]] = [
+        (target.id, handler.lineno, int(handler.end_lineno or handler.lineno))
+        for handler in nodes
+        if isinstance(handler, ast.ExceptHandler) and _is_broad(handler)
+        for statement in handler.body
+        if isinstance(statement, ast.Assign) and _is_default(statement.value)
+        for target in statement.targets
+        if isinstance(target, ast.Name)
+    ]
+    for name, handler_line, end in bound:
+        guarded = {id(n) for node in nodes if _tests_the_name(node, name) for n in walk_nodes(node)}
+        left_early = [
+            int(node.end_lineno or node.lineno)
+            for node in nodes
+            if isinstance(node, ast.If) and _tests_the_name(node, name) and node.lineno > end and isinstance(node.body[-1], (ast.Return, ast.Raise))
+        ]
+        for node in nodes:
+            if isinstance(node, ast.stmt) and any(node.lineno > line for line in left_early):
+                continue
+            if not (isinstance(node, ast.Assign) and node.lineno > end and id(node) not in guarded):
+                continue
+            if not (isinstance(node.value, ast.Name) and node.value.id == name):
+                continue
+            for target in node.targets:
+                if (
+                    (isinstance(target, ast.Name) and target.id in global_names)
+                    or isinstance(target, ast.Attribute)
+                    or (isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name) and target.value.id in module_dicts)
+                ):
+                    yield node, name, handler_line
+
+
+def _module_dict_names(tree: ast.Module) -> frozenset[str]:
+    names: set[str] = set()
+    for node in tree.body:
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, ast.AnnAssign) else []
+        value = getattr(node, "value", None)
+        made_dict = isinstance(value, ast.Dict) or (
+            isinstance(value, ast.Call) and getattr(value.func, "id", getattr(value.func, "attr", "")) in {"dict", "OrderedDict"}
+        )
+        if made_dict:
+            names.update(target.id for target in targets if isinstance(target, ast.Name))
+    return frozenset(names)
+
+
+def _kept_default_findings(tree: ast.Module, src_lines: list[str], rel: str, seen: set[int]) -> "list[Finding]":
+    """The findings for defaults of a broad handler that the function stores afterwards."""
+    findings: list[Finding] = []
+    module_dicts = _module_dict_names(tree)
+    for function in walk_tree(tree):
+        if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for stmt, name, origin_line in _kept_defaults(function, module_dicts):
+            if id(stmt) in seen or is_line_exempt(src_lines, stmt.lineno, "sentinel_cached_as_answer"):
+                continue
+            seen.add(id(stmt))
+            findings.append(
+                Finding(
+                    check="sentinel_cached_as_answer",
+                    severity="P1",
+                    file=rel,
+                    line=stmt.lineno,
+                    snippet=_line_text(src_lines, stmt.lineno),
+                    detail=(
+                        f"`{name}` is bound to a default by the broad handler at line {origin_line} and stored here, so one "
+                        "failure is kept as the answer for every later call. Store inside the try, or only when the lookup worked."
+                    ),
+                )
+            )
+    return findings
+
+
 def scan_sentinel_cached_as_answer(
     root: Path,
     exclude_dirs: frozenset[str] = _DEFAULT_EXCLUDE_DIRS,
@@ -183,4 +276,5 @@ def scan_sentinel_cached_as_answer(
                             ),
                         )
                     )
+        findings.extend(_kept_default_findings(tree, src_lines, rel, seen))
     return findings

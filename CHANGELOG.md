@@ -12,6 +12,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 - **Behaviour change.** `resource_handle_safety` also reports `urlopen(...)` and calls whose name ends in `_urlopen` outside a `with`: the response holds a socket until it is collected. What to do: use the response in a `with` block, or return it to a caller that does.
 
+- **Behaviour change.** `sentinel_cached_as_answer` also follows a name that a broad handler binds to a default (a constant, an empty container, an UPPER_CASE name) into a later store: a global, an entry of a module-level dict or an attribute. What to do: store only what the lookup returned, or add the line marker the finding names.
+
 ## 1.23.27
 
 - New gate `cuda_hw_tuned_literals` (additive, `find_cuda_hw_tuned_literals` / `assert_cuda_hw_tuned_literals`): in modules that mention CUDA, four rules report numbers tuned on one card. `cuda-shared-bytes-literal`: a `*SMEM*`/`*SHARED*` name bound to 4 KB to 256 KB, or any expression folding to 49152 (a factor of a larger literal product, `48 * 1024 * 1024`, is not). `cuda-non-optin-shared-read`: a read of `MaxSharedMemoryPerBlock`/`sharedMemPerBlock` (48 KB on every card; dynamic shared memory up to `MaxSharedMemoryPerBlockOptin` needs the opt-in). `cuda-assumed-hardware`: a non-zero literal default for a device attribute, or an SM count / L2 size variable bound to a literal. `cuda-hw-ratio-literal`: a literal, or a `*PER_SM*`/`*WAVES*`/`*_SHARE` constant, multiplying or dividing an SM count or L2 size (also negated, as in the ceiling idiom `-(-BLOCKS_PER_SM * sms // n)`). Marker `# hw-ok: <reason>` (an empty reason does not suppress). Nothing to do for existing consumers.
