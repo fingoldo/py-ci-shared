@@ -156,3 +156,50 @@ def test_a_bom_file_outside_the_root_is_scanned(tmp_path):
     src.write_bytes(b"\xef\xbb\xbf" + body.encode())
     found = find_survivorship_scoring([src], root)
     assert [(s.function, s.lineno) for s in found] == [("score", 4)] and found[0].path.endswith("/x.py")
+
+
+def _masks(tmp_path, *body):
+    source = "import numpy as np\n\n\ndef score(y, pred, Y, P, scores, k):\n" + "".join(f"    {line}\n" for line in body)
+    return [f.mask for f in find_survivorship_scoring([_write(tmp_path, source)], tmp_path)]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        ["best = int(np.nanargmin(np.where(np.isfinite(scores), scores, np.nan)))", "return rmse(Y[:, best], P[:, best])"],
+        ["best = np.isfinite(scores).argmax()", "return rmse(Y[best], P[best])"],
+        ["n = int(np.isfinite(pred).sum())", "return rmse(y[:n], pred[:n])"],
+        ["n = np.count_nonzero(np.isfinite(pred))", "return rmse(y[n:], pred[n:])"],
+        ["good = np.isfinite(scores)", "return rmse(Y[:, good], P[:, good])"],
+        ["whole = np.isfinite(pred).all()", "return rmse(y[whole], pred[whole])"],
+        ["clean = np.where(np.isfinite(pred), pred, 0.0)", "return rmse(y[clean > k], pred[k])"],
+    ],
+    ids=["chosen-column", "chosen-row", "count", "count-nonzero", "mask-of-columns", "one-flag", "one-side"],
+)
+def test_an_index_that_is_no_mask_over_the_rows_is_left_alone(tmp_path, body):
+    assert _masks(tmp_path, *body) == []
+
+
+@pytest.mark.parametrize(
+    "mask",
+    [
+        "np.isfinite(pred)",
+        "~(~np.isfinite(pred))",
+        "np.logical_and(np.isfinite(pred), y > 0)",
+        "(y > 0) & np.isfinite(pred)",
+        "np.isfinite(P).all(axis=1)",
+        "np.all(np.isfinite(P), axis=1)",
+        "np.where(np.isfinite(pred))[0]",
+        "np.flatnonzero(np.isfinite(pred))",
+        "np.isfinite(pred).astype(bool)",
+        "np.isfinite(pred).ravel()",
+    ],
+)
+def test_every_way_to_choose_the_finite_rows_is_a_mask(tmp_path, mask):
+    assert _masks(tmp_path, f"keep = {mask}", "return rmse(y[keep], pred[keep])") == ["keep"]
+    assert len(_masks(tmp_path, f"keep = {mask}", "return rmse(Y[keep, 0], P[keep, 0])")) == 1
+
+
+def test_a_mask_that_is_narrowed_in_place_or_unpacked_is_a_mask(tmp_path):
+    assert _masks(tmp_path, "keep = y > 0", "keep &= np.isfinite(pred)", "return rmse(y[keep], pred[keep])") == ["keep"]
+    assert _masks(tmp_path, "(keep,) = np.nonzero(np.isfinite(pred))", "return rmse(y[keep], pred[keep])") == ["keep"]

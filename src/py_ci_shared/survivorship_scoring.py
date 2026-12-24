@@ -5,7 +5,8 @@ all. The rows it dropped are the ones it failed on, and the deployed predictor h
 falls back. A gate written this way under-rejects exactly the collapse it exists to catch: one shipped instance scored a
 spec on the 60% of its holdout it could invert and let it through, while the same spec carried the fill error on the rest.
 
-The check flags a metric call whose arguments are both indexed by a mask derived from ``isfinite(<prediction>)``, unless
+The check flags a metric call whose arguments are both indexed, on their first axis, by a mask derived from
+``isfinite(<prediction>)`` (a chosen column ``Y[:, best]`` and a count ``y[:n]`` are no masks), unless
 the enclosing function does something about the dropped rows: fills them before scoring (a name containing ``fill``),
 or reports the dropped fraction as part of its verdict (a name containing ``dropped_frac``, ``finite_frac`` or
 ``coverage_frac``). Counting the finite rows to reject below a floor is not a remedy: the survivors are still scored alone.
@@ -26,6 +27,7 @@ from pathlib import Path
 
 from ._core import ImportAliases, ParsedFile, scan_python
 from ._core.node_index import walk as _fast_walk
+from ._core.shared_helpers import ASSIGNMENTS, assigned, target_parts
 from ._core.unparse import unparse_stable
 
 __all__ = ["SurvivorshipScore", "DEFAULT_METRIC_NAMES", "find_survivorship_scoring", "assert_no_survivorship_scoring"]
@@ -68,32 +70,67 @@ class SurvivorshipScore:
         return f"{self.path}:{self.lineno} {self.metric}(... [{self.mask}]) in {self.function}()"
 
 
-def _is_finite_mask(node: ast.AST, masks: set[str], aliases: ImportAliases) -> bool:
-    """Whether *node* is computed from ``isfinite(...)`` or from one of *masks*."""
-    parts = list(_fast_walk(node))
-    return any((isinstance(n, ast.Call) and aliases.is_called(n, "isfinite")) or (isinstance(n, ast.Name) and n.id in masks) for n in parts)
+#: What makes a mask, or the row numbers it selects, of its first argument, and the methods that leave a mask one.
+_OF_A_MASK = frozenset({"logical_and", "logical_or", "logical_xor", "logical_not", "flatnonzero", "nonzero", "where", "asarray", "array", "ravel", "squeeze"})
+_KEEPS_A_MASK = frozenset({"astype", "copy", "to_numpy", "ravel", "flatten", "squeeze", "reshape", "nonzero"})
+_OVER_AN_AXIS = frozenset({"all", "any"})
+
+
+def _operands(node: ast.AST, aliases: ImportAliases) -> "list[ast.expr]":
+    """The parts that make *node* a mask when one of them is: ``a & b``, ``~a``, ``np.logical_and(a, b)``, ``np.isfinite(X).all(axis=1)``. A count (``a.sum()``),
+    a position (``np.argmin(...)``) and a choice of values (``np.where(a, x, y)``) have none."""
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.BitAnd, ast.BitOr, ast.BitXor)):
+        return [node.left, node.right]
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.Invert, ast.Not)):
+        return [node.operand]
+    if isinstance(node, ast.Compare):
+        return [node.left, *node.comparators]
+    if isinstance(node, ast.Subscript):  # `np.where(a)[0]`, `mask[:n]`; `rows[mask]` is no mask by its index
+        return [node.value]
+    if not isinstance(node, ast.Call):
+        return []
+    has_axis = any(keyword.arg == "axis" for keyword in node.keywords)
+    if isinstance(node.func, ast.Attribute) and (node.func.attr in _KEEPS_A_MASK or (node.func.attr in _OVER_AN_AXIS and (has_axis or len(node.args) == 1))):
+        if not aliases.is_called(node, _OF_A_MASK) or not node.args:
+            return [node.func.value, *node.args[:1]]
+    if aliases.is_called(node, "where") and len(node.args) != 1:
+        return []
+    return node.args if aliases.is_called(node, _OF_A_MASK) else []
+
+
+def _is_finite_mask(node: ast.expr, masks: set[str], aliases: ImportAliases) -> bool:
+    """Whether *node* is itself a mask over the rows, made from ``isfinite(...)`` or from one of *masks*."""
+    todo: "list[ast.expr]" = [node]
+    while todo:
+        part = todo.pop()
+        if (isinstance(part, ast.Call) and aliases.is_called(part, "isfinite")) or (isinstance(part, ast.Name) and part.id in masks):
+            return True
+        todo.extend(_operands(part, aliases))
+    return False
 
 
 def _finite_masks(func: ast.AST, aliases: ImportAliases) -> set[str]:
     """Names bound to a mask derived from ``isfinite(...)`` inside ``func``, following ``&`` and ``~``."""
+    pairs = [pair for node in _fast_walk(func) if isinstance(node, ASSIGNMENTS) for pair in assigned(node)]
+    stored = [(name.id, value) for target, value in pairs for name in target_parts(target) if isinstance(name, ast.Name)]  # `(rows,) = np.nonzero(keep)`
+    grown = [node for node in _fast_walk(func) if isinstance(node, ast.AugAssign) and isinstance(node.op, (ast.BitAnd, ast.BitOr))]
+    stored += [(node.target.id, node.value) for node in grown if isinstance(node.target, ast.Name)]  # `keep &= np.isfinite(pred)`
     masks: set[str] = set()
-    for _ in range(3):
-        before = len(masks)
-        for node in _fast_walk(func):
-            if not (isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and node.value is not None):
-                continue
-            if not _is_finite_mask(node.value, masks, aliases):
-                continue
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            masks.update(n.id for t in targets for n in _fast_walk(t) if isinstance(n, ast.Name))
-        if len(masks) == before:
-            break
-    return masks
+    while True:
+        more = {name for name, value in stored if name not in masks and _is_finite_mask(value, masks, aliases)}
+        if not more:
+            return masks
+        masks |= more
 
 
 def _masked_arg(node: ast.expr, masks: set[str], aliases: ImportAliases) -> str | None:
-    """The mask when ``node`` is ``<something>[<mask>]``, the mask a name or written in place (``y[np.isfinite(pred)]``), else None."""
-    return unparse_stable(node.slice) if isinstance(node, ast.Subscript) and _is_finite_mask(node.slice, masks, aliases) else None
+    """The index when ``node`` is ``<something>[<mask>]``, the mask a name or written in place (``y[np.isfinite(pred)]``), else None.
+
+    Of several indexes the first one chooses the rows: ``Y[:, best]`` scores all of them."""
+    if not isinstance(node, ast.Subscript):
+        return None
+    rows = node.slice.elts[0] if isinstance(node.slice, ast.Tuple) and node.slice.elts else node.slice
+    return unparse_stable(node.slice) if _is_finite_mask(rows, masks, aliases) else None
 
 
 def _has_remedy(func: ast.AST) -> bool:
