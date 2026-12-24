@@ -356,6 +356,20 @@ def _sub_hunk(stag, s_old, s_new, orig_span, fmt_span, orig_string_state, fmt_st
     return list(s_new)
 
 
+class _WronglyAlignedError(Exception):
+    """The two texts were laid beside each other wrongly, so no hunk of them says what Black changed."""
+
+
+def _opcodes(old: Sequence[str], new: Sequence[str]) -> "list[tuple[str, int, int, int, int]]":
+    """The steps from *old* to *new*. Black takes no statement away and adds none. A step that does says that a blank line which Black inserts was matched with
+    one further down. The statement between them looks deleted then, which is always taken, and the hunk with its new form is no exploded call any more."""
+    steps = difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes()
+    lone = (old[i1:i2] or new[j1:j2] for tag, i1, i2, j1, j2 in steps if tag in ("delete", "insert"))
+    if any(norm("".join(block)) for block in lone):  # a comma or a bracket on its own line may come and go
+        raise _WronglyAlignedError
+    return steps
+
+
 def _replace_hunk(old_block, new_block, i1, j1, orig_string_state, fmt_string_state):
     """Lines to emit for a ``replace`` hunk starting at old line *i1* / new line *j1*.
 
@@ -365,9 +379,8 @@ def _replace_hunk(old_block, new_block, i1, j1, orig_string_state, fmt_string_st
     hunk because they're on consecutive lines). Always re-diff at a
     finer grain so only the excluded sub-part gets rejected.
     """
-    sub_sm = difflib.SequenceMatcher(None, old_block, new_block, autojunk=False)
     sub_out = []
-    for stag, si1, si2, sj1, sj2 in sub_sm.get_opcodes():
+    for stag, si1, si2, sj1, sj2 in _opcodes(old_block, new_block):
         s_old = old_block[si1:si2]
         s_new = new_block[sj1:sj2]
         sub_out.extend(_sub_hunk(stag, s_old, s_new, (i1 + si1, i1 + si2), (j1 + sj1, j1 + sj2), orig_string_state, fmt_string_state))
@@ -378,9 +391,8 @@ def _filter(orig_lines: Sequence[str], fmt_lines: Sequence[str]) -> "list[str]":
     """*orig_lines* with the hunks of *fmt_lines* that are of no excluded class. Each hunk is judged alone, so the outcome need not be Python."""
     orig_string_state = _triple_quote_state_before_each_line(orig_lines)
     fmt_string_state = _triple_quote_state_before_each_line(fmt_lines)
-    sm = difflib.SequenceMatcher(None, orig_lines, fmt_lines, autojunk=False)
     out: "list[str]" = []
-    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+    for tag, i1, i2, j1, j2 in _opcodes(orig_lines, fmt_lines):
         old_block = orig_lines[i1:i2]
         new_block = fmt_lines[j1:j2]
         if tag == "equal":
@@ -393,6 +405,14 @@ def _filter(orig_lines: Sequence[str], fmt_lines: Sequence[str]) -> "list[str]":
             out.extend(_replace_hunk(old_block, new_block, i1, j1, orig_string_state, fmt_string_state))
         # "delete" emits nothing: a blank-line removal is accepted, and so is a non-blank deletion with nothing replacing it
     return out
+
+
+def _filtered_piece(old: Sequence[str], new: Sequence[str]) -> "list[str]":
+    """:func:`_filter` for a part of a file. A part that cannot be judged stays as it is."""
+    try:
+        return _filter(old, new)
+    except _WronglyAlignedError:  # best-effort: the caller has a second version of this part, and checks the whole text
+        return list(old)
 
 
 class _Code(NamedTuple):
@@ -528,7 +548,7 @@ def _line_piece(old_rows: Sequence[str], new_rows: Sequence[str], column: Option
     sure = list(old_rows)
     if column is not None:
         sure = _moved(old_rows, column) if single else list(new_rows)
-    return _Piece(_filter(sure, new_rows), sure)
+    return _Piece(_filtered_piece(sure, new_rows), sure)
 
 
 def _pieces(old: _Layout, new: _Layout) -> "Iterator[_Piece]":
@@ -540,11 +560,11 @@ def _pieces(old: _Layout, new: _Layout) -> "Iterator[_Piece]":
         new_first, new_end, new_column = new.span(theirs)
         moved = column != new_column
         between, new_between = old.rows[row:first], new.rows[new_row:new_first]
-        yield _Piece(_filter(between, new_between), list(new_between if moved or after_moved else between))
+        yield _Piece(_filtered_piece(between, new_between), list(new_between if moved or after_moved else between))
         yield _line_piece(old.rows[first:end], new.rows[new_first:new_end], new_column if moved else None, len(mine) == 1)
         row, new_row, after_moved = end, new_end, moved
     rest, new_rest = old.rows[row:], new.rows[new_row:]
-    yield _Piece(_filter(rest, new_rest), list(new_rest if after_moved else rest))
+    yield _Piece(_filtered_piece(rest, new_rest), list(new_rest if after_moved else rest))
 
 
 def _by_statement(code: _Code, orig_lines: Sequence[str], fmt_lines: Sequence[str]) -> str:
@@ -580,7 +600,10 @@ def filtered_apply(orig: str, formatted: str) -> str:
     if orig.startswith(_BOM):
         return _BOM + filtered_apply(orig[1:], formatted[1:] if formatted.startswith(_BOM) else formatted)
     orig_lines, fmt_lines = source_lines(orig), source_lines(formatted)
-    result = "".join(_filter(orig_lines, fmt_lines))
+    try:
+        result = "".join(_filter(orig_lines, fmt_lines))
+    except _WronglyAlignedError:  # best-effort: the walk by statements below does not need the hunks
+        result = ""
     if result in (orig, formatted):
         return result
     try:
@@ -592,6 +615,22 @@ def filtered_apply(orig: str, formatted: str) -> str:
 
 
 _PREFILTER_BATCH = 200
+#: Windows takes 32,767 characters in one command line.
+_PREFILTER_CHARACTERS = 24_000
+
+
+def _batches(files: list[str]) -> Iterator[list[str]]:
+    """*files* in groups that fit into one command line each."""
+    batch: list[str] = []
+    length = 0
+    for name in files:
+        if batch and (len(batch) == _PREFILTER_BATCH or length + len(name) + 3 > _PREFILTER_CHARACTERS):
+            yield batch
+            batch, length = [], 0
+        batch.append(name)
+        length += len(name) + 3  # a space, and the quotes around a name with one
+    if batch:
+        yield batch
 
 
 def files_black_would_change(files: list[str], config_path: str) -> list[str]:
@@ -604,10 +643,14 @@ def files_black_would_change(files: list[str], config_path: str) -> list[str]:
     than the per-file path.
     """
     flagged = []
-    for i in range(0, len(files), _PREFILTER_BATCH):
-        batch = files[i : i + _PREFILTER_BATCH]
+    for batch in _batches(files):
         # "--" ends the options: a tracked file named "-c" or "--fast" would otherwise be read as an option and change the verdict.
-        proc = subprocess.run([*_BLACK_CMD, "--check", "--config", config_path, "--", *batch], capture_output=True, timeout=_BLACK_TIMEOUT_S)
+        try:
+            proc = subprocess.run([*_BLACK_CMD, "--check", "--config", config_path, "--", *batch], capture_output=True, timeout=_BLACK_TIMEOUT_S)
+        except OSError as exc:
+            sys.stderr.write(f"black could not be started for {len(batch)} files at once, so each is checked alone: {exc}\n")
+            flagged.extend(batch)
+            continue
         if proc.returncode == 0:
             continue
         err = proc.stderr.decode("utf-8", "replace").replace("\r\n", "\n")

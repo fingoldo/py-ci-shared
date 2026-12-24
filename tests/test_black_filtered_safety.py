@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import subprocess
 import warnings
 
 import pytest
@@ -224,3 +225,39 @@ def test_a_name_that_matches_no_file_has_the_whole_batch_checked(tmp_path, monke
     said = b"would reformat a.py\n"
     monkeypatch.setattr(bfa.subprocess, "run", lambda cmd, **_: subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=said))
     assert bfa.files_black_would_change(["a.py", "b.py", "c.py"], "pyproject.toml") == ["a.py"]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def f(a, b):\n    import os\n    if a: return 1\n\n    if b: return 2\n",
+        "def f(a, b):\n    import os\n    a = 1; b = 2\n\n    foo(a, b,)\n",
+        "import os\ndef f(): return 1\n\ndef g(): return 2\n",
+    ],
+    ids=["one-line ifs", "a semicolon and a trailing comma", "one-line functions"],
+)
+def test_a_blank_line_that_black_inserts_opens_no_way_for_an_excluded_change(tmp_path, source):
+    """Each of the two statements alone was refused. Together Black's blank line matched the one between them, and both were split."""
+    pytest.importorskip("black")
+    config = tmp_path / "pyproject.toml"
+    config.write_text("[tool.black]\nline-length = 160\n", encoding="utf-8")
+    path = tmp_path / "a.py"
+    path.write_text(source, encoding="utf-8")
+    bfa.main(["--config", str(config), "--write", str(path)])
+    assert path.read_text(encoding="utf-8") == source
+
+
+def test_a_batch_fits_into_one_command_line_and_one_that_cannot_start_is_checked_file_by_file(monkeypatch, capsys):
+    names = [f"{'long_folder_name/' * 14}{number:03}.py" for number in range(300)]
+    lengths = []
+
+    def run(cmd, **_):
+        lengths.append(sum(len(word) + 3 for word in cmd))
+        if len(lengths) == 1:
+            raise FileNotFoundError(2, "The filename or extension is too long")
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(bfa.subprocess, "run", run)
+    flagged = bfa.files_black_would_change(names, "pyproject.toml")
+    assert len(lengths) > 2 and max(lengths) < 32_000
+    assert flagged == names[: len(flagged)] and 0 < len(flagged) < 200 and "each is checked alone" in capsys.readouterr().err
