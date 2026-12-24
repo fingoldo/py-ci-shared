@@ -30,7 +30,7 @@ DEFAULT_GUARD_ATTR_NAMES: frozenset[str] = frozenset({"lock", "_lock", "mutex", 
 # was; pass a project-specific ``guardable_op_suffixes`` to broaden/narrow.
 DEFAULT_GUARDABLE_OP_SUFFIXES: frozenset[str] = frozenset({
     "execute", "executemany", "cursor", "fetch", "fetchrow", "fetchval", "fetchmany", "fetchall",
-    "query", "transaction", "commit", "rollback", "write", "delete", "insert", "update",
+    "query", "commit", "rollback", "write", "delete", "insert", "update",
 })
 
 
@@ -185,6 +185,8 @@ def scan_asymmetric_resource_guard(
             methods = [n for n in cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
             shape_uses: dict[str, list[tuple[str, bool, ast.Call]]] = {}
             for method in methods:
+                if method.name in ("__init__", "__post_init__"):
+                    continue  # no other thread holds the object yet
                 visitor = _GuardedCallVisitor(guard_call_names, guard_attr_names, guardable_op_suffixes)
                 visitor.visit(method)
                 for shape, guarded, call_node in visitor.hits:
@@ -192,7 +194,7 @@ def scan_asymmetric_resource_guard(
 
             for shape, uses in shape_uses.items():
                 guarded_methods = sorted({m for m, g, _ in uses if g})
-                unguarded = [(m, node) for m, g, node in uses if not g]
+                unguarded = [(m, node) for m, g, node in uses if not g and m not in guarded_methods]
                 if not (guarded_methods and unguarded):
                     continue
                 unguarded_methods = sorted({m for m, _ in unguarded})

@@ -15,6 +15,7 @@ from ._base import (
     _line_text,
     _read_src_lines,
     _safe_parse,
+    child_nodes,
     is_cached,
     module_level_names,
     walk_nodes,
@@ -134,7 +135,7 @@ def _held_calls(value: ast.AST) -> "set[ast.AST]":
             continue
         if isinstance(node, ast.Call):
             held.add(node)
-        todo.extend(ast.iter_child_nodes(node))
+        todo.extend(child_nodes(node))
     return held
 
 

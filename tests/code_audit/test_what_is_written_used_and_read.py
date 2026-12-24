@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -56,13 +57,22 @@ def test_a_constant_that_a_test_patches_can_be_reached(tmp_path: Path, patch: st
     assert scan_guard_decidable_from_constants(tmp_path) == []
 
 
+@pytest.fixture
+def usual_recursion_limit():
+    """How deep the parser goes follows the recursion limit, which a plugin of the running pytest may have raised."""
+    before = sys.getrecursionlimit()
+    sys.setrecursionlimit(1000)
+    yield
+    sys.setrecursionlimit(before)
+
+
 def test_the_command_line_does_not_pass_over_an_empty_folder(tmp_path: Path, capsys):
     with pytest.raises(SystemExit) as raised:
         cli.main([str(tmp_path)])
     assert raised.value.code == 2 and "no python file" in capsys.readouterr().err
 
 
-def test_one_very_long_expression_does_not_end_the_run(tmp_path: Path, capsys):
+def test_one_very_long_expression_does_not_end_the_run(tmp_path: Path, capsys, usual_recursion_limit):
     (tmp_path / "table.py").write_text("SQL = (" + "'row, ' + " * 3100 + "'x')\n", encoding="utf-8")
     cli.main([str(tmp_path), "--check", "bare_except"])
     assert "table.py" in capsys.readouterr().out

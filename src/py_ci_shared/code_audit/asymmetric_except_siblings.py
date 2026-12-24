@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 from .._core.ast_try import TRY_NODES
 from pathlib import Path
+from .._core.shared_helpers import final_name
 
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
@@ -67,14 +68,27 @@ def _guards_compatibly(inner: ast.Try, outer_exceptions: frozenset[str]) -> bool
     return False
 
 
+def _suppresses(node: "ast.With | ast.AsyncWith", exceptions: frozenset[str]) -> bool:
+    """Whether *node* is ``with contextlib.suppress(...)`` of everything or of one of *exceptions*: the same guard as a ``try`` that passes."""
+    for item in node.items:
+        call = item.context_expr
+        if isinstance(call, ast.Call) and final_name(call.func) == "suppress":
+            caught = {final_name(arg) for arg in call.args}
+            if caught & (_CATCH_ALL | exceptions):
+                return True
+    return False
+
+
 def _recovery_calls(handler: ast.ExceptHandler, exceptions: frozenset[str]) -> dict[str, tuple[bool, int]]:
     """{recovery function name: (is it wrapped in a compatible try, line of the call)}."""
     wrapped_ids: set[int] = set()
     for node in walk_nodes(handler):
-        if isinstance(node, TRY_NODES) and _guards_compatibly(node, exceptions):
-            for stmt in node.body:
-                for sub in walk_nodes(stmt):
-                    wrapped_ids.add(id(sub))
+        body: list[ast.stmt] = []
+        if isinstance(node, (ast.With, ast.AsyncWith)) and _suppresses(node, exceptions):
+            body = node.body
+        elif isinstance(node, TRY_NODES) and _guards_compatibly(node, exceptions):
+            body = node.body
+        wrapped_ids.update(id(sub) for stmt in body for sub in walk_nodes(stmt))
 
     calls: dict[str, tuple[bool, int]] = {}
     for node in walk_nodes(handler):

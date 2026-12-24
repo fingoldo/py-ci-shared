@@ -99,6 +99,8 @@ def _elif_chain_findings(node: ast.If, rel: str, src_lines: list[str]) -> list[F
     current = node
     while len(current.orelse) == 1 and isinstance(current.orelse[0], ast.If):
         current = current.orelse[0]
+        if _contains_bare_function_call(current.test):
+            continue  # it may answer otherwise the second time
         key = _operand_key(current.test)
         if key in chain_tests:
             findings.append(

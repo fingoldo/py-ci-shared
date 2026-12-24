@@ -36,7 +36,20 @@ def _documented_arg_names(docstring: str) -> set[str] | None:
     tail = docstring[m.end() :]
     end_m = _NEXT_SECTION_RE.search(tail)
     body = tail[: end_m.start()] if end_m else tail
-    return {name.lstrip("*") for name in _ARG_NAME_RE.findall(body)}
+    lines = [line for line in body.split("\n") if line.strip()]
+    if not lines:
+        return set()
+    margin = min(len(line) - len(line.lstrip()) for line in lines)
+    names: set[str] = set()
+    for line in lines:
+        head, colon, _ = line[margin:].partition(":")
+        if not colon or head[:1].isspace():
+            continue
+        head = re.sub(r"\(.*?\)", "", head).strip().removeprefix("- ")
+        spelled = [part.strip().strip("`").lstrip("\\*").strip("`") for part in re.split(r"[,/]", head)]
+        if all(part.isidentifier() for part in spelled):
+            names.update(spelled)
+    return names
 
 
 def scan_docstring_args_completeness(

@@ -8,9 +8,9 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from .._core.node_index import nodes_of
-from .._core.shared_helpers import constant_of, final_name
+from .._core.shared_helpers import constant_of, final_name, head_name
 from .._core.source import spelled_out
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, _subscript_index
+from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, _subscript_index, walk_nodes
 
 __all__ = ["scan_dead_cli_flags"]
 
@@ -56,6 +56,22 @@ def _is_add_argument_call(node: ast.AST) -> bool:
     return isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_argument"
 
 
+def _acting_classes(tree: ast.AST) -> set[str]:
+    """The classes of the file whose ``__call__`` does the work of a flag and writes nothing to the namespace."""
+    found: set[str] = set()
+    for cls in (node for node in walk_nodes(tree) if isinstance(node, ast.ClassDef)):
+        for method in cls.body:
+            if not isinstance(method, ast.FunctionDef) or method.name != "__call__" or len(method.args.args) < 3:
+                continue
+            namespace = method.args.args[2].arg
+            nodes = [node for statement in method.body for node in walk_nodes(statement)]
+            stores = any(isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Store) and head_name(n) == namespace for n in nodes)
+            sets = any(isinstance(n, ast.Call) and final_name(n.func) == "setattr" and n.args and head_name(n.args[0]) == namespace for n in nodes)
+            if not (stores or sets):
+                found.add(cls.name)
+    return found
+
+
 def _is_self_handling_action(call: ast.Call, tree: ast.AST) -> bool:
     """True if ``call`` declares ``action="version"`` or ``action="help"``.
 
@@ -66,7 +82,10 @@ def _is_self_handling_action(call: ast.Call, tree: ast.AST) -> bool:
     flag; the process has already exited). Flagging these as "dead" would
     be a permanent, universal false positive for the extremely common
     ``add_argument("--version", action="version", version=...)`` idiom."""
-    return _keyword_text(call, "action", tree) in ("version", "help")
+    if _keyword_text(call, "action", tree) in ("version", "help"):
+        return True
+    action = next((keyword.value for keyword in call.keywords if keyword.arg == "action"), None)
+    return isinstance(action, ast.Name) and action.id in _acting_classes(tree)
 
 
 _DOT_NAME = re.compile(r"\.([A-Za-z_]\w*)\b")

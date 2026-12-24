@@ -150,6 +150,7 @@ v1.23.27 was tagged but never published (its Release run failed on lint and type
 - `baseline_ratchet` reads the file that `_core.Baseline` writes, so a refresh by one no longer leaves the other unable to read it.
 - The CI install gates know that `import pywt` needs `pywavelets`, and no longer take `unknown && 'a' || 'b'` in a workflow expression for `'b'`.
 - **Behaviour change** (code audit): fewer false findings from `column_no_write_path`, `possibly_dead_import`, `comment_names_missing_symbol` and `guard_decidable_from_constants`; the command line exits with 2 when it finds no Python file, and a very long expression no longer ends the run. What to do: nothing, unless a job runs the command line over a folder without Python files; drop that step.
+- **Behaviour change** (code audit): ten more scanners no longer report safe forms (guards, `subTest`, dotted names, `Args:` spellings, repeated calls, self-acting flags, unrelated classes); the credential pattern one now sees every spelling of `re.compile`. What to do: fix a pattern it now reports, or add it to your baseline.
 
 ## 1.23.27
 
