@@ -13,7 +13,8 @@ Three rules, in files that import polars:
   and pandas columns skip NaN the same way, but are not polars and are left alone: a file importing polars also
   handles plenty of numpy);
 * ``polars-compare-none``: ``pl.col(...) == None`` / ``!= None`` / ``== pl.lit(None)`` / ``.eq(None)`` and
-  ``pl.col(...).is_in([None])``: always null (or never matching), never True; the intent is ``is_null()``/``is_not_null()``;
+  ``pl.col(...).is_in([None])``: always null (or never matching), never True; the intent is ``is_null()``/``is_not_null()``. A name stands for ``None``
+  only when nothing else can give it a value: a parameter that is set to ``None`` in one branch does not;
 * ``polars-null-propagating-eq``: ``==``/``!=``/``.eq()``/``.ne()`` between two ``pl.col(...)`` expressions, or between two
   ``frame["a"]`` / ``frame["b"]`` columns of a visibly polars frame, where a null on either side drops the row.
 
@@ -34,11 +35,12 @@ from __future__ import annotations
 import ast
 from ._core.unparse import unparse_stable
 import warnings
+from collections import Counter
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import Finding, ImportAliases, ParsedFile, ScanResult, child_nodes
+from ._core import Finding, ImportAliases, ParsedFile, ScanResult, child_nodes, nodes_of
 from ._core.node_index import walk as _fast_walk
 from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import name_bindings, text_of, value_behind
@@ -60,9 +62,10 @@ RULE_COLUMNS = "polars-null-propagating-eq"
 REFRESH_FLAG = "--refresh-polars-null-equality-baseline"
 MARKER = "null-eq-ok"
 _POLARS_ACCESSORS = frozenset({"get_column", "to_series", "drop_nulls", "fill_null"})
-#: Methods whose result is no polars object: what follows compares numpy, pandas or Python values.
+#: Methods and attributes that give no polars object: what follows compares numpy, pandas or Python values, or data types.
 _LEAVES_POLARS = frozenset(
     {"to_numpy", "to_list", "to_pandas", "to_arrow", "to_torch", "to_jax", "to_dict", "to_dicts", "to_init_repr", "item", "row", "rows", "iter_rows"}
+    | {"rows_by_key", "schema", "collect_schema", "dtypes", "flags"}
 )
 #: How many calls, attributes and names of one expression are followed: a name may stand for a value that is made from the name itself.
 _MOST_LINKS = 100
@@ -86,7 +89,7 @@ class _Scope:
 
     def _held(self, node: ast.expr) -> ast.expr:
         """What a name holds: its one assignment in the function (a parameter that is rebound counts), else what it stands for outside. Anything else is
-        itself."""
+        itself. Good enough to tell a polars object; for the value itself see :meth:`_is_none`."""
         return value_behind(self.local.get(node.id, node), self.tree) if isinstance(node, ast.Name) else node
 
     def _calls(self, node: ast.expr, *functions: str) -> bool:
@@ -115,23 +118,36 @@ class _Scope:
             if isinstance(node, ast.Call):
                 qualified = self.aliases.qualified_name(node) or ""
                 method = node.func.attr if isinstance(node.func, ast.Attribute) else ""
-                if method in _LEAVES_POLARS:
+                if method in _LEAVES_POLARS or qualified.endswith("_schema"):  # pl.read_parquet_schema(path) is a dict of data types
                     return False
                 if qualified.startswith("polars.") or method in _POLARS_ACCESSORS:
                     return True
                 node = node.func
             elif isinstance(node, (ast.Attribute, ast.Subscript)):
+                if isinstance(node, ast.Attribute) and node.attr in _LEAVES_POLARS:
+                    return False
                 node = node.value
             else:
                 return False
         return False
 
     def _is_none(self, node: ast.expr) -> bool:
-        """``None`` or ``pl.lit(None)``."""
-        node = self._held(node)
+        """``None`` or ``pl.lit(None)``, in place or behind a name that is bound nowhere else, not even as a parameter or by a loop."""
+        node = value_behind(node, self.tree)
         if isinstance(node, ast.Call) and self._calls(node, "polars.lit", "polars.functions.lit") and len(node.args) == 1:
-            node = self._held(node.args[0])
+            node = value_behind(node.args[0], self.tree)
         return isinstance(node, ast.Constant) and node.value is None
+
+    def _holds_none(self, node: ast.expr) -> bool:
+        """A list, tuple or set with a ``None`` in it, in place or behind a name that nothing changes (``values.remove(None)``)."""
+        if isinstance(node, ast.Name) and any(isinstance(use.value, ast.Name) and use.value.id == node.id for use in self._possible_changes()):
+            return False
+        items = value_behind(node, self.tree)
+        return isinstance(items, (ast.List, ast.Tuple, ast.Set)) and any(isinstance(item, ast.Constant) and item.value is None for item in items.elts)
+
+    def _possible_changes(self) -> list[Union[ast.Attribute, ast.Subscript]]:
+        """The methods that are taken from an object and the items that are set: whatever can change a list."""
+        return [use for use in nodes_of(self.tree, ast.Attribute, ast.Subscript) if isinstance(use, ast.Attribute) or not isinstance(use.ctx, ast.Load)]
 
     def _is_column_item(self, node: ast.expr) -> bool:
         """``frame["name"]`` where ``frame`` is visibly a polars DataFrame."""
@@ -171,10 +187,9 @@ class _Scope:
         func = node.func
         if not isinstance(func, ast.Attribute) or func.attr not in ("eq", "ne", "is_in") or len(node.args) != 1 or not self.is_col(func.value):
             return []
-        arg = self._held(node.args[0])
+        arg = node.args[0]
         if func.attr == "is_in":
-            holds_none = isinstance(arg, (ast.List, ast.Tuple, ast.Set)) and any(isinstance(item, ast.Constant) and item.value is None for item in arg.elts)
-            return [(RULE_NONE, f"`{unparse_stable(node)}` never matches a null; test is_null() separately")] if holds_none else []
+            return [(RULE_NONE, f"`{unparse_stable(node)}` never matches a null; test is_null() separately")] if self._holds_none(arg) else []
         if self._is_none(arg):
             return [(RULE_NONE, f"`{unparse_stable(node)}` is always null; use is_null()/is_not_null()")]
         if self.is_col(arg):
@@ -183,7 +198,8 @@ class _Scope:
 
 
 def _single_assignments(tree: ast.Module) -> dict[int, dict[str, ast.expr]]:
-    """``{id(function): {name: value}}`` for names assigned exactly once in a function (a rebound name is ambiguous)."""
+    """``{id(function): {name: value}}`` for names assigned exactly once in a function (a rebound name is ambiguous, and so is one that a loop or a ``with``
+    binds as well)."""
     out: dict[int, dict[str, ast.expr]] = {}
     for func in _fast_walk(tree):
         if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -191,7 +207,8 @@ def _single_assignments(tree: ast.Module) -> dict[int, dict[str, ast.expr]]:
         seen: dict[str, list[ast.expr]] = {}
         for name, value in name_bindings(func):
             seen.setdefault(name, []).append(value)
-        out[id(func)] = {k: v[0] for k, v in seen.items() if len(v) == 1}
+        stored = Counter(name.id for name in nodes_of(func, ast.Name) if isinstance(name.ctx, ast.Store))
+        out[id(func)] = {k: v[0] for k, v in seen.items() if len(v) == stored[k] == 1}
     return out
 
 

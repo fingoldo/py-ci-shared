@@ -58,6 +58,10 @@ def _rules(root: Path, **kw: object) -> list[str]:
         ("out = df.filter(pl.col('a').is_in([None]))", RULE_NONE),
         ("out = df.filter(pl.col('a').is_in((1, None)))", RULE_NONE),
         ("frame = pl.DataFrame({'a': [1]})\n    ok = frame['a'] == frame['b']", RULE_COLUMNS),
+        ("left, right = pl.read_parquet('a'), pl.read_parquet('b')\n    ok = left['key'] != right['key']", RULE_COLUMNS),
+        ("df = pl.DataFrame(df)\n    ok = df['a'] == df['b']", RULE_COLUMNS),
+        ("nothing = None\n    out = df.filter(pl.col('a') == nothing)", RULE_NONE),
+        ("wanted = [None, 1]\n    out = df.filter(pl.col('a').is_in(wanted))", RULE_NONE),
     ],
 )
 def test_each_rule_fires(tmp_path: Path, line: str, rule: str) -> None:
@@ -80,6 +84,19 @@ def test_each_rule_fires(tmp_path: Path, line: str, rule: str) -> None:
         "out = df.filter(pl.col('a').eq_missing(pl.col('b')))",
         "out = df.filter(pl.col('a') == pl.col('b'))  # null-eq-ok: nulls are filtered upstream",
         "s = df.get_column('a')\n    s = s.fill_nan(None)\n    t = np.zeros(3)\n    ok = t.min() == t.max()",
+        # data types, not columns
+        "left, right = pl.read_parquet(x), pl.read_parquet(c)\n    ok = left.schema['key'] != right.schema['key']",
+        "left, right = pl.scan_parquet(x), pl.scan_parquet(c)\n    ok = left.collect_schema()['key'] == right.collect_schema()['key']",
+        "ok = pl.read_parquet_schema(x)['a'] == pl.read_parquet_schema(c)['b']",
+        # ``None`` is one of the values that the name can have
+        "if c == '':\n        c = None\n    out = df.filter(pl.col('a') == c)",
+        "v = None\n    for v in x:\n        df = df.filter(pl.col('a') == v)",
+        "v = None\n    out = [df.filter(pl.col('a') == v) for v in x]",
+        "v = None\n    with x as v:\n        out = df.filter(pl.col('a').eq(v))",
+        "wanted = [None, 1]\n    wanted.remove(None)\n    out = df.filter(pl.col('a').is_in(wanted))",
+        "wanted = [None, 1]\n    wanted[0] = 2\n    out = df.filter(pl.col('a').is_in(wanted))",
+        # a name that a loop binds as well is no frame for sure
+        "s = df.get_column('a')\n    for s in x:\n        ok = s.min() == s.max()",
     ],
 )
 def test_negative_controls(tmp_path: Path, line: str) -> None:
