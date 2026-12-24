@@ -165,7 +165,9 @@ class _Reader:
             return
         if not self.in_jobs:
             return
-        if self.steps_parent is not None and indent <= self.steps_parent:
+        # YAML allows the items of a list at the indentation of its key: such an item belongs to ``steps:``, any other line there ends the list.
+        a_dash = content == "-" or content.startswith("- ")
+        if self.steps_parent is not None and (indent < self.steps_parent or (indent == self.steps_parent and not a_dash)):
             self.close_step()
             self.steps_parent = self.item_indent = None
         if self.has_jobs and self._job_line(indent, content):

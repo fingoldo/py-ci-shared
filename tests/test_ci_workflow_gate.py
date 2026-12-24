@@ -179,3 +179,12 @@ class TestStructure:
         p = tmp_path / "ci.yml"
         p.write_bytes(b"\xef\xbb\xbf" + _STEP_SHAPED.encode())
         assert find_continue_on_error_steps(p) == ["Run ruff"]
+
+
+@pytest.mark.parametrize("dash_indent", ["    ", "      "], ids=["items-at-the-key", "items-indented"])
+def test_a_step_is_seen_however_its_list_is_indented(tmp_path, dash_indent):
+    body = dash_indent + "  "
+    text = f"jobs:\n  test:\n    steps:\n{dash_indent}- name: first\n{body}run: a\n{dash_indent}- name: Run tests\n{body}continue-on-error: true\n    name: the job\n"
+    path = tmp_path / "ci.yml"
+    path.write_text(text, encoding="utf-8")
+    assert find_continue_on_error_steps(path) == ["Run tests"]
