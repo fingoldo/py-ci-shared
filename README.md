@@ -11,7 +11,7 @@ Shared CI/lint tooling for fingoldo Python projects (`mlframe`, `pyutilz`, and f
 Two things live here, each solving a different half of the duplication:
 
 1. **Reusable GitHub Actions workflows** (`.github/workflows/*.yml`, invoked via `workflow_call`) for the pieces of CI that are identical in *behavior* across repos: the blocking ruff gate, the filtered Black check, the mypy strict-mode-beachhead pattern, the mypy-full advisory pass, the blocking lint bundle (`lint-blocking.yml`: codespell, yamllint, bandit, actionlint, zizmor, vulture, interrogate, deptry), the advisory bundle (`lint-advisory.yml`: full ruff, mccabe complexity, pip-audit of the calling project, import-linter, pydoclint, semgrep), and the MkDocs docs build/deploy.
-2. **An installable package** (`py_ci_shared`, installed with `pip install "py-ci-shared @ git+https://github.com/fingoldo/py-ci-shared.git@v1.23.27"`) for the pieces that are identical in *code*: over a hundred gates (listed in the [Gate catalogue](#gate-catalogue)), the command-line tools such as `black_filtered_apply` and the warn-only pre-commit wrappers, a pytest plugin that runs the gates a repo enables in `[tool.py_ci_shared]`, and the `py-ci-shared` command.
+2. **An installable package** (`py_ci_shared`, installed with `pip install "py-ci-shared @ git+https://github.com/fingoldo/py-ci-shared.git@v1.23.28"`) for the pieces that are identical in *code*: over a hundred gates (listed in the [Gate catalogue](#gate-catalogue)), the command-line tools such as `black_filtered_apply` and the warn-only pre-commit wrappers, a pytest plugin that runs the gates a repo enables in `[tool.py_ci_shared]`, and the `py-ci-shared` command.
 
 Plus `configs/ruff-base.toml`: the shared `[tool.ruff.lint] select`/`ignore` superset, pulled into each consuming repo's own `pyproject.toml` via ruff's native `extend` mechanism (a real config-merge, not copy-paste) — see below.
 
@@ -223,7 +223,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`cuda_device_idioms`](src/py_ci_shared/cuda_device_idioms.py) | gate | 1.23.17 | `assert_cuda_device_idioms` | Three CUDA device idioms, each one line with a documented replacement and a regression to catch when it is written: literal device ids, small-integer cupy power, direct axis-0 device sorts |
 | [`cuda_fallback_logged`](src/py_ci_shared/cuda_fallback_logged.py) | gate | 1.23.17 | `assert_cuda_fallback_logged` | A CUDA handler that catches a device failure and silently finishes on the CPU hides a slowdown: say so with a log, a throttled warning, or re-raise |
 | [`cuda_grid_caps`](src/py_ci_shared/cuda_grid_caps.py) | gate | 1.23.17 | `assert_cuda_grid_caps` | A CUDA launch grid is not capped by a literal tuned on one card (min(64, ...), a *_BLOCKS constant of 16..512 used in a grid) instead of following SM count x resident blocks x waves |
-| [`cuda_hw_tuned_literals`](src/py_ci_shared/cuda_hw_tuned_literals.py) | gate | 1.23.27 | `assert_cuda_hw_tuned_literals` | GPU code reads the card it runs on: no shared-memory byte literals (48 * 1024), non-opt-in MaxSharedMemoryPerBlock reads, assumed device values (.get("MultiProcessorCount", 16), sms = 8) or literals scaling an SM count or L2 size |
+| [`cuda_hw_tuned_literals`](src/py_ci_shared/cuda_hw_tuned_literals.py) | gate | 1.23.28 | `assert_cuda_hw_tuned_literals` | GPU code reads the card it runs on: no shared-memory byte literals (48 * 1024), non-opt-in MaxSharedMemoryPerBlock reads, assumed device values (.get("MultiProcessorCount", 16), sms = 8) or literals scaling an SM count or L2 size |
 | [`cuda_kernel_factories`](src/py_ci_shared/cuda_kernel_factories.py) | gate | 1.23.10 | `assert_cuda_kernel_factories` | A kernel factory kernel(cp, real) that the register-pressure registry does not list is a kernel whose spills nobody checks on a device |
 | [`cuda_kernel_fp_types`](src/py_ci_shared/cuda_kernel_fp_types.py) | gate | 1.23.17 | `assert_cuda_kernel_fp_types` | A type-generic CUDA kernel source ({REAL}/{ACC}) contains no bare double or float, and no unsuffixed FP64 literal on a REAL value (advisory) |
 | [`cuda_kernel_integer_width`](src/py_ci_shared/cuda_kernel_integer_width.py) | gate | 1.22.3 | `assert_cuda_kernel_integer_width` | CUDA kernel source strings use 64-bit integer types: no platform-width long, no int-typed products of two sizes |
@@ -265,7 +265,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`effect_assertion_parity`](src/py_ci_shared/effect_assertion_parity.py) | gate | 1.4.0 | `assert_effects_are_asserted` | A side effect the code performs must be one some test actually inspects |
 | [`embedded_postgres`](src/py_ci_shared/embedded_postgres.py) | cli | 1.17.0 | `main` | Run a command against a throwaway local Postgres, and find the main checkout's ``.env`` from a worktree |
 | [`emitted_vocabulary_literals`](src/py_ci_shared/emitted_vocabulary_literals.py) | gate | 1.22.7 | `assert_emitted_vocabulary_literals` | Every value a backend can put in a closed-vocabulary field is in the vocabulary it publishes, and every published member is something the code can emit |
-| [`entry_points_read_argv`](src/py_ci_shared/entry_points_read_argv.py) | gate | 1.23.27 | `assert_entry_points_read_argv` | A command that takes an ``argv`` parameter and is started without one reads ``sys.argv``, so its options work in a shell too |
+| [`entry_points_read_argv`](src/py_ci_shared/entry_points_read_argv.py) | gate | 1.23.28 | `assert_entry_points_read_argv` | A command that takes an ``argv`` parameter and is started without one reads ``sys.argv``, so its options work in a shell too |
 | [`entry_points_resolvable`](src/py_ci_shared/entry_points_resolvable.py) | gate | 1.3.1 | `assert_all_entry_points_resolvable` | Every ``[project.scripts]``/``[project.entry-points.*]`` entry in pyproject.toml actually resolves (module imports, attribute exists) |
 | [`env_example_round_trip`](src/py_ci_shared/env_example_round_trip.py) | gate | 1.17.0 | `assert_env_example_loads` | Every value a `.env.example` documents can actually be loaded by the settings class |
 | [`env_flag_parsing`](src/py_ci_shared/env_flag_parsing.py) | gate | 1.17.0 | `assert_env_flags_use_one_parser` (+1) | Switches and numbers from the environment, each read by hand with its own idea of what a typo means |
@@ -398,7 +398,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`setup_env`](src/py_ci_shared/setup_env.py) | cli | 1.3.0 | `main` | Persist ``PY_CI_SHARED_DIR`` at the OS or user level so the shared ruff config resolves in a shell, in CI and in a GUI-launched editor |
 | [`shared_mutable_placeholder`](src/py_ci_shared/shared_mutable_placeholder.py) | gate | 1.22.12 | `assert_no_shared_mutable_placeholders` | A mutable placeholder built once in an enclosing scope and returned by reference, so every caller shares it |
 | [`sibling_floor_skew`](src/py_ci_shared/sibling_floor_skew.py) | gate | 1.20.0 | `assert_sibling_floor_skew` | A first-party sibling floor in ``pyproject.toml`` above the revision the CI workflows install |
-| [`signal_zero_probe`](src/py_ci_shared/signal_zero_probe.py) | gate | 1.23.27 | `assert_signal_zero_probe` | ``os.kill(pid, 0)`` asks whether a process is alive on POSIX and sends a Ctrl+C on Windows |
+| [`signal_zero_probe`](src/py_ci_shared/signal_zero_probe.py) | gate | 1.23.28 | `assert_signal_zero_probe` | ``os.kill(pid, 0)`` asks whether a process is alive on POSIX and sends a Ctrl+C on Windows |
 | [`single_shot_timing_assertion`](src/py_ci_shared/single_shot_timing_assertion.py) | gate | 1.22.3 | `assert_single_shot_timing_assertion` | A test must not assert on a wall-clock ratio or ceiling derived from one measurement per side |
 | [`skip_as_pass`](src/py_ci_shared/skip_as_pass.py) | gate | 1.22.8 | `assert_no_new_skip_as_pass` | A tool/scripts/.githooks script that prints SKIPPED and exits 0 reports a pass (opt-in ratchet) |
 | [`source_text_ban`](src/py_ci_shared/source_text_ban.py) | library | 1.4.0 |  | Find tests that assert on a module's SOURCE TEXT instead of running it |
@@ -732,12 +732,12 @@ constraints and pyproject sources. Run `py-ci-shared tool bump_pin <ref> <checko
 checkout; for a commit, `--release vX.Y.Z` puts the release into the comment beside it. It exits 1 and names every pin it could not move, and it
 says when a `uv.lock` has to be refreshed. Do not mix the two in one repo, and never write `# v1` next to a SHA: the comment then lies as soon as `v1` moves. `ruff-blocking.yml`,
 `lint-advisory.yml` and `black-filtered.yml` take this repo's configs, `RUFF_VERSION`/`BLACK_VERSION` and package
-from the `py-ci-shared-ref` input, whose default is the release the workflow file belongs to (`v1.23.27` in the
+from the `py-ci-shared-ref` input, whose default is the release the workflow file belongs to (`v1.23.28` in the
 file at that release). A caller on `@v1` or on a release tag therefore gets that release's configs. A caller pinned
 to a SHA between releases gets the previous release's configs unless it also passes `py-ci-shared-ref: <the same
 SHA>`. A ref that cannot be fetched fails the job after three attempts; there is no fallback to `master`.
 
-Package: `pip install "py-ci-shared @ git+https://github.com/fingoldo/py-ci-shared.git@v1.23.27"`. The
+Package: `pip install "py-ci-shared @ git+https://github.com/fingoldo/py-ci-shared.git@v1.23.28"`. The
 version in `pyproject.toml` and `py_ci_shared.__version__` is the release it becomes when tagged.
 
 Releasing: bump `version` in `pyproject.toml` and `__version__` in `src/py_ci_shared/__init__.py`

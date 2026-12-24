@@ -469,7 +469,7 @@ summary = "A CUDA launch grid is not capped by a literal tuned on one card (min(
 name = "cuda_hw_tuned_literals"
 kind = "gate"
 entries = ["assert_cuda_hw_tuned_literals"]
-since = "1.23.27"
+since = "1.23.28"
 summary = "GPU code reads the card it runs on: no shared-memory byte literals (48 * 1024), non-opt-in MaxSharedMemoryPerBlock reads, assumed device values (.get(\"MultiProcessorCount\", 16), sms = 8) or literals scaling an SM count or L2 size"
 
 [[gate]]
@@ -758,7 +758,7 @@ summary = "Every value a backend can put in a closed-vocabulary field is in the 
 name = "entry_points_read_argv"
 kind = "gate"
 entries = ["assert_entry_points_read_argv"]
-since = "1.23.27"
+since = "1.23.28"
 summary = "A command that takes an ``argv`` parameter and is started without one reads ``sys.argv``, so its options work in a shell too"
 
 [[gate]]
@@ -1686,7 +1686,7 @@ summary = "A first-party sibling floor in ``pyproject.toml`` above the revision 
 name = "signal_zero_probe"
 kind = "gate"
 entries = ["assert_signal_zero_probe"]
-since = "1.23.27"
+since = "1.23.28"
 summary = "``os.kill(pid, 0)`` asks whether a process is alive on POSIX and sends a Ctrl+C on Windows"
 
 [[gate]]
