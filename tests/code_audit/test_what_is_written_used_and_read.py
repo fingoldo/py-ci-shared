@@ -74,5 +74,7 @@ def test_the_command_line_does_not_pass_over_an_empty_folder(tmp_path: Path, cap
 
 def test_one_very_long_expression_does_not_end_the_run(tmp_path: Path, capsys, usual_recursion_limit):
     (tmp_path / "table.py").write_text("SQL = (" + "'row, ' + " * 3100 + "'x')\n", encoding="utf-8")
-    cli.main([str(tmp_path), "--check", "bare_except"])
-    assert "table.py" in capsys.readouterr().out
+    status = cli.main([str(tmp_path), "--check", "bare_except"])
+    out = capsys.readouterr().out
+    # an interpreter with more stack parses the file and finds nothing; one that cannot must name it
+    assert "table.py" in out or (status == 0 and "No findings" in out)

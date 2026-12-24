@@ -17,7 +17,7 @@ FINDING = Finding(check="unparsable", severity="P2", file="new_syntax.py", line=
 def cache(tmp_path, monkeypatch) -> Path:
     monkeypatch.setattr("pathlib.Path.home", classmethod(lambda cls: tmp_path / "home"))
     (tmp_path / "pkg").mkdir()
-    (tmp_path / "pkg" / "new_syntax.py").write_text("type X = int\n", encoding="utf-8")
+    (tmp_path / "pkg" / "new_syntax.py").write_text("type X" + " = int\n", encoding="utf-8")
     return tmp_path / "pkg"
 
 

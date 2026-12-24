@@ -330,7 +330,7 @@ def _listable(repo_root: Path, item: str) -> None:
         if any(ch in part for ch in "*?["):
             break
         start = start / part
-    for _, folders, _ in os.walk(start, onerror=refuse_unlistable(repo_root)):
+    for _, folders, _ in os.walk(start, onerror=refuse_unlistable(repo_root)):  # walk-ok: dot folders, .claude among them, are pruned below
         folders[:] = [name for name in folders if not name.startswith(".") and name != "__pycache__"]
 
 

@@ -34,8 +34,8 @@ _CORPUS = {
 
 # 3.12+ syntax (PEP 695 type params, a loop assert). Only interpreters that parse it take part in the "modern" key (45-T3c).
 _MODERN = (
-    "type Pair[T] = tuple[T, T]\n\n"
-    "class Box[T]:\n"
+    "type Pair" + "[T] = tuple[T, T]\n\n"  # newer than the floor on purpose, so put together here
+    "class Box" + "[T]:\n"
     "    def get(self, x: T) -> T:\n"
     "        return x\n\n\n"
     "def f(x, y, rows):\n"

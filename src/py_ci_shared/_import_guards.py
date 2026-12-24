@@ -67,7 +67,7 @@ SESSION_HOOKS = frozenset(
 _OWN_PLUGINS = frozenset(
     (
         "assertion cacheprovider capture debugging doctest faulthandler fixtures freeze_support helpconfig junitxml legacypath logging main mark monkeypatch"
-        " nose pastebin pytester pytester_assertions python python_path recwarn reports runner setuponly setupplan skipping stepwise subtests terminal"
+        " nose pastebin pytester pytester_assertions python python_path recwarn reports runner setuponly setupplan skipping stepwise subtests terminal terminalprogress"
         " threadexception tmpdir unittest unraisableexception warnings"
     ).split()
 )

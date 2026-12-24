@@ -383,7 +383,7 @@ def _findings_of_round(rnd: Path, rows: "dict[str, str]", columns: "tuple[str, .
 
     listed: "list[tuple[str, str]]" = []
     unlisted: "list[tuple[str, bool]]" = []
-    for report in sorted(rnd.rglob("*.md")):
+    for report in sorted(rnd.rglob("*.md")):  # walk-ok: one audit round folder, which holds reports and no checkout
         ids, stated = report_findings(_text(report).splitlines())
         own = {label.strip("*`_ "): cell for label, cell in tracker_status_cells(report, columns) or []}
         for fid in ids:

@@ -9,9 +9,7 @@ on:
     types: [completed]
 
 permissions:
-  actions: read
-  contents: write
-  pull-requests: write
+  contents: read
 
 jobs:
   auto-merge:
@@ -21,6 +19,10 @@ jobs:
       github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: write
     steps:
       - name: Merge when everything on this commit succeeded
         env:

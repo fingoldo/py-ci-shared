@@ -84,6 +84,8 @@ INTERNAL_MODULES: dict[str, str] = {
     "_ci_jobs": "private part of the CI install gates: the walk through the jobs of a workflow, what each has installed and which Python code it starts",
     "_ci_markers": "Python versions, PEP 508 markers and which standard library modules an environment has, for the CI install gates and the import scanners",
     "_ci_uv": "private part of the CI install gates: what uv sync and uv run make of the environment of a project",
+    "_cuda_units": "private part of the CUDA gates: finds the kernel text of a repository and reads its comments, literals and launch blocks",
+    "_cuda_walk": "private part of the CUDA gates: walks the functions of a prepared kernel unit",
     "_patch_calls": "reads which name a patch or monkeypatch call replaces and with what, for the gates that judge patches, mocks and stubs",
     "_numba_compiled": "private part of njit_fastmath_nan and njit_unsupported_calls: which functions of a module numba or torch.jit.script compiles, with which options",
     "_real_functions": "private part of stub_signature_parity: which function of the project a dotted name leads to, and how production code calls it",

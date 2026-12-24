@@ -208,3 +208,10 @@ def test_a_fixed_key_order_payload_is_not_reported(tmp_path, payload, flagged):
             return hashlib.sha256(json.dumps({payload}).encode()).hexdigest()
     """
     assert bool(_lines(tmp_path, body)) is flagged
+
+
+def test_a_hash_input_passed_as_data_is_still_hashed(tmp_path):
+    # ``data`` is also the keyword of a request body: ``sha256(data=...)`` was taken for a send and passed
+    (tmp_path / "seed.py").write_text("import hashlib, json\n\ndef seed_key(cfg):\n    return hashlib.sha256(data=json.dumps(cfg).encode())\n", encoding="utf-8")
+    with pytest.raises(pytest.fail.Exception, match=r"seed\.py"):
+        assert_hash_keys_are_deterministic(tmp_path, use_git=False)

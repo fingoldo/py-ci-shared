@@ -1627,6 +1627,13 @@ since = "1.5.0"
 summary = "Every save-failure marker a writer emits is one the success decision recognises"
 
 [[gate]]
+name = "scan_without_floor"
+kind = "gate"
+entries = ["assert_scan_without_floor", "assert_scanned_enough"]
+since = "1.23.28"
+summary = "A test that walks a folder for offenders passes when the folder is gone: it needs a floor, and the folder has to exist"
+
+[[gate]]
 name = "schema_snapshot_parity"
 kind = "gate"
 entries = ["assert_schema_matches_snapshot"]
@@ -2081,13 +2088,6 @@ cli = true
 summary = "Warn-only dead-code check for the pre-commit hook"
 
 [[gate]]
-name = "scan_without_floor"
-kind = "gate"
-entries = ["assert_scan_without_floor"]
-since = "1.23.28"
-summary = "A test that walks a folder for offenders passes when the folder is gone: it needs a floor, and the folder has to exist"
-
-[[gate]]
 name = "wallclock_test_waits"
 kind = "gate"
 entries = ["assert_no_new_wallclock_test_waits"]
@@ -2136,4 +2136,3 @@ kind = "gate"
 entries = ["assert_wrapper_protocol_parity"]
 since = "1.21.0"
 summary = "A wrapper that copies some of a protocol's attributes from its inner callable must copy all of them"
-

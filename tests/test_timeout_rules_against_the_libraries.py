@@ -40,10 +40,9 @@ def test_each_standard_library_opener_waits_without_limit_and_takes_the_timeout_
         pytest.skip(f"{dotted} is gone from this Python")
     index, parameter = _timeout(opener)
     assert any(parameter.default is value for value in _UNBOUNDED), f"{dotted} stops after {parameter.default!r}"
+    # keyword-only since 3.12 in the SSL classes, which lost keyfile and certfile: a call that long raises TypeError there, so the position is for older ones
     if parameter.kind is not inspect.Parameter.KEYWORD_ONLY:
         assert index == position, f"{dotted} takes timeout as positional argument {index}"
-    else:
-        assert index >= position
 
 
 @pytest.mark.parametrize("module", [ftplib, http.client, imaplib, poplib, smtplib], ids=lambda m: m.__name__)

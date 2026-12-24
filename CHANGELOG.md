@@ -180,6 +180,7 @@ v1.23.27 was tagged but never published (its Release run failed on lint and type
 - **Behaviour change:** `ci_workflow_paths` checks a `working-directory:` that follows a `- run: |` block. What to do: fix a new finding.
 - **Behaviour change**: the gate cache now holds the programs a gate looks up on `PATH` (clang-tidy, pg_ctl, git, bash, gh), so installing or removing one runs the gate again. Nothing to do.
 - **Behaviour change**: `round_filing_problems` and `assert_rounds_filed` take `tracker=` for one tracker shared by all rounds, and `FIXED`, `BUILT`, `IMPLEMENTED`, `ACCEPTED`, `ACKNOWLEDGED`, `REFUTED` and `NOT REPRODUCED` now close a row. What to do: move a round this reports as finished under `implemented/`.
+- `hash_key_determinism`: `sha256(data=json.dumps(x))` was taken for a request body and passed; it is reported now. Sort the keys of what it names.
 
 ## 1.23.27
 

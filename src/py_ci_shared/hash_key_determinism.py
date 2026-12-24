@@ -162,7 +162,10 @@ def _sink_reason(dumps: ast.Call, scope: _Scope, aliases: ImportAliases, tainted
 
 def _is_wire_call(call: ast.Call) -> bool:
     leaf = call.func.attr if isinstance(call.func, ast.Attribute) else (call.func.id if isinstance(call.func, ast.Name) else "")
-    return leaf in _WIRE_SINK_NAMES or any(kw.arg in _WIRE_KEYWORDS for kw in call.keywords)
+    if leaf in _WIRE_SINK_NAMES:
+        return True
+    # ``sha256(data=...)`` hashes: a hash takes its input under the same name as a request takes its body
+    return not _HASHY_NAME.search(leaf) and any(kw.arg in _WIRE_KEYWORDS for kw in call.keywords)
 
 
 def _wire_names(scope: _Scope) -> frozenset[str]:

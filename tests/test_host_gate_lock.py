@@ -341,8 +341,9 @@ def test_a_command_that_outlives_its_killed_wrapper_keeps_the_queue_closed(tmp_p
     assert [t.pid for t in waiter.tickets()] == [12]
 
 
-def test_a_command_without_a_known_start_time_is_trusted_only_while_the_heartbeat_is_recent(tmp_path: Path) -> None:
+def test_a_command_without_a_known_start_time_is_trusted_only_while_the_heartbeat_is_recent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Its pid may be reused by an unrelated process, which would otherwise close the queue for as long as that process lives."""
+    monkeypatch.setattr(hgl, "_process_create_time", lambda _pid: None)  # pid 99 is a real process on some machines
     w = World()
     wrapper = w.lock(tmp_path, 11)
     wrapper.acquire()
@@ -685,6 +686,7 @@ def test_without_a_home_directory_the_message_names_the_variable(monkeypatch: py
     assert hgl.ENV_DIR in capsys.readouterr().err
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="only Windows starts a .cmd shim by its bare name")
 def test_a_cmd_shim_on_the_path_is_started_by_its_bare_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
