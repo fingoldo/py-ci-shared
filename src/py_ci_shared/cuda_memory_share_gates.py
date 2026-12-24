@@ -29,9 +29,12 @@ import re
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import Baseline, Finding, refresh_requested, nodes_of, scan_python, walk
+from ._core import Baseline, Finding, refresh_requested, nodes_of, walk
 from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import assigned_names
+from ._core.scan import by_line, findings_under
+from ._core import ParsedFile
+from ._core.shared_helpers import identifiers_in
 
 __all__ = ["DEFAULT_NOTE", "REFRESH_FLAG", "MARKER", "RULE", "assert_cuda_memory_share_gates", "find_cuda_memory_share_gates"]
 
@@ -52,13 +55,8 @@ def _is_memory_name(name: str) -> bool:
     return any(w in {"free", "room", "vram", "avail", "available", "memgetinfo"} for w in words)
 
 
-def _names_in(node: ast.AST) -> "set[str]":
-    out = {n.id for n in walk(node) if isinstance(n, ast.Name)} | {n.attr for n in walk(node) if isinstance(n, ast.Attribute)}
-    return out
-
-
 def _is_memory(node: ast.AST) -> bool:
-    return any(_is_memory_name(name) for name in _names_in(node))
+    return any(_is_memory_name(name) for name in identifiers_in(node))
 
 
 def _share_literal(node: ast.AST, constants: "dict[str, float]") -> Optional[float]:
@@ -104,7 +102,8 @@ def _message_for(node: ast.BinOp, constants: "dict[str, float]") -> str:
     return ""
 
 
-def _findings_in(tree: ast.Module, rel: str, lines: "list[str]") -> "list[Finding]":
+def _findings_in(parsed: ParsedFile) -> "list[Finding]":
+    tree, rel, lines = parsed.tree, parsed.rel, parsed.lines
     constants = _share_constants(tree)
     spans = _statement_spans(tree)
     found: "dict[int, Finding]" = {}
@@ -131,12 +130,7 @@ def find_cuda_memory_share_gates(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code
     must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: "list[Finding]" = []
-    for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.lines))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return findings_under(root, _findings_in, order=by_line, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
 
 
 def assert_cuda_memory_share_gates(

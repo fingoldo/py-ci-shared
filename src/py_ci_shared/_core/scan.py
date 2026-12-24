@@ -17,7 +17,7 @@ import os
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Callable, Optional, TypeVar, Union
 
 from .corpus import DEFAULT_EXCLUDE, iter_files, relative_posix
 from .errors import CorpusError, EmptyScanError, SourceError, UnparsedFilesError
@@ -315,3 +315,40 @@ def unparsed_listing(unparsed, newline: str = "\n  ", consequence: str = "so the
         + "".join(f"{newline}{line}" for line in lines)
         + f"{newline}Fix the syntax error in each file; a gate cannot judge code it cannot read."
     )
+
+
+_F = TypeVar("_F")
+
+
+def by_line(finding: Any) -> "tuple[str, int]":
+    return (finding.path, finding.line)
+
+
+def by_rule(finding: Any) -> "tuple[str, int, str]":
+    return (finding.path, finding.line, finding.rule)
+
+
+def by_message(finding: Any) -> "tuple[str, int, str, str]":
+    return (finding.path, finding.line, finding.rule, finding.message)
+
+
+def findings_under(
+    target: Any,
+    of_file: "Callable[[ParsedFile], Iterable[_F]]",
+    *,
+    order: "Callable[[Any], Any]",
+    min_files: int,
+    allow_unparsed: bool,
+    use_git: Optional[bool],
+    exclude: "Iterable[str]" = (),
+    unique: bool = False,
+) -> "list[_F]":
+    """What *of_file* reports for every Python file under *target*, sorted by *order*.
+
+    *exclude* holds path fragments (matched against the POSIX relative path) of files to skip. A file that cannot be read or parsed raises, unless
+    *allow_unparsed*, and so does a scan of fewer than *min_files* files: a gate that cannot read the code must not pass it."""
+    skipped = tuple(exclude)
+    scan = scan_python(target, min_files=min_files, use_git=use_git)
+    scan.assert_ok(allow_unparsed=allow_unparsed)
+    out = [finding for parsed in scan if not any(fragment in parsed.rel for fragment in skipped) for finding in of_file(parsed)]
+    return sorted(set(out) if unique else out, key=order)

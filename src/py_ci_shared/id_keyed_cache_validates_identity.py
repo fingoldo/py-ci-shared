@@ -54,12 +54,13 @@ from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import module_statements as _module_statements
 from ._core.source import spelled_out, text_lines
 from ._core.shared_helpers import assigned_names, stored_targets
+from ._core.vocabulary import MAPPING_CONSTRUCTORS
 
 __all__ = ["RULE", "MARKER", "assert_id_keyed_cache_validates_identity", "find_id_keyed_cache_validates_identity"]
 
 RULE = "id-keyed-cache-validates-identity"
 MARKER = "id-key-ok"
-_DICT_FACTORIES = frozenset({"dict", "OrderedDict", "defaultdict", "WeakValueDictionary", "WeakKeyDictionary", "LRUCache", "TTLCache"})
+_DICT_FACTORIES = MAPPING_CONSTRUCTORS | {"LRUCache", "TTLCache"}
 _WEAKREF_NAMES = frozenset({"ref", "finalize", "proxy", "WeakMethod"})
 _READ_METHODS = frozenset({"get", "pop", "setdefault", "__getitem__"})
 _FunctionNode = Union[ast.FunctionDef, ast.AsyncFunctionDef]

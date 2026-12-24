@@ -52,9 +52,11 @@ from typing import Any, Optional, Union, cast
 
 from ._core.outcome import refresh_hint, refreshed_skip
 from ._core import BaselineGrowthError, ScanResult, child_nodes, dump_json, load_json, refresh_requested, scan_python, write_ratchet
-from ._core.node_index import nodes_of, parent_map, tree_memo, walk as _fast_walk
+from ._core.node_index import nodes_of, tree_memo, walk as _fast_walk
 from ._core.markers import has_marker, own_lines
 from ._core.scopes import iter_scopes
+from ._core.shared_helpers import reads_any_name
+from ._core.node_index import ids_leading_to
 
 __all__ = ["FailOpenHandler", "find_fail_open_handlers", "assert_no_new_fail_open_handlers", "DEFAULT_GATE_NAME_RE"]
 
@@ -189,11 +191,7 @@ def _reports_the_error(value: ast.expr, exc_name: Optional[str]) -> bool:
 _ADMIT_METHODS = frozenset({"append", "add", "extend", "insert", "appendleft", "extendleft"})
 
 
-def _mentions(node: ast.AST, names: set[str]) -> bool:
-    return any(isinstance(a, ast.Name) and a.id in names for a in _fast_walk(node))
-
-
-def _target_name(target: ast.AST) -> str:
+def _container_name(target: ast.AST) -> str:
     if isinstance(target, ast.Subscript):
         target = target.value
     return target.id if isinstance(target, ast.Name) else (target.attr if isinstance(target, ast.Attribute) else "")
@@ -213,21 +211,21 @@ def _appends_name(handler: ast.ExceptHandler, names: set[str], loud: bool = Fals
         list_name = ""
         if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in _ADMIT_METHODS and n.args:
             value = n.args[-1] if n.func.attr == "insert" else n.args[0]
-            list_name = _target_name(n.func.value)
+            list_name = _container_name(n.func.value)
         elif isinstance(n, ast.AugAssign) and isinstance(n.op, ast.Add):
-            value, list_name = n.value, _target_name(n.target)
+            value, list_name = n.value, _container_name(n.target)
         elif isinstance(n, ast.Assign) and any(isinstance(t, ast.Subscript) for t in n.targets):
             sub = next(t for t in n.targets if isinstance(t, ast.Subscript))
             if loud and isinstance(n.value, ast.Constant):
                 continue  # a loud handler that stores a constant under the loop key (``out[i] = 0.0``) records the failure
             # `counts[x] = count` stores a number (not the element) under the element as a key: a counter, not an admission.
-            stores_a_count = not isinstance(n.value, ast.Constant) and (not _mentions(n.value, names) or _mentions(n.value, {_target_name(sub)}))
+            stores_a_count = not isinstance(n.value, ast.Constant) and (not reads_any_name(n.value, names) or reads_any_name(n.value, {_container_name(sub)}))
             if stores_a_count:
                 continue
-            value, list_name = sub.slice, _target_name(sub)
+            value, list_name = sub.slice, _container_name(sub)
         elif isinstance(n, (ast.Yield, ast.YieldFrom)) and n.value is not None:
             value = n.value
-        if value is None or not _mentions(value, names) or _reports_the_error(value, handler.name):
+        if value is None or not reads_any_name(value, names) or _reports_the_error(value, handler.name):
             continue
         if not _FAILURE_LIST_RE.search(list_name):
             return True
@@ -377,7 +375,7 @@ def _silent_default_return(handler: ast.ExceptHandler, lines: list[str], fn_name
     if len(handler.body) != 1 or not isinstance(handler.body[0], ast.Return):
         return False
     returned = handler.body[0].value
-    if handler.name and returned is not None and _mentions(returned, {handler.name}):
+    if handler.name and returned is not None and reads_any_name(returned, {handler.name}):
         return False  # the return hands back the failure's own data (``return exc.sqlstate``), not a default
     if returned is not None and _carries_reason(returned):
         return False  # the returned value says what failed (``DatasetSummary(..., "not installed in this checkout")``)
@@ -494,19 +492,6 @@ def _handler_findings(
     return found
 
 
-def _relevant_ids(tree: ast.Module) -> frozenset[int]:
-    """Ids of the nodes that hold an ``except`` handler or an ``if`` (the only nodes a finding is made at), and of their ancestors.
-    A subtree outside this set reports nothing and changes no loop context that anything inside it would use, so the scan skips it."""
-    parents = parent_map(tree)
-    out: set[int] = set()
-    for node in nodes_of(tree, ast.ExceptHandler, ast.If):
-        cur: Optional[ast.AST] = node
-        while cur is not None and id(cur) not in out:
-            out.add(id(cur))
-            cur = parents.get(id(cur))
-    return frozenset(out)
-
-
 def _scan_function(
     fn: _Scope,
     rel: str,
@@ -569,7 +554,7 @@ def _find_in_scan(scan: ScanResult, gate_re: re.Pattern) -> list[FailOpenHandler
     out: list[FailOpenHandler] = []
     for parsed in scan:
         lines = parsed.lines
-        relevant = tree_memo(parsed.tree, "fail_open_handlers.relevant", partial(_relevant_ids, parsed.tree))
+        relevant = tree_memo(parsed.tree, "fail_open_handlers.relevant", partial(ids_leading_to, parsed.tree, ast.ExceptHandler, ast.If))
         try_of: dict[int, ast.Try] = {id(h): n for n in cast("list[ast.Try]", nodes_of(parsed.tree, *TRY_NODES)) for h in n.handlers}  # one table per tree, not a walk of every function's subtree
         for qual, node in _scopes(parsed.tree):
             out.extend(_scan_function(node, parsed.rel, lines, gate_re, qual, relevant, try_of))

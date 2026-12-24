@@ -51,7 +51,8 @@ from ._core.shared_helpers import constant_of, text_of
 from ._core.source import resolve_cached
 from ._patch_calls import replaced_names
 from ._phantom_vocabulary import stdlib_names
-from .unresolved_imports import _expected_errors, _is_dynamic_module, _literal_dunder_all, _module_level_nodes, _module_names, _names_bound_by, _names_in
+from .unresolved_imports import _expected_errors, _is_dynamic_module, _literal_dunder_all, _module_level_nodes, _module_names, _names_bound_by
+from ._core.shared_helpers import identifiers_in
 
 logger = logging.getLogger(__name__)
 
@@ -442,7 +443,7 @@ def _guarded_ids(tree: ast.Module) -> "set[int]":
     ``contextlib.suppress``, or in the function that one of them is given."""
     expected: "list[ast.AST]" = []
     for node in nodes_of(tree, *TRY_NODES):
-        if any("AttributeError" in _names_in(handler.type) for handler in node.handlers):  # type: ignore[attr-defined]
+        if any("AttributeError" in identifiers_in(handler.type) for handler in node.handlers):  # type: ignore[attr-defined]
             expected.extend(node.body)  # type: ignore[attr-defined]
     for node in nodes_of(tree, ast.With, ast.AsyncWith):
         if any("AttributeError" in _expected_errors(item.context_expr, tree)[1] for item in node.items):  # type: ignore[attr-defined]

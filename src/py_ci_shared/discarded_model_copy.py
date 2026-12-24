@@ -28,13 +28,14 @@ from typing import Optional, Union
 from ._core import ScanResult, child_nodes, qualified_functions, scan_python
 from ._core.node_index import walk as _fast_walk
 from ._core.node_index import dotted_chain
+from ._core.vocabulary import SERIOUS_LOG_METHODS
 
 __all__ = ["DiscardedCopy", "find_discarded_model_copies", "assert_no_discarded_model_copy"]
 
 _FunctionNode = Union[ast.FunctionDef, ast.AsyncFunctionDef]
 
 #: Calls that only DISPLAY a value. Passing the copy to one of these does not hand the override to any consumer.
-_LOG_METHODS = frozenset({"debug", "info", "warning", "warn", "error", "exception", "critical", "log", "fatal"})
+_LOG_METHODS = SERIOUS_LOG_METHODS | {"debug", "info", "warn", "log", "fatal"}
 _SINK_FUNCTIONS = frozenset({"print", "repr", "str", "len", "id", "type", "isinstance", "hash", "bool"})
 
 
@@ -67,7 +68,7 @@ def _is_update_copy(node: Optional[ast.AST]) -> bool:
     return node.func.attr == "replace" and dotted_chain(node.func.value) == "dataclasses" and bool(node.keywords)
 
 
-def _mentions(node: ast.AST | None, name: str) -> bool:
+def _loads_name(node: ast.AST | None, name: str) -> bool:
     """Whether ``name`` is loaded anywhere under ``node``."""
     return node is not None and any(isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Load) for n in _fast_walk(node))
 
@@ -85,17 +86,17 @@ def _is_sink_call(call: ast.Call) -> bool:
 def _hands_on(node: ast.AST, name: str) -> bool:
     """Whether this one node returns/yields ``name``, stores it into an attribute or subscript, or passes it to a call."""
     if isinstance(node, (ast.Return, ast.Yield, ast.YieldFrom)):
-        return _mentions(node.value, name)
+        return _loads_name(node.value, name)
     if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
         targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-        return any(isinstance(t, (ast.Attribute, ast.Subscript)) for t in targets) and _mentions(node.value, name)
+        return any(isinstance(t, (ast.Attribute, ast.Subscript)) for t in targets) and _loads_name(node.value, name)
     if isinstance(node, ast.Call):
         if _is_sink_call(node):
             return False
-        if any(_mentions(a, name) for a in node.args) or any(_mentions(k.value, name) for k in node.keywords):
+        if any(_loads_name(a, name) for a in node.args) or any(_loads_name(k.value, name) for k in node.keywords):
             return True
         # ``name.method(...)`` hands the copy to its own method (e.g. ``cfg2.apply()``): the object is used.
-        return isinstance(node.func, ast.Attribute) and node.func.attr != "model_copy" and _mentions(node.func.value, name)
+        return isinstance(node.func, ast.Attribute) and node.func.attr != "model_copy" and _loads_name(node.func.value, name)
     return False
 
 
@@ -106,7 +107,7 @@ def _escapes(func: ast.AST, name: str, _seen: frozenset[str] = frozenset()) -> b
         if _hands_on(node, name):
             return True
         # ``alias = name`` (or ``alias = name if c else other``) forwards the question to the alias.
-        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and not _is_update_copy(node.value) and _mentions(node.value, name):
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and not _is_update_copy(node.value) and _loads_name(node.value, name):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             if any(isinstance(t, ast.Name) and t.id not in seen and _escapes(func, t.id, seen) for t in targets):
                 return True

@@ -7,9 +7,10 @@ from pathlib import Path
 from .._core.aliases import ImportAliases
 from .._core.node_index import nodes_of
 from .._core.shared_helpers import head_name, module_statements
-from .._patch_calls import Replaced, StandIn, stand_ins
+from .._patch_calls import StandIn, stand_ins
 from ._base import walk_tree, Finding, is_test_file, _DEFAULT_EXCLUDE_DIRS, _dotted_module_path, _iter_py_files, _line_text, _read_src_lines, _safe_parse
 from ._batched import corpus_index, merge_max_by_key
+from .._patch_calls import patched_name
 
 __all__ = ["scan_stale_test_spy_arity"]
 
@@ -107,14 +108,6 @@ def _real_max_for(target: str, prod_call_max: dict[str, int]) -> "int | None":
     return max(hits) if hits else None
 
 
-def _target_of(replaced: Replaced, aliases: ImportAliases) -> str | None:
-    """The dotted name that a patch replaces; None for an attribute of a local object."""
-    owner = replaced.owner
-    if not isinstance(owner, str):
-        owner = (aliases.qualified_name(owner) or "") if aliases.is_imported(head_name(owner) or "") else ""
-    return f"{owner}.{replaced.name}" if owner else None
-
-
 def _find_spy_findings_in_test_file(
     tree: ast.Module,
     rel: str,
@@ -127,7 +120,7 @@ def _find_spy_findings_in_test_file(
     aliases = ImportAliases.from_tree(tree, package=_package_of(rel), scoped=True)
     for node in nodes_of(tree, ast.Call):
         for replaced, spy in stand_ins(node, tree):
-            target = _target_of(replaced, aliases)
+            target = patched_name(replaced, aliases)
             real_max = _real_max_for(target, prod_call_max) if target is not None else None
             if target is None or real_max is None:
                 continue

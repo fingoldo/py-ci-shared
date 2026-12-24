@@ -67,7 +67,7 @@ __all__ = [
 
 ENV_REFRESH_FLAG = "--refresh-import-env-mutation-baseline"
 
-_MUTATING_METHODS = frozenset({"setdefault", "update", "pop", "clear", "popitem"})
+_GLOBAL_STATE_WRITERS = frozenset({"setdefault", "update", "pop", "clear", "popitem"})
 _ENV_WRITERS = frozenset({"os.putenv", "os.unsetenv"})
 _ENV_WORDS = ("environ", "putenv", "unsetenv")
 
@@ -125,9 +125,9 @@ def import_time_env_mutations(tree: ast.Module) -> list[tuple[int, str]]:
             hit = any(isinstance(t, ast.Subscript) and _is_environ(t.value, aliases) for t in node.targets)
         elif isinstance(node, ast.Call):
             f = node.func
-            hit = (isinstance(f, ast.Attribute) and ((f.attr in _MUTATING_METHODS and _is_environ(f.value, aliases)) or f.attr in ("putenv", "unsetenv"))) or (
-                aliases.qualified_name(f) in _ENV_WRITERS
-            )
+            hit = (
+                isinstance(f, ast.Attribute) and ((f.attr in _GLOBAL_STATE_WRITERS and _is_environ(f.value, aliases)) or f.attr in ("putenv", "unsetenv"))
+            ) or (aliases.qualified_name(f) in _ENV_WRITERS)
         if hit:
             out.append((getattr(node, "lineno", 0), unparse_stable(node)[:160]))
     return sorted(out)

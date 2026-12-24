@@ -383,3 +383,15 @@ def postorder_fold(root: ast.AST, children: "Callable[[ast.AST], list[ast.AST]]"
             pending.append((node, True))
             pending.extend((kid, False) for kid in reversed(kids))
     return values[id(root)]
+
+
+def ids_leading_to(tree: ast.Module, *types: "type") -> "frozenset[int]":
+    """Ids of the nodes of *types* and of all their ancestors. A subtree whose root is not among them holds no such node, so a visitor can skip it."""
+    parents = parent_map(tree)
+    out: "set[int]" = set()
+    for node in nodes_of(tree, *types):
+        current: "Optional[ast.AST]" = node
+        while current is not None and id(current) not in out:
+            out.add(id(current))
+            current = parents.get(id(current))
+    return frozenset(out)

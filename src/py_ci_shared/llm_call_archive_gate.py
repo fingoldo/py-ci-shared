@@ -208,7 +208,7 @@ def _generate_call_lines(source: "str | ast.Module", methods: frozenset[str]) ->
     )
 
 
-def _names_in(source: "str | ast.Module") -> set[str]:
+def _names_and_imports_in(source: "str | ast.Module") -> set[str]:
     """Every name the module mentions; an imported one counts under its own name and under the one it is given here."""
     names: set[str] = set()
     for node in _fast_walk(_tree_of(source)):
@@ -243,7 +243,7 @@ def find_generate_calls_without_archive(
         if not _mentions(source, generate_methods):
             continue
         lines = _generate_call_lines(tree, generate_methods)
-        if lines and not (markers & _names_in(tree)):
+        if lines and not (markers & _names_and_imports_in(tree)):
             found[_rel(path, repo_root)] = lines
     return found
 

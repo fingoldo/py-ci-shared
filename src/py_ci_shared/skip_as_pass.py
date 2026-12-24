@@ -44,10 +44,10 @@ from ._core.source import indent_width, text_lines
 from ._shell_blocks import TOP_LEVEL, Statement, parse_shell, workflow_run_scripts
 from ._text_ratchet import DEFAULT_BASELINE_DIR, enforce_findings, normalize_line, record_finding, require_text_floor, text_scan
 
-__all__ = ["SKIP_DIRS", "find_skip_as_pass", "assert_no_new_skip_as_pass"]
+__all__ = ["TOOLING_DIRS", "find_skip_as_pass", "assert_no_new_skip_as_pass"]
 
 #: Top-level directories whose scripts are guards.
-SKIP_DIRS = ("tool", "tools", "scripts", ".githooks", ".github")
+TOOLING_DIRS = ("tool", "tools", "scripts", ".githooks", ".github")
 
 # The printed message begins with the status word: a warning that merely contains "skipped" is not a skip marker.
 _PRINTS_SKIPPED = re.compile(r"\b(?:echo|printf|print|puts|Write-Host|Write-Output)\b\s*\(?\s*(?:-[a-zA-Z]+\s+)?[\"']?(?i:skip(?:ped|ping|s)?)\b")
@@ -149,10 +149,10 @@ def _skip_lines(rel: str, text: str, found: dict[str, str]) -> None:
 
 
 def find_skip_as_pass(root: Union[str, Path], *, min_files: int = 1) -> dict[str, str]:
-    """``{key: description}`` for every SKIPPED-then-exit-0 block under :data:`SKIP_DIRS` of *root*.
+    """``{key: description}`` for every SKIPPED-then-exit-0 block under :data:`TOOLING_DIRS` of *root*.
 
     Raises ``CorpusError`` when fewer than *min_files* files lie under those directories (see :func:`require_text_floor`)."""
-    files, found = text_scan(root, ("*",), under=SKIP_DIRS)
+    files, found = text_scan(root, ("*",), under=TOOLING_DIRS)
     # Unreadable files are in the corpus too (text_scan returns them as findings): they count toward the floor.
     require_text_floor("skip_as_pass", len(files) + len(found), min_files=min_files, root=root)
     for file in files:

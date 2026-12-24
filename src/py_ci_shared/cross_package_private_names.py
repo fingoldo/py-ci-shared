@@ -56,6 +56,7 @@ from ._core.shared_helpers import head_name as _head
 from ._core.shared_helpers import is_test_path
 from ._core.source import spelled_out
 from ._core.aliases import module_file
+from ._core.shared_helpers import is_private_name
 
 __all__ = ["AMBIGUOUS_RULE", "RULE", "assert_cross_package_private_names", "find_cross_package_private_names"]
 
@@ -99,10 +100,6 @@ def _top_level_names(root: Path) -> frozenset[str]:
     names = {p.stem for p in root.glob("*.py")}
     names |= {p.name for p in root.iterdir() if p.is_dir() and (p / "__init__.py").is_file()}
     return frozenset(names)
-
-
-def _is_private(name: str) -> bool:
-    return name.startswith("_") and name != "_" and not (name.startswith("__") and name.endswith("__"))
 
 
 def _type_checking(test: ast.expr) -> bool:
@@ -221,7 +218,7 @@ def _candidate_nodes(parsed: ParsedFile) -> "list[ast.AST]":
     A module with no ``TYPE_CHECKING`` has all its nodes at runtime, so the type index answers (no walk of every node); one that has it keeps the walk that skips the guarded body."""
     if "TYPE_CHECKING" in spelled_out(parsed.source):
         return list(_runtime_nodes(parsed.tree))
-    return [*import_statements(parsed.tree), *(n for n in nodes_of(parsed.tree, ast.Attribute) if _is_private(n.attr))]
+    return [*import_statements(parsed.tree), *(n for n in nodes_of(parsed.tree, ast.Attribute) if is_private_name(n.attr))]
 
 
 def _reaches_in(parsed: ParsedFile, importer: _Package, owners: _Owners, cache: "_AliasCache") -> list[Finding]:
@@ -231,8 +228,8 @@ def _reaches_in(parsed: ParsedFile, importer: _Package, owners: _Owners, cache: 
     reaches: list[tuple[str, str, int]] = []
     for node in nodes:
         if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-            reaches.extend((node.module, a.name, node.lineno) for a in node.names if _is_private(a.name))
-        elif isinstance(node, ast.Attribute) and _is_private(node.attr):
+            reaches.extend((node.module, a.name, node.lineno) for a in node.names if is_private_name(a.name))
+        elif isinstance(node, ast.Attribute) and is_private_name(node.attr):
             module = _module_of_attribute(node, aliases, importer, owners)
             if module is not None:
                 reaches.append((module, node.attr, node.lineno))

@@ -50,6 +50,8 @@ from ._core import Baseline, Finding, ImportAliases, child_nodes, scan_python
 from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import ASSIGNMENTS, assigned_names
 from ._core.source import spelled_out
+from ._core.shared_helpers import callee_name
+from ._core.shared_helpers import module_constants
 
 __all__ = ["RULE", "assert_constant_fallback_cache_key", "find_constant_fallback_cache_key"]
 
@@ -75,15 +77,6 @@ def _is_literal(node: Optional[ast.AST], constants: dict[str, ast.AST], depth: i
     return False
 
 
-def _module_constants(tree: ast.Module) -> dict[str, ast.AST]:
-    return {name: value for node in tree.body for name, value in assigned_names(node)}
-
-
-def _decorator_text(node: ast.expr) -> str:
-    target = node.func if isinstance(node, ast.Call) else node
-    return target.attr if isinstance(target, ast.Attribute) else target.id if isinstance(target, ast.Name) else ""
-
-
 def _own(scope: ast.AST) -> list[ast.AST]:
     out: list[ast.AST] = []
     stack = list(child_nodes(scope))
@@ -100,7 +93,7 @@ _Func = Union[ast.FunctionDef, ast.AsyncFunctionDef]
 
 def _is_key_function(func: _Func) -> bool:
     """Does the name or a decorator of *func* mark it as a digest / cache-key builder?"""
-    return bool(_NAME.search(func.name)) or any(_DECORATOR.search(_decorator_text(d)) for d in func.decorator_list)
+    return bool(_NAME.search(func.name)) or any(_DECORATOR.search(callee_name(d) or "") for d in func.decorator_list)
 
 
 def _none_is_documented(func: _Func) -> bool:
@@ -167,7 +160,7 @@ def _visit_functions(node: ast.AST, prefix: str, constants: dict[str, ast.AST], 
 
 def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, lines: Optional[list[str]] = None) -> list[Finding]:  # noqa: ARG001 - matcher table: every matcher takes (node, aliases)
     """The findings in one parsed file. ``lines`` are its source lines, for the suppression comment."""
-    return _visit_functions(tree, "", _module_constants(tree), rel, lines or [])
+    return _visit_functions(tree, "", module_constants(tree), rel, lines or [])
 
 
 def find_constant_fallback_cache_key(

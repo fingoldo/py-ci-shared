@@ -38,10 +38,13 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, nodes_of, scan_python, walk
+from ._core import Baseline, Finding, ImportAliases, nodes_of, walk
 from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import ASSIGNMENTS, assigned_names, value_behind
 from .cuda_launch_geometry import _int_literal, _launch_block
+from ._core.scan import by_line, findings_under
+from ._core import ParsedFile
+from ._core.shared_helpers import identifiers_in
 
 __all__ = ["MARKER", "RULE", "assert_cuda_grid_caps", "find_cuda_grid_caps"]
 
@@ -54,12 +57,8 @@ _CONST_NAME = re.compile(r"BLOCKS|GRID_X", re.IGNORECASE)
 _HOPS = 2
 
 
-def _names_in(node: ast.AST) -> "set[str]":
-    return {n.id for n in walk(node) if isinstance(n, ast.Name)} | {n.attr for n in walk(node) if isinstance(n, ast.Attribute)}
-
-
 def _is_sm_aware(node: ast.AST) -> bool:
-    if any(_SM_NAME.search(name) for name in _names_in(node)):
+    if any(_SM_NAME.search(name) for name in identifiers_in(node)):
         return True
     return any(isinstance(n, ast.Constant) and isinstance(n.value, str) and _SM_NAME.search(n.value) for n in walk(node))
 
@@ -189,7 +188,8 @@ def _constant_findings(module: _Module) -> "list[Finding]":
     return out
 
 
-def _findings_in(tree: ast.Module, rel: str, lines: "list[str]") -> "list[Finding]":
+def _findings_in(parsed: ParsedFile) -> "list[Finding]":
+    tree, rel, lines = parsed.tree, parsed.rel, parsed.lines
     module = _Module(tree, lines, rel)
     found: "list[Finding]" = []
     seen_calls: "set[int]" = set()
@@ -220,12 +220,7 @@ def find_cuda_grid_caps(
 
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that cannot be read or parsed (unless *allow_unparsed*).
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: "list[Finding]" = []
-    for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.lines))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return findings_under(root, _findings_in, order=by_line, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
 
 
 def assert_cuda_grid_caps(

@@ -95,7 +95,7 @@ from typing import Any, Optional
 from ._core.paths import display_root
 from ._core.outcome import add_note
 from ._core import Baseline as CoreBaseline
-from ._core import refresh_requested, register_refresh_options
+from ._core import refresh_requested
 from ._core.scratch import copy_tree, scratch_dir
 from ._mutation_cache import _cache_lock as _cache_lock
 from ._mutation_cache import _load_cached_run, _store_cached_run
@@ -155,6 +155,7 @@ from ._mutation_sweep import (
     _SweepState,
 )
 from ._mutation_worker import _CRASH_EXCEPTIONS as _CRASH_EXCEPTIONS
+from ._core.refresh import refresh_option_registrar
 
 logger = logging.getLogger(__name__)
 
@@ -660,9 +661,7 @@ def _own_sandbox(repo_root: Path) -> Iterator[Path]:
         yield parent / repo_root.name
 
 
-def register_refresh_option(parser: Any) -> None:
-    """Add ``--refresh-mutation-survivors-baseline`` (and the shared ``--py-ci-refresh``) to a repo's pytest options."""
-    register_refresh_options(parser, flags=(REFRESH_FLAG,), help_suffix="accepted mutation survivors")
+register_refresh_option = refresh_option_registrar(REFRESH_FLAG, "accepted mutation survivors")
 
 
 def sweep_files(

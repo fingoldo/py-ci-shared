@@ -54,7 +54,7 @@ RULE = "statement-without-engine-test"
 GATE = "statement_real_engine_coverage"
 
 
-def _names_in(node: ast.AST) -> set[str]:
+def _names_and_imports_in(node: ast.AST) -> set[str]:
     """Every identifier *node* reads or imports: names, attributes and the original name of an imported symbol."""
     out: set[str] = set()
     for sub in shared_walk(node):
@@ -88,11 +88,11 @@ def _module_marked(tree: ast.Module, markers: frozenset[str]) -> bool:
 def _marked_names(tree: ast.Module, markers: frozenset[str]) -> set[str]:
     """What a marker-tier file references: all of it under a module ``pytestmark``, else the marked defs and classes only."""
     if _module_marked(tree, markers):
-        return _names_in(tree)
+        return _names_and_imports_in(tree)
     out: set[str] = set()
     for node in shared_walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and any(_is_marker(d, markers) for d in node.decorator_list):
-            out |= _names_in(node)
+            out |= _names_and_imports_in(node)
     return out
 
 
@@ -119,7 +119,7 @@ def _engine_names(
         unparsed += scan.unparsed
         tier_files += scan.parsed_count
         for parsed in scan:
-            names |= _names_in(parsed.tree)
+            names |= _names_and_imports_in(parsed.tree)
     if engine_markers:
         scan = scan_python([_resolve(root, e) for e in marker_search_dirs], exclude=DEFAULT_EXCLUDE, use_git=use_git)
         unparsed += scan.unparsed

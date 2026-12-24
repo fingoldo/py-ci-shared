@@ -37,6 +37,7 @@ from typing import Optional, Union
 from ._core import Baseline, Finding, ImportAliases, nodes_of, scan_python
 from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import assigned_names
+from ._core.vocabulary import CUPY_NAMES
 
 __all__ = ["MARKER", "RULE", "assert_cuda_launch_geometry", "find_cuda_launch_geometry"]
 
@@ -86,7 +87,7 @@ def _is_launch(call: ast.Call) -> bool:
     )
 
 
-_ARRAY_MODULES = frozenset({"np", "cp", "numpy", "cupy", "jnp", "torch", "pd", "pandas", "itertools"})
+_ARRAY_MODULES = CUPY_NAMES | {"np", "numpy", "jnp", "torch", "pd", "pandas", "itertools"}
 _MIN_LOOSE_BLOCK = (
     32  # a loose launch (below) is reported only for a block of at least a warp: a tuple of 2 or 3 in the second slot of a call is usually a shape
 )

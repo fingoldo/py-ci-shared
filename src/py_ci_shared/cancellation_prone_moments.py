@@ -43,10 +43,13 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core.scopes import own_nodes
-from ._core import Baseline, Finding, ImportAliases, child_nodes, nodes_of, scan_python
+from ._core import Baseline, Finding, child_nodes, nodes_of
 from ._core import walk as shared_walk
 from ._core.markers import has_marker, own_lines
 from ._core.call_names import call_name as _call_name
+from ._core.scan import by_line, findings_under
+from ._core import ParsedFile
+from ._core.shared_helpers import dotted_key
 
 __all__ = ["RULE", "assert_cancellation_prone_moments", "find_cancellation_prone_moments"]
 
@@ -120,27 +123,16 @@ def _contains(node: ast.AST, pred) -> bool:
     return any(pred(n) for n in shared_walk(node))
 
 
-def _key(node: ast.AST) -> str:
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        base = _key(node.value)
-        return f"{base}.{node.attr}" if base else ""
-    if isinstance(node, ast.Subscript):
-        return _key(node.value)
-    return ""
-
-
-def _mentions(node: ast.AST, names: set[str]) -> bool:
-    return bool(names) and _contains(node, lambda n: isinstance(n, (ast.Name, ast.Attribute)) and _key(n) in names)
+def _reads_one_of(node: ast.AST, names: set[str]) -> bool:
+    return bool(names) and _contains(node, lambda n: isinstance(n, (ast.Name, ast.Attribute)) and dotted_key(n) in names)
 
 
 def _record_accumulator(node: ast.AugAssign, power: set[str], first: set[str]) -> None:
     """File the target of ``acc += value`` as a power-sum or a first-power accumulator."""
     if _is_power(node.value) or _is_power_sum_call(node.value):
-        power.add(_key(node.target))
+        power.add(dotted_key(node.target))
     elif isinstance(node.value, (ast.Name, ast.Subscript, ast.Attribute)):
-        first.add(_key(node.target))
+        first.add(dotted_key(node.target))
 
 
 def _named_assignments(node: ast.AST) -> list[tuple[str, ast.AST]]:
@@ -148,7 +140,7 @@ def _named_assignments(node: ast.AST) -> list[tuple[str, ast.AST]]:
     if not isinstance(node, (ast.Assign, ast.AnnAssign)) or node.value is None:
         return []
     targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-    return [(_key(t), node.value) for t in targets if _key(t) and not isinstance(t, ast.Subscript)]
+    return [(dotted_key(t), node.value) for t in targets if dotted_key(t) and not isinstance(t, ast.Subscript)]
 
 
 def _propagate_names(assigns: list[tuple[str, ast.AST]], power: set[str], first: set[str]) -> None:
@@ -157,9 +149,9 @@ def _propagate_names(assigns: list[tuple[str, ast.AST]], power: set[str], first:
         for name, value in assigns:
             if name in power or name in first:
                 continue
-            if _contains(value, _is_power_sum_call) or _mentions(value, power):
+            if _contains(value, _is_power_sum_call) or _reads_one_of(value, power):
                 power.add(name)
-            elif _contains(value, _is_first_sum_call) or _mentions(value, first):
+            elif _contains(value, _is_first_sum_call) or _reads_one_of(value, first):
                 first.add(name)
 
 
@@ -169,7 +161,7 @@ def _classify(own: list[ast.AST]) -> tuple[set[str], set[str]]:
     first: set[str] = set()
     assigns: list[tuple[str, ast.AST]] = []
     for node in own:
-        if isinstance(node, ast.AugAssign) and isinstance(node.op, ast.Add) and _key(node.target):
+        if isinstance(node, ast.AugAssign) and isinstance(node.op, ast.Add) and dotted_key(node.target):
             _record_accumulator(node, power, first)
         elif isinstance(node, (ast.Assign, ast.AnnAssign)):
             assigns.extend(_named_assignments(node))
@@ -192,7 +184,7 @@ def _squared_mean(term: ast.AST, first: set[str]) -> bool:
     """Does the term hold a mean-like quantity to the second or third power (``m**2``, ``m*m``, ``n*m*m``, ``s*s/n``)?"""
 
     def meanlike(node: ast.AST) -> bool:
-        return not _centred(node) and (_mentions(node, first) or _contains(node, _is_first_sum_call))
+        return not _centred(node) and (_reads_one_of(node, first) or _contains(node, _is_first_sum_call))
 
     for node in shared_walk(term):
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow):
@@ -208,7 +200,7 @@ def _squared_mean(term: ast.AST, first: set[str]) -> bool:
 
 def _power_term(term: ast.AST, power: set[str]) -> bool:
     """A term built on ONE power sum; a product of two distinct ones (``M00*M11 - M01*M01``) is a 2x2 determinant."""
-    names = {_key(n) for n in shared_walk(term) if isinstance(n, (ast.Name, ast.Attribute)) and _key(n) in power}
+    names = {dotted_key(n) for n in shared_walk(term) if isinstance(n, (ast.Name, ast.Attribute)) and dotted_key(n) in power}
     if len(names) > 1:
         return False
     return bool(names) or _contains(term, _is_power_sum_call)
@@ -275,8 +267,9 @@ def _scope_findings(scope: ast.AST, own: list[ast.AST], rel: str, lines: list[st
     return out
 
 
-def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, lines: Optional[list[str]] = None) -> list[Finding]:  # noqa: ARG001 - matcher table: every matcher takes (node, aliases)
+def _findings_in(parsed: ParsedFile) -> list[Finding]:
     """The findings in one parsed file. ``lines`` are its source lines, for the suppression comment."""
+    tree, rel, lines = parsed.tree, parsed.rel, parsed.lines
     lines = lines or []
     out: list[Finding] = []
     if not _tree_may_cancel(tree):
@@ -303,15 +296,7 @@ def find_cancellation_prone_moments(
     when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that cannot be read or parsed (unless
     *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    skipped = tuple(exclude)
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        if any(fragment in parsed.rel for fragment in skipped):
-            continue
-        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.lines))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return findings_under(root, _findings_in, order=by_line, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, exclude=exclude)
 
 
 def assert_cancellation_prone_moments(

@@ -62,7 +62,7 @@ DRIVERS = frozenset(
         "pyodbc",
     }
 )
-_OPENERS = frozenset({"connect", "create_pool"})
+_CONNECTING_CALLS = frozenset({"connect", "create_pool"})
 _ENGINES = frozenset({"create_engine", "create_async_engine"})
 #: What runs before each test of a class.
 _SET_UPS = frozenset({"setUp", "asyncSetUp", "setUpClass", "setup_method", "setup_class"})
@@ -581,7 +581,7 @@ class _Looking:
 def opens_a_database(call: ast.Call, aliases: ImportAliases) -> bool:
     """``sqlite3.connect(path)``, also renamed, imported by its name, or through the module that imported the driver (``store.sqlite3.connect``)."""
     *owner, last = (aliases.qualified_name(call.func) or "").split(".")
-    return last in _OPENERS and not DRIVERS.isdisjoint(owner)
+    return last in _CONNECTING_CALLS and not DRIVERS.isdisjoint(owner)
 
 
 def _calls(node: ast.AST) -> "Iterator[ast.Call]":
@@ -662,7 +662,7 @@ class SuiteFile:
         stands a spy or a redirection in its place, not a mock."""
         found: "set[str]" = set()
         keeps = any(
-            isinstance(node, ast.Assign) and isinstance(node.value, ast.Attribute) and node.value.attr in _OPENERS for node in walk(root)
+            isinstance(node, ast.Assign) and isinstance(node.value, ast.Attribute) and node.value.attr in _CONNECTING_CALLS for node in walk(root)
         ) and root is not self.tree
         for node in walk(root):
             if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):  # sqlite3.connect = fake
@@ -672,7 +672,7 @@ class SuiteFile:
                     owner = replaced.owner if isinstance(replaced.owner, str) else self.aliases.qualified_name(replaced.owner)
                     found.add(f"{owner}.{replaced.name}")
         if keeps:
-            found = {dotted for dotted in found if dotted.rpartition(".")[2] not in _OPENERS}
+            found = {dotted for dotted in found if dotted.rpartition(".")[2] not in _CONNECTING_CALLS}
         return found | self._replaced_modules(root)
 
     def _replaced_modules(self, root: ast.AST) -> "set[str]":
@@ -688,7 +688,7 @@ class SuiteFile:
         for root in (self.tree,) if roots is None else roots:
             for dotted in self._replaced(root):
                 owner, _, name = dotted.rpartition(".")
-                if name in DRIVERS or (name in _OPENERS and (owner in module_names or not DRIVERS.isdisjoint(owner.split(".")))):
+                if name in DRIVERS or (name in _CONNECTING_CALLS and (owner in module_names or not DRIVERS.isdisjoint(owner.split(".")))):
                     return True
         return False
 

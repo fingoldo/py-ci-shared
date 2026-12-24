@@ -17,17 +17,17 @@ strings), or a name imported from a module outside the scan (``p.kind is inspect
 from __future__ import annotations
 
 import ast
-from ._core.ast_try import TRY_NODES
 from ._core.unparse import unparse_stable
 import logging
 import os
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Optional
 
 from ._core import ImportAliases, ParsedFile, ScanResult, relative_posix, scan_python
 from ._core.node_index import binop_operands, nodes_of
 from ._core.node_index import walk as _fast_walk
+from ._core.shared_helpers import module_statements
 
 __all__ = ["assert_no_identity_comparisons", "find_identity_comparisons", "string_constant_names"]
 
@@ -53,29 +53,12 @@ def _stringish(node: ast.AST, known: "set[str] | frozenset[str]" = frozenset()) 
     return False
 
 
-def _scope_statements(body: list[ast.stmt]) -> Iterator[ast.stmt]:
-    """Statements that bind in this scope: *body* and the bodies of its ``if``/``try``/``with``/loops, not nested defs."""
-    stack = list(body)
-    while stack:
-        node = stack.pop(0)
-        yield node
-        if isinstance(node, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)):
-            stack.extend(node.body)
-            stack.extend(getattr(node, "orelse", []))
-        elif isinstance(node, TRY_NODES):
-            stack.extend(getattr(node, "body", []))
-            for handler in getattr(node, "handlers", []):
-                stack.extend(handler.body)
-            stack.extend(getattr(node, "orelse", []))
-            stack.extend(getattr(node, "finalbody", []))
-
-
 def _bound_strings(body: list[ast.stmt]) -> set[str]:
     """Names bound in this scope to a string/bytes value: ``X = "a"``, ``X: str = f"..."``, ``A, B = "a", "b"``, and
     ``Y = X + "suffix"`` where ``X`` is one of them."""
     names: set[str] = set()
     rebound: set[str] = set()  # names the scope also binds to something that is not a string: not a constant
-    for node in _scope_statements(body):
+    for node in module_statements(body):
         if isinstance(node, ast.Assign):
             for target in node.targets:
                 found = _pairs(target, node.value, names)

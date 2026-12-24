@@ -34,6 +34,7 @@ from typing import Optional, Union
 from ._core import Baseline, Finding, ImportAliases, child_nodes, scan_python
 from ._core import walk as shared_walk
 from ._core.markers import has_marker, own_lines
+from ._core.shared_helpers import reads_any_name
 
 __all__ = ["DEFAULT_GROUP_PARAMS", "DEFAULT_SPLITTERS", "RULE", "SUPPRESSION", "assert_group_blind_split", "find_group_blind_split"]
 
@@ -53,16 +54,12 @@ def _params(func: Union[ast.FunctionDef, ast.AsyncFunctionDef]) -> list[str]:
     return names
 
 
-def _mentions(node: ast.AST, names: Collection[str]) -> bool:
-    return any(isinstance(n, ast.Name) and n.id in names for n in shared_walk(node))
-
-
 def _guarded_by_groups_test(call: ast.Call, parents: dict[int, ast.AST], func: ast.AST, group_names: Collection[str]) -> bool:
     cur = parents.get(id(call))
     while cur is not None and cur is not func:
-        if isinstance(cur, ast.If) and _mentions(cur.test, group_names):
+        if isinstance(cur, ast.If) and reads_any_name(cur.test, group_names):
             return True
-        if isinstance(cur, ast.IfExp) and _mentions(cur.test, group_names):
+        if isinstance(cur, ast.IfExp) and reads_any_name(cur.test, group_names):
             return True
         cur = parents.get(id(cur))
     return False
@@ -88,7 +85,7 @@ def _findings_in(
             name = aliases.called(call)
             if not aliases.is_called(call, splitters) or call.lineno in seen:
                 continue
-            if any(kw.arg == "groups" for kw in call.keywords) or _mentions(call, mine):
+            if any(kw.arg == "groups" for kw in call.keywords) or reads_any_name(call, mine):
                 continue
             if _guarded_by_groups_test(call, parents, func, mine):
                 continue

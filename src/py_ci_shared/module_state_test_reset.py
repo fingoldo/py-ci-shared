@@ -30,13 +30,14 @@ from typing import Optional, Union
 from ._core import DEFAULT_EXCLUDE, Baseline, Finding, scan_python
 from ._core import walk as shared_walk
 from ._core.shared_helpers import assigned_names, stored_targets
+from ._core.vocabulary import CONTAINER_CONSTRUCTORS, MAPPING_MUTATORS
 
 __all__ = ["RULE", "assert_module_state_test_reset", "find_module_state_test_reset"]
 
 RULE = "module-state-no-test-reset"
 
-_CONTAINER_CALLS = frozenset({"dict", "list", "set", "defaultdict", "OrderedDict", "deque", "Counter"})
-_MUTATORS = frozenset({"append", "add", "update", "extend", "setdefault", "pop", "popitem", "remove", "discard", "insert", "appendleft", "popleft", "clear"})
+_CONTAINER_CALLS = CONTAINER_CONSTRUCTORS
+_MUTATORS = MAPPING_MUTATORS | {"append", "add", "extend", "setdefault", "remove", "discard", "insert", "appendleft", "popleft", "clear"}
 _NOT_PRODUCTION = frozenset({"tests", "test", "testing", "scripts", "probes", "benchmarks", "examples", "docs", "migrations"})
 
 

@@ -322,18 +322,6 @@ def test_a_block_that_never_lets_the_rest_run(block):
     assert leaves(ast.parse(block).body, aliases) is BLOCKS[block]
 
 
-# Both lists may only shrink: take a name out when its copies become one definition, never add one (share the definition instead).
-EQUAL_BODIES = [
-    "_balanced", "_decorator_name", "_final", "_key", "_module_scope", "_target", "find_cancellation_prone_moments",
-    "find_cuda_barrier_divergence", "find_cuda_block_slack_declared", "find_cuda_device_idioms", "find_lock_held_across_io",
-]
-DRIFTED_CONSTANTS = [
-    "SKIP_DIRS", "TEST_DIR_NAMES", "_ADDERS", "_ARRAY_MODULES", "_BROAD", "_CONTAINERS", "_CONTAINER_CALLS", "_DEFAULT_EXCLUDE",
-    "_DICT_FACTORIES", "_EXIT_CALLS", "_HASH_SUFFIXES", "_IMPORT_ERRORS", "_JIT_NAMES", "_LOG_METHODS", "_MUTATING_METHODS",
-    "_MUTATORS", "_OPENERS", "_PARAMETERS", "_SEED_KEYWORDS", "_SETUP_NAMES", "_SKIP_DIRS", "_STREAMS", "_TEXT_METHODS",
-]
-
-
 def _copies() -> tuple[list[str], list[str]]:
     """Module-level functions with equal bodies in two modules under any name, and constant names whose sets of words overlap and differ."""
     package = Path(py_ci_shared.__file__).parent
@@ -360,5 +348,5 @@ def _copies() -> tuple[list[str], list[str]]:
 
 def test_no_new_equal_body_and_no_new_drifted_constant():
     equal, drifted = _copies()
-    assert equal == EQUAL_BODIES
-    assert drifted == DRIFTED_CONSTANTS
+    assert equal == [], "give each of these one definition and import it"
+    assert drifted == [], "declare the common words once in _core/vocabulary.py, or name two different questions differently"

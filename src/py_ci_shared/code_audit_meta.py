@@ -48,8 +48,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ._core.outcome import refreshed_skip
-from ._core import BaselineGrowthError, EmptyScanError, dump_json, load_json, refresh_requested, register_refresh_options, write_ratchet
+from ._core import BaselineGrowthError, EmptyScanError, dump_json, load_json, refresh_requested, write_ratchet
 from ._core.source import text_lines
+from ._core.refresh import refresh_option_registrar
 
 if TYPE_CHECKING:
     from .code_audit import Finding
@@ -77,18 +78,7 @@ DEFAULT_EXCLUDE_DIRS: frozenset[str] = frozenset(
 )
 
 
-def register_refresh_option(parser: Any) -> None:
-    """Register ``--refresh-code-audit-baseline`` (and the shared ``--py-ci-refresh``) as boolean flags.
-
-    pytest rejects unrecognized CLI options before test code runs
-    (independent of ``--strict-config``, which only affects INI parsing),
-    so every consuming repo's conftest.py must call this from its own
-    ``pytest_addoption`` -- there is no way to register an option from
-    inside a plugin/module that isn't itself a conftest.py or a real
-    pytest plugin entry point. Idempotent; a thin wrapper over
-    ``py_ci_shared._core.register_refresh_options``.
-    """
-    register_refresh_options(parser, [REFRESH_FLAG], help_suffix="code-audit baseline JSON")
+register_refresh_option = refresh_option_registrar(REFRESH_FLAG, "code-audit baseline JSON")
 
 
 def _legacy_key(f: "Finding") -> str:

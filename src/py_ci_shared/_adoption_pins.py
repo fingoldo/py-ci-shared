@@ -108,7 +108,7 @@ def _pin_from_requirement(req: str, rel: str, line: int, location: str) -> Optio
     return None
 
 
-def _line_of(lines: list[str], needle: str, used: set[int]) -> int:
+def _next_unused_line(lines: list[str], needle: str, used: set[int]) -> int:
     for i, ln in enumerate(lines, 1):
         if needle in ln and i not in used:
             used.add(i)
@@ -143,7 +143,7 @@ def _pyproject_pins(path: Path, root: Path) -> list[Pin]:
     for req in _dependency_strings(data):
         pin = _pin_from_requirement(req, rel, 0, "pyproject")
         if pin is not None:
-            pins.append(_with_line(pin, _line_of(lines, f'"{req}"', used) if f'"{req}"' in text else _line_of(lines, req, used)))
+            pins.append(_with_line(pin, _next_unused_line(lines, f'"{req}"', used) if f'"{req}"' in text else _next_unused_line(lines, req, used)))
     tool = data.get("tool", {}) if isinstance(data.get("tool"), dict) else {}
     poetry = tool.get("poetry", {}) or {}
     for table in [poetry.get("dependencies", {}), poetry.get("dev-dependencies", {})] + [
@@ -151,13 +151,13 @@ def _pyproject_pins(path: Path, root: Path) -> list[Pin]:
     ]:
         for name, spec in (table or {}).items():
             if _PKG_NAME.match(name):
-                pins.append(_with_line(_source_table_pin(spec, rel), _line_of(lines, name, used)))
+                pins.append(_with_line(_source_table_pin(spec, rel), _next_unused_line(lines, name, used)))
     for name, spec in ((tool.get("uv", {}) or {}).get("sources", {}) or {}).items():
         if _PKG_NAME.match(name):
-            pins.append(_with_line(_source_table_pin(spec, rel), _line_of(lines, name, used)))
+            pins.append(_with_line(_source_table_pin(spec, rel), _next_unused_line(lines, name, used)))
     extend = (tool.get("ruff", {}) or {}).get("extend")
     if isinstance(extend, str) and "py-ci-shared" in extend and not extend.startswith("$"):
-        pins.append(_pin(rel, _line_of(lines, extend, used), "pyproject", "ruff-extend", None, sibling=True))
+        pins.append(_pin(rel, _next_unused_line(lines, extend, used), "pyproject", "ruff-extend", None, sibling=True))
     return pins
 
 

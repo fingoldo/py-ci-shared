@@ -7,13 +7,14 @@ from pathlib import Path
 from .._core.aliases import ImportAliases
 from .._core.shared_helpers import assigned_names
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, _subscript_index
+from .._core.vocabulary import CONTAINER_TYPE_NAMES
 
 __all__ = ["scan_settings_container_field_needs_nodecode"]
 
 # --- a settings container field whose before-validator never sees the environment ----------------
 
 # Annotations pydantic-settings treats as "complex": its env source JSON-decodes these before any validator.
-_CONTAINERS = frozenset({"list", "set", "frozenset", "dict", "tuple", "List", "Set", "FrozenSet", "Dict", "Tuple", "Sequence", "Mapping"})
+_CONTAINERS = CONTAINER_TYPE_NAMES
 
 
 def _split_annotated(ann: ast.expr, aliases: ImportAliases) -> tuple[ast.expr, list[ast.expr]]:

@@ -60,7 +60,8 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ._core.outcome import refreshed_skip
-from ._core import atomic_write_text, dump_json, load_json, refresh_requested, register_refresh_options
+from ._core import atomic_write_text, dump_json, load_json, refresh_requested
+from ._core.refresh import refresh_option_registrar
 
 __all__ = ["HASH_FORMAT", "REFRESH_FLAG", "assert_version_bumped_with_content", "content_hash", "register_refresh_option"]
 
@@ -71,15 +72,7 @@ REFRESH_FLAG = "--refresh-content-hash-version-baseline"
 HASH_FORMAT = 2
 
 
-def register_refresh_option(parser: Any) -> None:
-    """Register ``--refresh-content-hash-version-baseline`` (and the shared ``--py-ci-refresh``) as flags.
-
-    Same rationale as ``code_audit_meta.register_refresh_option``: pytest
-    rejects unrecognized CLI options before test code runs, so every
-    consuming repo's conftest.py must call this from its own
-    ``pytest_addoption``. A thin wrapper over ``_core.register_refresh_options``.
-    """
-    register_refresh_options(parser, [REFRESH_FLAG], help_suffix="content-hash/version-bump baseline JSON (bootstrapping only)")
+register_refresh_option = refresh_option_registrar(REFRESH_FLAG, "content-hash/version-bump baseline JSON (bootstrapping only)")
 
 
 def _in_ci() -> bool:

@@ -37,6 +37,7 @@ from ._core import Baseline, Finding, ImportAliases, child_nodes, scan_python, w
 from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import assigned
 from ._core.shared_helpers import final_name as _final
+from ._core.shared_helpers import final_name
 
 __all__ = ["RULE", "assert_state_before_work", "find_state_before_work"]
 
@@ -47,14 +48,6 @@ DEFAULT_COUNTER_REGEX = r"processed|written|inserted|saved|sent"
 DEFAULT_WORK_NAMES = frozenset({"write", "insert", "flush", "commit", "execute", "executemany", "save", "send", "put", "upsert"})
 _CLOCKS = frozenset({"time", "monotonic", "perf_counter", "time_ns", "monotonic_ns", "now", "utcnow", "today", "timestamp", "fromtimestamp"})
 _NOISE = frozenset({"print", "debug", "info", "warning", "warn", "error", "exception", "log", "isoformat", "strftime", "float", "int", "str", "round"})
-
-
-def _target_name(node: ast.AST) -> Optional[str]:
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        return node.attr
-    return None
 
 
 def _is_clock_value(value: ast.AST, aliases: ImportAliases) -> bool:
@@ -81,7 +74,7 @@ def _restored(fn: ast.AST, name: str) -> bool:
             for part in [*node.handlers, *[ast.Module(body=node.finalbody, type_ignores=[])]]:
                 for sub in walk(part):
                     targets = sub.targets if isinstance(sub, ast.Assign) else [sub.target] if isinstance(sub, (ast.AugAssign, ast.AnnAssign)) else []
-                    if any(_target_name(t) == name for t in targets):
+                    if any(final_name(t) == name for t in targets):
                         return True
     return False
 
@@ -105,11 +98,11 @@ def _statement_lists(tree: ast.Module) -> Iterable:
 
 def _classify(cur: ast.stmt, stamp: "re.Pattern[str]", counter: "re.Pattern[str]", aliases: ImportAliases) -> tuple:
     for target, value in assigned(cur):
-        name = _target_name(target)
+        name = final_name(target)
         if name and stamp.search(name) and _is_clock_value(value, aliases):
             return "stamp", name
     if isinstance(cur, ast.AugAssign) and isinstance(cur.op, ast.Add):
-        name = _target_name(cur.target)
+        name = final_name(cur.target)
         return ("counter", name) if name and counter.search(name) else (None, None)
     return None, None
 

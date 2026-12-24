@@ -72,7 +72,7 @@ from ._adoption_pins import (  # noqa: F401  (the pin vocabulary, re-exported fr
     _rel,
     _code_lines,
     _pin_from_requirement,
-    _line_of,
+    _next_unused_line,
     _dependency_strings,
     _pyproject_pins,
     _with_line,

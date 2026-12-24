@@ -44,6 +44,7 @@ from ._core.node_index import block_children, postorder_fold
 from ._core.markers import has_marker, own_lines
 from ._core.source import spelled_out
 from ._core.shared_helpers import assigned, assigned_names, true_when_none
+from ._core.vocabulary import SEED_KEYWORDS
 
 __all__ = ["DEFAULT_EXCLUDE_FRAGMENTS", "RULE", "assert_hardcoded_seed_in_library", "find_hardcoded_seed_in_library"]
 
@@ -53,7 +54,7 @@ DEFAULT_EXCLUDE_FRAGMENTS = ("tests/", "_benchmarks/")
 
 _SEED_PARAM_RE = re.compile(r"(?:^|_)(?:seed|random_state|random_generator|generator|rng|rs)s?(?:$|_)")
 _SEED_WORD = re.compile(r"(?:\b|_)(?:seed|random_state|random_generator|generator|rng|rs)s?(?:\b|_)")  # the parameter regex above, read off the text
-_SEED_KEYWORDS = frozenset({"random_state", "seed", "random_seed", "rng", "rand_state", "seed_value"})
+_SEED_KEYWORDS = SEED_KEYWORDS | {"rng", "rand_state", "seed_value"}
 _SEEDERS = frozenset(
     {
         "numpy.random.default_rng",

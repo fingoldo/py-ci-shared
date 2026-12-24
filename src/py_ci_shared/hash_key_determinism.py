@@ -40,6 +40,7 @@ from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import argument, assigned_names
 from ._core.source import spelled_out
 from ._gate_run import enforce_findings
+from ._core.vocabulary import TEST_DIR_NAMES
 
 __all__ = ["REFRESH_FLAG", "assert_hash_keys_are_deterministic", "find_unsorted_hash_keys"]
 
@@ -56,7 +57,7 @@ _WIRE_SINK_NAMES = frozenset(
 _WIRE_KEYWORDS = frozenset({"data", "content", "body"})
 _MAP_KEY_METHODS = frozenset({"get", "setdefault", "pop", "add", "__contains__"})
 _MARKER = "unsorted-ok"
-_DEFAULT_EXCLUDE = frozenset({"tests", "test", "testing"})
+_DEFAULT_EXCLUDE = TEST_DIR_NAMES | {"testing"}
 _NESTED = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
 _FunctionNode = Union[ast.FunctionDef, ast.AsyncFunctionDef, ast.Module]
 

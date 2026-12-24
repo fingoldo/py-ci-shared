@@ -10,6 +10,7 @@ from .._core.aliases import ImportAliases
 from .._core.ast_try import TRY_NODES
 from .._core.shared_helpers import assigned
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt, walk_nodes, child_nodes
+from .._core.shared_helpers import final_name
 
 __all__ = ["DEFAULT_AUDIBLE_FUNCTIONS", "DEFAULT_AUDIBLE_LOG_METHODS", "scan_non_neutral_except_fallback"]
 
@@ -194,15 +195,6 @@ def _own_nodes(handler: ast.ExceptHandler) -> "Iterator[ast.AST]":
         todo.extend(child_nodes(node))
 
 
-def _target_name(target: ast.AST) -> str:
-    """Best-effort display name for an assignment target."""
-    if isinstance(target, ast.Name):
-        return target.id
-    if isinstance(target, ast.Attribute):
-        return target.attr
-    return "<target>"
-
-
 def _node_substitutions(node: ast.AST, aliases: ImportAliases) -> list[str]:
     """Descriptions of every non-neutral literal this single node substitutes (usually zero or one)."""
     if isinstance(node, ast.Return) and node.value is not None:
@@ -210,7 +202,7 @@ def _node_substitutions(node: ast.AST, aliases: ImportAliases) -> list[str]:
         return [] if desc is None else [f"returns {desc}"]
     # `_max_err: float = 0.0` too: the annotated spelling this project's conventions mandate.
     described = [(target, _describe_literal(value, aliases)) for target, value in assigned(node)]
-    return [f"assigns {_target_name(target)} = {desc}" for target, desc in described if desc is not None][:1]
+    return [f"assigns {(final_name(target) or '<target>')} = {desc}" for target, desc in described if desc is not None][:1]
 
 
 def _substituted_literal(handler: ast.ExceptHandler, aliases: ImportAliases) -> str | None:

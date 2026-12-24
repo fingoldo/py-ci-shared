@@ -33,6 +33,7 @@ from typing import Optional, Union
 
 from ._core import Baseline, Finding, nodes_of, scan_python
 from ._core.markers import has_marker, own_lines
+from ._core.vocabulary import SEED_KEYWORDS
 
 __all__ = ["MARKER", "RULE", "assert_cuda_parity_test_shape", "find_cuda_parity_test_shape"]
 
@@ -46,7 +47,7 @@ _NOT_PARITY = re.compile(r"fall|dispatch|thresh|downgrad|demot|fail|clamp|probe|
 _SEED_NAME = re.compile(r"seed|rng|dataset|data|case", re.IGNORECASE)
 _RNG_CTORS = frozenset({"default_rng", "RandomState", "Generator", "seed", "manual_seed", "PCG64"})
 _RNG_METHODS = frozenset({"rand", "randn", "randint", "normal", "uniform", "standard_normal", "integers", "permutation", "choice", "random_sample", "standard_t"})
-_SEED_KEYWORDS = frozenset({"seed", "random_state", "random_seed"})
+_SEED_KEYWORDS = SEED_KEYWORDS
 _BACKEND_KEYWORDS = frozenset({"backend", "device", "impl", "implementation", "engine", "mode"})
 
 
@@ -64,7 +65,7 @@ def _leaf(call: ast.Call) -> str:
     return _dotted(call.func).rpartition(".")[2]
 
 
-def _names_in(node: ast.AST) -> "list[str]":
+def _identifiers_in_order(node: ast.AST) -> "list[str]":
     """The identifiers and attribute names under *node* (a comparison's operands)."""
     out: "list[str]" = []
     for sub in nodes_of(node, ast.Name, ast.Attribute):
@@ -110,7 +111,7 @@ def _is_parity_test(fn: "ast.FunctionDef | ast.AsyncFunctionDef") -> bool:
         names = [leaf]
         if _COMPARE.search(leaf):
             compares = True
-            names.extend(n for arg in (*call.args, *(k.value for k in call.keywords)) for n in _names_in(arg))
+            names.extend(n for arg in (*call.args, *(k.value for k in call.keywords)) for n in _identifiers_in_order(arg))
         names.extend(
             k.value.value for k in call.keywords if k.arg in _BACKEND_KEYWORDS and isinstance(k.value, ast.Constant) and isinstance(k.value.value, str)
         )

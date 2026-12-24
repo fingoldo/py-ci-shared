@@ -40,6 +40,7 @@ from ._core.gate_contract import check_scan
 from ._core.markers import marker_hint, marker_reason, own_lines
 from ._core.shared_helpers import assigned, assigned_names, constant_of, is_test_path
 from ._gate_report import scan_tree, skip_set
+from ._core.vocabulary import COLLECTION_ADDERS
 
 __all__ = ["MARKER", "RULE", "assert_thread_lifecycle", "find_thread_lifecycle"]
 
@@ -49,7 +50,7 @@ MARKER = "thread-ok"
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 #: Thread class -> the methods that end one of its objects.
 _ENDS = {"threading.Thread": frozenset({"join"}), "threading.Timer": frozenset({"join", "cancel"})}
-_ADDERS = frozenset({"append", "appendleft", "add", "extend"})
+_ADDERS = COLLECTION_ADDERS
 #: Methods and calls that hand out the elements of a container.
 _ELEMENTS = frozenset({"values", "items", "copy", "pop", "popleft", "get"})
 _WRAPPERS = frozenset({"list", "tuple", "set", "reversed", "sorted", "enumerate"})

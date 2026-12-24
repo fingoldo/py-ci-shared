@@ -56,6 +56,7 @@ from ._core.inputs import utc_now
 from ._core.source import comment_tokens, text_lines
 from ._core import DEFAULT_EXCLUDE, CorpusError, SourceReadError, iter_files, parse_text, read_source
 from ._core import walk as shared_walk
+from ._core.vocabulary import HASH_COMMENT_SUFFIXES
 
 __all__ = [
     "BlameError",
@@ -86,7 +87,7 @@ _NOT_ISSUE_KEYS = frozenset({"UTF", "UCS", "ISO", "SHA", "MD", "CP", "RFC", "PEP
 # statement has no terminator, so a bare call is enough there.
 _COMMENTED_CODE_RE = re.compile(rf"^\s*(?://+|#)\s*(?!{_MARKERS})[\w.]+\s*\([^;]*\)\s*[;,]\s*$", re.IGNORECASE)
 _COMMENTED_HASH_CALL_RE = re.compile(rf"^\s*#\s*(?!{_MARKERS})[\w.]+\s*\([^;]*\)\s*[;,]?\s*$", re.IGNORECASE)
-_HASH_SUFFIXES = frozenset({".py", ".sh", ".yaml", ".yml"})
+_HASH_SUFFIXES = HASH_COMMENT_SUFFIXES | {".py"}
 _DEFAULT_SUFFIXES = (".dart", ".py", ".ts", ".tsx", ".js", ".mjs", ".sh", ".sql", ".yaml", ".yml")
 #: Directory names never scanned, on top of the shared default set.
 DEFAULT_SKIP_DIRS: frozenset[str] = DEFAULT_EXCLUDE | frozenset({".dart_tool"})

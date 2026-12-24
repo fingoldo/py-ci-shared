@@ -59,10 +59,10 @@ from ._core import (
     load_json,
     read_source,
     refresh_requested,
-    register_refresh_options,
     relative_posix,
     write_ratchet,
 )
+from ._core.refresh import refresh_option_registrar
 
 __all__ = [
     "DEFAULT_GROWTH_SLACK",
@@ -81,15 +81,7 @@ DEFAULT_LOC_LIMIT = 1000
 DEFAULT_GROWTH_SLACK = 50
 
 
-def register_refresh_option(parser: Any) -> None:
-    """Register ``--refresh-loc-budget-baseline`` as a no-op boolean flag.
-
-    Same rationale as ``code_audit_meta.register_refresh_option``: pytest
-    rejects unrecognized CLI options before test code runs, so every
-    consuming repo's conftest.py must call this from its own
-    ``pytest_addoption``.
-    """
-    register_refresh_options(parser, [REFRESH_FLAG], help_suffix="LOC-budget baseline JSON (intentional split/shrink)")
+register_refresh_option = refresh_option_registrar(REFRESH_FLAG, "LOC-budget baseline JSON (intentional split/shrink)")
 
 
 def _loc(path: Path) -> int:

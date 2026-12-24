@@ -36,10 +36,11 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Finding, ImportAliases, ParsedFile, child_nodes, scan_python
+from ._core import Finding, ImportAliases, ParsedFile, child_nodes
 from ._core.node_index import nodes_of, parent_map, tree_memo
 from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import ASSIGNMENTS, assigned
+from ._core.scan import by_line, findings_under
 
 __all__ = ["RULE", "assert_no_lock_held_across_io", "find_lock_held_across_io", "is_lock_like", "module_lock_names"]
 
@@ -242,12 +243,7 @@ def find_lock_held_across_io(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed, and ``UnparsedFilesError`` for a file that cannot be read
     or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    scan = scan_python(list(files), min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        out.extend(_findings_in(parsed))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return findings_under(list(files), _findings_in, order=by_line, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
 
 
 def assert_no_lock_held_across_io(

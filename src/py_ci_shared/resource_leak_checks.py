@@ -34,13 +34,14 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from ._ci_markers import is_stdlib
+from ._core.vocabulary import OUTPUT_STREAMS
 
 logger = logging.getLogger(__name__)
 
 __all__ = ["STATE_CHECKS", "StateSnapshot", "restore_state", "state_leaks", "take_state"]
 
 STATE_CHECKS = ("streams", "cwd", "sys_path", "warnings")
-_STREAMS = ("stdout", "stderr", "stdin")
+_STREAMS = (*OUTPUT_STREAMS, "stdin",)
 #: Attributes through which a stream wrapper holds the stream it wraps (colorama's StreamWrapper, io wrappers, codecs).
 _WRAPPED_ATTRS = ("_StreamWrapper__wrapped", "wrapped", "_wrapped", "stream", "_stream", "__wrapped__")
 _RUNNER_MODULES = frozenset({"pytest", "_pytest", "pluggy", "py", "iniconfig", "packaging", "exceptiongroup", "tomli", "colorama"})

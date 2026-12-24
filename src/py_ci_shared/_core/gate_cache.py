@@ -40,14 +40,13 @@ from .inputs import CLOCK, environment_identity, environment_state, git_reposito
 from .inputs import interpreter_identity as _interpreter_identity
 from .paths import is_junction
 from .source import read_bytes_cached
+from .vocabulary import VCS_AND_ENVIRONMENT_DIRS
 
 logger = logging.getLogger(__name__)
 
 NO_CACHE_ENV = "PY_CI_SHARED_NO_CACHE"
 #: Folders that hold caches, installed packages or other checkouts. Of their files the digest has only those that git tracks.
-_SKIP_DIRS = frozenset(
-    {".git", ".claude", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".venv", "venv", "node_modules", ".py_ci_cache"}
-)
+_SKIP_DIRS = VCS_AND_ENVIRONMENT_DIRS | {".claude", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".py_ci_cache"}
 
 
 def enabled() -> bool:

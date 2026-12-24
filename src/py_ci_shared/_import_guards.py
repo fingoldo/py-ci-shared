@@ -32,6 +32,7 @@ from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import assigned_names
 from ._core.source import text_lines
 from ._ci_markers import Version
+from ._core.vocabulary import BROAD_EXCEPTIONS, IMPORT_ERRORS
 
 DEAD, COVERED, RUNS = 0, 1, 2
 _SAME, _OTHER = (ast.Is, ast.Eq), (ast.IsNot, ast.NotEq)
@@ -39,7 +40,7 @@ ALLOW = "optional-import-ok"
 
 Level = Callable[["Env"], int]
 
-_IMPORT_ERRORS = frozenset({"ImportError", "ModuleNotFoundError", "Exception", "BaseException"})
+_CATCHES_A_FAILED_IMPORT = IMPORT_ERRORS | BROAD_EXCEPTIONS
 #: pytest hooks that run on every session before or during collection: an import inside one fails the whole run.
 SESSION_HOOKS = frozenset(
     {
@@ -356,7 +357,7 @@ _NAMED_VALUES: dict[str, Value] = {
     "os.name": _of_system(_OS_NAMES),
     "platform.system()": _of_system(_SYSTEM_NAMES),
 }
-_TEXT_METHODS = frozenset({"lower", "upper", "startswith", "endswith"})
+_VERSION_PROBE_METHODS = frozenset({"lower", "upper", "startswith", "endswith"})
 _ORDERS: dict[type, Callable[[Any, Any], bool]] = {
     ast.Lt: lambda a, b: a < b,
     ast.LtE: lambda a, b: a <= b,
@@ -692,7 +693,7 @@ class ModuleReader:
         if caught is None:
             return True
         parts = caught.elts if isinstance(caught, ast.Tuple) else [caught]
-        return any(self.origin(part).rpartition(".")[2] in _IMPORT_ERRORS or self._held(part).catches for part in parts)
+        return any(self.origin(part).rpartition(".")[2] in _CATCHES_A_FAILED_IMPORT or self._held(part).catches for part in parts)
 
     def _suppresses(self, node: ast.expr) -> bool:
         return isinstance(node, ast.Call) and self.origin(node.func).rpartition(".")[2] == "suppress" and any(self._catches(arg) for arg in node.args)
@@ -795,7 +796,7 @@ class ModuleReader:
     def _called_value(self, node: ast.Call) -> Optional[Value]:
         """``platform.system()`` and ``sys.platform.startswith("win")``."""
         named = _NAMED_VALUES.get(f"{self.origin(node.func)}()")
-        if named is not None or not isinstance(node.func, ast.Attribute) or node.func.attr not in _TEXT_METHODS:
+        if named is not None or not isinstance(node.func, ast.Attribute) or node.func.attr not in _VERSION_PROBE_METHODS:
             return named
         method = node.func.attr
         base, args = self._value(node.func.value), [self._value(arg) for arg in node.args]

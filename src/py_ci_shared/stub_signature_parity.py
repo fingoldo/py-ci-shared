@@ -62,10 +62,11 @@ from typing import Any, NamedTuple, Optional, Union
 
 from ._core import Baseline, EmptyScanError, Finding, ImportAliases, nodes_of, parent_of, scan_python
 from ._core.outcome import add_note
-from ._core.shared_helpers import final_name, head_name
+from ._core.shared_helpers import final_name
 from ._core.source import spelled_out
-from ._patch_calls import Replaced, StandIn, stand_ins
+from ._patch_calls import StandIn, stand_ins
 from ._real_functions import FUNCTIONS, Call, Function, Module, Project
+from ._patch_calls import patched_name
 
 logger = logging.getLogger(__name__)
 
@@ -194,14 +195,6 @@ def _is_watched(call: ast.Call, patchers: frozenset[str]) -> bool:
     return final_name(func) != "setattr" or (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id in patchers)
 
 
-def _target(replaced: Replaced, aliases: ImportAliases) -> Optional[str]:
-    """``pkg.mod.fn`` for a patch that names it as a text, or as an attribute of an imported module or class; None for a local object."""
-    owner = replaced.owner
-    if not isinstance(owner, str):
-        owner = (aliases.qualified_name(owner) or "") if aliases.is_imported(head_name(owner) or "") else ""
-    return f"{owner}.{replaced.name}" if owner else None
-
-
 def _where(call: ast.Call, tree: ast.Module) -> str:
     """The function that holds *call*, or that it decorates."""
     node = parent_of(tree, call)
@@ -216,7 +209,7 @@ def _findings_in(tree: ast.Module, rel: str, module: Module, project: Project, p
     judged = unexplained = 0
     for call in nodes_of(tree, ast.Call):
         for replaced, stub in stand_ins(call, tree) if _is_watched(call, patchers) else ():
-            dotted = _target(replaced, aliases)
+            dotted = patched_name(replaced, aliases)
             real = project.functions(dotted, module.folder) if dotted is not None else []
             if dotted is not None and not real:
                 unexplained += project.holds(dotted, module.folder)

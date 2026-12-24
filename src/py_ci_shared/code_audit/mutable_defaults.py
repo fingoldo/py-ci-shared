@@ -30,7 +30,7 @@ __all__ = ["scan_mutable_defaults", "scan_parameter_aliasing_mutation"]
 # --- Class A: mutable defaults ------------------------------------------
 
 
-_MUTATING_METHODS = frozenset(
+_DEFAULT_MUTATING_METHODS = frozenset(
     {
         "append",
         "extend",
@@ -141,7 +141,7 @@ def _param_is_mutated(func: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda,
         # param.<mutating_method>(...)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
             attr = node.func
-            if isinstance(attr.value, ast.Name) and attr.value.id == param_name and attr.attr in _MUTATING_METHODS:
+            if isinstance(attr.value, ast.Name) and attr.value.id == param_name and attr.attr in _DEFAULT_MUTATING_METHODS:
                 return True
         # param[k] = v  /  param[k] += v  /  del param[k]
         if isinstance(node, ast.Subscript) and not isinstance(node.ctx, ast.Load) and isinstance(node.value, ast.Name) and node.value.id == param_name:
@@ -347,7 +347,7 @@ def _mutated_aliases(
 ) -> list[str]:
     """The locals that alias a parameter and that ``node`` mutates in place, each once."""
     if isinstance(node, ast.Call):
-        receiver = node.func.value if isinstance(node.func, ast.Attribute) and node.func.attr in _MUTATING_METHODS else None
+        receiver = node.func.value if isinstance(node.func, ast.Attribute) and node.func.attr in _DEFAULT_MUTATING_METHODS else None
         return [receiver.id] if isinstance(receiver, ast.Name) and receiver.id in aliases else []
     if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
         name = node.target.id

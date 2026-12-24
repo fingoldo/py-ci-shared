@@ -58,6 +58,7 @@ from ._core.corpus import DEFAULT_EXCLUDE, iter_files_pruned
 from .code_audit import DEFAULT_EXCLUDE_DIRS as _DEFAULT_EXCLUDE_DIRS
 from .code_audit.todo_hygiene import ATTRIBUTION_RE, MARKER_LINE_RE, NOT_PRODUCTION, scan_todo_markers
 from .deferred_entries import count_user_deferred_entries
+from ._core.corpus import iter_test_modules
 
 logger = logging.getLogger(__name__)
 
@@ -90,18 +91,6 @@ __all__ = [
 # Tests are excluded from "production corpus" scans by default. Project-specific
 # tests can pass extra names via the `extra_excludes` kwarg (e.g. mlframe excludes
 # ``legacy/`` whose contents are pre-sunset).
-
-
-def _rglob_test_files(root: Path) -> "typing.Iterator[Path]":
-    """``root.rglob("test_*.py")``, skipping `_DEFAULT_EXCLUDE_DIRS` - most pointedly `.claude`, which holds
-    Claude Code's agent worktrees, each a COMPLETE checkout of the repo being scanned. Without this, a
-    caller passed the repo ROOT (rather than a narrow `tests/` subtree) walks every worktree's own test
-    suite too: measured on autopsia with 30 worktrees present, `unbacked_audit_dispositions` concatenated
-    7,989 duplicate test files into its search corpus instead of the real 295, at ~810s instead of a few.
-    """
-    for p in iter_files_pruned(root, (".py",), _DEFAULT_EXCLUDE_DIRS):
-        if p.name.startswith("test_"):
-            yield p
 
 
 def consumer_corpus(
@@ -166,7 +155,7 @@ def enumerate_test_files(tests_dir: Path) -> set[str]:
     out: set[str] = set()
     if not tests_dir.exists():
         return out
-    for py in _rglob_test_files(tests_dir):
+    for py in iter_test_modules(tests_dir, _DEFAULT_EXCLUDE_DIRS):
         out.add(py.stem)
     return out
 
@@ -749,7 +738,7 @@ def unbacked_audit_dispositions(audit_dir: Path, repo_root: Path, test_name_pref
     Returns one string per unbacked row.
     """
     unbacked: list[str] = []
-    test_corpus = _TestDefs("".join(py.read_text(encoding="utf-8", errors="replace") for py in sorted(_rglob_test_files(repo_root))))
+    test_corpus = _TestDefs("".join(py.read_text(encoding="utf-8", errors="replace") for py in sorted(iter_test_modules(repo_root, _DEFAULT_EXCLUDE_DIRS))))
     by_name = _repo_filenames(repo_root)
 
     for doc in iter_files_pruned(audit_dir, (".md",)):

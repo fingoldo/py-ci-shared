@@ -30,6 +30,8 @@ from ._core import DEFAULT_EXCLUDE, ImportAliases, SourceError, child_nodes, ite
 from ._core.node_index import walk as _fast_walk
 from ._core.shared_helpers import argument, stored_targets, value_behind
 from ._core.source import resolve_cached
+from ._core.vocabulary import IMPORT_ERRORS
+from ._core.shared_helpers import identifiers_in
 
 __all__ = [
     "ModuleIndex",
@@ -37,7 +39,7 @@ __all__ = [
     "find_unresolved_from_imports",
 ]
 
-_IMPORT_ERRORS = frozenset({"ImportError", "ModuleNotFoundError"})
+_IMPORT_ERRORS = IMPORT_ERRORS
 _BROAD_ERRORS = frozenset({"Exception", "BaseException"})
 #: Calls that assert a failure of what stands in their ``with`` block or in the function they are given.
 _ASSERTS_FAILURE = frozenset({"raises", "assertRaises", "assertRaisesRegex"})
@@ -455,15 +457,8 @@ def _unresolved(scan_roots: Sequence[Path], index: ModuleIndex, prefixes: "tuple
     return problems, parsed_count
 
 
-def _names_in(node: "ast.AST | None") -> set[str]:
-    """Exception names an ``except`` type or a ``raises``/``suppress`` argument mentions (tuples included)."""
-    if node is None:
-        return set()
-    return {n.id if isinstance(n, ast.Name) else n.attr for n in _fast_walk(node) if isinstance(n, (ast.Name, ast.Attribute))}
-
-
 def _handler_expects_import_failure(handler: ast.ExceptHandler) -> bool:
-    return handler.type is None or bool(_names_in(handler.type) & (_IMPORT_ERRORS | _BROAD_ERRORS))
+    return handler.type is None or bool(identifiers_in(handler.type) & (_IMPORT_ERRORS | _BROAD_ERRORS))
 
 
 def _expected_errors(call: ast.expr, tree: ast.Module) -> "tuple[bool, set[str]]":
@@ -473,8 +468,8 @@ def _expected_errors(call: ast.expr, tree: ast.Module) -> "tuple[bool, set[str]]
     if not isinstance(call, ast.Call) or not (name in _ASSERTS_FAILURE or name == "suppress"):
         return False, set()
     if name == "suppress":
-        return False, {error for arg in call.args for error in _names_in(arg)}
-    return True, _names_in(argument(call, 0, "expected_exception"))
+        return False, {error for arg in call.args for error in identifiers_in(arg)}
+    return True, identifiers_in(argument(call, 0, "expected_exception"))
 
 
 def _with_expects_import_failure(node: "ast.With | ast.AsyncWith", tree: ast.Module) -> bool:

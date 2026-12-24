@@ -15,13 +15,14 @@ from pathlib import Path
 from typing import Optional
 
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from .._core.vocabulary import SERIOUS_LOG_METHODS
 
 __all__ = ["scan_broad_except_swallows"]
 
 # --- broad-except swallow (wave 16) -------------------------------------
 
 
-_LOG_METHODS = frozenset({"warning", "error", "critical", "exception", "warn"})
+_LOG_METHODS = SERIOUS_LOG_METHODS | {"warn"}
 _DEBUG = frozenset({"debug"})
 
 

@@ -9,6 +9,7 @@ from pathlib import Path
 from .._core.aliases import ImportAliases
 from .._core.shared_helpers import argument, constant_of
 from ._base import walk_tree, Finding, is_test_file, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from .._core.vocabulary import BROAD_EXCEPTIONS
 
 __all__ = ["scan_raising_stub_swallowed"]
 
@@ -27,7 +28,7 @@ __all__ = ["scan_raising_stub_swallowed"]
 # called" is the strongest way to say "must not be called", and it is exactly the form that a
 # broad handler downgrades to nothing.
 
-_BROAD = {"Exception", "BaseException"}
+_BROAD = set(BROAD_EXCEPTIONS)
 
 # Patch spellings that install a replacement callable, as the CALLEE's last attribute:
 # `patch(...)`, `monkeypatch.setattr(...)`, `patch.object(...)`.

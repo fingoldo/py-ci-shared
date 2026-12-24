@@ -54,6 +54,7 @@ from ._core.scopes import function_param_names as _param_names
 from ._core.source import spelled_out, text_lines
 from ._core.shared_helpers import ASSIGNMENTS, assigned
 from .cuda_launch_geometry import _is_launch
+from ._core.vocabulary import CUPY_NAMES
 
 __all__ = ["GpuTimingFinding", "SUPPRESSION_MARKER", "assert_no_unsynchronized_gpu_timings", "find_unsynchronized_gpu_timings"]
 
@@ -68,7 +69,7 @@ _KERNEL_CONSTRUCTORS = frozenset({"RawKernel", "ElementwiseKernel", "ReductionKe
 # Callee roots that are unambiguously device work when called.
 _GPU_ROOTS = frozenset({"cuda", "cupy", "cp", "cudf", "cuml"})
 _GPU_DOTTED_PREFIXES = ("torch.cuda.", "numba.cuda.")
-_ARRAY_MODULES = frozenset({"cupy", "cp"})
+_ARRAY_MODULES = CUPY_NAMES
 
 # Timer readers whose result is a wall-clock instant.
 _TIMER_ATTRS = frozenset({"perf_counter", "perf_counter_ns", "time", "time_ns", "monotonic", "monotonic_ns", "process_time", "default_timer"})

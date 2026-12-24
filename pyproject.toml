@@ -262,9 +262,7 @@ files = ["src/**/*.py", ".github/**/*.yml", "configs/**/*"]
 root = "src"
 
 [tool.py_ci_shared.gates.drifted_duplicate_functions]
-# The list may only shrink: a name leaves it when its copies become one definition (the gate fails on an entry that names no group).
 roots = ["src"]
-allow = ["_module_constants", "_rglob_test_files", "_target_name", "_mentions", "register_refresh_option", "_relevant_ids", "_names_in", "_line_of", "_is_private"]
 
 [tool.py_ci_shared.gates.identity_comparisons]
 files = ["src/**/*.py"]

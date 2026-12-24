@@ -11,7 +11,7 @@ import ast
 import logging
 import re
 import shlex
-from collections.abc import Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator
 from typing import Callable, Optional, Union
 
 from .aliases import ImportAliases
@@ -23,6 +23,7 @@ from .assignments import target_parts as target_parts
 from .node_index import binop_operands, tree_memo, walk
 from .source import parse_expression
 from .unparse import unparse_stable
+from .vocabulary import TEST_DIR_NAMES as TEST_DIR_NAMES
 
 logger = logging.getLogger(__name__)
 
@@ -151,10 +152,6 @@ def head_name(node: ast.AST) -> Optional[str]:
     return node.id if isinstance(node, ast.Name) else None
 
 
-#: Directory names that hold tests.
-TEST_DIR_NAMES = frozenset({"test", "tests"})
-
-
 def is_test_path(rel: str) -> bool:
     """Whether a repo-relative path (``/`` separated) is a test file: under a ``test`` or ``tests`` directory, a ``conftest.py``, or named
     ``test_*``, ``*_test.py`` or ``*_test.dart``. The one definition: a file must not be a test for one gate and production code for another."""
@@ -279,3 +276,63 @@ def shell_tokens(command: str) -> list[str]:
 def toml_quoted(text: str) -> str:
     """``text`` as a TOML basic string, with backslashes and double quotes escaped."""
     return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def dotted_key(node: ast.AST) -> str:
+    """``a.b`` for a name or an attribute chain and the base of a subscript; ``""`` for anything else."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        base = dotted_key(node.value)
+        return f"{base}.{node.attr}" if base else ""
+    if isinstance(node, ast.Subscript):
+        return dotted_key(node.value)
+    return ""
+
+
+def callee_name(node: ast.AST) -> Optional[str]:
+    """:func:`final_name` of *node*, of its callee when it is a call: what a decorator or a context manager is called."""
+    return final_name(node.func if isinstance(node, ast.Call) else node)
+
+
+def balanced_body(source: str, open_index: int, opener: str = "{", closer: str = "}") -> str:
+    """The text between the *opener* at *open_index* and its matching *closer*; the rest of the text when there is none."""
+    depth = 0
+    for index in range(open_index, len(source)):
+        if source[index] == opener:
+            depth += 1
+        elif source[index] == closer:
+            depth -= 1
+            if depth == 0:
+                return source[open_index + 1 : index]
+    return source[open_index + 1 :]
+
+
+def reads_any_name(node: Optional[ast.AST], names: "Collection[str]") -> bool:
+    """Whether one of *names* stands as a plain name anywhere under *node*."""
+    return node is not None and any(isinstance(n, ast.Name) and n.id in names for n in walk(node))
+
+
+def identifiers_in(node: Optional[ast.AST]) -> "set[str]":
+    """Every name and attribute name under *node*; none for ``None``."""
+    if node is None:
+        return set()
+    return {n.id if isinstance(n, ast.Name) else n.attr for n in walk(node) if isinstance(n, (ast.Name, ast.Attribute))}
+
+
+def module_constants(tree: "Union[ast.Module, ast.ClassDef]") -> "dict[str, ast.AST]":
+    """``{name: value}`` of the plain assignments in the body of a module or a class; the last one of a name wins."""
+    return {name: value for node in tree.body for name, value in assigned_names(node)}
+
+
+def line_containing(text: str, needle: str) -> int:
+    """The 1-based number of the first line of *text* that holds *needle*; 0 when none does or *needle* is empty."""
+    for number, line in enumerate(text.splitlines(), 1):
+        if needle and needle in line:
+            return number
+    return 0
+
+
+def is_private_name(name: str) -> bool:
+    """A single-underscore name (``_helper``, ``_Cls``). A dunder is called by the interpreter, and ``_`` is a placeholder."""
+    return name.startswith("_") and name != "_" and not (name.startswith("__") and name.endswith("__"))

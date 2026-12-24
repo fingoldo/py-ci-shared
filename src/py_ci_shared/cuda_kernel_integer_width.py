@@ -48,6 +48,7 @@ from ._core import walk as shared_walk
 from ._core.markers import has_marker
 from ._core.source import spelled_out, text_lines
 from ._core.shared_helpers import assigned_names
+from ._core.shared_helpers import module_constants
 
 __all__ = ["RULE_LONG", "RULE_PRODUCT", "MARKER", "assert_cuda_kernel_integer_width", "find_cuda_kernel_integer_width"]
 
@@ -107,10 +108,6 @@ def _static_text(node: ast.AST, constants: dict[str, ast.AST]) -> Optional[str]:
     return None
 
 
-def _module_constants(tree: ast.Module) -> dict[str, ast.AST]:
-    return {name: value for node in tree.body for name, value in assigned_names(node)}
-
-
 def _kernel_class_call(node: ast.AST, aliases: ImportAliases) -> bool:
     if not isinstance(node, ast.Call):
         return False
@@ -156,7 +153,7 @@ def _emit(tree: ast.Module, constants: dict[str, ast.AST], seen: set[int], expr:
 
 
 def _units(tree: ast.Module, aliases: ImportAliases) -> Iterator[_Unit]:
-    constants = _module_constants(tree)
+    constants = module_constants(tree)
     seen: set[int] = set()
 
     def emit(expr: ast.AST, stmt: ast.AST, force: bool) -> Iterator[_Unit]:

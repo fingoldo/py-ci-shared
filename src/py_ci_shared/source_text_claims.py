@@ -83,7 +83,7 @@ _STRUCTURAL = frozenset({"parse", "walk", "iter_child_nodes", "literal_eval", "f
 _LOAD_FUNCTIONS = frozenset({"loads", "load", "safe_load", "safe_load_all"})
 _DATA_FORMAT_MODULES = ("json", "toml", "yaml", "msgpack", "pickle")
 #: Methods of a string (or bytes) that return text derived from it.
-_TEXT_METHODS = frozenset(
+_TEXT_TRANSFORMS = frozenset(
     {
         "strip",
         "lstrip",
@@ -740,7 +740,7 @@ def _is_golden_comparison(test: ast.AST, tainted: set[str]) -> bool:
         if not (isinstance(call, ast.Call) and isinstance(name, ast.Name) and name.id in tainted):
             continue
         func = call.func
-        if isinstance(func, ast.Attribute) and (_uses(func.value, tainted) or func.attr in _CONTENT_METHODS or func.attr in _TEXT_METHODS):
+        if isinstance(func, ast.Attribute) and (_uses(func.value, tainted) or func.attr in _CONTENT_METHODS or func.attr in _TEXT_TRANSFORMS):
             continue
         if not any(isinstance(s, ast.Name) and s.id in tainted for s in _fast_walk(call)):
             return True

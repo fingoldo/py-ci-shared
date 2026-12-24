@@ -34,11 +34,12 @@ from ._core import ImportAliases, ParsedFile, child_nodes, scan_python
 from ._core.node_index import walk as _fast_walk
 from ._core.source import spelled_out
 from ._core.shared_helpers import assigned_names, is_main_guard
+from ._core.vocabulary import MAPPING_CONSTRUCTORS, MAPPING_MUTATORS
 
 __all__ = ["RegistryWrite", "find_runtime_registry_writes", "assert_writes_have_replay"]
 
-_MUTATORS = frozenset({"setdefault", "update", "pop", "popitem", "clear", "__setitem__", "__delitem__"})
-_DICT_FACTORIES = frozenset({"dict", "OrderedDict", "defaultdict", "Counter", "ChainMap", "WeakValueDictionary", "WeakKeyDictionary"})
+_MUTATORS = MAPPING_MUTATORS | {"setdefault", "clear", "__setitem__", "__delitem__"}
+_DICT_FACTORIES = MAPPING_CONSTRUCTORS | {"Counter", "ChainMap"}
 _FunctionNode = Union[ast.FunctionDef, ast.AsyncFunctionDef]
 
 

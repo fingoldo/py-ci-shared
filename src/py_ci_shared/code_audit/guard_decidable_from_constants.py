@@ -118,7 +118,7 @@ def _collect_call_writes(node: ast.Call, written: set[str], tree: ast.Module) ->
                 written.add(kw.arg)
 
 
-def _module_constants(tree: ast.Module) -> dict[str, object]:
+def _fixed_private_literals(tree: ast.Module) -> dict[str, object]:
     """Module-level names bound exactly once, to a literal, and shadowed by nothing."""
     counts, params = _all_bindings(tree)
     constants: dict[str, object] = {}
@@ -180,7 +180,7 @@ def scan_guard_decidable_from_constants(
         if tree is None:
             continue
         excluded = externally_written | subscript_keys.get(rel, set())
-        constants = {n: v for n, v in _module_constants(tree).items() if n not in excluded}
+        constants = {n: v for n, v in _fixed_private_literals(tree).items() if n not in excluded}
         if not constants:
             continue
         src_lines = _read_src_lines(py)

@@ -262,7 +262,7 @@ DEFAULT_HEAVY_FUNCS = frozenset(
 )
 # Method spellings (``x.argsort()``); ``.sort()`` is left out because it sorts in place and returns ``None``.
 _HEAVY_METHODS = frozenset({"argsort", "unique", "quantile", "median", "cumsum"})
-_MUTATING_METHODS = frozenset(
+_ARRAY_REWRITING_METHODS = frozenset(
     {"shuffle", "sort", "fill", "put", "resize", "partition", "setflags", "update", "append", "extend", "insert", "pop", "clear", "remove", "add"}
 )
 _ARG_MUTATING_METHODS = frozenset({"shuffle", "fill", "put", "partition"})
@@ -285,7 +285,7 @@ def _mutation_roots(node: ast.AST) -> Iterator[str]:
         if root is not None:
             yield root
     elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-        if node.func.attr in _MUTATING_METHODS:
+        if node.func.attr in _ARRAY_REWRITING_METHODS:
             root = _store_root(node.func.value)
             if root is not None:
                 yield root

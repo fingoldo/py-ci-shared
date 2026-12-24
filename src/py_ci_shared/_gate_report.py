@@ -35,19 +35,20 @@ from ._core import (
 )
 from ._core.corpus import PYTHON_SUFFIXES
 from ._core.shared_helpers import is_test_path
+from ._core.vocabulary import TEST_DIR_NAMES
 
 PathLike = Union[str, "os.PathLike[str]"]
 
 __all__ = ["TextFile", "TextCorpus", "collect_findings", "scan_tree", "read_text_corpus", "report", "enclosing_functions", "skip_set"]
 
 #: Directory names that hold tests. Gates whose literals are legitimately the SUBJECT of a test skip these by default.
-TEST_DIR_NAMES: frozenset[str] = frozenset({"tests", "test", "testing"})
+TEST_AND_TESTING_DIRS: frozenset[str] = TEST_DIR_NAMES | {"testing"}
 
 
 def skip_set(skip_dir_names: Iterable[str] = (), *, include_tests: bool = True) -> frozenset[str]:
     """``DEFAULT_EXCLUDE`` plus the caller's names, plus the test directory names unless *include_tests*."""
     extra = frozenset(skip_dir_names)
-    return DEFAULT_EXCLUDE | extra | (frozenset() if include_tests else TEST_DIR_NAMES)
+    return DEFAULT_EXCLUDE | extra | (frozenset() if include_tests else TEST_AND_TESTING_DIRS)
 
 
 def scan_tree(root: PathLike, *, skip: Iterable[str], use_git: Optional[bool] = None, patterns: Sequence[str] = ("*.py",)) -> ScanResult:
@@ -55,7 +56,7 @@ def scan_tree(root: PathLike, *, skip: Iterable[str], use_git: Optional[bool] = 
     caller excluded the test directories (a test module living next to the code is still a test)."""
     skip = frozenset(skip)
     scan = scan_python(root, min_files=0, patterns=patterns, exclude=skip, use_git=use_git)
-    if TEST_DIR_NAMES <= skip:
+    if TEST_AND_TESTING_DIRS <= skip:
         scan.files = [f for f in scan.files if not is_test_path(f.rel)]
         scan.unparsed = [p for p in scan.unparsed if not is_test_path(p.rel)]
     return scan

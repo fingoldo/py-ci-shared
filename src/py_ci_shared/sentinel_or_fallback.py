@@ -27,6 +27,7 @@ from ._core.node_index import walk as _fast_walk
 from ._core.markers import has_marker, own_lines
 from ._gate_run import enforce_findings
 from ._text_ratchet import is_test_path
+from ._core.vocabulary import TEST_DIR_NAMES
 
 __all__ = ["DEFAULT_SENTINEL_NAMES", "REFRESH_FLAG", "assert_no_sentinel_or_fallback", "find_sentinel_or_fallback", "sentinel_read"]
 
@@ -39,7 +40,7 @@ DEFAULT_SENTINEL_NAMES = frozenset(
     | {"num_workers", "n_estimators", "max_depth", "learning_rate", "top_n", "min_samples"}
     | {"temperature", "top_k", "top_p", "max_retries", "retries", "max_rows", "n_samples", "offset"}
 )
-_DEFAULT_EXCLUDE = frozenset({"tests", "test", "testing"})
+_DEFAULT_EXCLUDE = TEST_DIR_NAMES | {"testing"}
 _MARKER = "falsy-ok"
 
 

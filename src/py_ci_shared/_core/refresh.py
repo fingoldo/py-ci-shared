@@ -23,6 +23,7 @@ from collections.abc import Iterable
 from typing import Any, Optional
 
 from .env_values import env_flag
+from collections.abc import Callable
 
 logger = logging.getLogger(__name__)
 
@@ -157,3 +158,14 @@ def _add(parser: Any, name: str, **kwargs: Any) -> None:
         # Already registered: pytest raises ValueError for a clash inside one group, argparse raises ArgumentError for one
         # across groups (this package's pytest11 plugin registers --py-ci-refresh in its own group before any conftest).
         pass
+
+
+def refresh_option_registrar(flag: str, help_suffix: str = "baseline") -> "Callable[[Any], None]":
+    """A gate's ``register_refresh_option``: what a consuming repo calls from its ``pytest_addoption``, because pytest rejects an option that no
+    conftest or plugin registered before any test code runs."""
+
+    def register_refresh_option(parser: Any) -> None:
+        register_refresh_options(parser, [flag], help_suffix=help_suffix)
+
+    register_refresh_option.__doc__ = f"Register ``{flag}`` and ``{GENERIC_OPTION}`` on pytest's *parser*; call it from ``pytest_addoption``."
+    return register_refresh_option

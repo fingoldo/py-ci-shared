@@ -61,7 +61,7 @@ def imported_names(tree: ast.AST) -> list[str]:
     return out
 
 
-def _is_private(segment: str) -> bool:
+def _is_private_segment(segment: str) -> bool:
     return segment.startswith("_") and not segment.startswith("__")
 
 
@@ -80,7 +80,7 @@ def private_meta_imports(files: Iterable[Path], packages: Iterable[str], *, any_
             if parts[0] not in roots:
                 continue
             judged = parts[1:] if any_segment else parts[-1:]
-            if any(_is_private(p) for p in judged):
+            if any(_is_private_segment(p) for p in judged):
                 found.add(f"{parsed.path.stem}::{name}")
     found.update(f"{problem.path.stem}::<unparsed>" for problem in scan.unparsed)
     return scan.parsed_count, found

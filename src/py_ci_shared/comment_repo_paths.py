@@ -50,6 +50,7 @@ from ._core import (
 )
 from ._core.node_index import walk as _fast_walk
 from ._gate_run import enforce_findings
+from ._core.vocabulary import HASH_COMMENT_SUFFIXES
 
 __all__ = ["DEFAULT_ROOTS", "REFRESH_FLAG", "RULE", "assert_comment_repo_paths", "find_comment_repo_path_problems"]
 
@@ -57,7 +58,7 @@ RULE = "comment-repo-path"
 GATE = "comment_repo_paths"
 REFRESH_FLAG = "--refresh-comment-repo-paths-baseline"
 DEFAULT_ROOTS: tuple[str, ...] = ("tool", "tools", "scripts", ".githooks", ".github/scripts")
-_HASH_SUFFIXES = frozenset({".sh", ".bash", ".yaml", ".yml", ".toml", ".cfg", ".ini"})
+_HASH_SUFFIXES = HASH_COMMENT_SUFFIXES | {".bash", ".toml", ".cfg", ".ini"}
 _SLASH_SUFFIXES = frozenset({".dart", ".js", ".ts"})
 _PATTERNS = ("*.py", "*.sh", "*.bash", "*.yaml", "*.yml", "*.toml", "*.cfg", "*.ini", "Dockerfile*", "*.dart", "*.js", "*.ts")
 #: Directories a Flutter/Node/Python checkout generates; never a source of claims.

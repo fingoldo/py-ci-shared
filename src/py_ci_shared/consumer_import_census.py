@@ -57,6 +57,7 @@ from ._core import CoreError, Finding, ParsedFile, ScanResult, parse_source, sca
 from ._core import walk as shared_walk
 from ._core.git import run_git
 from .unresolved_imports import ModuleIndex, _guarded_import_ids
+from ._core.shared_helpers import is_private_name
 
 logger = logging.getLogger(__name__)
 
@@ -168,14 +169,10 @@ def _consumer_findings(
     return findings, scan
 
 
-def _is_private(identifier: str) -> bool:
-    return identifier.startswith("_") and not (identifier.startswith("__") and identifier.endswith("__"))
-
-
 def _private_part(module: str, name: Optional[str]) -> Optional[str]:
     """The first underscore-private component of ``module`` (or *name*) that a consumer reaches, else None."""
     for part in [*module.split("."), *([name] if name else [])]:
-        if _is_private(part):
+        if is_private_name(part):
             return part
     return None
 

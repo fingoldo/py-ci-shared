@@ -49,7 +49,7 @@ __all__ = ["MARKER", "RULE", "assert_entry_points_read_argv", "find_entry_points
 RULE = "entry-ignores-argv"
 MARKER = "argv-ok"
 
-_PARAMETERS = frozenset({"argv", "args", "arguments", "cli_args", "command_line", "cmdline"})
+_ARGV_PARAMETER_NAMES = frozenset({"argv", "args", "arguments", "cli_args", "command_line", "cmdline"})
 _PARSERS = frozenset({"parse_args", "parse_known_args", "parse_intermixed_args", "parse_known_intermixed_args"})
 #: Calls that take a list and read no command line: builtins, methods of strings and containers, logging.
 _NO_READERS = frozenset(name for owner in (builtins, str, list, dict) for name in dir(owner)) | {"critical", "debug", "error", "exception", "info", "log", "warning"}
@@ -143,7 +143,7 @@ def _command_line(function: _Function) -> "Optional[tuple[str, bool]]":
     a = function.args
     places = [*a.posonlyargs, *a.args]
     defaults = [*zip(places[len(places) - len(a.defaults) :], a.defaults), *zip(a.kwonlyargs, a.kw_defaults)]
-    return next(((arg.arg, _is_none(value)) for arg, value in defaults if value is not None and arg.arg.lstrip("_") in _PARAMETERS), None)
+    return next(((arg.arg, _is_none(value)) for arg, value in defaults if value is not None and arg.arg.lstrip("_") in _ARGV_PARAMETER_NAMES), None)
 
 
 def _only_for_a_value(test: ast.expr, name: str) -> bool:

@@ -55,6 +55,7 @@ from ._core import walk as shared_walk
 from ._core.markers import has_marker
 from ._core.shared_helpers import assigned, assigned_names
 from ._gate_report import report, scan_tree, skip_set
+from ._core.shared_helpers import final_name
 
 __all__ = [
     "DEFAULT_IGNORE",
@@ -167,14 +168,6 @@ def _numeric_collection(node: ast.AST) -> Optional[list[float]]:
     return None
 
 
-def _target_name(node: ast.AST) -> str:
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        return node.attr
-    return ""
-
-
 def _words(name: str) -> list[str]:
     spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name)
     return [_UNIT_ALIASES.get(w, w) for w in spaced.lower().split("_") if w]
@@ -232,8 +225,8 @@ def _kept(values: Optional[list[float]], ignore: frozenset[float]) -> Optional[f
 def _named_values(node: ast.AST) -> Iterator[tuple[str, ast.expr]]:
     """``(name, value)`` of an assignment: the whole value under all its targets, and for ``A, B = (1, 2), (3, 4)`` one more per name."""
     if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
-        yield ",".join(_target_name(t) for t in (node.targets if isinstance(node, ast.Assign) else [node.target])), node.value
-        yield from ((_target_name(target), value) for target, value in assigned(node) if value is not node.value)
+        yield ",".join((final_name(t) or "") for t in (node.targets if isinstance(node, ast.Assign) else [node.target])), node.value
+        yield from (((final_name(target) or ""), value) for target, value in assigned(node) if value is not node.value)
 
 
 def _collection_site(node: ast.AST, rel: str, ignore: frozenset[float]) -> Iterator[LiteralSite]:
@@ -303,7 +296,7 @@ def _comparisons(parsed: ParsedFile, ignore: frozenset[float]) -> Iterator[Liter
         value, other = (_number(right), left) if _number(right) is not None else (_number(left), right)
         if value is None or value in ignore or _number(other) is not None:
             continue
-        name = _target_name(other)
+        name = final_name(other) or ""
         if name and not any(w in _COMPARE_SKIP_WORDS for w in _words(name)):
             yield LiteralSite(parsed.rel, node.lineno, "compare", frozenset({value}), name)
 

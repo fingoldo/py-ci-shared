@@ -35,6 +35,7 @@ from ._core.scan import scan_roots_excluding
 from ._core import child_nodes, ImportAliases, qualified_functions, ScanResult, unparsed_listing
 from ._core.node_index import walk as _fast_walk
 from ._core.shared_helpers import assigned
+from ._core.vocabulary import BROAD_EXCEPTIONS
 
 __all__ = [
     "Finding",
@@ -49,7 +50,7 @@ _FLAG_WORDS = frozenset({"HAVE", "HAS", "USE", "OK", "ENABLED", "DISABLED", "GPU
 _CACHE_DECORATORS = frozenset({"functools.cache", "functools.lru_cache", "functools.cached_property"})
 
 # The exception types that make a handler broad enough to swallow a transient fault, however they are spelled.
-_BROAD = frozenset({"Exception", "BaseException"})
+_BROAD = BROAD_EXCEPTIONS
 _BROAD_QUALIFIED = _BROAD | {f"builtins.{name}" for name in _BROAD}
 
 _FunctionNode = Union[ast.FunctionDef, ast.AsyncFunctionDef]

@@ -39,12 +39,14 @@ import re
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Finding, ImportAliases, nodes_of, scan_python, walk
+from ._core import Finding, ImportAliases, nodes_of, walk
 from ._core.markers import has_marker, own_lines
 from ._core.source import text_lines
 from ._core.node_index import parent_of
 from ._core.shared_helpers import assigned_names, constant_of, name_bindings
 from .cuda_kernel_integer_width import _strip_comments
+from ._core.scan import by_line, findings_under
+from ._core import ParsedFile
 
 __all__ = ["MARKER", "RULE", "assert_cuda_tree_reduction_block", "find_cuda_tree_reduction_block"]
 
@@ -148,7 +150,8 @@ def _goes_on_as_it_is(call: ast.Call, tree: ast.Module, local: "dict[str, list[a
     return isinstance(parent_of(tree, call), (ast.Tuple, ast.List, ast.Return))
 
 
-def _findings_in(tree: ast.Module, rel: str, lines: "list[str]") -> "list[Finding]":
+def _findings_in(parsed: ParsedFile) -> "list[Finding]":
+    tree, rel, lines = parsed.tree, parsed.rel, parsed.lines
     trees = _tree_kernels(tree)
     if not trees:
         return []
@@ -178,12 +181,7 @@ def find_cuda_tree_reduction_block(
     use_git: Optional[bool] = None,
 ) -> "list[Finding]":
     """Every ``block_size_for`` call without ``pow2=True`` bound to a tree-reduction kernel of its own module, sorted by path and line."""
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: "list[Finding]" = []
-    for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.lines))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return findings_under(root, _findings_in, order=by_line, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
 
 
 def assert_cuda_tree_reduction_block(

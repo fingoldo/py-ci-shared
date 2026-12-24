@@ -6,6 +6,7 @@ import ast
 from pathlib import Path
 
 from ._base import walk_tree, _DEFAULT_EXCLUDE_DIRS, Finding, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from .._core.shared_helpers import identifiers_in
 
 __all__ = ["scan_sibling_guard_missing"]
 
@@ -54,17 +55,6 @@ def _leading_guard(func: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[str, a
     return ast.dump(guard.test), guard
 
 
-def _names_in(node: ast.AST) -> set[str]:
-    """Names and attribute names mentioned anywhere in this subtree."""
-    found: set[str] = set()
-    for sub in walk_nodes(node):
-        if isinstance(sub, ast.Name):
-            found.add(sub.id)
-        elif isinstance(sub, ast.Attribute):
-            found.add(sub.attr)
-    return found
-
-
 def _tests_any_of(func: ast.AST, names: set[str]) -> bool:
     """Whether this function checks any of those names in a condition of its own.
 
@@ -77,7 +67,7 @@ def _tests_any_of(func: ast.AST, names: set[str]) -> bool:
             test = sub.test
         elif isinstance(sub, ast.Assert):
             test = sub.test
-        if test is not None and _names_in(test) & names:
+        if test is not None and identifiers_in(test) & names:
             return True
     return False
 
@@ -122,7 +112,7 @@ def _guard_group_findings(
 ) -> list[Finding]:
     """One P2 finding per sibling that uses the guarded resource but does not open with the shared guard."""
     guarded_ids = {id(occurrence) for occurrence in occurrences}
-    watched = _names_in(occurrences[0]) - _VACUOUS_TOKENS
+    watched = identifiers_in(occurrences[0]) - _VACUOUS_TOKENS
     guarded_methods = [m for m in methods if (g := _leading_guard(m)) and id(g[1]) in guarded_ids]
     resource = _shared_resource(guarded_methods, watched)
     if not resource:

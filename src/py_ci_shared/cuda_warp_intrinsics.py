@@ -42,8 +42,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, NamedTuple, Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, scan_python
+from ._core import Baseline, Finding, ImportAliases
 from .cuda_kernel_integer_width import _Unit, _strip_comments, _units, kernel_marked, statement_marked
+from ._core.scan import by_message, findings_under
+from functools import partial
+from ._core import ParsedFile
 
 __all__ = [
     "MARKER",
@@ -733,6 +736,12 @@ def _unit_findings(unit: _Unit, rel: str, py_lines: list[str], include_advisory:
     return out
 
 
+def _findings_of_kernels(parsed: ParsedFile, unit_findings: "Callable[..., list[Finding]]", include_advisory: bool) -> list[Finding]:
+    """*unit_findings* of every CUDA kernel string of one file."""
+    aliases = ImportAliases.from_tree(parsed.tree)
+    return [finding for unit in _units(parsed.tree, aliases) for finding in unit_findings(unit, parsed.rel, parsed.lines, include_advisory)]
+
+
 def find_cuda_warp_intrinsics(
     root: Union[str, Path],
     *,
@@ -746,15 +755,7 @@ def find_cuda_warp_intrinsics(
     Hard rules always; ``cuda-legacy-vote`` and ``cuda-activemask-as-mask`` only with *include_advisory*. Raises ``EmptyScanError`` when fewer than *min_files* files parsed and
     ``UnparsedFilesError`` for a file that cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        py_lines = parsed.lines
-        aliases = ImportAliases.from_tree(parsed.tree)
-        for unit in _units(parsed.tree, aliases):
-            out.extend(_unit_findings(unit, parsed.rel, py_lines, include_advisory))
-    return sorted(set(out), key=lambda f: (f.path, f.line, f.rule, f.message))
+    return findings_under(root, partial(_findings_of_kernels, unit_findings=_unit_findings, include_advisory=include_advisory), order=by_message, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, unique=True)
 
 
 def assert_cuda_warp_intrinsics(

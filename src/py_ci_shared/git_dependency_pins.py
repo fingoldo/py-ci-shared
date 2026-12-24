@@ -44,6 +44,7 @@ from ._core.paths import display_root
 from ._core.shared_helpers import normalize_distribution_name, shell_tokens
 from ._core import SourceParseError, SourceReadError, read_source, relative_posix
 from ._shell_blocks import same_mapping
+from ._core.shared_helpers import line_containing
 
 __all__ = [
     "PyprojectParseError",
@@ -348,7 +349,7 @@ def assert_all_git_dependencies_pinned(
         text = read_source(pyproject_path)
         shown = []
         for v in found:
-            line = _line_of(text, v.needle)
+            line = line_containing(text, v.needle)
             where = f"{pyproject_path.name}:{line}" if line else pyproject_path.name
             shown.append(f"{v.name}: {v.how} ({where})" if v.name else f"{v.legacy} ({where})")
         pytest.fail(
@@ -356,14 +357,6 @@ def assert_all_git_dependencies_pinned(
             f"not pinned to a full commit SHA in {pyproject_path.name} -- a fresh install can silently "
             f"resolve to a different commit than the one actually developed/tested against:\n  " + "\n  ".join(shown)
         )
-
-
-def _line_of(text: str, needle: str) -> int:
-    """1-based line of the first line of *text* containing *needle*; 0 when none does."""
-    for number, line in enumerate(text.splitlines(), 1):
-        if needle and needle in line:
-            return number
-    return 0
 
 
 # ---------------------------------------------------------------------------------------------------------------------

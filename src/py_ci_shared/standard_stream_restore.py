@@ -54,6 +54,8 @@ from ._core import nodes_of, ScanResult, unparsed_listing
 from ._core.node_index import parent_map, tree_memo, walk
 from ._core.scopes import iter_scopes
 from ._core.source import spelled_out
+from ._core.vocabulary import OUTPUT_STREAMS
+from ._core.shared_helpers import dotted_key
 
 __all__ = [
     "Finding",
@@ -61,7 +63,7 @@ __all__ = [
     "find_unconditional_stream_restores",
 ]
 
-_STREAMS = ("stdout", "stderr")
+_STREAMS = (*OUTPUT_STREAMS,)
 _REDIRECTS = frozenset({"redirect_stdout", "redirect_stderr"})
 
 
@@ -90,18 +92,6 @@ def _sys_names(tree: ast.Module) -> frozenset[str]:
     for node in nodes_of(tree, ast.Import):
         names.update(alias.asname for alias in node.names if alias.name == "sys" and alias.asname)
     return frozenset(names)
-
-
-def _key(node: ast.AST) -> str:
-    """A stable name for a saved-value location: ``old``, ``self._old``; a subscript is keyed by its container."""
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        base = _key(node.value)
-        return f"{base}.{node.attr}" if base else ""
-    if isinstance(node, ast.Subscript):
-        return _key(node.value)
-    return ""
 
 
 def _scope_parent(tree: ast.Module, scope: ast.AST, parent_all: dict[int, Optional[ast.AST]]) -> Callable[[ast.AST], Optional[ast.AST]]:
@@ -156,8 +146,8 @@ def _saved_locations(tree: ast.Module, sys_names: frozenset[str]) -> frozenset[s
     for node in nodes_of(tree, ast.Assign, ast.AnnAssign, ast.NamedExpr):
         for target, value in _pairs(node, sys_names):
             elements = value.elts if isinstance(value, (ast.Tuple, ast.List)) else [value]
-            if any(_stream(e, sys_names) for e in elements) and not _stream(target, sys_names) and _key(target):
-                saved.add(_key(target))
+            if any(_stream(e, sys_names) for e in elements) and not _stream(target, sys_names) and dotted_key(target):
+                saved.add(dotted_key(target))
     return frozenset(saved)
 
 
@@ -271,7 +261,7 @@ def _module_findings(path: Path, tree: ast.Module) -> list[Finding]:
                 continue
             for target, value in _pairs(node, sys_names):
                 stream = _stream(target, sys_names)
-                if stream and _key(value) in saved and not _guarded(node, stream, up, sys_names, guard_names):
+                if stream and dotted_key(value) in saved and not _guarded(node, stream, up, sys_names, guard_names):
                     what = f"restores sys.{stream} from a saved value with no check that its own stream is still installed"
                     findings.append(Finding(path, getattr(node, "lineno", 0), what, qualname))
             if isinstance(node, ast.Call):

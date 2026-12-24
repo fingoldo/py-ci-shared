@@ -45,6 +45,8 @@ from ._core import Baseline, Finding, ImportAliases, ParsedFile, iter_scopes, sc
 from ._core.call_names import call_name_or_none
 from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import is_test_path, name_bindings
+from ._core.vocabulary import BENCHMARK_AND_LEGACY_DIRS, NUMBA_JIT_NAMES
+from ._core.shared_helpers import identifiers_in
 
 __all__ = [
     "MARKER",
@@ -65,8 +67,8 @@ RULE_MARKER = "njit-parity-marker-untested"
 RULES = (RULE_FLAG, RULE_NAME, RULE_REDEFINED, RULE_MARKER)
 MARKER = "parity-test:"
 WAIVER = "parity-ok:"
-SKIP_DIRS = frozenset({"_benchmarks", "legacy", "benchmarks", "profiling", "build", "docs"})
-_JIT_NAMES = frozenset({"njit", "jit"})
+SKIP_DIRS = BENCHMARK_AND_LEGACY_DIRS | {"build", "docs"}
+_JIT_NAMES = NUMBA_JIT_NAMES
 _TWIN_WORDS = ("py", "python", "pure", "numpy", "reference", "ref", "fallback", "slow", "naive")
 _KERNEL_WORDS = ("njit", "numba", "jit", "nb")
 _FLAG = re.compile(r"^_*(?:(?:has|have|use|with|enable|is)_*numba\w*|numba_*(?:available|ok|enabled|installed|present|usable)\w*)$", re.IGNORECASE)
@@ -111,16 +113,6 @@ def _kernel_assign_names(tree: ast.Module) -> "set[str]":
     return {name for name, value in name_bindings(tree) if isinstance(value, ast.Call) and aliases.is_called(value.func, _JIT_NAMES)}
 
 
-def _names_in(node: ast.AST) -> "set[str]":
-    out: "set[str]" = set()
-    for sub in walk(node):
-        if isinstance(sub, ast.Name):
-            out.add(sub.id)
-        elif isinstance(sub, ast.Attribute):
-            out.add(sub.attr)
-    return out
-
-
 @dataclass
 class _Evidence:
     """What one test file proves: names it reaches through ``py_func``/the helper, and every name or string it mentions."""
@@ -131,13 +123,13 @@ class _Evidence:
 
 def _py_func_targets(node: ast.AST) -> "set[str]":
     if isinstance(node, ast.Attribute) and node.attr == "py_func":
-        return _names_in(node.value)
+        return identifiers_in(node.value)
     if isinstance(node, ast.Call) and call_name_or_none(node) == "getattr" and len(node.args) >= 2:
         key = node.args[1]
         if isinstance(key, ast.Constant) and key.value == "py_func":
-            return _names_in(node.args[0])
+            return identifiers_in(node.args[0])
     if isinstance(node, ast.Call) and call_name_or_none(node) == _PARITY_CALL:
-        return _names_in(node.args[0]) if node.args else set()
+        return identifiers_in(node.args[0]) if node.args else set()
     return set()
 
 
@@ -189,7 +181,7 @@ def _says_no_numba(test: ast.expr) -> bool:
         if isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], (ast.Is, ast.Eq)):
             other = node.comparators[0]
             negated = node.left if isinstance(other, ast.Constant) and not other.value else None
-        if negated is not None and any(_FLAG.match(name) for name in _names_in(negated)):
+        if negated is not None and any(_FLAG.match(name) for name in identifiers_in(negated)):
             return True
     return False
 
@@ -212,9 +204,9 @@ def _flag_obligations(parsed: ParsedFile, kernels: "set[str]", lines: "list[str]
         if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) or _is_njit(fn, aliases):
             continue
         tests = [n.test for n in scope.nodes if isinstance(n, (ast.If, ast.IfExp)) and not _refuses(n)]
-        flags = {name for test in tests for name in _names_in(test) if _FLAG.match(name)}
+        flags = {name for test in tests for name in identifiers_in(test) if _FLAG.match(name)}
         called = {name for n in scope.nodes if isinstance(n, ast.Call) for name in aliases.defined_names(n) if name in kernels}
-        flag_lines = [t.lineno for t in tests if any(_FLAG.match(n) for n in _names_in(t))]
+        flag_lines = [t.lineno for t in tests if any(_FLAG.match(n) for n in identifiers_in(t))]
         waived = has_marker(lines, WAIVER, *own_lines(fn)) or any(has_marker(lines, WAIVER, line) for line in flag_lines)
         if flags and called and not waived:
             msg = f"`{fn.name}` branches on {', '.join(sorted(flags))} and calls the njit kernel {', '.join(sorted(called))}: the other arm is a second implementation, and no test compares the two"
@@ -232,7 +224,7 @@ def _name_obligations(parsed: ParsedFile, lines: "list[str]") -> "list[_Obligati
             continue
         for twin_norm in sorted(_twin_names(fn.name) & set(plain)):
             twin = plain[twin_norm]
-            if fn.name in _names_in(twin):  # a wrapper that calls the kernel is not a second implementation
+            if fn.name in identifiers_in(twin):  # a wrapper that calls the kernel is not a second implementation
                 continue
             msg = f"njit `{fn.name}` has the plain twin `{twin.name}` in the same module, and no test compares the two"
             out.append(_Obligation(parsed.rel, fn.lineno, RULE_NAME, msg, fn.name, frozenset(), twin.name))

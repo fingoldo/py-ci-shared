@@ -67,11 +67,13 @@ from ._core import walk as shared_walk
 from ._core.aliases import resolve_relative
 from ._core.shared_helpers import argument, is_main_guard
 from .import_side_effects import import_time_env_mutations
+from ._core.vocabulary import OUTPUT_STREAMS
+from ._core.shared_helpers import callee_name
 
 __all__ = ["RULE", "assert_import_time_global_side_effects", "find_import_time_global_side_effects"]
 
 RULE = "import-time-global-side-effects"
-_STREAMS = ("stdout", "stderr", "stdin")
+_STREAMS = (*OUTPUT_STREAMS, "stdin",)
 _ROOT_CALLS = frozenset({"setLevel", "addHandler", "removeHandler"})
 _HANDLER_MUTATORS = frozenset({"clear", "pop", "remove", "append", "extend", "insert"})
 _ROOT_ATTRS = frozenset({"handlers", "level", "disabled"})
@@ -90,7 +92,7 @@ def _sub_bodies(stmt: ast.stmt, safe_warnings: bool) -> Optional[list[tuple[list
         parts = [stmt.body, stmt.orelse, stmt.finalbody, *(h.body for h in stmt.handlers)]  # type: ignore[attr-defined]
         return [(p, safe_warnings) for p in parts]
     if isinstance(stmt, (ast.With, ast.AsyncWith)):
-        return [(stmt.body, safe_warnings or any(_final(i.context_expr) == "catch_warnings" for i in stmt.items))]
+        return [(stmt.body, safe_warnings or any(callee_name(i.context_expr) == "catch_warnings" for i in stmt.items))]
     if isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
         return [(stmt.body, safe_warnings), (stmt.orelse, safe_warnings)]
     if isinstance(stmt, ast.ClassDef):
@@ -108,16 +110,6 @@ def _import_time_statements(body: list[ast.stmt], safe_warnings: bool = False) -
             yield stmt, safe_warnings
         for part, scoped in nested or []:
             yield from _import_time_statements(part, scoped)
-
-
-def _final(node: ast.AST) -> Optional[str]:
-    if isinstance(node, ast.Call):
-        node = node.func
-    if isinstance(node, ast.Attribute):
-        return node.attr
-    if isinstance(node, ast.Name):
-        return node.id
-    return None
 
 
 def _walk(node: ast.AST) -> Iterator[ast.AST]:

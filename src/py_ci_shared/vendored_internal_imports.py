@@ -44,6 +44,7 @@ from ._core import walk as shared_walk
 from ._core.node_index import walk as _fast_walk
 from ._core.markers import has_marker, own_lines
 from ._gate_report import report, scan_tree, skip_set
+from ._core.vocabulary import IMPORT_ERRORS
 
 __all__ = ["MARKER", "REFRESH_FLAG", "RULE", "VENDOR_SEGMENTS", "assert_no_vendored_internal_imports", "find_vendored_internal_imports", "vendored_part"]
 
@@ -55,7 +56,7 @@ MARKER = "vendored-ok"
 VENDOR_SEGMENTS = frozenset({"externals", "_externals", "_vendor", "vendor", "_vendored", "vendored", "extern"})
 #: Vendoring paths whose directory is not named like one of :data:`VENDOR_SEGMENTS`.
 _VENDOR_PREFIXES = ("requests.packages", "urllib3.packages")
-_IMPORT_ERRORS = frozenset({"ImportError", "ModuleNotFoundError"})
+_IMPORT_ERRORS = IMPORT_ERRORS
 
 
 def vendored_part(module: str) -> Optional[tuple[str, str]]:

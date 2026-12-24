@@ -26,8 +26,10 @@ import ast
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, refresh_requested, nodes_of, scan_python
+from ._core import Baseline, Finding, ImportAliases, refresh_requested, nodes_of
 from ._core.markers import has_marker, own_lines
+from ._core.scan import by_line, findings_under
+from ._core import ParsedFile
 
 __all__ = ["DEFAULT_NOTE", "REFRESH_FLAG", "BLOCK_SIZERS", "MARKER", "RULE", "SORTS", "assert_cuda_block_slack_declared", "find_cuda_block_slack_declared"]
 
@@ -39,7 +41,8 @@ BLOCK_SIZERS = frozenset({"fit_items", "pool_column_block", "max_items"})
 SORTS = frozenset({"sort", "argsort", "lexsort", "device_sort", "device_argsort", "unique"})
 
 
-def _findings_in(tree: ast.Module, rel: str, lines: "list[str]") -> "list[Finding]":
+def _findings_in(parsed: ParsedFile) -> "list[Finding]":
+    tree, rel, lines = parsed.tree, parsed.rel, parsed.lines
     found: "dict[int, Finding]" = {}
     aliases = ImportAliases.from_tree(tree)
     for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
@@ -68,12 +71,7 @@ def find_cuda_block_slack_declared(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code
     must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: "list[Finding]" = []
-    for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.lines))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return findings_under(root, _findings_in, order=by_line, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
 
 
 def assert_cuda_block_slack_declared(

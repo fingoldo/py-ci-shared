@@ -38,6 +38,7 @@ from ._core.node_index import nodes_of, parent_map, tree_memo
 from ._core import Finding, ParsedFile, child_nodes, scan_python
 from ._core.shared_helpers import assigned_names, stored_targets
 from .lock_held_across_io import is_lock_like, module_lock_names
+from ._core.vocabulary import MAPPING_MUTATORS
 
 __all__ = ["RULE", "assert_no_check_then_act_outside_lock", "find_check_then_act_outside_lock"]
 
@@ -49,7 +50,7 @@ _WITH = (ast.With, ast.AsyncWith)
 #: The node types :func:`_record` sorts; every other node is only a link in the walk, so it is not passed to it.
 _RELEVANT = (ast.Compare, ast.Call, ast.Assign, ast.AugAssign, ast.AnnAssign, ast.Delete)
 #: Dict methods that write after a membership test: ``if k in c: c.pop(k)``; ``setdefault`` is atomic and returns the winner, so it is not an act.
-_MUTATORS = frozenset({"update", "pop", "popitem"})
+_MUTATORS = MAPPING_MUTATORS
 
 
 @dataclass(frozen=True)

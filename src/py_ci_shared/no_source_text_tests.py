@@ -31,8 +31,9 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Finding, ParsedFile, scan_python
+from ._core import Finding, ParsedFile
 from ._core import walk as shared_walk
+from ._core.scan import by_line, findings_under
 
 __all__ = ["RULE", "assert_no_source_text_tests", "find_source_text_tests"]
 
@@ -104,12 +105,7 @@ def find_source_text_tests(
     Raises ``EmptyScanError`` below *min_files* parsed files and ``UnparsedFilesError`` for an unreadable file (unless
     *allow_unparsed*).
     """
-    scan = scan_python(list(files), min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        out.extend(_findings_in(parsed))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return findings_under(list(files), _findings_in, order=by_line, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
 
 
 def assert_no_source_text_tests(

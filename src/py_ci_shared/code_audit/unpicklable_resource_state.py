@@ -12,6 +12,7 @@ from pathlib import Path
 from .._core.aliases import ImportAliases
 from .._core.shared_helpers import assigned
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt
+from .._core.vocabulary import OPEN_SPELLINGS
 
 __all__ = ["scan_unpicklable_resource_state"]
 
@@ -43,7 +44,7 @@ _UNPICKLABLE_DOTTED_CTORS = frozenset({
 
 # Builtin ``open(...)`` calls assigned to ``self.<attr>`` are the same "live resource held past
 # construction" shape -- a file handle can't survive pickling either, whichever module opens it.
-_OPENERS = frozenset({"open", "io.open", "builtins.open", "codecs.open", "gzip.open", "bz2.open", "lzma.open"})
+_OPENERS = OPEN_SPELLINGS | {"gzip.open", "bz2.open", "lzma.open"}
 
 
 def _is_unpicklable_ctor_call(call: ast.Call, aliases: ImportAliases) -> bool:

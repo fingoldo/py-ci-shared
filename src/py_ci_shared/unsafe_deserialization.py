@@ -50,6 +50,8 @@ from ._core.markers import has_marker, own_lines
 from ._core.scopes import iter_scopes
 from ._core.source import spelled_out
 from ._core.shared_helpers import constant_of, value_behind
+from ._core.shared_helpers import module_constants
+from ._core.shared_helpers import reads_any_name
 
 logger = logging.getLogger(__name__)
 
@@ -121,23 +123,6 @@ def _kw(call: ast.Call, name: str) -> Optional[ast.expr]:
     return None
 
 
-def _mentions(node: ast.AST, name: str) -> bool:
-    return any(isinstance(n, ast.Name) and n.id == name for n in shared_walk(node))
-
-
-def _module_constants(tree: Union[ast.Module, ast.ClassDef]) -> dict[str, ast.AST]:
-    """Names bound by a plain assignment in the body of a module or class."""
-    out: dict[str, ast.AST] = {}
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    out[target.id] = node.value
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
-            out[node.target.id] = node.value
-    return out
-
-
 def _raises_in_body(node: ast.AST, parents: dict[int, ast.AST]) -> bool:
     """Is *node* inside the test of an ``if`` whose body raises (a deny-list, not an allow-list)?"""
     cur: Optional[ast.AST] = node
@@ -156,7 +141,7 @@ def _is_resolver_call(node: ast.AST) -> bool:
 
 def _module_test_kind(node: ast.AST, name: str) -> str:
     """How one comparison or call that mentions the module parameter constrains it: ``"per_name"``, ``"module_only"`` or ``""``."""
-    if _mentions(node, name):
+    if reads_any_name(node, {name}):
         return "per_name"
     if isinstance(node, ast.Compare) or (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("startswith", "endswith")):
         return "module_only"
@@ -168,9 +153,9 @@ def _resolves_module(node: ast.AST, module: str) -> bool:
     if not isinstance(node, ast.Call):
         return False
     callee = node.func
-    if isinstance(callee, ast.Name) and callee.id == "getattr" and node.args and _mentions(node.args[0], module):
+    if isinstance(callee, ast.Name) and callee.id == "getattr" and node.args and reads_any_name(node.args[0], {module}):
         return True
-    return isinstance(callee, ast.Attribute) and callee.attr == "find_class" and any(_mentions(a, module) for a in node.args)
+    return isinstance(callee, ast.Attribute) and callee.attr == "find_class" and any(reads_any_name(a, {module}) for a in node.args)
 
 
 def _admits_whole_modules(func: ast.FunctionDef, module: str, name: str) -> bool:
@@ -179,13 +164,13 @@ def _admits_whole_modules(func: ast.FunctionDef, module: str, name: str) -> bool
     per_name = False
     resolves = False
     for node in shared_walk(func):
-        if isinstance(node, (ast.Compare, ast.Call)) and _mentions(node, module):
+        if isinstance(node, (ast.Compare, ast.Call)) and reads_any_name(node, {module}):
             if _is_resolver_call(node):
                 continue  # a resolver call that mentions the module is neither a test nor counted as resolving
             kind = _module_test_kind(node, name)
             per_name = per_name or kind == "per_name"
             module_only = module_only or kind == "module_only"
-        elif isinstance(node, ast.Compare) and _mentions(node, name):
+        elif isinstance(node, ast.Compare) and reads_any_name(node, {name}):
             per_name = True
         resolves = resolves or _resolves_module(node, module)
     return (module_only or resolves) and not per_name
@@ -299,7 +284,7 @@ def _check_unpicklers(tree: ast.Module, aliases: ImportAliases, consts: dict[str
             sink.report(node, f"{node.name}: an Unpickler subclass without find_class keeps the default, unrestricted class lookup (full gadget surface)")
         for item in node.body:
             if isinstance(item, ast.FunctionDef) and item.name == "find_class":
-                for problem in _find_class_problems(item, {**consts, **_module_constants(node)}):
+                for problem in _find_class_problems(item, {**consts, **module_constants(node)}):
                     sink.report(item, f"{node.name}: {problem}", anchors=(node,))
     return safe_loader_functions
 
@@ -556,7 +541,7 @@ def _check_pickle_loads(tree: ast.Module, aliases: ImportAliases, safe_loader_fu
 def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, lines: Optional[list[str]] = None) -> list[Finding]:
     """The findings in one parsed file. ``lines`` are its source lines, for the suppression comment."""
     sink = _Sink(rel, lines or [])
-    safe_loader_functions = _check_unpicklers(tree, aliases, _module_constants(tree), sink)
+    safe_loader_functions = _check_unpicklers(tree, aliases, module_constants(tree), sink)
     _check_keyword_loaders(tree, aliases, sink)
     _check_pickle_loads(tree, aliases, safe_loader_functions, sink)
     return sink.out

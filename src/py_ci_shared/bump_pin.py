@@ -36,6 +36,7 @@ from ._core.corpus import iter_files_pruned
 from ._core.rewrite import FileChangedError, rewrite_file
 from ._shell_blocks import YAML_KEY, same_mapping
 from .toml_compat import tomllib
+from ._core.vocabulary import VCS_AND_ENVIRONMENT_DIRS
 
 __all__ = ["main", "rewrite"]
 
@@ -69,7 +70,7 @@ _VERSION_COMMENT = re.compile(r"#[ \t]*(?P<frozen>frozen:[ \t]*)?(?:v\d+\.\d+\.\
 #: What starts with a dash is an option to every git command the ref is handed to, and no branch or tag can have such a name.
 _REF = re.compile(r"(?!-)[A-Za-z0-9._/\-]+")
 _RELEASE = re.compile(r"v\d+\.\d+\.\d+")
-_SKIP_DIRS = frozenset({".git", ".venv", "venv", "node_modules", "build", "dist", "__pycache__"})
+_SKIP_DIRS = VCS_AND_ENVIRONMENT_DIRS | {"build", "dist"}
 _PIN_FILES = (*PYPROJECT_FILES, *REQUIREMENTS_FILES, *PRECOMMIT_FILES, *WORKFLOW_FILES, *LOCK_FILES)
 
 

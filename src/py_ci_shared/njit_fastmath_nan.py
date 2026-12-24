@@ -39,6 +39,7 @@ from ._core import walk as shared_walk
 from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import value_behind
 from ._numba_compiled import compiled_functions
+from ._core.shared_helpers import module_constants
 
 __all__ = ["RULE", "SUPPRESSION", "assert_njit_fastmath_nan", "find_njit_fastmath_nan"]
 
@@ -52,17 +53,7 @@ _NAN_REDUCERS = frozenset(
 _NAN_TESTS = frozenset({"isnan", "isfinite", "isinf", "nan", "inf", "NaN", "Inf", "NAN", "INF", "nan_to_num"}) | _NAN_REDUCERS
 
 
-def _module_constants(tree: ast.Module) -> dict[str, ast.expr]:
-    out: dict[str, ast.expr] = {}
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            out[node.targets[0].id] = node.value
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
-            out[node.target.id] = node.value
-    return out
-
-
-def _is_full_fastmath(value: ast.expr, constants: dict[str, ast.expr], depth: int = 0) -> bool:
+def _is_full_fastmath(value: ast.AST, constants: dict[str, ast.AST], depth: int = 0) -> bool:
     if isinstance(value, ast.Constant):
         return value.value is True
     if isinstance(value, ast.Name) and depth < 4 and value.id in constants:
@@ -106,7 +97,7 @@ def _nan_mention(func: ast.AST, aliases: ImportAliases) -> Optional[ast.AST]:
 
 
 def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, lines: list[str]) -> list[Finding]:
-    constants = _module_constants(tree)
+    constants = module_constants(tree)
     out: dict[int, Finding] = {}
     for func, options, at in compiled_functions(tree):
         flag = options.get("fastmath")

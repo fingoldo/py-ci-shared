@@ -53,7 +53,7 @@ _AGGREGATES = frozenset(
     "any_value array_agg avg bit_and bit_or bool_and bool_or count every group_concat json_agg json_object_agg jsonb_agg jsonb_object_agg max min mode "
     "percentile_cont percentile_disc stddev string_agg sum total variance".split()
 )
-_PARAMETERS = frozenset({"params", "parameters", "args", "vars", "values", "bindings"})
+_BOUND_PARAMETER_NAMES = frozenset({"params", "parameters", "args", "vars", "values", "bindings"})
 _EXECUTORS = frozenset({"execute", "execute_query", "fetch", "fetchall", "fetchone", "query", "scalar"})
 _TAKES_ONE_ROW = frozenset({"fetchmany", "fetchone", "first", "one", "one_or_none", "scalar", "scalar_one", "scalar_one_or_none"})
 #: The methods of an answer that give the same answer in another shape.
@@ -133,7 +133,7 @@ def _query(call: ast.Call, tree: ast.Module) -> "_Query | None":
     start = own.index("from", select)
     end = min(own.index(word, start) if word in own[start:] else len(own) for word in ("order", "for", ";"))
     distinct = said[select + 1 : select + 2] if said[select + 1] == "distinct" else []
-    given = [*call.args[1:], *(k.value for k in call.keywords if k.arg in _PARAMETERS)]
+    given = [*call.args[1:], *(k.value for k in call.keywords if k.arg in _BOUND_PARAMETER_NAMES)]
     rows = (*said[:select], *distinct, *said[start:end], *map(unparse_stable, given))
     return _Query(call, _sql_table_of(sql), None if "group" in own else _counts(said[select + 1 : start]), rows)
 

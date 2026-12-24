@@ -12,7 +12,7 @@ from typing import NamedTuple, Optional, Union
 from ._core import ImportAliases, parent_map, tree_memo
 from ._core.assignments import assigned, target_parts
 from ._core.scopes import SCOPE_TYPES, function_param_names, own_nodes
-from ._core.shared_helpers import argument, constant_of, text_of
+from ._core.shared_helpers import argument, constant_of, head_name, text_of
 
 #: What ``patch.multiple(m, X=1, create=True)`` takes for itself; every other keyword is a name of *m*.
 _OPTIONS_OF_MULTIPLE = frozenset({"target", "spec", "create", "spec_set", "autospec", "new_callable"})
@@ -171,3 +171,11 @@ def stand_ins(call: ast.Call, tree: ast.Module) -> "list[tuple[Replaced, StandIn
             if isinstance(function, (*_FUNCTIONS, ast.Lambda)):
                 out.append((replaced, function))
     return out
+
+
+def patched_name(replaced: Replaced, aliases: ImportAliases) -> Optional[str]:
+    """``pkg.mod.fn`` for a patch that names it as a text, or as an attribute of an imported module or class; None for an attribute of a local object."""
+    owner = replaced.owner
+    if not isinstance(owner, str):
+        owner = (aliases.qualified_name(owner) or "") if aliases.is_imported(head_name(owner) or "") else ""
+    return f"{owner}.{replaced.name}" if owner else None

@@ -33,8 +33,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Callable, Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, scan_python
-from .cuda_kernel_integer_width import _Unit, _units, kernel_marked, statement_marked
+from ._core import Baseline, Finding
+from .cuda_kernel_integer_width import _Unit, kernel_marked, statement_marked
 from .cuda_warp_intrinsics import (
     UNIFORM,
     _Call,
@@ -43,6 +43,9 @@ from .cuda_warp_intrinsics import (
     line_offset,
     walk_functions,
 )
+from ._core.scan import by_message, findings_under
+from functools import partial
+from .cuda_warp_intrinsics import _findings_of_kernels
 
 __all__ = ["MARKER", "RULE_BRANCH", "RULE_RETURN", "assert_cuda_barrier_divergence", "find_cuda_barrier_divergence"]
 
@@ -105,15 +108,7 @@ def find_cuda_barrier_divergence(
     Sorted by path and line. Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that cannot be read or parsed
     (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        py_lines = parsed.lines
-        aliases = ImportAliases.from_tree(parsed.tree)
-        for unit in _units(parsed.tree, aliases):
-            out.extend(_unit_findings(unit, parsed.rel, py_lines, include_advisory))
-    return sorted(set(out), key=lambda f: (f.path, f.line, f.rule, f.message))
+    return findings_under(root, partial(_findings_of_kernels, unit_findings=_unit_findings, include_advisory=include_advisory), order=by_message, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, unique=True)
 
 
 def assert_cuda_barrier_divergence(

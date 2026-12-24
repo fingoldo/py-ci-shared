@@ -41,6 +41,7 @@ from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import argument, constant_of
 from ._core.source import spelled_out
 from ._gate_report import enclosing_functions, report, scan_tree, skip_set
+from ._core.vocabulary import OPEN_SPELLINGS
 
 __all__ = ["DEFAULT_LF_SUFFIXES", "RULE", "REFRESH_FLAG", "find_crlf_writes", "assert_no_crlf_writes"]
 
@@ -49,7 +50,7 @@ REFRESH_FLAG = "--refresh-lf-file-writes-baseline"
 MARKER = "lf-ok"
 DEFAULT_LF_SUFFIXES: tuple[str, ...] = (".sh", ".bash", ".yml", ".yaml", ".gitattributes", ".editorconfig")
 DEFAULT_NAME_PATTERN = r"baseline"
-_OPENERS = frozenset({"open", "io.open", "codecs.open", "builtins.open"})
+_OPENERS = OPEN_SPELLINGS
 _MAX_SHOWN = 80
 
 

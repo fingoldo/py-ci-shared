@@ -53,8 +53,8 @@ __all__ = ["scan_accumulator_helper_bypassed"]
 # Matched as whole `_`-separated SEGMENTS of the function name, never as substrings: as substrings
 # `load`/`copy`/`init` exempted `upload_batch`, `download_page`, `reload_rows`, `payload_scan` and
 # `recopy` -- ordinary methods, every one of them a possible bypass site.
-_SETUP_NAMES = frozenset({"init", "reset", "clear", "setup", "load", "restore", "from", "new", "copy", "snapshot", "getstate", "setstate"})
-_MUTATING_METHODS = frozenset({"append", "add", "extend", "update", "insert"})
+_REBUILDING_NAME_PARTS = frozenset({"init", "reset", "clear", "setup", "load", "restore", "from", "new", "copy", "snapshot", "getstate", "setstate"})
+_ACCUMULATING_METHODS = frozenset({"append", "add", "extend", "update", "insert"})
 _ACCUMULATOR_HINTS = ("stat", "count", "counter", "metric", "tally", "total", "histogram", "skipped", "errors", "failures", "seen")
 
 
@@ -67,7 +67,7 @@ def _mutated_structures(node: ast.AST, module_level: frozenset[str]) -> set[str]
             target = sub.value
         elif isinstance(sub, ast.AugAssign) and isinstance(sub.target, ast.Subscript):
             target = sub.target.value
-        elif isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and sub.func.attr in _MUTATING_METHODS:
+        elif isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and sub.func.attr in _ACCUMULATING_METHODS:
             target = sub.func.value
         if isinstance(target, ast.Attribute):
             written.add(target.attr)
@@ -78,7 +78,7 @@ def _mutated_structures(node: ast.AST, module_level: frozenset[str]) -> set[str]
 
 def _is_setup(name: str) -> bool:
     """Whether this function's job is to build the structure rather than accumulate into it."""
-    return bool(_SETUP_NAMES & set(name.lower().split("_")))
+    return bool(_REBUILDING_NAME_PARTS & set(name.lower().split("_")))
 
 
 def _module_assigned_names(tree: ast.Module) -> frozenset[str]:

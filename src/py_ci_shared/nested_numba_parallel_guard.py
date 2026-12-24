@@ -38,6 +38,7 @@ from typing import Optional, Union
 from ._core import Baseline, Finding, ImportAliases, scan_python, walk
 from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import name_bindings
+from ._core.vocabulary import BENCHMARK_AND_LEGACY_DIRS, NUMBA_JIT_NAMES
 
 __all__ = [
     "DEFAULT_GUARD",
@@ -56,8 +57,8 @@ RULE_JOBLIB = "nested-parallel-via-joblib"
 RULES = (RULE_EXECUTOR, RULE_THREAD, RULE_JOBLIB)
 DEFAULT_GUARD = "parallel_kernel_entry"
 MARKER = "parallel-guarded:"
-SKIP_DIRS = frozenset({"_benchmarks", "legacy", "benchmarks", "profiling", "tests", "test"})
-_JIT_NAMES = frozenset({"njit", "jit", "vectorize", "guvectorize", "stencil"})
+SKIP_DIRS = BENCHMARK_AND_LEGACY_DIRS | {"tests", "test"}
+_JIT_NAMES = NUMBA_JIT_NAMES | {"vectorize", "guvectorize", "stencil"}
 _EXECUTORS = frozenset({"ThreadPoolExecutor", "ThreadPool"})
 _FOLLOWED_DEFINITIONS = 2
 

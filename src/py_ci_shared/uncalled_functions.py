@@ -55,12 +55,14 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 from ._core.outcome import refreshed_skip
-from ._core import Baseline, ScanResult, UnparsedFilesError, child_nodes, nodes_of, refresh_requested, register_refresh_options, relative_posix, scan_python
+from ._core import Baseline, ScanResult, UnparsedFilesError, child_nodes, nodes_of, refresh_requested, relative_posix, scan_python
 from ._core import walk as shared_walk
 from ._core.scopes import iter_scopes, scope_bodies
 from ._core.node_index import docstring_ids, tree_memo
 from ._core.shared_helpers import assigned_names, exported_by, module_statements
 from ._core.source import parse_expression
+from ._core.shared_helpers import is_private_name
+from ._core.refresh import refresh_option_registrar
 
 logger = logging.getLogger(__name__)
 
@@ -115,14 +117,7 @@ class _Loads:
     aliases: dict[str, str] = field(default_factory=dict)
 
 
-def register_refresh_option(parser: Any) -> None:
-    """Register ``--refresh-uncalled-functions-baseline`` (and the generic ``--py-ci-refresh``) on pytest's parser.
-
-    Same rationale as ``code_audit_meta.register_refresh_option``: pytest rejects unrecognized CLI
-    options before test code runs, so every consuming repo's conftest.py must call this from its own
-    ``pytest_addoption``.
-    """
-    register_refresh_options(parser, [REFRESH_FLAG])
+register_refresh_option = refresh_option_registrar(REFRESH_FLAG)
 
 
 def _definitions(tree: ast.Module, path: Path, root: Path, constants: bool = False) -> dict[str, str]:
@@ -398,11 +393,6 @@ def _used_in_text(tree: ast.Module, wanted: "frozenset[str]") -> "frozenset[str]
     return wanted & {node.id if isinstance(node, ast.Name) else node.attr for node in nodes if isinstance(node, (ast.Name, ast.Attribute))}
 
 
-def _is_private(name: str) -> bool:
-    """A single-underscore name (``_helper``, ``_Cls``); a dunder (``__getattr__``) is called by the interpreter, not private."""
-    return name.startswith("_") and not (name.startswith("__") and name.endswith("__"))
-
-
 def find_uncalled_functions(
     files: Iterable[Path],
     root: Path,
@@ -448,7 +438,7 @@ def find_uncalled_functions(
         if judged is not None and parsed.path.resolve() not in judged:
             continue
         for name, key in _definitions(parsed.tree, parsed.path, root, constants).items():
-            if (not private_only or _is_private(name)) and not uses.reach(name, parsed.path):
+            if (not private_only or is_private_name(name)) and not uses.reach(name, parsed.path):
                 unused.setdefault(key, name)
 
     if constants and unused:

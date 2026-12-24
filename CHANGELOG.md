@@ -167,10 +167,12 @@ v1.23.27 was tagged but never published (its Release run failed on lint and type
 - New gate `scan_without_floor`: a test that walks a folder for offenders and would pass when the folder is gone, with the helper `assert_scanned_enough`.
 - Fix: a quoted `Disposition:` is no finding state, and a `**` glob in the settings fails on a folder that cannot be listed.
 - `host_gate_lock` is tested with a fault and an interrupt at every file operation of `held()`. Nothing to do.
-- This repository runs `drifted_duplicate_functions` on itself and freezes its equal function bodies and drifted constants. Nothing to do.
 - `stale_source_citations` has an off-by-default rule `bare-line-citation` for "at line 612" with no file or name. Nothing to do.
 - `llm_call_missing_max_tokens_cap` reads a cap passed through `**` and takes provider names per function. Nothing to do.
 - `salted_hash_seed` parses only the files that name `hash`, several times faster on a large tree. Nothing to do.
+- **Behaviour change:** `cuda_parity_test_shape` and `hardcoded_seed_in_library` also read `rng_seed` as a seed keyword. What to do: mark or fix a new finding.
+- **Behaviour change:** `skip_as_pass.SKIP_DIRS` is `TOOLING_DIRS`, the folders that the gate scans. What to do: rename an import of it, if you have one.
+- Copied helpers have one definition each, the shared word sets are in `_core/vocabulary.py`, and the drifted-copies gate allows nothing. Nothing to do.
 
 ## 1.23.27
 

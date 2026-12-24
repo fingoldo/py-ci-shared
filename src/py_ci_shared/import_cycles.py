@@ -41,6 +41,7 @@ from ._core import DEFAULT_EXCLUDE, CoreError, Finding, ScanResult, module_of, p
 from ._core.node_index import walk as _fast_walk
 from ._gate_run import enforce_findings
 from ._core.shared_helpers import is_main_guard, is_type_checking_test as _is_type_checking
+from ._core.vocabulary import BROAD_EXCEPTIONS, IMPORT_ERRORS
 
 __all__ = ["REFRESH_FLAG", "ImportEvent", "assert_no_import_cycles", "build_import_graph", "find_import_cycles"]
 
@@ -91,14 +92,14 @@ def _load_time_statements(body: Iterable[ast.stmt]) -> Iterable[ast.stmt]:
             yield from _load_time_statements(getattr(stmt, "orelse", []))
 
 
-_IMPORT_ERRORS = frozenset({"ImportError", "ModuleNotFoundError", "Exception", "BaseException"})
+_CATCHES_A_FAILED_IMPORT = IMPORT_ERRORS | BROAD_EXCEPTIONS
 
 
 def _catches_import_error(handler: ast.ExceptHandler) -> bool:
     if handler.type is None:
         return True
     types = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
-    return any((isinstance(t, ast.Name) and t.id in _IMPORT_ERRORS) or (isinstance(t, ast.Attribute) and t.attr in _IMPORT_ERRORS) for t in types)
+    return any((isinstance(t, ast.Name) and t.id in _CATCHES_A_FAILED_IMPORT) or (isinstance(t, ast.Attribute) and t.attr in _CATCHES_A_FAILED_IMPORT) for t in types)
 
 
 def _guarded_lines(tree: ast.Module) -> set[int]:

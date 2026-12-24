@@ -37,6 +37,7 @@ from ._core.markers import has_marker, own_lines
 from ._core.scopes import SCOPE_TYPES, iter_scopes
 from ._core.shared_helpers import is_main_guard, is_test_path as _is_test_path
 from ._core.source import spelled_out
+from ._core.vocabulary import EXIT_BUILTINS
 
 __all__ = ["RULE", "assert_no_systemexit_in_library", "find_systemexit_in_library"]
 
@@ -44,7 +45,7 @@ RULE = "systemexit-in-library"
 MARKER = "exit-ok"
 DEFAULT_ENTRY_NAMES = r"^_*(?:main|cli|run_cli|parse_args|entry|entrypoint)$|^_*(?:main|cli)_"
 DEFAULT_OPT_IN_PARAM = r"exit"
-_EXIT_CALLS = frozenset({"exit", "quit", "_exit"})
+_EXIT_CALLS = EXIT_BUILTINS | {"_exit"}
 _EXIT_WORDS = re.compile(r"exit|quit|abort", re.IGNORECASE)  # `SystemExit` matches through `exit`
 
 

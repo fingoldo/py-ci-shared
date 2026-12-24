@@ -426,3 +426,9 @@ def relative_posix(path: PathLike, root: Optional[PathLike]) -> str:
             except (ValueError, OSError):
                 pass
     return p.resolve().as_posix() if not p.is_absolute() else p.as_posix()
+
+
+def iter_test_modules(root: PathLike, exclude_dirs: Iterable[str] = DEFAULT_EXCLUDE) -> "Iterator[Path]":
+    """The ``test_*.py`` files of ``root.rglob``, without what lies under *exclude_dirs*. Above all ``.claude``: it holds agent worktrees, each a
+    complete checkout of the repository, whose test suites would be read once more for every worktree."""
+    return (path for path in iter_files_pruned(root, (".py",), exclude_dirs) if path.name.startswith("test_"))

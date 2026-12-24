@@ -41,6 +41,7 @@ from ._core.node_index import walk as _fast_walk
 from ._core.markers import has_marker
 from ._core.shared_helpers import assigned, assigned_names
 from ._gate_run import enforce_findings
+from ._core.vocabulary import TEST_DIR_NAMES
 
 __all__ = [
     "REFRESH_FLAG",
@@ -56,7 +57,7 @@ GATE = "pickle-state"
 RULE_NOT_EXCLUDED = "state-not-excluded"
 MARKER = "pickle-ok:"
 RULE_NO_GETSTATE = "unpicklable-without-getstate"
-_DEFAULT_EXCLUDE = frozenset({"tests", "test", "testing", "benchmarks", "bench", "examples", "scripts"})
+_DEFAULT_EXCLUDE = TEST_DIR_NAMES | {"testing", "benchmarks", "bench", "examples", "scripts"}
 #: The noun a runtime-state attribute ends in (``_adjacency_cache``, ``_cache_lock``, ``session``); a name that only uses one
 #: as a modifier (``_identity_cache_ycorr_``, a measured correlation) is not runtime state.
 _RUNTIME_NOUNS = frozenset(

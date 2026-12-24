@@ -13,6 +13,7 @@ from .._core.node_index import walk as walk_nodes
 from .._core.scopes import Scope, function_param_names, iter_scopes
 from .._core.shared_helpers import ASSIGNMENTS, assigned, assigned_names, final_name, target_parts
 from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt
+from .._core.vocabulary import SEED_KEYWORDS
 
 __all__ = ["scan_salted_hash_seeds"]
 
@@ -27,7 +28,7 @@ __all__ = ["scan_salted_hash_seeds"]
 _SEED_CALLEES = frozenset(
     {"default_rng", "RandomState", "seed", "manual_seed", "SeedSequence", "Random", "PCG64", "PCG64DXSM", "MT19937", "Philox", "SFC64", "PRNGKey"}
 )
-_SEED_KEYWORDS = frozenset({"seed", "random_state", "random_seed", "rng_seed"})
+_SEED_KEYWORDS = SEED_KEYWORDS
 _CHECK = "salted_hash_seed"
 
 

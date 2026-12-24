@@ -10,6 +10,7 @@ from pathlib import Path
 from .._core.shared_helpers import constant_of
 from .._core.unparse import unparse_stable
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes, is_line_exempt
+from .._core.vocabulary import SERIOUS_LOG_METHODS
 
 __all__ = ["scan_credential_shaped_log_args"]
 
@@ -105,7 +106,7 @@ def _has_redaction_hint(call: ast.Call, redacting_lines: set[int]) -> bool:
     return any(call.lineno - _REDACT_ASSIGN_WINDOW <= line < call.lineno for line in redacting_lines)
 
 
-_LOG_METHODS = frozenset({"debug", "info", "warning", "warn", "error", "exception", "critical", "log"})
+_LOG_METHODS = SERIOUS_LOG_METHODS | {"debug", "info", "warn", "log"}
 
 
 def _is_logger_receiver(receiver: ast.expr) -> bool:

@@ -42,6 +42,7 @@ from ._core.markers import has_marker, own_lines
 from ._gate_report import report, scan_tree, skip_set
 from ._core.shared_helpers import module_statements as _module_statements
 from ._core.shared_helpers import assigned_names, stored_targets
+from ._core.vocabulary import MAPPING_CONSTRUCTORS
 
 __all__ = ["RULE_CACHE", "RULE_IMPORT", "REFRESH_FLAG", "find_thread_unsafe_module_state", "assert_thread_safe_module_caches"]
 
@@ -50,7 +51,7 @@ RULE_IMPORT = "lazy-import-in-delayed"
 REFRESH_FLAG = "--refresh-module-cache-baseline"
 IMPORT_MARKER = "joblib-import-race-ok"
 DEFAULT_CACHE_NAME = r"cache|memo"
-_DICT_FACTORIES = frozenset({"dict", "OrderedDict", "defaultdict", "Counter", "WeakValueDictionary", "WeakKeyDictionary", "LRUCache", "TTLCache"})
+_DICT_FACTORIES = MAPPING_CONSTRUCTORS | {"Counter", "LRUCache", "TTLCache"}
 _LOCKS = frozenset({"Lock", "RLock", "Semaphore", "BoundedSemaphore", "Condition"})
 
 

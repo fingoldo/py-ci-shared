@@ -32,6 +32,7 @@ from ._core.markers import has_marker, own_lines
 from ._core.source import spelled_out
 from ._core.shared_helpers import argument, assigned_names
 from ._gate_run import enforce_findings
+from ._core.vocabulary import TEST_DIR_NAMES
 
 __all__ = ["REFRESH_FLAG", "assert_atomic_write_staging", "find_atomic_write_staging"]
 
@@ -39,7 +40,7 @@ REFRESH_FLAG = "--refresh-atomic-write-staging-baseline"
 GATE = "atomic-write-staging"
 RULE_NPSAVE = "npsave-suffix"
 RULE_REWRITE = "in-place-rewrite"
-_DEFAULT_EXCLUDE = frozenset({"tests", "test", "testing", "benchmarks", "_benchmarks", "bench", "examples", "scripts", "probes"})
+_DEFAULT_EXCLUDE = TEST_DIR_NAMES | {"testing", "benchmarks", "_benchmarks", "bench", "examples", "scripts", "probes"}
 _SAVERS = {"numpy.save": ".npy", "numpy.savez": ".npz", "numpy.savez_compressed": ".npz"}
 _RENAMERS = frozenset({"os.replace", "os.rename", "shutil.move"})
 _RENAME_METHODS = frozenset({"replace", "rename"})

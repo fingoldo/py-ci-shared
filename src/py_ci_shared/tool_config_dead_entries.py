@@ -41,6 +41,7 @@ from ._core import EmptyScanError, Finding
 from ._core.corpus import iter_files_pruned
 from ._core.git import git_output
 from ._toml_compat import tomllib
+from ._core.shared_helpers import line_containing
 
 __all__ = [
     "DEFAULT_EXEMPTIONS",
@@ -117,13 +118,6 @@ def _declared(pyproject: dict[str, Any]) -> set[str]:
     return names
 
 
-def _line_of(text: str, needle: str) -> int:
-    for number, line in enumerate(text.splitlines(), 1):
-        if needle in line:
-            return number
-    return 1
-
-
 def _module_names(root: Path) -> set[str]:
     names: set[str] = set()
     for base in (root / "src", root):
@@ -181,7 +175,7 @@ def find_tool_config_dead_entries(
     out: list[Finding] = []
 
     def dead(entry: str, why: str) -> None:
-        out.append(Finding("pyproject.toml", _line_of(text, f'"{entry}"'), RULE, f"`{entry}` {why}; delete it or fix the pattern"))
+        out.append(Finding("pyproject.toml", (line_containing(text, f'"{entry}"') or 1), RULE, f"`{entry}` {why}; delete it or fix the pattern"))
 
     for pattern in _unmatched_globs(tool.get("ruff", {}).get("lint", {}).get("per-file-ignores", {}), files, _ruff_matches):
         dead(pattern, "is a ruff per-file-ignore that matches no tracked file")

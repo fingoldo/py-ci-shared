@@ -35,9 +35,10 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Optional
 
-from ._core import Baseline, ImportAliases, ScanResult, refresh_requested, register_refresh_options, scan_python
+from ._core import Baseline, ImportAliases, ScanResult, refresh_requested, scan_python
 from ._core.node_index import walk as _fast_walk
 from ._core.source import spelled_out
+from ._core.refresh import refresh_option_registrar
 
 __all__ = [
     "DEFAULT_HEADING",
@@ -393,7 +394,4 @@ def assert_no_new_undocumented_env_vars(
     outcome.raise_for_pytest()
 
 
-def register_refresh_option(parser: Any) -> None:
-    """Register ``--refresh-readme-env-var-baseline`` (and the generic ``--py-ci-refresh``) as boolean
-    flags. Call from a consuming repo's own ``pytest_addoption``."""
-    register_refresh_options(parser, [REFRESH_FLAG], help_suffix="README env-var baseline JSON")
+register_refresh_option = refresh_option_registrar(REFRESH_FLAG, "README env-var baseline JSON")

@@ -36,7 +36,7 @@ _ESCALATION_METHOD_NAMES = frozenset({"warn", "add_error", "add_warning"})  # th
 _COLLECTING = frozenset({"append", "extend"})
 
 
-def _target_name(node: ast.AST) -> str | None:
+def _recorded_under(node: ast.AST) -> str | None:
     """The identifier a target expression is ultimately named by: the
     attribute name for ``x.error``, the bound name for a plain variable, or
     the string key for ``d["errors"]``. None for anything else."""
@@ -60,7 +60,7 @@ def _looks_like_error_target(node: ast.AST) -> bool:
     broad: false negatives here (a genuinely unescalated failure) are worse
     than the rare false positive (an unrelated ``error`` in a variable
     name that isn't actually this handler's escalation path)."""
-    name = _target_name(node)
+    name = _recorded_under(node)
     return name is not None and "error" in name.lower()
 
 
@@ -94,11 +94,11 @@ def _file_uses_escalation_convention(tree: ast.Module, escalation_attrs: frozens
     for node in walk_tree(tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("append", "extend"):
             base = node.func.value
-            if isinstance(base, (ast.Attribute, ast.Name)) and _target_name(base) in escalation_attrs:
+            if isinstance(base, (ast.Attribute, ast.Name)) and _recorded_under(base) in escalation_attrs:
                 return True
-        elif isinstance(node, ast.AugAssign) and _target_name(node.target) in escalation_attrs:
+        elif isinstance(node, ast.AugAssign) and _recorded_under(node.target) in escalation_attrs:
             return True
-        elif any(_target_name(target) in escalation_attrs and _may_be_a_collection(value) for target, value in assigned(node)):
+        elif any(_recorded_under(target) in escalation_attrs and _may_be_a_collection(value) for target, value in assigned(node)):
             return True
     return False
 

@@ -53,7 +53,7 @@ _PLACEHOLDER = re.compile(r"\{\w+\}")
 _PARAMETERS = re.compile(r"\w\s*\(")
 
 
-def _target_name(target: ast.expr) -> str:
+def _source_key(target: ast.expr) -> str:
     """The name in the key of what *target* gets.
 
     ``SRC`` for ``SRC`` and ``self.SRC``, ``SOURCES[scan]`` for ``SOURCES["scan"]``, the first one for ``A, B = f()``.
@@ -63,7 +63,7 @@ def _target_name(target: ast.expr) -> str:
         return final_name(target) or unparse_stable(target)
     entry = target.slice
     name = entry.value if isinstance(entry, ast.Constant) and isinstance(entry.value, str) else unparse_stable(entry)
-    return f"{_target_name(target.value)}[{name}]"
+    return f"{_source_key(target.value)}[{name}]"
 
 
 def _literal_nodes(value: ast.AST) -> "list[tuple[ast.expr, str]]":
@@ -145,7 +145,7 @@ def _assignment_sources(tree: ast.Module, shown: str, taken: "set[int]") -> "dic
             else:
                 texts = [joined] if joined is not None and _MARK in joined else [text for _lit, text in literals]
             for i, text in enumerate(texts):
-                found.setdefault(f"{shown}::{_target_name(target)}" + (f"#{i + 1}" if i else ""), text)
+                found.setdefault(f"{shown}::{_source_key(target)}" + (f"#{i + 1}" if i else ""), text)
     return found
 
 

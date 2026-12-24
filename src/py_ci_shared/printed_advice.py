@@ -31,6 +31,7 @@ from pathlib import Path
 from ._core import child_nodes, scan_python
 from ._core.node_index import binop_operands
 from ._core.node_index import walk as _fast_walk
+from ._core.vocabulary import SERIOUS_LOG_METHODS
 
 __all__ = ["ADVICE_RE", "PrintedAdvice", "assert_printed_advice_registered", "find_printed_advice"]
 
@@ -39,7 +40,7 @@ ADVICE_RE = re.compile(
     r"|\bsupply (?:a |an |more )\w+|\bpass \w+=|\buse \w+=",
     re.IGNORECASE,
 )
-_LOG_METHODS = frozenset({"debug", "info", "warning", "warn", "error", "exception", "critical", "log"})
+_LOG_METHODS = SERIOUS_LOG_METHODS | {"debug", "info", "warn", "log"}
 
 
 class PrintedAdvice:

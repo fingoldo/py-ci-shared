@@ -38,6 +38,7 @@ from typing import Callable, Optional
 
 from ._core import DEFAULT_EXCLUDE, ParsedFile, ScanResult, scan_python
 from ._core.node_index import walk as _fast_walk
+from ._core.vocabulary import COLLECTION_ADDERS
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +55,7 @@ _SKIP_DIRS = DEFAULT_EXCLUDE
 _MARKER_RE = re.compile(r"^([a-z0-9_]+_failed):")
 _NAME_RE = re.compile(r"^[a-z0-9_]+_failed$")
 _TEMPLATE_RE = re.compile(r"^([a-z0-9_{}.\[\]'\"()]*_failed):")
-_ADDERS = frozenset({"append", "extend", "insert", "appendleft", "add"})
+_ADDERS = COLLECTION_ADDERS | {"insert"}
 
 
 def _leading_text(node: ast.expr) -> Optional[str]:

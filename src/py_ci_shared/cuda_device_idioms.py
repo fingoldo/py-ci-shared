@@ -36,9 +36,12 @@ import ast
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Finding, ImportAliases, nodes_of, scan_python
+from ._core import Finding, ImportAliases, nodes_of
 from ._core.markers import marker_hint, marker_reason, own_lines
 from ._core.shared_helpers import argument, constant_of
+from ._core.vocabulary import CUPY_NAMES
+from ._core.scan import by_rule, findings_under
+from ._core import ParsedFile
 
 __all__ = [
     "RULE_DEVICE_ID",
@@ -54,7 +57,7 @@ RULE_DIRECT_SORT = "cuda-direct-device-sort"
 
 _DEVICE_CALLS = frozenset({"gpu_capability_summary", "Device", "getDeviceProperties", "setDevice", "set_device", "select_device"})
 _SMALL_POWERS = frozenset({2, 3, -1, -2, -3})
-_ARRAY_MODULES = frozenset({"cp", "cupy", "xp"})
+_ARRAY_MODULES = CUPY_NAMES | {"xp"}
 _WRAPPERS = frozenset({"device_argsort", "device_sort"})
 _MARKERS = {RULE_DEVICE_ID: "device-ok", RULE_SMALL_POWER: "power-ok", RULE_DIRECT_SORT: "sort-ok"}
 _GUIDANCE = {
@@ -112,7 +115,8 @@ _RULES = (
 )
 
 
-def _findings_in(tree: ast.Module, rel: str, lines: "list[str]") -> "list[Finding]":
+def _findings_in(parsed: ParsedFile) -> "list[Finding]":
+    tree, rel, lines = parsed.tree, parsed.rel, parsed.lines
     wrapper_calls: "set[int]" = set()
     for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
         if fn.name in _WRAPPERS:
@@ -150,12 +154,7 @@ def find_cuda_device_idioms(
 
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that cannot be read or parsed (unless *allow_unparsed*).
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: "list[Finding]" = []
-    for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.lines))
-    return sorted(out, key=lambda f: (f.path, f.line, f.rule))
+    return findings_under(root, _findings_in, order=by_rule, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
 
 
 def assert_cuda_device_idioms(

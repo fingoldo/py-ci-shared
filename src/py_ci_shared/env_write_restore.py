@@ -45,7 +45,7 @@ from ._core import walk as shared_walk
 from ._core.markers import has_marker
 from ._core.shared_helpers import assigned
 from ._core.source import spelled_out
-from .import_side_effects import _ENV_WRITERS, _MUTATING_METHODS, _is_environ
+from .import_side_effects import _ENV_WRITERS, _GLOBAL_STATE_WRITERS, _is_environ
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +58,7 @@ DEFAULT_NOTE = "pre-existing when the gate was adopted; not yet triaged"
 REFRESH_FLAG = "--refresh-env-write-restore-baseline"
 
 _SCOPE_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
-_SETUP_NAMES = frozenset({"setUp", "setUpClass", "setup_method", "setup_class", "setup_function", "setup_module", "setup", "asyncSetUp"})
+_TEST_SETUP_NAMES = frozenset({"setUp", "setUpClass", "setup_method", "setup_class", "setup_function", "setup_module", "setup", "asyncSetUp"})
 _TEARDOWN_NAMES = frozenset(
     {"tearDown", "tearDownClass", "teardown_method", "teardown_class", "teardown_function", "teardown_module", "teardown", "asyncTearDown"}
 )
@@ -92,7 +92,7 @@ def _env_write_text(node: ast.AST, aliases: ImportAliases) -> Optional[str]:
             return unparse_stable(node)[:_MAX_TEXT]
     elif isinstance(node, ast.Call):
         f = node.func
-        if isinstance(f, ast.Attribute) and f.attr in _MUTATING_METHODS and _is_environ(f.value, aliases):
+        if isinstance(f, ast.Attribute) and f.attr in _GLOBAL_STATE_WRITERS and _is_environ(f.value, aliases):
             return unparse_stable(node)[:_MAX_TEXT]
         if aliases.qualified_name(f) in _ENV_WRITERS or (isinstance(f, ast.Attribute) and f.attr in ("putenv", "unsetenv")):
             return unparse_stable(node)[:_MAX_TEXT]
@@ -179,7 +179,7 @@ def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, lines: Sequ
         writes = _writes(fn, aliases)
         if not writes or _RESTORER_NAME.search(name) or name in _TEARDOWN_NAMES or _registers_finalizer(fn):
             continue
-        if name in _SETUP_NAMES and _class_restores(owner, aliases):
+        if name in _TEST_SETUP_NAMES and _class_restores(owner, aliases):
             continue
         ranges = _protected_ranges(fn, aliases, [line for line, _ in writes])
         for line, text in writes:

@@ -111,7 +111,7 @@ def _defined_before(var: str, workflow: "dict[str, Any]", job: "dict[str, Any]",
     return False
 
 
-def _line_of(text: str, job_name: str) -> int:
+def _line_of_job(text: str, job_name: str) -> int:
     match = re.search(rf"^ +{re.escape(str(job_name))}: *(?:#.*)?\s*$", text, re.MULTILINE)
     return text.count(chr(10), 0, match.start()) + 1 if match else 1
 
@@ -167,7 +167,7 @@ def _job_findings(
     steps = job.get("steps") or []
     runs = [str(s.get("run", "")) if isinstance(s, dict) else "" for s in steps]
     out: "list[Finding]" = []
-    line = _line_of(text, job_name)
+    line = _line_of_job(text, job_name)
     for tool, variables in sorted(config.items()):
         direct = [i for i, run in enumerate(runs) if _invokes(run, tool)]
         indirect = not direct and _test_job_exposes(root, runs, tool, shell_cache)

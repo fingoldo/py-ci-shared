@@ -12,31 +12,20 @@ from __future__ import annotations
 
 import ast
 import logging
-import typing
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Optional
 
-from ._core.corpus import DEFAULT_EXCLUDE, iter_files_pruned
+from ._core.corpus import DEFAULT_EXCLUDE
 from ._core.node_index import walk
 from ._core.source import parse_text
+from ._core.corpus import iter_test_modules
 
 __all__ = ["count_user_deferred_entries"]
 
 logger = logging.getLogger(__name__)
 
 _DEFERRED_PREFIXES = ("_USER_DEFERRED", "_GRANDFATHERED")
-
-
-def _rglob_test_files(root: Path) -> "typing.Iterator[Path]":
-    """``root.rglob("test_*.py")``, skipping the excluded directories, most pointedly ``.claude``.
-
-    ``.claude`` holds Claude Code's agent worktrees, each a COMPLETE checkout of the repo being scanned. Without the
-    exclusion, a caller that passes the repo root walks every worktree's own test suite too, and the counts multiply.
-    """
-    for p in iter_files_pruned(root, (".py",), DEFAULT_EXCLUDE):
-        if p.name.startswith("test_"):
-            yield p
 
 
 def count_user_deferred_entries(
@@ -62,7 +51,7 @@ def count_user_deferred_entries(
     if not test_meta_dir.exists():
         return out
     unreadable: list[str] = []
-    for py in sorted(_rglob_test_files(test_meta_dir)):
+    for py in sorted(iter_test_modules(test_meta_dir, DEFAULT_EXCLUDE)):
         error = _count_deferred_in_file(py, prefixes, out)
         if error is not None:
             unreadable.append(error)

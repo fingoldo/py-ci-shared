@@ -46,17 +46,19 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ParsedFile, ScanResult, TreeVisitor, child_nodes, scan_python
-from ._core.node_index import nodes_of, parent_map, tree_memo, walk as _fast_walk
+from ._core.node_index import tree_memo, walk as _fast_walk
 from ._core.markers import has_marker
 from ._gate_run import enforce_findings
+from ._core.vocabulary import BROAD_EXCEPTIONS, TEST_DIR_NAMES
+from ._core.node_index import ids_leading_to
 
 __all__ = ["REFRESH_FLAG", "assert_no_swallowed_exceptions", "find_swallowed_exceptions", "is_silent_handler"]
 
 REFRESH_FLAG = "--refresh-swallowed-exceptions-baseline"
 GATE = "swallowed-exceptions"
 RULE = "swallowed-exception"
-_DEFAULT_EXCLUDE = frozenset({"tests", "test", "testing", "benchmarks", "bench", "_benchmarks", "examples", "scripts", "probes"})
-_BROAD = frozenset({"BaseException", "Exception", "builtins.BaseException", "builtins.Exception"})
+_DEFAULT_EXCLUDE = TEST_DIR_NAMES | {"testing", "benchmarks", "bench", "_benchmarks", "examples", "scripts", "probes"}
+_BROAD = BROAD_EXCEPTIONS | {"builtins.BaseException", "builtins.Exception"}
 _OSERROR_FAMILY = (
     "OSError IOError EnvironmentError PermissionError ConnectionError ConnectionResetError ConnectionAbortedError ConnectionRefusedError "
     "BrokenPipeError TimeoutError BlockingIOError InterruptedError ChildProcessError IsADirectoryError NotADirectoryError"
@@ -255,19 +257,6 @@ def _marked(lines: list[str], node: Union[ast.ExceptHandler, ast.With, ast.Async
 _DISPATCHED = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Try, getattr(ast, "TryStar", ast.Try), ast.With, ast.AsyncWith)
 
 
-def _relevant_ids(tree: ast.Module) -> frozenset[int]:
-    """Ids of the nodes whose subtree holds a node the visitor dispatches on, and of those nodes themselves. A subtree outside this set
-    changes no scope and reports nothing, so the visitor skips it; the nodes it does visit are visited in the same order."""
-    parents = parent_map(tree)
-    out: set[int] = set()
-    for node in nodes_of(tree, *_DISPATCHED):
-        cur: Optional[ast.AST] = node
-        while cur is not None and id(cur) not in out:
-            out.add(id(cur))
-            cur = parents.get(id(cur))
-    return frozenset(out)
-
-
 class _Visitor(TreeVisitor):
     def __init__(self, f: ParsedFile, quiet_log_is_silent: bool) -> None:
         self.f = f
@@ -277,7 +266,7 @@ class _Visitor(TreeVisitor):
         self.lines = f.lines
         self.scope: list[str] = []
         self.findings: list[Finding] = []
-        self._relevant = tree_memo(f.tree, "swallowed_exceptions.relevant", lambda: _relevant_ids(f.tree))
+        self._relevant = tree_memo(f.tree, "swallowed_exceptions.relevant", lambda: ids_leading_to(f.tree, *_DISPATCHED))
 
     def generic_visit(self, node: ast.AST) -> None:
         for child in child_nodes(node):
