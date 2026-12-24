@@ -30,8 +30,7 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 from ._core import Baseline, Finding, refresh_requested, nodes_of, scan_python, walk
-from ._core.markers import has_marker
-from ._core.ast_try import TRY_NODES
+from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import assigned_names
 
 __all__ = ["DEFAULT_NOTE", "REFRESH_FLAG", "MARKER", "RULE", "assert_cuda_memory_share_gates", "find_cuda_memory_share_gates"]
@@ -71,16 +70,8 @@ def _share_literal(node: ast.AST, constants: "dict[str, float]") -> Optional[flo
 
 
 def _statement_spans(tree: ast.Module) -> "dict[int, tuple[int, int]]":
-    """Line of every node -> the span of the innermost simple statement holding it (a marker anywhere on the statement counts)."""
-    spans: "dict[int, tuple[int, int]]" = {}
-    for stmt in walk(tree):
-        if isinstance(stmt, ast.stmt) and not isinstance(
-            stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.If, ast.For, ast.While, ast.With, *TRY_NODES)
-        ):
-            first, last = stmt.lineno, getattr(stmt, "end_lineno", stmt.lineno) or stmt.lineno
-            for number in range(first, last + 1):
-                spans[number] = (first, last)
-    return spans
+    """Line of every node -> the span of the simple statement, or of the head of the block, holding it (a marker anywhere in it counts)."""
+    return {number: span for stmt in walk(tree) if isinstance(stmt, ast.stmt) for span in [own_lines(stmt)] for number in range(span[0], span[1] + 1)}
 
 
 def _share_constants(tree: ast.Module) -> "dict[str, float]":

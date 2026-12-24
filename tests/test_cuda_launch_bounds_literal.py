@@ -62,3 +62,12 @@ def test_floor_unparsed_and_message(tmp_path):
     (tmp_path / "bad.py").write_text("def (:\n", encoding="utf-8")
     with pytest.raises(UnparsedFilesError):
         _find(root)
+
+
+@pytest.mark.parametrize("bounds", ["(128u, 4u)", "(128U, 4)", "(256, 4u)"])
+def test_an_unsigned_literal_is_the_number_it_spells(tmp_path, bounds):
+    assert _find(_src(tmp_path, f"__global__ void __launch_bounds__{bounds} k()")) == []
+
+
+def test_an_unsigned_literal_that_does_not_fit_is_reported(tmp_path):
+    assert len(_find(_src(tmp_path, "__global__ void __launch_bounds__(256u, 8u) k()"))) == 1

@@ -134,6 +134,8 @@ v1.23.27 was tagged but never published (its Release run failed on lint and type
 - `gpu_timing_sync` and `cuda_device_idioms` know cupy that a project module hands on (`from ._facade import cupy`). `find_unsynchronized_gpu_timings` takes a single path as well as a list.
 - **Behaviour change**: `cuda_fallback_logged` has a second rule, `cuda-fallback-logged-below-warning`: the device work fails, the host code below runs instead and only a DEBUG or INFO line says so. `quiet_log_is_silent=True` treats every log line below WARNING as silence. What to do: log the fallback at WARNING, or refresh the baseline.
 - **Behaviour change**: `cuda_fallback_logged` no longer takes a logarithm (`np.log(p)`, `log_loss(...)`) for a log line, and judges `except*`, `contextlib.suppress`, a `*_cupy` function and cupy that a project module hands on. What to do: treat a new finding as one of the plain form.
+- **Behaviour change**: `cuda_launch_geometry` no longer calls a block size a literal when its name changes (`b *= 2`, a loop, a parameter), `cuda_coalesced_reads` no longer takes an array that the kernel declares itself for global memory, and `cuda_warp_intrinsics` and `cuda_barrier_divergence` know `int tid; tid = threadIdx.x;` and `#define TID threadIdx.x`. What to do: refresh a baseline that still lists the vanished findings.
+- **Behaviour change**: in `cuda_memory_share_gates` a `# share-ok:` marker on a statement inside `async for`, `async with` or `match` no longer covers the whole block. What to do: put the marker on the line it is for.
 
 ## 1.23.27
 

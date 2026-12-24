@@ -174,19 +174,24 @@ def _thread_vars(body: str) -> "set[str]":
 _SHARED_DECL_RE = re.compile(r"__shared__[^;]*;")
 _STATIC_SHARED_DECL_RE = re.compile(r"(?<!extern )__shared__[^;]*;")
 _SHARED_NAME_RE = re.compile(r"(\w+)\s*\[")
+#: ``float loc[8];`` in the body of a kernel: registers or local memory of the thread.
+_LOCAL_DECL_RE = re.compile(
+    r"(?<=[;{}])\s*(?!return\b|else\b|case\b|goto\b)(?:[A-Za-z_]\w*|\{\w+\})(?:\s+(?:[A-Za-z_]\w*|\{\w+\}))*\s+(\w+\s*\[[^;=]*)(?:=[^;]*)?;"
+)
 _ALIAS_RE = re.compile(r"[\w}]+\s*\*\s*(\w+)\s*=\s*(?:\([^()]*\*\s*\)\s*)?\(?\s*(\w+)\s*(?:\+[^;]*)?;")  # also ``int* t = (int*)smem;`` and ``{ACC}* se = ({ACC}*)(smem + o);``
 
 
 def _without_shared_subscripts(body: str) -> str:
-    """*body* with every ``__shared__`` array access blanked: shared memory is not a global read. A store into a statically sized shared buffer is dropped as a whole statement (its global read is bounded by the size)."""
+    """*body* with every access to a ``__shared__`` array, and to one declared in the kernel itself, blanked: neither is a global read. A store into a statically sized shared buffer is dropped as a whole statement (its global read is bounded by the size)."""
     static_names = {n for decl in _STATIC_SHARED_DECL_RE.findall(body) for n in _SHARED_NAME_RE.findall(decl)}
     for name in static_names:
         body = re.sub(rf"\b{re.escape(name)}\s*\[[^\]]*\]\s*=(?!=)[^;]*;", ";", body)
     all_names = {n for decl in _SHARED_DECL_RE.findall(body) for n in _SHARED_NAME_RE.findall(decl)}
+    all_names |= {n for decl in _LOCAL_DECL_RE.findall(body) for n in _SHARED_NAME_RE.findall(decl)}
     for _ in range(3):  # ``int* ones = sh;`` / ``int* tot = sh + P * nbins;``: a pointer into a shared array is shared memory too
         all_names |= {a for a, base in _ALIAS_RE.findall(body) if base in all_names}
     for name in all_names:
-        body = re.sub(rf"\b{re.escape(name)}\s*\[[^\]]*\]", "0", body)
+        body = re.sub(rf"\b{re.escape(name)}\s*\[[^\]]*\](?:\s*\[[^\]]*\])*", "0", body)
     return body
 
 

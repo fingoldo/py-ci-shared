@@ -412,6 +412,7 @@ class _Walker:
         self.shared: set[str] = set()  # `__shared__` names: written by some threads, read after a barrier; never thread-dependent here
         self.scopes: list[dict[str, int]] = [dict(macros), {}]
         self.copies: set[tuple[int, str]] = set()  # (index of the scope, name)
+        self.integers: set[tuple[int, str]] = set()  # the variables declared with an integer type: only these can become a copy later
         self.ctrl: list[tuple[int, int, str, int]] = []  # (class, offset, kind, scope depth outside the construct)
         self.exit_off: Optional[int] = None
         self.muted = 0
@@ -515,18 +516,20 @@ class _Walker:
                     self.shared.add(name)
                     value = UNIFORM
                 self.scopes[-1][name] = value
+                (self.integers.add if whole else self.integers.discard)((len(self.scopes) - 1, name))
                 self._note_copy(len(self.scopes) - 1, name, k >= 0 and whole and self._is_index(_without_casts(part[k + 1 :])))
             elif k >= 0 and name not in self.shared:
-                self._assign(name, value, part[k].text != "=")
+                self._assign(name, value, part[k].text != "=", self._is_index(_without_casts(part[k + 1 :])))
 
-    def _assign(self, name: str, value: int, compound: bool) -> None:
+    def _assign(self, name: str, value: int, compound: bool, is_index: bool) -> None:
         scope_index, old = self._lookup(name)
         if scope_index < 0:
             self.scopes[-1][name] = value
             return
         # no implicit flow: `if (tid == 0) flag = 1;` does not taint `flag`
-        self.scopes[scope_index][name] = max(value, old if (compound or self._ctrl_class(scope_index)) else UNIFORM)
-        self._note_copy(scope_index, name, False)
+        is_weak = compound or self._ctrl_class(scope_index)
+        self.scopes[scope_index][name] = max(value, old if is_weak else UNIFORM)
+        self._note_copy(scope_index, name, is_index and not is_weak and (scope_index, name) in self.integers)
 
     def _control(self, cls: int, off: int, kind: str) -> None:
         self.ctrl.append((cls, off, kind, len(self.scopes)))
@@ -604,6 +607,7 @@ def _prepare_unit(text: str) -> _Prepared:
     toks = _tokenize(code)
     macros: dict[str, int] = {}
     macro_text: dict[str, str] = {}
+    indexes: dict[str, list[_Tok]] = {}  # `#define TID threadIdx.x`
     probe = _Walker({}, lambda call: None)
     for tok in toks:
         if tok.kind != "pp":
@@ -613,8 +617,11 @@ def _prepare_unit(text: str) -> _Prepared:
             rhs = m.group(2).replace("\\\n", " ")
             macro_text[m.group(1)] = rhs.strip()
             macros[m.group(1)] = probe.expr_class(_tokenize(rhs))
+            value = _without_casts(_tokenize(rhs))
+            if [t.text for t in value] == ["threadIdx", ".", "x"]:
+                indexes[m.group(1)] = value
     newlines = [i for i, ch in enumerate(code) if ch == "\n"]
-    code_toks = [t for t in toks if t.kind != "pp"]
+    code_toks = [part._replace(off=t.off) for t in toks if t.kind != "pp" for part in (indexes.get(t.text, [t]) if t.kind == "id" else [t])]
     return _Prepared(code_toks, _functions(code_toks), macros, macro_text, newlines)
 
 

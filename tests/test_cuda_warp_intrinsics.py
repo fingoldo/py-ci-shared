@@ -281,3 +281,28 @@ def test_baseline_accepts_known_findings_and_fails_new_ones(tmp_path, monkeypatc
     (tmp_path / "n.py").write_bytes(_src("    x[0] = __shfl_xor(x[0], 1);"))
     with pytest.raises(pytest.fail.Exception):
         assert_cuda_warp_intrinsics(tmp_path, baseline_path=base, use_git=False)
+
+
+@pytest.mark.parametrize(
+    ("before", "reported"),
+    [
+        ("    int t; t = threadIdx.x;", False),
+        ("    int t = 0; t = (int)threadIdx.x;", False),
+        ("    unsigned t; { t = threadIdx.x; }", False),
+        ("    float t; t = threadIdx.x;", True),
+        ("    int t; t = threadIdx.x; t += 7;", True),
+        ("    int t = 0; if (x[0] > 0) t = threadIdx.x;", True),
+        ("    int t; t = threadIdx.x + 1;", True),
+    ],
+    ids=["later", "again", "in-a-block", "float", "changed", "only-sometimes", "not-the-index"],
+)
+def test_a_variable_that_is_given_the_thread_index_later_is_a_copy_too(tmp_path, before, reported):
+    assert _under(tmp_path, "(t >> 5) == 0", before) is reported
+
+
+@pytest.mark.parametrize(
+    ("macro", "reported"), [("threadIdx.x", False), ("(threadIdx.x)", False), ("((int)threadIdx.x)", False), ("(threadIdx.x + 1)", True), ("threadIdx.y", True)]
+)
+def test_a_macro_for_the_thread_index_is_the_thread_index(tmp_path, macro, reported):
+    body = "    if ((TID >> 5) == 0) { x[0] = __shfl_sync(0xffffffffu, x[0], 0); }"
+    assert bool(_rules(tmp_path, body, advisory=False, head=f"#define TID {macro}\n")) is reported

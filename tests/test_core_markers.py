@@ -144,3 +144,26 @@ def test_own_lines_of_an_expression_is_all_of_it_and_of_a_block_its_head():
 def test_own_lines_of_an_except_clause_reach_the_first_line_of_the_handler():
     source = "try:\n    f()\nexcept (\n    ValueError\n):\n    # why\n    pass\n    g()\n"
     assert _lines_of(source, ast.ExceptHandler) == (3, 7)
+
+
+def test_a_marker_in_a_later_line_of_a_c_comment_is_read():
+    block = ["/* The matrix is small.", " * width-ok: fits in cache", " */", "long c = 0;"]
+    assert marker_reason(block, "width-ok", 2, comment="//") == "fits in cache"
+    assert has_marker(block, "width-ok", 4, comment="//"), "the whole comment stands directly above the code"
+    assert has_marker(["/* width-ok: host rounds", "   up to a power of two */", "long c = 0;"], "width-ok", 3, comment="//")
+    assert has_marker(["long c = 0; /* first", "width-ok: a lane id */"], "width-ok", 1, 2, comment="//")
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ["/* one */", "width-ok: this is code", "long c = 0;"],
+        ["// see /* the note", "width-ok: this is code", "long c = 0;"],
+        ["/* first", "width-ok: speaks for a */ long a = 0;", "long c = 0;"],
+        ["/* first", "see width-ok: elsewhere */", "long c = 0;"],
+        ["/* width-ok: far away", "*/", "long a = 0;", "long c = 0;"],
+    ],
+    ids=["closed", "line-comment", "code-behind", "not-at-the-start", "not-above"],
+)
+def test_what_is_not_the_comment_above_does_not_count(lines):
+    assert not has_marker(lines, "width-ok", len(lines), comment="//")

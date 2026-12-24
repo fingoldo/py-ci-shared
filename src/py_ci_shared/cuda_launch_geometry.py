@@ -36,7 +36,7 @@ from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, nodes_of, scan_python
 from ._core.markers import has_marker, own_lines
-from ._core.shared_helpers import ASSIGNMENTS, assigned_names
+from ._core.shared_helpers import assigned_names
 
 __all__ = ["MARKER", "RULE", "assert_cuda_launch_geometry", "find_cuda_launch_geometry"]
 
@@ -120,13 +120,11 @@ def _launch_block(call: ast.Call) -> "Optional[tuple[list[ast.AST], bool]]":
 
 def _fixed_sizes(
     call: ast.Call,
-    scopes: "list[dict[str, Optional[int]]]",
-    *,
-    aliases: "Optional[ImportAliases]" = None,
-    corpus_scopes: "Optional[dict[str, dict[str, Optional[int]]]]" = None,
+    names: ImportAliases,
+    corpus_scopes: "dict[str, dict[str, Optional[int]]]",
 ) -> "list[int]":
-    """The block sizes (other than 1) of a launch call: an integer literal, a name bound once to one in the innermost scope that binds it, or - when ``aliases`` and ``corpus_scopes`` are
-    given - a name imported from another module of the same corpus whose OWN module-level binding is one (one hop; a re-exported alias of an alias is not followed).
+    """The block sizes (other than 1) of a launch call: an integer literal, a name that the scope it is read from binds once, to such a literal, or a name imported from
+    another module of the same corpus whose OWN module-level binding is one (one hop; a re-exported alias of an alias is not followed).
     """
     sizes = []
     shape = _launch_block(call)
@@ -135,17 +133,9 @@ def _fixed_sizes(
     for element in elements:
         value = _int_literal(element)
         if value is None and isinstance(element, ast.Name):
-            for scope in scopes:
-                if element.id in scope:
-                    value = scope[element.id]
-                    break
-            if value is None and aliases is not None and corpus_scopes is not None:
-                target = aliases.mapping.get(element.id)
-                if target and "." in target:
-                    module, _sep, attr = target.rpartition(".")
-                    module_scope = corpus_scopes.get(module)
-                    if module_scope is not None and attr in module_scope:
-                        value = module_scope[attr]
+            bound = names.value_of(element)
+            module, _, attr = (names.qualified_name(element) or "").rpartition(".")
+            value = _int_literal(bound) if bound is not None else corpus_scopes.get(module, {}).get(attr)
         if value is not None and value != 1 and (strict or value >= _MIN_LOOSE_BLOCK):
             sizes.append(value)
     return sizes
@@ -155,19 +145,14 @@ def _findings_in(
     tree: ast.Module,
     rel: str,
     py_lines: "list[str]",
-    *,
-    aliases: "Optional[ImportAliases]" = None,
-    corpus_scopes: "Optional[dict[str, dict[str, Optional[int]]]] " = None,
+    corpus_scopes: "dict[str, dict[str, Optional[int]]]",
 ) -> "list[Finding]":
-    module_scope = _bindings(tree.body)
+    names = ImportAliases.from_tree(tree, scoped=True)
     out: "list[Finding]" = []
-    reported: "set[int]" = set()
-
-    def check(call: ast.Call, scopes: "list[dict[str, Optional[int]]]") -> None:
-        if id(call) in reported or _launch_block(call) is None:
-            return
-        reported.add(id(call))
-        sizes = _fixed_sizes(call, scopes, aliases=aliases, corpus_scopes=corpus_scopes)
+    for call in nodes_of(tree, ast.Call):
+        if _launch_block(call) is None:
+            continue
+        sizes = _fixed_sizes(call, names, corpus_scopes)
         if sizes and not has_marker(py_lines, MARKER, *own_lines(call)):
             out.append(
                 Finding(
@@ -177,13 +162,6 @@ def _findings_in(
                     f"the block size {tuple(sizes)} of this kernel launch is a literal: derive it from the device (occupancy over the kernel's registers and shared memory and the card's limits) or mark `# launch-ok: <reason>`",
                 )
             )
-
-    for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
-        local = _bindings(nodes_of(fn, *ASSIGNMENTS))
-        for call in nodes_of(fn, ast.Call):
-            check(call, [local, module_scope])
-    for call in nodes_of(tree, ast.Call):
-        check(call, [module_scope])
     return out
 
 
@@ -210,8 +188,7 @@ def find_cuda_launch_geometry(
             corpus_scopes[dotted] = _bindings(parsed.tree.body)
     out: "list[Finding]" = []
     for parsed in scan:
-        aliases = ImportAliases.from_tree(parsed.tree)
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.lines, aliases=aliases, corpus_scopes=corpus_scopes))
+        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.lines, corpus_scopes))
     return sorted(out, key=lambda f: (f.path, f.line))
 
 

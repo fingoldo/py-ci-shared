@@ -71,12 +71,31 @@ def _behind_the_quotes(line: str) -> str:
     return line[line.index("#") :] if quote and "#" in line else ""
 
 
+_C_COMMENT = re.compile(r"//[^\n]*|/\*.*?(?:\*/|\Z)", re.DOTALL)
+
+
+@functools.lru_cache(maxsize=16)
+def _inside_c_comments(text: str) -> "dict[int, tuple[str, bool]]":
+    """The lines that go on with a ``/* ... */`` begun above: number -> the comment on it, as if it began there, and whether nothing stands behind it."""
+    out: "dict[int, tuple[str, bool]]" = {}
+    for comment in _C_COMMENT.finditer(text):
+        rows = comment.group().split("\n")
+        if len(rows) == 1:
+            continue
+        first = text.count("\n", 0, comment.start()) + 1
+        behind = text[comment.end() :].split("\n", 1)[0].strip()
+        for i, row in enumerate(rows[1:], 1):
+            out[first + i] = (f"/* {row.strip().lstrip('*')}" if row.strip() != "*/" else "", i < len(rows) - 1 or not behind)
+    return out
+
+
 def _comment(lines: Sequence[str], number: int, comment: str) -> str:
     """The comment on the 1-based line *number*, ``""`` without one."""
     line = lines[number - 1]
     if comment != "#":
         starts = [line.index(opener) for opener in _OPENERS[comment] if opener in line]
-        return line[min(starts) :] if starts else ""
+        above = _inside_c_comments("\n".join(lines)).get(number, ("", False))[0]
+        return " ".join([above, line[min(starts) :] if starts else ""])
     known = _python_comments("\n".join(lines))
     return _behind_the_quotes(line) if known is None else known.get(number, "")
 
@@ -85,7 +104,8 @@ def _candidates(lines: Sequence[str], first: int, last: int, comment: str) -> It
     """The line numbers whose comments speak for lines *first* to *last*: those lines, then the comment lines directly above them."""
     yield from range(max(first, 1), min(last, len(lines)) + 1)
     number = first - 1
-    while 0 < number <= len(lines) and lines[number - 1].lstrip().startswith(_OPENERS[comment]):
+    inside = _inside_c_comments("\n".join(lines)) if comment != "#" else {}
+    while 0 < number <= len(lines) and (lines[number - 1].lstrip().startswith(_OPENERS[comment]) or inside.get(number, ("", False))[1]):
         yield number
         number -= 1
 

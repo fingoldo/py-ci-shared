@@ -368,3 +368,29 @@ def test_53_t4_a_row_pointer_into_a_cast_shared_alias_is_not_a_global_read():
     assert uncoalesced_kernels(_src(kernel)) == []
     cast_paren = kernel.replace("int* sh = (int*)smem;", "float* sh = (float*)(smem + 4);")
     assert uncoalesced_kernels(_src(cast_paren)) == []
+
+
+LOCAL = (
+    'extern "C" __global__ void k(const float* X, float* o, int K) {{\n'
+    "    int tid = threadIdx.x;\n    {declared}\n    for (int j = 0; j < 8; ++j) {{ loc[j] = {read}; }}\n    o[tid] = {used};\n}}\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("declared", "used"),
+    [
+        ("float loc[8];", "loc[tid * K]"),
+        ("const float loc[2] = {1.0f, 2.0f};", "loc[tid * K]"),
+        ("{REAL} loc[8];", "loc[tid * K]"),
+        ("float loc[4][4];", "loc[0][tid * K]"),
+        ("float other[2], loc[8];", "loc[tid * K]"),
+        ("float loc[8]; float* p = loc;", "p[tid * K]"),
+    ],
+)
+def test_an_array_of_the_kernel_itself_is_no_global_memory(declared, used):
+    assert uncoalesced_kernels(LOCAL.format(declared=declared, read="X[j]", used=used)) == []
+
+
+def test_a_strided_read_into_a_local_array_is_still_reported():
+    assert uncoalesced_kernels(LOCAL.format(declared="float loc[8];", read="X[tid * K + j]", used="loc[0]")) == [("k", RULE_STRIDED)]
+    assert uncoalesced_kernels(LOCAL.format(declared="float loc[8];", read="0", used="X[tid * K]")) == [("k", RULE_STRIDED)]

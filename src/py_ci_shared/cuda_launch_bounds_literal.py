@@ -33,7 +33,7 @@ __all__ = ["MARKER", "RULE", "assert_cuda_launch_bounds_literal", "find_cuda_lau
 RULE = "cuda-literal-min-blocks"
 MARKER = "launch-bounds-ok:"
 #: The third argument (``maxBlocks`` of a cluster) says nothing about the threads of one SM.
-_LITERAL = re.compile(r"__launch_bounds__\s*\(\s*(\w+)\s*,\s*(\d+)[uU]?\s*(?:,[^()]*)?\)")
+_LITERAL = re.compile(r"__launch_bounds__\s*\(\s*(\w+?)[uU]?\s*,\s*(\d+)[uU]?\s*(?:,[^()]*)?\)")
 
 
 def find_cuda_launch_bounds_literal(
