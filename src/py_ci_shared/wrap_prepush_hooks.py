@@ -27,12 +27,12 @@ from __future__ import annotations
 import argparse
 import difflib
 import re
+import shlex
 import sys
-import textwrap
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import yaml
 
@@ -99,12 +99,29 @@ def _why_not_wrapped(stages: list[str]) -> Optional[str]:
 
 
 def _wrapper(hook_id: str, min_headroom_gib: float) -> str:
-    return f"{_LOCK} --label {hook_id} --min-headroom-gib {min_headroom_gib:g} --"
+    return f"{_LOCK} --label {shlex.quote(hook_id)} --min-headroom-gib {min_headroom_gib:g} --"
 
 
-def _edit(text: str, key: yaml.Node, entry: yaml.ScalarNode, wrapper: str) -> Optional[tuple[int, int, str]]:
-    """``(start, end, new text)`` in *text* that puts *wrapper* before the entry's command, or None when its form cannot be wrapped safely."""
-    after_key = key.end_mark.index + 1
+def _one_line(command: str) -> str:
+    """*command* with its line breaks folded, and every other space as it is: two of them inside quotes are part of an argument."""
+    return re.sub(r"[ \t]*\r?\n\s*", " ", command).strip()
+
+
+def _folded(command: str, width: int) -> list[str]:
+    """*command* cut into lines for a folded block. It is cut only at single spaces, since those are what the block puts back."""
+    lines: list[str] = []
+    for word in re.split(r"(?<![ \t]) (?![ \t])", command):
+        if lines and len(lines[-1]) + 1 + len(word) <= width:
+            lines[-1] += f" {word}"
+        else:
+            lines.append(word)
+    return lines
+
+
+def _edit(text: str, key: yaml.Node, entry: yaml.ScalarNode, wrapper: str, flow: bool) -> Optional[tuple[int, int, str]]:
+    """``(start, end, new text)`` in *text* that puts *wrapper* before the entry's command, or None when its form cannot be wrapped safely. *flow* says that the
+    hook is written in braces, where no block can stand."""
+    after_key = text.index(":", key.end_mark.index) + 1
     if text[after_key:].lstrip(" \t")[:1] in ("&", "*", "!") or entry.style in ("'", '"', "|"):
         return None
     line_end = text.find("\n", entry.end_mark.index)
@@ -114,15 +131,37 @@ def _edit(text: str, key: yaml.Node, entry: yaml.ScalarNode, wrapper: str) -> Op
         newline = "\r\n" if text[body - 2] == "\r" else "\n"
         pad = _INDENTED_LINE.search(text, body)
         return (body, body, f"{pad.group(1)}{wrapper}{newline}") if pad else None
-    command = " ".join(entry.value.split())  # a plain entry may go on over several lines, and all of them are the command
+    command = _one_line(text[entry.start_mark.index : entry.end_mark.index])  # a plain entry may go on over several lines, and all of them are the command
     tail = text[entry.end_mark.index : line_end]  # a trailing comment, and the CR of a CRLF line
-    if key.start_mark.column + len(f"entry: {wrapper} {command}{tail.rstrip()}") <= _LINE_LIMIT:
+    if flow or key.start_mark.column + len(f"entry: {wrapper} {command}{tail.rstrip()}") <= _LINE_LIMIT:
         return after_key, line_end, f" {wrapper} {command}{tail}"
     carriage = "\r" if tail.endswith("\r") else ""
     pad_text = " " * (key.start_mark.column + 2)
-    parts = textwrap.wrap(command, width=_LINE_LIMIT - len(pad_text), break_long_words=False, break_on_hyphens=False)
+    parts = _folded(command, _LINE_LIMIT - len(pad_text))
     lines = [f" >-{tail.rstrip()}", f"{pad_text}{wrapper}", *[f"{pad_text}{part}" for part in parts]]
     return after_key, line_end, f"{carriage}\n".join(lines) + carriage
+
+
+def _hook_data(config: Any) -> list[dict[str, Any]]:
+    """The hooks of a parsed configuration, in the order of :func:`_hooks`."""
+    repos = config.get("repos") if isinstance(config, dict) else None
+    lists = [repo.get("hooks") for repo in repos if isinstance(repo, dict)] if isinstance(repos, list) else []
+    return [hook for hooks in lists if isinstance(hooks, list) for hook in hooks]
+
+
+def _only_wraps(text: str, edit: tuple[int, int, str], number: int, wrapper: str) -> bool:
+    """Whether *edit* puts *wrapper* before the command of the hook with that *number*, and changes nothing else that YAML reads in *text*."""
+    old = yaml.safe_load(text)
+    try:
+        new = yaml.safe_load(text[: edit[0]] + edit[2] + text[edit[1] :])
+    except yaml.YAMLError:  # best-effort: False is the answer
+        return False
+    before, after = _hook_data(old), _hook_data(new)
+    if len(before) != len(after):
+        return False
+    command, wrapped = before[number].get("entry"), after[number].get("entry")
+    after[number]["entry"] = command
+    return new == old and _one_line(str(wrapped)) == f"{wrapper} {_one_line(str(command))}"
 
 
 def wrap_text(text: str, min_headroom_gib: float = 30.0, also: Sequence[str] = ()) -> tuple[str, Wrapped]:
@@ -135,7 +174,7 @@ def wrap_text(text: str, min_headroom_gib: float = 30.0, also: Sequence[str] = (
     push_hook_installed = "pre-push" in hook_types_in_use(yaml.safe_load(text))
     report = Wrapped(done=[], skipped=[])
     edits: list[tuple[int, int, str]] = []
-    for hook in _hooks(root):
+    for number, hook in enumerate(_hooks(root)):
         name, entry = _pair(hook, "id"), _pair(hook, "entry")
         if name is None or entry is None or not isinstance(entry[1], yaml.ScalarNode):
             continue
@@ -147,7 +186,10 @@ def wrap_text(text: str, min_headroom_gib: float = 30.0, also: Sequence[str] = (
         if "host_gate_lock" in command or not _is_heavy(command, also):
             continue
         why = _why_not_wrapped(stages)
-        edit = None if why else _edit(text, *entry, _wrapper(hook_id, min_headroom_gib))
+        wrapper = _wrapper(hook_id, min_headroom_gib)
+        edit = None if why else _edit(text, *entry, wrapper, bool(getattr(hook, "flow_style", False)))
+        if edit is not None and not _only_wraps(text, edit, number, wrapper):
+            why, edit = "its entry is written in a way that this tool cannot rewrite; wrap it by hand", None
         if edit is None:
             report.skipped.append(f"{hook_id}: {why or 'its entry is quoted, a literal block or an alias; wrap it by hand'}")
             continue

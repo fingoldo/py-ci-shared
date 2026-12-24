@@ -138,6 +138,8 @@ v1.23.27 was tagged but never published (its Release run failed on lint and type
 - **Behaviour change**: in `cuda_memory_share_gates` a `# share-ok:` marker on a statement inside `async for`, `async with` or `match` no longer covers the whole block. What to do: put the marker on the line it is for.
 - `safe_precommit` closes the gaps that two runs in one checkout left: runs that move files at the same moment take turns and never move an index version over a saved change; `git commit <paths>` is refused like `git commit -a` when it names a file whose change was out, also when the other run ended just before the hook started; a file saved with only a part of its unstaged change is kept beside the merged one and named; `--restore` does not write a change twice into a file with repeated lines; and the banner prints a line for PowerShell when the path of Python has a space.
 - `bump_pin` keeps what stands behind a ref (the `,` of a flow mapping, the `;` of a shell line), leaves the tag of another source alone, moves entries in braces and `# frozen:` comments, names a file it cannot read, write or parse afterwards and goes on with the others, and names a pre-commit entry in a spelling it does not change.
+- `wrap_prepush_hooks` no longer writes invalid YAML for a hook in braces or for `entry :`, keeps two spaces inside quotes, quotes an id with a space, and reads the result again before it keeps an edit.
+- `install_safe_hook` asks for a `pre-commit` hook only when the configuration uses one, and an odd entry of `.pre-commit-config.yaml` no longer ends `py-ci-shared run-all` with a traceback. `stale_baseline_sweep --output` makes the folder of the report before the first consumer.
 
 ## 1.23.27
 

@@ -116,18 +116,24 @@ def _names(value: Any) -> list[str]:
     return [str(item) for item in value] if isinstance(value, list) else []
 
 
+def _mappings(value: Any) -> list[dict[str, Any]]:
+    """The entries of a list that are mappings: a config that is being edited may hold a lone ``-``, and pre-commit itself says what is wrong with it."""
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+
 def hook_types_in_use(config: Any) -> list[str]:
     """The git hooks that a parsed ``.pre-commit-config.yaml`` needs in a clone. A hook without ``stages`` runs in whatever is installed, so it adds nothing."""
     data = config if isinstance(config, dict) else {}
     used = _names(data.get("default_install_hook_types")) or ["pre-commit"]
     used += _names(data.get("default_stages"))
-    for repo in data.get("repos") or []:
-        for hook in repo.get("hooks") or []:
+    for repo in _mappings(data.get("repos")):
+        for hook in _mappings(repo.get("hooks")):
             used += _names(hook.get("stages"))
     return [name for name in dict.fromkeys(OLD_STAGES.get(stage, stage) for stage in used) if name != "manual"]
 
 
-def _missing_hooks(hooks_dir: Path, config: Path) -> list[str]:
+def _hooks_needed(config: Path) -> list[str]:
+    """The git hooks that the file *config* needs; empty when it cannot be read."""
     import yaml
 
     try:
@@ -135,16 +141,25 @@ def _missing_hooks(hooks_dir: Path, config: Path) -> list[str]:
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:  # pre-commit itself refuses to run any hook with it
         logger.warning("%s cannot be read, so the hooks it needs are unknown: %s", config, exc)
         return []
-    return [name for name in hook_types_in_use(data) if not (hooks_dir / name).exists()]
+    return hook_types_in_use(data)
 
 
-def _missing_here(hooks_dir: Path) -> list[str]:
-    """The hooks that the repository the user is in needs and does not have."""
+def _missing(hooks_dir: Path, needed: list[str]) -> list[str]:
+    return [name for name in needed if not (hooks_dir / name).exists()]
+
+
+def _needed_here() -> list[str]:
+    """The hooks that the repository the user is in needs; empty when no configuration says so."""
     try:
         config = Path(_git_rev_parse("--show-toplevel")) / _CONFIG
     except subprocess.CalledProcessError:  # best-effort: a bare repository has no configuration to compare with
         return []
-    return _missing_hooks(hooks_dir, config) if config.is_file() else []
+    return _hooks_needed(config) if config.is_file() else []
+
+
+def _to_look_at(hooks_dir: Path, needed: list[str]) -> list[Path]:
+    """The hooks to judge one by one: those that are there, and the hook of a commit where nothing says that the clone needs others only."""
+    return [hooks_dir / name for name in _HOOK_NAMES if (hooks_dir / name).exists() or (name == "pre-commit" and not needed)]
 
 
 def _missing_message(hooks_dir: Path, missing: list[str]) -> str:
@@ -165,7 +180,7 @@ def missing_hooks_problem(repo_root: Path) -> Optional[str]:
         hooks_dir = _hooks_dir(repo_root)
     except subprocess.CalledProcessError:  # best-effort: outside a git repository there is no hook to install
         return None
-    missing = _missing_hooks(hooks_dir, config)
+    missing = _missing(hooks_dir, _hooks_needed(config))
     return _missing_message(hooks_dir, missing) if missing else None
 
 
@@ -231,17 +246,19 @@ def _patch_one(hook_path: Path) -> int:
 
 def _check(hooks_dir: Path) -> int:
     """Report every hook that is missing or not patched; writes nothing."""
-    missing = _missing_here(hooks_dir)
+    needed = _needed_here()
+    missing = _missing(hooks_dir, needed)
     if missing:
         print(_missing_message(hooks_dir, missing))
-    results = [_check_one(hooks_dir / name) for name in _HOOK_NAMES if name not in missing]
+    results = [_check_one(path) for path in _to_look_at(hooks_dir, needed)]
     return 1 if missing or any(results) else 0
 
 
 def _patch(hooks_dir: Path) -> int:
     """Patch every hook that is there, and name those that the configuration uses and the clone lacks."""
-    missing = _missing_here(hooks_dir)
-    results = [_patch_one(hooks_dir / name) for name in _HOOK_NAMES if name not in missing]
+    needed = _needed_here()
+    missing = _missing(hooks_dir, needed)
+    results = [_patch_one(path) for path in _to_look_at(hooks_dir, needed)]
     if missing:
         print(_missing_message(hooks_dir, missing), file=sys.stderr)
     return 1 if "pre-commit" in missing or any(results) else 0

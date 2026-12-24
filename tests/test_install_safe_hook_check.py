@@ -152,6 +152,23 @@ def test_missing_hooks_problem_is_silent_when_there_is_nothing_to_install(tmp_pa
     assert mod.missing_hooks_problem(_clone(tmp_path, "repos: []\n", "pre-commit")) is None
 
 
+def test_a_clone_that_uses_other_hooks_only_needs_no_pre_commit_hook(tmp_path: Path, monkeypatch, capsys) -> None:
+    config = "default_install_hook_types: [pre-push]\ndefault_stages: [pre-push]\nrepos: []\n"
+    monkeypatch.chdir(_clone(tmp_path, config, "pre-push"))
+    monkeypatch.delenv("GIT_DIR", raising=False)
+    assert mod.main([]) == 0
+    assert mod.main(["--check"]) == 0
+    said = capsys.readouterr()
+    assert "does not exist" not in said.out + said.err and "pre-push is patched" in said.out
+
+
+@pytest.mark.parametrize("repos", ["\n  -\n  - repo: local\n    hooks:\n      -\n      - {id: a, stages: [pre-push]}\n", " abc\n", "\n  - repo: local\n    hooks: abc\n"])
+def test_a_config_with_an_odd_entry_ends_nothing(tmp_path: Path, repos: str) -> None:
+    """``py-ci-shared run-all`` asks this for a warning only, and it ended with a traceback before its first gate."""
+    problem = mod.missing_hooks_problem(_clone(tmp_path, f"repos:{repos}", "pre-commit"))
+    assert (problem is not None and "pre-push" in problem) is ("pre-push" in repos)
+
+
 def test_run_all_warns_about_missing_hooks_except_on_ci(tmp_path: Path, monkeypatch, capsys) -> None:
     config = "default_install_hook_types: [pre-push]\nrepos: []\n"
     repo = _clone(tmp_path, config)

@@ -153,3 +153,22 @@ def test_the_nested_run_does_not_get_the_repository_of_a_git_hook(monkeypatch, t
     monkeypatch.setenv("GIT_DIR", str(tmp_path / "victim" / ".git"))
     monkeypatch.setenv("GIT_INDEX_FILE", "index")
     assert not {"GIT_DIR", "GIT_INDEX_FILE"} & set(stale_baseline_sweep._pytest_env(tmp_path, tmp_path / "out.jsonl"))
+
+
+def test_the_folder_of_the_report_is_made_before_the_first_consumer(tmp_path, monkeypatch, capsys):
+    """One consumer may take half an hour, and its result was lost with ``FileNotFoundError``."""
+    swept = []
+    monkeypatch.setattr(stale_baseline_sweep, "sweep_repo", lambda repo, **_: swept.append(repo.name) or stale_baseline_sweep.RepoResult(repo=repo.name))
+    report = tmp_path / "new" / "folder" / "report.md"
+    assert stale_baseline_sweep.main([str(tmp_path / "a"), str(tmp_path / "b"), "--output", str(report)]) == 0
+    assert swept == ["a", "b"] and "| b |" in report.read_text(encoding="utf-8")
+
+    in_the_way = tmp_path / "file"
+    in_the_way.write_text("", encoding="utf-8")
+    assert stale_baseline_sweep.main([str(tmp_path / "a"), "--output", str(in_the_way / "report.md")]) == 2 and swept == ["a", "b"]
+
+    report.unlink()
+    report.mkdir()  # so that no report can be written there
+    capsys.readouterr()
+    assert stale_baseline_sweep.main([str(tmp_path / "a"), str(tmp_path / "b"), "--output", str(report)]) == 0
+    assert swept == ["a", "b", "a", "b"] and "| b |" in capsys.readouterr().out

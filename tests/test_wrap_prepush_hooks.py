@@ -242,3 +242,56 @@ def test_a_config_that_is_not_yaml_is_an_error_not_a_pass(tmp_path: Path, capsys
     assert path.read_bytes() == b"repos: [py_ci_shared\n"
     with pytest.raises(yaml.YAMLError):
         wph.assert_pre_push_hooks_under_lock(path)
+
+
+_FLOW = """\
+repos:
+  - repo: local
+    hooks:
+      - {{id: tests, name: my tests, {entry}, language: system, stages: [pre-push], pass_filenames: false, always_run: true}}
+      - {{id: lint, name: lint, entry: ruff check, language: system}}
+"""
+_BLOCK = """\
+repos:
+  - repo: local
+    hooks:
+      - id: {id}
+        name: my tests
+        {entry}
+        language: system
+        stages: [pre-push]
+"""
+
+
+def _wrapped_entry(old: str) -> str:
+    """The entry of the first hook of *old* once it is wrapped; everything else must be as it was."""
+    new, report = wph.wrap_text(old)
+    assert len(report.done) == 1 and report.skipped == []
+    before, after = yaml.safe_load(old), yaml.safe_load(new)
+    entry = after["repos"][0]["hooks"][0].pop("entry")
+    before["repos"][0]["hooks"][0].pop("entry")
+    assert before == after
+    return str(entry)
+
+
+@pytest.mark.parametrize("command", ["python -m pytest tests -q -p no:randomly", "pytest tests -q " + "-k " + "a_long_name_" * 12])
+def test_a_hook_in_braces_keeps_its_entry_on_the_line(command: str) -> None:
+    """A folded block cannot stand in braces: the config was no YAML any more, and no commit and no push worked."""
+    assert _wrapped_entry(_FLOW.format(entry=f"entry: {command}")) == f"{_LOCK} --label tests --min-headroom-gib 30 -- {command}"
+
+
+@pytest.mark.parametrize("filler", ["", "tests/some/longer/path " * 6])
+def test_a_space_before_the_colon_and_two_spaces_in_quotes_stay_what_they_are(filler: str) -> None:
+    command = f'pytest {filler}-k "a  b" tests'
+    assert _wrapped_entry(_BLOCK.format(id="tests", entry=f"entry : {command}")) == f"{_LOCK} --label tests --min-headroom-gib 30 -- {command}"
+
+
+def test_an_id_with_a_space_is_one_argument_of_the_lock() -> None:
+    assert _wrapped_entry(_BLOCK.format(id="run tests", entry="entry: pytest -q")).startswith(f"{_LOCK} --label 'run tests' --min")
+
+
+def test_an_edit_that_would_change_something_else_is_left_to_a_person() -> None:
+    """The id goes into the entry, where a ``#`` behind a space starts a comment."""
+    text = _BLOCK.format(id='"a #1"', entry="entry: pytest -q")
+    new, report = wph.wrap_text(text)
+    assert new == text and report.done == [] and "wrap it by hand" in report.skipped[0]

@@ -37,6 +37,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
+from ._core.command_line import usage_error
 from ._core.git import GitError, git_env, git_text, run_git
 from ._core.scratch import scratch_dir
 
@@ -311,12 +312,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--output", type=Path, help="also write the markdown report here")
     parser.add_argument("--fail-on-stale", action="store_true", help="exit 1 when any consumer would go red")
     args = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
+    if args.output:
+        try:  # now, not after the first consumer, which may take half an hour
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            return usage_error("stale_baseline_sweep", f"--output {args.output}: its folder cannot be made ({exc.strerror or exc})")
     results: list[RepoResult] = []
     for repo in args.repos:
         results.append(sweep_repo(repo, python=args.python, timeout=args.timeout))
         write_text(f"stale_baseline_sweep: {repo.name}: {results[-1].stale_total} stale; {results[-1].problem or results[-1].pytest_summary}\n", err=True)
         if args.output:  # after each consumer, so that a sweep that is stopped leaves the finished ones
-            args.output.write_bytes(render_markdown(results).encode("utf-8"))
+            try:
+                args.output.write_bytes(render_markdown(results).encode("utf-8"))
+            except OSError as exc:
+                logger.warning("the report could not be written to %s, the sweep goes on: %s", args.output, exc)
     write_text(render_markdown(results))
     return 1 if args.fail_on_stale and any(r.rows for r in results) else 0
 
