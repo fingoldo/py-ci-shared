@@ -258,7 +258,7 @@ Finding ids of rounds 2026-11-10 (`NN-Rk`), 2026-11-11 (`NN-Sk`) and 2026-11-16 
 | 58-U20 | P2 | New helper and test: a tool or an audit step that reads sibling clones says how old they are | RESOLVED in c357b67. The proposed check or fix is in place. |
 | 58-U21 | P2 | New test for `host_gate_lock`: nothing that was started under the lock outlives it | RESOLVED in 649e9d9. The proposed check or fix is in place. |
 | 58-U22 | P2 | Widen `tests/test_sync_and_push.py`: what a hook prints does not change what the tool does | RESOLVED in 6d2c6d7. The proposed check or fix is in place. |
-| 58-U23 | P3 | New tests: where a gate describes another program, that program is the judge | OPEN. |
+| 58-U23 | P3 | New tests: where a gate describes another program, that program is the judge | RESOLVED in c386d04. The timeout tables are compared with the signatures of the standard library, requests, httpx and asyncpg (both added to [dev]), and the secret prefilter's required literal is checked against re over every combination of three pattern pieces, code escapes included. |
 | 58-U24 | P3 | New defect: `missing_network_timeout` says that a bare httpx call can hang forever, but httpx stops after 5 seconds | RESOLVED in 69e39ed. The proposed check or fix is in place. |
 | 58-U25 | P3 | Widen the canary harness: text that Python reads as the same code gets the same verdict | RESOLVED in e7011d2. The proposed check or fix is in place. |
 | 58-U26 | P3 | The same-meaning test for the `code_audit` scanners, with their own tests as the samples | RESOLVED in e7011d2. The proposed check or fix is in place. |

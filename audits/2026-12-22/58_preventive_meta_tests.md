@@ -643,7 +643,7 @@ to widen" near the end names the place for each one.
   44-U24, 51-U1).
 - **Alternative reading:** the rule of `sql_where_mixed_and_or` may be meant for the WHERE's own level only. Then let the judge look only there, and say
   so in the docstring; the 16 other clauses stay.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in c386d04. The timeout tables are compared with the signatures of the standard library, requests, httpx and asyncpg (both added to [dev]), and the secret prefilter's required literal is checked against re over every combination of three pattern pieces, code escapes included.
 
 ## 58-U24 (P3) New defect: `missing_network_timeout` says that a bare httpx call can hang forever, but httpx stops after 5 seconds
 - **Evidence:** `code_audit/network_timeout.py:37` and `:39` list httpx beside requests, and the message says "can hang indefinitely on an unresponsive
