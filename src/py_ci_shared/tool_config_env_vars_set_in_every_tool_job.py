@@ -9,7 +9,9 @@ skipped). For each job of ``.github/workflows/*.yml``:
 * ``tool-env-var-unset-in-job``: a ``run:`` step invokes ``<name>`` (``ruff check``, ``python -m ruff``, ``uvx ruff``, ``pre-commit run ruff``; install lines are not invocations) and the variable is not
   defined by the workflow ``env``, the job ``env``, that step's ``env``, an inline ``VAR=...`` / ``export VAR`` in the step, or an earlier step of the job writing ``VAR=`` to ``$GITHUB_ENV``.
 * ``tool-env-var-unset-in-test-job``: the job runs ``pytest`` over a tree in which a test file shells out to the tool (a ``subprocess``/``run_git``-style call with ``"<name>"`` or ``-m <name>``), and the
-  variable is not defined there. The pytest command's path arguments narrow the tree (naming one test subdirectory only sees that subdirectory).
+  variable is not defined there. The pytest command's path arguments narrow the tree (naming one test subdirectory only sees that subdirectory); a command
+  continued with a backslash is read as one. A test that imports a gate of this package which starts the tool counts as well; a file that starts it
+  with ``--isolated`` ignores the config and does not.
 
 Suppression: list the job in ``allow_jobs`` as ``"<workflow file>::<job>"`` (a job whose tool run is known to use a different config). Workflows are parsed with PyYAML (``use_git`` is accepted for signature parity; the workflow folder is read directly); one that does not parse is an
 unparsed file.
@@ -116,10 +118,32 @@ def _line_of(text: str, job_name: str) -> int:
     return text.count(chr(10), 0, match.start()) + 1 if match else 1
 
 
+def _starts(tool: str) -> "re.Pattern[str]":
+    """The tool name quoted or after ``-m``."""
+    return re.compile(rf"""['"]{re.escape(tool)}['"]|-m['",\s]+{re.escape(tool)}\b""")
+
+
+def _gates_starting(tool: str) -> "Optional[re.Pattern[str]]":
+    """An import of any module of this package that starts *tool* as a subprocess, or None when there is no such module."""
+    pattern = _starts(tool)
+    names: "list[str]" = []
+    for path in sorted(Path(__file__).parent.glob("*.py")):
+        if path.name == Path(__file__).name:
+            continue
+        text = read_source(path)
+        if "subprocess" in text and pattern.search(text) and "--isolated" not in text:
+            names.append(path.stem)
+    if not names:
+        return None
+    either = "|".join(map(re.escape, names))
+    return re.compile(rf"\bpy_ci_shared\.(?:{either})\b|^\s*from\s+py_ci_shared\s+import\b[^\n]*\b(?:{either})\b", re.MULTILINE)
+
+
 def _shells_out(tests_root: Path, tool: str) -> "tuple[list[Path], list[Path]]":
     """Test files under *tests_root* that run *tool* as a subprocess (the tool name quoted or after ``-m``), and the test files that
     could not be read: their use of the tool is unknown, so the caller reports them as unparsed (40-F3)."""
-    pattern = re.compile(rf"""['"]{re.escape(tool)}['"]|-m['",\s]+{re.escape(tool)}\b""")
+    pattern = _starts(tool)
+    gates = _gates_starting(tool)
     out: "list[Path]" = []
     unreadable: "list[Path]" = []
     for path in iter_files(tests_root, ("*.py",), use_git=False) if tests_root.is_dir() else []:
@@ -128,7 +152,8 @@ def _shells_out(tests_root: Path, tool: str) -> "tuple[list[Path], list[Path]]":
         except SourceError:
             unreadable.append(path)
             continue
-        if "subprocess" in text and pattern.search(text):
+        direct = "subprocess" in text and pattern.search(text) and "--isolated" not in text
+        if direct or (gates is not None and gates.search(text)):
             out.append(path)
     return out, unreadable
 
@@ -136,7 +161,7 @@ def _shells_out(tests_root: Path, tool: str) -> "tuple[list[Path], list[Path]]":
 def _pytest_paths(run: str) -> "list[str]":
     """Path-like arguments of every ``pytest`` command in *run* (empty: the whole tree)."""
     paths: "list[str]" = []
-    for match in _PYTEST.finditer(run):
+    for match in _PYTEST.finditer(re.sub(r"[\\`]\r?\n", " ", run)):
         paths += [t.strip("'\"") for t in match.group(1).split() if not t.startswith("-") and ("/" in t or t.endswith(".py"))]
     return paths
 
