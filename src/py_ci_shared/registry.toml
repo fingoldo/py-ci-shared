@@ -1378,6 +1378,13 @@ since = "1.23.8"
 summary = "Flags an OOF buffer initialised with zeros/empty and filled per fold from a splitter that may not validate every row"
 
 [[gate]]
+name = "option_effects"
+kind = "gate"
+entries = ["assert_option_effects"]
+since = "1.23.28"
+summary = "Every optional parameter of a listed function changes the answer, raises or is warned about."
+
+[[gate]]
 name = "optional_collaborator_wired"
 kind = "gate"
 entries = ["assert_optional_collaborator_wired"]
