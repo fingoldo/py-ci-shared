@@ -112,7 +112,7 @@ def test_a_tool_that_cannot_write_leaves_the_file_whole_and_fails(tmp_path, monk
     file, text, main, args = _tool(name, tmp_path, monkeypatch)
     path = tmp_path / file
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8", newline="\n")
+    path.write_bytes(text.encode("utf-8"))  # write_text takes newline= from 3.10
 
     def full(*_args):
         raise OSError(28, "No space left on device")

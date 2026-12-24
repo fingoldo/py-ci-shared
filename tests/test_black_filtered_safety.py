@@ -16,6 +16,10 @@ from py_ci_shared.black_filtered_apply import UnsafeMergeError, filtered_apply, 
 _NEL, _LINE_SEPARATOR = chr(0x85), chr(0x2028)
 
 
+# Black 25, the last for Python 3.9, puts a multi-line string argument on a line of its own and leaves "# type:ignore" as it is
+_BLACK_26 = pytest.mark.skipif(int(black.__version__.split(".")[0]) < 26, reason="what this Black writes differs from Black 26")
+
+
 def _black(source: str) -> str:
     return black.format_str(source, mode=black.Mode(line_length=160))
 
@@ -54,6 +58,7 @@ def test_what_can_be_told_apart_is_still_applied():
     assert "\nx = 1\n" in result and "\nimport os\nx" in result
 
 
+@_BLACK_26
 def test_a_block_that_black_indents_anew_keeps_what_the_filter_refuses():
     """The statements move to the new indentation as they were written: one line of two statements stays one line, a packed call stays packed."""
     source = (
@@ -86,6 +91,7 @@ def test_a_file_that_was_never_broken_gets_what_it_always_got():
     assert _applied(source) == 'import os, sys\n\nx = {"a": 1}\n\ny = 1; z = 2\n\nfoo(1, 2)\n\ndef f(a, b):\n\n    return a\n'
 
 
+@_BLACK_26
 def test_a_type_comment_may_get_its_space():
     """Black writes ``# type: ignore`` for ``# type:ignore``. That is the same comment, although its words are others."""
     assert _applied("def f(b):\n    x = b['k']\n    return x  # type:ignore\n") == 'def f(b):\n    x = b["k"]\n    return x  # type: ignore\n'
@@ -118,6 +124,7 @@ def test_a_file_that_this_python_cannot_parse_is_not_merged():
 
 
 def test_a_byte_order_mark_stays_where_it_is():
+    pytest.importorskip("black", minversion="26", reason="Black 25, the last for Python 3.9, cannot parse a byte order mark")
     assert _black("\ufeffx  =  1\n") in ("x = 1\n", "\ufeffx = 1\n")
     assert filtered_apply("\ufeffx  =  1\n", "\ufeffx = 1\n") == filtered_apply("\ufeffx  =  1\n", "x = 1\n") == "\ufeffx = 1\n"
 
@@ -185,7 +192,7 @@ def test_an_edit_saved_while_black_ran_is_kept(repo, monkeypatch, capsys):
 @pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
 def test_a_write_is_followed_by_a_clean_check(repo, capsys, newline):
     broken = repo / "broken.py"
-    broken.write_text(_BROKEN_ONCE["the block of a statement"], encoding="utf-8", newline=newline)
+    broken.write_bytes(_BROKEN_ONCE["the block of a statement"].replace("\n", newline).encode("utf-8"))
     assert _exit_code("--write", "broken.py") == 0
     assert _exit_code("--check", "broken.py") == 0, capsys.readouterr().out
     raw = broken.read_bytes()

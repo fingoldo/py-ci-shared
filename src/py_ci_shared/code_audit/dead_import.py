@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import re
+import unicodedata
 from pathlib import Path
 from collections.abc import Iterable
 
@@ -48,7 +49,7 @@ def _alias_own_lineno(alias: ast.alias, node: "ast.Import | ast.ImportFrom", src
         # misattributing the finding several lines off. Skip comment-only lines.
         if text.startswith("#"):
             continue
-        if pattern.search(text):
+        if pattern.search(unicodedata.normalize("NFKC", text)):  # the tree holds the normal form of a name, the source may not
             claimed.add(lineno)
             return lineno
     return node.lineno

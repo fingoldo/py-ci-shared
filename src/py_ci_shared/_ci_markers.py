@@ -227,7 +227,9 @@ def is_stdlib(name: str) -> bool:
 @functools.cache
 def ever_stdlib(name: str) -> bool:
     """*name* is a module of the standard library of some supported Python, whichever one runs this function."""
-    return any(name in names for table in (_SINCE, _UNTIL) for names in table.values()) or is_stdlib(name)
+    # the platform sets too: before 3.10 an interpreter has no list of its own, and on Windows it cannot find fcntl
+    listed = any(name in names for table in (_SINCE, _UNTIL) for names in table.values()) or name in _POSIX_ONLY | _WINDOWS_ONLY
+    return listed or is_stdlib(name)
 
 
 @functools.cache

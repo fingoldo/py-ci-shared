@@ -181,8 +181,15 @@ def said(tmp_path_factory: pytest.TempPathFactory) -> "dict[str, int]":
     return {name: lines.count(f"SAID {number}") for number, name in enumerate(_SCRIPTS)}
 
 
+def _bash_major() -> int:
+    done = subprocess.run([working_bash(), "-c", "echo ${BASH_VERSINFO[0]}"], capture_output=True, text=True, timeout=60)
+    return int(done.stdout.strip())
+
+
 @pytest.mark.parametrize("name", _SCRIPTS)
 def test_the_reader_finds_the_commands_that_bash_runs(name: str, said: "dict[str, int]") -> None:
+    if name.endswith("in a quoted substitution") and _bash_major() < 4:
+        pytest.skip("bash 3.2, which macOS ships, misreads a quote inside $( ) inside quotes")
     found = [statement for statement in parse_shell(_SCRIPTS[name].splitlines()) if statement.words[:1] == ("say",)]
     assert len(found) == said[name] > 0
 

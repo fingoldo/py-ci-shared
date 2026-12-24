@@ -36,7 +36,7 @@ jobs:
     # (drop the floor, or keep a 3.9 leg on ubuntu-24.04 while that image exists).
     runs-on: ${{ matrix.os }}
     continue-on-error: ${{ matrix.preview == true }}
-    timeout-minutes: 20
+    timeout-minutes: 45  # the Windows legs and Python 3.9 take over 20 minutes since the suite grew past 19,000 tests
     strategy:
       fail-fast: false
       matrix:
