@@ -188,15 +188,15 @@ def _run_gate(config: RepoConfig, run: GateRun, *, refresh: bool = False, grow: 
         _check_required(func, run, kwargs)
         defaults = {n: p.default for n, p in params.items() if p.default is not p.empty}
         cache_key = None if refresh else _cache_key(config, run, {**defaults, **kwargs}, budget)
-        if cache_key is not None and gate_cache.lookup(config.repo_root, cache_key):
+        passed = gate_cache.lookup(config.repo_root, cache_key) if cache_key is not None else None
+        if passed is not None:
             logger.debug("gate %s passed on this tree before, not re-run", run.name)
-            return GateResult(
-                run.name, PASSED, "cached: nothing in the repository changed since it last passed", time.perf_counter() - start, budget, cached=True
-            )
+            message = "cached: nothing in the repository changed since it last passed"
+            return GateResult(run.name, PASSED, message, time.perf_counter() - start, budget, passed.note, cached=True)
         with collect_inputs() as inputs:
             notes = _call(func, config, kwargs, (refresh, grow), writes)
         if cache_key is not None:
-            gate_cache.record(config.repo_root, cache_key, inputs)
+            gate_cache.record(config.repo_root, cache_key, inputs, "; ".join(notes))
     except ConfigError as exc:
         logger.debug("gate configuration invalid, reporting ERROR: %s", type(exc).__name__)
         return GateResult(run.name, ERROR, f"configuration: {exc}", time.perf_counter() - start, budget)

@@ -1,13 +1,18 @@
 """Case-exact path existence: ``Path.exists()`` is case-INSENSITIVE on Windows and macOS, so a link, comment path or entry
-point spelled ``REAL.md`` for a file named ``real.md`` is green on the owner's machine and dead on the Linux runner."""
+point spelled ``REAL.md`` for a file named ``real.md`` is green on the owner's machine and dead on the Linux runner.
+And what ``pathlib`` does not say about a folder: whether it is really another one."""
 
 from __future__ import annotations
 
+import logging
 import os
+import stat
 from pathlib import Path
 from typing import Optional, Union
 
-__all__ = ["exists_exact_case"]
+__all__ = ["exists_exact_case", "is_junction"]
+
+logger = logging.getLogger(__name__)
 
 
 def exists_exact_case(path: Union[str, "os.PathLike[str]"], root: Optional[Union[str, "os.PathLike[str]"]] = None) -> bool:
@@ -39,6 +44,17 @@ def exists_exact_case(path: Union[str, "os.PathLike[str]"], root: Optional[Union
             return False
         current = current / part
     return True
+
+
+def is_junction(path: str) -> bool:
+    """A Windows junction, a folder that is really another one. It is no symbolic link to Python, and a walk goes through it, also when it leads back to a
+    folder above it. Only a mount point counts: a placeholder of OneDrive is a reparse point too, and an ordinary folder."""
+    try:
+        tag = getattr(os.lstat(path), "st_reparse_tag", 0)
+    except OSError as exc:
+        logger.debug("could not look at %s: %s", path, type(exc).__name__)
+        return False
+    return bool(tag) and tag == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
 
 
 def display_root(root: "Union[str, os.PathLike[str]]") -> str:

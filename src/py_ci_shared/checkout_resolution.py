@@ -27,14 +27,13 @@ Usage::
 """
 
 from __future__ import annotations
-from ._core.paths import display_root
+from ._core.paths import display_root, is_junction
 
 import importlib
 import logging
 import importlib.util
 import os
 import shutil
-import stat
 import subprocess
 import sys
 from collections.abc import Iterable
@@ -57,19 +56,9 @@ def _copy_ignore(directory: str, names: "list[str]") -> "set[str]":
     skipped = set(shutil.ignore_patterns(*_COPY_IGNORE)(directory, names))
     for name in names:
         path = os.path.join(directory, name)
-        if name not in skipped and (os.path.isfile(os.path.join(path, "pyvenv.cfg")) or _is_junction(path)):
+        if name not in skipped and (os.path.isfile(os.path.join(path, "pyvenv.cfg")) or is_junction(path)):
             skipped.add(name)
     return skipped
-
-
-def _is_junction(path: str) -> bool:
-    """A Windows junction, a folder that is really another one. It is no symbolic link to Python, and ``copytree`` copies all that lies behind it."""
-    try:
-        tag = getattr(os.lstat(path), "st_reparse_tag", 0)
-    except OSError as exc:
-        logger.debug("could not look at %s: %s", path, type(exc).__name__)
-        return False
-    return bool(tag) and tag == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
 
 
 #: Marks a folder that this module made, so that a later call may delete it.

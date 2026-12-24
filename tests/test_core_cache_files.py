@@ -50,13 +50,19 @@ def _store_digests(monkeypatch: pytest.MonkeyPatch) -> None:
     _scan_cache._save_store()
 
 
+def _remember_a_pass(_: pytest.MonkeyPatch) -> None:
+    folder = Path(__file__).parent / "canary" / "skip_as_pass"
+    gate_cache.tree_digest(folder)
+    gate_cache.record(folder, "key")
+
+
 #: ``name: a write of that cache``. Each new cache on disk belongs here.
 WRITES: "dict[str, Callable[[pytest.MonkeyPatch], None]]" = {
     "code audit result": lambda _: _scan_cache.store(HEX, ("signature",), [], {}),
     "code audit digests": _store_digests,
     "vermin result": lambda _: api_floor._store_result(HEX, ["C:/a.py:1:2:3.9:x"]),
     "repository symbols": lambda _: _repo_symbol_scan._save(_repo_symbol_scan.cache_dir(), {"a.py": [1, 2, ["name"]]}),
-    "gate cache": lambda _: gate_cache.record(Path.cwd(), "key"),
+    "gate cache": _remember_a_pass,
 }
 
 

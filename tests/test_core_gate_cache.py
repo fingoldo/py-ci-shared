@@ -190,6 +190,7 @@ def test_a_repository_in_a_folder_whose_name_is_no_text(repo, tmp_path):
         root.mkdir()
     except (OSError, ValueError):
         pytest.skip("this file system takes only UTF-8 names")
+    gate_cache.tree_digest(root)
     gate_cache.record(root, "key")
     assert gate_cache.lookup(root, "key") and not gate_cache.lookup(root, "other")
 
