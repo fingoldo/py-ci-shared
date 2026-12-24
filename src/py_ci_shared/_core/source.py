@@ -33,7 +33,7 @@ import weakref
 from collections import OrderedDict
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 from .env_values import env_number
 from .errors import SourceParseError, SourceReadError
@@ -361,16 +361,26 @@ def no_compiler_warnings() -> Iterator[None]:
         yield
 
 
-def quiet_parse(text: str, filename: str = "<unknown>") -> ast.Module:
-    """``ast.parse`` under :func:`no_compiler_warnings`: a tree of the caller's own. :func:`parse_text` shares its trees."""
+def _parse(text: str, filename: str, mode: str) -> Any:
+    """``ast.parse`` under :func:`no_compiler_warnings`. A text that is nested too deeply for the parser (a sum of 3,000 terms in a generated file) is a
+    ``SyntaxError``, like every other text that it cannot read: its own RecursionError or MemoryError ended the whole scan and named no file."""
     with no_compiler_warnings():
-        return ast.parse(text, filename=filename)
+        try:
+            return ast.parse(text, filename=filename, mode=mode)
+        except (RecursionError, MemoryError) as exc:
+            raise SyntaxError(f"nested too deeply for the parser ({type(exc).__name__})") from exc
+
+
+def quiet_parse(text: str, filename: str = "<unknown>") -> ast.Module:
+    """The tree of module *text*, and one of the caller's own. :func:`parse_text` shares its trees."""
+    tree: ast.Module = _parse(text, filename, "exec")
+    return tree
 
 
 def parse_expression(text: str) -> ast.expr:
     """The expression that *text* is, such as a quoted annotation. Raises ``SyntaxError`` for any other text."""
-    with no_compiler_warnings():
-        return ast.parse(text, mode="eval").body
+    body: ast.expr = _parse(text, "<unknown>", "eval").body
+    return body
 
 
 def _parse_text(path: Path, text: str) -> ast.Module:
@@ -477,7 +487,7 @@ def _make_room(budget: int) -> None:
 def parse_text(text: str, filename: str = "<unknown>") -> ast.Module:
     """The AST of module *text*, shared between callers while the text is the same (module-sized text only); the tree is READ-ONLY.
 
-    The string counterpart of :func:`parse_source` for a gate that is handed source text. It raises ``SyntaxError`` / ``ValueError`` exactly as ``ast.parse`` does, so a caller keeps
+    The string counterpart of :func:`parse_source` for a gate that is handed source text. It raises ``SyntaxError`` / ``ValueError`` as ``ast.parse`` does, so a caller keeps
     its own decision about an unparsable text. *filename* is only for the error message and the nodes' ``filename``; a text that was already parsed returns the first tree.
     """
     if len(text) < _TEXT_MIN_CHARS:
