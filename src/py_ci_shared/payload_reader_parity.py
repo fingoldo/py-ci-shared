@@ -95,7 +95,7 @@ def _differs(render: Callable[[Any], Any], payload: Any, path: tuple[Any, ...], 
     at[path[-1]] = _changed(at[path[-1]])
     try:
         return bool(render(changed) != before)
-    except Exception:  # a renderer that stumbles over the value has read it
+    except Exception:  # best-effort: a renderer that stumbles over the value has read it, which is the answer
         return True
 
 

@@ -32,6 +32,8 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 from ._core import Finding, ParsedFile, ScanResult, SourceError, SourceProblem, iter_files, parse_source, read_text_if_not_binary, relative_posix
+from ._core.node_index import walk
+from ._core.unparse import unparse_stable
 from ._core.outcome import add_note
 from ._gate_run import enforce_findings
 from ._shell_blocks import _Lexer, logical_lines
@@ -260,13 +262,13 @@ def _py_bindings(node: ast.AST) -> Iterator[tuple[str, Optional[ast.AST]]]:
     elif isinstance(node, ast.arg):
         yield node.arg, None
     elif isinstance(node, (ast.For, ast.comprehension)):
-        yield from ((n.id, None) for n in ast.walk(node.target) if isinstance(n, ast.Name))
+        yield from ((n.id, None) for n in walk(node.target) if isinstance(n, ast.Name))
 
 
 def _py_names(tree: ast.AST) -> dict[str, Optional[ast.AST]]:
     """Every name with the one value it is given; None for a name with several, or one that a caller gives."""
     out: dict[str, Optional[ast.AST]] = {}
-    for node in ast.walk(tree):
+    for node in walk(tree):
         for name, value in _py_bindings(node):
             out[name] = None if name in out else value
     return out
@@ -289,7 +291,7 @@ def _py_target(call: ast.Call) -> Optional[ast.AST]:
 
 
 def _py_asks(test: ast.AST) -> bool:
-    for node in ast.walk(test):
+    for node in walk(test):
         name = node.attr if isinstance(node, ast.Attribute) else node.id if isinstance(node, ast.Name) else ""
         if _OPTION_NAME.search(name) or (isinstance(node, ast.Constant) and isinstance(node.value, str) and _OPTION.search(node.value)):
             return True
@@ -297,7 +299,7 @@ def _py_asks(test: ast.AST) -> bool:
 
 
 def _leaves_without_option(node: ast.AST) -> bool:
-    return isinstance(node, ast.If) and _py_asks(node.test) and any(isinstance(n, (ast.Return, ast.Raise)) for n in ast.walk(node))
+    return isinstance(node, ast.If) and _py_asks(node.test) and any(isinstance(n, (ast.Return, ast.Raise)) for n in walk(node))
 
 
 def _py_calls(node: ast.AST) -> Iterator[ast.Call]:
@@ -319,7 +321,7 @@ def _py_calls(node: ast.AST) -> Iterator[ast.Call]:
 def _py_writes(tree: ast.Module, rel: str) -> list[tuple[int, Optional[str], str]]:
     paths = _PyPaths(tree, rel)
     found = ((call, _py_target(call)) for call in _py_calls(tree))
-    return [(call.lineno, paths.value(target), ast.unparse(target)) for call, target in found if target is not None]
+    return [(call.lineno, paths.value(target), unparse_stable(target)) for call, target in found if target is not None]
 
 
 # ------------------------------------------------------------------ the gate
@@ -367,12 +369,15 @@ def assert_check_scripts_do_not_write(
     roots: Sequence[str] = DEFAULT_ROOTS,
     baseline_path: Optional[Union[str, Path]] = None,
     min_files: int = 1,
+    allow_unparsed: bool = False,
     refresh: Optional[bool] = None,
     request: Optional[Any] = None,
     use_git: Optional[bool] = None,
 ) -> None:
     """Fail on a check script that writes a tracked file, and on fewer than *min_files* check scripts under *roots*."""
     findings, scan, unreadable = _scan(Path(repo_root), roots, use_git)
+    if allow_unparsed:
+        scan.unparsed.clear()
     enforce_findings(
         findings,
         scan,

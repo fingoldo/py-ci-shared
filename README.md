@@ -161,7 +161,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`adoption_sha_ref`](src/py_ci_shared/adoption_sha_ref.py) | cli | 1.23.10 | `main` | Flags a consumer workflow that pins a between-release SHA of the reusable workflows without py-ci-shared-ref (report only) |
 | [`advisory_warn`](src/py_ci_shared/advisory_warn.py) | cli | 1.0.0 | `main` | Warn-only advisory-taste check for the pre-commit hook |
 | [`alembic_concurrently`](src/py_ci_shared/alembic_concurrently.py) | gate | 1.8.0 | `assert_concurrently_is_in_autocommit_blocks` | An Alembic migration runs ``CONCURRENTLY`` only inside ``autocommit_block()`` |
-| [`answer_invariants`](src/py_ci_shared/answer_invariants.py) | gate | 1.23.28 | `assert_same_answer_in_every_language`, `assert_names_agree`, `assert_every_category_decides`, `assert_states_are_told_apart`, `assert_equal_key_equal_answer`, `assert_input_never_logged` | Assertions over the functions of a service that answers people: what may change an answer, and what may not |
+| [`answer_invariants`](src/py_ci_shared/answer_invariants.py) | gate | 1.23.28 | `assert_same_answer_in_every_language` (+5) | Assertions over the functions of a service that answers people: what may change an answer, and what may not |
 | [`api_floor`](src/py_ci_shared/api_floor.py) | gate | 1.20.0 | `assert_api_floor` | Standard-library API newer than the ``requires-python`` floor, outside a version guard (vermin, guard-aware) |
 | [`append_only_log_shrink`](src/py_ci_shared/append_only_log_shrink.py) | gate | 1.23.17 | `assert_append_only_log_shrink` | A first-parent commit may not leave an append-only data file (JSONL, gzipped JSONL) with fewer rows than its parent; waived by an Append-Only-Shrink: trailer |
 | [`arb_checks`](src/py_ci_shared/arb_checks.py) | gate | 1.3.6 | `assert_arb_catalogues_are_sound` | Shared checks over Flutter ``.arb`` localization catalogues |
@@ -171,7 +171,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`audit_round_format`](src/py_ci_shared/audit_round_format.py) | gate | 1.9.0 | `assert_tracker_statuses_countable` (+3) | An audit tracker and its round files stay countable by machine |
 | [`audit_wave_filenames`](src/py_ci_shared/audit_wave_filenames.py) | gate | 1.7.0 | `assert_no_new_audit_wave_filenames` | A test file is named after what it covers, not after the audit wave that produced it |
 | [`bandit_warn`](src/py_ci_shared/bandit_warn.py) | cli | 1.0.0 | `main` | Warn-only security-lint check for the pre-commit hook |
-| [`banned_names_exist`](src/py_ci_shared/banned_names_exist.py) | gate | 1.23.28 | `assert_guard_greps_tell_an_error`, `assert_banned_names_exist` | A guard against forbidden names forbids names that exist, and its ``grep`` tells "not found" from "could not look" |
+| [`banned_names_exist`](src/py_ci_shared/banned_names_exist.py) | gate | 1.23.28 | `assert_guard_greps_tell_an_error` (+1) | A guard against forbidden names forbids names that exist, and its ``grep`` tells "not found" from "could not look" |
 | [`baseline_hygiene`](src/py_ci_shared/baseline_hygiene.py) | gate | 1.3.6 | `assert_baseline_is_honest` | A baseline of accepted violations stays a decision, not a landfill |
 | [`baseline_ratchet`](src/py_ci_shared/baseline_ratchet.py) | library | 1.3.6 |  | Shared ratchet for structural checks with a pre-existing backlog |
 | [`baseline_trend`](src/py_ci_shared/baseline_trend.py) | cli | 1.3.6 | `main` | How each baselined rule's count has moved over time, read out of git history |
@@ -251,7 +251,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`dart_doc_examples`](src/py_ci_shared/dart_doc_examples.py) | gate | 1.23.28 | `assert_dart_doc_examples_compile` | The Dart examples in documents and doc comments still fit the code they show |
 | [`dart_library_reachability`](src/py_ci_shared/dart_library_reachability.py) | gate | 1.23.28 | `assert_library_files_are_reached` | Every file under lib/ is reached from main.dart, or from a public library of a package, through import, export and part |
 | [`dart_scanners`](src/py_ci_shared/dart_scanners.py) | library | 1.3.6 |  | Shared structural scanners over Dart/Flutter source |
-| [`dart_statement_deletion`](src/py_ci_shared/dart_statement_deletion.py) | cli | 1.23.28 |  | Delete one statement of a Dart file at a time and see whether a test fails |
+| [`dart_statement_deletion`](src/py_ci_shared/dart_statement_deletion.py) | cli | 1.23.28 | `main` | Delete one statement of a Dart file at a time and see whether a test fails |
 | [`dart_untested_members`](src/py_ci_shared/dart_untested_members.py) | gate | 1.23.28 | `assert_dart_members_are_tested` | No public function, method or getter of a Dart package that no test ever runs, by the coverage of flutter test --coverage |
 | [`dataclass_case_completeness`](src/py_ci_shared/dataclass_case_completeness.py) | gate | 1.5.0 | `assert_every_dataclass_has_a_case` | Every dataclass of a given kind has a test case, or an exemption with a reason |
 | [`db_transaction_completeness`](src/py_ci_shared/db_transaction_completeness.py) | gate | 1.17.0 | `assert_no_new_incomplete_transaction` | A function that runs a statement on a database-handle parameter must also close the transaction it opened -- a ``commit()`` or ``rollback()`` on |

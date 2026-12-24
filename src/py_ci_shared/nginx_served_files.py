@@ -106,8 +106,8 @@ def _serves(block: Directive, name: str, rules: _Rules) -> bool:
     if modifier in (["~"], ["~*"]):
         try:
             return re.search(pattern, path, re.IGNORECASE if modifier == ["~*"] else 0) is not None
-        except re.error:
-            return False  # a PCRE that Python does not read
+        except re.error:  # best-effort: a PCRE that Python does not read names no file this rule could judge
+            return False
     return False
 
 

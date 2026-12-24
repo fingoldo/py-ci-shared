@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Union
 
 from ._core import read_source
+from ._core.corpus import iter_files_pruned
 from ._core.git import git_text, run_git
 
 __all__ = ["MANIFEST", "SiblingMissingError", "assert_recorded_files_are_current", "find_recorded_file_problems"]
@@ -79,7 +80,7 @@ def find_recorded_file_problems(
     _check_sibling(there, ref)
     base = root / folder
     rows: Mapping[str, Mapping[str, Any]] = json.loads(read_source(base / manifest))
-    files = {p.relative_to(base).as_posix(): p for p in sorted(base.rglob("*")) if p.is_file() and p.name not in (*_NOT_RECORDED, manifest)}
+    files = {p.relative_to(base).as_posix(): p for p in iter_files_pruned(base) if p.name not in (*_NOT_RECORDED, manifest)}
     problems = [f"{name}: has no row in {manifest}" for name in sorted(files.keys() - rows.keys())]
     problems += [f"{name}: has a row in {manifest} and is not there" for name in sorted(rows.keys() - files.keys())]
     for name in sorted(files.keys() & rows.keys()):

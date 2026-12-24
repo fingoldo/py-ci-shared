@@ -60,7 +60,7 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 - `flutter_project_files`: with `held_versions={...}` a dependency that no file under `lib/` imports is a finding too, for a package that others depend on.
 
-- **Behaviour change**: `dart_scanners.scan_hardcoded_ui_strings` also reports an English text in the default of a parameter or in a constant whose name ends in `Label`, `Message`, `Title`, `Text`, `Hint`, `Question` or `Html` (`this.loadMoreLabel = 'Load more'`). An existing baseline may need new lines.
+- **Behaviour change**: `dart_scanners.scan_hardcoded_ui_strings` also reports an English text in the default of a parameter or in a constant whose name ends in `Label`, `Message`, `Title`, `Text`, `Hint`, `Question` or `Html` (`this.loadMoreLabel = 'Load more'`). What to do: move the text into the catalogue of the app, or run the refresh of the baseline.
 
 - New gate `process_metadata_comments` (additive, `find_process_metadata_comments` / `assert_process_metadata_comments`): comments, docstrings and `.arb` descriptions hold no calendar dates (one that is data stands in backticks), no numbers of findings that this repository's own `audits` folders declare, and no "owner report" or "audit finding 4". Measured on one Flutter app: 1343 places in 361 files, none after the clean-up. An existing repository starts with `baseline_path=`.
 

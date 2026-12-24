@@ -23,6 +23,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import NamedTuple, Optional, Union
 
+from ._core.git import run_git
 from .guard_population import _bash
 
 __all__ = ["Command", "assert_release_covers_push", "commands_run_twice", "recorded_commands", "uncovered_commands"]
@@ -104,9 +105,9 @@ def recorded_commands(
     clean = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
     clean.update(env or {}, RECORDED_COMMANDS=log.as_posix())
     bash = _bash()
-    git = ["git", "-c", "user.name=a", "-c", "user.email=a@example.com", "-c", "core.autocrlf=false", "-c", "core.hooksPath=/dev/null"]
+    identity = ["-c", "user.name=a", "-c", "user.email=a@example.com", "-c", "core.autocrlf=false", "-c", "core.hooksPath=/dev/null"]
     for step in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "copy"]):
-        subprocess.run([*git, *step], cwd=work, env=clean, check=True, capture_output=True)  # nosec B603 - a fixed command
+        run_git(work, *identity, *step, check=True)
     start = 'PATH="$(cd "$1" && pwd):$PATH"; export PATH; shift; exec bash "$@"'
     done = subprocess.run(  # nosec B603 - the script of the repository under test
         [bash, "-c", start, "bash", tools.as_posix(), script, *arguments],

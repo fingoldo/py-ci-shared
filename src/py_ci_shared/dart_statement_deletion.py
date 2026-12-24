@@ -27,7 +27,7 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import NamedTuple, Optional, Union
 
-from ._core.console import write_text
+from ._core.console import safe_stdio, write_text
 from ._core.git import git_output
 from ._dart_source import _mask_strings, _strip_comments
 
@@ -166,4 +166,5 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 if __name__ == "__main__":
+    safe_stdio()
     sys.exit(main())

@@ -163,8 +163,8 @@ def _requirement_files(base: Path, pattern: "re.Pattern[str]") -> list[Path]:
 def _names_the_pin(path: Path, pattern: "re.Pattern[str]") -> bool:
     try:
         return pattern.search(read_source(path)) is not None
-    except SourceReadError:
-        return True  # _read_pins reports it
+    except SourceReadError:  # best-effort: kept in the list, and _read_pins then reports the file it cannot read
+        return True
 
 
 _Pinned = list[tuple[_Pin, tuple[int, ...]]]

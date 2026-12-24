@@ -73,7 +73,7 @@ def _comments(source: str) -> Iterator[tuple[int, str]]:
         for token in tokenize.generate_tokens(io.StringIO(source).readline):
             if token.type == tokenize.COMMENT:
                 yield token.start[0], token.string
-    except (tokenize.TokenError, SyntaxError):
+    except (tokenize.TokenError, SyntaxError):  # best-effort: scan_python has parsed the file, so only its last comments can be missing
         return
 
 
@@ -109,12 +109,15 @@ def assert_zero_is_not_unknown(
     *,
     baseline_path: Optional[Union[str, Path]] = None,
     min_files: int = 1,
+    allow_unparsed: bool = False,
     use_git: Optional[bool] = None,
     refresh: Optional[bool] = None,
     request: Optional[Any] = None,
 ) -> None:
     """Fail on a missing number that is printed as 0, and on a 0 that stands for "unknown"."""
     scan = scan_python(root, min_files=min_files, use_git=use_git)
+    if allow_unparsed:
+        scan.unparsed.clear()
     enforce_findings(
         _find(scan),
         scan,

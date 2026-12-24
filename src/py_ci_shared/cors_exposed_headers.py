@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 from ._core import Finding, ParsedFile, ScanResult, scan_python
+from ._core.node_index import walk
 from ._core.node_index import dotted_name, nodes_of
 from ._core.outcome import add_note
 from ._gate_run import enforce_findings
@@ -79,7 +80,7 @@ def _set_by_calls(tree: ast.Module) -> Iterator[ast.AST]:
     own_init = set()
     for cls in nodes_of(tree, ast.ClassDef):
         if any(_answers(dotted_name(base)) for base in cls.bases):
-            own_init |= {id(call) for call in ast.walk(cls) if isinstance(call, ast.Call) and getattr(call.func, "attr", "") == "__init__"}
+            own_init |= {id(call) for call in walk(cls) if isinstance(call, ast.Call) and getattr(call.func, "attr", "") == "__init__"}
     for call in nodes_of(tree, ast.Call):
         if _answers(dotted_name(call.func)) or id(call) in own_init:
             for keyword in call.keywords:
@@ -148,12 +149,15 @@ def assert_cors_headers_are_exposed(
     declined: Optional[Mapping[str, str]] = None,
     baseline_path: Optional[Union[str, Path]] = None,
     min_files: int = 1,
+    allow_unparsed: bool = False,
     use_git: Optional[bool] = None,
     refresh: Optional[bool] = None,
     request: Optional[Any] = None,
 ) -> None:
     """Fail on a header that is set, not exposed and not *declined*."""
     scan = scan_python(root, min_files=min_files, use_git=use_git)
+    if allow_unparsed:
+        scan.unparsed.clear()
     enforce_findings(
         list(_find(scan, declined or {})),
         scan,

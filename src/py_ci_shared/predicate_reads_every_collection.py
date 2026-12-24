@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 from ._core import Finding, ParsedFile, ScanResult, scan_python
+from ._core.node_index import walk
+from ._core.unparse import unparse_stable
 from ._core.node_index import dotted_name, function_nodes, nodes_of
 from ._gate_run import enforce_findings
 
@@ -31,7 +33,7 @@ _ACCEPTED = re.compile(r"#\s*subset is meant:\s*\S")
 
 
 def _is_collection(annotation: ast.AST) -> bool:
-    text = annotation.value if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str) else ast.unparse(annotation)
+    text = annotation.value if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str) else unparse_stable(annotation)
     while wrapped := _WRAPPED.match(text):
         text = wrapped.group(1)
     return bool(_COLLECTION.match(text))
@@ -80,10 +82,10 @@ def _fields_of_one(operands: Sequence[ast.AST]) -> Optional[tuple[str, list[str]
 def _annotated(function: ast.AST, owner_class: str) -> dict[str, str]:
     """``variable -> class`` as the function's own annotations say."""
     names = {"self": owner_class} if owner_class else {}
-    for node in ast.walk(function):
+    for node in walk(function):
         name = node.arg if isinstance(node, ast.arg) else node.target.id if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) else None
         if name and (annotation := getattr(node, "annotation", None)) is not None:
-            text = annotation.value if isinstance(annotation, ast.Constant) else ast.unparse(annotation)
+            text = annotation.value if isinstance(annotation, ast.Constant) else unparse_stable(annotation)
             while wrapped := _WRAPPED.match(str(text)):
                 text = wrapped.group(1)
             names[name] = str(text).split("|")[0].strip().rsplit(".", 1)[-1]
@@ -105,7 +107,7 @@ def _of_file(file: ParsedFile, classes: Mapping[str, list[str]], min_fields: int
     seen |= {id(part) for node in nodes_of(file.tree, ast.BoolOp) if _tested(node) is None for part in node.values}
     for function in function_nodes(file.tree):
         known = _annotated(function, methods.get(id(function), ""))
-        for node in ast.walk(function):
+        for node in walk(function):
             found = _fields_of_one(_tested(node) or ())
             line = getattr(node, "lineno", 1)
             if id(node) in seen or found is None:
@@ -136,12 +138,15 @@ def assert_predicates_read_every_collection(
     min_fields: int = 4,
     baseline_path: Optional[Union[str, Path]] = None,
     min_files: int = 1,
+    allow_unparsed: bool = False,
     use_git: Optional[bool] = None,
     refresh: Optional[bool] = None,
     request: Optional[Any] = None,
 ) -> None:
     """Fail on a test for emptiness that a field added later has made wrong."""
     scan = scan_python(root, min_files=min_files, use_git=use_git)
+    if allow_unparsed:
+        scan.unparsed.clear()
     enforce_findings(
         _find(scan, min_fields),
         scan,

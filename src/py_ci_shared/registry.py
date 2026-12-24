@@ -86,6 +86,8 @@ INTERNAL_MODULES: dict[str, str] = {
     "_adoption_waivers": "private part of adoption_matrix: dated lag waivers read from configs/pin_waivers.toml",
     "_adoption_pins": "private part of adoption_matrix: the pin vocabulary (Pin, classify_ref) and per-file pin readers, split out for the 1000-LOC budget",
     "_ci_install_parts": "private part of ci_install_covers_conftest: markers, install arguments, conftest imports",
+    "_dart_label_defaults": "private part of dart_scanners: English in the default of a parameter or in a constant",
+    "_dart_tap_semantics": "private part of dart_scanners: scan_tappable_semantics and its rules, split out for the 1000-LOC budget",
     "_dart_source": "source-text helpers of dart_scanners: comment stripping, string masking, bracket matching, finding keys",
     "_phantom_vocabulary": "private part of phantom_code_references: the stdlib, SQL and repo-local-prefix vocabulary a backticked name may come from",
     "_pytest_workers": "private part of pytest_plugin: the worker count a run with no -n gets from free RAM, and its environment overrides",
