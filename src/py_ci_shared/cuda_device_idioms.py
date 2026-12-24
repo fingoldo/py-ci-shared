@@ -2,8 +2,8 @@
 
 * ``cuda-literal-device-id`` (hard): ``gpu_capability_summary(0)``, ``cp.cuda.Device(0)``, ``getDeviceProperties(0)``, ``setDevice(0)``, ``select_device(0)`` with an integer literal as the device,
   by position or as ``device=`` / ``device_id=``.
-  The launch geometry is derived from the device the kernel runs on; a literal 0 reads another card's limits on a multi-GPU host. A name, a call (``launch_device_id()``) or
-  ``get_current_device()`` is not reported.
+  The launch geometry is derived from the device the kernel runs on; a literal 0 reads another card's limits on a multi-GPU host. A name that is bound once, to a literal (``card = 0``),
+  is that literal; any other name, a call (``launch_device_id()``) and ``get_current_device()`` are not reported.
 
 * ``cuda-cupy-small-power`` (hard): ``cp.power(x, e)`` / ``xp.power(x, e)`` with an exponent of 2, 3, -1, -2 or -3 (a literal such as ``2`` or ``2.0``, positional or keyword). CUDA.md 19.7: the
   product (``x * x``) is the same value with fewer instructions and an exact rounding; ``power`` is kept for every other exponent and for an integer array, whose dtype is not visible here: mark
@@ -68,9 +68,9 @@ def _int(node: ast.AST) -> Optional[int]:
 
 
 def _is_array_function(call: ast.Call, functions: "frozenset[str]", aliases: ImportAliases) -> bool:
-    """*call* calls one of *functions* of cupy, however it was imported (``cp.sort``, ``from cupy import sort``), or of an ``xp`` handed in."""
+    """*call* calls one of *functions* of cupy, however it was imported (``cp.sort``, ``from cupy import sort``, ``from ._gpu import cp``), or of an ``xp`` handed in."""
     parts = [name.rpartition(".") for name in aliases.qualified_names(call.func)]
-    return any(module in _ARRAY_MODULES and name in functions for module, _, name in parts)
+    return any(module.rpartition(".")[2] in _ARRAY_MODULES and name in functions for module, _, name in parts)
 
 
 def _value_of(expr: Optional[ast.expr], tree: ast.AST) -> Optional[ast.AST]:

@@ -79,6 +79,15 @@ def test_literal_device_id_is_reported(tmp_path, line):
     assert [f.rule for f in _found(tmp_path, line)] == [RULE_DEVICE_ID]
 
 
+@pytest.mark.parametrize(
+    "imports",
+    ["from ._gpu import cp", "from . import cp", "from pkg.gpu import cupy as cp", "try:\n    import cupy as cp\nexcept ImportError:\n    import numpy as cp"],
+)
+def test_cupy_that_a_project_module_hands_on_is_cupy(tmp_path, imports):
+    root = _corpus(tmp_path, {"m.py": f"{imports}\ncp.power(x, 2)\ncp.sort(x, axis=0)\n".encode()})
+    assert [f.rule for f in _find(root)] == [RULE_SMALL_POWER, RULE_DIRECT_SORT]
+
+
 def test_device_from_a_name_or_the_current_device_is_not_reported(tmp_path):
     body = "gpu_capability_summary(launch_device_id())\ncp.cuda.Device(dev).use()\ncp.cuda.get_current_device()"
     assert _found(tmp_path, body) == []

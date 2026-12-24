@@ -17,7 +17,8 @@ inside the timed region (a synchronize before the kernel waits for nothing being
    launch (``kern[blocks, threads](...)``: a subscript whose index is a ``blocks, threads`` tuple), or a launch through a KERNEL OBJECT (audit 53-T2): a call whose shape is
    ``f((grid...), (block...), (args...))`` (the cupy ``RawKernel`` launch, whatever ``f`` is called), a call of
    a name bound to ``cupy.RawKernel`` / ``ElementwiseKernel`` / ``ReductionKernel`` / ``<module>.get_function(...)``
-   anywhere in the file, and ``module.get_function("k")(...)`` called inline.
+   anywhere in the file, and ``module.get_function("k")(...)`` called inline. A package that a project module hands on
+   (``from ._facade import cupy``) counts, and so does ``cp`` that is cupy or, where cupy is missing, numpy.
 
 2. An *injected* callable in the timed region -- ``fn(*args)`` where ``fn`` is a parameter of an
    enclosing function -- inside a module that is demonstrably GPU-aware. This is the benchmark-
@@ -27,7 +28,8 @@ inside the timed region (a synchronize before the kernel waits for nothing being
 
 A synchronization ends the region when it is a device barrier: a bare ``..._synchronize...`` function, a method named
 exactly ``synchronize``/``sync``, or a method whose name or receiver carries a device word (``gpu``, ``cuda``,
-``device``, ``stream``, ``event``...). ``log.synchronize_with_remote()`` is not one (audit 53-T3).
+``device``, ``stream``, ``event``...). ``log.synchronize_with_remote()`` is not one (audit 53-T3). A copy to the host waits as well:
+``cp.asnumpy(z)``, ``.item()``, ``.cpu()``, and ``z.get()`` or ``float(z)`` of a value that the file computes on the device.
 
 ``# gpu-timing-async-intentional: <reason>`` in the timed region, or alone above it, accepts a measurement of the launch latency;
 without a reason it does not (audit 53-T9).
@@ -66,6 +68,7 @@ _KERNEL_CONSTRUCTORS = frozenset({"RawKernel", "ElementwiseKernel", "ReductionKe
 # Callee roots that are unambiguously device work when called.
 _GPU_ROOTS = frozenset({"cuda", "cupy", "cp", "cudf", "cuml"})
 _GPU_DOTTED_PREFIXES = ("torch.cuda.", "numba.cuda.")
+_ARRAY_MODULES = frozenset({"cupy", "cp"})
 
 # Timer readers whose result is a wall-clock instant.
 _TIMER_ATTRS = frozenset({"perf_counter", "perf_counter_ns", "time", "time_ns", "monotonic", "monotonic_ns", "process_time", "default_timer"})
@@ -117,6 +120,16 @@ class GpuTimingFinding(NamedTuple):
         return f"{self.path.as_posix()}::{self.function}"
 
 
+class _Bound(NamedTuple):
+    """The names of a file that hold kernel objects, and those that hold arrays on the device."""
+
+    kernels: frozenset[str] = frozenset()
+    arrays: frozenset[str] = frozenset()
+
+
+_NOTHING = _Bound()
+
+
 def _dotted_name(node: ast.AST) -> Optional[str]:
     """``"cp.cuda.Stream"`` for an attribute/name chain, else None."""
     parts: list[str] = []
@@ -158,7 +171,7 @@ def _kernel_object_names(tree: ast.AST, aliases: ImportAliases) -> frozenset:
     return frozenset(name for name in (getattr(target, "attr", getattr(target, "id", None)) for target in kernels) if name)
 
 
-def _gpu_call_name(node: ast.Call, aliases: ImportAliases, kernels: frozenset = frozenset()) -> Optional[str]:
+def _gpu_call_name(node: ast.Call, aliases: ImportAliases, bound: _Bound = _NOTHING) -> Optional[str]:
     """The callee's name, as this file spells it, when the call is device work, else None."""
     if isinstance(node.func, ast.Subscript):
         # numba-cuda kernel launch: kern[blocks, threads](...). A subscript call whose index is not a launch configuration (``d[key](x)``,
@@ -175,11 +188,50 @@ def _gpu_call_name(node: ast.Call, aliases: ImportAliases, kernels: frozenset = 
     name = _dotted_name(node.func)
     if not name:
         return None
-    if name.split(".")[-1] in kernels:
+    if name.split(".")[-1] in bound.kernels:
         return name
-    qualified = aliases.qualified_name(node.func) or name  # `from cupy import matmul` is device work under any name
-    root, dot, _ = qualified.partition(".")
-    return name if (dot and root in _GPU_ROOTS) or qualified.startswith(_GPU_DOTTED_PREFIXES) else None
+    # `from cupy import matmul` is device work under any name, and so is `cp.matmul` of a file that imports numpy as `cp` where cupy is missing
+    return name if any(_is_device_function(target, name) for target in aliases.qualified_names(node.func)) else None
+
+
+def _is_device_function(target: str, spelled: str) -> bool:
+    """Whether *target*, spelled *spelled* in the file, belongs to a GPU package, also to one that a project module hands on (``from ._facade import cupy``)."""
+    root, dot, _ = target.partition(".")
+    if (dot and root in _GPU_ROOTS) or target.startswith(_GPU_DOTTED_PREFIXES):
+        return True
+    handed_on = "." in spelled and spelled.split(".")[0] in _GPU_ROOTS and target.endswith(f".{spelled}")
+    return handed_on or not _ARRAY_MODULES.isdisjoint(target.split(".")[:-1])
+
+
+def _is_on_device(node: ast.expr, aliases: ImportAliases, bound: _Bound) -> bool:
+    """Whether *node* is computed on the device: ``cp.matmul(x, y).sum()``, ``z[0]`` below ``z = cp.zeros(3)``."""
+    todo: list[ast.expr] = [node]
+    while todo:
+        part = todo.pop()
+        if isinstance(part, ast.Call):
+            if _is_sync_call(part, aliases, bound):
+                continue
+            if _gpu_call_name(part, aliases, bound):
+                return True
+            todo.extend([part.func.value] if isinstance(part.func, ast.Attribute) else [])
+        elif isinstance(part, (ast.Attribute, ast.Subscript)):
+            todo.append(part.value)
+        elif isinstance(part, ast.BinOp):
+            todo.extend([part.left, part.right])
+        elif isinstance(part, ast.Name) and part.id in bound.arrays:
+            return True
+    return False
+
+
+def _bound_names(tree: ast.AST, aliases: ImportAliases) -> _Bound:
+    pairs = [pair for node in _fast_walk(tree) if isinstance(node, ASSIGNMENTS) for pair in assigned(node)]
+    stored = [(target.id, value) for target, value in pairs if isinstance(target, ast.Name) and value is not None]
+    bound = _Bound(_kernel_object_names(tree, aliases))
+    while True:  # `total = z.sum()` below `z = cp.matmul(x, y)`
+        arrays = bound.arrays | {name for name, value in stored if name not in bound.arrays and _is_on_device(value, aliases, bound)}
+        if arrays == bound.arrays:
+            return bound
+        bound = _Bound(bound.kernels, arrays)
 
 
 _WORD_RE = re.compile(r"[A-Z]?[a-z0-9]+|[A-Z]+(?![a-z])")
@@ -210,13 +262,26 @@ def _is_sync_name(name: str) -> bool:
 _BLOCKING_COPIES = frozenset({"asnumpy"})
 # Tensor methods that copy to the host and so wait for the device whatever the receiver is called: `m(x.cuda()).cpu()`.
 _IMPLICIT_SYNC_METHODS = frozenset({"cpu", "item", "numpy", "tolist"})
+_GET_OPTIONS = frozenset({"stream", "order", "out", "blocking"})
+_NUMBERS = frozenset({"float", "int", "bool"})
 
 
-def _is_sync_call(node: ast.Call, aliases: ImportAliases) -> bool:
+def _reads_an_array_back(node: ast.Call, aliases: ImportAliases, bound: _Bound) -> bool:
+    """``cp.matmul(x, y).get()`` and ``float(z.sum())``: cupy copies to the host, after the device has finished. ``jobs.get()`` and ``d.get(key)`` do not."""
+    func = node.func
+    if isinstance(func, ast.Attribute) and func.attr == "get" and not node.args:
+        options = {keyword.arg: getattr(keyword.value, "value", None) for keyword in node.keywords}
+        return options.keys() <= _GET_OPTIONS and options.get("blocking") is not False and _is_on_device(func.value, aliases, bound)
+    return isinstance(func, ast.Name) and func.id in _NUMBERS and len(node.args) == 1 and _is_on_device(node.args[0], aliases, bound)
+
+
+def _is_sync_call(node: ast.Call, aliases: ImportAliases, bound: _Bound = _NOTHING) -> bool:
     """Judged on the called name itself, so a call earlier in the chain does not hide it
     (``torch.cuda.current_stream().synchronize()``)."""
     func = node.func
     if aliases.is_called(node, _BLOCKING_COPIES) and _gpu_call_name(node, aliases):
+        return True
+    if _reads_an_array_back(node, aliases, bound):
         return True
     if isinstance(func, ast.Attribute):
         if func.attr in _IMPLICIT_SYNC_METHODS:
@@ -251,7 +316,7 @@ def _region_is_suppressed(region: list[ast.stmt], start_lineno: int, source_line
 
 
 def _scan_functions(
-    tree: ast.AST, gpu_aware: bool, source_lines: list[str], path: Path, aliases: ImportAliases, kernels: frozenset = frozenset()
+    tree: ast.AST, gpu_aware: bool, source_lines: list[str], path: Path, aliases: ImportAliases, bound: _Bound = _NOTHING
 ) -> Iterator[GpuTimingFinding]:
     """Walk the module body (as ``<module>``, a benchmark script's timed loop) and every function, carrying the
     parameter names of its lexically enclosing functions.
@@ -265,13 +330,13 @@ def _scan_functions(
         for child in child_nodes(node):
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 params = visible_params | _param_names(child)
-                yield from _scan_one_function(child, params, gpu_aware, source_lines, path, aliases, kernels)
+                yield from _scan_one_function(child, params, gpu_aware, source_lines, path, aliases, bound)
                 yield from visit(child, params, child.name)
             else:
                 yield from visit(child, visible_params, func_name)
 
     if isinstance(tree, ast.Module):
-        yield from _scan_one_function(tree, set(), gpu_aware, source_lines, path, aliases, kernels)
+        yield from _scan_one_function(tree, set(), gpu_aware, source_lines, path, aliases, bound)
     yield from visit(tree, set(), None)
 
 
@@ -293,7 +358,7 @@ def _scan_one_function(
     source_lines: list[str],
     path: Path,
     aliases: ImportAliases,
-    kernels: frozenset = frozenset(),
+    bound: _Bound = _NOTHING,
 ) -> Iterator[GpuTimingFinding]:
     if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module)):
         return
@@ -305,14 +370,14 @@ def _scan_one_function(
             calls = sorted((c for stmt in region for c in _fast_walk(stmt) if isinstance(c, ast.Call)), key=_position)
             if _region_is_suppressed(region, start_lineno, source_lines):
                 continue
-            gpu_calls = [c for c in calls if _gpu_call_name(c, aliases, kernels) and not _is_sync_call(c, aliases)]
+            gpu_calls = [c for c in calls if _gpu_call_name(c, aliases, bound) and not _is_sync_call(c, aliases, bound)]
             # The injected timer itself is excluded: an injectable ``timer`` parameter is how the
             # clock is read, not the work being clocked, so counting it would flag every
             # timer-overridable measurement in the file.
             injected = [
                 c
                 for c in calls
-                if isinstance(c.func, ast.Name) and c.func.id in visible_params and not _is_timer_read(c, aliases) and not _is_sync_call(c, aliases)
+                if isinstance(c.func, ast.Name) and c.func.id in visible_params and not _is_timer_read(c, aliases) and not _is_sync_call(c, aliases, bound)
             ]
             work = gpu_calls or (injected if gpu_aware else [])
             if not work:
@@ -320,10 +385,10 @@ def _scan_one_function(
             # A synchronize only counts when it runs AFTER the last timed work: one before the kernel waits for
             # nothing that is being measured.
             last_work = max(_end(c) for c in work)
-            if any(_is_sync_call(c, aliases) and _end(c) > last_work for c in calls):
+            if any(_is_sync_call(c, aliases, bound) and _end(c) > last_work for c in calls):
                 continue
             if gpu_calls:
-                called = _gpu_call_name(gpu_calls[0], aliases, kernels)
+                called = _gpu_call_name(gpu_calls[0], aliases, bound)
                 yield GpuTimingFinding(path, start_lineno, name, "direct-gpu-call", f"times {called}() with no device synchronize before the timer stop")
                 continue
             first = injected[0].func
@@ -358,7 +423,7 @@ def _own_stmt_blocks(func: ast.AST) -> Iterator[list[ast.stmt]]:
 
 
 def _scan(files: Iterable[Path], root: Optional[Path]) -> tuple[list[GpuTimingFinding], ScanResult]:
-    scan = scan_python([Path(p) for p in files], root=root)
+    scan = scan_python([Path(p) for p in ([files] if isinstance(files, (str, Path)) else files)], root=root)
     findings: list[GpuTimingFinding] = []
     for parsed in scan:
         source, text = parsed.source, spelled_out(parsed.source)
@@ -366,8 +431,8 @@ def _scan(files: Iterable[Path], root: Optional[Path]) -> tuple[list[GpuTimingFi
             continue
         rel = Path(parsed.rel) if root is not None else parsed.path
         aliases = ImportAliases.from_tree(parsed.tree)
-        kernels = _kernel_object_names(parsed.tree, aliases)
-        findings.extend(_scan_functions(parsed.tree, bool(_GPU_AWARE_RE.search(text)), text_lines(source), rel, aliases, kernels))
+        bound = _bound_names(parsed.tree, aliases)
+        findings.extend(_scan_functions(parsed.tree, bool(_GPU_AWARE_RE.search(text)), text_lines(source), rel, aliases, bound))
     return sorted(set(findings), key=lambda f: (f.path.as_posix(), f.lineno)), scan
 
 
