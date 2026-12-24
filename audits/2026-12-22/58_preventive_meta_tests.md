@@ -148,7 +148,7 @@ to widen" near the end names the place for each one.
   cache misses.
 - **Limits:** the static half sees calls by name. The 11 index gates are the ones that call git themselves; every gate that lists files with
   `iter_files` also depends on the index, because a tracked file under `build/` is kept. The real fix is to key the index and the refs once.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in 60a75e9. git, the clock and the interpreter were already part of the keys; programs looked up on PATH are now noted through _core.inputs.find_program, held by a one-door test, and the history gates have cases on a depth-1 clone.
 
 ## 58-U5 (P2) New tests for `safe_precommit`: no line of the worktree disappears, and a real commit does what the tool says
 - **Catches:** 57-U10, 57-U19, 57-U21, 57-U22 (all P2).

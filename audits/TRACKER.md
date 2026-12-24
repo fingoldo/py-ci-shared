@@ -239,7 +239,7 @@ Finding ids of rounds 2026-11-10 (`NN-Rk`), 2026-11-11 (`NN-Sk`) and 2026-11-16 
 | 58-U1 | P1 | New rule for `entry_points_resolvable`: a command that checks its `argv` parameter but is started without one | RESOLVED in aa69410. The proposed check or fix is in place. |
 | 58-U2 | P1 | New gate `signal_zero_probe`: `os.kill(pid, 0)` used as a liveness test | RESOLVED in aa69410. The proposed check or fix is in place. |
 | 58-U3 | P1 | `release_guard.py prepare` should refuse a tree that the repo's own fast hooks reject, and a clone without hooks | RESOLVED in 1697196. The proposed check or fix is in place. |
-| 58-U4 | P2 | New test: a cached gate reads nothing that the cache key does not hold | OPEN. |
+| 58-U4 | P2 | New test: a cached gate reads nothing that the cache key does not hold | RESOLVED in 60a75e9. git, the clock and the interpreter were already part of the keys; programs looked up on PATH are now noted through _core.inputs.find_program, held by a one-door test, and the history gates have cases on a depth-1 clone. |
 | 58-U5 | P2 | New tests for `safe_precommit`: no line of the worktree disappears, and a real commit does what the tool says | RESOLVED in 22797d1. The proposed check or fix is in place. |
 | 58-U6 | P2 | Widen the canary harness: the same code in another everyday spelling gets the same verdict | RESOLVED in e7011d2. The proposed check or fix is in place. |
 | 58-U7 | P2 | New defect: eight gates do not see an assignment with a type annotation, and a ninth reports correct code because of it | RESOLVED in fb6f17f. The proposed check or fix is in place. |
