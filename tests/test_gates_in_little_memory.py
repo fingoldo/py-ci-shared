@@ -53,6 +53,7 @@ def test_a_gate_says_the_same_in_little_memory(gate: str, tmp_path: Path, monkey
     assert _normalized(told or "passed", little) == _normalized(expected or "passed", plenty)
 
 
+@pytest.mark.timeout(900)  # every scanner parses the whole tree again here: about six minutes, over the general limit
 def test_the_code_audit_says_the_same_in_little_memory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The seeded files of all canaries in one tree, judged by every scanner: a slice of one file at a time where the audit works in slices."""
     monkeypatch.setattr(_scan_cache, "load", lambda *key: None)
