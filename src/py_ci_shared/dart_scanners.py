@@ -468,11 +468,20 @@ def _check_spinner_labels(found: dict[str, str], rel: str, clean: str, masked: s
             )
 
 
-def _check_tappables(found: dict[str, str], rel: str, source: str, clean: str, masked: str, wrappers: set[str]) -> None:
+def _tappables_in(clean: str, press_wrappers: Sequence[str]) -> list[re.Match[str]]:
+    """Every InkWell and GestureDetector, and every use of one of *press_wrappers* in the place of the detector it builds."""
+    names = "|".join(["InkWell", "GestureDetector", *map(re.escape, press_wrappers)])
+    inside = _inside_definition_of(clean, press_wrappers)
+    return [m for m in re.finditer(rf"\b(?:{names})\s*\(", clean) if not any(a <= m.start() < b for a, b in inside)]
+
+
+def _check_tappables(
+    found: dict[str, str], rel: str, source: str, clean: str, masked: str, wrappers: set[str], press_wrappers: Sequence[str]
+) -> None:
     """Tap-target size, announced role and onTap/onDoubleTap rules for every tappable widget in one file."""
     defines_tap_helper = any(name in rel for name in _TAP_TARGET_HELPER_FILES)
     definitions = _inside_definition_of(clean, wrappers)
-    for m in _TAPPABLE.finditer(clean):
+    for m in _tappables_in(clean, press_wrappers):
         body = _balanced_body(clean, clean.find("(", m.end() - 1), "(", ")")
         if not _ON_TAP.search(body) or defines_tap_helper:
             continue
@@ -488,11 +497,11 @@ def _check_tap_semantics(found: dict[str, str], rel: str, clean: str, masked: st
     """GestureDetector announced role, and onTap together with onDoubleTap, for the tappable at *start*."""
     # InkWell announces itself as a button; GestureDetector does not, which is the
     # whole difference this rule is about.
-    is_gesture_detector = clean[start:].startswith("GestureDetector")
+    is_gesture_detector = not clean[start:].startswith("InkWell")
     announced = any(_SEMANTICS_ROLE_ARG.search(args) for args in _enclosing_semantics_args(masked, start))
     if is_gesture_detector and not announced and "Semantics(" not in body:
         found[_key(found, rel)] = (
-            f"GestureDetector with no announced role (line {_line_of(clean, start)}) - "
+            f"{clean[start:].split('(')[0].strip()} with no announced role (line {_line_of(clean, start)}) - "
             f"unlike InkWell it announces nothing, so a screen reader reads the contents "
             f"and not that they are actionable"
         )
@@ -532,13 +541,26 @@ def _check_tooltip_duplicates(found: dict[str, str], rel: str, clean: str, silen
             )
 
 
-def scan_tappable_semantics(files: Iterable[str], read: Reader, *, target_wrappers: Sequence[str] = ()) -> dict:
+def _undefined_press_wrappers(cleaned: dict[str, str], press_wrappers: Sequence[str]) -> dict[str, str]:
+    """A finding for each configured name that no scanned file defines with a GestureDetector in it: the rule would look for nothing."""
+    problems = {}
+    for name in press_wrappers:
+        bodies = [b for b in (_definition_body(clean, name) for clean in cleaned.values()) if b is not None]
+        if not any("GestureDetector" in b for b in bodies):
+            problems[f"press_wrappers:{name}#0"] = f"configured press wrapper {name} is defined in none of the scanned files with a GestureDetector"
+    return problems
+
+
+def scan_tappable_semantics(files: Iterable[str], read: Reader, *, target_wrappers: Sequence[str] = (), press_wrappers: Sequence[str] = ()) -> dict:
     """Interactive-affordance rules: see the module docstring.
 
     *target_wrappers* names project widgets (or ``Widget name(...)`` helpers) that guarantee a compact WCAG 2.5.8 AA
     target. Each counts as wrapping a tappable only if its definition in *files* sets both ``minWidth`` and
     ``minHeight`` to at least 24; a name whose definition does not, or is missing, is itself a finding. So is one that
     centres its child inside that minimum without taking the press itself: the room is there, a press in it is lost.
+
+    *press_wrappers* names project widgets that build the GestureDetector for others and leave the name, the role and the
+    size to them. The definition is not asked for those; every use of the widget is, as if the detector stood there.
 
     A tappable whose child is text alone, inline in a sentence, may instead carry ``// tap-target: inline-text -
     <reason>`` on the comment lines directly above it (WCAG 2.5.8's inline exemption). A marker with no reason, or on
@@ -549,13 +571,14 @@ def scan_tappable_semantics(files: Iterable[str], read: Reader, *, target_wrappe
     sources = {rel: read(rel) for rel in files}
     cleaned = {rel: _strip_comments(src) for rel, src in sources.items()}
     wrappers = {"MinTapTargetBox"} | _verified_target_wrappers(cleaned, target_wrappers, found)
+    found.update(_undefined_press_wrappers(cleaned, press_wrappers))
     silent = _silent_tooltips(cleaned)
     for rel in files:
         source = sources[rel]
         clean = cleaned[rel]
         masked = _mask_strings(clean)
         _check_spinner_labels(found, rel, clean, masked)
-        _check_tappables(found, rel, source, clean, masked, wrappers)
+        _check_tappables(found, rel, source, clean, masked, wrappers, press_wrappers)
         _check_build_helper_context(found, rel, clean)
         _check_tooltip_duplicates(found, rel, clean, silent)
     return _rekey(found)

@@ -589,6 +589,17 @@ class TestTargetWrappers:
         outside = src + "Semantics(button: true, child: InkWell(onTap: go, child: Icon(Icons.add)))\n"
         assert sum(1 for v in self._scan(outside, target_wrappers=["CompactInkWell"]).values() if "no MinTapTargetBox (line 7)" in v) == 1
 
+    def test_a_press_wrapper_is_asked_where_it_is_used(self):
+        area = "class Area extends StatelessWidget {\n  const Area({this.onTap, this.child});\n  build(c) => GestureDetector(onTap: onTap, child: child);\n}\n"
+        bare = "final a = Area(onTap: go, child: Icon(x));\n"
+        whole = "final b = Semantics(button: true, child: Area(onTap: go, child: MinTapTargetBox(child: Icon(x))));\n"
+        assert self._scan(area + whole, press_wrappers=["Area"]) == {}
+        said = " ".join(self._scan(area + bare, press_wrappers=["Area"]).values())
+        assert "Area with no announced role" in said and "no MinTapTargetBox" in said
+
+    def test_a_press_wrapper_that_no_file_defines_is_a_finding(self):
+        assert "Gone is defined in none" in " ".join(self._scan("final a = 1;\n", press_wrappers=["Gone"]).values())
+
     def test_a_wrapper_whose_child_floats_in_the_minimum_does_not_exempt(self):
         """`Center` lets the ink inside keep its own size: the 24 pixels are there, and a press beside the ink does nothing."""
         for loose in ("Center(widthFactor: 1, heightFactor: 1, child: child)", "Align(child: child)"):
