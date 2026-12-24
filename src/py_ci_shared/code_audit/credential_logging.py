@@ -96,18 +96,57 @@ def _str_constant(node: ast.AST | None) -> str | None:
     return None
 
 
-def _redacting_assign_lines(tree: ast.AST) -> set[int]:
-    """Line numbers of assignments whose value is a redaction call or split (code, never comments)."""
-    return {node.lineno for node in walk_tree(tree) if isinstance(node, ast.Assign) and _REDACT_HINT_RE.search(unparse_stable(node.value))}
+def _redacting_assignments(tree: ast.AST) -> "list[tuple[int, str]]":
+    """``(line, name)`` for every name bound to a redaction call or split (code, never comments)."""
+    return [
+        (node.lineno, target.id if isinstance(target, ast.Name) else target.attr)
+        for node in walk_tree(tree)
+        if isinstance(node, ast.Assign) and _REDACT_HINT_RE.search(unparse_stable(node.value))
+        for target in node.targets
+        if isinstance(target, (ast.Name, ast.Attribute))
+    ]
 
 
-def _has_redaction_hint(call: ast.Call, redacting_lines: set[int]) -> bool:
-    """Redaction evidence for a log call: the call's own arguments, or a redacting assignment in the few lines
-    above it. Comments and string prose are not code, so they never count."""
-    own = [unparse_stable(a) for a in call.args] + [unparse_stable(k.value) for k in call.keywords]
-    if any(_REDACT_HINT_RE.search(text) for text in own):
-        return True
-    return any(call.lineno - _REDACT_ASSIGN_WINDOW <= line < call.lineno for line in redacting_lines)
+def _dumps_kwargs(arg: ast.AST) -> bool:
+    """True if ``arg`` is built by a loop over ``kwargs.items()``: whatever the caller passed is written out."""
+    return any(
+        isinstance(node, ast.comprehension)
+        and isinstance(node.iter, ast.Call)
+        and isinstance(node.iter.func, ast.Attribute)
+        and node.iter.func.attr == "items"
+        and isinstance(node.iter.func.value, ast.Name)
+        and node.iter.func.value.id == "kwargs"
+        for node in walk_nodes(arg)
+    )
+
+
+def _kwargs_dump_calls(tree: ast.AST) -> "set[int]":
+    """``id`` of every call that is handed a variable holding a dump of ``kwargs``, built earlier in the same function."""
+    found: set[int] = set()
+    for function in walk_tree(tree):
+        if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        nodes = list(walk_nodes(function))
+        dumped: set[str] = set()
+        for node in sorted((n for n in nodes if isinstance(n, ast.Assign)), key=lambda n: n.lineno):
+            holds = _dumps_kwargs(node.value) or any(isinstance(n, ast.Name) and n.id in dumped for n in walk_nodes(node.value))
+            if holds and not _REDACT_HINT_RE.search(unparse_stable(node.value)):
+                dumped.update(target.id for target in node.targets if isinstance(target, ast.Name))
+        found.update(id(node) for node in nodes if isinstance(node, ast.Call) and any(isinstance(arg, ast.Name) and arg.id in dumped for arg in node.args))
+    return found
+
+
+def _unredacted_names(call: ast.Call, assignments: "list[tuple[int, str]]") -> set[str]:
+    """The credential names that reach the log in clear: each argument is judged by itself, and a name is cleared by a redacted
+    copy bound to it in the few lines above the call."""
+    names: set[str] = set()
+    for arg in [*call.args, *(keyword.value for keyword in call.keywords)]:
+        if _REDACT_HINT_RE.search(unparse_stable(arg)):
+            continue
+        names |= _credential_names_in(arg)
+        if _dumps_kwargs(arg):
+            names.add("kwargs")
+    return names - {name for line, name in assignments if call.lineno - _REDACT_ASSIGN_WINDOW <= line < call.lineno}
 
 
 _LOG_METHODS = frozenset({"debug", "info", "warning", "warn", "error", "exception", "critical", "log"})
@@ -127,7 +166,7 @@ def _is_logger_receiver(receiver: ast.expr) -> bool:
     else:
         return False
     low = name.lower()
-    return low.endswith("log") or low.endswith("logger") or low == "logging"
+    return low.endswith("log") or low.endswith("logger") or low == "logging" or low.startswith("logger_")
 
 
 def scan_credential_shaped_log_args(
@@ -137,7 +176,8 @@ def scan_credential_shaped_log_args(
     """Find ``logger.<level>(...)`` calls whose arguments include a variable/attribute whose
     NAME matches a credential-shaped vocabulary (proxy, password, token, auth, secret, api_key,
     cookie, credential), with no redaction hint (``.split("@")``, a name/call containing
-    redact/mask/sanitize/scrub) anywhere in the same source line.
+    redact/mask/sanitize/scrub) in that argument or in the assignment of that name just above; and calls
+    that write out a loop over ``kwargs.items()``.
 
     The credential vocabulary is matched on SEGMENT boundaries, so snake_case compounds
     (``db_password``, ``auth_token``, ``user_api_key``) match as well as bare names, and the logger
@@ -158,20 +198,17 @@ def scan_credential_shaped_log_args(
             continue
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
-        redacting_lines = _redacting_assign_lines(tree)
+        assignments = _redacting_assignments(tree)
+        dumps = _kwargs_dump_calls(tree)
         for node in walk_tree(tree):
             if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in _LOG_METHODS):
                 continue
             if not _is_logger_receiver(node.func.value):
                 continue
-            credential_names: set[str] = set()
-            for a in list(node.args) + [kw.value for kw in node.keywords]:
-                credential_names |= _credential_names_in(a)
-            if not credential_names:
+            credential_names = _unredacted_names(node, assignments) | ({"kwargs"} if id(node) in dumps else set())
+            if not credential_names or is_line_exempt(src_lines, node.lineno, "credential_shaped_log_arg"):
                 continue
             line_text = _line_text(src_lines, node.lineno)
-            if _has_redaction_hint(node, redacting_lines) or is_line_exempt(src_lines, node.lineno, "credential_shaped_log_arg"):
-                continue
             names = ", ".join(sorted(credential_names))
             findings.append(
                 Finding(
