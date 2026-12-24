@@ -178,7 +178,7 @@ Finding ids of rounds 2026-11-10 (`NN-Rk`), 2026-11-11 (`NN-Sk`) and 2026-11-16 
 | 52-U9 | P3 | Tracker has no row for two findings that are in the audit reports | OPEN. waits for the commit whose subject starts `Audit trail:` |
 | 52-U10 | P3 | Four fully-tracked rounds were not moved to `implemented/`, as the README requires | OPEN. waits for the commit whose subject starts `Audit trail:` |
 | 52-U11 | P3 | Two round reports sit loose in `audits/` outside a round folder | OPEN. waits for the commit whose subject starts `Audit trail:` |
-| 52-U12 | P3 | Stale linked worktrees and fully merged branches are still registered | OWNER. Other sessions may use these worktrees, so removing them is left to the owner: first `D:/Temp/pcs_work`, then the branch `migrate-shared-traversal`. |
+| 52-U12 | P3 | Stale linked worktrees and fully merged branches are still registered | RESOLVED. Removed with the owner's consent: the worktrees pcs_117, pcs_118, pcs_6cde3dc, pcs_pin and pcs_work (all clean, nothing outside origin/master) and five merged branches. |
 | 52-U13 | P3 | TRACKER cites branch names that no longer exist | OPEN. waits for the commit whose subject starts `Audit trail:` |
 | 52-U14 | P2 | tracker_summary_parity does not see a 'Disposition:' that is not at the start of its line, so the repo's own state-parity test passes over contradicti | OPEN. waits for the commit whose subject starts `tracker_summary_parity:` |
 | 52-U15 | P3 | Round files of 2026-11-10 and 2026-11-11 were never updated with their dispositions | OPEN. waits for the commit whose subject starts `Audit trail:` |
@@ -197,11 +197,11 @@ Finding ids of rounds 2026-11-10 (`NN-Rk`), 2026-11-11 (`NN-Sk`) and 2026-11-16 
 | 53-U9 | P3 | cuda_grid_caps misses a module constant that caps the grid behind a local name, and the docstring does not say so | RESOLVED in b768515. The constant is followed through the local name, and the docstring says how far. |
 | 53-U10 | P3 | cuda_kernel_sources drops a kernel text assigned to a subscript or a tuple target | RESOLVED in c90e8dc. Subscript and tuple targets are read. |
 | 53-U11 | P3 | cuda_clang_tidy compiles a truncated piece of an f-string kernel | RESOLVED in c90e8dc. The pieces of an f-string are one source, so no piece is compiled alone. |
-| 54-U1 | P3 | CUDA.md section 11 pending-module counts disagree with the contract JSON | OWNER. The text is mlframe's `CUDA.md:384`. Proposed there: delete the bullet, the pending list is empty. |
+| 54-U1 | P3 | CUDA.md section 11 pending-module counts disagree with the contract JSON | RESOLVED. mlframe eb9e80b28 (branch docs/cuda-md-audit-fixes, not pushed): the bullet with the counts is gone. |
 | 54-U2 | P3 | `cuda-cupy-small-power` (hard) contradicts the integer-dtype exemption of CUDA.md 19.7 | RESOLVED in 8b43614. Docstring and message say that the dtype is not known statically and that `# power-ok: <reason>` is the way out for integers. |
-| 54-U3 | P3 | CUDA.md section 16 names a script that is not in the tree | OWNER. mlframe's `CUDA.md:475` names `stack_lines.py`, which is not in its tree. |
+| 54-U3 | P3 | CUDA.md section 16 names a script that is not in the tree | RESOLVED. mlframe eb9e80b28 (not pushed): the script was found outside the repository and is now in the profiling folder. |
 | 54-U4 | P3 | `cuda_grid_caps.py` cites a CUDA.md subsection that does not exist | RESOLVED in b768515. The citation names the section that exists. |
-| 54-U5 | P3 | CUDA.md section 17 says "those three builtins" and names two | OWNER. mlframe's `CUDA.md:494`: the rule holds for each unsigned builtin. |
+| 54-U5 | P3 | CUDA.md section 17 says "those three builtins" and names two | RESOLVED. mlframe eb9e80b28 (not pushed): the text names the four filtered builtins. |
 | 54-U6 | P3 | cuda_clang_tidy drops a real 64-bit narrowing when the line also mentions a thread builtin | RESOLVED in ef04e71. Only the thread builtin itself is excused, not the line that reads it. |
 | 54-U7 | P3 | cuda-cupy-small-power misses the float spelling of the same exponent (cp.power(x, 2.0)) | RESOLVED in 8b43614. `2.0` and `3.0` are read like `2` and `3`. |
 | 54-U8 | P3 | cuda-direct-device-sort and cuda-literal-device-id miss the positional axis and the keyword device | RESOLVED in 8b43614. The positional axis and the keyword device are read. |

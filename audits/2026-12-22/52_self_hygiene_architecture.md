@@ -88,7 +88,7 @@ Method: AST scans written to the scratch folder and run once each. (a) exact dup
 - **Impact:** merged branches and detached worktrees clutter `git branch` and `worktree list`. Some worktrees may belong to a live session, so removal needs the owner.
 - **Proposed fix:** the owner runs `git worktree remove` on the detached worktrees after checking that no session uses them, and `git branch -d` on the five merged branches. Not done here (read-only audit). Disposition: OPEN.
 - **Verdict (skeptic):** CONFIRMED, P3. Fix note: Order matters: git branch -d migrate-shared-traversal is refused while D:/Temp/pcs_work has it checked out, so remove that worktree first. Owner action; pcs_pin and pcs_6cde3dc are from November and may be used by another session.
-- **Disposition:** OWNER. Other sessions may use these worktrees, so removing them is left to the owner: first `D:/Temp/pcs_work`, then the branch `migrate-shared-traversal`.
+- **Disposition:** RESOLVED. Removed with the owner's consent: the worktrees pcs_117, pcs_118, pcs_6cde3dc, pcs_pin and pcs_work (all clean, nothing outside origin/master) and five merged branches.
 
 ## 52-U13 (P3) TRACKER cites branch names that no longer exist
 - **Evidence:** `audits/TRACKER.md` row `48-T1` says "(commit on branch worktree-agent-ae53f937c2ecac6f4)"; rows `50-T5` and `50-T12` say "branch worktree-agent-af3f114ee9f596024". `git branch --list "worktree-agent*"` returns nothing. The commits the rows also name (`c62d814`, `19fa442`, `ec5c235`, `10c38c8`) are present in history.
