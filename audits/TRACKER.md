@@ -5,6 +5,394 @@ table exists so the state of a round is readable without opening five files.
 
 Finding ids of rounds 2026-11-10 (`NN-Rk`), 2026-11-11 (`NN-Sk`) and 2026-11-16 (`NN-Tk`) carry the round letter: those rounds reuse the dimension numbers 40-52 of round 2026-11-07, whose ids stay `NN-Fk`. Round 2026-11-16 adds the CUDA dimensions 53, 54 and 55.
 
+## Round 2026-12-22 - full agent audit of py_ci_shared and review of the fix branch (reports in audits/2026-12-22/)
+
+| # | Sev | Finding | Disposition |
+|---|-----|---------|-------------|
+| 40-U1 | P2 | unpruned-tree-walk is silenced by the word "worktrees" anywhere in the function body | RESOLVED in 699d01d. Comments and docstrings are taken out before the search for `worktrees` or `iter_files_pruned`; an identifier or a string that holds the word still counts, so a helper like `in_worktrees(p)` stays accepted. |
+| 40-U2 | P3 | unpruned-tree-walk misses a walk of a local alias, a subpath expression, and `glob.glob` | RESOLVED in 699d01d. The root is followed through `Path(root)`, `root.resolve()` and a name assigned once. A subpath and `glob.glob` stay unreported, as the skeptic advised: they cannot enter the worktrees. |
+| 40-U3 | P2 | fit_at_test_module_import passes silently on a missing or mistyped tests root | REFUTED. The gate raises EmptyScanError on a missing or empty tests root; only the bare finder returns an empty list. Nothing changed. |
+| 40-U4 | P2 | route_literal_after_catchall misses a literal route written with keyword path, an f-string path, api_route, add_api_route or add_route | RESOLVED in 8fa7770. `path=`, a path held in a constant, `api_route`, `add_api_route`, `add_route`, `head`, `options`, `trace` and websocket routes are read, and routes are compared per method. tests/test_route_gate_against_fastapi.py compares the verdict with the real router. |
+| 40-U5 | P2 | sql_where_mixed_and_or misses AND and OR mixed inside a parenthesis group | RESOLVED in d3320a7. Every bracketed group of a WHERE is judged on its own level; a subquery in a group starts a level of its own, so its WHERE is not mixed into the outer one. Agrees with sqlglot on 396 generated statements. |
+| 40-U6 | P2 | required_call_kwargs accepts a keyword that is set to None, so `connect(dsn, timeout=None)` passes | RESOLVED in eb01d6c. The two asyncpg rows carry `"none_is_missing": True`; other rules keep accepting `None`, which can be a valid value. |
+| 40-U7 | P3 | workflow_installs_pinned: a git-install line is unpinned by scheme, and `git+ssh://` passes | RESOLVED in 461c5a3. The schemes are listed (https, http, ssh, git), and the message cuts the reference off the URL, not at the first `@`. `git+file://` stays alone. |
+| 40-U8 | P3 | workflow_installs_pinned: the `# unpinned-ok:` text inside a run string silences the line | RESOLVED in b88fbc5. The marker is read from the text behind the first unquoted `#`, in a YAML line and in a `run: /` block. |
+| 40-U9 | P3 | global_write_via_reexport_alias misses a tuple-unpacking write to the alias | RESOLVED in 95ecc3c. Tuple, list and starred targets are flattened. |
+| 40-U10 | P3 | deprecated_docstring_without_warn accepts a warning that runs on one path only | RESOLVED in 760f7c6. A `warnings.warn` in a nested function counts only when a part that runs names that function. A conditional warning stays accepted, as documented. |
+| 40-U11 | P3 | thread_lifecycle does not see a threading.Thread subclass or threading.Timer | RESOLVED in ac5cf2c. `threading.Timer` and the classes of the module that derive from `Thread` are judged; a subclass that sets `daemon` itself is accepted. |
+| 40-U12 | P2 | hardcoded_seed_in_library misses a function that overwrites its own seed parameter with an int literal | RESOLVED in f994a3d. Only an unconditional assignment in the function's own top-level body counts; `if random_state is None: random_state = 42` stays accepted. |
+| 40-U13 | P3 | console_unicode does not read a keyword message argument | RESOLVED in bbc8ec2. `msg=` of a logger method, `message=` of `click.echo` and an unpacked list are read. |
+| 40-U14 | P3 | salted_hash_seed misses an aliased seed callee and a hash value that reaches the seed through a local name | RESOLVED in bbc8ec2. The callee is resolved through its import, and one local name that is assigned once is followed. |
+| 40-U15 | P3 | unread_declared_field does not see a dataclass decorator imported under an alias | RESOLVED in bbc8ec2. The decorator is resolved through its import; the name test stays as a fallback for a re-exported `dataclass`. |
+| 40-U16 | P3 | missing_network_timeout does not see `socket.create_connection` without a timeout | RESOLVED in 69e39ed. 14 callables of the standard library are covered, `socket.create_connection` among them. A timeout given by position and `socket.setdefaulttimeout` are accepted. Compared with the real signatures in the test. |
+| 40-U17 | P3 | predictable_tmp_path misses gettempdir imported under an alias | RESOLVED in 53079ae. `gettempdir` and `mktemp` are known under every import name, `tempfile.tempdir` too. |
+| 40-U18 | P3 | possibly_unbound_local does not report a `for`/`while` binding or an `except ... as e` name read after the construct | REFUTED. Loop bindings are left out on purpose, and an `except ... as e` name is unbound on every path after the construct. Nothing changed. |
+| 40-U19 | P2 | append_only_log_shrink passes silently on a shallow clone, which is the default checkout in CI | RESOLVED in 0be7b25. A shallow clone is an error that names `fetch-depth: 0`. |
+| 40-U20 | P3 | append_only_log_shrink: a `paths` pattern that matches no file passes silently | RESOLVED in 0be7b25. A configured path that no commit ever touched is an error. |
+| 40-U21 | P3 | unpruned_tree_walk reports a non-recursive `repo_root.glob("*.toml")` and a narrow `repo_root.glob("src/**/*.py")` (false positives) | RESOLVED in 699d01d. A glob is judged by where it can reach: `*.toml` and `src/**/*.py` are left alone. |
+| 40-U22 | P3 | unpruned_tree_walk reports a walk that correctly prunes the whole `.claude` directory | RESOLVED in 699d01d. Pruning `.claude` as a whole counts as pruning the worktrees in it. |
+| 40-U23 | P3 | unpruned_tree_walk does not recognise a repository root documented in numpy style | RESOLVED in 699d01d. The parameter section of a numpy-style docstring is read. |
+| 40-U24 | P2 | thread_lifecycle reports threads that are joined, when they are appended to a list or assigned with an annotation | RESOLVED in ac5cf2c. Threads kept in a list or a dict and joined in a loop, and threads assigned with an annotation, are accepted. |
+| 40-U25 | P2 | workflow_installs_pinned reports a clone that is pinned with a quoted variable or with a checkout option | RESOLVED in 461c5a3. The command is split as the shell does it, so quotes, a checkout option and a pin held in a variable are understood. `$(command)` is no pin. |
+| 40-U26 | P3 | required_call_kwargs: the preset's reason for asyncpg.connect is false, the bare call has a 60 s default timeout | RESOLVED in eb01d6c. The reason of the preset names the 60 s default for connecting and what it does not cover. |
+| 40-U27 | P3 | global_write_via_reexport_alias ignores an alias imported inside a function | RESOLVED in 95ecc3c. Imports inside functions are read, each for its own function. |
+| 40-U28 | P3 | route_literal_after_catchall does not treat a typed converter such as {s:str} as a parameter | RESOLVED in 8fa7770. `{name:str}` is a parameter; a `:path` route stays outside the comparison in both directions, as documented. |
+| 40-U29 | P3 | route_literal_after_catchall pairs routes of two different local routers with the same variable name | RESOLVED in 8fa7770. A router is known by the scope that binds it, not by its name. |
+| 40-U30 | P3 | salted_hash_seed misses the keyword random_seed | RESOLVED in bbc8ec2. `random_seed=` is one of the seed keywords. |
+| 40-U31 | P3 | predictable_tmp_path misses a percent-formatted path | RESOLVED in 53079ae. A path built with `%` is read. |
+| 40-U32 | P3 | workflow_installs_pinned misses `git -c <opt> clone` | RESOLVED in 461c5a3. Options between `git` and `clone` are skipped with their values. |
+| 41-U1 | P2 | pandas_frame_copy_default flags a DataFrame built from freshly generated data, not from shared data | RESOLVED in 618004b. Built differently from the proposal, as the skeptic advised: a new numpy array and `range()` stay reported, because `copy=False` saves their copy. Only frames whose copy saves nothing are exempt. The test asks pandas itself for 16 forms. |
+| 41-U2 | P3 | pandas_frame_copy_default exempts a comprehension but not a dict comprehension | RESOLVED in 618004b. A dict comprehension is exempt when its values are Python sequences, not in general. |
+| 41-U3 | P3 | pandas_frame_copy_default flags list-valued data, where copy= cannot share memory | RESOLVED in 618004b. A name that only ever holds Python lists, or dicts of them, is exempt. |
+| 41-U4 | P3 | A bare `# copy-ok:` with no reason suppresses the finding | RESOLVED in b88fbc5. A bare `# copy-ok:` no longer accepts anything; the same holds for every gate. |
+| 41-U5 | P3 | pandas_frame_copy_default exempts list(...)/sorted(...) at top level but not as a dict value | RESOLVED in 618004b. `list(...)` and `sorted(...)` as a dict value are Python sequences too. |
+| 41-U6 | P3 | Report 41 wrongly calls the pyutilz salted_hash_seed finding a false positive | RESOLVED. The claim is corrected here: the pyutilz finding (`tests/test_similarity.py:747`) is useful. `hash(None)` depends on the address at which `None` is loaded, so the seed differs between processes; `salted_hash_seed` is right to report it. |
+| 42-U1 | P2 | A file the corpus cannot stat or list is dropped silently, in walk mode and in git mode | RESOLVED in 23b19f5. Both listings raise CorpusError and name the directory. Left out are directories that are excluded, that git ignores, and that are gone by now. Red tests: tests/test_core_corpus_unreadable.py. |
+| 42-U2 | P3 | A `.py` file with NUL bytes or UTF-16 encoding is silently skipped by the text readers | RESOLVED in 6c99e92. `read_text_corpus` reports a `.py` with NUL bytes or in UTF-16; other callers of the reader are unchanged. |
+| 42-U3 | P3 | The repo-symbol memo is trusted without validation: a planted name is accepted, a non-text name crashes | RESOLVED in 15a5a6c. The types are checked where an entry is used, not over the whole store, so a damaged entry costs one parse. |
+| 42-U4 | P3 | `source._TEXT_TREES` has no budget and is not counted in the parse-cache cost | RESOLVED in e232d8c. Trees of a text are counted in the budget and dropped with the others. |
+| 42-U5 | P3 | An invalid `PY_CI_SHARED_PARSE_CACHE_MB` silently means no memory limit | RESOLVED in e232d8c. The default budget stays, with one warning. Since "Environment switches and numbers" every variable of the package does the same. |
+| 42-U6 | P3 | `findings_ratchet` and `_core.Baseline.enforce` accept a blank note; the findings_ratchet docstring says it refuses it | RESOLVED in 7ce9aa4. Only `findings_ratchet` changed. A list and `{key: count}` hold no notes and stay valid. |
+| 42-U7 | P3 | `findings_ratchet` ignores counts: a second identical violation passes for free | REFUTED. `findings_ratchet` compares sets by design, and a test pins it. Nothing changed. |
+| 42-U8 | P3 | `shared_helpers.is_test_path` and `_text_ratchet.is_test_path` disagree on the same paths | RESOLVED in 75aa7c2. One definition in `_core.shared_helpers`; there were seven, not two. |
+| 42-U9 | P3 | The "every per-file scanner" equality test covers 5 of 66 scanners | RESOLVED in 15a5a6c. The docstring says what the test compares; "code_audit: the scanners judge" then added a sample for every sliced scanner. |
+| 42-U10 | P2 | The code-audit scan cache key has no Python version: a result from 3.14 is replayed on 3.11 as clean | RESOLVED in fbdc4cd. The interpreter is part of the key, in both directions. |
+| 42-U11 | P2 | The gate cache does not key the git index: a PASS survives `git add` of a secret-shaped file | RESOLVED in ab03f96. Built wider than the proposal: what a gate reads from git is recorded while it runs, so the index, HEAD, refs and tags count for the gates that read them, and only for those. |
+| 42-U12 | P3 | `gate_cache.forget_tree_digests` is never called: a gate that rewrites the tree leaves later gates keying the pre-rewrite tree | RESOLVED in ab03f96. `forget_tree_digests` is called after a gate that rewrote a file of the tree, not after every gate, so one process still walks the tree once. |
+| 42-U13 | P3 | A hand-edited code-audit cache entry is served as the result, with no integrity check | REFUTED. Whoever can edit the user's own cache file can edit a checksum as well. Nothing changed. |
+| 42-U14 | P3 | `aliases.from_tree(scoped=True)`: a comprehension variable does not shadow an import | RESOLVED in 7067807. A comprehension is a scope of its own. |
+| 42-U15 | P3 | Two imports of one name in different branches: only the last one is known, the other target is invisible | RESOLVED in 7067807. `qualified_names` gives every target a name can have; `mapping` keeps its type for the modules that read it. |
+| 42-U16 | P2 | A shrink-only refresh of a _core baseline with no notes turns every surviving accepted entry into NEEDS-JUSTIFICATION, so pruning one fixed violation  | RESOLVED in 7ce9aa4. A refresh that only removes entries leaves the notes of the others as they are. |
+| 42-U17 | P3 | UTF-16 text files are treated as binary by read_text_corpus, so machine_specific_paths passes on a UTF-16 .ps1 that holds a user-home path | RESOLVED in 6c99e92. A file with a UTF-16 or UTF-32 byte-order mark is decoded and judged. |
+| 42-U18 | P2 | The gate cache does not key the date: a PASS of a gate that expires with time is replayed forever on an unchanged tree | RESOLVED in ab03f96. The day is part of the key for a gate that asked for the date; `_core.inputs.utc_now` is the only door to the clock (tests/test_clock_through_one_door.py). |
+| 42-U19 | P2 | The gate cache replays a PASS after commit history or refs change (not covered by the index fix proposed in 42-U11) | RESOLVED in ab03f96. Same record as 42-U11: a commit, an amended message, a moved or deleted tag changes the key. |
+| 42-U20 | P3 | Scoped ImportAliases: a match capture pattern does not shadow an import | RESOLVED in 7067807. A capture pattern of `match` shadows the import. |
+| 42-U21 | P3 | The code-audit scan cache stages every write of one digest under the same temp name, so parallel workers collide | RESOLVED in fbdc4cd. Each writer has a temporary name of its own. |
+| 43-U1 | P3 | README and CLAUDE.md still describe Python 3.14 as a preview leg and the local release matrix as 3.9 to 3.13 | RESOLVED in 7253dc9. Both documents name 3.9 to 3.15 and 3.14 as blocking; tests/test_python_classifiers_match_ci.py compares the README with the matrix. |
+| 43-U2 | P3 | two comments still say that GitHub Actions cannot run on this account | RESOLVED in 7253dc9. All four places are reworded: Actions does run, `release_local.py` is the path for the time when it does not. The entry in the CHANGELOG stays, it was true when written. |
+| 43-U3 | P3 | four user-facing tools are in no user-facing document | RESOLVED in f297fd8. The README has a section for `host_gate_lock`, `wrap_prepush_hooks` and `sync_and_push`; the last two are registered. tests/test_documented_surface.py fails for a command line that no document names. |
+| 43-U4 | P2 | The audited commit fails the repo's own blocking ruff check, so release v1.23.27 was tagged but never published, while the README install line and the | RESOLVED in 7f62754. The errors are gone, and the version text says which release is the newest published one. The dead tag stays, so the fix ships as 1.23.28. |
+| 43-U5 | P3 | CHANGELOG 1.23.18 carries the same 'Heavy gates are sized and queued by live machine load' entry twice | OPEN. waits for the commit whose subject starts `Changelog: one entry for the queue` |
+| 44-U1 | P3 | optional_dep_test_import: the `# audit-exempt` suppression path is untested | RESOLVED in e7011d2. The scanner has a sample with the marker, and the test fails when the exemption is taken out. |
+| 44-U2 | P3 | thread_lifecycle: the context-manager owner rule is not tested on its own | RESOLVED in fb6f17f. The test uses a class whose `__exit__` joins the thread, not one that leaks it. The rule itself became stricter: `__exit__` alone is no proof. |
+| 44-U3 | P3 | thread_lifecycle: the min_files floor has no test that it raises | OPEN. waits for the commit whose subject starts `Tests: the file floor` |
+| 44-U4 | P3 | route_literal_after_catchall: the same-router-object rule is untested | RESOLVED in 8fa7770. Pinned by a test of its own and by the comparison with the real router. |
+| 44-U5 | P3 | route_literal_after_catchall: a `{name:str}` parameter is not treated as a catch-all | RESOLVED in 8fa7770. `{name:str}` counts as a parameter, and a `:path` route after it is no finding, which the change of `_PARAM` alone would have made one. |
+| 44-U6 | P3 | route_literal_after_catchall: the min_files floor is untested | OPEN. waits for the commit whose subject starts `Tests: the file floor` |
+| 44-U7 | P3 | sql_where_mixed_and_or: the BETWEEN-AND and CASE exclusions are untested where they matter | RESOLVED in d3320a7. Both directions are pinned: no finding inside BETWEEN and CASE, a finding behind them. |
+| 44-U8 | P3 | sql_where_mixed_and_or: a line comment after the WHERE is not tested | RESOLVED in d3320a7. Comments, literals and quoted names are read in one pass, with a test for a `--` in each of them. |
+| 44-U9 | P3 | sql_where_mixed_and_or: quoted literals are not tested to be blanked | RESOLVED in d3320a7. Quoted literals and double-quoted names have a test each. |
+| 44-U10 | P3 | sql_where_mixed_and_or: the min_files floor and use_git are untested | OPEN. waits for the commit whose subject starts `Tests: the file floor` |
+| 44-U11 | P3 | cuda_grid_caps: an SM count read by a string key is not recognised as device-derived | RESOLVED in b768515. It was a missing test, not a gap: an SM count read by a string key is known, and that is pinned now. |
+| 44-U12 | P3 | cuda_grid_caps: the 512 ceiling for module constants is untested | RESOLVED in b768515. The ceiling is tested with constants on both sides of it, each used as the number of blocks of a launch. |
+| 44-U13 | P3 | cuda_grid_caps: min_files floor and use_git are untested | OPEN. waits for the commit whose subject starts `Tests: the file floor` |
+| 44-U14 | P3 | bump_pin: requirements*.txt discovery is not covered through `main` | RESOLVED in a38e37f. `main` runs over a requirements file in a test; the rewrite of the tool had covered every other form. |
+| 44-U15 | P3 | bump_pin: the non-UTF-8 skip is untested | RESOLVED in a38e37f. A file that is not UTF-8 stays as it is, byte for byte, and a test says so. |
+| 44-U16 | P3 | bump_pin: the usage-error return is untested | RESOLVED in a38e37f. The command line is read by argparse since "bump_pin: move every pin"; a missing argument exits 2, which a test pins. |
+| 44-U17 | P3 | bump_pin: the REF check accepts a trailing newline | RESOLVED in a38e37f. `fullmatch` came with "bump_pin: move every pin"; a ref that begins with `-` is refused as well, as git does. |
+| 44-U18 | P3 | The gate-level audit-exempt filter (`_exempt_by_marker`) has no test in the gate's own test files | RESOLVED in e356296. The filter of the gate has its own test in tests/test_code_audit_meta.py. |
+| 44-U19 | P3 | The same untested scanner-level exemption exists in machine_dependent_test (wall_clock_assertion) and nondiscriminating_test | RESOLVED in e7011d2. Same test as 44-U1, for both scanners. |
+| 44-U20 | P3 | The audit-exempt minimum reason length is off by one: 19 characters are accepted while the documented contract is 20 | RESOLVED in 515b963. 20 characters, as documented. Consumers: the shortest reason in pyutilz has 35, in autopsia 23, in mlframe 21. |
+| 44-U21 | P3 | The report's skip inventory leaves the Postgres CI status open although the workflow answers it, and its counts do not reproduce | RESOLVED. Correction to the report: the Postgres tests run in CI, the step "Point PG_BIN at the runner's Postgres" of self-ci.yml puts the server on the path, and the skip counts of the report belong to a machine without it. |
+| 44-U22 | P2 | route_literal_after_catchall reports a live catch-all: `/files/{name}` followed by `/files/{path:path}` | RESOLVED in 8fa7770. A `:path` route behind `/files/{name}` is alive and no longer reported; 553 pairs agree with the real router. |
+| 44-U23 | P3 | Removing the `has_path_converter` guard is not equivalent, as the report claims, and no test pins it | RESOLVED in 8fa7770. Pinned by the comparison with the router, which fails without the guard. |
+| 44-U24 | P3 | sql_where_mixed_and_or misses a real AND/OR mix when a string literal holds a comment marker | RESOLVED in d3320a7. A comment marker inside a literal no longer hides the rest of the clause. |
+| 44-U25 | P3 | sql_where_mixed_and_or: no test reports a mix that follows CASE ... END or BETWEEN ... AND | RESOLVED in d3320a7. See 44-U7. |
+| 44-U26 | P3 | thread_lifecycle: no test reports a thread started in an ordinary class, the incident the gate was built for | RESOLVED in fb6f17f. The incident itself, a thread started in `__init__` of an ordinary class, is a test. |
+| 44-U27 | P3 | cuda_grid_caps: the 16 to 512 window, the two hops and the marker lines are not pinned | RESOLVED in b768515. The window, the two hops and the lines on which `# grid-ok:` counts are pinned. |
+| 44-U28 | P3 | bump_pin says that no pin differs after it skipped an unreadable file that holds an old pin | RESOLVED in a38e37f. A file that cannot be read and names py-ci-shared is a pin left behind: it is named and the exit code is 1. |
+| 44-U29 | P3 | bump_pin leaves pins that the pin checker reads: requirements*.in, *requirements.txt, constraints*.txt and [tool.uv.sources] | RESOLVED in 7c3f611. The file patterns are shared with the pin reader, and after the rewrite that reader looks at the result. |
+| 45-U1 | P2 | Contended cache lock logs a "substituted a fallback" warning on every 50 ms retry | RESOLVED in 2372cda. DEBUG for each attempt, one line for each wait. `HARNESS_VERSION` moved, because the file belongs to its content set: every cached verdict is computed once more. |
+| 45-U2 | P2 | Liveness probe reports an exited process as alive on Windows when psutil is absent | RESOLVED in 649e9d9. Windows is asked with `OpenProcess`, never with `os.kill`. |
+| 45-U3 | P1 | Without psutil on Windows, the liveness probe os.kill(pid, 0) kills a live lock holder of another session (reproduced on Python 3.9, 3.10, 3.11), or d | RESOLVED in 649e9d9. The defect was real on 3.9 to 3.11 (the holder ended) and from 3.12 on (the lock was taken from it). The new gate `signal_zero_probe` finds the call in other repositories. |
+| 46-U1 | P1 | Release 1.23.27 is red: one ruff UP035 in `cuda_hw_tuned_literals.py` fails self-ci on the prepared commit, so v1.23.27 was never published and `v1` s | RESOLVED in 7f62754. The import comes from `collections.abc`. v1.23.27 stays a dead tag, the next release is 1.23.28. |
+| 46-U2 | P2 | The tag was pushed 4 seconds after the prepared commit, before its CI verdict existed; CLAUDE.md's order was not followed | RESOLVED in 1697196. `release_guard.py tag X.Y.Z` waits for self-ci of the prepared commit and only then makes the tag; `prepare` refuses a tree that ruff rejects. |
+| 46-U3 | P2 | Corpus drift has been red since 2026-12-20 on a BLIND verdict that is a false positive: pyutilz's pin count fell to zero because pyutilz now pins the  | RESOLVED in 90fa4ea. Built differently: a finder whose number is no property of the repository is not counted at all (`NO_SIGNAL`), because a scanned count beside it would only move the false alarm. |
+| 46-U4 | P2 | Dependabot PR #8 cannot pass: the pip channel bumps `dev.txt` but ruff is pinned in two more places, so the install fails | RESOLVED in 7253dc9. Dependabot no longer proposes black, mypy and ruff, which are pinned in several files. PR #8 itself is for the owner to close; the versions move by hand in one commit. |
+| 46-U5 | P3 | Dependabot PR #7 (setup-uv 10.3.3 → 10.4.2 in 9 workflow files) is 30 files behind master and fails a release-version test on its stale base | OWNER. PR #7 needs master to move past the tagged commit first: the version bump of 1.23.28 does that, then `@dependabot rebase`. Waiting for the owner's push. |
+| 46-U6 | P3 | Consumer pins are red since 12-12 partly because a lag count includes the unpublished tag v1.23.27 | RESOLVED in c357b67. Only published releases count, from `--published FILE`, which `release_guard.py published` writes. Without it, a release tag counts when a major tag contains it. |
+| 46-U7 | P3 | `release_local.py` says it runs every pre-commit hook over all files, but `pre-commit run --all-files` runs only the `pre-commit`-stage hooks | RESOLVED in 7253dc9. Label, docstring and CLAUDE.md say that the commit-stage hooks run. |
+| 46-U8 | P3 | The three places that install for the release gate use three different constraint sets | RESOLVED in 7253dc9. `release_local.py` passes the two constraint files that self-ci and the release workflow pass. |
+| 46-U9 | P3 | Hook `files:` filters miss the files that pin the ruff version | RESOLVED in 7253dc9. `tool_versions.py` starts the hook that compares it. The filter of the published hooks is unchanged, consumers have no such file. |
+| 46-U10 | P2 | The clone that made the 1.23.27 commits has no git hooks installed, so the blocking ruff hook never ran; the pre-push hooks would not have caught it e | RESOLVED in 06bfe69. `run-all` outside CI and `prepare` say so when a clone has no hooks; a push now checks the whole tree with ruff. Installing the hooks in the main clone is left to the owner. |
+| 46-U11 | P3 | release_local.py runs an unpinned `uvx black` in its smoke step; the 46-R20 fix covered self-ci.yml only | RESOLVED in 7253dc9. The smoke step uses the pinned black. |
+| 46-U12 | P3 | CLAUDE.md says release_local.py runs the suite on Python 3.9 to 3.13, but the script runs 3.9 to 3.15 | RESOLVED in 7253dc9. CLAUDE.md names 3.9 to 3.15, and a test compares it with the script. |
+| 47-U1 | P2 | Pins to the unpublished v1.23.27 read as current: adoption_matrix counts git tags, bump_pin accepts any tag name | RESOLVED in c357b67. See 46-U6. A pin on an unpublished tag is shown as `unpublished-pin` and never fails. `bump_pin` keeps accepting any ref: moving to a commit or to a branch is its purpose. |
+| 47-U2 | P3 | `adoption_matrix --repos-file configs/consumers.toml` fails with a message that contradicts the command | RESOLVED in c357b67. The example is called `repos.toml`, and an empty or foreign `--repos-file` has a message of its own. |
+| 47-U3 | P3 | `gates.yml` header says run-all runs only `enable`d gates; gate tables run too | RESOLVED in dee5c52. The head comment of `gates.yml` names the `enable` list and the gate tables. |
+| 47-U4 | P3 | `[tool.py_ci_shared] skip = "fail"` is enforced but not documented | RESOLVED in f297fd8. `skip` stands in "Configuring gates", and tests/test_documented_surface.py compares the section with the keys the configuration accepts. |
+| 47-U5 | P3 | adoption_matrix shows a zero-pin repo as green with an unexplained "?" lag | RESOLVED in c357b67. Both cells read `no pins`. |
+| 47-U6 | P3 | CONSUMER: llm_bench is listed in configs/consumers.toml as a corpus consumer but never adopted the package | REFUTED. llm_bench has adopted the package (8 pins on its main branch); the auditor read an old clone. The matrix now says how old each clone is. Nothing else changed. |
+| 47-U7 | P2 | bump_pin leaves the pre-commit `rev:` and the `actions/checkout` `ref:` of py-ci-shared behind, so its own --write produces `pins-disagree` (pre-commi | RESOLVED in 7c3f611. `rev:` of the pre-commit repository and `ref:` of a checkout step are moved, and no other `rev:` or `ref:`. |
+| 47-U8 | P3 | bump_pin to a SHA writes the SHA as the trailing comment, and the next bump never updates it, so the comment goes stale | RESOLVED in 7c3f611. `--release` names the release in the comment, and a commit as a comment is replaced by the next bump. |
+| 47-U9 | P3 | The report's method scanned consumer sibling clones without checking that they are current | RESOLVED in c357b67. The matrix and `consumer_import_census` print commit, date and distance to the upstream for each clone. |
+| 48-U1 | P3 | `_read_src_lines` stats the file on every call: 26,167 `os.stat` calls per run | WON'T FIX. `_read_src_lines` makes 10,315 of the 26,200 calls, at most 3 percent of a cold run, and no full run shows the gain. The other share is the staleness check of `parse_source`, which every caller needs. |
+| 48-U2 | P3 | `scripts/profile_code_audit.py` measures a path that production does not run | RESOLVED in 8368e7c. The script runs what a default run plans, inside `pinned_files` and with the scan cache off, so the first pass is a cold one. |
+| 48-U3 | P3 | `secret_assertion_operands` prefilter misses a fullwidth identifier: a finding the old gate reports is silent | RESOLVED in 349250d. The prefilter reads the source as the parser does: NFKC names, escapes and joined literals. |
+| 48-U4 | P3 | `predictable_tmp_path` prefilter misses a `/tmp` literal spelled with a `\x` escape | RESOLVED in 53079ae. Same reader (`spelled_out`) for escapes and for literals that stand side by side. |
+| 48-U5 | P3 | `systemexit_in_library` prefilter misses an NFKC attribute name | RESOLVED in fb6f17f. Same reader for every prefilter of the gates. |
+| 48-U6 | P3 | `profile_code_audit.py` times 20 opt-in scanners that a default run never selects | RESOLVED in 8368e7c. `opt-in` marks a scanner that a default run leaves out, and the totals keep the two groups apart. |
+| 48-U7 | P3 | Harness docstring says the first scanner pays the parse of the whole tree, but the script parses every file before pass 1 | RESOLVED in 8368e7c. The docstring says who pays the parse. |
+| 48-U8 | P3 | Comment in `run_all_checked` cites a line number that now points at unrelated code | RESOLVED in 8368e7c. The comment names the condition, not a line. |
+| 48-U9 | P3 | predictable_tmp_path prefilter also loses a /tmp path built by implicit string concatenation, and an NFKC-spelled gettempdir | RESOLVED in 53079ae. See 48-U4. |
+| 48-U10 | P3 | profile_code_audit.py says pass 1 has cold caches and that the first scanner pays the parse, but the script parses every file before pass 1 | RESOLVED in 8368e7c. See 48-U7. |
+| 49-U1 | P3 | `run <name>` says "is not enabled" for a name that is not a registered gate at all | RESOLVED in dee5c52. A name that no gate has gets a message of its own, with the closest name when there is one. The exit code stays 2. |
+| 49-U2 | P3 | The FAIL text of `thread_lifecycle` and `unpruned_tree_walk` does not name the suppression marker that their docstrings document | RESOLVED in b88fbc5. Every gate with a marker names it in its FAIL text; tests/test_marker_contract.py asks all of them. |
+| 49-U3 | P3 | A bare `# device-ok:` marker is rejected without the reason hint that its sibling gates print | RESOLVED in b88fbc5. A bare marker gets the hint that it needs a reason, in every gate that has a marker. |
+| 49-U4 | P3 | `py-ci-shared run-all` with nothing enabled exits 2 with a message that does not say what to set | RESOLVED in dee5c52. The message names both ways to enable a gate. |
+| 49-U5 | P3 | The not-enabled message lists every enabled gate on one line with no count | REFUTED. The list is a documented decision (K-12) and has a test. Nothing changed. |
+| 49-U6 | P2 | A `# <marker>` with a reason on one statement also suppresses a finding on the next line | RESOLVED in b88fbc5. A marker behind code belongs to that statement; only a comment line of its own reaches the next one. |
+| 49-U7 | P3 | The marker is matched as a bare substring, so a comment that denies it still suppresses the finding | RESOLVED in b88fbc5. The marker must open the comment, so a comment that speaks about it is no opt-out. |
+| 49-U8 | P3 | cuda_device_idioms misses a literal device id passed by keyword | RESOLVED in 8b43614. The device is read by keyword and through a name as well. |
+| 50-U1 | P3 | Python-syntax newer than requires-python inside test fixture strings (no gate) | RESOLVED in 25122df. Every sample in the tests is parsed with the grammar of the floor; a sample in newer syntax needs a `skipif`. |
+| 50-U2 | P2 | The mining skipped mlframe's fix commits: the report says there are none in the window, but there are hundreds | RESOLVED. The mining over mlframe's `origin/master` was done in the second wave: 954 fix commits, report 50b_new_gate_mining_mlframe.md. |
+| 50-U3 | P3 | api_floor misses Path.write_text(newline=) when the path is held in a variable, though its docstring names that API as a motivating break | RESOLVED in a747b47. Methods on a variable whose class is known are found. |
+| 50-U4 | P3 | api_floor does not accept an early-exit version guard (`if not hasattr(...): pytest.skip(...)`), so a correctly guarded test is reported | RESOLVED in a747b47. A guard that leaves the function early is a guard. |
+| 50-U5 | P2 | `cuda_fallback_logged` passes a device fallback that only a DEBUG or INFO line tells about | OPEN. |
+| 50-U6 | P2 | `oof_buffer_zero_init` sees only a buffer whose name says oof or holdout; 88 repaired buffers of mlframe had other names | OPEN. |
+| 50-U7 | P3 | `hash_fed_by_array_copy` accepts the rewrite that its own docstring calls broken (`.data` without the `uint8` view) | OPEN. |
+| 50-U8 | P2 | `njit_fastmath_nan` and `njit_unsupported_calls` judge no kernel of a module that imports a numba fallback | OPEN. |
+| 50-U9 | P3 | `init-rewrites-param` of `ml_api_contracts` misses a parameter that is rebound before it is stored | OPEN. |
+| 50-U10 | P2 | New gate: the same call again with fewer arguments after `except TypeError` | OPEN. |
+| 50-U11 | P2 | `ca.unread_declared_field` gives up on the whole tree at the first `asdict`, `vars` or `__dict__`: it can report nothing in any of the six consumers | OPEN. |
+| 50-U12 | P2 | `import_time_global_side_effects(imported_by=...)` checks almost nothing when the root is a subpackage; mlframe calls it that way | OPEN. |
+| 50-U13 | P2 | A module that hides the GPU on import and is imported by a test falls between two gates; mlframe runs both and lost 80 GPU tests | OPEN. |
+| 50-U14 | P3 | `import_side_effects` reports a write inside `if __name__ == "__main__":` as a write on import | OPEN. |
+| 50-U15 | P2 | A patch of a name that the module does not have, with the error switched off (`raising=False`, `create=True`), is seen by neither patch gate | OPEN. |
+| 50-U16 | P1 | `stub_signature_parity` judges almost no stub when its root is the tests folder, and all six places that wire it, this package included, give it the t | OPEN. |
+| 50-U17 | P3 | New gate: a test that searches a folder for offenders passes, or skips itself, when the folder is gone | OPEN. |
+| 51-U1 | P2 | Required-literal prefilter misses regex hex and unicode escapes, so the secret gate reports a committed match as clean | RESOLVED in e89416e. An escape with a number behind it gives no required literal, so such a shape is matched against every file. |
+| 51-U2 | P3 | The operand gate prints the literal credential from the test source | RESOLVED in 349250d. Literal text is printed as `<N characters>`; the name of a variable stays readable. The keys of the allowlist do not move. |
+| 51-U3 | P3 | The pre-commit route of tracked_secret_shapes follows a symlink and reads the file it points to | RESOLVED in e89416e. A link is counted as skipped in both routes. |
+| 51-U4 | P3 | `_published_release` falls back to local tags although its docstring forbids it | RESOLVED in 1697196. No listed release but existing tags gives "unknown", with a message, and never a local tag. |
+| 51-U5 | P3 | bump_pin accepts a ref with a trailing newline and writes it into the pin line | RESOLVED in 7c3f611. `fullmatch`, with the refusal in the test. |
+| 51-U6 | P3 | release_guard counts a DRAFT GitHub release as published, so rollback and prepare can accept a tag that was never published | RESOLVED in 1697196. Drafts and pre-releases are not published releases. |
+| 52-U1 | P2 | Eight cuda gates import private helpers from sibling gates, so a gate's internals are an API for the others | OPEN. waits for the commit whose subject starts `The CUDA gates share their readers through modules of their own` |
+| 52-U2 | P3 | `_marked` is copied verbatim into four cuda gates and near-copied into three more | RESOLVED in b88fbc5. All copies are gone, `_core/markers.py` holds the rule. |
+| 52-U3 | P3 | The `find_cuda_*` scan-and-collect body is repeated in four gates | WON'T FIX. The error contract stands once, in `ScanResult.assert_ok`. A helper would save four lines for each gate and would hide the scan from `gate_contract.scans_a_corpus`, which looks for the names of the scan functions. |
+| 52-U4 | P3 | `_core` imports the top-level package lazily, which inverts the layering | RESOLVED in ab03f96. The lazy imports stay; the comment that gave a wrong reason for one of them is corrected. |
+| 52-U5 | P3 | Two public `_core` helpers have no caller anywhere in the repo | RESOLVED in 5c29159. Both are deleted, the write of the context variable that `gate_cache` needs stays. |
+| 52-U6 | P3 | Eight module-level constants are defined and never used | RESOLVED in 5c29159. Deleted, and `constants = true` keeps new ones out. |
+| 52-U7 | P3 | Stale and broken comments in `arb_checks.py` | RESOLVED in 5c29159. The constant and its comment are deleted; the other comment is right. |
+| 52-U8 | P3 | `find_*` names in the cuda family do not all return findings | RESOLVED in 90fa4ea. The names stay, they are public. The drift check no longer counts what they return. |
+| 52-U9 | P3 | Tracker has no row for two findings that are in the audit reports | OPEN. waits for the commit whose subject starts `Audit trail:` |
+| 52-U10 | P3 | Four fully-tracked rounds were not moved to `implemented/`, as the README requires | OPEN. waits for the commit whose subject starts `Audit trail:` |
+| 52-U11 | P3 | Two round reports sit loose in `audits/` outside a round folder | OPEN. waits for the commit whose subject starts `Audit trail:` |
+| 52-U12 | P3 | Stale linked worktrees and fully merged branches are still registered | OWNER. Other sessions may use these worktrees, so removing them is left to the owner: first `D:/Temp/pcs_work`, then the branch `migrate-shared-traversal`. |
+| 52-U13 | P3 | TRACKER cites branch names that no longer exist | OPEN. waits for the commit whose subject starts `Audit trail:` |
+| 52-U14 | P2 | tracker_summary_parity does not see a 'Disposition:' that is not at the start of its line, so the repo's own state-parity test passes over contradicti | OPEN. waits for the commit whose subject starts `tracker_summary_parity:` |
+| 52-U15 | P3 | Round files of 2026-11-10 and 2026-11-11 were never updated with their dispositions | OPEN. waits for the commit whose subject starts `Audit trail:` |
+| 52-U16 | P3 | corpus_drift counts the length of the ptxas path as a finding count | RESOLVED in 90fa4ea. `find_ptxas` is listed as a finder that finds no findings. |
+| 52-U17 | P3 | More dead module-level names than 52-U6 lists, one of them public with a wrong comment | RESOLVED in 5c29159. 33 names are deleted, and the gate judges a name by the module that defines it, which had hidden them. |
+| 52-U18 | P3 | Stale comment gives a false reason for a lazy import | RESOLVED in ab03f96. The comment is gone. |
+| 53-U1 | - | re-observed (no new finding) | RESOLVED in d3e9827. A guard counts when it lets one thread through; a bounds check does not. Read on mlframe: no finding before, none after. |
+| 53-U1 | P2 | numba-cuda-unsynchronised-rmw is silenced by any thread-dependent `if`, including a bounds guard | RESOLVED in d3e9827. A guard counts when it lets one thread through; a bounds check does not. Read on mlframe: no finding before, none after. |
+| 53-U2 | P3 | cuda_grid_caps misses a `min()` cap taken from a local name bound to a literal | RESOLVED in b768515. The local name is followed to its number. |
+| 53-U3 | P3 | cuda_warp_intrinsics reports a full mask under a warp-uniform test written as `tid >> 5` | RESOLVED in fdaa2b2. The warp index is known as `>> 5`, `/ 32` and through a copy of the thread index. The five false reports of mlframe are gone. |
+| 53-U4 | P3 | cuda_kernel_sources keys a `.replace` or `.format` template by its raw placeholders and never sees the substituted text | REFUTED. Leaving out templates that are not followed would remove 325 of 400 keys of mlframe. Nothing changed. |
+| 53-U5 | P3 | cuda_kernel_sources drops kernels it cannot resolve without a count or a report | RESOLVED in c90e8dc. A kernel text that a function returns gets a key. No list of what cannot be resolved: 322 of 359 entries would be noise. |
+| 53-U6 | P3 | numba-cuda-unguarded-grid-index misses a global index written directly in the subscript | RESOLVED in d3e9827. The index is read in the subscript as well. |
+| 53-U7 | P2 | cuda_grid_caps reports a per-SM constant although the grid multiplies it by the SM count | RESOLVED in b768515. A number for one SM is no cap when the grid multiplies it by the number of SMs. |
+| 53-U8 | P3 | cuda_grid_caps looks up a name in the grid's min() in the module scope only, so names that are not caps are reported | RESOLVED in b768515. Names are looked up in the function first. |
+| 53-U9 | P3 | cuda_grid_caps misses a module constant that caps the grid behind a local name, and the docstring does not say so | RESOLVED in b768515. The constant is followed through the local name, and the docstring says how far. |
+| 53-U10 | P3 | cuda_kernel_sources drops a kernel text assigned to a subscript or a tuple target | RESOLVED in c90e8dc. Subscript and tuple targets are read. |
+| 53-U11 | P3 | cuda_clang_tidy compiles a truncated piece of an f-string kernel | RESOLVED in c90e8dc. The pieces of an f-string are one source, so no piece is compiled alone. |
+| 54-U1 | P3 | CUDA.md section 11 pending-module counts disagree with the contract JSON | OWNER. The text is mlframe's `CUDA.md:384`. Proposed there: delete the bullet, the pending list is empty. |
+| 54-U2 | P3 | `cuda-cupy-small-power` (hard) contradicts the integer-dtype exemption of CUDA.md 19.7 | RESOLVED in 8b43614. Docstring and message say that the dtype is not known statically and that `# power-ok: <reason>` is the way out for integers. |
+| 54-U3 | P3 | CUDA.md section 16 names a script that is not in the tree | OWNER. mlframe's `CUDA.md:475` names `stack_lines.py`, which is not in its tree. |
+| 54-U4 | P3 | `cuda_grid_caps.py` cites a CUDA.md subsection that does not exist | RESOLVED in b768515. The citation names the section that exists. |
+| 54-U5 | P3 | CUDA.md section 17 says "those three builtins" and names two | OWNER. mlframe's `CUDA.md:494`: the rule holds for each unsigned builtin. |
+| 54-U6 | P3 | cuda_clang_tidy drops a real 64-bit narrowing when the line also mentions a thread builtin | RESOLVED in ef04e71. Only the thread builtin itself is excused, not the line that reads it. |
+| 54-U7 | P3 | cuda-cupy-small-power misses the float spelling of the same exponent (cp.power(x, 2.0)) | RESOLVED in 8b43614. `2.0` and `3.0` are read like `2` and `3`. |
+| 54-U8 | P3 | cuda-direct-device-sort and cuda-literal-device-id miss the positional axis and the keyword device | RESOLVED in 8b43614. The positional axis and the keyword device are read. |
+| 54-U9 | P3 | cuda_clang_tidy falls back to the wrong CUDA toolkit because it sorts versions as text | RESOLVED in ef04e71. Versions are compared as numbers. |
+| 56-U1 | P1 | v1.23.27 was tagged with a module that fails the repo's own blocking ruff and mypy checks | RESOLVED in 7f62754. Fixed as described. The tag v1.23.27 was never published and stays where it is; the fix ships as 1.23.28. |
+| 56-U2 | P2 | nothing notices a clone in which the hooks were never installed, and this clone is one | RESOLVED in 06bfe69. `setup_env`, `prepare` and `run-all` outside CI say so. Installing them in the main clone is left to the owner. |
+| 56-U3 | P3 | the documented setup of a clone does not install the package that all six pre-push hooks start with | RESOLVED in 5d15a0d. The setup names both packages, and tests/test_hook_environment.py compares it with what the hooks start. |
+| 56-U4 | P1 | `python -m py_ci_shared.install_safe_hook --check` ignores the flag and patches the hook, then exits 0 (47-T4 and 52-R11 do not hold from the command  | RESOLVED in 06bfe69. `--check` only looks. An unknown option is an error. |
+| 56-U5 | P2 | `setup_env` has the same ignored-argument defect: a stray argument on the command line still changes the user's environment | RESOLVED in 06bfe69. Same for `setup_env`. |
+| 56-U6 | P3 | mypy is in no extra of pyproject.toml, so the three pre-push mypy hooks fail after the documented setup | RESOLVED in 5d15a0d. mypy is in `[dev]`, at the version that CI pins. |
+| 57-U1 | P2 | the host lock is released while the gate child is still running | OPEN. |
+| 57-U2 | P2 | a live holder that stops beating loses its ticket, and the lock is taken while it still runs | OPEN. |
+| 57-U3 | P2 | `wrap_prepush_hooks` silently ignores hooks whose `stages:` is a block list; the meta-test then passes | OPEN. |
+| 57-U4 | P2 | `bump_pin` does not move a pre-commit `rev:`, so the bump leaves the pins disagreeing | OPEN. |
+| 57-U5 | P2 | `new-gate` writes most of a gate and then fails, leaving a half-scaffolded gate | OPEN. |
+| 57-U6 | P3 | a failed pre-push hook whose output contains "rejected" is retried, not reported | OPEN. |
+| 57-U7 | P3 | `wrap_prepush_hooks --write` turns every CRLF line of the config into LF | OPEN. |
+| 57-U8 | P3 | without psutil, `_kill_tree` kills only the direct child (read, not run) | OPEN. |
+| 57-U9 | P3 | a ticket left half-written by a kill is never pruned (read, not run) | OPEN. |
+| 57-U10 | P1 | safe_precommit: another session's edits made during a hook are overwritten, and no banner says so | OPEN. |
+| 57-U11 | P2 | `_probe_os` on Windows may send Ctrl+C to a holder pid, and its liveness verdict for other-console and dead pids is unverified (read, not run) | OPEN. |
+| 57-U12 | P2 | wrap_prepush_hooks --write deletes the continuation lines of a multi-line plain entry, so the gate silently runs a smaller command | OPEN. |
+| 57-U13 | P3 | bump_pin also misses pins in requirements*.in and in [tool.uv.sources], which adoption_matrix reads as pins | OPEN. |
+| 57-U14 | P3 | A transient os.utime failure right after enqueue leaves an own orphan ticket, and the process waits 180 s behind itself | OPEN. |
+| 57-U15 | P3 | The lock wrapper cannot start a .cmd or .bat program on Windows, although 'pyright' is on the list of programs it wraps | OPEN. |
+| 57-U16 | P3 | sync_and_push --branch X pushes HEAD to X even when another branch is checked out | OPEN. |
+| 57-U17 | P3 | HostGateLock.held() keeps its ticket and its beating thread when the wait is interrupted | OPEN. |
+| 57-U18 | P3 | A bad AUTOPSIA_GATE_LOCK_WAIT_S value ends in a traceback and exit 1, not the documented usage error 2 | OPEN. |
+| 57-U19 | P2 | safe_precommit does not rescue the commit in its documented scenario, and the commit it does rescue contains a file no hook checked | OPEN. |
+| 57-U20 | P2 | install_safe_hook leaves the pre-push hook unpatched, although pre-commit stashes there too and that is the stage where the wrapper really helps | OPEN. |
+| 57-U21 | P2 | A stash or rollback checkout that fails skips the banner and the saved copy, and other files' unstaged edits vanish from the worktree | OPEN. |
+| 57-U22 | P2 | A hook run that is killed leaves every unstaged edit out of the worktree, and not even the next run reports it | OPEN. |
+| 57-U23 | P3 | The restore command printed by the banner stages everything it restores, so the next commit takes other sessions' unfinished edits | OPEN. |
+| 57-U24 | P3 | The stash round trip changes the line endings of dirty files when autocrlf is `input`, so the report's 'every worktree file identical' result holds on | OPEN. |
+| 58-U1 | P1 | New rule for `entry_points_resolvable`: a command that checks its `argv` parameter but is started without one | OPEN. |
+| 58-U2 | P1 | New gate `signal_zero_probe`: `os.kill(pid, 0)` used as a liveness test | OPEN. |
+| 58-U3 | P1 | `release_guard.py prepare` should refuse a tree that the repo's own fast hooks reject, and a clone without hooks | OPEN. |
+| 58-U4 | P2 | New test: a cached gate reads nothing that the cache key does not hold | OPEN. |
+| 58-U5 | P2 | New tests for `safe_precommit`: no line of the worktree disappears, and a real commit does what the tool says | OPEN. |
+| 58-U6 | P2 | Widen the canary harness: the same code in another everyday spelling gets the same verdict | OPEN. |
+| 58-U7 | P2 | New defect: eight gates do not see an assignment with a type annotation, and a ninth reports correct code because of it | OPEN. |
+| 58-U8 | P2 | New test over all gates with an opt-out marker: one grammar, tested once | OPEN. |
+| 58-U9 | P2 | Widen `tests/test_bump_pin.py`: every pin that the reader finds, the writer moves, and back again | OPEN. |
+| 58-U10 | P2 | Widen `tests/test_wrap_prepush_hooks.py`: the YAML parser is the oracle for the line editor | OPEN. |
+| 58-U11 | P2 | New test: every tool gives the same answer to "which releases are published?" | OPEN. |
+| 58-U12 | P2 | Widen `tracker_summary_parity` and `round_filing_problems`: the reports, the tracker and the folders tell one story | OPEN. |
+| 58-U13 | P2 | Widen the canary harness: a file that the gate cannot read never turns its violation into a pass | OPEN. |
+| 58-U14 | P2 | Widen the canary harness: the same shell command in another everyday spelling gets the same verdict | OPEN. |
+| 58-U15 | P2 | Widen `tests/test_route_literal_after_catchall.py`: the real FastAPI router is the oracle | OPEN. |
+| 58-U16 | P2 | Widen the canary harness: the same kernel in another everyday C spelling gets the same verdict | OPEN. |
+| 58-U17 | P2 | New defect: `cuda_coalesced_reads` does not see a row index that is built from a copy of `threadIdx.x` | OPEN. |
+| 58-U18 | P2 | New test: the ordinary life of a baseline ends green, and its readers agree | OPEN. |
+| 58-U19 | P2 | Widen `tests/test_tool_pin_docs.py`: a version that the update bot moves is written in one place, and a pinned tool never runs unpinned | OPEN. |
+| 58-U20 | P2 | New helper and test: a tool or an audit step that reads sibling clones says how old they are | OPEN. |
+| 58-U21 | P2 | New test for `host_gate_lock`: nothing that was started under the lock outlives it | OPEN. |
+| 58-U22 | P2 | Widen `tests/test_sync_and_push.py`: what a hook prints does not change what the tool does | OPEN. |
+| 58-U23 | P3 | New tests: where a gate describes another program, that program is the judge | OPEN. |
+| 58-U24 | P3 | New defect: `missing_network_timeout` says that a bare httpx call can hang forever, but httpx stops after 5 seconds | OPEN. |
+| 58-U25 | P3 | Widen the canary harness: text that Python reads as the same code gets the same verdict | OPEN. |
+| 58-U26 | P3 | The same-meaning test for the `code_audit` scanners, with their own tests as the samples | OPEN. |
+| 58-U27 | P3 | New defect: `code_audit` scanners miss a violation when the function was imported by name | OPEN. |
+| 58-U28 | P3 | Widen `test_audit_exempt_marker_scanners.py`: one contract for `# audit-exempt`, for every scanner | OPEN. |
+| 58-U29 | P3 | New defect: a busy retry loop cannot be exempted, because the marker turns it into another finding | OPEN. |
+| 58-U30 | P3 | New tests for `host_gate_lock`: one fault at every file operation, and every order of two gates | OPEN. |
+| 58-U31 | P3 | New defect: two gates can hold the host lock at the same time | OPEN. |
+| 58-U32 | P3 | New defect: `HostGateLock.release()` leaves its ticket in the queue when one `unlink` fails | OPEN. |
+| 58-U33 | P3 | New defect: a word in a comment silences `truncating_discretisation` | OPEN. |
+| 58-U34 | P3 | New defect: two gates report correct code when the guard has another import form | OPEN. |
+| 58-U35 | P3 | New defect: `raw_write_row_count` does not see a statement that is held in a name | OPEN. |
+| 58-U36 | P3 | New defect: two gates judge a method call only when its object is built in the same expression | OPEN. |
+| 58-U37 | P3 | New test: the documented setup installs what the hooks start | OPEN. |
+| 58-U38 | P3 | Enable `drifted_duplicate_functions` on this repo and test for equal bodies too: one question, one definition | OPEN. |
+| 58-U39 | P3 | Widen `env_flag_parsing` to numbers: a value that is no number gets an answer | OPEN. |
+| 58-U40 | P3 | New test: what a user can set or start is named in a README | OPEN. |
+| 58-U41 | P3 | New defect: a typo in `PY_CI_SHARED_MAX_SCANNED_BYTES` stops every pytest run, also where no gate is enabled | OPEN. |
+| 58-U42 | P3 | Widen `stale_source_citations`: no bare line number, and a cited section must exist | OPEN. |
+| 58-U43 | P3 | Widen `tests/test_python_classifiers_match_ci.py`: a version range in the prose names the blocking versions | OPEN. |
+| 58-U44 | P3 | Widen `uncalled_functions`: a module-level name that nothing reads | OPEN. |
+| 58-U45 | P3 | New defect: `uv_lock_parity` blames `uv.lock` for a syntax error in `pyproject.toml` | OPEN. |
+| 58-U46 | P3 | New defect: `ci_workflow_paths` does not check a script path in quotes | OPEN. |
+| R1-1 | P1 | five gates crash with `ReferenceError` as soon as the corpus does not fit the parse budget | RESOLVED in 9382075. Fixed; the commit says how. |
+| R1-2 | P2 | gates give a wrong verdict when the corpus does not fit the parse budget | RESOLVED in 9382075. Fixed; the commit says how. |
+| R1-3 | P2 | the gate cache replays PASSED after an edit in a tracked package named `venv` or `node_modules` | RESOLVED in dbad6fc. Fixed; the commit says how. |
+| R1-4 | P3 | the tree digest reads every file whole into memory | RESOLVED in dbad6fc. Fixed; the commit says how. |
+| R1-5 | P2 | `append_only_log_shrink` configured with a pattern in `pyproject.toml` misses a deleted log | RESOLVED in 7419482. Fixed; the commit says how. |
+| R1-6 | P2 | three gates crash on a folder argument set in `pyproject.toml` (`closed_audit_rounds`; two more in the addition below) | RESOLVED in 7419482. Fixed; the commit says how. |
+| R1-7 | P2 | a PASS reached on an edited file is remembered for the tree as it was at the start of the run | RESOLVED in dbad6fc. Fixed; the commit says how. |
+| R1-8 | P2 | one file that is nested too deeply takes `scan_python` and the whole code audit down, and nothing names the file | RESOLVED in 17de4c2. Fixed; the commit says how. |
+| R1-9 | P3 | scoped aliases do not follow `global torch; import torch` when the module says `torch = None` first | RESOLVED in 60607ab. Fixed; the commit says how. |
+| R1-10 | P3 | a remembered PASS drops the note that says what was not checked | RESOLVED in dbad6fc. Fixed; the commit says how. |
+| R1-11 | P3 | `leaves` does not know `pytest.fail`, `pytest.xfail`, `self.fail` and an `if/else` that leaves on both sides | RESOLVED in 18cdaf2. Fixed; the commit says how. |
+| R1-12 | P3 | gate_cache.py:129 `_GIT_QUERIES`: a remembered PASS of `commit_metadata` survives `git branch -u` | RESOLVED in dbad6fc. Fixed; the commit says how. |
+| R1-13 | P3 | baseline.py:358 against meta_test_utils.py:589: a refresh writes the blank notes that `findings_ratchet` now refuses | RESOLVED in 08062c0. Fixed; the commit says how. |
+| R1-14 | P3 | corpus.py `_git`: a mistyped `PY_CI_SHARED_GIT_TIMEOUT_S` puts ignored files into the corpus of every gate, without a word | RESOLVED in 4595ac4. Fixed; the commit says how. |
+| R1-15 | P3 | gate_cache.py `_stat_entries`: the digest of the gate cache walks through Windows junctions | RESOLVED in dbad6fc. Fixed; the commit says how. |
+| R1-16 | P2 | gate_cache.py `key_for`/`_SKIP_DIRS`: a gate that an argument points into a folder the digest skips replays PASSED after an edit there | RESOLVED in dbad6fc. Fixed; the commit says how. |
+| R2-1 | P2 | a commit by path goes through without the unstaged change that another run has out | RESOLVED in e2300f8. Fixed; the commit says how. |
+| R2-2 | P3 | `git commit -a` still loses a change when the other run ends before the hook's Python has started | RESOLVED in e2300f8. Fixed; the commit says how. |
+| R2-3 | P2 | a line that another session took out again comes back, without a warning and without a kept copy | RESOLVED in e2300f8. Fixed; the commit says how. |
+| R2-4 | P2 | `bump_pin --write` eats the character behind a ref: broken YAML, a broken shell line, exit 0 | RESOLVED in bf3763f. Fixed; the commit says how. |
+| R2-5 | P2 | `bump_pin` moves the tag of ANOTHER package | RESOLVED in bf3763f. Fixed; the commit says how. |
+| R2-6 | P2 | one read-only file ends `bump_pin --write` with a traceback after half of the files | RESOLVED in bf3763f. Fixed; the commit says how. |
+| R2-7 | P2 | `wrap_prepush_hooks --write` breaks a config with a hook in flow style | RESOLVED in c9996d8. Fixed; the commit says how. |
+| R2-8 | P2 | `safe-precommit --restore` writes a change twice into a file with repeated lines | RESOLVED in e2300f8. Fixed; the commit says how. |
+| R2-9 | P2 | `sync_and_push` cannot finish a merge that deletes a file, or a large one, once a hook has rewritten something | RESOLVED in 6e40ff2. Fixed; the commit says how. |
+| R2-10 | P3 | the line-ending retry of the push can never succeed | RESOLVED in 6e40ff2. Fixed; the commit says how. |
+| R2-11 | P3 | two `fetch()` at once: the second one deletes the binaries that the first has started | RESOLVED in e009227. Fixed; the commit says how. |
+| R2-12 | P3 | `stale_baseline_sweep --output` into a folder that is not there throws the whole sweep away | RESOLVED in c9996d8. Fixed; the commit says how. |
+| R2-13 | P3 | `install_safe_hook --check` fails for ever in a clone whose config uses `pre-push` only, and an odd config ends `run-all` | RESOLVED in c9996d8. Fixed; the commit says how. |
+| R2-14 | P3 | the command of the banner does not run in PowerShell when the path of Python has a space | RESOLVED in e2300f8. Fixed; the commit says how. |
+| R2-15 | P3 | a second `resolved_in_a_copy` in the same work folder fails when the repository holds a read-only file | RESOLVED in 354c3fb. Fixed; the commit says how. |
+| R2-16 | P3 | `black_filtered_apply --check` ends with a traceback when 200 paths do not fit into one command line | RESOLVED in dac571e. Fixed; the commit says how. |
+| R2-17 | P3 | `bump_pin`: a "frozen" comment stays old, and a pre-commit entry in flow style is not seen | RESOLVED in bf3763f. Fixed; the commit says how. |
+| R2-18 | P3 | `wrap_prepush_hooks` writes an id with a space without quotes | RESOLVED in c9996d8. Fixed; the commit says how. |
+| R2-19 | P2 | `black_filtered_apply` takes changes of the excluded classes when Black inserts a blank line nearby | RESOLVED in dac571e. Fixed; the commit says how. |
+| R2-20 | P3 | the test for a reused process number cannot fail | RESOLVED in 354c3fb. Fixed; the commit says how. |
+| R2-21 | P2 | two runs that go on beside each other can lose unstaged changes, without a message and without a copy | RESOLVED in e2300f8. Fixed; the commit says how. |
+| R3-1 | P1 | a fallback import of njit switches two numba gates off for the whole file | RESOLVED in b4f3f73. Fixed; the commit says how. |
+| R3-2 | P2 | cupy handed out by a project module is no longer device work | RESOLVED in 4e65ea7. Fixed; the commit says how. |
+| R3-3 | P2 | a Series behind a name is taken for Python lists, but pandas copies it | RESOLVED in 1883182. Fixed; the commit says how. |
+| R3-4 | P2 | a defaulted read is its own proof that the field is written | RESOLVED in 1b1af82. Fixed; the commit says how. |
+| R3-5 | P2 | a comparison of two dtypes is reported as a comparison of columns | RESOLVED in bcb6e22. Fixed; the commit says how. |
+| R3-6 | P2 | `== value` "is always null" although value is a parameter or a loop variable | RESOLVED in bcb6e22. Fixed; the commit says how. |
+| R3-7 | P2 | an unguarded global index is no longer found in five usual spellings | RESOLVED in d2307b7. Fixed; the commit says how. |
+| R3-8 | P2 | one thread per block is reported as an unsynchronised update | RESOLVED in d2307b7. Fixed; the commit says how. |
+| R3-9 | P2 | a kernel behind a known header constant gets a placeholder and is then not analysed | RESOLVED in 3219fe2. Fixed; the commit says how. |
+| R3-10 | P2 | the arm WITH numba ends in raise, and the untested fallback is forgiven | RESOLVED in b4f3f73. Fixed; the commit says how. |
+| R3-11 | P2 | `.get()` and `float()` wait for the device, but do not end the timed region | RESOLVED in 4e65ea7. Fixed; the commit says how. |
+| R3-12 | P2 | a chosen column, or a count, is taken for a mask of surviving rows | RESOLVED in 188932d. Fixed; the commit says how. |
+| R3-13 | P3 | a function known by its name is now known by the name its module gives it, and by that alone | RESOLVED in 326274b. Fixed; the commit says how. |
+| R3-14 | P3 | a message, a regular expression or the first line of a joined list is extracted as a kernel | RESOLVED in 3219fe2. Fixed; the commit says how. |
+| R3-15 | P3 | a text with many "select" and no "from" makes the record field scanner quadratic | RESOLVED in 1b1af82. Fixed; the commit says how. |
+| R3-16 | P3 | a marker in a later line of a C block comment is no longer read | RESOLVED in 5b246dd. Fixed; the commit says how. |
+| R3-17 | P3 | `__launch_bounds__(128u, 4u)` is reported, `(128, 4)` is portable | RESOLVED in 5b246dd. Fixed; the commit says how. |
+| R3-18 | P3 | the docstring of `cuda_device_idioms` denies what the gate does | RESOLVED in 4e65ea7. Fixed; the commit says how. |
+| R3-19 | P3 | bounds that are not `if` with `return` do not count in `numba_cuda_kernels` | RESOLVED in d2307b7. Fixed; the commit says how. |
+| R3-20 | P3 | `int tid; tid = threadIdx.x;` is not known as the thread index | RESOLVED in 5b246dd. Fixed; the commit says how. |
+| R3-21 | P3 | a kernel-local array counts as global memory | RESOLVED in 5b246dd. Fixed; the commit says how. |
+| R3-22 | P3 | a block size that changes is called a literal | RESOLVED in 5b246dd. Fixed; the commit says how. |
+| R3-23 | P3 | the marker of another statement covers a whole `async for` or `match` | RESOLVED in 5b246dd. Fixed; the commit says how. |
+| R3-24 | P3 | the pandas gate dies with RecursionError on a long sum | RESOLVED in 1883182. Fixed; the commit says how. |
+| R3-25 | P1 | an attribute of another package's object is called "never written" | RESOLVED in 1b1af82. Fixed; the commit says how. |
+| R4-1 | P2 | a foreign class with the last name of a class of the tree is taken for that class | RESOLVED in 914f157. Fixed; the commit says how. |
+| R4-2 | P2 | the column scanner cuts a statement from its column names wherever a comment or two top-level statements stand between them | RESOLVED in 914f157. Fixed; the commit says how. |
+| R4-3 | P2 | a python file in another encoding stops the column scanner | RESOLVED in 914f157. Fixed; the commit says how. |
+| R4-4 | P2 | SQL in a decorator is not read | RESOLVED in 914f157. Fixed; the commit says how. |
+| R4-5 | P3 | the write forms the column scanner promises and does not know | RESOLVED in 49138c6. Fixed; the commit says how. |
+| R4-6 | P2 | a dict of limiters, a conditional lock and a cached factory are called "private to every call" | RESOLVED in 737e29d. Fixed; the commit says how. |
+| R4-7 | P2 | the count-then-fetch rule takes one row, one branch or another database for the whole table | RESOLVED in 737e29d. Fixed; the commit says how. |
+| R4-8 | P2 | a class is taken for fully known although it gets attributes that the scanners do not read | RESOLVED in 737e29d. Fixed; the commit says how. |
+| R4-9 | P2 | output that is already UTF-8, or that never reaches a console, is reported as a crash on Windows | RESOLVED in 737e29d. Fixed; the commit says how. |
+| R4-10 | P2 | a parameter that is rebound keeps the class of its annotation, now for every optional parameter | RESOLVED in 914f157. Fixed; the commit says how. |
+| R4-11 | P3 | a logger that an import names `logger` is no logger | RESOLVED in 914f157. Fixed; the commit says how. |
+| R4-12 | P3 | "no test can reach" stands on a constant that a test patches | RESOLVED in 49138c6. Fixed; the commit says how. |
+| R4-13 | P3 | an import that is used is called dead | RESOLVED in 49138c6. Fixed; the commit says how. |
+| R4-14 | P3 | a comment that names a private callable held by an object or a parameter | RESOLVED in 49138c6. Fixed; the commit says how. |
+| R4-15 | P3 | one file with a very long expression ends the whole run | RESOLVED in 49138c6. Fixed; the commit says how. |
+| R4-16 | P3 | the command line says "No findings" when it read no file | RESOLVED in 49138c6. Fixed; the commit says how. |
+| R4-17 | P3 | a configuration object imported under the name `config`, `settings` or `cfg` is no configuration | RESOLVED in 914f157. Fixed; the commit says how. |
+| R4-18 | P3 | a comment or `FOR UPDATE` in one of the two statements hides a count that the fetch answers | RESOLVED in 914f157. Fixed; the commit says how. |
+| R4-19 | P2 | `object=globals()` is reported as a write that never arrives, and it does arrive | RESOLVED in 54e889b. Fixed; the commit says how. |
+| R4-20 | P2 | "the docstring names a caller that does not call" does not read "not", the past, a handed-over function or a renamed import | RESOLVED in 54e889b. Fixed; the commit says how. |
+| R4-21 | P2 | late-binding closures, judged by the first statement of the loop body only | RESOLVED in 54e889b. Fixed; the commit says how. |
+| R4-22 | P3 | the guard rule compares a method with itself, `conn.transaction()` with itself, and `__init__` with the rest | RESOLVED in 5acb100. Fixed; the commit says how. |
+| R4-23 | P3 | `contextlib.suppress` around the recovery call counts as no guard | RESOLVED in 5acb100. Fixed; the commit says how. |
+| R4-24 | P3 | an assert in a loop that does not stop the loop, and an `async for` | RESOLVED in 5acb100. Fixed; the commit says how. |
+| R4-25 | P3 | a callable that a dotted string names is "dead" | RESOLVED in 5acb100. Fixed; the commit says how. |
+| R4-26 | P3 | parameters that an `Args:` section names in one of seven other spellings are "omitted" | RESOLVED in 5acb100. Fixed; the commit says how. |
+| R4-27 | P3 | the credential pattern scanner still asks for the spelling `re.compile("...")`, and the harness leaves it out | OPEN. The scanner reads every spelling since commit 140; the rewrite check still skips scanners that the registry binds arguments to. |
+| R4-28 | P3 | an `elif` that calls the same function again is "unreachable" | RESOLVED in 5acb100. Fixed; the commit says how. |
+| R4-29 | P3 | a token cap that arrives through `**` | OPEN. Not fixed: a cap passed through `**` and a provider name of another function are still reported. |
+| R4-30 | P3 | a flag whose own action does the work is a dead flag | RESOLVED in 5acb100. Fixed; the commit says how. |
+| R4-31 | P3 | an accumulator of one class "owned" by a helper of an unrelated class | RESOLVED in 5acb100. Fixed; the commit says how. |
+| R5-1 | P1 | test_asserts_against_production_constant.py:39: constants of the standard library count as constants of the code under test | OPEN. |
+| R5-2 | P2 | mutable_defaults.py:233: a condition that changes is taken as unchanging, a caller mutation is missed | OPEN. |
+| R5-3 | P2 | nondiscriminating_test.py `_has_any_check` (finding made at line 182): an own assertion helper is judged by its name in the other module | OPEN. |
+| R5-4 | P2 | machine_dependent_test.py:77: a test with its own fake clock is reported as depending on the machine | OPEN. |
+| R5-5 | P2 | machine_dependent_test.py:276: an attribute bound only under `if` or `try` counts as present everywhere | OPEN. |
+| R5-6 | P3 | resource_handle_safety.py (finding made at line 115): `from webbrowser import open as open_browser` is reported as an unclosed file | OPEN. |
+| R5-7 | P2 | mutable_defaults.py:275: the two arms of one `if` inside a loop count as exclusive | OPEN. |
+| R5-8 | P3 | unreachable_import_fallback.py:148: the guard around an own compiled submodule is called dead | OPEN. |
+| R5-9 | P3 | salted_hash_seed.py: 0.70 s before, 6.62 s now on pyutilz | OPEN. |
+| R5-10 | P3 | _base.py:385: a `#` inside the reason of an exemption cuts it off | OPEN. |
+| R6-1 | P1 | one test that replaces `connect` makes every other test of the file no evidence | OPEN. |
+| R6-2 | P1 | an exit for ANY old Python guards the rest of the block, also when the floor is above it | OPEN. |
+| R6-3 | P1 | a function of the repository that has the name of a new method is taken for that method | OPEN. |
+| R6-4 | P2 | a switch in the inner bracket of a condition is no longer seen | OPEN. |
+| R6-5 | P2 | a message that is built with `%` or `.format`, collected or returned, is called "without a word" | OPEN. |
+| R6-6 | P2 | a command whose parameter is the parsed namespace is reported although its options work | OPEN. |
+| R6-7 | P2 | of `cache_key, payload = str(k), json.dumps(v)` the gate takes the dump for the key | OPEN. |
+
 ## Round 2026-11-16 - full agent audit of py_ci_shared (dimensions 40-55, 53-55 are the CUDA dimensions; reports in audits/2026-11-16/)
 
 | # | Sev | Finding | Disposition |
