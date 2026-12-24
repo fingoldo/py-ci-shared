@@ -8,7 +8,7 @@ call itself: nothing else holds it, so ``copy=False`` halves the peak there with
 Data that ``copy=False`` makes no cheaper is not reported:
 
 * Python values, which pandas always converts: a list, tuple or set display or comprehension, a sum or a repetition of lists, ``list(...)``, ``tuple(...)``,
-  ``sorted(...)``, a constant, and a Series built from one of these;
+  ``sorted(...)``, a constant, and a Series that is built from one of these in the call itself (under a name it is an array, which pandas copies);
 * a dict or a dict comprehension whose values are all of that kind;
 * an existing DataFrame or Series, which pandas shares anyway.
 
@@ -38,7 +38,7 @@ from typing import Callable, Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, nodes_of, scan_python
 from ._core.markers import has_marker, own_lines
-from ._core.node_index import parent_of
+from ._core.node_index import binop_operands, parent_of
 from ._core.scopes import Scope, function_param_names, iter_scopes
 from ._core.shared_helpers import ASSIGNMENTS, assigned_names
 
@@ -55,6 +55,7 @@ class PandasFrameCopyWarning(UserWarning):
 
 DEFAULT_RECORD_NAMES = ("rows", "records")
 _LIST_BUILDERS = frozenset({"list", "tuple", "sorted", "reversed"})
+_MOST_NAMES = 50
 _READING_METHODS = frozenset({"keys", "values", "items", "get", "copy"})
 
 
@@ -133,43 +134,50 @@ class _Data:
 
     def costs_the_same(self, data: ast.expr) -> bool:
         """Whether a frame over *data* needs the same memory with and without ``copy=False``."""
-        return self._no_array(data) or self._dict_of_lists(data) or self._frame(data)
+        return self._no_array_yet(data) or self._dict_of_lists(data) or self._frame(data)
 
     def _always(self, name: ast.Name, test: "Callable[[ast.expr, frozenset[str]], bool]", seen: "frozenset[str]") -> bool:
-        """Whether *test* holds for every value *name* is bound to; a name that a value of its own mentions (``x = x + [1]``) is taken to pass there."""
+        """Whether *test* holds for every value *name* is bound to; a name that a value of its own mentions (``x = x + [1]``) is taken to pass there.
+        Behind more than :data:`_MOST_NAMES` names nothing is known."""
         if name.id in seen:
             return True
+        if len(seen) >= _MOST_NAMES:
+            return False
         values = self._names.values(name)
         return bool(values) and all(value is not None and test(value, seen | {name.id}) for value in values)
 
     def _is_list(self, node: ast.expr, seen: "frozenset[str]" = frozenset()) -> bool:
         """A Python sequence for certain: a display, a comprehension, a sum or a repetition of such, ``list(...)``, a name that holds nothing else."""
         if isinstance(node, ast.BinOp):
-            sides = [self._is_list(side, seen) for side in (node.left, node.right)]
-            return all(sides) if isinstance(node.op, ast.Add) else any(sides) and isinstance(node.op, ast.Mult)
+            parts = binop_operands(node, (type(node.op),))
+            return {ast.Add: all, ast.Mult: any}.get(type(node.op), _never)(self._is_list(part, seen) for part in parts)
         if isinstance(node, ast.Name):
             return self._always(node, self._is_list, seen)
         return isinstance(node, _DISPLAYS) or (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _LIST_BUILDERS)
 
     def _no_array(self, node: ast.expr, seen: "frozenset[str]" = frozenset()) -> bool:
-        """A Python sequence, a constant, a Series built from either, a choice of these, or a name that holds nothing else."""
+        """A Python sequence, a constant, a choice of these, or a name that holds nothing else."""
+        if isinstance(node, ast.IfExp):
+            return all(self._no_array(choice, seen) for choice in _choices(node))
         if isinstance(node, (ast.Constant, ast.JoinedStr)) or self._is_list(node):
             return True
-        if isinstance(node, ast.IfExp):
-            return self._no_array(node.body, seen) and self._no_array(node.orelse, seen)
-        if isinstance(node, ast.Name):
-            return self._always(node, self._no_array, seen)
-        data = _data_argument(node) if isinstance(node, ast.Call) and self._aliases.qualified_name(node.func) == "pandas.Series" else None
-        return data is not None and self._no_array(data, seen)
+        return isinstance(node, ast.Name) and self._always(node, self._no_array, seen)
+
+    def _no_array_yet(self, node: ast.expr) -> bool:
+        """Also a Series of Python values that is built in the frame's own argument. One that has a name is an array already, and pandas copies it."""
+        is_series = isinstance(node, ast.Call) and self._aliases.qualified_name(node.func) == "pandas.Series"
+        data = _data_argument(node) if is_series and isinstance(node, ast.Call) else node
+        return data is not None and self._no_array(data)
 
     def _dict_of_lists(self, node: ast.expr, seen: "frozenset[str]" = frozenset()) -> bool:
         """A dict whose values all hold no array: a display, a comprehension, ``dict(name=...)``, or a name that holds nothing else and is only read."""
+        holds_none = self._no_array if seen else self._no_array_yet
         if isinstance(node, ast.Dict):
-            return None not in node.keys and all(self._no_array(value) for value in node.values)
+            return None not in node.keys and all(map(holds_none, node.values))
         if isinstance(node, ast.DictComp):
-            return self._no_array(node.value)
+            return holds_none(node.value)
         if isinstance(node, ast.Call):
-            named = not node.args and all(kw.arg is not None and self._no_array(kw.value) for kw in node.keywords)
+            named = not node.args and all(kw.arg is not None and holds_none(kw.value) for kw in node.keywords)
             return named and isinstance(node.func, ast.Name) and node.func.id == "dict"
         return isinstance(node, ast.Name) and self._always(node, self._dict_of_lists, seen) and all(map(self._only_reads, self._names.uses(node)))
 
@@ -191,6 +199,23 @@ class _Data:
         if isinstance(node, ast.Name):
             return self._always(node, self._frame, seen)
         return isinstance(node, ast.Call) and self._aliases.qualified_name(node.func) in ("pandas.Series", "pandas.DataFrame")
+
+
+def _never(_: object) -> bool:
+    return False
+
+
+def _choices(node: ast.IfExp) -> "list[ast.expr]":
+    """What ``a if x else b if y else c`` can be."""
+    out: "list[ast.expr]" = []
+    todo: "list[ast.expr]" = [node]
+    while todo:
+        part = todo.pop()
+        if isinstance(part, ast.IfExp):
+            todo.extend([part.orelse, part.body])
+        else:
+            out.append(part)
+    return out
 
 
 def _data_argument(call: ast.Call) -> "ast.expr | None":

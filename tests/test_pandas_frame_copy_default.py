@@ -155,3 +155,17 @@ def test_data_with_an_array_in_it_is_reported(tmp_path, lines):
 )
 def test_a_name_that_may_hold_an_array_is_reported(tmp_path, lines):
     assert _reported(tmp_path, *lines) == [4]
+
+
+@pytest.mark.parametrize(
+    ("lines", "is_reported"),
+    [
+        (["pd.DataFrame(" + " + ".join(["[1]"] * 3000) + ")"], False),
+        (["pd.DataFrame(" + " + ".join(["a"] * 3000) + ")"], True),
+        (["a0 = [1]", *(f"a{i} = a{i - 1}" for i in range(1, 20)), "pd.DataFrame(a19)"], False),
+        (["a0 = [1]", *(f"a{i} = a{i - 1}" for i in range(1, 900)), "pd.DataFrame(a899)"], True),  # behind so many names nothing is known
+    ],
+    ids=["long-sum-of-lists", "long-sum-of-names", "chain-of-names", "endless-chain-of-names"],
+)
+def test_long_generated_code_is_judged_without_a_crash(tmp_path, lines, is_reported):
+    assert bool(_reported(tmp_path, *lines)) is is_reported

@@ -37,6 +37,9 @@ FORMS = [
     ("found = [{'x': 1.0} for _ in range(N // 8)]", "found", False),
     ("data = {'x': [1.0] * N}", "data", False),
     ("", "{'x': pd.Series([1.0] * N)}", False),
+    ("ser = pd.Series([1.0] * N)", "{'x': ser}", True),
+    ("cols = {'x': pd.Series([1.0] * N)}", "cols", True),
+    ("ser = pd.Series([1.0] * N)", "ser", False),
 ]
 
 
