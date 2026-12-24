@@ -274,7 +274,76 @@ def test_an_unpack_that_was_interrupted_is_done_again(tmp_path, monkeypatch):
     (tmp_path / "cache" / "lib").mkdir(exist_ok=True)
     (tmp_path / "cache" / "lib" / "half.so").write_text("half", encoding="utf-8")
     assert ep.fetch() == tmp_path / "cache" / "bin"
-    assert set(_tree(tmp_path / "cache")) == {f"bin/initdb{exe}", f"bin/pg_ctl{exe}", "lib/libpq.so", "share/postgresql/timezone/UTC"}
+    assert set(_tree(tmp_path / "cache")) == {f"bin/initdb{exe}", f"bin/pg_ctl{exe}", "lib/libpq.so", "share/postgresql/timezone/UTC", "pgserver-version"}
+
+
+def test_another_version_in_the_cache_is_replaced_and_one_of_the_caller_is_not(tmp_path, monkeypatch):
+    """The folder of an old version was returned for every version, so a new ``PGSERVER_VERSION`` never reached a machine that had a cache."""
+    import py_ci_shared.embedded_postgres as ep
+
+    _fake_wheels(monkeypatch, ep)
+    monkeypatch.setenv("PY_CI_SHARED_CACHE", str(tmp_path / "cache"))
+    root = ep.cache_bin_dir().parent
+    ep.fetch()
+    (root / "lib" / "old.so").write_text("old", encoding="utf-8")
+    ep.fetch()
+    assert (root / "lib" / "old.so").exists(), "the same version is not unpacked again"
+    ep.fetch(version="0.2.0")
+    assert (root / "pgserver-version").read_text(encoding="utf-8") == "0.2.0\n" and not (root / "lib" / "old.so").exists()
+    assert sorted(path.name for path in root.parent.iterdir()) == ["pginstall", "pginstall.lock"]
+
+    mine = tmp_path / "mine" / "bin"
+    ep.fetch(mine)
+    before = _tree(mine.parent)
+    with pytest.raises(RuntimeError, match=r"holds version 0\.1\.4, not 0\.2\.0"):
+        ep.fetch(mine, version="0.2.0")
+    assert _tree(mine.parent) == before
+
+
+def test_binaries_in_use_are_replaced_as_a_whole_or_not_at_all(tmp_path, monkeypatch):
+    """``postgres.exe`` of a running server cannot be deleted, and ``initdb`` beside it was gone already."""
+    import py_ci_shared.embedded_postgres as ep
+
+    _fake_wheels(monkeypatch, ep)
+    monkeypatch.setenv("PY_CI_SHARED_CACHE", str(tmp_path / "cache"))
+    ep.fetch()
+    before = _tree(tmp_path / "cache" / "pginstall")
+
+    def in_use(source, target):
+        raise PermissionError(13, "Access is denied")
+
+    monkeypatch.setattr(ep.os, "rename", in_use)
+    with pytest.raises(RuntimeError, match="a server from there may be running"):
+        ep.fetch(version="0.2.0")
+    assert _tree(tmp_path / "cache" / "pginstall") == before
+
+
+def test_two_fetches_at_once_unpack_the_binaries_once(tmp_path, monkeypatch):
+    import threading
+
+    import py_ci_shared.embedded_postgres as ep
+
+    _fake_wheels(monkeypatch, ep)
+    monkeypatch.setenv("PY_CI_SHARED_CACHE", str(tmp_path / "cache"))
+    copies, copy = [], ep._copy_with_last
+    started, second_waits = threading.Event(), threading.Event()
+
+    def slow_copy(source, target, last):
+        if "initdb" not in last:  # the time zones
+            return copy(source, target, last)
+        copies.append(target)
+        started.set()
+        assert second_waits.wait(30)
+        return copy(source, target, last)
+
+    monkeypatch.setattr(ep, "_copy_with_last", slow_copy)
+    monkeypatch.setattr(ep.logger, "warning", lambda *args: second_waits.set() if "another process is unpacking" in args[0] else None)
+    first = threading.Thread(target=ep.fetch)
+    first.start()
+    assert started.wait(30)
+    assert ep.fetch() == tmp_path / "cache" / "pginstall" / "bin"
+    first.join(30)
+    assert len(copies) == 1
 
 
 @pytest.mark.parametrize(
@@ -283,6 +352,8 @@ def test_an_unpack_that_was_interrupted_is_done_again(tmp_path, monkeypatch):
         "host=127.0.0.1 port=5432 user=postgres dbname=postgres",
         "postgresql://postgres@127.0.0.1:61784/postgres",
         "postgresql://postgres@127.0.0.1:61784/appdata?sslmode=disable",
+        "postgresql://postgres@127.0.0.1:61784?dbname=appdata&sslmode=disable",
+        "postgresql://127.0.0.1?dbname=appdata",
         "host=127.0.0.1 dbname=appdata",
         "host=127.0.0.1 dbname='postgres'",
         "host=127.0.0.1 dbname=postgres_test",
@@ -318,7 +389,9 @@ def test_a_fresh_database_is_the_one_that_was_made(monkeypatch, dsn):
             return None
 
     monkeypatch.setattr(psycopg2, "connect", lambda given, **_kwargs: _Fake() if given == dsn else None)
-    parts = parse_dsn(fresh_database(dsn))
+    made = fresh_database(dsn)
+    assert made.startswith("postgresql://") is dsn.startswith("postgresql://"), "SQLAlchemy reads a URI only"
+    parts = parse_dsn(made)
     assert said == [f'CREATE DATABASE "{parts["dbname"]}"'] and re.fullmatch("t_[0-9a-f]{12}", parts["dbname"])
     assert {k: v for k, v in parts.items() if k != "dbname"} == {k: v for k, v in parse_dsn(dsn).items() if k != "dbname"}
 

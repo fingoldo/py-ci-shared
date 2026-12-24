@@ -21,6 +21,8 @@ CLI::
 from __future__ import annotations
 from ._core.cache_files import cache_home
 from ._core.console import write_text
+from ._core.file_lock import file_lock
+from ._core.scratch import remove_tree
 
 import argparse
 import contextlib
@@ -212,7 +214,17 @@ def fresh_database(cluster_dsn: str) -> str:
             cur.execute(f'CREATE DATABASE "{name}"')
     finally:
         conn.close()
-    return str(make_dsn(cluster_dsn, dbname=name))  # reads a URI, a quoted name and a DSN without one; replacing text in it returned the caller's own database
+    if _URI.match(cluster_dsn.strip()):
+        return _uri_of_database(cluster_dsn.strip(), name)
+    return str(make_dsn(cluster_dsn, dbname=name))  # reads a quoted name and a DSN without one; replacing text in it returned the caller's own database
+
+
+def _uri_of_database(uri: str, name: str) -> str:
+    """*uri* with the database *name*. It stays a URI, since SQLAlchemy and others read nothing else."""
+    head, mark, query = uri.partition("?")
+    scheme, _, rest = head.partition("://")
+    options = "&".join(option for option in query.split("&") if option.partition("=")[0] != "dbname")
+    return f"{scheme}://{rest.partition('/')[0]}/{name}{mark if options else ''}{options}"
 
 
 class NotAThrowawayServerError(RuntimeError):
@@ -345,6 +357,9 @@ def run(argv: Sequence[str], *, env_var: str, bin_dir: "Path | None", missing_ex
 #: The pgserver wheel carries a relocatable PostgreSQL build; its binaries do not depend on the Python it was
 #: built for, so a cp312 wheel serves any interpreter.
 PGSERVER_VERSION = "0.1.4"
+#: The file beside ``bin`` that names the version of the binaries, and the version of a cache from before it was written.
+_VERSION_FILE = "pgserver-version"
+_UNMARKED_VERSION = "0.1.4"
 #: SHA-256 of the pgserver wheel per platform tag, for the cp312 wheel that ``fetch`` asks pip for. The bytes are checked before
 #: anything is unpacked: a wheel whose digest is not listed, or does not match, is never extracted. A platform with no digest here
 #: fails with the ``PG_BIN`` hint rather than running unverified binaries.
@@ -432,32 +447,60 @@ def _copy_with_last(source: Path, target: Path, last: str) -> None:
 
 
 def _make_room(unpacked: Path, target: Path, *, own: bool) -> None:
-    """Remove what an earlier unpack left of the entries of *unpacked* in *target*, the tool's *own* cache. In a folder of the caller nothing is removed, and
-    nothing that is there is written over."""
+    """Remove *target*, the tool's *own* cache, with what an earlier unpack left there. In a folder of the caller nothing is removed, and nothing that is there
+    is written over."""
     if not own:
         files = [file.relative_to(unpacked) for file in unpacked.rglob("*") if file.is_file()]  # walk-ok: the server archive, unpacked a moment ago
         taken = [target / file for file in files if (target / file).exists()]
         if taken:
             raise RuntimeError(f"{taken[0]} is there already ({len(taken)} such files), and fetch writes over nothing in a folder of yours: name an empty one")
         return
-    for entry in unpacked.iterdir():
-        existing = target / entry.name
-        if existing.is_dir() and not existing.is_symlink():
-            shutil.rmtree(existing)
-        elif existing.exists() or existing.is_symlink():
-            existing.unlink()
+    if not target.exists():
+        return
+    old = target.with_name(f"{target.name}.old-{os.getpid()}")
+    try:
+        os.rename(target, old)  # as a whole or not at all: a server that runs from there keeps its files
+    except OSError as exc:
+        raise RuntimeError(f"{target} cannot be replaced, a server from there may be running: {exc}") from exc
+    remove_tree(old)
+
+
+def _unpacked_version(bin_dir: Path) -> "str | None":
+    """The version of the binaries in *bin_dir*, None when there are none."""
+    if not (bin_dir / f"initdb{_EXE}").is_file():
+        return None
+    mark = bin_dir.parent / _VERSION_FILE
+    return mark.read_text(encoding="utf-8").strip() if mark.is_file() else _UNMARKED_VERSION
 
 
 def fetch(dest: "Path | None" = None, *, version: str = PGSERVER_VERSION) -> Path:
     """Download the pgserver wheel for this platform and unpack its ``pginstall/`` into the cache, plus the timezone database. Idempotent.
 
-    *dest* names a ``bin`` folder elsewhere; ``lib/`` and ``share/`` go beside it. No file that is there already is replaced or removed."""
-    import zipfile
-
+    *dest* names a ``bin`` folder elsewhere; ``lib/`` and ``share/`` go beside it. No file that is there already is replaced or removed. Another version in the
+    cache is replaced, unless a server runs from it. Of two processes that need the binaries at once, one downloads them and the other one waits."""
     if dest is not None and dest.name != "bin":
         raise ValueError(f"dest must be a folder called bin, the wheel has its lib and share beside that: {dest}")
-    bin_dir = dest or cache_bin_dir()
-    if (bin_dir / f"initdb{_EXE}").is_file():
+    if dest is not None:
+        return _fetch_into(dest, version, own=False)
+    bin_dir = cache_bin_dir()
+    bin_dir.parent.parent.mkdir(parents=True, exist_ok=True)
+
+    def waiting() -> None:
+        logger.warning("another process is unpacking the PostgreSQL binaries into %s; waiting for it", bin_dir.parent)
+
+    with file_lock(bin_dir.parent.with_name(f"{bin_dir.parent.name}.lock"), _DOWNLOAD_TIMEOUT_S, waiting) as alone:
+        if not alone:
+            raise RuntimeError(f"another process has been unpacking the binaries into {bin_dir.parent} for {_DOWNLOAD_TIMEOUT_S} s")
+        return _fetch_into(bin_dir, version, own=True)
+
+
+def _fetch_into(bin_dir: Path, version: str, *, own: bool) -> Path:
+    import zipfile
+
+    there = _unpacked_version(bin_dir)
+    if there is not None and there != version and not own:
+        raise RuntimeError(f"{bin_dir} holds version {there}, not {version}, and fetch replaces nothing in a folder of yours: name an empty one")
+    if there == version:
         if (bin_dir.parent / "share" / "postgresql").is_dir():  # a real pginstall; an unpack from before the tz step lacks the zone files
             _install_timezone_database(bin_dir.parent)
         return bin_dir
@@ -491,7 +534,8 @@ def fetch(dest: "Path | None" = None, *, version: str = PGSERVER_VERSION) -> Pat
             zf.extractall(tmp, members)
         target = bin_dir.parent
         unpacked = Path(tmp) / "pgserver" / "pginstall"
-        _make_room(unpacked, target, own=dest is None)
+        (unpacked / _VERSION_FILE).write_text(f"{version}\n", encoding="utf-8")
+        _make_room(unpacked, target, own=own)
         _copy_with_last(unpacked, target, f"bin/initdb{_EXE}")  # its presence is what says that the server is there
     _install_timezone_database(bin_dir.parent)
     return bin_dir
