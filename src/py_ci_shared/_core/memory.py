@@ -47,7 +47,7 @@ def available_memory_bytes() -> Optional[int]:
 
 
 def parse_cache_budget_bytes() -> Optional[int]:
-    """Bytes the parse cache and the tables derived from it may hold before the cache is dropped: ``PY_CI_SHARED_PARSE_CACHE_MB`` when set (``0`` or negative: no limit),
+    """Bytes the parse cache and the tables derived from it may hold before what was used longest ago goes: ``PY_CI_SHARED_PARSE_CACHE_MB`` when set (``0`` or negative: no limit),
     else half of the physical memory capped at 8 GiB, or ``None`` (no limit) when the host memory is unknown. A value that is not a number is reported and ignored."""
     mb = env_number("PY_CI_SHARED_PARSE_CACHE_MB", int, unit="a whole number of megabytes", instead="the default budget is used")
     if mb is not None:

@@ -29,6 +29,8 @@ import time
 import tokenize
 import unicodedata
 import warnings
+import weakref
+from collections import OrderedDict
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Optional, Union
@@ -41,18 +43,26 @@ PathLike = Union[str, "os.PathLike[str]"]
 
 _PYTHON_SUFFIXES = frozenset({".py", ".pyi", ".pyw"})
 
-# resolved path -> (content digest, source, tree). One entry per path: a changed file replaces its entry
+# resolved path -> (content digest, source, tree), the entry used last at the end. One entry per path: a changed file replaces its entry
 # rather than accumulating stale ones, so the cache is bounded by the corpus size. Keyed on the bytes, not on
 # mtime and size: a same-size rewrite inside one mtime tick would otherwise serve the old tree.
-_CACHE: dict[str, tuple[bytes, str, ast.Module]] = {}
-_LOCK = threading.RLock()  # re-entrant: _note_cost takes it again while parse_source holds it
+_CACHE: "OrderedDict[str, tuple[bytes, str, ast.Module]]" = OrderedDict()
+_LOCK = threading.RLock()  # re-entrant, for a helper that takes it again while its caller holds it
 _FILTERS = threading.Lock()  # warning filters belong to the process: two threads that swap them at once can leave the wrong ones behind
 
-# resolved path -> estimated resident bytes of the entry (its text, its tree and what ``node_index`` derives from the tree: ``memory.TREE_BYTES_PER_SOURCE_BYTE`` per character), and their sum. When the sum passes the budget
-# (``memory.parse_cache_budget_bytes``) the whole cache is dropped, as the bytes cache below is: the trees are cheap to rebuild and a process that scanned two corpora holds gigabytes of them (mlframe: 2.8 GB of trees and 1.3 GB of
-# derived tables for src + tests), which a pool of workers multiplies.
+# key of an entry of ``_CACHE`` -> estimated resident bytes of the entry (its text, its tree and what ``node_index`` derives from the tree:
+# ``memory.TREE_BYTES_PER_SOURCE_BYTE`` per character), and their sum. When the sum passes the budget (``memory.parse_cache_budget_bytes``) the entries used
+# longest ago go: the trees are cheap to rebuild, and a process that scanned two corpora holds gigabytes of them (mlframe: 2.8 GB of trees and 1.3 GB of derived
+# tables for src + tests), which a pool of workers multiplies.
 _COST: dict[str, int] = {}
 _COST_TOTAL = 0
+
+# The entries used last stay whatever the budget is. A gate asks for the tree of the file it works on several times and parses what that file imports in
+# between, and whatever it keeps about a tree (``id(node)``, a weak reference) means nothing in a second tree of the same file.
+_ALWAYS_KEPT = 8
+
+# key and digest of an entry -> its tree, for as long as anybody holds that tree: a file asked for again after its entry was dropped gets the tree in use.
+_IN_USE: "weakref.WeakValueDictionary[str, ast.Module]" = weakref.WeakValueDictionary()
 
 # path as given -> (stat signature, time it was read, cache key, digest). A stable file is recognised by its stat alone, without reading, hashing or resolving it again:
 # a gate suite asks for each of a few thousand files tens of times. The signature is trusted only when the file's mtime is older than the moment it was read by more than
@@ -62,9 +72,10 @@ _FAST: dict[str, tuple[tuple[int, int, int, int], int, str, bytes]] = {}
 _RACY_NS = 3_000_000_000
 _RESOLVED: dict[str, Path] = {}
 
-# module text -> tree, for gates handed a source STRING rather than a path (the same module is judged by many gates in one run). Only module-sized text is kept: a comment
-# body or a one-line annotation is parsed afresh, so the table never fills with snippets. Its trees count towards the budget of ``_COST`` like the others.
-_TEXT_TREES: dict[str, ast.Module] = {}
+# module text -> key of its entry in ``_CACHE``, for gates handed a source STRING rather than a path (the same module is judged by many gates in one run).
+# Only module-sized text is kept: a comment body or a one-line annotation is parsed afresh, so the table never fills with snippets.
+_TEXT_KEYS: dict[str, str] = {}
+_TEXT_KEY = "text:"
 _TEXT_MIN_CHARS = 1000
 
 
@@ -381,6 +392,7 @@ def _fast_lookup(spath: str, sig: "Optional[tuple[int, int, int, int]]", mtime_n
             return None
         hit = _CACHE.get(fast[2])
         if hit is not None and hit[0] == fast[3]:
+            _CACHE.move_to_end(fast[2])
             return hit[1], hit[2]
     return None
 
@@ -397,7 +409,8 @@ def parse_source(path: PathLike) -> tuple[str, ast.Module]:
 
     The cache key is (resolved path, digest of the file's bytes): a gate suite that runs forty gates over one
     package parses it once, and an edited file is re-parsed however quickly it was rewritten. The returned tree is
-    SHARED between callers; treat it as read-only.
+    SHARED between callers; treat it as read-only. An unchanged file never has two trees in use: whoever asks for it
+    while the first is held gets the first, also when the cache has dropped it.
     """
     p = Path(path)
     spath = os.fspath(path)
@@ -420,28 +433,45 @@ def parse_source(path: PathLike) -> tuple[str, ast.Module]:
     with _LOCK:
         hit = _CACHE.get(key)
         if hit is not None and hit[0] == digest:
+            _CACHE.move_to_end(key)
             return hit[1], hit[2]
         text = _decode(p, raw)
-        tree = _parse_text(p, text)
-        _CACHE[key] = (digest, text, tree)
-        over_budget = _note_cost(key, len(text))
-    if over_budget:
-        clear_parse_cache()  # the caller still holds its tree; only the next reader parses again
+        in_use = f"{key}:{digest.hex()}"
+        tree = _IN_USE.get(in_use) or _parse_text(p, text)
+        _IN_USE[in_use] = tree
+        _keep(key, (digest, text, tree))
     return text, tree
 
 
-def _note_cost(key: str, chars: int) -> bool:
-    """Record the estimated resident size of the entry *key* (called with ``_LOCK`` held); ``True`` when the cache now holds more than its budget."""
+def _keep(key: str, entry: "tuple[bytes, str, ast.Module]") -> None:
+    """Put *entry* into the cache and make room for it (called with ``_LOCK`` held)."""
     from .memory import TREE_BYTES_PER_SOURCE_BYTE, parse_cache_budget_bytes
 
     global _COST_TOTAL
-    cost = int(chars) * TREE_BYTES_PER_SOURCE_BYTE
-    with _LOCK:
-        _COST_TOTAL += cost - _COST.get(key, 0)
-        _COST[key] = cost
-        total = _COST_TOTAL
+    cost = len(entry[1]) * TREE_BYTES_PER_SOURCE_BYTE
+    _COST_TOTAL += cost - _COST.get(key, 0)
+    _COST[key] = cost
+    _CACHE[key] = entry
+    _CACHE.move_to_end(key)
     budget = parse_cache_budget_bytes()
-    return budget is not None and total > budget
+    if budget is not None and _COST_TOTAL > budget:
+        _make_room(budget)
+
+
+def _make_room(budget: int) -> None:
+    """Drop the entries that were used longest ago until half of *budget* is free, never the last :data:`_ALWAYS_KEPT`.
+
+    The bytes of all files go too: nothing needs them beside a tree, and they are no part of the budget."""
+    global _BYTES_TOTAL, _COST_TOTAL
+    for key in list(_CACHE)[:-_ALWAYS_KEPT]:
+        if _COST_TOTAL <= budget // 2:
+            break
+        _, text, _ = _CACHE.pop(key)
+        _COST_TOTAL -= _COST.pop(key)
+        if key.startswith(_TEXT_KEY):
+            del _TEXT_KEYS[text]
+    _BYTES.clear()
+    _BYTES_TOTAL = 0
 
 
 def parse_text(text: str, filename: str = "<unknown>") -> ast.Module:
@@ -453,16 +483,17 @@ def parse_text(text: str, filename: str = "<unknown>") -> ast.Module:
     if len(text) < _TEXT_MIN_CHARS:
         return quiet_parse(text, filename)
     with _LOCK:
-        hit = _TEXT_TREES.get(text)
-    if hit is not None:
-        return hit
-    tree = quiet_parse(text, filename)
-    key = "text:" + hashlib.blake2b(text.encode("utf-8", "surrogatepass"), digest_size=16).hexdigest()
+        known = _TEXT_KEYS.get(text)
+        if known is not None:
+            _CACHE.move_to_end(known)
+            return _CACHE[known][2]
+    digest = hashlib.blake2b(text.encode("utf-8", "surrogatepass"), digest_size=16)
+    key = _TEXT_KEY + digest.hexdigest()
+    tree = _IN_USE.get(key) or quiet_parse(text, filename)
     with _LOCK:
-        tree = _TEXT_TREES.setdefault(text, tree)
-        over_budget = _note_cost(key, len(text))
-    if over_budget:
-        clear_parse_cache()  # as in parse_source: the caller holds its tree
+        tree = _IN_USE.setdefault(key, tree)  # another thread may have parsed the same text meanwhile
+        _TEXT_KEYS[text] = key
+        _keep(key, (digest.digest(), text, tree))
     return tree
 
 
@@ -500,13 +531,15 @@ def clear_parse_cache() -> None:
         _COST.clear()
         _COST_TOTAL = 0
         _FAST.clear()
+        _IN_USE.clear()
         _RESOLVED.clear()
-        _TEXT_TREES.clear()
+        _TEXT_KEYS.clear()
     node_index.clear()
     corpus.clear_listing_cache()
 
 
 def parse_cache_size() -> int:
+    """How many modules the parse cache holds, files and texts."""
     with _LOCK:
         return len(_CACHE)
 

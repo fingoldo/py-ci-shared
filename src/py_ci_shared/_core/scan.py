@@ -46,26 +46,53 @@ class ParsedFile:
         return text_lines(self.source)
 
 
+class _LastRead:
+    """The file of one scan whose tree was asked for last: its path, text and tree."""
+
+    __slots__ = ("file",)
+
+    def __init__(self) -> None:
+        self.file: "Optional[tuple[Path, str, ast.Module]]" = None
+
+
 class LazyParsedFile(ParsedFile):
     """A :class:`ParsedFile` that does not hold its tree and text: they are read back through the parse cache on access.
 
     A corpus whose trees do not fit the parse cache budget would otherwise be held whole by the scan result, every tree of it alive until the gate ends (mlframe: 5 million nodes, 3 GB).
-    Each access costs a cache hit, or a parse when the cache has dropped the entry: the cost of a small budget is time, never a wrong answer.
+    The files of a scan hold ONE tree between them, the one asked for last: a gate that works its way through the files sees the same nodes at every access,
+    however much it parses beside them. Coming back to an earlier file costs a cache hit, or a parse when the cache has dropped the entry: the cost of a small
+    budget is time, never a wrong answer. A gate that comes back with what it learned from the first tree (``id(node)``) has to hold that tree.
     """
 
-    def __init__(self, path: Path, rel: str) -> None:
+    _last_read: _LastRead
+
+    def __init__(self, path: Path, rel: str, last_read: _LastRead) -> None:
         object.__setattr__(self, "path", path)
         object.__setattr__(self, "rel", rel)
+        object.__setattr__(self, "_last_read", last_read)
+
+    def __eq__(self, other: object) -> bool:
+        """A file of a scan is equal to itself; comparing all fields, as the parent does, would parse both files."""
+        return self is other
+
+    def __hash__(self) -> int:
+        return hash((self.path, self.rel))
+
+    def _read(self) -> "tuple[Path, str, ast.Module]":
+        read = self._last_read.file
+        if read is None or read[0] is not self.path:
+            read = self._last_read.file = (self.path, *parse_source(self.path))
+        return read
 
     @property  # type: ignore[override]
     def tree(self) -> ast.Module:  # type: ignore[override]
         """The module's tree, from the parse cache."""
-        return parse_source(self.path)[1]
+        return self._read()[2]
 
     @property  # type: ignore[override]
     def source(self) -> str:  # type: ignore[override]
         """The module's text, from the parse cache."""
-        return parse_source(self.path)[0]
+        return self._read()[1]
 
 
 @dataclass(frozen=True)
@@ -216,11 +243,12 @@ def scan_python(
         pairs.sort(key=lambda pr: pr[0])
     result = ScanResult(root=rel_root, min_files=min_files)
     lazy = _corpus_exceeds_parse_budget(path for path, _ in pairs)
+    last_read = _LastRead()
     with _collection_paused():
         for path, rel_base in pairs:
             item = _parse_one(path, relative_posix(path, rel_base))
             if isinstance(item, ParsedFile):
-                result.files.append(LazyParsedFile(item.path, item.rel) if lazy else item)
+                result.files.append(LazyParsedFile(item.path, item.rel, last_read) if lazy else item)
             else:
                 result.unparsed.append(item)
     record_files_read(result.parsed_count + len(result.unparsed))
