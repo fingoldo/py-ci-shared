@@ -12,6 +12,30 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 - New gate `script_portability` (additive, `find_unportable_scripts` / `assert_script_portability`): read from git and never from the disk. An existing repository repairs it with one line in `.gitattributes` and `git update-index --chmod=+x`.
 
+- New gate `recorded_files_manifest` (additive, `find_recorded_file_problems` / `assert_recorded_files_are_current`): `fixtures.lock.json` beside recorded answers says which file mirrors a source, which was recorded at which commit, and which is a frozen case. A missing sibling repository raises `SiblingMissingError`.
+
+- New gate `russian_agreement` (additive, `find_gender_faults`, `find_doubled_words` / `assert_russian_agrees`): needs `pymorphy3`, and fails without it.
+
+- New gate `translation_contradictions` (additive, `find_contradicting_translations` / `assert_translations_agree`): "stronger" over «слабее», and terms a project lists.
+
+- `disposition_test_references.find_closed_rows_without_a_test`, `guard_without_fixture.find_guards_never_seen_failing`, `test_partition_reachability.find_unstarted_browser_suites` and `stale_comment_age.assert_no_stale_todos(postponed=True)` (all additive): a closed tracker row without a test, a guard no test has seen failing, a browser suite nobody starts, and a comment that puts something off.
+
+- New gate `command_parity` (additive, `find_command_differences` / `assert_command_parity`): `flutter build` with the flags of the Dockerfile in every script, `package.json` and document, and families of commands a project declares with the parts every copy needs.
+
+- New gate `nginx_served_files` (additive, `find_nginx_serving_problems` / `assert_nginx_served_files`): `sub_filter` beside `gzip_static`, a long cache for a name without a hash, a cached `index.html` or `flutter_bootstrap.js`, and the address of the visitor in the log format, each with the inheritance of nginx.
+
+- `ci_pin_version_skew` reads `requirements*.txt` in the root, `tool`, `tools`, `scripts` and `requirements/` too. A consumer whose requirements file lags behind its workflows now fails with `ci-pin-mixed`.
+
+- `comment_repo_paths`: with `siblings={"backend": checkout}` a comment may name a document of another repository, with its name in front, and the path has to exist there.
+
+- `docs_inventory_parity.find_list_drift` (additive): a list in a document against a folder, or against a list in a script.
+
+- New gate `dart_library_reachability` (additive, `find_unreached_library_files` / `assert_library_files_are_reached`): a file under `lib/` that no entry of the app imports, exports or takes as a part. `reached_source_text` gives the text of the reached files for `arb_checks.find_dead_keys`, which otherwise counts a reader that nobody reads.
+
+- New gate `flutter_project_files` (additive, `find_flutter_project_file_problems` / `assert_flutter_project_files`): an unused entry of `dev_dependencies`, the blue of the template or a `theme_color` that differs from the page in `web/manifest.json`, an `orientation` there without a reason, and the description `A new Flutter project.`.
+
+- `skip_as_pass` also reports a check whose failure is only printed (`if flutter test; then echo OK; else echo WARNING; fi`), and in `pre-push` and `release-check*` a missing tool that is only printed. An existing baseline needs a line for each accepted one.
+
 - New gate `process_metadata_comments` (additive, `find_process_metadata_comments` / `assert_process_metadata_comments`): comments, docstrings and `.arb` descriptions hold no calendar dates (one that is data stands in backticks), no numbers of findings that this repository's own `audits` folders declare, and no "owner report" or "audit finding 4". Measured on one Flutter app: 1343 places in 361 files, none after the clean-up. An existing repository starts with `baseline_path=`.
 
 - `audit_round_format`: a report that lies both in its round and under `implemented/`, and a dated report directly in `audits/`, are findings.

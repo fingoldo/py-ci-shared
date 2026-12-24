@@ -161,3 +161,29 @@ def test_without_known_releases_the_gate_records_that_the_lag_check_did_not_run(
     notes.clear()
     assert_installed_matches_ci_pin(root, installed_version="1.2.0", known_releases=iter(["v1.2.0"]))
     assert notes == []
+
+
+def test_a_requirements_file_is_a_pin_like_a_workflow(tmp_path):
+    root = _wf(tmp_path, {"a-ci.yml": f"- {USES % SHA}  # v1.20.0\n"})
+    line = "py-ci-shared @ git+https://github.com/fingoldo/py-ci-shared@%s" % SHA
+    for name, text in {
+        "tool/requirements.txt": f"ruff==1.0\n{line}  # v1.18.0\n",
+        "requirements/dev.txt": f"{line}\n",
+        "requirements.txt": "ruff==1.0\n",
+    }.items():
+        (root / name).parent.mkdir(exist_ok=True)
+        (root / name).write_text(text, encoding="utf-8")
+    found = find_pin_skew_findings(root, installed_version="1.20.0")
+    assert sorted((f.path, f.line, f.rule) for f in found) == [
+        (".github/workflows/a-ci.yml", 1, "ci-pin-mixed"),
+        ("requirements/dev.txt", 1, "ci-pin-no-version"),
+        ("tool/requirements.txt", 2, "ci-pin-installed-newer"),
+    ]
+
+
+def test_a_repository_without_workflows_can_pin_in_requirements(tmp_path):
+    (tmp_path / "tool").mkdir()
+    (tmp_path / "tool/requirements.txt").write_text(f"py-ci-shared @ git+https://github.com/fingoldo/py-ci-shared@{SHA}  # v1.18.0\n", encoding="utf-8")
+    assert_installed_matches_ci_pin(tmp_path, installed_version="1.18.0")
+    with pytest.raises(AssertionError, match="ci-pin-installed-older"):
+        assert_installed_matches_ci_pin(tmp_path, installed_version="1.17.0")

@@ -258,6 +258,14 @@ def _has_issue_ref(match: "re.Match[str]") -> bool:
     return lead.group("key") is None or lead.group("key") not in _NOT_ISSUE_KEYS
 
 
+# A sentence that puts something off: "not shown yet", "is a later change". `later` and `future` alone are mostly history.
+_POSTPONED_RE = re.compile(
+    r"\b(?:is|are|does|do)?\s*not (?:decoded|shown|rendered|displayed|sent|wired)(?: it)? yet\b|\bis a later change\b|\bcomes back the day\b"
+    r"|\bwill be (?:shown|rendered|decoded|wired)\b|\bonce [^.]{1,60} is built\b|\bno (?:panel|screen) shows [^.]{1,60} yet\b",
+    re.IGNORECASE,
+)
+
+
 def _todo(comment: str) -> Optional["re.Match[str]"]:
     return _TODO_TEXT_RE.match(comment)
 
@@ -372,7 +380,7 @@ def _shapes_this_file_matches(source: str) -> frozenset[str]:
     return frozenset(found)
 
 
-def _candidates(path: Path, require_issue_ref: bool, unreadable: Optional[list[str]] = None) -> dict[int, tuple[str, str]]:
+def _candidates(path: Path, require_issue_ref: bool, unreadable: Optional[list[str]] = None, postponed: bool = False) -> dict[int, tuple[str, str]]:
     try:
         source = read_source(path)
     except SourceReadError as exc:
@@ -387,10 +395,9 @@ def _candidates(path: Path, require_issue_ref: bool, unreadable: Optional[list[s
     for lineno, comment in sorted(_comments(path, source, file_lines).items()):
         line = file_lines[lineno - 1] if lineno - 1 < len(file_lines) else comment
         todo = _todo(comment)
-        if todo:
-            if require_issue_ref and _has_issue_ref(todo):
-                continue
-            out[lineno] = ("TODO", line.strip()[:100])
+        if todo or (postponed and _POSTPONED_RE.search(comment)):
+            if not (todo and require_issue_ref and _has_issue_ref(todo)):
+                out[lineno] = ("TODO" if todo else "postponed", line.strip()[:100])
             continue
         code_re = _COMMENTED_HASH_CALL_RE if hash_lang else _COMMENTED_CODE_RE
         body = _comment_body(line) or ""
@@ -417,6 +424,7 @@ def _scan(
     skip_dirs: Iterable[str],
     allow_unparsed: bool = True,
     min_files: int = 0,
+    postponed: bool = False,
 ) -> tuple[list[str], list[_Dated]]:
     """Every candidate comment with its ``git blame`` author time, plus the problems that kept a line from being dated."""
     skip_dirs = list(skip_dirs)  # consumed on more than one path below; a generator would be empty the second time
@@ -442,7 +450,7 @@ def _scan(
         unreadable: Optional[list[str]] = None if allow_unparsed else problems
         for path in files:
             rel = path.relative_to(root).as_posix()
-            candidates = _candidates(path, require_issue_ref, unreadable)
+            candidates = _candidates(path, require_issue_ref, unreadable, postponed)
             if not candidates:
                 continue
             try:
@@ -546,12 +554,16 @@ def assert_no_stale_todos(
     now: Optional[float] = None,
     allow_unparsed: bool = True,
     min_files: int = 0,
+    postponed: bool = False,
 ) -> list[str]:
     """Fail on any TODO or commented-out call older than ``max_age_days``, and on anything that kept a line from
     being dated (see :func:`find_stale_comments`).
 
     ``allow_unparsed=True`` (the default, and the behaviour before this parameter existed) scans a file that cannot be
     read as text with a lossy decode, so its comments are still checked. ``False`` reports such a file as a problem.
+
+    ``postponed=True`` also dates a sentence that puts something off without a marker ("is not shown yet", "is a later change").
+    It is off by default: about one in three states a standing decision, which then has to be worded as one.
 
     With ``warn_days > 0``, comments that go stale within that many days are emitted as one
     :class:`StaleCommentAdvisory` each (shown even under ``-W error``, never raised) and returned (see :func:`find_comments_going_stale`); they never fail the test. ``warn_days=0`` returns ``[]``.
@@ -567,6 +579,7 @@ def assert_no_stale_todos(
         skip_dirs=skip_dirs,
         allow_unparsed=allow_unparsed,
         min_files=min_files,
+        postponed=postponed,
     )
     problems += _stale(dated, max_age_days, at)
     advisories = _going_stale(dated, max_age_days, warn_days, at)

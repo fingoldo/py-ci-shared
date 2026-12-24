@@ -1,0 +1,4 @@
+﻿name: seed
+description: A new Flutter project.
+dev_dependencies:
+  seed_lints: ^1.0.0

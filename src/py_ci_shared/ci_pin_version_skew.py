@@ -15,12 +15,13 @@ that is merely AHEAD of the pin always includes, so it cannot see this skew). Ru
 - ``ci-pin-installed-older``: the installed version is older than a pin. CI runs newer gates than the hooks do.
 - ``ci-pin-installed-newer``: the installed version is newer than a pin. ``tolerate_ahead=True`` accepts it for a
   consumer that develops against the newer library on purpose; installed older is never tolerated.
-- ``ci-pin-mixed``: the workflows pin different versions, so two jobs of one run apply different gates.
+- ``ci-pin-mixed``: two pins name different versions, so two jobs of one run, or a hook and CI, apply different gates.
 - ``ci-pin-lags-release``: with ``known_releases`` (the library's release tags), a pin more than ``max_lag`` releases
   behind the newest, the tolerance ``configs/consumers.toml`` gives ``consumer-pins.yml`` (2).
 - ``ci-pin-installed-unknown``: the installed version is missing or not a version number.
 
-The reusable workflows' ``py-ci-shared-ref: <sha>  # vX.Y.Z`` input counts as a pin too.
+The reusable workflows' ``py-ci-shared-ref: <sha>  # vX.Y.Z`` input counts as a pin too, and so does a line of
+``requirements*.txt``: a hook installs from it what a workflow installs in CI.
 
 A ref that is a moving tag or branch (``@v1``) names no version and is not a pin here; that is the library's
 documented ``@v1`` consumption. A release-tag ref (``@v1.18.0``) is a pin whose version is the tag.
@@ -51,6 +52,8 @@ RULE = "ci-pin-version-skew"
 DEFAULT_REPO = "fingoldo/py-ci-shared"
 #: The lag the shared consumer-pins workflow tolerates (``--allow-behind 2``).
 DEFAULT_MAX_LAG = 2
+#: Folders whose ``requirements*.txt`` can pin the library, beside ``requirements/*.txt``.
+REQUIREMENT_DIRS = (".", "tool", "tools", "scripts")
 
 _SHA = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _RELEASE = re.compile(r"^v?(\d+\.\d+\.\d+)$")
@@ -151,6 +154,19 @@ def _no_version(pin: _Pin) -> Finding:
     )
 
 
+def _requirement_files(base: Path, pattern: "re.Pattern[str]") -> list[Path]:
+    """The requirements files that pin the library: a hook installs from them what a workflow installs in CI."""
+    found = sorted({p for folder in REQUIREMENT_DIRS for p in (base / folder).glob("requirements*.txt")} | set((base / "requirements").glob("*.txt")))
+    return [p for p in found if _names_the_pin(p, pattern)]
+
+
+def _names_the_pin(path: Path, pattern: "re.Pattern[str]") -> bool:
+    try:
+        return pattern.search(read_source(path)) is not None
+    except SourceReadError:
+        return True  # _read_pins reports it
+
+
 _Pinned = list[tuple[_Pin, tuple[int, ...]]]
 
 
@@ -202,7 +218,7 @@ def _mixed_findings(pinned: "_Pinned") -> list[Finding]:
     first = pinned[0][0]
     where = "; ".join(f"{pin.path}:{pin.line} = {_format(vt)}" for pin, vt in pinned)
     message = (
-        f"the workflows pin {len(distinct)} different py-ci-shared versions ({where}), so two jobs of one run apply different gates; "
+        f"{len(distinct)} different py-ci-shared versions are pinned ({where}), so two jobs, or a hook and CI, apply different gates; "
         f"Move every pin to one version (the newest, {_format(distinct[-1])})"
     )
     return [Finding(first.path, first.line, "ci-pin-mixed", message)]
@@ -236,17 +252,20 @@ def find_pin_skew_findings(
     min_files: int = 1,
     allow_unparsed: bool = False,
 ) -> list[Finding]:
-    """Every skew between the py-ci-shared pins of ``root/<workflows_dir>`` and the installed version, sorted by path and line.
+    """Every skew between the py-ci-shared pins of ``root/<workflows_dir>`` and ``requirements*.txt`` and the installed version, sorted by path and line.
 
     *installed_version* defaults to the imported ``py_ci_shared.__version__``. Raises ``EmptyScanError`` when fewer than
-    *min_files* workflow files exist and ``UnparsedFilesError`` for one that cannot be read (unless *allow_unparsed*):
+    *min_files* such files exist and ``UnparsedFilesError`` for one that cannot be read (unless *allow_unparsed*):
     a gate that cannot read the workflows must not pass them.
     """
     base = Path(root)
-    files = workflow_files(base / workflows_dir)
+    pattern = _pin_pattern(pin_repo)
+    files = [*workflow_files(base / workflows_dir), *_requirement_files(base, pattern)]
     if len(files) < min_files:
-        raise EmptyScanError(f"ci_pin_version_skew: {len(files)} workflow file(s) under {base / workflows_dir}, expected at least {min_files}")
-    pins = _read_pins(base, files, _pin_pattern(pin_repo), allow_unparsed)
+        raise EmptyScanError(
+            f"ci_pin_version_skew: {len(files)} file(s) that can pin it under {base / workflows_dir} and in requirements*.txt, expected at least {min_files}"
+        )
+    pins = _read_pins(base, files, pattern, allow_unparsed)
     pinned = [(pin, vt) for pin in pins if pin.version is not None for vt in [_vtuple(pin.version)] if vt is not None]
     installed_text = installed_version if installed_version is not None else installed_py_ci_shared_version()
     out = [_no_version(pin) for pin in pins if pin.version is None]

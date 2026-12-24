@@ -1,0 +1,2 @@
+FROM scratch
+RUN flutter build web --release --wasm

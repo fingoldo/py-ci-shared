@@ -280,6 +280,13 @@ budget_s = 180
 summary = "Shared harness for the \"code-audit baseline\" meta-test pattern"
 
 [[gate]]
+name = "command_parity"
+kind = "gate"
+entries = ["assert_command_parity"]
+since = "1.23.28"
+summary = "One command written in several places has the same parts in all of them: Dockerfile, scripts, package.json and documents"
+
+[[gate]]
 name = "comment_repo_paths"
 kind = "gate"
 entries = ["assert_comment_repo_paths"]
@@ -617,6 +624,13 @@ since = "1.23.17"
 summary = "A CUDA kernel that casts a byte pointer to a wider type must declare a stride, pitch, pad or ld parameter for the alignment"
 
 [[gate]]
+name = "dart_library_reachability"
+kind = "gate"
+entries = ["assert_library_files_are_reached"]
+since = "1.23.28"
+summary = "Every file under lib/ is reached from main.dart, or from a public library of a package, through import, export and part"
+
+[[gate]]
 name = "dart_scanners"
 kind = "library"
 since = "1.3.6"
@@ -844,6 +858,13 @@ kind = "gate"
 entries = ["assert_no_fit_at_test_module_import"]
 since = "1.23.17"
 summary = "A test module must not call .fit, .fit_transform or .fit_predict at import time (module level, class body, decorators, defaults)"
+
+[[gate]]
+name = "flutter_project_files"
+kind = "gate"
+entries = ["assert_flutter_project_files"]
+since = "1.23.28"
+summary = "No unused development dependency, and no colour, orientation or description left over from the template of flutter create"
 
 [[gate]]
 name = "format_warn"
@@ -1247,6 +1268,13 @@ since = "1.22.12"
 summary = "An nginx block with its own add_header repeats every header its enclosing blocks set"
 
 [[gate]]
+name = "nginx_served_files"
+kind = "gate"
+entries = ["assert_nginx_served_files"]
+since = "1.23.28"
+summary = "An nginx location serves what its cache and log lines promise: no stale page, no year of cache without a hash, no silent address"
+
+[[gate]]
 name = "njit_fastmath_nan"
 kind = "gate"
 entries = ["assert_njit_fastmath_nan"]
@@ -1558,6 +1586,13 @@ since = "1.3.0"
 summary = "Every environment variable production code reads via ``os.environ.get(...)``/``os.getenv(...)``/``os.environ[...]`` is documented in the project's"
 
 [[gate]]
+name = "recorded_files_manifest"
+kind = "gate"
+entries = ["assert_recorded_files_are_current"]
+since = "1.23.28"
+summary = "A recorded file says where it came from, and is recorded again when its source has changed"
+
+[[gate]]
 name = "reiterated_iterable_params"
 kind = "gate"
 entries = ["assert_no_reiterated_iterable_params"]
@@ -1632,6 +1667,13 @@ kind = "gate"
 entries = ["assert_writes_have_replay"]
 since = "1.17.0"
 summary = "Runtime writes to a module-level registry"
+
+[[gate]]
+name = "russian_agreement"
+kind = "gate"
+entries = ["assert_russian_agrees"]
+since = "1.23.28"
+summary = "A Russian sentence agrees with itself: «один из ...» has the gender of its noun, and no words stand twice in a row"
 
 [[gate]]
 name = "safe_precommit"
@@ -1960,6 +2002,13 @@ kind = "gate"
 entries = ["assert_tracker_summaries_agree"]
 since = "1.17.0"
 summary = "A tracker's summary tables and headings agree with the rows they summarise"
+
+[[gate]]
+name = "translation_contradictions"
+kind = "gate"
+entries = ["assert_translations_agree"]
+since = "1.23.28"
+summary = "A translation says the same as its original: a comparison points the same way, and a term of the project keeps its word"
 
 [[gate]]
 name = "truncating_discretisation"

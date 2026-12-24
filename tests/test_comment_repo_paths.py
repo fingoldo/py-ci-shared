@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from py_ci_shared._core.git import run_git
 from py_ci_shared.comment_repo_paths import assert_comment_repo_paths, find_comment_repo_path_problems
 
 BOM = b"\xef\xbb\xbf"
@@ -135,3 +136,21 @@ def test_the_scan_does_not_keep_the_trees_it_read(tmp_path):
     _, scan = _scan(root, None, ("scripts",), False)
     assert len(scan.files) == 2
     assert all(f.source == "" and not f.tree.body for f in scan.files)
+
+
+def test_a_document_of_a_sibling_repository_is_named_with_it(tmp_path):
+    here, there = tmp_path / "app", tmp_path / "backend"
+    _corpus(there, {"docs/plan.md": b"x\n"})
+    for args in (("init", "-q"), ("add", "-A"), ("-c", "user.name=a", "-c", "user.email=a@b.c", "commit", "-q", "-m", "a")):
+        run_git(there, *args, check=True)
+    text = b"// see docs/plan.md\n// see backend: docs/plan.md\n// the Backend has docs/gone.md\n// Ask the backend. The rest is in docs/plan.md\n"
+    _corpus(here, {"lib/a.dart": text})
+    given = {"roots": ["docs"], "siblings": {"backend": there}, "sibling_ref": "HEAD", "use_git": False}
+    assert [(f.line, f.message.split(", which ")[1]) for f in find_comment_repo_path_problems(here, **given)] == [
+        (1, "does not exist under the repo root"),
+        (3, "backend does not have at HEAD"),
+        (4, "does not exist under the repo root"),
+    ]
+    # Without the checkout nothing can be said about it.
+    given["siblings"] = {"backend": tmp_path / "elsewhere"}
+    assert [f.line for f in find_comment_repo_path_problems(here, **given)] == [1, 4]

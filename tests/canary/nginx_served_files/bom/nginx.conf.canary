@@ -1,0 +1,10 @@
+﻿http {
+  gzip_static on;
+  log_format main "$remote_addr $request";
+  server {
+    access_log /dev/stdout main;
+    location = /index.html { sub_filter A B; }
+    location /seed/ { add_header Cache-Control "public, max-age=31536000, immutable"; }
+    location = /version.json { expires 1h; }
+  }
+}

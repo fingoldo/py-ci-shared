@@ -383,6 +383,28 @@ CANARIES: dict[str, Canary] = {
             parses=False,
         ),
         Canary(
+            "command_parity",
+            lambda d: _gate("command_parity").assert_command_parity(d, use_git=False),
+            token="without --wasm",
+            parses=False,
+        ),
+        Canary(
+            "nginx_served_files",
+            lambda d: _gate("nginx_served_files").assert_nginx_served_files([d], use_git=False),
+            tokens=("stale-substitution", "cached-without-hash", "cached-entry-file", "address-in-log"),
+        ),
+        Canary(
+            "dart_library_reachability",
+            lambda d: _gate("dart_library_reachability").assert_library_files_are_reached(d, use_git=False),
+            token="lib/forgotten.dart",
+            parses=False,
+        ),
+        Canary(
+            "flutter_project_files",
+            lambda d: _gate("flutter_project_files").assert_flutter_project_files(d, use_git=False),
+            tokens=("seed_lints", "blue of the template", "portrait-primary", "description of the template"),
+        ),
+        Canary(
             "required_variables_are_called_required",
             lambda d: _gate("required_variables_are_called_required").assert_required_variables_are_called_required(d, use_git=False),
             token="SEED_ORIGIN",
@@ -798,6 +820,9 @@ EXEMPT: dict[str, str] = {
     "njit_twin_parity": "runtime comparison of a caller's numba kernel with its py_func, no source corpus to scan; test_njit_twin_parity.py pins it with fake dispatchers and real numba",
     "launch_dtype_audit": "runtime launch-argument check around a caller's CUDA kernel, no source corpus to scan; test_launch_dtype_audit.py pins it with fake kernels and arrays",
     "target_leak_canary": "runtime statistical check over a caller's transformer factory, no source corpus to scan; test_target_leak_canary.py pins it with toy encoders",
+    "recorded_files_manifest": "compares a folder with a second git repository, which a corpus folder cannot hold; covered by test_recorded_files_manifest.py",
+    "russian_agreement": "takes a mapping of texts, not a tree; covered by test_russian_agreement.py",
+    "translation_contradictions": "reads .arb catalogues keyed by locale, like arb_checks; covered by test_translation_contradictions.py",
     "arb_checks": "reads Flutter .arb JSON catalogues keyed by locale; its subject is catalogue parity, covered by test_arb_checks.py",
     "audit_round_format": "Markdown tracker/round bookkeeping, not a code scanner",
     "baseline_hygiene": "audits a baseline file's own notes; subject is a JSON document, not a corpus",
