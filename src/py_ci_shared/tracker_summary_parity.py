@@ -275,6 +275,8 @@ _ID_CELL = re.compile(r"^`?([A-Za-z0-9]+-[A-Za-z]*\d+)`?$")
 _FINDING_HEADING = re.compile(r"^#{2,4}\s+`?([A-Za-z0-9]+-[A-Za-z]*\d+)`?(?=[\s(`:])")
 #: ``... fp_risk: low. Disposition: OPEN.``: the line states the finding's state although something stands in front of it.
 _LATER_DISPOSITION = re.compile(r"(?<=[.;] )(?:\*\*)?Disposition\s*(?:\*\*)?:")
+#: A code span or a quotation: a ``Disposition:`` there is an example, not the finding's state.
+_QUOTED = re.compile(r"`[^`]*`|'[^'\n]*'|\"[^\"\n]*\"")
 _NOT_REPRODUCED = re.compile(r"not[ -]reproduced", re.I)
 
 
@@ -315,7 +317,7 @@ def _heading_claims(lines: list[str], where: str) -> list[tuple[str, str, str, s
             m = _FINDING_HEADING.match(line)
             current = m.group(1) if m else None
         elif current:
-            later = _LATER_DISPOSITION.search(line)
+            later = _LATER_DISPOSITION.search(_QUOTED.sub(lambda m: " " * len(m.group()), line))
             parsed = parse_disposition(line) or (parse_disposition(line[later.start() :]) if later else None)
             if parsed:
                 claims.append((current, parsed[0], f"{where}:{index + 1}", line.strip()))

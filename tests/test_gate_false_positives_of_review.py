@@ -190,3 +190,30 @@ def test_an_imported_module_that_hides_the_gpu_is_reported(tmp_path, imported, e
     root = _tree(tmp_path, files)
     found = find_import_time_global_side_effects(root / "src", imported_by=root / "tests" if imported else None, use_git=False)
     assert len(found) == expected, found
+
+
+def test_a_quoted_disposition_in_a_finding_is_an_example(tmp_path):
+    from py_ci_shared.tracker_summary_parity import disposition_state_problems
+
+    round_file = "## 7-A1 (P2) a finding\n- Evidence: the line `fp_risk: low. Disposition: OPEN.` returns None.\n- **Disposition:** RESOLVED.\n"
+    tracker = "| id | status |\n|---|---|\n| 7-A1 | RESOLVED |\n"
+    assert disposition_state_problems(_tree(tmp_path, {"audits/2026-01-01/7_report.md": round_file, "audits/TRACKER.md": tracker}) / "audits") == []
+
+
+def test_a_glob_over_a_folder_that_cannot_be_listed_fails(tmp_path, monkeypatch):
+    import os
+
+    from py_ci_shared._core import CorpusError
+    from py_ci_shared._core.config import _expand
+
+    _tree(tmp_path, {"src/a.py": "", "src/locked/b.py": ""})
+    real = os.scandir
+
+    def scandir(path="."):
+        if str(path).endswith("locked"):
+            raise PermissionError(13, "denied", str(path))
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    with pytest.raises(CorpusError):
+        _expand(tmp_path, "src/**/*.py")

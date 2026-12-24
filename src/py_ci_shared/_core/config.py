@@ -31,11 +31,13 @@ from .paths import display_root
 import difflib
 import glob as _glob
 import inspect
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from .corpus import refuse_unlistable
 from .errors import ConfigError
 from .source import resolve_cached
 
@@ -310,6 +312,8 @@ def _expand(repo_root: Path, item: str) -> list[Path]:
     if any(ch in item for ch in "*?["):
         # The ROOT is escaped: a checkout under "proj[1]" read "[1]" as a character class and every glob matched
         # nothing (audit 2026-10-03 K-3). A glob that matches nothing is a config error, never an empty corpus.
+        if "**" in item:
+            _listable(repo_root, item)  # glob passes over a folder that it cannot list, and the files in it go unjudged
         pattern = _glob.escape(str(repo_root)) + "/" + item
         found = sorted(Path(p) for p in _glob.glob(pattern, recursive=True) if "__pycache__" not in Path(p).parts)
         if not found:
@@ -317,6 +321,17 @@ def _expand(repo_root: Path, item: str) -> list[Path]:
         resolved_root = repo_root.resolve()
         return [_inside_root(resolved_root, path, item) for path in found]
     return [_inside_root(repo_root.resolve(), repo_root / item, item)]
+
+
+def _listable(repo_root: Path, item: str) -> None:
+    """Raise ``CorpusError`` for a folder below the fixed start of the glob *item* that cannot be listed."""
+    start = repo_root
+    for part in Path(item).parts:
+        if any(ch in part for ch in "*?["):
+            break
+        start = start / part
+    for _, folders, _ in os.walk(start, onerror=refuse_unlistable(repo_root)):
+        folders[:] = [name for name in folders if not name.startswith(".") and name != "__pycache__"]
 
 
 def _inside_root(resolved_root: Path, path: Path, item: str) -> Path:
