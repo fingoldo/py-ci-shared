@@ -148,18 +148,18 @@ Finding ids of rounds 2026-11-10 (`NN-Rk`), 2026-11-11 (`NN-Sk`) and 2026-11-16 
 | 50-U2 | P2 | The mining skipped mlframe's fix commits: the report says there are none in the window, but there are hundreds | RESOLVED. The mining over mlframe's `origin/master` was done in the second wave: 954 fix commits, report 50b_new_gate_mining_mlframe.md. |
 | 50-U3 | P3 | api_floor misses Path.write_text(newline=) when the path is held in a variable, though its docstring names that API as a motivating break | RESOLVED in a747b47. Methods on a variable whose class is known are found. |
 | 50-U4 | P3 | api_floor does not accept an early-exit version guard (`if not hasattr(...): pytest.skip(...)`), so a correctly guarded test is reported | RESOLVED in a747b47. A guard that leaves the function early is a guard. |
-| 50-U5 | P2 | `cuda_fallback_logged` passes a device fallback that only a DEBUG or INFO line tells about | OPEN. |
-| 50-U6 | P2 | `oof_buffer_zero_init` sees only a buffer whose name says oof or holdout; 88 repaired buffers of mlframe had other names | OPEN. |
-| 50-U7 | P3 | `hash_fed_by_array_copy` accepts the rewrite that its own docstring calls broken (`.data` without the `uint8` view) | OPEN. |
-| 50-U8 | P2 | `njit_fastmath_nan` and `njit_unsupported_calls` judge no kernel of a module that imports a numba fallback | OPEN. |
-| 50-U9 | P3 | `init-rewrites-param` of `ml_api_contracts` misses a parameter that is rebound before it is stored | OPEN. |
+| 50-U5 | P2 | `cuda_fallback_logged` passes a device fallback that only a DEBUG or INFO line tells about | RESOLVED in 7fb1127. A DEBUG or INFO line is no notice of a fallback. |
+| 50-U6 | P2 | `oof_buffer_zero_init` sees only a buffer whose name says oof or holdout; 88 repaired buffers of mlframe had other names | RESOLVED in 9e8936a. Any buffer filled at the validation rows is judged. |
+| 50-U7 | P3 | `hash_fed_by_array_copy` accepts the rewrite that its own docstring calls broken (`.data` without the `uint8` view) | RESOLVED in 9e8936a. A raw .data or memoryview of an array fed to a hash is reported, and the xxhash names are complete. |
+| 50-U8 | P2 | `njit_fastmath_nan` and `njit_unsupported_calls` judge no kernel of a module that imports a numba fallback | RESOLVED in b4f3f73. A fallback import no longer hides the kernels. |
+| 50-U9 | P3 | `init-rewrites-param` of `ml_api_contracts` misses a parameter that is rebound before it is stored | RESOLVED in 9e8936a. A parameter rebound above the store is reported. |
 | 50-U10 | P2 | New gate: the same call again with fewer arguments after `except TypeError` | OPEN. |
-| 50-U11 | P2 | `ca.unread_declared_field` gives up on the whole tree at the first `asdict`, `vars` or `__dict__`: it can report nothing in any of the six consumers | OPEN. |
-| 50-U12 | P2 | `import_time_global_side_effects(imported_by=...)` checks almost nothing when the root is a subpackage; mlframe calls it that way | OPEN. |
+| 50-U11 | P2 | `ca.unread_declared_field` gives up on the whole tree at the first `asdict`, `vars` or `__dict__`: it can report nothing in any of the six consumers | RESOLVED in bbc8ec2. Reads are taken from the syntax tree; the word asdict no longer silences the tree. |
+| 50-U12 | P2 | `import_time_global_side_effects(imported_by=...)` checks almost nothing when the root is a subpackage; mlframe calls it that way | RESOLVED in 9e8936a. The packages above the root are part of each module name. |
 | 50-U13 | P2 | A module that hides the GPU on import and is imported by a test falls between two gates; mlframe runs both and lost 80 GPU tests | OPEN. |
-| 50-U14 | P3 | `import_side_effects` reports a write inside `if __name__ == "__main__":` as a write on import | OPEN. |
-| 50-U15 | P2 | A patch of a name that the module does not have, with the error switched off (`raising=False`, `create=True`), is seen by neither patch gate | OPEN. |
-| 50-U16 | P1 | `stub_signature_parity` judges almost no stub when its root is the tests folder, and all six places that wire it, this package included, give it the t | OPEN. |
+| 50-U14 | P3 | `import_side_effects` reports a write inside `if __name__ == "__main__":` as a write on import | RESOLVED in 9e8936a. The block under the main guard is not run by an import. |
+| 50-U15 | P2 | A patch of a name that the module does not have, with the error switched off (`raising=False`, `create=True`), is seen by neither patch gate | RESOLVED in 094592d. A second rule reports the silenced patch of a missing name. |
+| 50-U16 | P1 | `stub_signature_parity` judges almost no stub when its root is the tests folder, and all six places that wire it, this package included, give it the t | RESOLVED in a2d8904. The replaced function is looked up in the project around the tests. |
 | 50-U17 | P3 | New gate: a test that searches a folder for offenders passes, or skips itself, when the folder is gone | OPEN. |
 | 51-U1 | P2 | Required-literal prefilter misses regex hex and unicode escapes, so the secret gate reports a committed match as clean | RESOLVED in e89416e. An escape with a number behind it gives no required literal, so such a shape is matched against every file. |
 | 51-U2 | P3 | The operand gate prints the literal credential from the test source | RESOLVED in 349250d. Literal text is printed as `<N characters>`; the name of a variable stays readable. The keys of the allowlist do not move. |

@@ -75,7 +75,7 @@ deserves a new gate.
   none (`J/spy_mini`). It has no live finding today.
 - **Alternative reading:** the docstring is right ("The whole tree is scanned so a test's target resolves to its `def`", usage with `"."`), so the callers use a wrong root. I still rate it P1: six of six callers made the same
   mistake, among them the package that owns the gate, and the gate tells nobody.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in a2d8904. The replaced function is looked up in the project around the tests.
 
 ## 50-U5 (P2) `cuda_fallback_logged` passes a device fallback that only a DEBUG or INFO line tells about
 
@@ -134,7 +134,7 @@ deserves a new gate.
   is not proposed. A handler with `return None` is the documented decline of the mlframe twins and stays out.
 - **Alternative reading:** line 9 of the docstring defines logging as any call on `logger`, so the code does what it says. Then the defect is that
   the definition is weaker than the reason two lines above it.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in 7fb1127. A DEBUG or INFO line is no notice of a fallback.
 
 ## 50-U6 (P2) `oof_buffer_zero_init` sees only a buffer whose name says oof or holdout; 88 repaired buffers of mlframe had other names
 
@@ -182,7 +182,7 @@ deserves a new gate.
   6 findings.
 - **Alternative reading:** the docstring gives the name as part 1 of the rule. But it blames the false positives of the naive scan on "locally built
   full-partition `KFold` objects", which is part 2; without the name condition I found no false hit.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in 9e8936a. Any buffer filled at the validation rows is judged.
 
 ## 50-U8 (P2) `njit_fastmath_nan` and `njit_unsupported_calls` judge no kernel of a module that imports a numba fallback
 
@@ -211,7 +211,7 @@ deserves a new gate.
   part of the name and see such kernels. No new finding of `njit_fastmath_nan` on the newest mlframe, autopsia, social or pyutilz with the wider lookup.
 - **Limit:** the other commit of this class, 660444b9d (a kernel under full fastmath calls a helper that tests NaN), stays out: the docstring excludes
   callees.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in b4f3f73. A fallback import no longer hides the kernels.
 
 ## 50-U10 (P2) New gate: the same call again with fewer arguments after `except TypeError`
 
@@ -321,7 +321,7 @@ deserves a new gate.
 - **Alternative reading:** the comment and the docstring state the exception ("A tree that reads its dataclasses generically ... nothing is flagged
   there"), so the code does what it says and never gives a false hit. But an exception that covers every repository in use leaves no scanner. If it
   stays, the scanner should at least say "switched off by `<file>:<line>`".
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in bbc8ec2. Reads are taken from the syntax tree; the word asdict no longer silences the tree.
 
 ## 50-U12 (P2) `import_time_global_side_effects(imported_by=...)` checks almost nothing when the root is a subpackage; mlframe calls it that way
 
@@ -355,7 +355,7 @@ deserves a new gate.
 - **Alternative reading:** the docstring (lines 41-44) says "matched by its dotted path from `root`'s own name", so a caller could know that the root must be the top
   package. But the wrong root gives no error, and the audit that introduced the gate measured mlframe with `src/mlframe` and the consumer then
   narrowed the root to the folder in question, which is the natural thing to do.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in 9e8936a. The packages above the root are part of each module name.
 
 ## 50-U13 (P2) A module that hides the GPU on import and is imported by a test falls between two gates; mlframe runs both and lost 80 GPU tests
 
@@ -458,7 +458,7 @@ deserves a new gate.
 - **Not seen by it:** a name that another function of the module still reads (fae8e63a8), and a kernel bound at import time (the other sites of 0bb3a527a).
 - **Alternative reading:** both docstrings state their limits, so this is a gap between two gates and not a bug in one. It is not NEW-49 (WON'T FIX): that row rejects a rule about names
   that the module HAS as a re-export, where a patch may be there so that something is not called. Here the name does not exist and the patch cannot act.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in 094592d. A second rule reports the silenced patch of a missing name.
 
 ## 50-U7 (P3) `hash_fed_by_array_copy` accepts the rewrite that its own docstring calls broken (`.data` without the `uint8` view)
 
@@ -498,7 +498,7 @@ deserves a new gate.
   `xxh3_64_intdigest(a.tobytes())` is not. No live call is hidden by that today. BEHAVIOUR CHANGE: 2 findings in mlframe.
 - **Alternative reading:** the gate is named after the copy, and this form makes none. Then the rule belongs in a gate of its own; what cannot stay is a
   test that lists the form as clean beside a docstring that calls it broken.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in 9e8936a. A raw .data or memoryview of an array fed to a hash is reported, and the xxhash names are complete.
 
 ## 50-U9 (P3) `init-rewrites-param` of `ml_api_contracts` misses a parameter that is rebound before it is stored
 
@@ -536,7 +536,7 @@ deserves a new gate.
   social, pyutilz, finance and llm_bench: 0. BEHAVIOUR CHANGE: 2 findings in mlframe.
 - **Alternative reading:** the docstring says "anything but the bare parameter p", and `self.p = p` is the bare name. But it gives the
   `get_params`/`clone` round trip as the reason, and that breaks in both spellings.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in 9e8936a. A parameter rebound above the store is reported.
 
 ## 50-U14 (P3) `import_side_effects` reports a write inside `if __name__ == "__main__":` as a write on import
 
@@ -567,7 +567,7 @@ deserves a new gate.
   public, so whoever reuses it gets the same false hits: with it, 2 of the 8 device-mask hits of my first count for 50-U13 were `__main__` blocks.
 - **Proposed fix:** in `_import_time_nodes`, for a node with `is_main_guard(node)` go on with `node.orelse` only; a test for the block and one for its
   `else`. No green consumer turns red: a baseline entry for such a line would become stale, and no consumer copy has such a line.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in 9e8936a. The block under the main guard is not run by an import.
 
 ## 50-U17 (P3) New gate: a test that searches a folder for offenders passes, or skips itself, when the folder is gone
 
