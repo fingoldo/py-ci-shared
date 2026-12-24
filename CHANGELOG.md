@@ -163,6 +163,7 @@ v1.23.27 was tagged but never published (its Release run failed on lint and type
 - Fix: `import_time_global_side_effects(imported_by=...)` works with a root inside packages, and `import_side_effects` skips the `__main__` block.
 - **Behaviour change:** `patch_target_read_at_call` also reports a patch with `raising=False` or `create=True` of a name the module does not have. What to do: patch where the code now is, or mark the line `# audit-exempt: patch_target_read_at_call -- <reason>`.
 - **Behaviour change:** `import_time_global_side_effects(imported_by=...)` also reports a module-level write that hides a GPU (`*_VISIBLE_DEVICES`, `*DISABLE_GPU`, `NUMBA_DISABLE_*`). What to do: move it under `__main__`.
+- **Behaviour change:** new code audit scanner `typeerror_retry_with_fewer_arguments`: a call repeated with fewer arguments after `except TypeError`. What to do: decide by signature, or mark the handler `# audit-exempt: typeerror_retry_with_fewer_arguments -- <reason>`.
 
 ## 1.23.27
 

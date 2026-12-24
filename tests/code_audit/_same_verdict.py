@@ -54,6 +54,7 @@ KNOWN = {
 READS_THE_MARKER = frozenset(
     {
         "additive_epsilon_denominator",
+        "typeerror_retry_with_fewer_arguments",
         "bare_except",
         "comment_names_missing_symbol",
         "credential_shaped_log_arg",
