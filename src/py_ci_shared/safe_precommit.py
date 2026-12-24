@@ -27,7 +27,8 @@ move and goes along, or it comes after it and is seen. The way back is the same:
 * The directory holds a patch with all the changes from before the first file is moved until everything is back. After a run that was killed, every
   following run prints the banner, until the changes are back or the patch is deleted. Ctrl+C waits until the changes are back.
 * While one run has unstaged changes out, a second one in the same checkout waits for it, for 60 s at most, and says which files it holds. ``git commit -a``
-  reads the working tree before its hooks start: when the changes were out at that moment, the commit would lack them, so it is refused.
+  and ``git commit <paths>`` read the working tree before their hooks start: when changes they ask for were out at that moment, the commit is refused.
+* A run that goes on after these 60 s still moves no file while the other one does.
 
 The commit or the push then goes on as its hooks decided, except in two cases. When the unstaged changes cannot be taken out, no hook has run: whatever
 was taken out is put back and the run fails. And when a change could not be put back because HEAD or the index moved, a commit fails with the reason: git
@@ -53,8 +54,10 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import fnmatch
 import logging
 import os
+import re
 import sys
 from collections.abc import Callable, Collection, Generator
 from pathlib import Path
@@ -64,11 +67,14 @@ from ._core.command_line import usage_error
 from ._core.console import write_text
 from ._core.file_lock import file_lock
 from ._core.rewrite import delete_file
-from ._unstaged_files import RESTORE, RUNNING, Patch, Stash, file_names, has_ended, pid_of, print_banner, run_git, write_down
+from ._unstaged_files import LAST, RESTORE, RUNNING, Patch, Stash, file_names, has_ended, pid_of, print_banner, run_git, write_down
 
 __all__ = ["UNRESTORED_DIR", "main", "patch_stash_restore"]
 
 logger = logging.getLogger(__name__)
+
+#: Options of ``git commit`` whose value is the next word.
+_WITH_VALUE = re.compile(r"-[A-Za-z]*[mFCct]|--(?:message|file|author|date|template|trailer|cleanup|fixup|squash|reuse-message|reedit-message)")
 
 #: Where unstaged changes that are not in the working tree are kept, relative to the repository's git dir.
 UNRESTORED_DIR = "safe-precommit-unrestored"
@@ -94,15 +100,15 @@ def _report_stopped_runs(sfo: ModuleType, folder: Path) -> None:
         if not has_ended(copy):
             continue
         try:
-            stash, missing = Stash.of_an_ended_run(sfo, copy)
+            stash, missing = Stash.of_an_ended_run(sfo, copy, folder)
         except (OSError, sfo.FatalError) as exc:
             sfo.logger.warning("%s holds unstaged changes of a run that was stopped, and it cannot be read: %s", copy, exc)
             continue
-        if not missing:
+        if not missing and not stash.unclear:
             stash.restore([])  # which removes the rest of that run
             continue
         ending = "This is printed until they are back. If nobody needs them any more, delete that patch.\n"
-        print_banner("A RUN THAT WAS STOPPED LEFT UNSTAGED CHANGES OUT of the working tree.", missing, copy, stash.files, ending)
+        print_banner("A RUN THAT WAS STOPPED LEFT UNSTAGED CHANGES OUT of the working tree.", missing + stash.unclear, copy, stash.files, ending)
 
 
 def _some(names: Collection[str]) -> str:
@@ -190,15 +196,73 @@ def _unstaged(sfo: ModuleType) -> "tuple[str, bytes]":
     return tree, changes if retcode == 1 and changes.strip() else b""  # git does not always show a difference that is only in the line endings
 
 
-def _refuse_a_commit_without(sfo: ModuleType, away: dict[str, str]) -> None:
-    """End a ``git commit -a`` that lacks changes in *away*. Git reads the working tree for it before the hooks start, into ``index.lock``."""
-    if os.path.basename(os.environ.get("GIT_INDEX_FILE", "")) != "index.lock":
+def _given_back_since(folder: Path, index: Path) -> dict[str, str]:
+    """What the last run had out, like :func:`_holds`, when it was put back after git wrote *index*: that commit may have been made without it."""
+    note = folder.with_name(LAST)
+    try:
+        if note.stat().st_mtime_ns <= index.stat().st_mtime_ns:
+            return {}
+        tree, *names = note.read_bytes().split(b"\0")
+    except OSError as exc:
+        logger.debug("no word of an earlier run: %s", exc)
+        return {}
+    return dict.fromkeys(map(os.fsdecode, names), tree.decode("ascii", "replace"))
+
+
+def _command_line(pid: int) -> list[str]:
+    """The arguments behind ``commit`` in the command line of the git process *pid*; empty when it cannot be read."""
+    try:
+        import psutil
+    except ImportError as exc:
+        logger.debug("%s", exc)
+        return []
+    try:
+        words = psutil.Process(pid).cmdline()
+    except (psutil.Error, OSError) as exc:
+        logger.debug("the command line of git cannot be read: %s", exc)
+        return []
+    return words[words.index("commit") + 1 :] if "commit" in words else []
+
+
+def _asked_for(names: Collection[str], words: list[str]) -> "list[str] | None":
+    """Which of *names* a ``git commit`` with the arguments *words* takes from the working tree. None when the arguments do not say it."""
+    top = os.getcwd()
+    paths = {name: os.path.normcase(os.path.normpath(os.path.join(top, name))) for name in names}
+    found: dict[str, None] = {}
+    value = False
+    for word in words:
+        if value or not word:  # the message, the author and the like
+            value = False
+        elif word.startswith((":", "--pathspec-from-file")):
+            return None
+        elif word.startswith("-"):
+            value = _WITH_VALUE.fullmatch(word) is not None
+        else:
+            asked = os.path.normcase(os.path.normpath(os.path.join(top, os.environ.get("GIT_PREFIX", ""), word)))
+            for name, path in paths.items():
+                if path == asked or path.startswith(asked + os.sep) or fnmatch.fnmatchcase(path, asked):
+                    found[name] = None
+    return list(found) if words else None
+
+
+def _refuse_a_commit_without(sfo: ModuleType, folder: Path, away: dict[str, str]) -> None:
+    """End a commit that lacks changes in *away* although it was asked for them. Git reads the working tree before the hooks start: for ``git commit -a`` into
+    ``index.lock``, for ``git commit <paths>`` into ``next-index-<pid>.lock``."""
+    index = Path(os.environ.get("GIT_INDEX_FILE", ""))
+    by_path = re.fullmatch(r"next-index-(\d+)\.lock", index.name)
+    if index.name != "index.lock" and not by_path:
         return
+    away = {**_given_back_since(folder, index), **away}
     lacking: list[str] = []
     for tree in dict.fromkeys(away.values()):
         code, output, _ = run_git(sfo, "diff-index", "--cached", "--name-only", "-z", "--no-ext-diff", tree, "--")
         changed = file_names(output) if code == 0 else []
         lacking += [name for name, its_tree in away.items() if its_tree == tree and name not in changed]
+    if lacking and by_path:
+        asked = _asked_for(lacking, _command_line(int(by_path.group(1))))
+        if asked is None:
+            sfo.logger.warning("The unstaged changes of %s were out when git read the working tree. If this commit names one, it lacks them.", _some(lacking))
+        lacking = asked or []
     if lacking:
         raise sfo.FatalError(
             f"git read the working tree for this commit while another run had the unstaged changes of {_some(lacking)} out of it, so the commit would not "
@@ -218,7 +282,7 @@ def _patched_unstaged_changes_cleared(sfo: ModuleType, committing: bool = False)
         with contextlib.ExitStack() as turn:
             away = turn.enter_context(_turn(sfo, folder))
             if committing:
-                _refuse_a_commit_without(sfo, away)
+                _refuse_a_commit_without(sfo, folder, away)
             _report_stopped_runs(sfo, folder)
             tree, changes = _unstaged(sfo)
             if not changes:
@@ -291,13 +355,13 @@ def _restore(sfo: ModuleType, copy: Path) -> int:
         if copy.name.startswith(RUNNING) and not has_ended(copy):
             return usage_error("safe-precommit", f"the run that wrote {copy.name} (pid {pid_of(copy)}) is still at work, and it puts these changes back itself")
         try:
-            stash, missing = Stash.of_an_ended_run(sfo, copy)
+            stash, missing = Stash.of_an_ended_run(sfo, copy, Path(git_dir, UNRESTORED_DIR))
         except sfo.FatalError as exc:
             return usage_error("safe-precommit", str(exc))
         stash.restore(missing)
     back = len(stash.placed) - len(stash.unrestored)
     write_text(f"{back} of {len(stash.placed)} file(s) have their unstaged changes back.\n")
-    return 1 if stash.unrestored or stash.marked else 0
+    return 1 if stash.unrestored or stash.marked or stash.unclear else 0
 
 
 def main(argv: list[str] | None = None) -> int:

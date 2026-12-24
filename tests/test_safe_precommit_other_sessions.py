@@ -315,6 +315,36 @@ def test_a_run_killed_between_two_steps_can_be_put_back(checkout, monkeypatch, c
     assert checkout.file.read_text() == checkout.quiet.read_text() == _MINE and not checkout.folder.exists()
 
 
+@pytest.mark.parametrize("folder", ["with its files", "only the patch"])
+def test_a_change_that_is_back_is_not_written_a_second_time(checkout, monkeypatch, capsys, folder):
+    """git finds a place for one more row in a table of equal rows, so a file that had its change passed as one that lacks it."""
+    import pre_commit.staged_files_only as sfo
+
+    from py_ci_shared import _unstaged_files, safe_precommit
+
+    rows = ["GRID = [\n", *["    (0, 0, 0),\n"] * 5, "]\n"]
+    _write(checkout.quiet, "".join(rows))
+    _git(checkout.repo, "add", "quiet.txt")
+    changed = "".join([*rows[:3], *rows[2:]])
+    _write(checkout.quiet, changed)
+    with monkeypatch.context() as run:
+        run.setattr(_unstaged_files.os, "getpid", lambda: 99999999)
+        left = _unstaged_files.write_down(sfo, str(checkout.cache), checkout.folder, *safe_precommit._unstaged(sfo))
+    left.take_out()
+    left._bring_back("quiet.txt")  # and then the run is killed
+    if folder == "only the patch":
+        shutil.rmtree(left.files)
+    assert checkout.quiet.read_text() == changed and checkout.file.read_text() == _BASE
+    monkeypatch.setattr(_unstaged_files, "_probe_pid", lambda pid, started: pid != 99999999)
+    checkout.run()
+    command = _command(capsys.readouterr().err)
+    assert safe_precommit.main(command) == (1 if folder == "only the patch" else 0)
+    said = capsys.readouterr()
+    assert "1 of 1 file(s) have their unstaged changes back" in said.out
+    assert checkout.quiet.read_text() == changed and checkout.file.read_text() == _MINE
+    assert checkout.folder.exists() is ("\n  quiet.txt\n" in said.err) is (folder == "only the patch")
+
+
 def test_the_command_keeps_both_versions_of_a_binary_file(checkout, capsys):
     from py_ci_shared.safe_precommit import main
 
@@ -419,14 +449,137 @@ def test_a_commit_of_everything_is_refused_when_it_lacks_changes_that_were_out(c
 
     checkout.run(hooks=hooks)
     assert sorted(away) == ["quiet.txt", "sub/mine.txt"]
-    safe_precommit._refuse_a_commit_without(sfo, away)  # no `git commit -a`
+    safe_precommit._refuse_a_commit_without(sfo, checkout.folder, away)  # no `git commit -a`
     monkeypatch.setenv("GIT_INDEX_FILE", str(index))
     if complete:
         subprocess.run(["git", "add", "-u"], cwd=checkout.repo, env={**git_env(), "GIT_INDEX_FILE": str(index)}, check=True, capture_output=True)
-        safe_precommit._refuse_a_commit_without(sfo, away)
+        safe_precommit._refuse_a_commit_without(sfo, checkout.folder, away)
         return
     with pytest.raises(FatalError, match=r"unstaged changes of quiet.txt, sub/mine.txt out of it, so the commit would not contain them. Commit again"):
-        safe_precommit._refuse_a_commit_without(sfo, away)
+        safe_precommit._refuse_a_commit_without(sfo, checkout.folder, away)
+
+
+@pytest.mark.parametrize(
+    ("words", "refused"),
+    [
+        (["-o", "sub/mine.txt", "staged.txt", "-m", "B"], "sub/mine.txt"),
+        (["-am", "quiet.txt", "sub"], "sub/mine.txt"),  # the name in the message is none that it asked for
+        (["--", "*.txt"], "quiet.txt, sub/mine.txt"),
+        (["staged.txt", "-m", "B"], ""),
+        ([":/quiet.txt"], None),
+        ([], None),
+    ],
+    ids=["a file", "a directory", "a pattern", "another file", "a magic word", "unknown"],
+)
+def test_a_commit_by_path_is_refused_when_it_names_a_file_that_was_out(checkout, monkeypatch, caplog, words, refused):
+    """git reads the named files from the working tree into ``next-index-<pid>.lock``. The commit went through with exit 0 and without the change."""
+    import pre_commit.staged_files_only as sfo
+    from pre_commit.errors import FatalError
+
+    from py_ci_shared import safe_precommit
+
+    index = checkout.repo / ".git" / "next-index-4711.lock"
+    shutil.copy(checkout.repo / ".git" / "index", index)
+    tree = _git(checkout.repo, "write-tree").strip()
+    monkeypatch.setenv("GIT_INDEX_FILE", str(index))
+    monkeypatch.setattr(safe_precommit, "_command_line", lambda pid: words if pid == 4711 else [])
+    away = dict.fromkeys(("quiet.txt", "sub/mine.txt"), tree)
+    if refused:
+        with pytest.raises(FatalError, match=f"unstaged changes of {refused} out of it"):
+            safe_precommit._refuse_a_commit_without(sfo, checkout.folder, away)
+        return
+    safe_precommit._refuse_a_commit_without(sfo, checkout.folder, away)
+    assert ["If this commit names one, it lacks them" in line for line in _warnings(caplog)] == ([True] if refused is None else [])
+
+
+def test_the_command_line_of_a_process_is_read_behind_the_word_commit():
+    from py_ci_shared.safe_precommit import _command_line
+
+    waits = [sys.executable, "-c", "import sys; sys.stdin.read()"]
+    for words, expected in ((["commit", "-o", "F.py"], ["-o", "F.py"]), (["push"], [])):
+        with subprocess.Popen([*waits, *words], stdin=subprocess.PIPE) as process:
+            assert _command_line(process.pid) == expected
+            process.communicate(b"")
+    assert _command_line(99999999) == []
+
+
+@pytest.mark.parametrize("read_before", [True, False])
+def test_a_commit_that_read_the_tree_before_the_changes_came_back_is_refused(checkout, monkeypatch, read_before):
+    """Its hook needs a second or more to start. When the other run ended in that time, nobody waited, and nothing was out any more."""
+    import pre_commit.staged_files_only as sfo
+    from pre_commit.errors import FatalError
+
+    from py_ci_shared import _unstaged_files, safe_precommit
+
+    index = checkout.repo / ".git" / "index.lock"
+    checkout.run(hooks=lambda: shutil.copy(checkout.repo / ".git" / "index", index))
+    back = checkout.folder.with_name(_unstaged_files.LAST).stat().st_mtime
+    os.utime(index, (back, back - 1 if read_before else back + 1))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(index))
+    if read_before:
+        with pytest.raises(FatalError, match=r"unstaged changes of quiet.txt, sub/mine.txt out of it"):
+            safe_precommit._refuse_a_commit_without(sfo, checkout.folder, {})
+    else:
+        safe_precommit._refuse_a_commit_without(sfo, checkout.folder, {})
+
+
+@pytest.mark.parametrize("first_back", [0, 1])
+@pytest.mark.parametrize("locks", [True, False], ids=["locks", "no locks"])
+def test_two_runs_that_take_the_same_file_out_at_the_same_moment_lose_nothing(checkout, monkeypatch, first_back, locks):
+    """The second one put its index version where the first had just taken the file away, and the first then moved that one over the only copy of the change."""
+    import contextlib
+
+    import pre_commit.staged_files_only as sfo
+
+    from py_ci_shared import _unstaged_files, safe_precommit
+
+    if locks:  # held by this very process, so the second run would wait for itself
+        monkeypatch.setattr(_unstaged_files, "_MOVING_S", 0.0)
+    else:
+        monkeypatch.setattr(_unstaged_files, "file_lock", lambda *args: contextlib.nullcontext(True))
+    runs = [_unstaged_files.write_down(sfo, str(checkout.cache), checkout.folder, *safe_precommit._unstaged(sfo)) for _ in range(2)]
+    make_room, busy = _unstaged_files.Stash._make_room, [True]
+
+    def between(self, name: str) -> None:
+        if self is runs[0] and busy:
+            busy.clear()
+            runs[1].take_out()
+        make_room(self, name)
+
+    monkeypatch.setattr(_unstaged_files.Stash, "_make_room", between)
+    runs[0].take_out()
+    assert checkout.file.read_text() == checkout.quiet.read_text() == _BASE
+    runs[first_back].put_back()
+    runs[1 - first_back].put_back()
+    assert checkout.file.read_text() == checkout.quiet.read_text() == _MINE and not checkout.folder.exists()
+
+
+def test_a_version_that_was_taken_a_moment_ago_does_not_give_way_to_an_index_version(tmp_path, monkeypatch, caplog):
+    """A run took a newly saved file away to replace it, another one put its index version there, and the saved lines were deleted."""
+    from py_ci_shared._unstaged_files import _give_back, look_at
+
+    monkeypatch.chdir(tmp_path)
+    other, place = tmp_path / "other.txt", tmp_path / "a.txt"
+    for there, stays in ((_BASE, True), (_CLASH, False)):
+        _write(other, _LATER)
+        _write(place, _BASE)
+        index = look_at("a.txt")
+        _write(place, there)
+        _give_back(str(other), "a.txt", index)
+        assert other.exists() is stays and place.read_text() == there
+        assert [str(other) in record.getMessage() for record in caplog.records] == [True]  # nothing is said about the second one
+
+
+def test_a_save_with_only_a_part_of_the_change_is_kept_and_named(checkout, caplog):
+    """Another session took a debug line out again and saved the whole file; the line came back without a word."""
+    wanted = _BASE.replace("line 5\n", "line 5 WANTED\n")
+    _write(checkout.quiet, wanted.replace("line 15\n", "line 15\nprint('debug')\n"))
+    saved = wanted.replace("line 28\n", "line 28 NEW\n")
+    checkout.run(hooks=lambda: _write(checkout.quiet, saved))
+    text = checkout.quiet.read_text()
+    assert "print('debug')\n" in text and "line 28 NEW\n" in text and checkout.kept() == [saved]
+    (warning,) = _warnings(caplog)
+    assert warning.startswith("quiet.txt was saved while the hooks ran with only a part of its unstaged change") and "-replaced" in warning
 
 
 def test_a_long_list_of_files_is_cut():

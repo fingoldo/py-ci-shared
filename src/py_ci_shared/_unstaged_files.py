@@ -26,6 +26,7 @@ from typing import Any, NamedTuple
 
 from ._core.baseline import replace_file
 from ._core.console import write_text
+from ._core.file_lock import file_lock
 from ._core.rewrite import delete_file, full_path, place_file, take_file
 from ._core.scratch import remove_tree
 from .host_gate_lock import _probe_pid, _process_create_time
@@ -34,6 +35,12 @@ logger = logging.getLogger(__name__)
 
 #: The name of a patch starts with this while the run that made it is at work.
 RUNNING = "running-"
+
+#: Beside the folder of the patches: the lock that a run holds while it moves files, and the names that the last run put back, with the tree they were cut from.
+MOVING, LAST = "safe-precommit-moving.lock", "safe-precommit-last"
+
+#: How long a run waits for another one that is moving files. It goes on after that, since nothing is written over anyway.
+_MOVING_S = 60.0
 
 #: The option of ``safe_precommit`` that the banner names.
 RESTORE = "--restore"
@@ -114,15 +121,6 @@ class Patch:
     def deletes(self, name: str) -> bool:
         return b"\ndeleted file mode " in self.parts[name].partition(b"\n@@")[0]
 
-    def missing(self) -> list[str]:
-        """The files that do not have their change now. The deletion of a file that has another content by now is not among them: there is nothing to save."""
-        names = list(self.parts)
-        if self.applies(names, "--check"):
-            return names
-        if self.applies(names, "--check", "--reverse"):
-            return []
-        return [name for name in names if self.applies([name], "--check") or not (self.deletes(name) or self.applies([name], "--check", "--reverse"))]
-
 
 class _Look(NamedTuple):
     """What stands at a path, in enough detail to say whether it is still the same."""
@@ -184,13 +182,29 @@ def _merge(sfo: ModuleType, now: str, before: str, unstaged: str, into: str, mar
     return True
 
 
+def _hunks(sfo: ModuleType, before: str, after: str) -> "set[tuple[bytes, bytes]]":
+    """The changes from one file to another: which lines of *before* went, and what came for them."""
+    options = ("--no-color", "--no-ext-diff", "--no-textconv", "--ignore-cr-at-eol", "-U0")
+    _, output, _ = run_git(sfo, "diff", "--no-index", *options, _shown(before), _shown(after), **_SHIELD)
+    found: list[tuple[bytes, bytes]] = []
+    for line in output.splitlines(keepends=True):
+        header = re.match(rb"@@ -(\S+) ", line)
+        if header:
+            found.append((header.group(1), b""))
+        elif found and line.startswith(b"+"):
+            found[-1] = (found[-1][0], found[-1][1] + line[1:].rstrip(b"\r\n") + b"\n")
+    return set(found)
+
+
 class Stash:
     """The unstaged changes of one run: moved out of the working tree before the hooks, moved back after them.
 
     What was done with a file can be read from the disk at any moment, so an exception, Ctrl+C included, may come between any two steps."""
 
-    def __init__(self, sfo: ModuleType, patch: Patch, copy: Path, by_hand: bool = False) -> None:
+    def __init__(self, sfo: ModuleType, patch: Patch, copy: Path, folder: Path, by_hand: bool = False) -> None:
         self.sfo = sfo
+        #: The folder of all runs in this checkout.
+        self.folder = folder
         self.patch = patch
         #: The patch that outlives this process: if it is killed, the next run finds it.
         self.copy = copy
@@ -207,24 +221,70 @@ class Stash:
         self.made: list[str] = []
         #: Files whose version from while the hooks ran gave way to the unstaged one, and where it is now (None: the file was gone).
         self.replaced: dict[str, str | None] = {}
+        #: Those of them that hold a part of the unstaged change: the program that saved them knew it, and may have taken the rest out on purpose.
+        self.partly: set[str] = set()
         #: Files that got conflict markers.
         self.marked: dict[str, None] = {}
         #: Files whose unstaged change is not back.
         self.unrestored: list[str] = []
         #: Files that had been deleted, and whose content is another one now, so that they stay.
         self.undeleted: list[str] = []
+        #: Files of an ended run of which nobody can say whether they have their change.
+        self.unclear: list[str] = []
 
     @classmethod
-    def of_an_ended_run(cls, sfo: ModuleType, copy: Path) -> "tuple[Stash, list[str]]":
+    def of_an_ended_run(cls, sfo: ModuleType, copy: Path, folder: Path) -> "tuple[Stash, list[str]]":
         """The run that left the patch *copy*, and the files whose change is still missing in the working tree. What is kept of the other ones is deleted."""
         patch = Patch(sfo, str(copy))
-        missing = patch.missing()
-        stash = cls(sfo, patch, copy, by_hand=True)
-        for name in patch.parts.keys() - set(missing):
-            delete_file(stash._held(name))
-        if missing and len(missing) < len(patch.parts):
-            patch.write(copy, missing)
+        stash = cls(sfo, patch, copy, folder, by_hand=True)
+        out = {name: stash._is_out(name) for name in patch.parts}
+        remove_tree(full_path(stash.work))
+        missing = [name for name, answer in out.items() if answer]
+        stash.unclear = [name for name, answer in out.items() if answer is None]
+        for name, answer in out.items():
+            if answer is False:
+                delete_file(stash._held(name))
+        left = missing + stash.unclear
+        if left and len(left) < len(patch.parts):
+            patch.write(copy, left)
         return stash, missing
+
+    def _is_out(self, name: str) -> "bool | None":
+        """Whether a file of an ended run lacks its change now; None when that cannot be told.
+
+        The files answer first. In a run of equal lines, such as the rows of a table, git finds a place for a change that is there already, and would write it
+        a second time."""
+        held, here = self._held(name), look_at(name)
+        kept = os.path.lexists(held)
+        if kept and (here is None or here == look_at(held)):
+            return here is None
+        if here is not None and self._is_index_version(name, here):
+            return True
+        if not kept and self.copy.name.startswith(RUNNING) and os.path.isdir(full_path(self.files)):
+            return False  # its turn never came, or it was moved back
+        fits, is_there = (self.patch.applies([name], "--check", *options) for options in ((), ("--reverse",)))
+        if fits and is_there and not kept:
+            return None
+        return fits or not (is_there or self.patch.deletes(name))  # a deleted file that has another content by now: there is nothing to save
+
+    def _is_index_version(self, name: str, here: _Look) -> bool:
+        before = self._scratch("before")
+        if here.kind == "other" or not self._write_base(name, before):
+            return False
+        if here.kind == "link":
+            return Path(before).read_bytes() == os.fsencode(here.content)
+        base = look_at(before)
+        return base is not None and base.content == here.content
+
+    @contextlib.contextmanager
+    def _alone(self) -> "Generator[None]":
+        """Keep every other run from moving files. One that goes on beside another run takes this lock too, for the moment of its moves."""
+
+        def waiting() -> None:
+            logger.debug("another run is moving files of this checkout")
+
+        with file_lock(self.folder.with_name(MOVING), _MOVING_S, waiting):
+            yield
 
     def restore(self, names: Iterable[str]) -> None:
         """:meth:`put_back` for the files *names* of a run that has ended, because a person asks for it."""
@@ -255,8 +315,9 @@ class Stash:
         """Move every changed file away and put its index version there. When that fails, the run ends, and :meth:`put_back` undoes what was done."""
         try:
             complaint = self._export(self.patch.parts, "index")
-            for name in () if complaint else self.patch.parts:
-                self._take_out(name)
+            with self._alone():
+                for name in () if complaint else self.patch.parts:
+                    self._take_out(name)
         except OSError as exc:
             complaint = str(exc)
         if complaint:
@@ -282,12 +343,29 @@ class Stash:
         if self.placed[name] is None:
             raise FileNotFoundError(errno.ENOENT, "git did not write the index version of this file", name)
         for _ in range(_TRIES):
-            if not take_file(name, held) and not os.path.lexists(held):
-                self.absent.add(name)
+            self._take_away(name, held)
             self._make_room(name)
             if place_file(fresh, name):
                 return
         raise OSError(errno.EBUSY, "another program saves this file again and again", name)
+
+    def _take_away(self, name: str, held: str) -> None:
+        """Move the file to *held*. What was saved after an earlier try takes the place of that version, as any save does. An index version does not: another run
+        has put it there, and *held* may be the only copy of the change."""
+        if not os.path.lexists(held):
+            if not take_file(name, held):
+                self.absent.add(name)
+            return
+        newer = _free(self._replaced(name))
+        if not take_file(name, newer):
+            return
+        if look_at(newer) == self.placed[name]:
+            delete_file(newer)
+        else:
+            take_file(newer, held)
+
+    def _replaced(self, name: str) -> str:
+        return full_path(os.path.join(self.others, *name.split("/")))
 
     def _make_room(self, name: str) -> None:
         """Make the directories of *name* that are missing."""
@@ -303,7 +381,7 @@ class Stash:
         """Give every file its unstaged version again, and report what that did not work for."""
         done = False
         try:
-            with _undisturbed():
+            with _undisturbed(), self._alone():
                 for name in self.placed:
                     self._bring_back(name)
                 for folder in reversed(self.made):
@@ -346,8 +424,10 @@ class Stash:
             if held:
                 delete_file(held)
             return True
+        if not held and here != self.placed[name] and not self.patch.deletes(name):
+            return True  # another run had the file out when this one came, and has put it back
         new: "str | None" = held
-        other = _free(full_path(os.path.join(self.others, *name.split("/"))))
+        other = _free(self._replaced(name))
         keep = False
         if here != self.placed[name] and not (here is None and os.path.lexists(self._fresh(name))):
             here, new, keep = self._fit(name, here, held)
@@ -378,8 +458,17 @@ class Stash:
                 if merged is not None:
                     self.marked[name] = None
             if merged is not None:
-                return here, merged, False
+                partly = not self.by_hand and self._has_a_part(seen, held)
+                if partly:
+                    self.partly.add(name)
+                return here, merged, partly
         return here, held if self.by_hand else self._beside_index(name, held), True
+
+    def _has_a_part(self, seen: str, held: str) -> bool:
+        """Whether the text that was merged last has some of the unstaged changes, but not all."""
+        before = os.path.join(self.work, "before")
+        unstaged, there = _hunks(self.sfo, before, held), _hunks(self.sfo, before, seen)
+        return bool(unstaged & there) and not unstaged <= there
 
     def _merged(self, name: str, other: str, held: str, marks: bool = False) -> "str | None":
         """A file with both changes, that of *other* and that of *held*, measured from the version that the hooks saw. None where they do not fit together."""
@@ -429,14 +518,18 @@ class Stash:
                 done = not new or place_file(new, name)
         finally:
             if there and not done:
-                _give_back(other, name)
+                _give_back(other, name, self.placed[name])
         return done
 
     # -- the report ---------------------------------------------------------------------------------------------------------
     def _report(self) -> None:
         for name, copy in self.replaced.items():
             told = f"was changed while the hooks ran, and the change does not fit together with its unstaged one. The other version is in {_shown(copy)}"
-            self.sfo.logger.warning("%s %s; its unstaged version is back.", name, told if copy else "was gone")
+            if name in self.partly:
+                told = f"was saved while the hooks ran with only a part of its unstaged change. If the rest was left out on purpose, take {_shown(copy)}"
+            self.sfo.logger.warning("%s %s; its unstaged %s is back.", name, told if copy else "was gone", "change" if name in self.partly else "version")
+        for name in self.unclear:
+            self.sfo.logger.warning("%s: its change may be there or not, since it fits both ways. Compare it with the patch, then delete the patch.", name)
         for name in self.marked:
             self.sfo.logger.warning("%s has conflict markers now: its unstaged version and what was there changed the same lines.", name)
         for name in self.undeleted:
@@ -445,22 +538,32 @@ class Stash:
         _prune(self.files)
         _prune(self.others)
         kept: "Path | None" = None
-        if self.unrestored:
-            kept = self._keep_unrestored()
-            self.sfo.logger.error("Could not restore the unstaged changes of %s file(s) from %s.", len(self.unrestored), self.patch.path)
-            print_banner("UNSTAGED CHANGES WERE NOT RESTORED to the working tree.", self.unrestored, kept, self.files)
+        left = self.unrestored + self.unclear
+        if left:
+            kept = self._keep(left)
+            self.sfo.logger.error("Could not restore the unstaged changes of %s file(s) from %s.", len(left), self.patch.path)
+            print_banner("UNSTAGED CHANGES WERE NOT RESTORED to the working tree.", left, kept, self.files)
         elif not self.by_hand:
             self.sfo.logger.info("Restored changes from %s.", self.patch.path)
+        if self.placed and not self.by_hand:
+            self._note_the_end()
         if kept != self.copy:
             delete_file(self.copy)
         with contextlib.suppress(OSError):  # only an empty directory goes
             self.copy.parent.rmdir()
 
-    def _keep_unrestored(self) -> Path:
-        """The patch to name in the banner: just the files that are missing, or the whole one where that cannot be written."""
+    def _note_the_end(self) -> None:
+        """Leave a word for a commit that read the working tree before this moment and whose hooks start after it."""
+        try:
+            _write_whole(self.folder.with_name(LAST), b"\0".join([self.patch.tree.encode("ascii"), *map(os.fsencode, self.placed)]))
+        except OSError as exc:
+            logger.debug("could not note which files were out: %s", exc)
+
+    def _keep(self, names: Iterable[str]) -> Path:
+        """The patch to name in the banner: just the files in *names*, or the whole one where that cannot be written."""
         try:
             self.kept.parent.mkdir(parents=True, exist_ok=True)
-            self.patch.write(self.kept, self.unrestored)
+            self.patch.write(self.kept, names)
         except OSError as exc:
             logger.warning("could not write %s: %s", self.kept, exc)
             return self.copy if self.copy.exists() else Path(self.patch.path)
@@ -476,11 +579,18 @@ def _free(path: str) -> str:
     return free
 
 
-def _give_back(other: str, name: str) -> None:
-    """Put a file back that was taken a moment ago. If a newer version stands there already, that one stays, as after any save."""
+def _give_back(other: str, name: str, index: "_Look | None") -> None:
+    """Put a file back that was taken a moment ago. If a newer version stands there already, that one stays, as after any save. But when that is just the
+    version *index*, another run has put it there, and nobody has saved anything: *other* is kept then."""
     try:
-        if not place_file(other, name):
-            delete_file(other)
+        for _ in range(_TRIES):
+            if place_file(other, name):
+                return
+            newer = look_at(name)
+            if newer is not None and newer != index:
+                delete_file(other)
+                return
+        logger.warning("%s was taken by another run of the hooks at the same moment. A version that was saved meanwhile is in %s.", name, _shown(other))
     except OSError as exc:
         logger.warning("%s could not be moved back and is in %s now: %s", name, _shown(other), exc)
 
@@ -540,7 +650,10 @@ def print_banner(headline: str, names: Collection[str], patch: Path, files: str,
     line = "=" * 78
     listing = "".join(f"  {name}\n" for name in names)
     complete = f", the complete files in {files}" if os.path.isdir(full_path(files)) else ""
-    command = f"{_shell_word(Path(sys.executable).as_posix())} -m py_ci_shared.safe_precommit {RESTORE} {_shell_word(patch.as_posix())}"
+    python = _shell_word(Path(sys.executable).as_posix())
+    command = f"{python} -m py_ci_shared.safe_precommit {RESTORE} {_shell_word(patch.as_posix())}"
+    if python[0] in "'\"":  # PowerShell takes a quoted first word for a string
+        command += f"\nor in PowerShell:\n  & {command}"
     write_text(
         err=True,
         text=f"\n{line}\nsafe-precommit: {headline}\n{listing}Their changes are saved in {patch}{complete}.\nPut them back with:\n  {command}\n"
@@ -583,10 +696,12 @@ def write_down(sfo: ModuleType, patch_dir: str, folder: Path, tree: str, changes
     copy = folder / f"{RUNNING}{os.path.basename(path)}"
     try:
         folder.mkdir(parents=True, exist_ok=True)
+        stash = Stash(sfo, patch, copy, folder)
+        os.makedirs(full_path(stash.files), exist_ok=True)  # as long as it is there, a file that is not in it is no missing one
         patch.write(copy, patch.parts)
     except OSError as exc:
         raise sfo.FatalError(f"the unstaged changes have no safe place while the hooks run, so no hook ran: {exc}") from exc
-    return Stash(sfo, patch, copy)
+    return stash
 
 
 def pid_of(path: Path) -> "int | None":

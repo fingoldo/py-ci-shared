@@ -774,3 +774,14 @@ def test_a_name_is_printed_as_one_argument():
     from py_ci_shared._unstaged_files import _shell_word
 
     assert [_shell_word(name) for name in ("src/a-b_1.py", "a b.txt", "[id].tsx", "$x.py")] == ["src/a-b_1.py", '"a b.txt"', '"[id].tsx"', "'$x.py'"]
+
+
+def test_the_command_for_a_python_with_a_space_in_its_path_has_a_line_for_powershell(tmp_path, monkeypatch, capsys):
+    """A quoted first word is a string there: ``Unexpected token '-m'``."""
+    from py_ci_shared import _unstaged_files
+
+    for python, lines in (("C:/Program Files/Python311/python.exe", 2), ("C:/Python311/python.exe", 1)):
+        monkeypatch.setattr(_unstaged_files.sys, "executable", python)
+        _unstaged_files.print_banner("OUT.", ["a.txt"], tmp_path / "patch1-1", str(tmp_path / "none"))
+        printed = [line for line in capsys.readouterr().err.splitlines() if "--restore" in line]
+        assert len(printed) == lines and [line.startswith("  & ") for line in printed] == [False, True][:lines]
