@@ -265,7 +265,7 @@ Finding ids of rounds 2026-11-10 (`NN-Rk`), 2026-11-11 (`NN-Sk`) and 2026-11-16 
 | 58-U27 | P3 | New defect: `code_audit` scanners miss a violation when the function was imported by name | RESOLVED in e356296. The proposed check or fix is in place. |
 | 58-U28 | P3 | Widen `test_audit_exempt_marker_scanners.py`: one contract for `# audit-exempt`, for every scanner | RESOLVED in 515b963. The proposed check or fix is in place. |
 | 58-U29 | P3 | New defect: a busy retry loop cannot be exempted, because the marker turns it into another finding | RESOLVED in 515b963. The proposed check or fix is in place. |
-| 58-U30 | P3 | New tests for `host_gate_lock`: one fault at every file operation, and every order of two gates | OPEN. |
+| 58-U30 | P3 | New tests for `host_gate_lock`: one fault at every file operation, and every order of two gates | RESOLVED in f94d943. A fault and an interrupt at every file operation; the lock already held. |
 | 58-U31 | P3 | New defect: two gates can hold the host lock at the same time | RESOLVED in ad32605. The proposed check or fix is in place. |
 | 58-U32 | P3 | New defect: `HostGateLock.release()` leaves its ticket in the queue when one `unlink` fails | RESOLVED in ad32605. The proposed check or fix is in place. |
 | 58-U33 | P3 | New defect: a word in a comment silences `truncating_discretisation` | RESOLVED in fb6f17f. The proposed check or fix is in place. |
@@ -273,11 +273,11 @@ Finding ids of rounds 2026-11-10 (`NN-Rk`), 2026-11-11 (`NN-Sk`) and 2026-11-16 
 | 58-U35 | P3 | New defect: `raw_write_row_count` does not see a statement that is held in a name | RESOLVED in 899443a. The proposed check or fix is in place. |
 | 58-U36 | P3 | New defect: two gates judge a method call only when its object is built in the same expression | RESOLVED in 899443a. The proposed check or fix is in place. |
 | 58-U37 | P3 | New test: the documented setup installs what the hooks start | RESOLVED in 5d15a0d. The proposed check or fix is in place. |
-| 58-U38 | P3 | Enable `drifted_duplicate_functions` on this repo and test for equal bodies too: one question, one definition | OPEN. |
+| 58-U38 | P3 | Enable `drifted_duplicate_functions` on this repo and test for equal bodies too: one question, one definition | RESOLVED in 41641d5. The gate runs here with nothing allowed; equal bodies and drifted constants are empty lists. |
 | 58-U39 | P3 | Widen `env_flag_parsing` to numbers: a value that is no number gets an answer | RESOLVED in 42090fa. The proposed check or fix is in place. |
 | 58-U40 | P3 | New test: what a user can set or start is named in a README | RESOLVED in f297fd8. The proposed check or fix is in place. |
 | 58-U41 | P3 | New defect: a typo in `PY_CI_SHARED_MAX_SCANNED_BYTES` stops every pytest run, also where no gate is enabled | RESOLVED in 42090fa. The proposed check or fix is in place. |
-| 58-U42 | P3 | Widen `stale_source_citations`: no bare line number, and a cited section must exist | OPEN. |
+| 58-U42 | P3 | Widen `stale_source_citations`: no bare line number, and a cited section must exist | RESOLVED in 478d88b. Rule `bare-line-citation`, and a test that cited CUDA.md sections exist (runs where an mlframe checkout is at hand). |
 | 58-U43 | P3 | Widen `tests/test_python_classifiers_match_ci.py`: a version range in the prose names the blocking versions | RESOLVED in 7253dc9. The proposed check or fix is in place. |
 | 58-U44 | P3 | Widen `uncalled_functions`: a module-level name that nothing reads | RESOLVED in 5c29159. The proposed check or fix is in place. |
 | 58-U45 | P3 | New defect: `uv_lock_parity` blames `uv.lock` for a syntax error in `pyproject.toml` | RESOLVED in 0178dc8. The proposed check or fix is in place. |
@@ -370,9 +370,9 @@ Finding ids of rounds 2026-11-10 (`NN-Rk`), 2026-11-11 (`NN-Sk`) and 2026-11-16 
 | R4-24 | P3 | an assert in a loop that does not stop the loop, and an `async for` | RESOLVED in 5acb100. Fixed; the commit says how. |
 | R4-25 | P3 | a callable that a dotted string names is "dead" | RESOLVED in 5acb100. Fixed; the commit says how. |
 | R4-26 | P3 | parameters that an `Args:` section names in one of seven other spellings are "omitted" | RESOLVED in 5acb100. Fixed; the commit says how. |
-| R4-27 | P3 | the credential pattern scanner still asks for the spelling `re.compile("...")`, and the harness leaves it out | OPEN. The scanner reads every spelling since commit 140; the rewrite check still skips scanners that the registry binds arguments to. |
+| R4-27 | P3 | the credential pattern scanner still asks for the spelling `re.compile("...")`, and the harness leaves it out | RESOLVED in e385a27. The rewrite check covers the scanners that the registry binds arguments to. |
 | R4-28 | P3 | an `elif` that calls the same function again is "unreachable" | RESOLVED in 5acb100. Fixed; the commit says how. |
-| R4-29 | P3 | a token cap that arrives through `**` | OPEN. Not fixed: a cap passed through `**` and a provider name of another function are still reported. |
+| R4-29 | P3 | a token cap that arrives through `**` | RESOLVED in e385a27. A cap through `**` is read, and provider names are resolved per function. |
 | R4-30 | P3 | a flag whose own action does the work is a dead flag | RESOLVED in 5acb100. Fixed; the commit says how. |
 | R4-31 | P3 | an accumulator of one class "owned" by a helper of an unrelated class | RESOLVED in 5acb100. Fixed; the commit says how. |
 | R5-1 | P1 | test_asserts_against_production_constant.py:39: constants of the standard library count as constants of the code under test | RESOLVED in ea4798e. Fixed; the commit says how. |
@@ -383,7 +383,7 @@ Finding ids of rounds 2026-11-10 (`NN-Rk`), 2026-11-11 (`NN-Sk`) and 2026-11-16 
 | R5-6 | P3 | resource_handle_safety.py (finding made at line 115): `from webbrowser import open as open_browser` is reported as an unclosed file | RESOLVED in ea4798e. Fixed; the commit says how. |
 | R5-7 | P2 | mutable_defaults.py:275: the two arms of one `if` inside a loop count as exclusive | RESOLVED in ea4798e. Fixed; the commit says how. |
 | R5-8 | P3 | unreachable_import_fallback.py:148: the guard around an own compiled submodule is called dead | RESOLVED in ea4798e. Fixed; the commit says how. |
-| R5-9 | P3 | salted_hash_seed.py: 0.70 s before, 6.62 s now on pyutilz | OPEN. |
+| R5-9 | P3 | salted_hash_seed.py: 0.70 s before, 6.62 s now on pyutilz | RESOLVED in aad49b9. Only files that name `hash` are parsed. |
 | R5-10 | P3 | _base.py:385: a `#` inside the reason of an exemption cuts it off | RESOLVED in ea4798e. Fixed; the commit says how. |
 | R6-1 | P1 | one test that replaces `connect` makes every other test of the file no evidence | RESOLVED in ea4798e. Fixed; the commit says how. |
 | R6-2 | P1 | an exit for ANY old Python guards the rest of the block, also when the floor is above it | RESOLVED in ea4798e. Fixed; the commit says how. |

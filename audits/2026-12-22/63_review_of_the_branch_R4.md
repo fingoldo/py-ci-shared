@@ -331,7 +331,7 @@ statement, so a yielded closure is never reported, although the docstring and th
 - The copies hold no aliased form; `realtime_applications/prompt_safety.py:203` and `exploratory_scripts/parse_nuxt_configs.py:63` build the pattern from parts.
 - Fix: `aliases.qualified_name(node.func) == "re.compile"`, the argument by position or as `pattern=`, its text through `constant_of`; in `registered()` unwrap a partial (`scanner.func`) and patch that function too.
 
-- **Disposition:** OPEN. The scanner reads every spelling since commit 140; the rewrite check still skips scanners that the registry binds arguments to.
+- **Disposition:** RESOLVED in e385a27. The rewrite check covers the scanners that the registry binds arguments to.
 
 ### R4-28 (P3, no regression, false positive): an `elif` that calls the same function again is "unreachable"
 `code_audit/duplicate_conditions.py:103` does not ask `_contains_bare_function_call`, which `:69` asks for `or`/`and`.
@@ -348,7 +348,7 @@ statement, so a yielded closure is never reported, although the docstring and th
 - No consumer copy has a finding of the check.
 - Fix: read `**` of a dict display through `value_behind`, and say nothing for a `**name` that cannot be read; collect the provider names per function.
 
-- **Disposition:** OPEN. Not fixed: a cap passed through `**` and a provider name of another function are still reported.
+- **Disposition:** RESOLVED in e385a27. A cap through `**` is read, and provider names are resolved per function.
 
 ### R4-30 (P3, no regression, false positive): a flag whose own action does the work is a dead flag
 `code_audit/dead_cli_flags.py:59` (`_is_self_handling_action`) knows the built-in actions `version` and `help` and no other, so not an `argparse.Action` subclass that acts in `__call__`.

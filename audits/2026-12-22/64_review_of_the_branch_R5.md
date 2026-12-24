@@ -63,7 +63,7 @@ Fix: an own package makes a name certain only when its module binds that name.
 One pass, other jobs on the machine. All 68 scanners m to z: 68.1 s before, 91.8 s now; finance_00 7.7 and 10.8 s; llm_bench_00 10.3 and 7.5 s.
 Cause not isolated: the first scanner that needs a shared index pays for it. Profile first.
 
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in aad49b9. Only files that name `hash` are parsed.
 
 ## R5-10 (P3, NOT RUN) _base.py:385: a `#` inside the reason of an exemption cuts it off
 By reading: `-- the C# client sends it that way` leaves `the C`, under 20 characters, so the marker stops working.

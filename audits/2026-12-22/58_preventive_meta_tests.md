@@ -796,7 +796,7 @@ to widen" near the end names the place for each one.
   listing, never the write, the rename, the utime or the unlink.
 - **Proposed fix:** both tests in `tests/test_host_gate_lock.py`, parametrized. In the lock: call `acquire()` inside the `try` of `held()`, delete the
   temporary file when the rename fails, and retry the unlink. No BEHAVIOUR CHANGE.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in f94d943. A fault and an interrupt at every file operation; the lock already held.
 
 ## 58-U31 (P3) New defect: two gates can hold the host lock at the same time
 - **Evidence:** `host_gate_lock.py:180` reads the clock and line 181 puts it into the ticket's name; the ticket becomes visible later, at line 186. The
@@ -957,7 +957,7 @@ to widen" near the end names the place for each one.
   helpers is one (see the verdict of 42-U8).
 - **Alternative reading:** "is this file a test" and "does this path belong to the tests" are two questions. Then two functions are right, and
   their names should say which is which.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in 41641d5. The gate runs here with nothing allowed; equal bodies and drifted constants are empty lists.
 
 ## 58-U39 (P3) Widen `env_flag_parsing` to numbers: a value that is no number gets an answer
 - **Catches:** 42-U5, 57-U18 (P3), and the new defect 58-U41.
@@ -1040,7 +1040,7 @@ to widen" near the end names the place for each one.
 - **Proposed fix:** the bare-line rule as an option of `stale_source_citations`; the repair for a hit is to cite a name or a section. The section rule
   is a test of this repo. No job here checks mlframe out (`configs/consumers.toml` lists pyutilz, llm_bench and claude-usage-notifier), so it runs
   where an mlframe checkout is at hand and says so when it skips. No BEHAVIOUR CHANGE while the option is off.
-- **Disposition:** OPEN.
+- **Disposition:** RESOLVED in 478d88b. Rule `bare-line-citation`, and a test that cited CUDA.md sections exist (runs where an mlframe checkout is at hand).
 
 ## 58-U43 (P3) Widen `tests/test_python_classifiers_match_ci.py`: a version range in the prose names the blocking versions
 - **Catches:** 43-U1, 46-U12 (P3).
