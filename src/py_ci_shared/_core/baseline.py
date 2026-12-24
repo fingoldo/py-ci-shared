@@ -23,7 +23,8 @@ On-disk format written::
 
     {"schema": 1, "gate": "<name>", "entries": {"<key>": {"count": 2, "note": "why"}}}
 
-Readers also accept every format already committed in consumer repos: a JSON list of keys (duplicates count),
+An entry that was accepted without a reason has no ``note`` at all; ``"note": ""`` is a note that somebody left blank, which some
+readers refuse. Readers also accept every format already committed in consumer repos: a JSON list of keys (duplicates count),
 ``{key: note}``, ``{"accepted": {key: note}}`` (baseline_ratchet), ``{key: count}``, and ``{"_comment": ...}``
 metadata keys, which are ignored.
 """
@@ -161,8 +162,11 @@ def _count(key: str, count: Any, path: Path) -> int:
 def _entry(key: str, value: Any, path: Path) -> tuple[int, Optional[str]]:
     """``(count, note or None)`` for one mapping entry in any committed shape."""
     if isinstance(value, dict):
-        note = value.get("note", "")
-        return _count(key, value.get("count", 1), path), note if isinstance(note, str) else json.dumps(note)
+        count = _count(key, value.get("count", 1), path)
+        if "note" not in value:
+            return count, None
+        note = "" if value["note"] is None else value["note"]
+        return count, note if isinstance(note, str) else json.dumps(note)
     if isinstance(value, bool):
         raise BaselineError(f"{path}: entry {key!r} has a boolean value")
     if isinstance(value, int):
@@ -170,6 +174,12 @@ def _entry(key: str, value: Any, path: Path) -> tuple[int, Optional[str]]:
     if isinstance(value, str) or value is None:
         return 1, value or ""
     return 1, json.dumps(value, sort_keys=True)
+
+
+def _record(count: int, note: Optional[str]) -> dict[str, Any]:
+    """One entry the way it is written. An entry without a reason gets no note: written as a blank one, a refresh of a plain list
+    would turn into notes that somebody forgot, and ``findings_ratchet`` refuses those."""
+    return {"count": int(count)} if note is None else {"count": int(count), "note": note}
 
 
 def _parse_entries(data: Any, path: Path) -> tuple["Counter[str]", dict[str, str]]:
@@ -332,7 +342,7 @@ class Baseline:
 
     def save(self, counts: Mapping[str, int], notes: Optional[Mapping[str, str]] = None) -> None:
         notes = notes or {}
-        entries = {k: {"count": int(n), "note": notes.get(k, "")} for k, n in sorted(counts.items()) if n > 0}
+        entries = {k: _record(n, notes.get(k)) for k, n in sorted(counts.items()) if n > 0}
         atomic_write_text(self.path, dump_json({"schema": SCHEMA_VERSION, "gate": self.gate, "entries": entries}))
 
     @staticmethod
@@ -355,7 +365,7 @@ class Baseline:
 
         def render(kept: dict[str, int]) -> str:
             known: Mapping[str, int] = previous_counts or {}
-            entries = {k: {"count": n, "note": notes.get(k, "") if k in known else self.new_note} for k, n in sorted(kept.items())}
+            entries = {k: _record(n, notes.get(k) if k in known else self.new_note) for k, n in sorted(kept.items())}
             return dump_json({"schema": SCHEMA_VERSION, "gate": self.gate, "entries": entries})
 
         kept = write_ratchet(self.path, current, gate=self.gate, previous=previous_counts, render=render, grow=grow, request=request)

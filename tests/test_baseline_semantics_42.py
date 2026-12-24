@@ -115,15 +115,23 @@ def test_findings_ratchet_accepts_a_baseline_without_notes(tmp_path: Path, data:
 
 
 # 42-U16: pruning one fixed entry must not demand a reason for every entry that was accepted without one.
-@pytest.mark.parametrize("data", [["a", "b"], {"a": 1, "b": 1}, {"entries": {"a": {"count": 1, "note": ""}, "b": {"count": 1, "note": ""}}}])
-def test_a_shrinking_refresh_keeps_a_blank_note_blank(tmp_path: Path, data: object) -> None:
+@pytest.mark.parametrize(
+    ("data", "kept"),
+    [
+        (["a", "b"], {"count": 1}),
+        ({"a": 1, "b": 1}, {"count": 1}),
+        ({"entries": {"a": {"count": 1}, "b": {"count": 1}}}, {"count": 1}),
+        ({"entries": {"a": {"count": 1, "note": ""}, "b": {"count": 1, "note": ""}}}, {"count": 1, "note": ""}),
+    ],
+)
+def test_a_shrinking_refresh_keeps_what_an_entry_had(tmp_path: Path, data: object, kept: object) -> None:
     path = _write(tmp_path / "b.json", data)
     baseline = Baseline(path, gate="g")
     assert baseline.enforce(["a", "b"]).ok
     assert baseline.enforce(["a"], refresh=True).refreshed
     outcome = baseline.enforce(["a"])
     assert outcome.ok, outcome.unjustified
-    assert json.loads(path.read_text(encoding="utf-8"))["entries"] == {"a": {"count": 1, "note": ""}}
+    assert json.loads(path.read_text(encoding="utf-8"))["entries"] == {"a": kept}
 
 
 def test_a_growing_refresh_marks_only_the_new_entry(tmp_path: Path) -> None:
