@@ -38,7 +38,10 @@ logger = logging.getLogger(__name__)
 _DISPOSITION_START = re.compile(r"^\s*(?:-\s*)?(?:\*\*Disposition|Disposition:)")
 _TABLE_DISPOSITION = re.compile(r"^\s*\|(?:.*\|)?\s*(?:\*\*)?Disposition\b")
 # `.py` must end the path (`x.pyi` is not `x.py`); a parametrised id (`::test_x[case]`) keeps its name.
-_TEST_PATH = re.compile(r"(?<![\w/])((?:[\w.\-]+/)*tests/[\w./\-]+?\.py)(?![\w])(?:::(\w+)(?:\[[^\]`\s]*\])?)?(?:::(\w+)(?:\[[^\]`\s]*\])?)?")
+def _test_path(tests_dir: str) -> "re.Pattern[str]":
+    """``<folder>/<file>.py[::A[::b]]``, with any prefix, under ``tests`` or under the folder that the project names instead."""
+    folders = "|".join(re.escape(folder) for folder in sorted({"tests", tests_dir.strip("/")}))
+    return re.compile(rf"(?<![\w/])((?:[\w.\-]+/)*(?:{folders})/[\w./\-]+?\.py)(?![\w])(?:::(\w+)(?:\[[^\]`\s]*\])?)?(?:::(\w+)(?:\[[^\]`\s]*\])?)?")
 _TEST_NAME = re.compile(r"`((?:Test[A-Z]\w*)|(?:test_\w+))(?:\[[^\]`]*\])?(?:::(\w+)(?:\[[^\]`]*\])?)?`")
 
 
@@ -110,7 +113,7 @@ def _member_problems(where: str, ref: str, first: str, second: str, defined: _De
 def _path_reference_problems(where: str, para: str, project_root: Path, tests_dir: str, other_roots: "tuple[Path, ...]" = ()) -> set[str]:
     """`tests/<file>.py[::A[::b]]` references in one paragraph whose file or members are missing."""
     problems: set[str] = set()
-    for raw, first, second in _TEST_PATH.findall(para):
+    for raw, first, second in _test_path(tests_dir).findall(para):
         rel = raw.rstrip(".")
         # `x.py`, or with this project's own prefix (`pkg/tests/x.py`), or a SIBLING project's
         # (`other_pkg/tests/x.py`), resolved against that sibling.

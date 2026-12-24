@@ -191,6 +191,9 @@ class _Index:
                 return False
             # `self.SQL` / `Cls.SQL` / `obj.SQL`: an attribute read through an instance cannot be resolved statically, so
             # it is matched against the CLASS constants of the scanned modules (not their module-level names).
+            # A lower-case class attribute read through an instance is a field and its default, not a constant: ``around.func`` is a node.
+            if not (node.attr.isupper() or _name(node.value) in here.classes):
+                return False
             return node.attr in here.class_names or node.attr in self.all_class_names
         return False
 

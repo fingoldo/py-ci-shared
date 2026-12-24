@@ -98,7 +98,7 @@ def _number(value: Any) -> float:
         return float(value or 0)
     try:
         return float(str(value).strip() or 0)
-    except ValueError:
+    except ValueError:  # best-effort: as GitHub, text that is no number is NaN
         return float("nan")
 
 

@@ -633,6 +633,29 @@ def _batches(files: list[str]) -> Iterator[list[str]]:
         yield batch
 
 
+def _flagged_in(batch: list[str], config_path: str) -> list[str]:
+    """The files of one *batch* that Black would change; all of them when Black could not say."""
+    # "--" ends the options: a tracked file named "-c" or "--fast" would otherwise be read as an option and change the verdict.
+    try:
+        proc = subprocess.run([*_BLACK_CMD, "--check", "--config", config_path, "--", *batch], capture_output=True, timeout=_BLACK_TIMEOUT_S)
+    except OSError as exc:
+        sys.stderr.write(f"black could not be started for {len(batch)} files at once, so each is checked alone: {exc}\n")
+        return batch
+    if proc.returncode == 0:
+        return []
+    err = proc.stderr.decode("utf-8", "replace").replace("\r\n", "\n")
+    named = set()
+    for line in err.splitlines():
+        for prefix in ("would reformat ", "error: cannot format "):
+            if line.startswith(prefix):
+                named.add(line[len(prefix) :].split(": ", 1)[0].strip())
+    by_normalised = {os.path.normpath(f): f for f in batch}
+    hits = [by_normalised[os.path.normpath(n)] for n in named if os.path.normpath(n) in by_normalised]
+    if proc.returncode not in (0, 1) or not hits or len(hits) < len(named):
+        hits = batch  # black itself failed, or a name in its report belongs to no file: check them all, the slow way
+    return hits
+
+
 def files_black_would_change(files: list[str], config_path: str) -> list[str]:
     """Subset of *files* for which one batched ``black --check`` says "would reformat" or fails to format.
 
@@ -642,29 +665,7 @@ def files_black_would_change(files: list[str], config_path: str) -> list[str]:
     comparison. A batch Black cannot run at all (unusable config, crash) falls back to the full list, so the check is never weaker
     than the per-file path.
     """
-    flagged = []
-    for batch in _batches(files):
-        # "--" ends the options: a tracked file named "-c" or "--fast" would otherwise be read as an option and change the verdict.
-        try:
-            proc = subprocess.run([*_BLACK_CMD, "--check", "--config", config_path, "--", *batch], capture_output=True, timeout=_BLACK_TIMEOUT_S)
-        except OSError as exc:
-            sys.stderr.write(f"black could not be started for {len(batch)} files at once, so each is checked alone: {exc}\n")
-            flagged.extend(batch)
-            continue
-        if proc.returncode == 0:
-            continue
-        err = proc.stderr.decode("utf-8", "replace").replace("\r\n", "\n")
-        named = set()
-        for line in err.splitlines():
-            for prefix in ("would reformat ", "error: cannot format "):
-                if line.startswith(prefix):
-                    named.add(line[len(prefix) :].split(": ", 1)[0].strip())
-        by_normalised = {os.path.normpath(f): f for f in batch}
-        hits = [by_normalised[os.path.normpath(n)] for n in named if os.path.normpath(n) in by_normalised]
-        if proc.returncode not in (0, 1) or not hits or len(hits) < len(named):
-            hits = batch  # black itself failed, or a name in its report belongs to no file: check them all, the slow way
-        flagged.extend(hits)
-    return flagged
+    return [name for batch in _batches(files) for name in _flagged_in(batch, config_path)]
 
 
 def _encoding_of(content: bytes) -> str:

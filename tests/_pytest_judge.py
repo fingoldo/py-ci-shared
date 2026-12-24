@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import io
 import json
 import os
@@ -46,10 +45,15 @@ def judged(root: Path, cwd: Path, args: "list[str]", addopts: str) -> "dict[str,
     os.environ["PYTEST_ADDOPTS"] = addopts
     os.chdir(cwd)
     said = io.StringIO()
+    before = sys.stdout, sys.stderr
+    sys.stdout = sys.stderr = said
     try:
-        with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
-            code = pytest.main([*_plugins(args), "-p", "no:cacheprovider", *args, "--collect-only"], plugins=[recorder])
+        code = pytest.main([*_plugins(args), "-p", "no:cacheprovider", *args, "--collect-only"], plugins=[recorder])
     finally:
+        if sys.stdout is said:  # restored only while it is still ours
+            sys.stdout = before[0]
+        if sys.stderr is said:
+            sys.stderr = before[1]
         os.chdir(root.anchor)
         sys.path[:] = path
         for name in set(sys.modules) - modules:  # the next project has a conftest and tests of the same names

@@ -67,11 +67,11 @@ BOLD_STATUS_RE = re.compile(r"^\|\s*\*\*([A-Z'’ ]+)\*\*[^|]*\|")
 # The same shape in any case, so a lower-case ``**Resolved**`` is reported as a wrong word, not as a missing one.
 _BOLD_ANY_CASE_RE = re.compile(r"^\|\s*\*\*([A-Za-z'’ ]+)\*\*[^|]*\|")
 #: ``### SQL-1 (P2) -- ...``: a finding heading.
-FINDING_ID_RE = re.compile(r"^([A-Z]+-\d+) \(")
+FINDING_ID_RE = re.compile(r"^([A-Z]+\d*-\d+) \(")
 #: Either ``**Disposition:** X`` or ``**Disposition: X**`` -- anchored on the bold-open and the word.
 DISPOSITION_RE = re.compile(r"\*\*Disposition")
 #: ``| STATUS | SEV | `ID` | ...``: a tracker row's own id, reached through the status and severity cells.
-TRACKER_ROW_RE = re.compile(r"^\|\s*[^|]+\|\s*(?:P\d|Low|Med|High|Info)\s*\|\s*`([A-Z]+-\d+)`", re.MULTILINE)
+TRACKER_ROW_RE = re.compile(r"^\|\s*[^|]+\|\s*(?:P\d|Low|Med|High|Info)\s*\|\s*`([A-Z]+\d*-\d+)`", re.MULTILINE)
 _HEADING_RE = re.compile(r"^### (.+)$", re.MULTILINE)
 _DATED = re.compile(r"^\d{4}-\d{2}-\d{2}")
 

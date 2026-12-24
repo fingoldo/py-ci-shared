@@ -92,7 +92,7 @@ def test_over_the_budget_the_files_used_last_stay_and_the_others_go(tmp_path, no
 def test_over_the_budget_half_of_it_is_freed_at_once(tmp_path, monkeypatch):
     """Not one file for each new one: the next files find room."""
     paths = _corpus(tmp_path, 21, 20)
-    one = len(paths[0].read_text(encoding="utf-8")) * memory.TREE_BYTES_PER_SOURCE_BYTE
+    one = len(paths[0].read_bytes().decode("utf-8")) * memory.TREE_BYTES_PER_SOURCE_BYTE
     monkeypatch.setattr(memory, "parse_cache_budget_bytes", lambda: 20 * one)
     for path in paths[:20]:
         parse_file(path)
@@ -158,7 +158,7 @@ def test_a_file_of_a_scan_keeps_its_tree_while_a_gate_works_on_it(tmp_path, no_r
         parse_file(path)
     assert first.path.name not in _in_the_cache()
     assert tree() is not None and first.tree is tree()
-    assert second.source == second.path.read_text(encoding="utf-8") and second.tree is second.tree
+    assert second.source == second.path.read_bytes().decode("utf-8") and second.tree is second.tree
     for path in paths[2:]:
         parse_file(path)
     assert tree() is None  # the scan holds one tree, not the corpus

@@ -545,6 +545,7 @@ A switch is on for `1`, `true`, `yes` or `on`. A value that is no switch word or
 | `PY_CI_SHARED_REFRESH_ALLOW_GROW` | Switch: a refresh may add entries. Without it, it only removes what is gone. |
 | `PY_CI_SHARED_NO_CACHE` | Switch: run every gate, also one that passed on the same files before. |
 | `PY_CI_SHARED_TRACEBACK` | Switch: print the whole traceback of a gate that crashed. |
+| `GIT_PREFIX` | Set by git for a hook or an alias: the folder it was called from. `safe_precommit` reads the file names it is given from there. |
 | `PY_CI_SHARED_GIT_TIMEOUT_S` | Seconds that one git command may take (120). Here a value that is no number is an error. |
 | `PY_CI_SHARED_MAX_SCANNED_BYTES` | The largest source file that is read, in bytes (16777216). A larger one is reported as unread. |
 | `PY_CI_SHARED_PARSE_CACHE_MB` | Memory for parsed files, in MiB: half of the machine's memory up to 8192; `0` is no limit. |

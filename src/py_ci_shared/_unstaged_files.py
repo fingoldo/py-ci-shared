@@ -92,9 +92,10 @@ class Patch:
         self.head = text[: starts[0]]
         tree = re.search(rb"^tree ([0-9a-f]+)$", self.head, re.MULTILINE)
         self.tree = tree.group(1).decode("ascii") if tree else ""
-        self.parts: dict[str, bytes] = {}
+        parts: dict[str, bytes] = {}
         for name, start, end in zip(names, starts, [*starts[1:], len(text)]):
-            self.parts[name] = self.parts.get(name, b"") + text[start:end]  # a file that became a link has two parts
+            parts[name] = parts.get(name, b"") + text[start:end]  # a file that became a link has two parts
+        self.parts = parts
 
     def write(self, path: Path, names: Iterable[str]) -> None:
         """A patch at *path* with the parts of *names* only."""

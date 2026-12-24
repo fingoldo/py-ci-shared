@@ -456,7 +456,7 @@ def parse_source(path: PathLike) -> tuple[str, ast.Module]:
 
 
 def _keep(key: str, entry: "tuple[bytes, str, ast.Module]") -> None:
-    """Put *entry* into the cache and make room for it (called with ``_LOCK`` held)."""
+    """Put *entry* into the cache and make room for it (the caller holds ``_LOCK``)."""
     from .memory import TREE_BYTES_PER_SOURCE_BYTE, parse_cache_budget_bytes
 
     global _COST_TOTAL
@@ -505,7 +505,7 @@ def parse_text(text: str, filename: str = "<unknown>") -> ast.Module:
     tree = _IN_USE.get(key) or quiet_parse(text, filename)
     with _LOCK:
         tree = _IN_USE.setdefault(key, tree)  # another thread may have parsed the same text meanwhile
-        _TEXT_KEYS[text] = key
+        _TEXT_KEYS.setdefault(text, key)
         _keep(key, (digest.digest(), text, tree))
     return tree
 

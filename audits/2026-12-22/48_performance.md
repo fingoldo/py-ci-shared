@@ -44,7 +44,7 @@ Baseline numbers (CPU, cold, pyutilz): run_all_checked 17.4, 17.6 s (two fresh h
 - **Verdict (skeptic):** CONFIRMED, P3. Fix note: Same shared helper as 48-U3: NFKC-normalise the source before the regex, only when it is not ASCII. Dropping the prefilter for all non-ASCII files also works but loses speed for no benefit. Do not normalise the text used for the marker lookup or line numbers, only the text given to the prefilter.
 - **Disposition:** RESOLVED in fb6f17f. Same reader for every prefilter of the gates.
 
-### Differential results that are NOT regressions (recorded so the next round does not re-raise them)
+#### Differential results that are NOT regressions (recorded so the next round does not re-raise them)
 - `predictable_tmp_path` on this repo: old 11, new 3, bypass 3. The 8 lost findings are `mktemp()` calls on pytest's `tmp_path_factory`, the intended change in b626e29 (CHANGELOG line 330 says so, "Only fewer findings"). Bypass equals new, so the prefilter is not the cause.
 - `predictable_tmp_path` on `../pyutilz`: old 12, new 6, bypass 6. The lost ones are `/tmp` literals in `tests/test_cloud.py` and `tests/test_parallel.py`, which is the test-double exemption of 8a6f681 (commit message: "predictable_tmp_path does not report a tmp path handed to a mock or a fake"). Intended. Bypass equals new.
 - `systemexit_in_library` on this repo (1 vs 1) and on `../pyutilz` (0 vs 0): identical keys, old and new. No gained findings in either corpus for the two prefilter gates.

@@ -424,7 +424,7 @@ class ModuleReader:
         self.functions: dict[str, Union[ast.FunctionDef, ast.AsyncFunctionDef]] = {}
         self._foreign = foreign
         self._pytest_file = pytest_file
-        self._lines = text_lines(source) if ALLOW in source else None
+        self._lines = text_lines(source)
         self._calls = any(text in source for text in _BY_CALL)
         self._bound: dict[str, _Bound] = {}
         self._vouched: set[str] = set()  # names that importorskip or a stub answers for from here on
@@ -463,7 +463,7 @@ class ModuleReader:
         return level
 
     def _import(self, node: Union[ast.Import, ast.ImportFrom], level: Level) -> None:
-        marked = self._lines is not None and has_marker(self._lines, ALLOW, *own_lines(node))
+        marked = has_marker(self._lines, ALLOW, *own_lines(node))
         if isinstance(node, ast.Import):
             for alias in node.names:
                 self._record(ModuleImport(node.lineno, alias.name, 0, (), level, marked))
@@ -909,7 +909,7 @@ def _decided(value: Value) -> Callable[[Env], Optional[bool]]:
     def truth(env: Env) -> Optional[bool]:
         try:
             return bool(value(env))
-        except (_Undecided, TypeError, AttributeError, IndexError):
+        except (_Undecided, TypeError, AttributeError, IndexError):  # best-effort: None says undecided
             return None
 
     return truth

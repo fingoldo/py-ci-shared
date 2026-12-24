@@ -72,11 +72,17 @@ PROGRAMS = {
     ),
     "nonlocal leaves the module alone": HEAD + _nested("m = None", "nonlocal m\n        m = other") + "PROBE\n",
 }
-#: Programs with syntax that 3.9 does not have.
-WITH_MATCH = {
-    "a captured value": HEAD + "def g():\n    match {'p': other}:\n        case {'p': m}:\n            PROBE\ng()\n",
-    "a named pattern": HEAD + "def g():\n    match other:\n        case object() as m:\n            PROBE\ng()\n",
-}
+def _with_match() -> "dict[str, str]":
+    """Programs with syntax that 3.9 does not have."""
+    if sys.version_info < (3, 10):
+        return {}
+    return {
+        "a captured value": HEAD + "def g():\n    match {'p': other}:\n        case {'p': m}:\n            PROBE\ng()\n",
+        "a named pattern": HEAD + "def g():\n    match other:\n        case object() as m:\n            PROBE\ng()\n",
+    }
+
+
+WITH_MATCH = _with_match()
 #: Where the table says otherwise on purpose.
 OTHERWISE = {
     "an import beats a plain assignment beside it, because of `except ImportError: m = None`": HEAD + "m = other if BRANCH else other\nPROBE\n",

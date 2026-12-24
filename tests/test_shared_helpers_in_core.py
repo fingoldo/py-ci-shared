@@ -278,11 +278,11 @@ def test_the_members_of_a_union_however_it_is_written(annotation, members):
 )
 def test_the_one_class_an_annotation_names(annotation, name):
     aliases = ImportAliases.from_tree(ast.parse("import app\nfrom app import Config as Renamed\nfrom typing import Optional\n"))
-    assert annotated_class(ast.parse(annotation, mode="eval").body, aliases) == name
+    assert annotated_class(ast.parse(annotation, mode="eval").body, aliases, lambda _: False) == name
 
 
 def test_no_annotation_names_no_class():
-    assert annotated_class(None, ImportAliases.from_tree(ast.parse(""))) is None
+    assert annotated_class(None, ImportAliases.from_tree(ast.parse("")), lambda _: False) is None
 
 
 #: The body of an ``if`` -> whether what stands behind the ``if`` can still run after it.

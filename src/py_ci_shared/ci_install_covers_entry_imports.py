@@ -300,7 +300,7 @@ class _Run:
         return _Entry(index, files, main=files[-1] if files else None)
 
     def _unittest_files(self, index: ModuleIndex, args: Sequence[str]) -> list[Path]:
-        """The files of ``python -m unittest tests.test_a tests/test_b.py``."""
+        """The files of ``python -m unittest`` over module names and file paths."""
         names = [re.sub(r"[\\/]", ".", arg.removesuffix(".py")) for arg in args if not arg.startswith("-") and is_known(arg)]
         files = [path for name in names for path in index.resolve(name)]
         if not files:

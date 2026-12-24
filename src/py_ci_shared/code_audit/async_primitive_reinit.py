@@ -227,14 +227,14 @@ def _private_to_one_call(
     """The primitive constructions of *func*'s own body that no other caller can reach; *spellings* are those of :func:`_is_asyncio_primitive_call`."""
     # Only the function's OWN body -- a nested def's primitive calls are
     # reported when THAT nested def is visited on its own turn of the
-    # outer ast.walk, so don't double-report by walking into it here.
+    # outer walk, so don't double-report by walking into it here.
     nested_defs = {n for n in walk_nodes(func) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n is not func}
     attr_assigned = _attribute_assigned_primitive_calls(func, module_names)
     fanout_exempt = _fanout_limiter_calls(func, nested_defs) | _waited_on_at_once(func)
     # A default argument is evaluated ONCE, at `def` time, so such a primitive IS shared by
     # every call -- the opposite of this scanner's defect, and its advice would break it.
     default_nodes = {id(sub) for default in [*func.args.defaults, *func.args.kw_defaults] if default is not None for sub in walk_nodes(default)}
-    # Precomputed ONCE per function: `node in ast.walk(nested)` inside the node loop re-walked
+    # Precomputed ONCE per function: `node in walk(nested)` inside the node loop re-walked
     # every nested def from scratch for every node of the enclosing function, which is
     # quadratic in function size -- worst on exactly the large async orchestration functions
     # this scanner exists to audit. 3.80 s -> 2.30 s over src/pyutilz, identical findings.

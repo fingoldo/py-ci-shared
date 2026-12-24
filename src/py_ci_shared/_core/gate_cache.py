@@ -146,7 +146,7 @@ def _look(root: Path, names: Iterable[str]) -> "tuple[dict[str, _Stat], set[str]
     for folder in {name.rpartition("/")[0] for name in files}:
         try:
             entries = list(os.scandir(root / folder))
-        except OSError:  # best-effort: a folder that is gone or closed holds none of the files any more, and they are marked as gone
+        except OSError:  # swallow-ok: a folder that is gone or closed holds none of the files any more, and they are marked as gone
             continue
         for entry in entries:
             name = f"{folder}/{entry.name}" if folder else entry.name

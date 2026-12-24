@@ -20,6 +20,12 @@ _STANDARD = {"contextlib", "importlib", "json", "os", "platform", "pytest", "sys
 
 #: A file, and what becomes of its import of ``pywt`` on Python 3.11 under Linux, where neither ``pywt`` nor ``zst`` is installed: it runs and fails, the file
 #: can do without it, it does not run at all, or the file has no such import that runs with it.
+def _match_samples() -> "list[tuple[str, str, Optional[int]]]":
+    if sys.version_info < (3, 10):
+        return []  # no ``match`` to read
+    return [("match", "import sys\nmatch sys.argv:\n    case []:\n        import pywt", RUNS)]
+
+
 _SAMPLES: "list[tuple[str, str, Optional[int]]]" = [
     ("plain", "import pywt", RUNS),
     ("try pass", "try:\n    import pywt\nexcept ImportError:\n    pywt = None", COVERED),
@@ -152,7 +158,7 @@ _SAMPLES: "list[tuple[str, str, Optional[int]]]" = [
     ("with open", "with open('f') as fh:\n    import pywt", RUNS),
     ("loop", "for i in range(3):\n    import pywt", RUNS),
     ("while True", "while True:\n    import pywt\n    break", RUNS),
-    ("match", "import sys\nmatch sys.argv:\n    case []:\n        import pywt", RUNS),
+    *_match_samples(),
     ("handler fallback, first absent", "try:\n    import zst\nexcept ImportError:\n    import pywt", RUNS),
     ("handler fallback, first there", "try:\n    import json\nexcept ImportError:\n    import pywt", DEAD),
     ("handler, nothing imported", "try:\n    pass\nexcept ImportError:\n    import pywt", RUNS),
@@ -204,14 +210,8 @@ def _read(source: str, *, pytest_file: bool = False) -> ModuleReader:
     return read_module(Path("x.py"), source, ast.parse(source), pytest_file=pytest_file)
 
 
-def _newer(name: str) -> bool:
-    return name == "match" and sys.version_info < (3, 10)
-
-
 @pytest.mark.parametrize("name", _BY_NAME)
 def test_what_becomes_of_an_import_behind_a_guard(name: str) -> None:
-    if _newer(name):
-        pytest.skip("the sample needs Python 3.10")
     source, level = _BY_NAME[name]
     assert _level(_read(source), _env()) == level
 
@@ -223,6 +223,7 @@ def test_what_becomes_of_an_import_behind_a_guard(name: str) -> None:
 _NOT_COMPARED = {
     "handler, nothing imported": "nothing in the try can fail, and the reader does not say so",
     "version micro": "the reader knows major and minor only",
+    "match": "the reader does not know what ``sys.argv`` will hold",
 }
 
 
@@ -264,8 +265,6 @@ def _starts(source: str) -> bool:
 
 @pytest.mark.parametrize("name", [name for name in _BY_NAME if name not in _NOT_COMPARED])
 def test_an_import_runs_unguarded_exactly_when_the_code_needs_the_package_to_start(name: str, judge: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    if _newer(name):
-        pytest.skip("the sample needs Python 3.10")
     source = _BY_NAME[name][0].replace("pywt", "absent_wavelets").replace("zst", "absent_zst")
     without = _starts(source)
     monkeypatch.syspath_prepend(str(judge))
