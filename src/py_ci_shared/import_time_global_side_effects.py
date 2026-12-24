@@ -253,6 +253,16 @@ def _imported_names(tree: ast.AST, package: str, *, module_level_only: bool) -> 
     return out
 
 
+def _dotted_root(root: Path) -> str:
+    """``pkg.sub._benchmarks`` for a root inside packages: a test imports its modules by the whole path."""
+    parts = [root.name]
+    folder = root.parent
+    while folder != folder.parent and (folder / "__init__.py").is_file():
+        parts.insert(0, folder.name)
+        folder = folder.parent
+    return ".".join(parts)
+
+
 def _names_of(rel: str, root_name: str) -> list[str]:
     """Every dotted name a file under the root answers to: from the root's name, and each trailing part."""
     parts = list(Path(rel).with_suffix("").parts)
@@ -308,7 +318,7 @@ def find_import_time_global_side_effects(
         importer_scan.assert_ok(allow_unparsed=allow_unparsed)  # names an unparsable test file before the floor does
         importer_scan.min_files = 1
         importer_scan.check_floor()
-        reached = _imported_files(files, list(importer_scan), Path(root).resolve().name)
+        reached = _imported_files(files, list(importer_scan), _dotted_root(Path(root).resolve()))
         files = [f for f in files if f.rel in reached]
     out = [finding for f in files for finding in _scan_file(f)]
     return sorted(out, key=lambda f: (f.path, f.line))

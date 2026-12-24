@@ -159,6 +159,8 @@ v1.23.27 was tagged but never published (its Release run failed on lint and type
 - Fix: `api_floor` lets an exit for an old Python guard only what the surviving versions have, and no longer takes own functions for new `str` or `Path` methods.
 - Fix: `env_flag_parsing`, `entry_points_read_argv` and `hash_key_determinism` judge inner brackets, built messages, self-parsing commands and unpacked assignments correctly.
 - **Behaviour change:** `tracker_summary_parity` also reads a `Disposition:` that follows other text in its line. What to do: with `check_states=True`, make such lines say the state the tracker says.
+- **Behaviour change:** `oof_buffer_zero_init` judges any buffer filled at the validation rows, `hash_fed_by_array_copy` reports raw `.data` of an array, `ml_api_contracts` sees a parameter rebound before it is stored. What to do: fix the new findings.
+- Fix: `import_time_global_side_effects(imported_by=...)` works with a root inside packages, and `import_side_effects` skips the `__main__` block.
 
 ## 1.23.27
 

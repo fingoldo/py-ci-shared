@@ -57,7 +57,7 @@ def _buffers(func: ast.AST, aliases: ImportAliases) -> dict[str, tuple[int, str]
     for node in nodes_of(func, *ASSIGNMENTS):
         for name, value in assigned_names(node):
             ctor = next((known for known in aliases.called_names(value) if known in _BUFFER_CTORS), None) if isinstance(value, ast.Call) else None
-            if ctor is not None and _OOF_NAME.search(name):
+            if ctor is not None:
                 out[name] = (getattr(node, "lineno", 0), ctor)
     return out
 
@@ -104,6 +104,24 @@ def _writes_subscript(loop: ast.AST, name: str) -> bool:
     return False
 
 
+def _validation_index(loop: ast.AST) -> Optional[str]:
+    """``va`` of ``for tr, va in <splitter>.split(...)``."""
+    target = getattr(loop, "target", None)
+    while isinstance(target, ast.Tuple) and target.elts:
+        target = target.elts[-1]
+    return target.id if isinstance(target, ast.Name) else None
+
+
+def _writes_at(loop: ast.AST, name: str, index: Optional[str]) -> bool:
+    """``name[va] = ...`` or ``name[va, :] = ...``: the fold's validation rows are what gets written."""
+    for node in shared_walk(loop):
+        for target in stored_targets(node):
+            if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name) and target.value.id == name:
+                if any(isinstance(part, ast.Name) and part.id == index for part in shared_walk(target.slice)):
+                    return True
+    return False
+
+
 def _findings_in(tree: ast.Module, rel: str, source: str, lines: list[str]) -> list[Finding]:
     out: list[Finding] = []
     seen: set[int] = set()
@@ -119,7 +137,8 @@ def _findings_in(tree: ast.Module, rel: str, source: str, lines: list[str]) -> l
             if not _is_fold_loop(loop, params) or _is_local_full_partition(_splitter_of(loop.iter), local, aliases):
                 continue
             for name, (line, ctor) in buffers.items():
-                if line in seen or not _writes_subscript(loop, name):
+                named = bool(_OOF_NAME.search(name)) and _writes_subscript(loop, name)
+                if line in seen or not (named or _writes_at(loop, name, _validation_index(loop))):
                     continue
                 if covered and not ctor.startswith("empty"):
                     continue

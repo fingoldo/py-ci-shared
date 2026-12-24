@@ -124,3 +124,40 @@ def test_a_disposition_later_in_its_line_states_the_finding_too(tmp_path):
     tracker = "| id | status |\n|---|---|\n| 7-A1 | RESOLVED |\n"
     root = _tree(tmp_path, {"audits/2026-01-01/7_report.md": round_file, "audits/TRACKER.md": tracker})
     assert len(disposition_state_problems(root / "audits")) == 1
+
+
+def test_a_write_under_the_main_guard_is_not_one_on_import():
+    from py_ci_shared.import_side_effects import import_time_env_mutations
+
+    assert import_time_env_mutations(ast.parse("import os\nif __name__ == '__main__':\n    os.environ['A'] = ''\n")) == []
+
+
+@pytest.mark.parametrize("body", ["out = np.zeros(len(X))", "y_mean = np.empty(len(X))"])
+def test_a_buffer_filled_at_the_validation_rows_is_an_oof_buffer(tmp_path, body):
+    from py_ci_shared.oof_buffer_zero_init import find_oof_buffer_zero_init
+
+    name = body.split(" ")[0]
+    source = f"import numpy as np\n\ndef f(X, splitter, fit):\n    {body}\n    for tr, va in splitter.split(X):\n        {name}[va] = fit(X[tr])\n    return {name}\n"
+    found = find_oof_buffer_zero_init(_tree(tmp_path, {"m.py": source}), use_git=False)
+    assert len(found) == 1, found
+
+
+def test_a_parameter_that_got_another_value_before_it_is_stored_is_rewritten(tmp_path):
+    from py_ci_shared.ml_api_contracts import find_ml_api_contracts
+
+    source = "class R(BaseEstimator):\n    def __init__(self, n=1, epochs=None):\n        if epochs is not None:\n            n = epochs\n        self.n = n\n        self.epochs = epochs\n"
+    found = find_ml_api_contracts(_tree(tmp_path, {"m.py": source}), use_git=False)
+    assert len(found) == 1, found
+
+
+def test_a_root_inside_a_package_still_finds_the_modules_the_tests_import(tmp_path):
+    from py_ci_shared.import_time_global_side_effects import find_import_time_global_side_effects
+
+    files = {
+        "src/pkg/__init__.py": "",
+        "src/pkg/sub/__init__.py": "",
+        "src/pkg/sub/bench.py": "import logging\nlogging.disable(logging.WARNING)\n",
+        "tests/test_a.py": "import pkg.sub.bench\n",
+    }
+    root = _tree(tmp_path, files)
+    assert len(find_import_time_global_side_effects(root / "src/pkg/sub", imported_by=root / "tests", use_git=False)) == 1

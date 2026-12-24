@@ -50,7 +50,7 @@ from ._core import (
     scan_python,
     write_ratchet,
 )
-from ._core.shared_helpers import assigned
+from ._core.shared_helpers import assigned, is_main_guard
 from ._core.source import spelled_out
 
 logger = logging.getLogger(__name__)
@@ -90,6 +90,9 @@ def _import_time_nodes(tree: ast.Module):
             stack.extend(node.decorator_list)
             stack.extend(node.args.defaults)
             stack.extend(d for d in node.args.kw_defaults if d is not None)
+            continue
+        if isinstance(node, ast.If) and is_main_guard(node):
+            stack.extend(node.orelse)  # no import runs the block itself
             continue
         if isinstance(node, ast.Lambda):
             stack.extend(node.args.defaults)

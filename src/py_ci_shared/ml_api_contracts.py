@@ -104,12 +104,17 @@ def _class_bases(cls: ast.ClassDef) -> set[str]:
 
 
 def _rewrites(init: ast.FunctionDef) -> Iterator[tuple[int, str]]:
-    """``(line, parameter)`` of every assignment to ``self.<parameter>`` of anything but the bare parameter."""
+    """``(line, parameter)`` of every assignment to ``self.<parameter>`` of anything but the bare parameter, also of a parameter that got another value above."""
     params = {a.arg for a in (*init.args.args, *init.args.kwonlyargs)} - {"self"}
+    rebound: "dict[str, int]" = {}
+    for node in nodes_of(init, ast.Name):
+        if isinstance(node.ctx, ast.Store) and node.id in params:
+            rebound[node.id] = min(node.lineno, rebound.get(node.id, node.lineno))
     for node in nodes_of(init, *ASSIGNMENTS):
         for t, value in assigned(node):
             if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self" and t.attr in params:
-                if not (isinstance(value, ast.Name) and value.id == t.attr):
+                line = getattr(node, "lineno", 0)
+                if not (isinstance(value, ast.Name) and value.id == t.attr) or rebound.get(t.attr, line) < line:
                     yield getattr(node, "lineno", 0), t.attr
 
 

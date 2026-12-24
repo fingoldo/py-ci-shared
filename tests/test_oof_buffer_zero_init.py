@@ -57,7 +57,8 @@ def test_negative_control_the_nearest_correct_code_is_not_reported(tmp_path):
     assert _lines(tmp_path, named) == []
     covered = VIOLATION.replace("    return oof", "    assert not np.isnan(oof).any()\n    return oof")
     assert _lines(tmp_path, covered) == []
-    unrelated = VIOLATION.replace("oof", "buf")
+    # Not named as out-of-fold and not filled at the validation rows: a per-fold scratch buffer.
+    unrelated = VIOLATION.replace("oof", "buf").replace("buf[va] =", "buf[0] =")
     assert _lines(tmp_path, unrelated) == []
 
 
