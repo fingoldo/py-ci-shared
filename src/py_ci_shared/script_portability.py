@@ -28,7 +28,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import Finding, ParsedFile, ScanResult
+from ._core import Finding, ParsedFile, ScanResult, SourceProblem
 from ._gate_run import enforce_findings
 from .comment_repo_paths import _EMPTY_TREE
 from .committed_line_endings import _git, _records
@@ -44,7 +44,7 @@ _SHELL = re.compile(rb"^#!.*\b(?:ba|da|k|z)?sh\b")
 
 
 def _shebangs(root: Path) -> dict[str, tuple[str, bytes]]:
-    """``path -> (mode in the index, first line)`` of every tracked file that begins with ``#!``."""
+    """``path -> (mode in the index, first line)`` of every tracked file that begins with ``#!``, also behind or between NUL bytes: a shell cannot start such a file."""
     out: dict[str, tuple[str, bytes]] = {}
     for head, path in _records(_git(root, "ls-files", "-s", "-z")):
         mode = head.split()[0]
@@ -55,7 +55,7 @@ def _shebangs(root: Path) -> dict[str, tuple[str, bytes]]:
         with file.open("rb") as handle:
             first = handle.readline(200)
         first = first[3:] if first.startswith(b"\xef\xbb\xbf") else first
-        if first.startswith(b"#!"):
+        if first.replace(b"\0", b"").lstrip(b"\xff\xfe").startswith(b"#!"):
             out[path] = (mode, first)
     return out
 
@@ -74,6 +74,9 @@ def _scan(root: Path, skip: Sequence[str]) -> tuple[list[Finding], ScanResult]:
     scan = ScanResult(root=root, min_files=0)
     findings: list[Finding] = []
     for path, (mode, first) in sorted(scripts.items()):
+        if b"\0" in first:
+            scan.unparsed.append(SourceProblem(root / path, path, 1, "unreadable", "holds a NUL byte in its first line (UTF-16?): nothing can start it"))
+            continue
         scan.files.append(ParsedFile(root / path, path, _EMPTY_TREE, ""))
         if eol.get(path) != "lf":
             message = "begins with #! and has no eol=lf in .gitattributes: a Windows checkout gives it CRLF, and it does not start"

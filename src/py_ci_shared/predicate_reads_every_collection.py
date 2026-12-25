@@ -100,7 +100,7 @@ def _class_of(name: str, read: Sequence[str], known: Mapping[str, str], classes:
 
 
 def _of_file(file: ParsedFile, classes: Mapping[str, list[str]], min_fields: int) -> Iterator[Finding]:
-    lines = file.source.splitlines()
+    lines = file.lines
     methods = {id(node): cls.name for cls in nodes_of(file.tree, ast.ClassDef) for node in cls.body}
     seen: set[int] = set()
     # `strings and not (a or b ...)` asks something else than "is it empty": the inner part is not judged alone.

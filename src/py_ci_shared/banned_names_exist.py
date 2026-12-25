@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 from ._core import Finding, ParsedFile, ScanResult, iter_files, relative_posix
+from ._core.source import text_lines
 from ._gate_run import enforce_findings
 from .comment_repo_paths import _EMPTY_TREE
 from ._shell_blocks import _Lexer
@@ -27,7 +28,7 @@ __all__ = ["REFRESH_FLAG", "assert_banned_names_exist", "assert_guard_greps_tell
 GATE = "banned_names_exist"
 REFRESH_FLAG = "--refresh-banned-names-exist-baseline"
 RULE = "grep-error-is-no-match"
-_SHELL = re.compile(r"\A#!.*\b(?:ba|z|da|k)?sh\b")
+_SHELL = re.compile(rb"\A(?:\xef\xbb\xbf|\xff\xfe|\xfe\xff)?#!.*\b(?:ba|z|da|k)?sh\b")
 _ACCEPTED = re.compile(r"#\s*grep accepts:\s*\S")
 _TAKES_A_VALUE = frozenset({"-e", "-f", "-m", "-A", "-B", "-C"})
 _REMEMBERS = re.compile(r"[A-Za-z_]\w*\+?=")
@@ -91,7 +92,7 @@ def _grep(words: list[str]) -> list[str]:
 
 
 def _of_script(rel: str, text: str) -> Iterator[Finding]:
-    lines = text.splitlines()
+    lines = text_lines(text)
     for block in _if_blocks(lines):
         for words in map(_grep, block.commands["if"]):
             if not words or not _fails(block.commands["then"]):
@@ -109,9 +110,11 @@ def _scan(root: Path, use_git: Optional[bool]) -> tuple[list[Finding], ScanResul
     findings: list[Finding] = []
     for path in iter_files(root, ("*",), use_git=use_git):
         if path.suffix in (".sh", ".bash") or (not path.suffix and path.stat().st_size < 1_000_000):
-            text = path.read_bytes().decode("utf-8-sig", errors="replace")
-            if path.suffix or _SHELL.match(text):
+            if path.suffix or _SHELL.match(path.read_bytes()[:400].replace(b"\0", b"")):
                 rel = relative_posix(path, root)
+                text = scan.text_of(path, rel)
+                if text is None:
+                    continue
                 scan.files.append(ParsedFile(path, rel, _EMPTY_TREE, ""))
                 findings.extend(_of_script(rel, text))
     return findings, scan

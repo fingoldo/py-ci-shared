@@ -20,14 +20,15 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
 import subprocess
 import tempfile
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple, Optional, Union
 
-from ._core import DEFAULT_EXCLUDE, Finding, ParsedFile, ScanResult, iter_files, read_text_if_not_binary, relative_posix
+from ._core import DEFAULT_EXCLUDE, Finding, ParsedFile, ScanResult, iter_files, relative_posix
+from ._core.inputs import find_program
+from ._core.source import text_lines
 from ._core.outcome import add_note
 from ._gate_run import enforce_findings
 from .comment_repo_paths import _EMPTY_TREE
@@ -104,7 +105,7 @@ def _file_of(block: _Block, imports: Sequence[str], reading: tuple[str, str]) ->
 
 
 def _run_dart(folder: Path) -> str:
-    dart = shutil.which("dart")
+    dart = find_program("dart")
     if dart is None:
         raise AssertionError("dart is not on PATH, so no example was compiled")
     done = subprocess.run(  # nosec B603
@@ -115,7 +116,7 @@ def _run_dart(folder: Path) -> str:
 
 def _errors(output: str) -> dict[str, list[_Error]]:
     found: dict[str, list[_Error]] = {}
-    for line in output.splitlines():
+    for line in text_lines(output):
         parts = line.split("|")
         if len(parts) >= 8 and parts[0] == "ERROR":
             name = re.split(r"[\\/]+", parts[3])[-1]
@@ -167,11 +168,9 @@ def _scan(
         *iter_files(root, tuple(documents), exclude=DEFAULT_EXCLUDE | {_REPORTS}, use_git=use_git),
     ]
     for path in dict.fromkeys(paths):
-        text = read_text_if_not_binary(path)
-        if text is None:
-            continue
         rel = relative_posix(path, root)
-        if _is_generated(rel, text):
+        text = scan.text_of(path, rel)
+        if text is None or _is_generated(rel, text):
             continue
         scan.files.append(ParsedFile(path, rel, _EMPTY_TREE, ""))
         blocks.extend(_blocks(rel, text.replace("\r\n", "\n")))

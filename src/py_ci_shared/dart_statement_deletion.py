@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import argparse
 import re
-import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -29,6 +28,9 @@ from typing import NamedTuple, Optional, Union
 
 from ._core.console import safe_stdio, write_text
 from ._core.git import git_output
+from ._core.inputs import find_program
+from ._core.rewrite import rewrite_file
+from ._core.source import text_lines
 from ._dart_source import _mask_strings, _strip_comments
 
 __all__ = ["DEFAULT_IGNORED_CALLS", "Statement", "find_unnoticed_deletions", "main", "removable_statements"]
@@ -70,8 +72,8 @@ def _end_of(masked: Sequence[str], first: int) -> int:
 def removable_statements(source: str, *, ignored_calls: Iterable[str] = DEFAULT_IGNORED_CALLS) -> list[Statement]:
     """The statements of *source* that can be taken away without changing what is declared."""
     logs = re.compile(rf"(?:await\s+|unawaited\()?(?:{'|'.join(map(re.escape, ignored_calls)) or '(?!)'})\b")
-    lines = source.splitlines()
-    masked = _mask_strings(_strip_comments(source)).splitlines()
+    lines = text_lines(source)
+    masked = text_lines(_mask_strings(_strip_comments(source)))
     found: list[Statement] = []
     before = ""
     done = -1
@@ -93,7 +95,7 @@ def removable_statements(source: str, *, ignored_calls: Iterable[str] = DEFAULT_
 
 
 def _flutter_test(root: Path) -> Callable[[Sequence[str]], bool]:
-    flutter = shutil.which("flutter") or shutil.which("dart")
+    flutter = find_program("flutter") or find_program("dart")
     if flutter is None:
         raise AssertionError("neither flutter nor dart is on PATH, so no test can run")
 
@@ -136,15 +138,19 @@ def find_unnoticed_deletions(
     before = path.read_bytes()
     text = before.decode("utf-8-sig")
     kept: list[Statement] = []
+    now = before
     try:
         for statement in _wanted(removable_statements(text, ignored_calls=ignored_calls), lines):
-            all_lines = text.splitlines(keepends=True)
-            all_lines[statement.first - 1 : statement.last] = ["\n"] * (statement.last - statement.first + 1)
-            path.write_bytes("".join(all_lines).encode("utf-8"))
+            all_lines = text_lines(text)
+            all_lines[statement.first - 1 : statement.last] = [""] * (statement.last - statement.first + 1)
+            changed = "\n".join([*all_lines, ""]).encode("utf-8")
+            rewrite_file(path, now, changed)
+            now = changed
             if run(tests):
                 kept.append(statement)
     finally:
-        path.write_bytes(before)
+        if now != before:
+            rewrite_file(path, now, before)
     return kept
 
 

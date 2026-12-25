@@ -31,20 +31,21 @@ from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import Finding, ParsedFile, ScanResult, SourceError, SourceProblem, iter_files, parse_source, read_text_if_not_binary, relative_posix
+from ._core import Finding, ParsedFile, ScanResult, SourceError, SourceProblem, iter_files, parse_source, relative_posix
 from ._core.node_index import walk
 from ._core.unparse import unparse_stable
+from ._core.source import read_named_text, text_lines
 from ._core.outcome import add_note
 from ._gate_run import enforce_findings
 from ._shell_blocks import _Lexer, logical_lines
 from .comment_repo_paths import _EMPTY_TREE
 
-__all__ = ["DEFAULT_ROOTS", "REFRESH_FLAG", "RULE", "assert_check_scripts_do_not_write", "find_writing_checks"]
+__all__ = ["CHECK_FOLDERS", "REFRESH_FLAG", "RULE", "assert_check_scripts_do_not_write", "find_writing_checks"]
 
 RULE = "check-writes-tracked-file"
 GATE = "check_scripts_do_not_write"
 REFRESH_FLAG = "--refresh-check-scripts-do-not-write-baseline"
-DEFAULT_ROOTS = ("tool", "tools", "scripts", ".githooks")
+CHECK_FOLDERS = ("tool", "tools", "scripts", ".githooks")
 _OPTION = re.compile(r"--(?:record|refresh|fix|write|update)\b")
 _OPTION_NAME = re.compile(r"(?:^|_)(?:record|refresh|fix|write|update)(?:_|$)", re.IGNORECASE)
 _TEMP = "\0temp"  # a path outside of the repository
@@ -190,7 +191,7 @@ class _ShellWalk:
 
 def _shell_writes(source: str, script_dir: str) -> list[tuple[int, Optional[str], str]]:
     walk = _ShellWalk(script_dir)
-    for start, text in logical_lines(source.splitlines()):
+    for start, text in logical_lines(text_lines(source)):
         words: list[str] = []
         after_option = False
         for kind, value in [*_Lexer(text).run(), ("sep", "\n")]:
@@ -343,7 +344,7 @@ def _scan(root: Path, roots: Sequence[str], use_git: Optional[bool]) -> tuple[li
                 _, tree = parse_source(path)
                 writes = _py_writes(tree, rel)
             else:
-                writes = _shell_writes(read_text_if_not_binary(path) or "", posixpath.dirname(rel))
+                writes = _shell_writes(read_named_text(path), posixpath.dirname(rel))
         except SourceError as exc:
             scan.unparsed.append(SourceProblem(path, rel, (exc.line if exc.line is not None else 1), exc.kind, exc.message))
             continue
@@ -357,7 +358,7 @@ def _scan(root: Path, roots: Sequence[str], use_git: Optional[bool]) -> tuple[li
     return findings, scan, unreadable
 
 
-def find_writing_checks(repo_root: Union[str, Path], *, roots: Sequence[str] = DEFAULT_ROOTS, use_git: Optional[bool] = None) -> list[Finding]:
+def find_writing_checks(repo_root: Union[str, Path], *, roots: Sequence[str] = CHECK_FOLDERS, use_git: Optional[bool] = None) -> list[Finding]:
     """Every write of a check script to a tracked file, plus one ``unparsed-file`` finding per script that cannot be read."""
     findings, scan, _ = _scan(Path(repo_root), roots, use_git)
     return sorted(findings + scan.unparsed_findings(), key=lambda f: (f.path, f.line, f.message))
@@ -366,7 +367,7 @@ def find_writing_checks(repo_root: Union[str, Path], *, roots: Sequence[str] = D
 def assert_check_scripts_do_not_write(
     repo_root: Union[str, Path],
     *,
-    roots: Sequence[str] = DEFAULT_ROOTS,
+    roots: Sequence[str] = CHECK_FOLDERS,
     baseline_path: Optional[Union[str, Path]] = None,
     min_files: int = 1,
     allow_unparsed: bool = False,

@@ -30,7 +30,8 @@ from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import Finding, ParsedFile, ScanResult, iter_files, read_text_if_not_binary, relative_posix
+from ._core import Finding, ParsedFile, ScanResult, iter_files, relative_posix
+from ._core.source import text_lines
 from ._gate_run import enforce_findings
 from .comment_repo_paths import _EMPTY_TREE
 
@@ -39,7 +40,7 @@ __all__ = ["REFRESH_FLAG", "RULE", "assert_container_builds_are_pinned", "find_u
 RULE = "unpinned-container-build"
 GATE = "container_builds_are_pinned"
 REFRESH_FLAG = "--refresh-container-builds-are-pinned-baseline"
-_PATTERNS = ("Dockerfile", "Dockerfile.*", "*.Dockerfile", "Containerfile")
+CONTAINER_FILES = ("Dockerfile", "Dockerfile.*", "*.Dockerfile", "Containerfile")
 _DIGEST = re.compile(r"@sha256:[0-9a-f]{64}$")
 _FROM = re.compile(r"^FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?", re.IGNORECASE)
 _COPY_FROM = re.compile(r"^COPY\b.*?--from=(\S+)", re.IGNORECASE)
@@ -64,7 +65,7 @@ def _instructions(text: str) -> Iterator[tuple[int, str]]:
     """``(first line, instruction)`` with continued lines joined and comments between them dropped."""
     start = 0
     parts: list[str] = []
-    for number, raw in enumerate(text.splitlines(), start=1):
+    for number, raw in enumerate(text_lines(text), start=1):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
@@ -122,7 +123,7 @@ def _faults(text: str) -> Iterator[tuple[int, str]]:
 
 
 def _wait_faults(text: str) -> Iterator[tuple[int, str]]:
-    code = [line if not line.lstrip().startswith("#") else "" for line in text.splitlines()]
+    code = [line if not line.lstrip().startswith("#") else "" for line in text_lines(text)]
     if any(_PER_COMMIT.search(line) for line in code):
         return
     for number, line in enumerate(code, start=1):
@@ -134,10 +135,10 @@ def _wait_faults(text: str) -> Iterator[tuple[int, str]]:
 def _scan(root: Path, skip: Sequence[str], use_git: Optional[bool]) -> tuple[list[Finding], ScanResult]:
     scan = ScanResult(root=root, min_files=0)
     findings: list[Finding] = []
-    for patterns, faults in ((_PATTERNS, _faults), (("wait*.sh",), _wait_faults)):
+    for patterns, faults in ((CONTAINER_FILES, _faults), (("wait*.sh",), _wait_faults)):
         for path in iter_files(root, patterns, use_git=use_git):
             rel = relative_posix(path, root)
-            text = None if rel.startswith(tuple(skip)) or rel.endswith(".canary") else read_text_if_not_binary(path)
+            text = None if rel.startswith(tuple(skip)) or rel.endswith(".canary") else scan.text_of(path, rel)
             if text is None:
                 continue
             if faults is _faults:

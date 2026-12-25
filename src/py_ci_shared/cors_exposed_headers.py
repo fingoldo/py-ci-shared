@@ -19,8 +19,8 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 from ._core import Finding, ParsedFile, ScanResult, scan_python
-from ._core.node_index import walk
-from ._core.node_index import dotted_name, nodes_of
+from ._core.assignments import ASSIGNMENTS, assigned, assigned_names
+from ._core.node_index import dotted_name, nodes_of, walk
 from ._core.outcome import add_note
 from ._gate_run import enforce_findings
 
@@ -49,12 +49,9 @@ def _constants(files: Sequence[ParsedFile]) -> dict[str, str]:
     values: dict[str, set[str]] = {}
     for file in files:
         for node in file.tree.body:
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, ast.AnnAssign) else []
-            value = getattr(node, "value", None)
-            if isinstance(value, ast.Constant) and isinstance(value.value, str):
-                for target in targets:
-                    if isinstance(target, ast.Name):
-                        values.setdefault(target.id, set()).add(value.value)
+            for name, value in assigned_names(node):
+                if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                    values.setdefault(name, set()).add(value.value)
     return {name: next(iter(texts)) for name, texts in values.items() if len(texts) == 1}
 
 
@@ -89,8 +86,8 @@ def _set_by_calls(tree: ast.Module) -> Iterator[ast.AST]:
 
 
 def _set_by_assignment(tree: ast.Module) -> Iterator[ast.AST]:
-    for node in nodes_of(tree, ast.Assign):
-        for target in node.targets:
+    for node in nodes_of(tree, *ASSIGNMENTS):
+        for target, _ in assigned(node):
             if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Attribute) and target.value.attr == "headers":
                 if "request" not in dotted_name(target.value).lower():
                     yield target.slice

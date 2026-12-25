@@ -28,6 +28,7 @@ Usage in a consumer's meta test::
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import re
 from collections.abc import Iterable, Sequence
@@ -45,6 +46,7 @@ from ._core import (
     read_text_if_not_binary,
     relative_posix,
 )
+from ._core.source import read_named_text, text_lines
 from ._gate_run import enforce_findings
 from .comment_repo_paths import _EMPTY_TREE, _EXCLUDE, _PATTERNS, DEFAULT_ROOTS, _markers, _python_comments
 
@@ -96,13 +98,13 @@ def _behind_code(line: str, marker: str) -> str:
 
 def _comments(path: Path, rel: str, source: str) -> list[tuple[int, str]]:
     if path.suffix == ".arb":
-        lines = enumerate(source.splitlines(), start=1)
+        lines = enumerate(text_lines(source), start=1)
         return [(n, json.loads(m)) for n, line in lines for m in _DESCRIPTION.findall(line)]
     markers = _markers(path, rel, source, DEFAULT_ROOTS)
     if markers is None:
         return []
     out: list[tuple[int, str]] = []
-    for lineno, line in enumerate(source.splitlines(), start=1):
+    for lineno, line in enumerate(text_lines(source), start=1):
         stripped = line.lstrip()
         text = stripped if stripped.startswith(markers) else _behind_code(line, markers[0])
         if text and not text.startswith("#!"):
@@ -136,6 +138,9 @@ def _scan(repo_root: Path, files: Optional[Iterable[Path]], skip: Sequence[str],
             else:
                 text = read_text_if_not_binary(path)
                 if text is None:
+                    # Under the folders of the tools every name is taken, so an image may be among them.
+                    if any(fnmatch.fnmatchcase(path.name, pattern) for pattern in (*_PATTERNS, "*.arb")):
+                        read_named_text(path)
                     continue
                 lines = _comments(path, rel, text)
         except SourceError as exc:

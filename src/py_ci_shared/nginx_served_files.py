@@ -23,7 +23,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import Finding, ParsedFile, ScanResult, SourceError, SourceProblem, read_source
+from ._core import Finding, ParsedFile, ScanResult, SourceError, SourceProblem
+from ._core.source import read_named_text
 from ._gate_run import enforce_findings
 from .comment_repo_paths import _EMPTY_TREE
 from .nginx_location_headers import Directive, NginxParseError, PathLike, _entries, parse_nginx
@@ -42,7 +43,7 @@ _DAY = 86400
 _UNITS = {"": 1, "s": 1, "m": 60, "h": 3600, "d": _DAY, "w": 7 * _DAY, "M": 30 * _DAY, "y": 365 * _DAY}
 _HASH = re.compile(r"\[(?:0-9a-f|a-f0-9|0-9a-fA-F|a-zA-Z0-9|A-Za-z0-9|\\w)[^\]]*\](?:\+|\{\d)|\\w\{\d")
 _ADDRESS = re.compile(r"\$\{?(?:binary_)?(?:remote_addr|remote_user|http_x_forwarded_for|proxy_add_x_forwarded_for|http_x_real_ip|realip_remote_addr)\b")
-_LEVELS = frozenset({"http", "server", "location", "if"})
+_LEVELS_WITH_A_ROOT = frozenset({"http", "server", "location", "if"})
 
 
 @dataclass
@@ -141,7 +142,7 @@ def _walk(block: Directive, inherited: _Effective, rules: _Rules) -> None:
         if log.args[:1] != ["off"] and _ADDRESS.search(rules.formats.get(used, "")) and not rules.address_disclosed.strip():
             rules.report(log, RULE_ADDRESS, log, f"writes the address of the visitor (format {used}): leave it out, or name the sentence that discloses it")
     for child in body:
-        if child.block is not None and child.name in _LEVELS:
+        if child.block is not None and child.name in _LEVELS_WITH_A_ROOT:
             _walk(child, effective, rules)
 
 
@@ -150,7 +151,7 @@ def _scan(conf_paths: Union[PathLike, Iterable[PathLike]], use_git: Optional[boo
     findings: list[Finding] = []
     for path, rel in _entries(conf_paths, use_git):
         try:
-            text = read_source(path)
+            text = read_named_text(path)
             tree = parse_nginx(text)
         except SourceError as exc:
             scan.unparsed.append(SourceProblem(path, rel, (exc.line if exc.line is not None else 1), exc.kind, exc.message))

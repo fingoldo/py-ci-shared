@@ -20,7 +20,8 @@ from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import Finding, ParsedFile, ScanResult, iter_files, read_text_if_not_binary, relative_posix
+from ._core import Finding, ParsedFile, ScanResult, iter_files, relative_posix
+from ._core.source import text_lines
 from ._core.outcome import add_note
 from ._gate_run import enforce_findings
 from .comment_repo_paths import _EMPTY_TREE
@@ -30,7 +31,7 @@ __all__ = ["PRODUCT_FLAGS", "REFRESH_FLAG", "assert_command_parity", "find_comma
 RULE = "command-differs"
 GATE = "command_parity"
 REFRESH_FLAG = "--refresh-command-parity-baseline"
-_PATTERNS = ("Dockerfile*", "package.json", "Makefile", "justfile", "*.sh", "*.ps1", "*.bat", "*.yml", "*.yaml", "*.py", "*.js", "*.ts", "*.dart", "*.md")
+_MAY_HOLD_COMMANDS = ("Dockerfile*", "package.json", "Makefile", "justfile", "*.sh", "*.ps1", "*.bat", "*.yml", "*.yaml", "*.py", "*.js", "*.ts", "*.dart", "*.md")
 #: Flags of ``flutter build`` that change what is built.
 PRODUCT_FLAGS = (
     "--wasm",
@@ -59,7 +60,7 @@ def _lines(text: str) -> Iterator[tuple[int, str, bool]]:
     start = 1
     parts: list[str] = []
     before = ""
-    for number, line in enumerate(text.splitlines(), start=1):
+    for number, line in enumerate(text_lines(text), start=1):
         if not parts:
             start = number
         if line.rstrip().endswith("\\"):
@@ -99,12 +100,12 @@ def _scan(root: Path, reference: str, families: Mapping[str, Sequence[str]], use
     scan = ScanResult(root=root, min_files=0)
     source = root / reference
     wanted: dict[str, frozenset[str]] = {}
-    for _, target, flags in _builds(read_text_if_not_binary(source) or "") if source.is_file() else ():
+    for _, target, flags in _builds(scan.text_of(source, reference) or "") if source.is_file() else ():
         wanted.setdefault(target, flags)
     findings: list[Finding] = []
-    for path in iter_files(root, _PATTERNS, use_git=use_git):
+    for path in iter_files(root, _MAY_HOLD_COMMANDS, use_git=use_git):
         rel = relative_posix(path, root)
-        text = None if rel.startswith(HISTORY) or rel == reference or _IS_TEST.search(rel) else read_text_if_not_binary(path)
+        text = None if rel.startswith(HISTORY) or rel == reference or _IS_TEST.search(rel) else scan.text_of(path, rel)
         if text is None:
             continue
         scan.files.append(ParsedFile(path, rel, _EMPTY_TREE, ""))

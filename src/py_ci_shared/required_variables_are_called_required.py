@@ -25,12 +25,12 @@ import re
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import Finding, ParsedFile, ScanResult, iter_files, read_text_if_not_binary, relative_posix
+from ._core import Finding, ParsedFile, ScanResult, iter_files, relative_posix
+from ._core.source import text_lines
 from ._gate_run import enforce_findings
 from ._shell_blocks import parse_shell
 from .comment_repo_paths import _EMPTY_TREE
-from .container_builds_are_pinned import _PATTERNS as _DOCKERFILES
-from .container_builds_are_pinned import _instructions
+from .container_builds_are_pinned import CONTAINER_FILES, _instructions
 
 __all__ = ["DOCUMENTS", "REFRESH_FLAG", "RULE", "assert_required_variables_are_called_required", "find_required_called_optional", "required_variables"]
 
@@ -53,7 +53,7 @@ _CALLS_IT_OPTIONAL = re.compile(
 
 
 def _demanded_by(text: str) -> set[str]:
-    statements = parse_shell(text.splitlines())
+    statements = parse_shell(text_lines(text))
     assigned = {m.group(1) for s in statements for m in [re.match(r"^([A-Za-z_]\w*)=", s.text)] if m}
     names = {name for s in statements for name in _DEMANDED.findall(s.text)}
     for i, statement in enumerate(statements):
@@ -70,13 +70,19 @@ def _demanded_by(text: str) -> set[str]:
 
 def required_variables(repo_root: Union[str, Path], *, use_git: Optional[bool] = None) -> tuple[dict[str, str], list[Path]]:
     """``name -> start script`` of every variable a start script demands, and the start scripts that were read."""
-    root = Path(repo_root)
+    scan = ScanResult(root=Path(repo_root), min_files=0)
+    found = _required(Path(repo_root), scan, use_git)
+    scan.check_unparsed()
+    return found
+
+
+def _required(root: Path, scan: ScanResult, use_git: Optional[bool]) -> tuple[dict[str, str], list[Path]]:
     scripts: dict[str, Path] = {}
     for path in iter_files(root, ("*.sh",), use_git=use_git):
         scripts.setdefault(path.name, path)
     wanted: list[str] = []
-    for dockerfile in iter_files(root, _DOCKERFILES, use_git=use_git):
-        for _, instruction in _instructions(read_text_if_not_binary(dockerfile) or ""):
+    for dockerfile in iter_files(root, CONTAINER_FILES, use_git=use_git):
+        for _, instruction in _instructions(scan.text_of(dockerfile, relative_posix(dockerfile, root)) or ""):
             if re.match(r"(?:CMD|ENTRYPOINT)\s", instruction, re.IGNORECASE):
                 wanted.extend(posixpath.basename(p) for p in re.findall(r"[\w./-]+\.sh\b", instruction))
     names: dict[str, str] = {}
@@ -86,10 +92,10 @@ def required_variables(repo_root: Union[str, Path], *, use_git: Optional[bool] =
         if script is None or script in read:
             continue
         read.append(script)
-        text = read_text_if_not_binary(script) or ""
+        text = scan.text_of(script, relative_posix(script, root)) or ""
         for name in _demanded_by(text):
             names.setdefault(name, relative_posix(script, root))
-        wanted.extend(posixpath.basename(p) for s in parse_shell(text.splitlines()) for p in re.findall(r"[\w./-]+\.sh\b", s.text))
+        wanted.extend(posixpath.basename(p) for s in parse_shell(text_lines(text)) for p in re.findall(r"[\w./-]+\.sh\b", s.text))
     return names, read
 
 
@@ -100,7 +106,7 @@ def _claims(text: str, names: dict[str, str]) -> list[tuple[int, str, str]]:
     out: list[tuple[int, str, str]] = []
     last: Optional[tuple[int, str]] = None
     pending: list[tuple[int, str]] = []
-    for number, line in enumerate(text.splitlines(), start=1):
+    for number, line in enumerate(text_lines(text), start=1):
         if not line.strip(" \t#/*;"):
             last, pending = None, []
             continue
@@ -127,13 +133,13 @@ def _claims(text: str, names: dict[str, str]) -> list[tuple[int, str, str]]:
 
 
 def _scan(root: Path, use_git: Optional[bool]) -> tuple[list[Finding], ScanResult]:
-    names, read = required_variables(root, use_git=use_git)
     scan = ScanResult(root=root, min_files=0)
+    names, read = _required(root, scan, use_git)
     scan.files.extend(ParsedFile(p, relative_posix(p, root), _EMPTY_TREE, "") for p in read)
     findings: list[Finding] = []
     for path in iter_files(root, DOCUMENTS, use_git=use_git) if names else ():
         rel = relative_posix(path, root)
-        for line, name, claim in _claims(read_text_if_not_binary(path) or "", names):
+        for line, name, claim in _claims(scan.text_of(path, rel) or "", names):
             message = f"says {claim!r} of {name}, without which {names[name]} does not start"
             findings.append(Finding(rel, line, RULE, message, key=f"{RULE}::{rel}::{name}"))
     return sorted(findings, key=lambda f: (f.path, f.line, f.message)), scan
