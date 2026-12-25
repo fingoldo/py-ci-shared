@@ -89,3 +89,23 @@ def test_check_scan_applies_the_floor_then_the_unparsed_list(tmp_path):
     check_scan(scan_python(tmp_path, use_git=False), min_files=1, allow_unparsed=True)
     with pytest.raises(EmptyScanError):
         check_scan(scan_python(tmp_path, use_git=False), min_files=2, allow_unparsed=True)
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "check_scripts_do_not_write.assert_check_scripts_do_not_write",
+        "cors_exposed_headers.assert_cors_headers_are_exposed",
+        "predicate_reads_every_collection.assert_predicates_read_every_collection",
+        "zero_is_not_unknown.assert_zero_is_not_unknown",
+    ],
+)
+def test_an_unparsed_file_fails_unless_allowed(tmp_path, entry):
+    (tmp_path / "tool").mkdir()
+    (tmp_path / "tool" / "check_ok.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "tool" / "check_bad.py").write_text("def broken(:\n", encoding="utf-8")
+    module, name = entry.split(".")
+    run = getattr(importlib.import_module(f"py_ci_shared.{module}"), name)
+    with pytest.raises(BaseException, match=r"check_bad\.py"):
+        run(tmp_path, use_git=False)
+    run(tmp_path, use_git=False, allow_unparsed=True)

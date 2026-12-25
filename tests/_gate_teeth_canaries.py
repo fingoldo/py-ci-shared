@@ -88,6 +88,15 @@ def _committed_line_endings_canary(d: Path) -> None:
     _gate("committed_line_endings").assert_committed_line_endings(d)
 
 
+def _script_portability_canary(d: Path) -> None:
+    """The gate reads modes and attributes from git: put the corpus into an index first."""
+    from py_ci_shared._core.git import run_git
+
+    for args in (("init", "-q"), ("config", "core.filemode", "false"), ("config", "core.safecrlf", "false"), ("add", "-A")):
+        run_git(d, *args, check=True)
+    _gate("script_portability").assert_script_portability(d)
+
+
 def _tracked_secret_shapes_canary(d: Path) -> None:
     """The gate reads git index blobs: commit the corpus first. ``{TOKEN}`` in a fixture becomes a fake token built here, so no
     token-shaped text sits in this repository's own files."""
@@ -378,6 +387,72 @@ CANARIES: dict[str, Canary] = {
             tokens=("state-not-excluded", "unpicklable-without-getstate", "_seed_cache", "_seed_pool"),
         ),
         Canary("api_floor", lambda d: _gate("api_floor").assert_api_floor(d, use_git=False), token="write_text", tokens=("write_text", "usedforsecurity")),
+        Canary(
+            "check_scripts_do_not_write",
+            lambda d: _gate("check_scripts_do_not_write").assert_check_scripts_do_not_write(d, use_git=False),
+            token="writes test/seed.json",
+        ),
+        Canary(
+            "container_builds_are_pinned",
+            lambda d: _gate("container_builds_are_pinned").assert_container_builds_are_pinned(d, use_git=False),
+            tokens=("without a digest", "without a checksum", "40 digits of a commit", "npm install"),
+            parses=False,
+        ),
+        Canary(
+            "command_parity",
+            lambda d: _gate("command_parity").assert_command_parity(d, use_git=False),
+            token="without --wasm",
+            parses=False,
+        ),
+        Canary(
+            "nginx_served_files",
+            lambda d: _gate("nginx_served_files").assert_nginx_served_files([d], use_git=False),
+            tokens=("stale-substitution", "cached-without-hash", "cached-entry-file", "address-in-log"),
+        ),
+        Canary(
+            "dart_library_reachability",
+            lambda d: _gate("dart_library_reachability").assert_library_files_are_reached(d, use_git=False),
+            token="lib/forgotten.dart",
+            parses=False,
+        ),
+        Canary(
+            "flutter_project_files",
+            lambda d: _gate("flutter_project_files").assert_flutter_project_files(d, use_git=False),
+            tokens=("seed_lints", "blue of the template", "portrait-primary", "description of the template"),
+        ),
+        Canary(
+            "hooks_check_what_is_pushed",
+            lambda d: _gate("hooks_check_what_is_pushed").assert_hooks_check_what_is_pushed(d / ".githooks"),
+            token="SKIP_SEED",
+            tokens=("dropped-exit-code", "working-tree-checked", "renames-left-out"),
+            parses=False,
+        ),
+        Canary(
+            "dart_untested_members",
+            lambda d: _gate("dart_untested_members").assert_dart_members_are_tested(d, use_git=False),
+            token="seed is run by no test",
+            parses=False,
+        ),
+        Canary(
+            "required_variables_are_called_required",
+            lambda d: _gate("required_variables_are_called_required").assert_required_variables_are_called_required(d, use_git=False),
+            token="SEED_ORIGIN",
+            parses=False,
+        ),
+        Canary("script_portability", _script_portability_canary, tokens=("no eol=lf", "mode 100644"), parses=False),
+        Canary("cors_exposed_headers", lambda d: _gate("cors_exposed_headers").assert_cors_headers_are_exposed(d, use_git=False), token="x-seed"),
+        Canary("zero_is_not_unknown", lambda d: _gate("zero_is_not_unknown").assert_zero_is_not_unknown(d, use_git=False), tokens=("printed-default",)),
+        Canary(
+            "predicate_reads_every_collection",
+            lambda d: _gate("predicate_reads_every_collection").assert_predicates_read_every_collection(d, use_git=False),
+            token="leaves out seed",
+        ),
+        Canary(
+            "banned_names_exist",
+            lambda d: _gate("banned_names_exist").assert_guard_greps_tell_an_error(d, use_git=False),
+            tokens=("thrown away",),
+            parses=False,
+        ),
         Canary("committed_line_endings", _committed_line_endings_canary, token="seed.txt", parses=False),  # bytes, not syntax
         Canary(
             "sibling_floor_skew", lambda d: _gate("sibling_floor_skew").assert_sibling_floor_skew(d, network=False), token="pyutilz@v1.0.0", empty=False
@@ -809,6 +884,11 @@ CANARIES: dict[str, Canary] = {
         Canary("ci_installs_skipped_imports", lambda d: _gate("ci_installs_skipped_imports").assert_ci_installs_skipped_imports(d, use_git=False), tokens=("zstandard",)),
         Canary("hook_setup_consistency", lambda d: _gate("hook_setup_consistency").assert_hook_setup_consistency(d), token="zizmor", tokens=("zizmor",)),
         Canary("sensitive_reexports", lambda d: _gate("sensitive_reexports").assert_sensitive_reexports(d, use_git=False)),
+        Canary(
+            "process_metadata_comments",
+            lambda d: _gate("process_metadata_comments").assert_process_metadata_comments(d, use_git=False),
+            tokens=("the date 2026-08-23", "SEC-17", "owner report"),
+        ),
     ]
 }
 
@@ -826,6 +906,16 @@ EXEMPT: dict[str, str] = {
     "njit_twin_parity": "runtime comparison of a caller's numba kernel with its py_func, no source corpus to scan; test_njit_twin_parity.py pins it with fake dispatchers and real numba",
     "launch_dtype_audit": "runtime launch-argument check around a caller's CUDA kernel, no source corpus to scan; test_launch_dtype_audit.py pins it with fake kernels and arrays",
     "target_leak_canary": "runtime statistical check over a caller's transformer factory, no source corpus to scan; test_target_leak_canary.py pins it with toy encoders",
+    "dart_doc_examples": "compiles with the Dart SDK, which this suite does not have; covered by test_dart_doc_examples.py with a played analyzer",
+    "recorded_files_manifest": "compares a folder with a second git repository, which a corpus folder cannot hold; covered by test_recorded_files_manifest.py",
+    "russian_agreement": "takes a mapping of texts, not a tree; covered by test_russian_agreement.py",
+    "translation_contradictions": "reads .arb catalogues keyed by locale, like arb_checks; covered by test_translation_contradictions.py",
+    "answer_invariants": "runs a function of the caller, no source corpus; covered by test_answer_invariants.py",
+    "payload_reader_parity": "runs a function of the caller, no source corpus; covered by test_payload_reader_parity.py",
+    "record_importer_invariants": "runs a function of the caller, no source corpus; covered by test_record_importer_invariants.py",
+    "rendered_text": "runs a function of the caller, no source corpus; covered by test_rendered_text.py",
+    "hook_script_runs": "runs the scripts of a repository with stand-ins, no source corpus; covered by test_hook_script_runs.py",
+    "flutter_gates_adopted": "compares a repository with the registry, no source corpus; covered by test_flutter_gates_adopted.py",
     "arb_checks": "reads Flutter .arb JSON catalogues keyed by locale; its subject is catalogue parity, covered by test_arb_checks.py",
     "audit_round_format": "Markdown tracker/round bookkeeping, not a code scanner",
     "baseline_hygiene": "audits a baseline file's own notes; subject is a JSON document, not a corpus",

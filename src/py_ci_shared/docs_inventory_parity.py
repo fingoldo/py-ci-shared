@@ -15,6 +15,9 @@ the same idea applied to the three inventories that drifted hardest in one consu
   marker that is a collection ERROR under ``--strict-markers``, and pointed at a benchmark
   path that had moved.
 
+* **(d) Lists.** A README that lists the folders of the screens, or the paths that start a hook, is compared with the folder
+  or the script itself (:class:`DocumentedList`, :func:`find_list_drift`). The better repair is often to name the source instead.
+
 Rule (b) is the risky one and is reported separately so a consumer can warn on it while
 blocking (a) and (c): a deliberately-undocumented private helper is indistinguishable from
 an oversight without an explicit by-design list.
@@ -26,15 +29,18 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
 from ._core import DEFAULT_EXCLUDE, SourceReadError, exists_exact_case, iter_files, read_source
 
 __all__ = [
+    "DocumentedList",
     "assert_no_inventory_drift",
     "find_aggregate_group_drift",
     "find_extras_documentation_drift",
+    "find_list_drift",
     "find_phantom_doc_paths",
     "find_undeclared_markers",
     "find_undocumented_modules",
@@ -398,6 +404,53 @@ def find_undeclared_markers(doc_paths: Sequence[Path], pyproject_path: Path) -> 
                 for marker in _MARKER_MENTION_RE.findall(line)
                 if marker not in declared
             )
+    return problems
+
+
+@dataclass(frozen=True)
+class DocumentedList:
+    """One list in a document and the thing it lists.
+
+    *listed* is a regular expression whose group 1 is the text of the list in *doc*, and *item* one whose group 1 is an entry in
+    it. The source is a glob from the repository's root (``lib/screens/*/``; the names of what it finds are the entries), or a
+    file with a regular expression for its list and one for an entry. A slash at the end of an entry does not count.
+    """
+
+    doc: str
+    listed: str
+    source: "str | tuple[str, str, str]"
+    item: str = r"`([^`]+)`"
+    ignored: "tuple[str, ...]" = ()
+
+
+def _entries_of(root: Path, rel: str, listed: str, item: str, problems: list[str]) -> Optional[set[str]]:
+    text = _read_doc(root / rel, problems) if (root / rel).is_file() else None
+    found = re.search(listed, text, re.DOTALL) if text is not None else None
+    entries = {m.group(1).strip().rstrip("/") for m in re.finditer(item, found.group(1))} if found else set()
+    if entries:
+        return entries
+    problems.append(f"{rel}: no list matches {listed!r}: the comparison would pass with nothing compared")
+    return None
+
+
+def find_list_drift(repo_root: Path, lists: Iterable[DocumentedList]) -> list[str]:
+    """What each document lists and the source does not have, and the reverse. An empty side is a problem, not a pass."""
+    problems: list[str] = []
+    for row in lists:
+        documented = _entries_of(repo_root, row.doc, row.listed, row.item, problems)
+        if isinstance(row.source, str):
+            where = row.source
+            actual: Optional[set[str]] = {p.name for p in repo_root.glob(where.rstrip("/")) if p.is_dir() or not where.endswith("/")}
+            if not actual:
+                problems.append(f"{where}: names nothing under the repo root")
+        else:
+            where = row.source[0]
+            actual = _entries_of(repo_root, *row.source, problems)
+        if not documented or not actual:
+            continue
+        ignored = set(row.ignored)
+        problems.extend(f"{row.doc}: lists `{name}`, which {where} does not have" for name in sorted(documented - actual - ignored))
+        problems.extend(f"{row.doc}: leaves out `{name}` of {where}; or name the source instead of a list" for name in sorted(actual - documented - ignored))
     return problems
 
 

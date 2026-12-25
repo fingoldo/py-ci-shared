@@ -192,6 +192,35 @@ class TestTappableSemantics:
         files, read = _reader({"lib/a.dart": "Widget _buildCard(BuildContext context, {required String title}) { return x; }"})
         assert scan_tappable_semantics(files, read) == {}
 
+    # noema_app: every tooltip of the app is one widget that keeps itself out of the semantics tree, and a second name for it.
+    _QUIET = (
+        "class QuietTooltip extends StatefulWidget {\n  const QuietTooltip({required this.message, required this.child});\n"
+        "  State<QuietTooltip> createState() => _QuietTooltipState();\n}\n"
+        "class _QuietTooltipState extends State<QuietTooltip> {\n"
+        "  Widget build(BuildContext context) => Tooltip(message: widget.message, excludeFromSemantics: true, child: widget.child);\n}\n"
+    )
+    _FOCUS = (
+        "class FocusTooltip extends StatelessWidget {\n  const FocusTooltip({required this.message, required this.child});\n"
+        "  Widget build(BuildContext context) => QuietTooltip(message: message, child: child);\n}\n"
+    )
+
+    def _duplicates(self, *sources: str) -> int:
+        files, read = _reader({f"lib/{i}.dart": src for i, src in enumerate(sources)})
+        return sum(1 for v in scan_tappable_semantics(files, read).values() if "announced twice" in v)
+
+    def test_a_projects_own_tooltip_that_says_nothing_aloud_is_no_duplicate(self):
+        for name in ("QuietTooltip", "FocusTooltip"):
+            use = f"Semantics(button: true, label: name, child: {name}(message: name, child: MinTapTargetBox(child: x)))"
+            assert self._duplicates(self._QUIET, self._FOCUS, use) == 0, name
+
+    def test_a_projects_own_tooltip_that_speaks_is_one(self):
+        use = "Semantics(button: true, label: name, child: FocusTooltip(message: name, child: MinTapTargetBox(child: x)))"
+        assert self._duplicates(self._QUIET.replace(" excludeFromSemantics: true,", ""), self._FOCUS, use) == 1
+        # Silent in one branch only.
+        assert self._duplicates(self._QUIET, self._FOCUS.replace("=> ", "=> plain ? Tooltip(message: message, child: child) : "), use) == 1
+        # Defined nowhere in the scanned files: nothing is known of it.
+        assert self._duplicates(use) == 1
+
 
 class TestNonDirectionalLayout:
     def test_alignment_center_left_is_flagged(self):
@@ -394,6 +423,22 @@ class TestEnclosingSemantics:
         files, read = _reader({"lib/a.dart": src})
         assert scan_tappable_semantics(files, read) == {}
 
+    def test_a_projects_own_semantics_widget_announces_the_role(self):
+        tap = "MinTapTargetBox(child: GestureDetector(onTap: x, child: c))"
+        for around in ("ControlSemantics(button: true, child: {})", "ControlSemantics.replacing(selected: on, onTap: x, label: l, child: {})"):
+            files, read = _reader({"lib/a.dart": around.format(tap)})
+            assert scan_tappable_semantics(files, read) == {}, around
+
+    def test_a_link_is_a_role(self):
+        files, read = _reader({"lib/a.dart": "Semantics(link: true, child: MinTapTargetBox(child: GestureDetector(onTap: x, child: c)))"})
+        assert scan_tappable_semantics(files, read) == {}
+
+    def test_a_semantics_widget_that_takes_no_role_does_not(self):
+        for name in ("MergeSemantics", "ExcludeSemantics", "BlockSemantics", "ControlSemantics"):
+            files, read = _reader({"lib/a.dart": f"{name}(child: MinTapTargetBox(child: GestureDetector(onTap: x, child: c)))"})
+            problems = scan_tappable_semantics(files, read)
+            assert sum(1 for v in problems.values() if "announced role" in v) == 1, name
+
     def test_gesture_detector_under_a_distant_enclosing_button_semantics_passes(self):
         src = (
             "Semantics(button: true, child: Padding("
@@ -529,6 +574,38 @@ class TestTargetWrappers:
         problems = self._scan(src, target_wrappers=["Card"])
         assert sum(1 for v in problems.values() if "wrapper Card does not constrain" in v) == 1
         assert sum(1 for v in problems.values() if "no MinTapTargetBox" in v) == 1
+
+    def test_the_ink_of_a_verified_wrapper_needs_no_target_around_it(self):
+        src = (
+            "class CompactInkWell extends StatelessWidget {\n"
+            "  Widget build(BuildContext context) => InkWell(\n"
+            "    onTap: onTap,\n"
+            "    child: ConstrainedBox(constraints: const BoxConstraints(minWidth: 24, minHeight: 24), child: Center(child: child)),\n"
+            "  );\n"
+            "}\n"
+        )
+        assert self._scan(src, target_wrappers=["CompactInkWell"]) == {}
+        assert sum(1 for v in self._scan(src).values() if "no MinTapTargetBox (line 2)" in v) == 1
+        outside = src + "Semantics(button: true, child: InkWell(onTap: go, child: Icon(Icons.add)))\n"
+        assert sum(1 for v in self._scan(outside, target_wrappers=["CompactInkWell"]).values() if "no MinTapTargetBox (line 7)" in v) == 1
+
+    def test_a_press_wrapper_is_asked_where_it_is_used(self):
+        area = "class Area extends StatelessWidget {\n  const Area({this.onTap, this.child});\n  build(c) => GestureDetector(onTap: onTap, child: child);\n}\n"
+        bare = "final a = Area(onTap: go, child: Icon(x));\n"
+        whole = "final b = Semantics(button: true, child: Area(onTap: go, child: MinTapTargetBox(child: Icon(x))));\n"
+        assert self._scan(area + whole, press_wrappers=["Area"]) == {}
+        said = " ".join(self._scan(area + bare, press_wrappers=["Area"]).values())
+        assert "Area with no announced role" in said and "no MinTapTargetBox" in said
+
+    def test_a_press_wrapper_that_no_file_defines_is_a_finding(self):
+        assert "Gone is defined in none" in " ".join(self._scan("final a = 1;\n", press_wrappers=["Gone"]).values())
+
+    def test_a_wrapper_whose_child_floats_in_the_minimum_does_not_exempt(self):
+        """`Center` lets the ink inside keep its own size: the 24 pixels are there, and a press beside the ink does nothing."""
+        for loose in ("Center(widthFactor: 1, heightFactor: 1, child: child)", "Align(child: child)"):
+            problems = self._scan(_COMPACT.replace("child: child", f"child: {loose}") + _CHIP, target_wrappers=["_CompactTapTarget"])
+            assert sum(1 for v in problems.values() if "_CompactTapTarget centres its child" in v) == 1, loose
+            assert sum(1 for v in problems.values() if "no MinTapTargetBox" in v) == 1, loose
 
     def test_an_undefined_wrapper_is_a_finding(self):
         problems = self._scan(_CHIP.replace("_CompactTapTarget", "_Nowhere"), target_wrappers=["_Nowhere"])

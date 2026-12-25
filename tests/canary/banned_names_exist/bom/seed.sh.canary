@@ -1,0 +1,5 @@
+﻿#!/bin/sh
+if hits=$(grep -rn "seed" "$1" 2>/dev/null); then
+  echo "$hits"
+  exit 1
+fi

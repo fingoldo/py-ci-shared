@@ -354,6 +354,16 @@ def read_text_if_not_binary(path: PathLike) -> Optional[str]:
     return _decode(p, raw)
 
 
+def read_named_text(path: PathLike) -> str:
+    """The text of a file that a gate chose by its name (``*.sh``, ``Dockerfile``), where :func:`read_text_if_not_binary` would say "not text".
+
+    Under such a name nothing but text is expected, so a NUL byte is a :class:`SourceReadError`: a gate that skipped the file would call it clean."""
+    text = read_text_if_not_binary(path)
+    if text is None:
+        raise SourceReadError(Path(path), "holds a NUL byte, so it was not read as text", 1)
+    return text
+
+
 @contextlib.contextmanager
 def no_compiler_warnings() -> Iterator[None]:
     """What Python says about scanned source (an invalid escape, ``x is "a"``) is no business of a gate: it was printed once for each run, and where a test run

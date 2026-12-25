@@ -169,6 +169,21 @@ class TestRoundFiling:
         assert "2026-09-02: open round with no TRACKER*.md - its closure cannot be counted" in problems
         assert not any("2026-07-01" in p for p in problems), problems
 
+    def test_a_report_filed_twice_and_a_dated_report_outside_a_round_are_reported(self, tmp_path):
+        audits = tmp_path / "audits"
+        _write(audits / "2026-10-13" / "TRACKER.md", self._CLOSED.replace("**FUTURE** (owner)", "OPEN"))
+        _write(audits / "2026-10-13" / "tokens.md", "# one copy\n")
+        _write(audits / "implemented" / "2026-10-13" / "tokens.md", "# the other\n")
+        _write(audits / "implemented" / "2026-10-14" / "TRACKER.md", self._CLOSED)
+        _write(audits / "2026-08-07-usability.md", "# loose\n")
+        _write(audits / "README.md", "# how the rounds are kept\n")
+        _write(audits / "implemented" / "2026-07-01-older.md", "# accepted there\n")
+
+        assert round_filing_problems(audits) == [
+            "2026-08-07-usability.md: a dated report outside of a round - move it into its folder",
+            "2026-10-13/tokens.md: stands in implemented/2026-10-13/ too - keep one of them",
+        ]
+
     def test_the_ratchet_fails_on_a_new_and_on_a_stale_entry_and_passes_when_they_agree(self, tmp_path):
         audits = tmp_path / "audits"
         _write(audits / "2026-09-11" / "TRACKER.md", self._CLOSED)

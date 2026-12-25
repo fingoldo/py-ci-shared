@@ -1,0 +1,3 @@
+﻿#!/bin/sh
+curl -fsS https://seed.test/a.json > test/seed.json
+git diff --exit-code

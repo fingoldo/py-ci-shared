@@ -1,0 +1,2 @@
+def cell(row):
+    return "not priced" if row.get("seed") is None else f"{row['seed']} EUR"

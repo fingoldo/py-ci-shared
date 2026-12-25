@@ -1,0 +1,2 @@
+#!/bin/sh
+flutter build web --wasm --output /tmp/a

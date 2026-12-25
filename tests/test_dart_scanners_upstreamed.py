@@ -254,3 +254,15 @@ def test_every_upstreamed_scan_is_registered():
         "unused-test-seams",
     }
     assert upstreamed <= set(SCANNERS)
+
+
+def test_source_text_that_is_the_subject_is_answered_for_above_the_line():
+    line = "final sql = File('a.sql').readAsStringSync();\n"
+    sources = {
+        "test/said_test.dart": "// the text is the subject: SQL and Dart name the same columns.\n" + line,
+        "test/longer_test.dart": "// the text is the subject: SQL and Dart name\n// the same columns.\n" + line,
+        "test/no_reason_test.dart": "// the text is the subject: yes\n" + line,
+        "test/elsewhere_test.dart": "// the text is the subject: SQL and Dart name the same columns.\n\n" + line,
+    }
+    found = scan_source_text_assertions(sources, sources.__getitem__)
+    assert sorted(key.split("#")[0] for key in found) == ["test/elsewhere_test.dart", "test/no_reason_test.dart"]

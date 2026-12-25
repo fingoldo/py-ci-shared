@@ -17,6 +17,11 @@ not ``lib/tool/x.sh``; trailing ``.``, ``,``, ``:``, ``-`` are stripped. A token
 (``*``, ``<``, ``{``, ``$``) is a pattern, not a path, and is skipped, and so is a line in the past tense about a file
 ("was", "used to", "renamed", "removed", "formerly", "deleted", "retired", "no longer"): history may name what is gone.
 
+A document of a sibling repository is named with that repository in front, ``backend: docs/plan.md``, and the path exists there:
+*siblings* maps such a name to its checkout, and *sibling_ref* says at which commit (``origin/master``, without a fetch). Give *roots*
+``("docs", "design", "audits")`` besides, and a silent reference to a document next door is a finding like any other missing path.
+Without the checkout the reference is counted in the note of the passing gate.
+
 Usage in a consumer's meta test::
 
     from py_ci_shared.comment_repo_paths import assert_comment_repo_paths
@@ -29,7 +34,8 @@ from __future__ import annotations
 
 import ast
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Union
 
@@ -48,7 +54,9 @@ from ._core import (
     relative_posix,
     shown_path,
 )
+from ._core.git import git_text, run_git
 from ._core.node_index import walk as _fast_walk
+from ._core.outcome import add_note
 from ._gate_run import enforce_findings
 from ._core.vocabulary import HASH_COMMENT_SUFFIXES
 
@@ -107,18 +115,47 @@ def _markers(path: Path, rel: str, source: str, roots: Sequence[str]) -> Optiona
     return None
 
 
-def _paths_in(text: str, pattern: "re.Pattern[str]") -> list[str]:
+@dataclass
+class _Siblings:
+    """The other repositories that comments may name, and the files each one has at *ref*."""
+
+    checkouts: Mapping[str, Path]
+    ref: str
+    files: dict[str, Optional[frozenset[str]]] = field(default_factory=dict)
+    unread: list[str] = field(default_factory=list)
+
+    def _has(self, name: str, token: str) -> Optional[bool]:
+        if name not in self.files:
+            listed = run_git(self.checkouts[name], "ls-tree", "-r", "-t", "--name-only", self.ref) if self.checkouts[name].is_dir() else None
+            self.files[name] = frozenset(git_text(listed.stdout).splitlines()) if listed is not None and listed.returncode == 0 else None
+        files = self.files[name]
+        return None if files is None else token.rstrip("/") in files
+
+    def fault(self, before: str, token: str, where: str) -> Optional[str]:
+        """What is wrong with the missing path *token* after the words *before*; None when a sibling has it."""
+        sentence = re.split(r"[.;]\s", before)[-1]
+        named = [name for name in self.checkouts if re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", sentence, re.IGNORECASE)]
+        if not named:
+            return f"names `{token}`, which does not exist under the repo root"
+        has = self._has(named[-1], token)
+        if has is None:
+            self.unread.append(f"{where} ({named[-1]}: {token})")
+        return f"names `{token}`, which {named[-1]} does not have at {self.ref}" if has is False else None
+
+
+def _paths_in(text: str, pattern: "re.Pattern[str]") -> list[tuple[str, str]]:
+    """``(what stands before it, path)`` for every path of the line."""
     if "/" not in text:  # every match of the pattern contains a '/': a text without one has no path, so the two regexes are skipped
         return []
     if _HISTORICAL.search(text):
         return []
-    out: list[str] = []
+    out: list[tuple[str, str]] = []
     for m in pattern.finditer(text):
         if m.end() < len(text) and text[m.end()] in _PATTERN_NEXT:
             continue
         token = m.group(0).rstrip(_STRIP)
         if "/" in token and token.split("/", 1)[1]:
-            out.append(token)
+            out.append((text[: m.start()], token))
     return out
 
 
@@ -133,8 +170,11 @@ def _relative_roots(repo_root: Path, roots: Sequence[Union[str, Path]]) -> list[
     return ["" if name == "." else name for name in names]
 
 
-def _scan(repo_root: Path, files: Optional[Iterable[Path]], roots: Sequence[Union[str, Path]], use_git: Optional[bool]) -> tuple[list[Finding], ScanResult]:
+def _scan(
+    repo_root: Path, files: Optional[Iterable[Path]], roots: Sequence[Union[str, Path]], use_git: Optional[bool], siblings: Optional[_Siblings] = None
+) -> tuple[list[Finding], ScanResult]:
     folders = _relative_roots(repo_root, roots)
+    siblings = siblings or _Siblings({}, "")
     pattern = _token_re(folders)
     paths = [Path(p) for p in files] if files is not None else _candidates(repo_root, folders, use_git)
     scan = ScanResult(root=repo_root, min_files=0)
@@ -158,13 +198,19 @@ def _scan(repo_root: Path, files: Optional[Iterable[Path]], roots: Sequence[Unio
         except SourceError as exc:
             scan.unparsed.append(SourceProblem(path, rel, (exc.line if exc.line is not None else 1), exc.kind, exc.message))
             continue
-        scan.files.append(ParsedFile(path, rel, _EMPTY_TREE, ""))  # the gate counts files read; keeping every tree and text alive until the verdict cost 1.4 GB on mlframe
+        scan.files.append(
+            ParsedFile(path, rel, _EMPTY_TREE, "")
+        )  # the gate counts files read; keeping every tree and text alive until the verdict cost 1.4 GB on mlframe
         for lineno, text in lines:
-            for token in _paths_in(text, pattern):
-                if not exists_exact_case(repo_root / token, repo_root):
-                    message = f"names `{token}`, which does not exist under the repo root"
+            for before, token in _paths_in(text, pattern):
+                message = None if exists_exact_case(repo_root / token, repo_root) else siblings.fault(before, token, f"{rel}:{lineno}")
+                if message is not None:
                     findings.append(Finding(rel, lineno, RULE, message, key=f"{RULE}::{rel}::{token}"))
     return sorted(findings, key=lambda f: (f.path, f.line, f.message)), scan
+
+
+def _named(siblings: Optional[Mapping[str, Union[str, Path]]], ref: str) -> _Siblings:
+    return _Siblings({name: Path(path) for name, path in (siblings or {}).items()}, ref)
 
 
 def find_comment_repo_path_problems(
@@ -172,13 +218,15 @@ def find_comment_repo_path_problems(
     files: Optional[Iterable[Path]] = None,
     roots: Sequence[Union[str, Path]] = DEFAULT_ROOTS,
     *,
+    siblings: Optional[Mapping[str, Union[str, Path]]] = None,
+    sibling_ref: str = "origin/master",
     use_git: Optional[bool] = None,
 ) -> list[Finding]:
     """Every comment path under *roots* that names nothing under *repo_root*, plus one ``unparsed-file`` finding per file
     that could not be read or parsed. *files* defaults to every commentable file git lists under *repo_root* (a pruned
     walk outside git)."""
     root = Path(repo_root)
-    findings, scan = _scan(root, files, roots, use_git)
+    findings, scan = _scan(root, files, roots, use_git, _named(siblings, sibling_ref))
     return sorted(findings + scan.unparsed_findings(), key=lambda f: (f.path, f.line, f.message))
 
 
@@ -187,6 +235,8 @@ def assert_comment_repo_paths(
     *,
     files: Optional[Iterable[Path]] = None,
     roots: Sequence[Union[str, Path]] = DEFAULT_ROOTS,
+    siblings: Optional[Mapping[str, Union[str, Path]]] = None,
+    sibling_ref: str = "origin/master",
     baseline_path: Optional[Union[str, Path]] = None,
     min_files: int = 1,
     allow_unparsed: bool = False,
@@ -196,7 +246,8 @@ def assert_comment_repo_paths(
 ) -> None:
     """Fail on a comment naming a missing tooling path (or, with *baseline_path*, on one the baseline does not accept),
     on fewer than *min_files* files read, and on a file that could not be read or parsed unless *allow_unparsed*."""
-    findings, scan = _scan(Path(repo_root), files, roots, use_git)
+    named = _named(siblings, sibling_ref)
+    findings, scan = _scan(Path(repo_root), files, roots, use_git, named)
     if allow_unparsed:
         scan.unparsed = []
     enforce_findings(
@@ -210,3 +261,7 @@ def assert_comment_repo_paths(
         request=request,
         guidance="point the comment at the file's real path, or drop the reference if the file is gone",
     )
+    if named.unread:
+        add_note(
+            f"{len(named.unread)} path(s) of a sibling repository were not looked up, its checkout or {sibling_ref} is not here: " + "; ".join(named.unread[:5])
+        )

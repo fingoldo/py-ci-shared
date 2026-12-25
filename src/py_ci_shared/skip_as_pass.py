@@ -23,6 +23,16 @@ Record the existing findings once, by hand, in ``tool/meta/baselines/skip_as_pas
 The key is ``<repo-relative path>: <normalized line text>``. Every entry needs a note. A ``*_dir`` keyword
 (``baseline_dir``) is resolved against the repo root.
 
+A second kind of finding (:func:`find_failures_answered_with_a_warning`) is a check whose failure is only printed::
+
+    if timeout 300 flutter test test/live --platform chrome; then echo OK; else echo "WARNING: did NOT run"; fi
+
+The script goes on and ends 0, so "the tests failed" and "there is no browser" look the same, and both look like a pass. It is a
+finding when the condition itself runs a checker (``flutter test``, ``dart analyze``, ``pytest``, a script called ``check*``, ...), the
+branch of success starts nothing more, and the branch of failure holds nothing but ``echo`` and ``printf``: no ``exit``, no
+``return``, no variable that remembers it. In the last gate before a push or a release (``pre-push``, ``release-check*``) the same
+holds for a question whether the tool is there (``command -v ruff``), because no later gate repeats the check.
+
 Shell is read by the block parser in :mod:`py_ci_shared._shell_blocks` (bodies of ``if``/``case``/loops/groups/functions, heredocs and
 quotes), and a workflow's ``run:`` steps are separate scripts, so a ``SKIPPED`` in one step is never paired with the ``exit 0`` of the next.
 A ``SKIPPED`` printed unconditionally at the top level of a script that already ran real commands is a progress message about an optional
@@ -36,15 +46,17 @@ not seen either, by design of "same block".
 
 from __future__ import annotations
 
+import posixpath
 import re
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, Union
 
 from ._core.source import indent_width, text_lines
-from ._shell_blocks import TOP_LEVEL, Statement, parse_shell, workflow_run_scripts
+from ._shell_blocks import TOP_LEVEL, Statement, _Lexer, logical_lines, parse_shell, workflow_run_scripts
 from ._text_ratchet import DEFAULT_BASELINE_DIR, enforce_findings, normalize_line, record_finding, require_text_floor, text_scan
 
-__all__ = ["TOOLING_DIRS", "find_skip_as_pass", "assert_no_new_skip_as_pass"]
+__all__ = ["TOOLING_DIRS", "find_failures_answered_with_a_warning", "find_skip_as_pass", "assert_no_new_skip_as_pass"]
 
 #: Top-level directories whose scripts are guards.
 TOOLING_DIRS = ("tool", "tools", "scripts", ".githooks", ".github")
@@ -148,6 +160,139 @@ def _skip_lines(rel: str, text: str, found: dict[str, str]) -> None:
     _scan_script(rel, text_lines(text), 0, rel.endswith(".py"), found)
 
 
+@dataclass
+class _If:
+    """One ``if`` of a shell script: the commands of its condition and of its two branches, inner blocks included."""
+
+    line: int
+    part: str = "if"
+    commands: "dict[str, list[list[str]]]" = field(default_factory=lambda: {"if": [], "then": [], "else": []})
+    chained: bool = False  # it has an elif
+
+
+_OPENS = frozenset({"while", "until", "for", "case", "{"})
+_CLOSES = frozenset({"done", "esac", "}"})
+_OTHER_WORDS = frozenset({"do"})
+
+
+class _IfWalk:
+    def __init__(self) -> None:
+        self.open: "list[Optional[_If]]" = []
+        self.found: "list[_If]" = []
+
+    def _keyword(self, word: str, line: int) -> bool:
+        top = self.open[-1] if self.open else None
+        if word == "if" or word in _OPENS:
+            self.open.append(_If(line) if word == "if" else None)
+        elif word == "fi" or word in _CLOSES:
+            if self.open:
+                self.open.pop()
+            if word == "fi" and top is not None:
+                self.found.append(top)
+        elif word in ("then", "else", "elif") and top is not None:
+            top.chained = top.chained or word == "elif"
+            top.part = word if word != "elif" else "if"
+        else:
+            return word in _OTHER_WORDS
+        return True
+
+    def command(self, words: "list[str]", line: int) -> None:
+        while words and self._keyword(words[0], line):
+            words = words[1:]
+        if words:
+            for block in self.open:
+                if block is not None:
+                    block.commands[block.part].append(words)
+
+
+def _if_blocks(lines: "list[str]") -> "list[_If]":
+    walk = _IfWalk()
+    for start, text in logical_lines(lines):
+        words: "list[str]" = []
+        for kind, value in [*_Lexer(text).run(), ("sep", "\n")]:
+            if kind == "word":
+                words.append(value)
+            else:
+                walk.command(words, start)
+                words = []
+    return walk.found
+
+
+_ASSIGNS = re.compile(r"[A-Za-z_]\w*\+?=")
+_RUNNERS = frozenset({"sh", "bash", "exec", "command", "time", "uvx", "npx", "nice"})
+_CHECK_WORDS = {"flutter": ("test", "analyze", "build"), "dart": ("test", "analyze", "format", "run"), "npm": ("test", "run"), "cargo": ("test", "clippy")}
+_CHECK_MODULES = frozenset({"pytest", "ruff", "mypy", "black", "unittest"})
+_ASKS_ONLY = frozenset({"--version", "--help", "-V"})
+_LAST_GATE = re.compile(r"(?:pre-push|release-check)")
+
+
+def _without_prefix(words: "list[str]") -> "list[str]":
+    """The command behind variables, ``env -u NAME``, ``timeout 300`` and a shell that starts it."""
+    while words:
+        head = words[0]
+        if _ASSIGNS.match(head) or head in _RUNNERS or head == "!":
+            words = words[1:]
+        elif head in ("env", "timeout"):
+            words = words[1:]
+            while words and (words[0].startswith("-") or _ASSIGNS.match(words[0]) or re.fullmatch(r"\d+[smh]?", words[0])):
+                words = words[2:] if words[0] in ("-u", "-k", "-s") else words[1:]
+        else:
+            break
+    return words
+
+
+def _is_checker(words: "list[str]") -> bool:
+    words = _without_prefix(words)
+    if not words or _ASKS_ONLY & set(words):
+        return False
+    head, rest = posixpath.basename(words[0].strip("\"'")), words[1:]
+    if head in _CHECK_WORDS:
+        return bool(rest) and rest[0] in _CHECK_WORDS[head]
+    if re.fullmatch(r"python[\d.]*|py", head):
+        return (rest[:1] == ["-m"] and rest[1:2] != [] and rest[1] in _CHECK_MODULES) or any(w.strip("\"'").endswith(".py") for w in rest)
+    return head in _CHECK_MODULES or re.match(r"(?:check|test|verify)[-_.\w]*\.(?:sh|py)$", head) is not None
+
+
+def _is_question(words: "list[str]") -> bool:
+    return bool(_ASKS_ONLY & set(words)) or words[0] in ("which", "hash", "type") or words[:2] == ["command", "-v"]
+
+
+def _only_prints(commands: "list[list[str]]") -> bool:
+    return bool(commands) and all(words[0] in ("echo", "printf", ":", "true") for words in commands)
+
+
+def _swallows(block: _If, last_gate: bool) -> bool:
+    condition = block.commands["if"]
+    if block.chained or not condition:
+        return False
+    turned = condition[0][0] == "!"
+    success, failure = (block.commands["else"], block.commands["then"]) if turned else (block.commands["then"], block.commands["else"])
+    if not _only_prints(failure):
+        return False
+    if any(_is_checker(words) for words in condition):
+        return not success or _only_prints(success)
+    return last_gate and any(_is_question(words) for words in condition)
+
+
+def find_failures_answered_with_a_warning(root: Union[str, Path]) -> dict[str, str]:
+    """``{key: description}`` for every shell check under :data:`TOOLING_DIRS` whose failure is printed and then forgotten."""
+    found: dict[str, str] = {}
+    for file in text_scan(root, ("*",), under=TOOLING_DIRS)[0]:
+        if file.rel.endswith((".yml", ".yaml")):
+            scripts = [(s.first_line, s.lines) for s in workflow_run_scripts(file.text) if not s.shell.startswith("python")]
+        elif file.rel.endswith((".sh", ".bash")) or re.match(r"#!.*\b(?:ba|da|k|z)?sh\b", file.text):
+            scripts = [(0, text_lines(file.text))]
+        else:
+            continue
+        last_gate = _LAST_GATE.match(posixpath.basename(file.rel)) is not None
+        for offset, lines in scripts:
+            for block in _if_blocks(lines):
+                if _swallows(block, last_gate):
+                    text = f"line {offset + block.line + 1} answers the failure of a check with a printed line only, and the script goes on"
+                    record_finding(found, f"{file.rel}: {normalize_line(lines[block.line])}", text)
+    return found
+
+
 def find_skip_as_pass(root: Union[str, Path], *, min_files: int = 1) -> dict[str, str]:
     """``{key: description}`` for every SKIPPED-then-exit-0 block under :data:`TOOLING_DIRS` of *root*.
 
@@ -161,10 +306,11 @@ def find_skip_as_pass(root: Union[str, Path], *, min_files: int = 1) -> dict[str
 
 
 def assert_no_new_skip_as_pass(repo_root: Union[str, Path], *, baseline_dir: Optional[str] = None, min_files: int = 1) -> None:
-    """Fail on a SKIPPED-then-exit-0 block that the baseline does not accept (``tool/meta/baselines/skip_as_pass.json``)."""
+    """Fail on a SKIPPED-then-exit-0 block, or a check whose failure is only printed, that the baseline does not accept
+    (``tool/meta/baselines/skip_as_pass.json``)."""
     enforce_findings(
         "skip_as_pass",
-        find_skip_as_pass(repo_root, min_files=min_files),
+        {**find_skip_as_pass(repo_root, min_files=min_files), **find_failures_answered_with_a_warning(repo_root)},
         repo_root=repo_root,
         baseline_dir=baseline_dir or DEFAULT_BASELINE_DIR,
         label="skip_as_pass",

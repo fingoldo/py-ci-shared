@@ -1,0 +1,4 @@
+﻿#!/bin/sh
+SEED=1
+flutter analyze | grep "seed"
+if [ -z "${SKIP_SEED:-}" ]; then flutter test; fi

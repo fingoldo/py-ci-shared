@@ -27,7 +27,7 @@ Rules and the findings that motivated them (P = glossum, C = flutter_app_core):
   minimum tap target (P05-5, P05-6; a verified ``target_wrappers`` widget or a reasoned
   ``// tap-target: inline-text`` marker on a text-only tappable also satisfies it) or no button semantics (P05-11), ``onTap`` paired with
   ``onDoubleTap`` (P05-2), a named ``BuildContext`` parameter (P05-10), and a tooltip duplicating a
-  semantics label without ``excludeFromSemantics`` (C04-13).
+  semantics label without ``excludeFromSemantics`` (C04-13), which a project's own tooltip may say for all its callers.
 * :func:`scan_non_directional_layout` - ``Alignment.centerLeft`` and friends, which do not flip in
   a right-to-left locale (P08-17, P09-11).
 * :func:`scan_parse_serialize_catch` - ``toIso8601String`` without ``toUtc`` (P01-17, C01-14),
@@ -89,16 +89,16 @@ __all__ = [
 Reader = Callable[[str], str]
 
 from ._core.shared_helpers import line_of_index as _line_of
-from ._dart_source import (  # noqa: F401  # the scanners' shared helpers
+from ._dart_label_defaults import label_defaults
+from ._dart_source import (
     balanced_body,
     _enclosing_calls,
-    _enclosing_semantics_args,
     _key,
     _mask_strings,
     _rekey,
     _strip_comments,
-    _top_level_args,
 )
+from ._dart_tap_semantics import _INLINE_REASON_MIN_CHARS as _REASON_MIN_CHARS, scan_tappable_semantics
 
 logger = logging.getLogger(__name__)
 
@@ -227,6 +227,14 @@ def _is_non_ui_literal(clean: str, masked: str, m: re.Match, non_ui_label_calls:
     return innermost in non_ui_label_calls
 
 
+def _display_strings_of_enums(clean: str) -> Iterator[tuple[str, str]]:
+    """Each enum with the first text among its constants, which end at the first `;`: a log message in a method below is none."""
+    for em in _ENUM_HEAD.finditer(clean):
+        body = balanced_body(clean, clean.find("{", em.end() - 1))
+        if sm := _ENUM_STRING_ARG.search(body.split(";", 1)[0]):
+            yield em.group(1), sm.group(1)
+
+
 def scan_hardcoded_ui_strings(
     files: Iterable[str],
     read: Reader,
@@ -255,16 +263,8 @@ def scan_hardcoded_ui_strings(
         masked = _mask_strings(clean)
         lower = rel.lower()
 
-        for em in _ENUM_HEAD.finditer(clean):
-            body = balanced_body(clean, clean.find("{", em.end() - 1))
-            # Only the constant list, which ends at the first `;`. A Dart enum may carry methods,
-            # and a log message inside one of them is not a display string.
-            constants = body.split(";", 1)[0]
-            for sm in _ENUM_STRING_ARG.finditer(constants):
-                found[_key(found, rel)] = (
-                    f"enum {em.group(1)} carries the display string {sm.group(1)!r} - an enum is " f"an identity, and a name in it can never be translated"
-                )
-                break
+        for name, text in _display_strings_of_enums(clean):
+            found[_key(found, rel)] = f"enum {name} carries the display string {text!r} - an enum is an identity, and a name in it can never be translated"
 
         for m in _LITERAL_TEXT.finditer(clean):
             if _is_non_ui_literal(clean, masked, m, non_ui_label_calls):
@@ -272,6 +272,9 @@ def scan_hardcoded_ui_strings(
             found[_key(found, rel)] = (
                 f"user-visible literal {m.group(1)[:40]!r} (line {_line_of(clean, m.start())}) - " f"every other string on this screen comes from l10n"
             )
+
+        for start, name, text in label_defaults(clean):
+            found[_key(found, rel)] = f"{name} is {text[:40]!r} unless the caller says otherwise (line {_line_of(clean, start)}) - English in every language"
 
         for m in _CAPITALISED_FALLBACK.finditer(clean):
             if _CODE_LIKE_RE.match(m.group(1)):
@@ -285,228 +288,6 @@ def scan_hardcoded_ui_strings(
                 found[_key(found, rel)] = (
                     f"raw {m.group(0)} (line {_line_of(clean, m.start())}) outside a palette - it " f"cannot follow the theme and no contrast check can see it"
                 )
-    return _rekey(found)
-
-
-# --------------------------------------------------------------------------------------------
-# M11 - tappable and semantics hygiene
-
-_SPINNER = re.compile(r"CircularProgressIndicator\s*\(")
-_TAPPABLE = re.compile(r"\b(?:InkWell|GestureDetector)\s*\(")
-_ON_TAP = re.compile(r"\bonTap:\s*(?!null)")
-_ON_DOUBLE_TAP = re.compile(r"\bonDoubleTap:\s*(?!null)")
-# Either the shared helper, or an explicit constraint naming the same constant: a widget that
-# writes `ConstrainedBox(minHeight: AppConstants.minTapTarget)` has done the thing the helper
-# exists to do, and demanding the helper by name would be a style rule wearing an a11y label.
-_MIN_TAP_TARGET = re.compile(r"\bMinTapTargetBox\s*\(|\bminTapTarget\b")
-# Any announced ROLE, not just `button: true`: a segmented control is correctly announced with
-# inMutuallyExclusiveGroup/checked, and a like button with toggled. Demanding `button: true`
-# everywhere would push widgets towards the WRONG role.
-# Matched against the top-level arguments of a Semantics that ENCLOSES the widget (bracket nesting, not a window).
-_SEMANTICS_ROLE_ARG = re.compile(r"\b(?:button:\s*true|inMutuallyExclusiveGroup:|checked:|selected:|toggled:)")
-_SEMANTICS_LABEL_ARG = re.compile(r"\blabel:")
-_NAMED_CONTEXT_PARAM = re.compile(r"\{[^}]*?required\s+BuildContext\s+context\b", re.DOTALL)
-_BUILD_HELPER = re.compile(r"\bWidget\s+_build\w*\s*\(")
-_TOOLTIP_MESSAGE = re.compile(r"Tooltip\s*\(\s*message:\s*([^,\n]+)")
-# The widget that PROVIDES the minimum tap target cannot be asked to wrap itself in one.
-_TAP_TARGET_HELPER_FILES = ("min_tap_target_box",)
-# Either spelling closes the double announcement: `excludeFromSemantics` on the tooltip drops the
-# tooltip's own node, and `excludeSemantics` on the enclosing Semantics drops every descendant's.
-_EXCLUDE_FROM_SEMANTICS = re.compile(r"exclude(?:FromSemantics|Semantics):\s*true")
-
-
-# A project widget that guarantees a smaller-than-48 but still WCAG 2.5.8 AA target (24x24) counts as wrapping only
-# when the caller names it AND its own definition, found in the scanned files, constrains BOTH minWidth and minHeight
-# to at least 24. Naming a widget that does not is a finding, so a configured name cannot exempt an ordinary button.
-_WCAG_AA_MIN_TARGET = 24
-_MIN_DIMENSION = re.compile(r"\bmin(Width|Height):\s*(?:(\d+(?:\.\d+)?)\b|[\w.]*minTapTarget\b)")
-# The inline-text exemption: WCAG 2.5.8 exempts a target that sits in a sentence of text. It is a comment directly
-# above the tappable with a reason, and it holds only when the tappable's child is text and nothing else.
-_INLINE_TEXT_MARKER = re.compile(r"^\s*//\s*tap-target:\s*inline-text\b\s*-?\s*(.*)$")
-_INLINE_REASON_MIN_CHARS = 10
-_TEXT_ONLY_CALLEES = frozenset(
-    {"Semantics", "MergeSemantics", "ExcludeSemantics", "Text", "RichText", "TextSpan", "TextStyle", "TextDecoration", "DefaultTextStyle", "Theme"}
-)
-_TEXT_CALLEES = frozenset({"Text", "RichText", "TextSpan"})
-_CALLEE = re.compile(r"\b([A-Z]\w*)(?:\.\w+)?\s*\(")
-
-
-def _definition_body(clean: str, name: str) -> str | None:
-    """The body of ``class <name>`` or of a function ``Widget <name>(...)`` in *clean*, or None."""
-    m = re.search(r"\bclass\s+" + re.escape(name) + r"\b[^{]*\{", clean)
-    if m:
-        return balanced_body(clean, m.end() - 1)
-    m = re.search(r"\bWidget\s+" + re.escape(name) + r"\s*\(", clean)
-    if m is None:
-        return None
-    after_params = m.end() + len(balanced_body(clean, m.end() - 1, "(", ")")) + 1
-    tail = clean[after_params:]
-    if tail.lstrip().startswith("=>"):
-        end = tail.find(";")
-        return tail if end == -1 else tail[:end]
-    brace = tail.find("{")
-    return balanced_body(tail, brace) if brace != -1 else None
-
-
-def _guarantees_aa_target(body: str) -> bool:
-    """Whether *body* constrains both minWidth and minHeight to at least the WCAG 2.5.8 AA 24px."""
-    ok = {"Width": False, "Height": False}
-    for m in _MIN_DIMENSION.finditer(body):
-        if m.group(2) is None or float(m.group(2)) >= _WCAG_AA_MIN_TARGET:
-            ok[m.group(1)] = True
-    return ok["Width"] and ok["Height"]
-
-
-def _verified_target_wrappers(cleaned: dict[str, str], target_wrappers: Sequence[str], found: dict[str, str]) -> frozenset[str]:
-    """The configured wrappers whose definitions guarantee a 24x24 target; a finding for each one that does not."""
-    verified = set()
-    for name in target_wrappers:
-        bodies = [b for b in (_definition_body(clean, name) for clean in cleaned.values()) if b is not None]
-        if bodies and all(_guarantees_aa_target(b) for b in bodies):
-            verified.add(name)
-            continue
-        why = "is defined in none of the scanned files" if not bodies else "does not constrain both minWidth and minHeight to at least 24"
-        found[f"target_wrappers:{name}#0"] = f"configured tap-target wrapper {name} {why} - it cannot stand in for MinTapTargetBox"
-    return frozenset(verified)
-
-
-def _inline_text_exemption(source: str, clean: str, start: int) -> str | None:
-    """None when no inline-text marker sits directly above the tappable at *start*, ``"ok"`` when a valid one does,
-    and the reason it is invalid otherwise."""
-    lines = source.split("\n")
-    i = clean.count("\n", 0, start) - 1
-    marker = None
-    while i >= 0 and lines[i].lstrip().startswith("//"):
-        marker = _INLINE_TEXT_MARKER.match(lines[i])
-        if marker:
-            break
-        i -= 1
-    if marker is None:
-        return None
-    if len(marker.group(1).strip()) < _INLINE_REASON_MIN_CHARS:
-        return "the inline-text marker gives no reason"
-    args = balanced_body(_mask_strings(clean), clean.find("(", start), "(", ")")
-    child = re.search(r"\bchild:", args)
-    widgets = {m.group(1) for m in _CALLEE.finditer(args[child.end() :])} if child else set()
-    others = sorted(widgets - _TEXT_ONLY_CALLEES)
-    if others or not widgets & _TEXT_CALLEES:
-        return "its child is not text alone (" + (", ".join(others) or "no Text") + ")"
-    return "ok"
-
-
-def _report_small_target(found: dict[str, str], rel: str, source: str, clean: str, start: int) -> None:
-    line = _line_of(clean, start)
-    verdict = _inline_text_exemption(source, clean, start)
-    if verdict == "ok":
-        return
-    if verdict is not None:
-        found[_key(found, rel)] = f"invalid inline-text tap-target exemption (line {line}) - {verdict}"
-        return
-    found[_key(found, rel)] = f"tappable with no MinTapTargetBox (line {line}) - the visible target can be smaller than the 48x48 minimum"
-
-
-def _check_spinner_labels(found: dict[str, str], rel: str, clean: str, masked: str) -> None:
-    """CircularProgressIndicator with no semanticsLabel of its own or on an enclosing Semantics."""
-    for m in _SPINNER.finditer(clean):
-        body = balanced_body(clean, clean.find("(", m.end() - 1), "(", ")")
-        # A Semantics(label:) wrapper already names it; adding semanticsLabel as well would
-        # announce the same thing twice, which is the defect the tooltip rule below catches.
-        # The wrapper is found by bracket nesting, not a character window: a label far above
-        # on the spinner's own ancestor counts, one on a sibling above it does not.
-        labelled_ancestor = any(_SEMANTICS_LABEL_ARG.search(args) for args in _enclosing_semantics_args(masked, m.start()))
-        if "semanticsLabel" not in body and not labelled_ancestor:
-            found[_key(found, rel)] = (
-                f"CircularProgressIndicator with no semanticsLabel (line "
-                f"{_line_of(clean, m.start())}) - a screen reader announces nothing while the "
-                f"user waits"
-            )
-
-
-def _check_tappables(found: dict[str, str], rel: str, source: str, clean: str, masked: str, wrappers: set[str]) -> None:
-    """Tap-target size, announced role and onTap/onDoubleTap rules for every tappable widget in one file."""
-    defines_tap_helper = any(name in rel for name in _TAP_TARGET_HELPER_FILES)
-    for m in _TAPPABLE.finditer(clean):
-        body = balanced_body(clean, clean.find("(", m.end() - 1), "(", ")")
-        if not _ON_TAP.search(body) or defines_tap_helper:
-            continue
-        window_start = max(0, m.start() - 600)
-        before = clean[window_start : m.start()]
-        wrapped = any(name in wrappers for name, _ in _enclosing_calls(masked, m.start()))
-        if not wrapped and not _MIN_TAP_TARGET.search(body) and not _MIN_TAP_TARGET.search(before):
-            _report_small_target(found, rel, source, clean, m.start())
-        _check_tap_semantics(found, rel, clean, masked, m.start(), body)
-
-
-def _check_tap_semantics(found: dict[str, str], rel: str, clean: str, masked: str, start: int, body: str) -> None:
-    """GestureDetector announced role, and onTap together with onDoubleTap, for the tappable at *start*."""
-    # InkWell announces itself as a button; GestureDetector does not, which is the
-    # whole difference this rule is about.
-    is_gesture_detector = clean[start:].startswith("GestureDetector")
-    announced = any(_SEMANTICS_ROLE_ARG.search(args) for args in _enclosing_semantics_args(masked, start))
-    if is_gesture_detector and not announced and "Semantics(" not in body:
-        found[_key(found, rel)] = (
-            f"GestureDetector with no announced role (line {_line_of(clean, start)}) - "
-            f"unlike InkWell it announces nothing, so a screen reader reads the contents "
-            f"and not that they are actionable"
-        )
-    if _ON_DOUBLE_TAP.search(body):
-        found[_key(found, rel)] = (
-            f"onTap and onDoubleTap on one gesture detector (line "
-            f"{_line_of(clean, start)}) - the single tap is delayed waiting for a "
-            f"second, and the double tap is undiscoverable"
-        )
-
-
-def _check_build_helper_context(found: dict[str, str], rel: str, clean: str) -> None:
-    """A ``_build`` helper whose BuildContext is a NAMED parameter."""
-    for m in _BUILD_HELPER.finditer(clean):
-        # The parameter list, not "up to the next brace": a named-parameter group opens with
-        # `{` immediately after `(`, so slicing to the first brace cut the very text this rule
-        # is about.
-        params = balanced_body(clean, m.end() - 1, "(", ")")
-        if _NAMED_CONTEXT_PARAM.search(params):
-            found[_key(found, rel)] = (
-                f"_build helper takes BuildContext as a NAMED parameter (line "
-                f"{_line_of(clean, m.start())}) - the convention everywhere else is first "
-                f"positional"
-            )
-
-
-def _check_tooltip_duplicates(found: dict[str, str], rel: str, clean: str) -> None:
-    """A tooltip message equal to the neighbouring semantics label without excludeFromSemantics."""
-    for m in _TOOLTIP_MESSAGE.finditer(clean):
-        window = clean[max(0, m.start() - 300) : m.start() + 300]
-        label_match = re.search(r"\blabel:\s*([^,\n]+)", window)
-        if label_match and label_match.group(1).strip() == m.group(1).strip() and not _EXCLUDE_FROM_SEMANTICS.search(window):
-            found[_key(found, rel)] = (
-                f"tooltip duplicates the semantics label (line {_line_of(clean, m.start())}) " f"with no excludeFromSemantics - the name is announced twice"
-            )
-
-
-def scan_tappable_semantics(files: Iterable[str], read: Reader, *, target_wrappers: Sequence[str] = ()) -> dict:
-    """Interactive-affordance rules: see the module docstring.
-
-    *target_wrappers* names project widgets (or ``Widget name(...)`` helpers) that guarantee a compact WCAG 2.5.8 AA
-    target. Each counts as wrapping a tappable only if its definition in *files* sets both ``minWidth`` and
-    ``minHeight`` to at least 24; a name whose definition does not, or is missing, is itself a finding.
-
-    A tappable whose child is text alone, inline in a sentence, may instead carry ``// tap-target: inline-text -
-    <reason>`` on the comment lines directly above it (WCAG 2.5.8's inline exemption). A marker with no reason, or on
-    a tappable whose child holds any widget other than text and semantics, is a finding.
-    """
-    found: dict[str, str] = {}
-    files = list(files)
-    sources = {rel: read(rel) for rel in files}
-    cleaned = {rel: _strip_comments(src) for rel, src in sources.items()}
-    wrappers = {"MinTapTargetBox"} | _verified_target_wrappers(cleaned, target_wrappers, found)
-    for rel in files:
-        source = sources[rel]
-        clean = cleaned[rel]
-        masked = _mask_strings(clean)
-        _check_spinner_labels(found, rel, clean, masked)
-        _check_tappables(found, rel, source, clean, masked, wrappers)
-        _check_build_helper_context(found, rel, clean)
-        _check_tooltip_duplicates(found, rel, clean)
     return _rekey(found)
 
 
@@ -775,14 +556,32 @@ def scan_empty_catch(files: Iterable[str], read: Reader) -> dict:
 
 
 _SOURCE_TEXT_ASSERTION = re.compile(r"(File\(|Directory\()[^\n]*\.(readAsString|readAsLines)")
+_TEXT_IS_SUBJECT = re.compile(r"\s*//+ .*\bthe text is the subject: (.+)")
+
+
+def _text_is_subject(source: str, index: int) -> bool:
+    """Whether the comment directly above the line of *index* says that the text is the subject, and why."""
+    for line in reversed(source[:index].split("\n")[:-1]):
+        if not line.lstrip().startswith("//"):
+            return False
+        marker = _TEXT_IS_SUBJECT.match(line)
+        if marker:
+            return len(marker.group(1).strip()) >= _REASON_MIN_CHARS
+    return False
 
 
 def scan_source_text_assertions(files: Iterable[str], read: Reader) -> dict:
-    """Tests (pass the TEST files) that read source text: they check a line exists, not that the behaviour holds."""
+    """Tests (pass the TEST files) that read source text: they check a line exists, not that the behaviour holds.
+
+    A contract between two languages, or a list that only the source has, is about the text itself. The comment above
+    the line then says ``// the text is the subject: why``; it moves with the code, which a baseline entry does not.
+    """
     found: dict[str, str] = {}
     for rel in files:
         source = read(rel)
         for m in _SOURCE_TEXT_ASSERTION.finditer(source):
+            if _text_is_subject(source, m.start()):
+                continue
             found[_key(found, rel)] = f"test reads source on it (line {_line_of(source, m.start())}): `{' '.join(m.group(0).split())[:80]}`"
     return _rekey(found)
 

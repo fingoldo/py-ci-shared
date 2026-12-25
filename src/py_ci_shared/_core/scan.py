@@ -23,7 +23,7 @@ from .corpus import DEFAULT_EXCLUDE, iter_files, relative_posix
 from .errors import CorpusError, EmptyScanError, SourceError, UnparsedFilesError
 from .findings import UNPARSED_RULE, Finding
 from .memory import TREE_BYTES_PER_SOURCE_BYTE, parse_cache_budget_bytes
-from .source import parse_source, resolve_cached, text_lines
+from .source import parse_source, read_named_text, resolve_cached, text_lines
 
 logger = logging.getLogger(__name__)
 
@@ -125,6 +125,14 @@ class ScanResult:
     @property
     def parsed_count(self) -> int:
         return len(self.files)
+
+    def text_of(self, path: Path, rel: str) -> Optional[str]:
+        """The text of a file that was chosen by its name; ``None`` when it could not be read, which :attr:`unparsed` then holds."""
+        try:
+            return read_named_text(path)
+        except SourceError as exc:
+            self.unparsed.append(_problem(exc, rel))
+            return None
 
     def unparsed_findings(self, rule: str = UNPARSED_RULE) -> list[Finding]:
         return [p.to_finding(rule) for p in self.unparsed]

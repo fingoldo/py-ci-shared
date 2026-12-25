@@ -155,7 +155,11 @@ def _top_level_args(masked: str, open_index: int) -> str:
 
 
 def _enclosing_semantics_args(masked: str, pos: int) -> Iterator[str]:
-    """Top-level argument text of every ``Semantics(`` that encloses *pos*."""
+    """Top-level argument text of every ``Semantics(`` that encloses *pos*, and of a project's own widget named ``...Semantics``.
+
+    Such a widget takes the same arguments and builds the ``Semantics`` itself (``ControlSemantics(button: true, child: ...)`` of flutter_app_core).
+    ``MergeSemantics``, ``ExcludeSemantics`` and ``BlockSemantics`` end the same way and take neither a role nor a label, so they announce nothing here.
+    """
     for name, open_index in _enclosing_calls(masked, pos):
-        if name == "Semantics":
+        if name.endswith("Semantics"):
             yield _top_level_args(masked, open_index)

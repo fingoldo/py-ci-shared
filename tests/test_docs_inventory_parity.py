@@ -7,8 +7,10 @@ import pytest
 from pathlib import Path
 
 from py_ci_shared.docs_inventory_parity import (
+    DocumentedList,
     find_aggregate_group_drift,
     find_extras_documentation_drift,
+    find_list_drift,
     find_phantom_doc_paths,
     find_undeclared_markers,
     find_undocumented_modules,
@@ -276,3 +278,25 @@ class TestAuditRegressions:
         doc.write_bytes(b"caf\xe9 @pytest.mark.slow\n")
         problems = find_undeclared_markers([doc], tmp_path / "pyproject.toml")
         assert len(problems) == 1 and "unreadable" in problems[0]
+
+
+def test_a_list_in_a_document_is_the_list_of_its_source(tmp_path):
+    for folder in ("landing", "guide"):
+        (tmp_path / "lib/screens" / folder).mkdir(parents=True)
+    (tmp_path / "lib/screens/router.dart").write_text("", encoding="utf-8")
+    (tmp_path / "hook.sh").write_text("case $f in\n  lib/*|test/*) hit=1 ;;\nesac\n", encoding="utf-8")
+    (tmp_path / "README.md").write_text("Screens: `landing/`, `history`.\nRuns when `lib/`, `test` change.\nOther `x`.\n", encoding="utf-8")
+    screens = DocumentedList("README.md", r"Screens: ([^\n]*)", "lib/screens/*/")
+    paths = DocumentedList("README.md", r"Runs when ([^\n]*)", ("hook.sh", r"case(.*?)esac", r"(\w+)/\*"))
+    assert find_list_drift(tmp_path, [paths]) == []
+    problems = find_list_drift(tmp_path, [screens])
+    assert [p.split(";")[0] for p in problems] == [
+        "README.md: lists `history`, which lib/screens/*/ does not have",
+        "README.md: leaves out `guide` of lib/screens/*/",
+    ]
+
+
+def test_a_list_that_is_not_found_is_a_problem(tmp_path):
+    (tmp_path / "README.md").write_text("Screens: none\n", encoding="utf-8")
+    problems = find_list_drift(tmp_path, [DocumentedList("README.md", r"Screens: ([^\n]*)", "lib/*/"), DocumentedList("GONE.md", "(x)", "lib/*/")])
+    assert len(problems) == 4 and "nothing compared" in problems[0] and "names nothing" in problems[1] and "GONE.md" in problems[2]

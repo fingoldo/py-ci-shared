@@ -230,6 +230,71 @@ v1.23.27 was tagged but never published (its Release run failed on lint and type
 - **Behaviour change.** `persisted_negative_probe` follows any string a handler binds around a hardware probe through one more assignment into a write, also by a helper named write, save, store, persist or dump. What to do: store only what the probe returned, or mark `# probe-ok: <reason>`.
 
 - New gate `blind_decorator` (additive): a public decorator whose wrapper treats coroutine and generator functions like plain ones, or reads `f.__name__`. Marker `# sync-only: <reason>`. Nothing to do for existing consumers.
+- New gate `cors_exposed_headers` (additive, `find_unexposed_headers` / `assert_cors_headers_are_exposed`): a header the service sets and `CORSMiddleware` does not name in `expose_headers`, so a page on another origin reads it as missing.
+- New gate `zero_is_not_unknown` (additive, `find_zeros_for_unknown` / `assert_zero_is_not_unknown`): `x.get("price", 0)` that is printed as it is, and a comment that says "0.0 means unpriced".
+- New gate `predicate_reads_every_collection` (additive, `find_predicates_missing_a_collection` / `assert_predicates_read_every_collection`): a test whether an object is empty that leaves out a collection field of its class.
+- New gate `banned_names_exist` (additive, `find_blind_greps` / `assert_guard_greps_tell_an_error` / `assert_banned_names_exist`): a guard whose `grep` passes when it could not read its target, and a forbidden name that exists nowhere.
+- New gate `hook_script_runs` (additive, `recorded_commands` / `assert_release_covers_push`): runs the pre-push hook and the release script with stand-ins for the tools and compares the commands they start.
+- New gate `flutter_gates_adopted` (additive, `assert_flutter_gates_are_run_or_declined`): the gates that fit a Flutter repository and that it neither runs nor declines. `registry.toml` says `applies_to` and `subject` for them.
+- `dart_scanners.scan_tappable_semantics` takes `press_wrappers`: project widgets that build the gesture for others. Every use of one is checked like a bare `GestureDetector`.
+- `dart_scanners.scan_source_text_assertions`: a test whose subject is the text says so above the line, `// the text is the subject: why`, and needs no baseline entry.
+- `dart_doc_examples` leaves out `audits/` and generated Dart files; `disposition_test_references` accepts a Dart test file `test_*_test` and the gates of this package by name.
+- `baseline_hygiene`: with a mapping `{key: what the scan says}` as `current_violations`, a note that only repeats the sentence of the scan is refused, also when the line number in it has moved.
+- New module `answer_invariants` (additive): six assertions over the functions of a service that answers people. The language changes words only (`assert_same_answer_in_every_language`), all names of one thing get one answer (`assert_names_agree`), a category in a deciding table is read by the code (`assert_every_category_decides`), two states never read alike (`assert_states_are_told_apart`), requests with one cache key get one answer (`assert_equal_key_equal_answer`), and no typed text comes into a log line, a warning or an exception (`assert_input_never_logged`).
+- New gate `payload_reader_parity` (additive, `payload_parity` / `assert_payload_is_read`): renders a document once for each value of its payload with that value changed, and names the values that change nothing and the keys the renderer asked for in vain.
+- New gate `record_importer_invariants` (additive, `importer_problems` / `assert_importer_accounts_for_everything`): an importer never crashes on a damaged entry, never drops a fact without a note, and takes over nothing about another person.
+- New gate `rendered_text` (additive, `unreadable_texts` / `assert_rendered_text_is_readable`): identifiers, words of the code, `None` and text of another language in a rendered HTML or Markdown document.
+- New gate `check_scripts_do_not_write` (additive, `find_writing_checks` / `assert_check_scripts_do_not_write`): a script called `check...` under `tool`, `tools`, `scripts` or `.githooks`, shell or Python, that writes a tracked file outside of `--record`, `--refresh`, `--fix`, `--write` or `--update`. One such script recorded the interface of a server over the committed copy and compared the two afterwards. A target it cannot work out is counted in the note of the passing gate.
+
+- New gate `container_builds_are_pinned` (additive, `find_unpinned_container_builds` / `assert_container_builds_are_pinned`): images without a digest, downloads without a checksum in the same instruction, git repositories without a commit, installs past the lock file, and a `wait*.sh` that waits for a version number instead of a commit. Packages of `apt` and `apk` are left alone.
+
+- New gate `required_variables_are_called_required` (additive, `find_required_called_optional` / `assert_required_variables_are_called_required`): a variable that the start script of a Dockerfile demands, and that a README, an `.env.example` or the file of a hosting platform calls optional.
+
+- New gate `script_portability` (additive, `find_unportable_scripts` / `assert_script_portability`): read from git and never from the disk. An existing repository repairs it with one line in `.gitattributes` and `git update-index --chmod=+x`.
+
+- New gate `recorded_files_manifest` (additive, `find_recorded_file_problems` / `assert_recorded_files_are_current`): `fixtures.lock.json` beside recorded answers says which file mirrors a source, which was recorded at which commit, and which is a frozen case. A missing sibling repository raises `SiblingMissingError`.
+
+- New gate `russian_agreement` (additive, `find_gender_faults`, `find_doubled_words` / `assert_russian_agrees`): needs `pymorphy3`, and fails without it.
+
+- New gate `translation_contradictions` (additive, `find_contradicting_translations` / `assert_translations_agree`): "stronger" over «слабее», and terms a project lists.
+
+- `disposition_test_references.find_closed_rows_without_a_test`, `guard_without_fixture.find_guards_never_seen_failing`, `test_partition_reachability.find_unstarted_browser_suites` and `stale_comment_age.assert_no_stale_todos(postponed=True)` (all additive): a closed tracker row without a test, a guard no test has seen failing, a browser suite nobody starts, and a comment that puts something off.
+
+- New gate `command_parity` (additive, `find_command_differences` / `assert_command_parity`): `flutter build` with the flags of the Dockerfile in every script, `package.json` and document, and families of commands a project declares with the parts every copy needs.
+
+- New gate `nginx_served_files` (additive, `find_nginx_serving_problems` / `assert_nginx_served_files`): `sub_filter` beside `gzip_static`, a long cache for a name without a hash, a cached `index.html` or `flutter_bootstrap.js`, and the address of the visitor in the log format, each with the inheritance of nginx.
+
+- `ci_pin_version_skew` reads `requirements*.txt` in the root, `tool`, `tools`, `scripts` and `requirements/` too. A consumer whose requirements file lags behind its workflows now fails with `ci-pin-mixed`.
+
+- `comment_repo_paths`: with `siblings={"backend": checkout}` a comment may name a document of another repository, with its name in front, and the path has to exist there.
+
+- `docs_inventory_parity.find_list_drift` (additive): a list in a document against a folder, or against a list in a script.
+
+- New gate `dart_library_reachability` (additive, `find_unreached_library_files` / `assert_library_files_are_reached`): a file under `lib/` that no entry of the app imports, exports or takes as a part. `reached_source_text` gives the text of the reached files for `arb_checks.find_dead_keys`, which otherwise counts a reader that nobody reads.
+
+- New gate `flutter_project_files` (additive, `find_flutter_project_file_problems` / `assert_flutter_project_files`): an unused entry of `dev_dependencies`, the blue of the template or a `theme_color` that differs from the page in `web/manifest.json`, an `orientation` there without a reason, and the description `A new Flutter project.`.
+
+- `skip_as_pass` also reports a check whose failure is only printed (`if flutter test; then echo OK; else echo WARNING; fi`), and in `pre-push` and `release-check*` a missing tool that is only printed. An existing baseline needs a line for each accepted one.
+
+- New gate `hooks_check_what_is_pushed` (additive, `find_hooks_not_checking_what_is_pushed` / `assert_hooks_check_what_is_pushed`): an exit code lost in a pipe, a `pre-push` that checks the working tree and never compares it with the pushed commit, `--diff-filter=ACM` without `R`, and a variable that turns a check off for a release too.
+
+- New gate `dart_untested_members` (additive, `find_untested_dart_members` / `assert_dart_members_are_tested`): public members with only zeros in `coverage/lcov.info`. It needs a run of `flutter test --coverage`, so it belongs to the check before a release.
+
+- New gate `dart_doc_examples` (additive, `find_broken_dart_doc_examples` / `assert_dart_doc_examples_compile`): fenced `dart` blocks of documents and doc comments, compiled with `dart analyze`.
+
+- New command `python -m py_ci_shared.dart_statement_deletion FILE TESTS... [--lines A-B]` (additive, `find_unnoticed_deletions`): which statements of a Dart file no test misses.
+
+- `flutter_project_files`: with `held_versions={...}` a dependency that no file under `lib/` imports is a finding too, for a package that others depend on.
+
+- **Behaviour change**: `dart_scanners.scan_hardcoded_ui_strings` also reports an English text in the default of a parameter or in a constant whose name ends in `Label`, `Message`, `Title`, `Text`, `Hint`, `Question` or `Html` (`this.loadMoreLabel = 'Load more'`). What to do: move the text into the catalogue of the app, or run the refresh of the baseline.
+
+- New gate `process_metadata_comments` (additive, `find_process_metadata_comments` / `assert_process_metadata_comments`): comments, docstrings and `.arb` descriptions hold no calendar dates (one that is data stands in backticks), no numbers of findings that this repository's own `audits` folders declare, and no "owner report" or "audit finding 4". Measured on one Flutter app: 1343 places in 361 files, none after the clean-up. An existing repository starts with `baseline_path=`.
+
+- `audit_round_format`: a report that lies both in its round and under `implemented/`, and a dated report directly in `audits/`, are findings.
+
+- `dart_scanners.scan_tappable_semantics` accepts the role or the label announced by a project's own widget whose name ends in `Semantics` (`ControlSemantics(button: true, child: ...)` of flutter_app_core), not only by `Semantics` itself; `MergeSemantics`, `ExcludeSemantics` and `BlockSemantics` announce neither and still do not count. `link: true` counts as a role. A tooltip that repeats the label is no finding when the project's own tooltip widget passes `excludeFromSemantics: true` in its definition. The ink inside the definition of a verified `target_wrappers` widget needs no target around it. A considered exception a repository recorded only because of one of these becomes stale and is reported as such: remove it.
+
+- **Behaviour change**: a `target_wrappers` widget that puts its child in a `Center` or an `Align` under the 24 by 24 minimum, and takes no press itself, is a finding and exempts nothing: the ink inside keeps its own size, so a press beside it is lost. What to do: put the constraint inside the ink (`InkWell(onTap: ..., child: ConstrainedBox(...))`) in the wrapper itself.
 
 ## 1.23.27
 
