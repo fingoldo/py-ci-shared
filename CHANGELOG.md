@@ -2,6 +2,80 @@
 
 Milestones only; the commit log has the detail. Versions are the release tags (`vX.Y.Z`).
 
+## Unreleased (next: 1.23.29)
+
+- New gate `sensitive_reexports`: flags a relative import of a name that the target module got by importing a sensitive library, which other gates cannot resolve.
+
+- New gate `option_effects`: every optional parameter of a listed function changes the answer, raises or is warned about.
+
+- `vacuous_assertions` also flags `or True`, `len(x) >= 0` and an `or x is not None` tail whose other operands are all about `x`.
+
+- `env_flag_parsing` also judges a read whose variable name is not a literal when the value is compared with 1, true or yes.
+
+- `ci_workflow_gate` sees the steps of a `steps:` list whose items are at the indentation of the key; `continue-on-error` there passed unreviewed.
+
+- `uncached_constant_cost_probe` flags `cpuinfo.get_cpu_info`.
+
+- `check_then_act_outside_lock` accepts a write that tests the key again in its own lock block, and ignores a test inside a log call.
+
+- `wrapper_protocol_parity` reads what a decorator's parameter has from the decorators below its uses.
+
+- `wallclock_test_waits` accepts `# wallclock-ok: <reason>` on a wait that is the subject of its test.
+
+- New gate `ci_installs_skipped_imports`: a package the tests skip on is installed by some CI job.
+
+- New gate `hook_setup_consistency`: hook stages get installed, uvx runs are pinned, hook modules are declared, MANIFEST.in covers.
+
+- `audit_round_format.assert_closed_findings_name_siblings`: a RESOLVED finding says where else the defect was looked for.
+
+- New gate `core_only_import`: with no extra installed every module imports or names the extra it needs.
+
+- `resource_handle_safety` no longer reports a handle that a later `with name:` closes.
+
+- `ci_workflow_gate.assert_ci_jobs_agree`: compares the workflow jobs with each other.
+
+- New gate `handler_misses_documented_error`: a try with named handlers that lacks the documented exception of a call inside.
+
+- New gate `unescaped_url_part`: a value spliced into a URL, a connection string or a glob pattern without escaping.
+
+- New gate `cwd_program_lookup`: shutil.which, which on Windows looks in the current folder first.
+
+- New gate `retried_write`: a retry that sends a write again without saying why that is safe.
+
+- New gate `non_finite_float_parse`: `float()` of outside text in a `try` for `ValueError` that lets "nan" and "inf" through.
+
+- **Behaviour change**: `tool_config_env_vars_set_in_every_tool_job` counts a test that imports a gate which starts the tool, reads continued pytest commands as one and ignores `--isolated` runs. What to do: set the variable in a job it now names.
+
+- **Behaviour change**: `atomic_write_staging` gained the rule `argument-overwrite`: a truncating write to a path built from an argument. What to do: stage and rename, mark the line `# atomic-ok: <reason>`, or pass `rules=` without it.
+
+- **Behaviour change**: `kwarg_forwarding` no longer takes a call with the caller's own `**kwargs` to pass a declared option on, and follows an option through one helper that lacks it. What to do: pass the option by name, or list a deliberate omission in the baseline.
+
+- **Behaviour change.** `except_skip_masks_call_under_test` also reports a skip around an import of the project's own package (a package under the root or `root/src`, or a relative import): a renamed function turned its tests into skips. A try that imports only third-party modules is still accepted. What to do: import the project's own names at module level, and guard the third-party package with `pytest.importorskip`.
+
+- **Behaviour change.** `retry_loops` also reads a `while True` loop that ends in a `try` as a retry loop when a handler can reach its end: the next pass starts just as after `continue`. A loop that hands a counter to a call is not counted. What to do: bound the loop, or add the line marker the finding names.
+
+- New gate `unicode_line_split` (additive): `splitlines()`, `aiter_lines()` or `iter_lines()` in a scope that parses JSON or reads `lineno` also splits at U+2028, U+0085 and form feed. Marker `# split-ok: <reason>`. Nothing to do for existing consumers.
+
+- **Behaviour change.** `resource_handle_safety` also reports `urlopen(...)` and calls whose name ends in `_urlopen` outside a `with`: the response holds a socket until it is collected. What to do: use the response in a `with` block, or return it to a caller that does.
+
+- **Behaviour change.** `sentinel_cached_as_answer` also follows a name that a broad handler binds to a default (a constant, an empty container, an UPPER_CASE name) into a later store: a global, an entry of a module-level dict or an attribute. What to do: store only what the lookup returned, or add the line marker the finding names.
+
+- **Behaviour change.** `standard_stream_restore` also reports a restore guarded by identity when the function closes the stream it installed and counts no depth: two overlapping blocks left `sys.stdout` closed. What to do: share one stream between blocks behind a lock and restore it when the depth returns to zero.
+
+- **Behaviour change.** `predictable_tmp_path`: a user name in the path (`getuid`, `getuser`, `USERNAME`) is accepted only when the same function also checks the owner (`st_uid`) or a link (`islink`); another user can create the folder first. What to do: use `mkdtemp`, check the owner, or mark the line with `# tmp-path-ok: <reason>`.
+
+- **Behaviour change.** `credential_shaped_log_arg` judges each argument of a log call by itself (one redacted argument used to clear the call) and reports a dump of `kwargs.items()`, also one built into a variable first. What to do: redact the value that is named, or add the line marker.
+
+- New gate `exact_container_type` (additive): `type(x)` compared with a builtin container, and `type(x)(generator)`. Marker `# exact-type-ok: <reason>`. Nothing to do for existing consumers.
+
+- New gate `child_process_limits` (additive): a child process without `timeout=`, or text output without a stated encoding. Marker `# child-ok: <reason>`. Nothing to do for existing consumers.
+
+- **Behaviour change.** `unread_declared_field` no longer switches itself off for the whole tree at the first `asdict(`, `fields(` or `__dict__`: a generic read of an object whose class the code says (`self`, an annotated argument, a construction) exempts that class only, one of an unknown object still exempts the tree; result types (built by the tree, taken by no function) are exempt. What to do: wire the field, remove it, or add the line marker.
+
+- **Behaviour change.** `persisted_negative_probe` follows any string a handler binds around a hardware probe through one more assignment into a write, also by a helper named write, save, store, persist or dump. What to do: store only what the probe returned, or mark `# probe-ok: <reason>`.
+
+- New gate `blind_decorator` (additive): a public decorator whose wrapper treats coroutine and generator functions like plain ones, or reads `f.__name__`. Marker `# sync-only: <reason>`. Nothing to do for existing consumers.
+
 ## 1.23.28
 
 v1.23.27 was tagged but never published (its Release run failed on lint and type errors of the new gate), so this release carries it: the entries under 1.23.27 below ship here.
@@ -182,54 +256,7 @@ v1.23.27 was tagged but never published (its Release run failed on lint and type
 - **Behaviour change**: `round_filing_problems` and `assert_rounds_filed` take `tracker=` for one tracker shared by all rounds, and `FIXED`, `BUILT`, `IMPLEMENTED`, `ACCEPTED`, `ACKNOWLEDGED`, `REFUTED` and `NOT REPRODUCED` now close a row. What to do: move a round this reports as finished under `implemented/`.
 - `hash_key_determinism`: `sha256(data=json.dumps(x))` was taken for a request body and passed; it is reported now. Sort the keys of what it names.
 - Python 3.9: `ci_markers` knows `fcntl` and the other platform modules on Windows, and `possibly_dead_import` finds the line of a name spelled in another Unicode form. Nothing to do.
-- New gate `sensitive_reexports`: flags a relative import of a name that the target module got by importing a sensitive library, which other gates cannot resolve.
-- New gate `option_effects`: every optional parameter of a listed function changes the answer, raises or is warned about.
-- `vacuous_assertions` also flags `or True`, `len(x) >= 0` and an `or x is not None` tail whose other operands are all about `x`.
-- `env_flag_parsing` also judges a read whose variable name is not a literal when the value is compared with 1, true or yes.
-- `ci_workflow_gate` sees the steps of a `steps:` list whose items are at the indentation of the key; `continue-on-error` there passed unreviewed.
-- `uncached_constant_cost_probe` flags `cpuinfo.get_cpu_info`.
-- `check_then_act_outside_lock` accepts a write that tests the key again in its own lock block, and ignores a test inside a log call.
-- `wrapper_protocol_parity` reads what a decorator's parameter has from the decorators below its uses.
-- `wallclock_test_waits` accepts `# wallclock-ok: <reason>` on a wait that is the subject of its test.
-- New gate `ci_installs_skipped_imports`: a package the tests skip on is installed by some CI job.
-- New gate `hook_setup_consistency`: hook stages get installed, uvx runs are pinned, hook modules are declared, MANIFEST.in covers.
-- `audit_round_format.assert_closed_findings_name_siblings`: a RESOLVED finding says where else the defect was looked for.
-- New gate `core_only_import`: with no extra installed every module imports or names the extra it needs.
-- `resource_handle_safety` no longer reports a handle that a later `with name:` closes.
-- `ci_workflow_gate.assert_ci_jobs_agree`: compares the workflow jobs with each other.
-- New gate `handler_misses_documented_error`: a try with named handlers that lacks the documented exception of a call inside.
-- New gate `unescaped_url_part`: a value spliced into a URL, a connection string or a glob pattern without escaping.
-- New gate `cwd_program_lookup`: shutil.which, which on Windows looks in the current folder first.
-- New gate `retried_write`: a retry that sends a write again without saying why that is safe.
-- New gate `non_finite_float_parse`: `float()` of outside text in a `try` for `ValueError` that lets "nan" and "inf" through.
-- **Behaviour change**: `tool_config_env_vars_set_in_every_tool_job` counts a test that imports a gate which starts the tool, reads continued pytest commands as one and ignores `--isolated` runs. What to do: set the variable in a job it now names.
-- **Behaviour change**: `atomic_write_staging` gained the rule `argument-overwrite`: a truncating write to a path built from an argument. What to do: stage and rename, mark the line `# atomic-ok: <reason>`, or pass `rules=` without it.
-- **Behaviour change**: `kwarg_forwarding` no longer takes a call with the caller's own `**kwargs` to pass a declared option on, and follows an option through one helper that lacks it. What to do: pass the option by name, or list a deliberate omission in the baseline.
-- **Behaviour change.** `except_skip_masks_call_under_test` also reports a skip around an import of the project's own package (a package under the root or `root/src`, or a relative import): a renamed function turned its tests into skips. A try that imports only third-party modules is still accepted. What to do: import the project's own names at module level, and guard the third-party package with `pytest.importorskip`.
 
-- **Behaviour change.** `retry_loops` also reads a `while True` loop that ends in a `try` as a retry loop when a handler can reach its end: the next pass starts just as after `continue`. A loop that hands a counter to a call is not counted. What to do: bound the loop, or add the line marker the finding names.
-
-- New gate `unicode_line_split` (additive): `splitlines()`, `aiter_lines()` or `iter_lines()` in a scope that parses JSON or reads `lineno` also splits at U+2028, U+0085 and form feed. Marker `# split-ok: <reason>`. Nothing to do for existing consumers.
-
-- **Behaviour change.** `resource_handle_safety` also reports `urlopen(...)` and calls whose name ends in `_urlopen` outside a `with`: the response holds a socket until it is collected. What to do: use the response in a `with` block, or return it to a caller that does.
-
-- **Behaviour change.** `sentinel_cached_as_answer` also follows a name that a broad handler binds to a default (a constant, an empty container, an UPPER_CASE name) into a later store: a global, an entry of a module-level dict or an attribute. What to do: store only what the lookup returned, or add the line marker the finding names.
-
-- **Behaviour change.** `standard_stream_restore` also reports a restore guarded by identity when the function closes the stream it installed and counts no depth: two overlapping blocks left `sys.stdout` closed. What to do: share one stream between blocks behind a lock and restore it when the depth returns to zero.
-
-- **Behaviour change.** `predictable_tmp_path`: a user name in the path (`getuid`, `getuser`, `USERNAME`) is accepted only when the same function also checks the owner (`st_uid`) or a link (`islink`); another user can create the folder first. What to do: use `mkdtemp`, check the owner, or mark the line with `# tmp-path-ok: <reason>`.
-
-- **Behaviour change.** `credential_shaped_log_arg` judges each argument of a log call by itself (one redacted argument used to clear the call) and reports a dump of `kwargs.items()`, also one built into a variable first. What to do: redact the value that is named, or add the line marker.
-
-- New gate `exact_container_type` (additive): `type(x)` compared with a builtin container, and `type(x)(generator)`. Marker `# exact-type-ok: <reason>`. Nothing to do for existing consumers.
-
-- New gate `child_process_limits` (additive): a child process without `timeout=`, or text output without a stated encoding. Marker `# child-ok: <reason>`. Nothing to do for existing consumers.
-
-- **Behaviour change.** `unread_declared_field` no longer switches itself off for the whole tree at the first `asdict(`, `fields(` or `__dict__`: a generic read of an object whose class the code says (`self`, an annotated argument, a construction) exempts that class only, one of an unknown object still exempts the tree; result types (built by the tree, taken by no function) are exempt. What to do: wire the field, remove it, or add the line marker.
-
-- **Behaviour change.** `persisted_negative_probe` follows any string a handler binds around a hardware probe through one more assignment into a write, also by a helper named write, save, store, persist or dump. What to do: store only what the probe returned, or mark `# probe-ok: <reason>`.
-
-- New gate `blind_decorator` (additive): a public decorator whose wrapper treats coroutine and generator functions like plain ones, or reads `f.__name__`. Marker `# sync-only: <reason>`. Nothing to do for existing consumers.
 - New gate `cors_exposed_headers` (additive, `find_unexposed_headers` / `assert_cors_headers_are_exposed`): a header the service sets and `CORSMiddleware` does not name in `expose_headers`, so a page on another origin reads it as missing.
 - New gate `zero_is_not_unknown` (additive, `find_zeros_for_unknown` / `assert_zero_is_not_unknown`): `x.get("price", 0)` that is printed as it is, and a comment that says "0.0 means unpriced".
 - New gate `predicate_reads_every_collection` (additive, `find_predicates_missing_a_collection` / `assert_predicates_read_every_collection`): a test whether an object is empty that leaves out a collection field of its class.

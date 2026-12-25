@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-import contextlib
 import io
+import sys
+
+import pytest
 
 from py_ci_shared.standard_stream_restore import find_unconditional_stream_restores
 
@@ -56,13 +58,12 @@ def silenced():
 """
 
 
-def _overlap(source: str) -> bool:
+def _overlap(source: str, monkeypatch: pytest.MonkeyPatch) -> bool:
     """Run A enters, B enters, A leaves, B leaves; True if the stream is the original one and open afterwards."""
-    import sys
-
     original = sys.stdout
     stream = io.StringIO()
-    with contextlib.redirect_stdout(stream):
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "stdout", stream)
         namespace: dict = {}
         exec(compile(source, "silencer", "exec"), namespace)
         first, second = namespace["silenced"](), namespace["silenced"]()
@@ -75,10 +76,10 @@ def _overlap(source: str) -> bool:
     return survived
 
 
-def test_the_shape_that_is_reported_fails_the_overlap_and_the_shared_one_passes(tmp_path):
+def test_the_shape_that_is_reported_fails_the_overlap_and_the_shared_one_passes(tmp_path, monkeypatch):
     for name, source, survives in (("per_block", PER_BLOCK, False), ("shared", SHARED, True)):
         folder = tmp_path / name
         folder.mkdir()
         (folder / "mod.py").write_text(source, encoding="utf-8")
-        assert _overlap(source) is survives, name
+        assert _overlap(source, monkeypatch) is survives, name
         assert bool(find_unconditional_stream_restores([folder])) is not survives, name
