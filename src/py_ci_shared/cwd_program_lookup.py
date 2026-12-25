@@ -20,7 +20,12 @@ import re
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, scan_python
+from ._core.scan import ParsedFile
+from ._core.gate_scan import findings_over
+from ._core.markers import has_marker, own_lines
+from ._core.node_index import walk
+from ._core import Baseline, Finding, ImportAliases
+from ._core.source import text_lines
 from ._core.unparse import unparse_stable
 
 __all__ = ["RULE", "assert_cwd_program_lookup", "find_cwd_program_lookup"]
@@ -28,29 +33,29 @@ __all__ = ["RULE", "assert_cwd_program_lookup", "find_cwd_program_lookup"]
 RULE = "cwd-program-lookup"
 
 
-_MARKER = re.compile(r"#\s*cwd-ok:\s*\S")
 _ASKS = re.compile(r"\b(?:getcwd|getcwdb|cwd|curdir)\b")
 
 
-def _findings_in(tree: ast.Module, rel: str, lines: list[str]) -> list[Finding]:
+def _findings_in(parsed: ParsedFile) -> list[Finding]:
     """The findings in one parsed file."""
-    names = {a.asname or a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module == "shutil" for a in n.names if a.name == "which"}
+    tree, rel, lines = parsed.tree, parsed.rel, text_lines(parsed.source)
+    aliases = ImportAliases.from_tree(tree)
     answered: set[int] = set()
-    for fn in ast.walk(tree):
+    for fn in walk(tree):
         if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
-        used = (n.id if isinstance(n, ast.Name) else n.attr if isinstance(n, ast.Attribute) else "" for n in ast.walk(fn))
+        used = (n.id if isinstance(n, ast.Name) else n.attr if isinstance(n, ast.Attribute) else "" for n in walk(fn))
         if any(_ASKS.fullmatch(name) for name in used):
-            answered.update(id(n) for n in ast.walk(fn))
+            answered.update(id(n) for n in walk(fn))
     out: list[Finding] = []
-    for node in ast.walk(tree):
+    for node in walk(tree):
         if not isinstance(node, ast.Call) or id(node) in answered:
             continue
         func = node.func
-        is_which = (isinstance(func, ast.Name) and func.id in names) or (
+        is_which = (aliases.qualified_name(func) or "").lstrip("_") == "shutil.which" or (
             isinstance(func, ast.Attribute) and func.attr == "which" and isinstance(func.value, ast.Name) and func.value.id.lstrip("_") == "shutil"
         )
-        if is_which and not _MARKER.search(lines[node.lineno - 1]):
+        if is_which and not has_marker(lines, "cwd-ok", *own_lines(node)):
             message = f"`{unparse_stable(node)}` finds a program in the current folder first on Windows"
             out.append(Finding(rel, node.lineno, RULE, message))
     return out
@@ -68,12 +73,7 @@ def find_cwd_program_lookup(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that
     cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source.splitlines()))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return findings_over(root, _findings_in, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
 
 
 def assert_cwd_program_lookup(

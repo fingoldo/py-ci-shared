@@ -19,7 +19,6 @@ from ._core.shared_helpers import normalize_distribution_name as norm
 #: changes the keys of its findings, so new pairs go into ``MORE_ALIASES``.
 BUILTIN_ALIASES: dict[str, str] = {
     "google.genai": "google-genai",
-    "cpuinfo": "py-cpuinfo",
     "_pytest": "pytest",
     "attr": "attrs",
     "bs4": "beautifulsoup4",

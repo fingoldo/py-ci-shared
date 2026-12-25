@@ -19,30 +19,22 @@ from __future__ import annotations
 
 import ast
 import re
-from collections.abc import Iterator
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, scan_python
+from ._core.ast_try import TRY_NODES
+from ._core.scan import ParsedFile
+from ._core.gate_scan import findings_over, scope_nodes
+from ._core.markers import has_marker, own_lines
+from ._core.node_index import walk
+from ._core import Baseline, Finding
+from ._core.source import text_lines
 from ._core.unparse import unparse_stable
 
 __all__ = ["RULE", "assert_non_finite_float_parse", "find_non_finite_float_parse"]
 
 RULE = "non-finite-float-parse"
 _CHECKS = re.compile(r"isfinite|isnan|isinf|finite", re.IGNORECASE)
-_MARKER = re.compile(r"#\s*non-finite-ok:\s*\S")
-_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
-
-
-def _own(nodes: list[ast.stmt]) -> Iterator[ast.AST]:
-    """Every node below *nodes* that belongs to the same function."""
-    todo: list[ast.AST] = list(nodes)
-    while todo:
-        node = todo.pop()
-        if isinstance(node, _SCOPES):
-            continue
-        yield node
-        todo.extend(ast.iter_child_nodes(node))
 
 
 def _waits_for_value_error(node: ast.Try) -> bool:
@@ -60,34 +52,35 @@ def _is_number_in_code(node: ast.expr) -> bool:
 
 
 def _asks_for_finite(body: list[ast.stmt]) -> bool:
-    for node in _own(body):
+    for node in scope_nodes(body):
         name = node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else ""
         if _CHECKS.search(name):
             return True
     return False
 
 
-def _findings_in(tree: ast.Module, rel: str, lines: list[str]) -> list[Finding]:
+def _findings_in(parsed: ParsedFile) -> list[Finding]:
     """The findings in one parsed file, one function (or the module's own code) at a time."""
+    tree, rel, lines = parsed.tree, parsed.rel, text_lines(parsed.source)
     out: list[Finding] = []
     scopes: list[tuple[str, list[ast.stmt]]] = [("<module>", tree.body)]
-    for node in ast.walk(tree):
+    for node in walk(tree):
         if isinstance(node, ast.ClassDef):
             scopes.append((node.name, node.body))
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             scopes.append((node.name, node.body))
     for name, body in scopes:
-        tries = [n for n in _own(body) if isinstance(n, ast.Try) and _waits_for_value_error(n)]
+        tries = [n for n in scope_nodes(body) if isinstance(n, TRY_NODES) and _waits_for_value_error(n)]
         if not tries or _asks_for_finite(body):
             continue
         calls = {
             id(n): n
             for t in tries
-            for n in _own(t.body)
+            for n in scope_nodes(t.body)
             if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "float" and n.args and not _is_number_in_code(n.args[0])
         }
         for call in calls.values():
-            if _MARKER.search(lines[call.lineno - 1]):
+            if has_marker(lines, "non-finite-ok", *own_lines(call)):
                 continue
             text = unparse_stable(call.args[0])
             message = f'{name}: float({text}) accepts "nan" and "inf", and the handler for ValueError does not see them'
@@ -107,12 +100,7 @@ def find_non_finite_float_parse(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that
     cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source.splitlines()))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return findings_over(root, _findings_in, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
 
 
 def assert_non_finite_float_parse(

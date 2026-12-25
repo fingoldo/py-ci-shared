@@ -19,12 +19,15 @@ import ast
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, scan_python
+from ._core.scan import ParsedFile
+from ._core.gate_scan import findings_over
+from ._core.markers import has_marker, own_lines
+from ._core.node_index import walk
+from ._core import Baseline, Finding, ImportAliases
 
 __all__ = ["RULE", "assert_child_process_limits", "find_child_process_limits"]
 
 RULE = "child-process-limits"
-SUPPRESSION = "# child-ok:"
 _WAITS = frozenset({"run", "check_output", "check_call", "call"})
 _STARTS = _WAITS | {"Popen"}
 
@@ -38,7 +41,25 @@ def _child_call(node: ast.AST, aliases: ImportAliases) -> str:
     return function if module == "subprocess" and function in _STARTS else ""
 
 
-def _problems(node: ast.AST, aliases: ImportAliases) -> list[str]:
+def _named_true(tree: ast.Module) -> set[str]:
+    """Names that the file binds to ``True`` and to nothing else, so that ``text=wanted`` reads as ``text=True``."""
+    values: dict[str, list[bool]] = {}
+    for node in walk(tree):
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            is_true = isinstance(node.value, ast.Constant) and node.value.value is True
+            for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                if isinstance(target, ast.Name):
+                    values.setdefault(target.id, []).append(is_true)
+    return {name for name, seen in values.items() if all(seen)}
+
+
+def _is_true(value: "ast.expr | None", true_names: set[str]) -> bool:
+    if isinstance(value, ast.Name):
+        return value.id in true_names
+    return isinstance(value, ast.Constant) and value.value is True
+
+
+def _problems(node: ast.AST, aliases: ImportAliases, true_names: set[str]) -> list[str]:
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "decode" and not node.args and not node.keywords:
         if _child_call(node.func.value, aliases) == "check_output":
             return ["decode() of a child's output names no encoding: a byte outside it raises"]
@@ -51,26 +72,19 @@ def _problems(node: ast.AST, aliases: ImportAliases) -> list[str]:
     out = []
     if function in _WAITS and "timeout" not in given:
         out.append(f"subprocess.{function}() without timeout= can block for ever")
-    reads_text = any(isinstance(given.get(key), ast.Constant) and given[key].value is True for key in ("text", "universal_newlines"))  # type: ignore[attr-defined]
+    reads_text = any(_is_true(given.get(key), true_names) for key in ("text", "universal_newlines"))
     if reads_text and "encoding" not in given:
         out.append(f"subprocess.{function}() reads text with the code page of the locale: name encoding=")
     return out
 
 
-def _marked(lines: list[str], node: ast.AST) -> bool:
-    first, last = getattr(node, "lineno", 1), getattr(node, "end_lineno", None) or getattr(node, "lineno", 1)
-    for line in lines[first - 1 : last]:
-        at = line.find(SUPPRESSION)
-        if at >= 0 and line[at + len(SUPPRESSION) :].strip():
-            return True
-    return False
-
-
-def _findings_in(tree: ast.Module, rel: str, source: str, aliases: ImportAliases) -> list[Finding]:
+def _findings_in(parsed: ParsedFile) -> list[Finding]:
     """The findings in one parsed file."""
+    tree, rel, source, aliases = parsed.tree, parsed.rel, parsed.source, ImportAliases.from_tree(parsed.tree)
     lines = source.split("\n")
+    true_names = _named_true(tree)
     return [
-        Finding(rel, getattr(node, "lineno", 0), RULE, message) for node in ast.walk(tree) for message in _problems(node, aliases) if not _marked(lines, node)
+        Finding(rel, getattr(node, "lineno", 0), RULE, message) for node in walk(tree) for message in _problems(node, aliases, true_names) if not has_marker(lines, "child-ok", *own_lines(node))
     ]
 
 
@@ -86,12 +100,7 @@ def find_child_process_limits(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that
     cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source, ImportAliases.from_tree(parsed.tree)))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return findings_over(root, _findings_in, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
 
 
 def assert_child_process_limits(

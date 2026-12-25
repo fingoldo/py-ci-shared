@@ -31,6 +31,7 @@ import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 
+from ._core.unparse import unparse_stable
 from ._core.ast_try import TRY_NODES
 from ._core import ImportAliases, ScanResult, nodes_of, parent_of, scan_python
 from ._core.node_index import child_nodes
@@ -122,7 +123,7 @@ class _Ctx:
             key = target.slice
         if key is None or self.key(key) is not None:
             return None
-        return f"<{ast.unparse(key)}>"
+        return f"<{unparse_stable(key)}>"
 
     def key(self, node: ast.expr) -> str | None:
         """The name of the variable that *node* spells; the literal start of ``f"MY_{name}"`` decides whether it is ours."""

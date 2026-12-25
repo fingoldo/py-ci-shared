@@ -18,12 +18,17 @@ Usage in a consumer's meta test::
 from __future__ import annotations
 
 import ast
-import re
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, scan_python
+from ._core.ast_try import TRY_NODES
+from ._core.scan import ParsedFile
+from ._core.gate_scan import findings_over
+from ._core.markers import has_marker, own_lines
+from ._core import child_nodes
+from ._core import Baseline, Finding
+from ._core.source import text_lines
 from ._core.unparse import unparse_stable
 
 __all__ = ["RULE", "assert_handler_misses_documented_error", "find_handler_misses_documented_error"]
@@ -31,7 +36,6 @@ __all__ = ["RULE", "assert_handler_misses_documented_error", "find_handler_misse
 RULE = "handler-misses-documented-error"
 
 
-_MARKER = re.compile(r"#\s*handler-ok:\s*\S")
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
 _ALL = {"Exception", "BaseException"}
 _BASES = {
@@ -88,7 +92,7 @@ def _walk(node: ast.AST, handled: list[set[str]]) -> Iterator[tuple[ast.Call, st
     """``(call, exception it documents, what each enclosing try of the same function catches)``."""
     if isinstance(node, _SCOPES):
         handled = []
-    if isinstance(node, ast.Try):
+    if isinstance(node, TRY_NODES):
         yield from _walk_try(node, handled)
         return
     if isinstance(node, (ast.With, ast.AsyncWith)):
@@ -100,17 +104,18 @@ def _walk(node: ast.AST, handled: list[set[str]]) -> Iterator[tuple[ast.Call, st
         raised = _raised_by(node)
         if raised:
             yield node, raised, handled
-    for child in ast.iter_child_nodes(node):
+    for child in child_nodes(node):
         yield from _walk(child, handled)
 
 
-def _findings_in(tree: ast.Module, rel: str, lines: list[str]) -> list[Finding]:
+def _findings_in(parsed: ParsedFile) -> list[Finding]:
     """The findings in one parsed file."""
+    tree, rel, lines = parsed.tree, parsed.rel, text_lines(parsed.source)
     out: list[Finding] = []
     for call, raised, handled in _walk(tree, []):
         accepted = _BASES[raised] | _ALL
         # a try with handlers was written around the call, so its author expected a failure to be handled there
-        if not handled or any(caught & accepted for caught in handled) or _MARKER.search(lines[call.lineno - 1]):
+        if not handled or any(caught & accepted for caught in handled) or has_marker(lines, "handler-ok", *own_lines(call)):
             continue
         message = f"`{unparse_stable(call.func)}` raises {raised}, which no handler around it names"
         out.append(Finding(rel, call.lineno, RULE, message))
@@ -129,12 +134,7 @@ def find_handler_misses_documented_error(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that
     cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source.splitlines()))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return findings_over(root, _findings_in, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
 
 
 def assert_handler_misses_documented_error(

@@ -31,6 +31,8 @@ from typing import Any, Optional, Union
 from ._ci_install_parts import Repo, norm, table
 from ._ci_jobs import read_jobs
 from ._ci_markers import is_stdlib
+from ._core.ast_try import TRY_NODES
+from ._core.node_index import walk
 from ._core import Finding, ImportAliases, ParsedFile, scan_python
 from ._import_names import distributions
 from .ci_install_covers_conftest import _installed, _pytest_runs
@@ -48,19 +50,19 @@ def _is_test_file(rel: str) -> bool:
 
 
 def _catches_import_error(node: ast.Try) -> bool:
-    names = {sub.id for handler in node.handlers if handler.type is not None for sub in ast.walk(handler.type) if isinstance(sub, ast.Name)}
+    names = {sub.id for handler in node.handlers if handler.type is not None for sub in walk(handler.type) if isinstance(sub, ast.Name)}
     return bool(names & _IMPORT_ERRORS)
 
 
 def _guarded_names(tree: ast.Module, aliases: ImportAliases) -> Iterator[tuple[str, int]]:
     """``(module name, line)`` for every package this file can do without."""
-    for node in ast.walk(tree):
+    for node in walk(tree):
         if isinstance(node, ast.Call) and node.args and aliases.qualified_name(node.func) in _SKIPPERS:
             first = node.args[0]
             if isinstance(first, ast.Constant) and isinstance(first.value, str):
                 yield first.value, node.lineno
     for statement in tree.body:
-        if isinstance(statement, ast.Try) and _catches_import_error(statement):
+        if isinstance(statement, TRY_NODES) and _catches_import_error(statement):
             for inner in statement.body:
                 if isinstance(inner, ast.Import):
                     yield from ((alias.name, inner.lineno) for alias in inner.names)

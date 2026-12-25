@@ -29,6 +29,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Optional, Union
 
+from ._core.corpus import iter_files_pruned
 from ._core import EmptyScanError, Finding, read_source
 from ._core.corpus import git_listing
 from ._ci_install_parts import Repo, norm
@@ -130,7 +131,7 @@ def _manifest_findings(root: Path) -> list[Finding]:
             excluded.append(words[1].rstrip("/") + "/*")
     out: list[Finding] = []
     listed = git_listing(root, include_untracked=False)
-    for rel in listed if listed is not None else sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()):
+    for rel in listed if listed is not None else sorted(p.relative_to(root).as_posix() for p in iter_files_pruned(root)):
         folder = next((name for name in collected if rel.startswith(name + "/")), None)
         name = rel.rsplit("/", 1)[-1]
         if folder is None or any(fnmatch.fnmatch(name, pattern) for pattern in collected[folder]):

@@ -74,7 +74,6 @@ _FILE_WRITERS = frozenset({"write_text", "write_bytes"})
 _CACHE_WRITERS = frozenset({"set", "put", "save"})
 _CACHE_RECEIVER = ("cache", "store", "persist")
 _WRITER_NAME = re.compile(r"(?:^|_)(?:write|save|store|persist|dump)s?(?:_|$)")
-_TRY_TYPES: tuple[type, ...] = (ast.Try,) + ((getattr(ast, "TryStar"),) if hasattr(ast, "TryStar") else ())
 
 
 def _dotted(node: ast.AST) -> str:

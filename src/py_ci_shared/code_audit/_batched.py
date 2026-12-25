@@ -46,7 +46,6 @@ PER_FILE_SCANNERS: frozenset[str] = frozenset(
         "docstring_numbers_moved_to_config",
         "duplicate_condition",
         "duplicate_module_docstring",
-        "except_skip_masks_call_under_test",
         "hardcoded_absolute_path_in_test",
         "late_binding_closure",
         "llm_call_missing_max_tokens_cap",

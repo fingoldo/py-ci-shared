@@ -19,12 +19,15 @@ import ast
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, scan_python
+from ._core.scan import ParsedFile
+from ._core.gate_scan import findings_over
+from ._core.markers import has_marker, own_lines
+from ._core.node_index import walk
+from ._core import Baseline, Finding
 
 __all__ = ["RULE", "assert_exact_container_type", "find_exact_container_type"]
 
 RULE = "exact-container-type"
-SUPPRESSION = "# exact-type-ok:"
 _CONTAINERS = frozenset({"list", "tuple", "dict", "set", "frozenset"})
 
 
@@ -53,18 +56,14 @@ def _problem(node: ast.AST) -> str:
     return ""
 
 
-def _marked(line: str) -> bool:
-    at = line.find(SUPPRESSION)
-    return at >= 0 and bool(line[at + len(SUPPRESSION) :].strip())
-
-
-def _findings_in(tree: ast.Module, rel: str, source: str) -> list[Finding]:
+def _findings_in(parsed: ParsedFile) -> list[Finding]:
     """The findings in one parsed file."""
+    tree, rel, source = parsed.tree, parsed.rel, parsed.source
     lines = source.split("\n")
     out: list[Finding] = []
-    for node in ast.walk(tree):
+    for node in walk(tree):
         message = _problem(node)
-        if message and not _marked(lines[getattr(node, "lineno", 1) - 1]):
+        if message and not has_marker(lines, "exact-type-ok", *own_lines(node)):
             out.append(Finding(rel, getattr(node, "lineno", 0), RULE, message))
     return out
 
@@ -81,12 +80,7 @@ def find_exact_container_type(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that
     cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return findings_over(root, _findings_in, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
 
 
 def assert_exact_container_type(

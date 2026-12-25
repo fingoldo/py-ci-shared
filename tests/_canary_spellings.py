@@ -472,5 +472,6 @@ def noted(text: str, note: str) -> str:
         first = function.body[0]
         margin = " " * first.col_offset
         documented = isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant)
-        lines[first.lineno - 1 : first.lineno - 1] = [f"{margin}# {note}"] if documented else [f'{margin}"""{note}"""', f"{margin}# {note}"]
+        above = min([first.lineno, *(decorator.lineno for decorator in getattr(first, "decorator_list", []))])  # a text between a decorator and its def does not parse
+        lines[above - 1 : above - 1] = [f"{margin}# {note}"] if documented else [f'{margin}"""{note}"""', f"{margin}# {note}"]
     return "\n".join(lines)

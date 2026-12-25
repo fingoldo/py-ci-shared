@@ -187,7 +187,7 @@ v1.23.27 was tagged but never published (its Release run failed on lint and type
 - `vacuous_assertions` also flags `or True`, `len(x) >= 0` and an `or x is not None` tail whose other operands are all about `x`.
 - `env_flag_parsing` also judges a read whose variable name is not a literal when the value is compared with 1, true or yes.
 - `ci_workflow_gate` sees the steps of a `steps:` list whose items are at the indentation of the key; `continue-on-error` there passed unreviewed.
-- `uncached_constant_cost_probe` flags `cpuinfo.get_cpu_info` and honours the `# audit-exempt:` marker.
+- `uncached_constant_cost_probe` flags `cpuinfo.get_cpu_info`.
 - `check_then_act_outside_lock` accepts a write that tests the key again in its own lock block, and ignores a test inside a log call.
 - `wrapper_protocol_parity` reads what a decorator's parameter has from the decorators below its uses.
 - `wallclock_test_waits` accepts `# wallclock-ok: <reason>` on a wait that is the subject of its test.
@@ -225,7 +225,7 @@ v1.23.27 was tagged but never published (its Release run failed on lint and type
 
 - New gate `child_process_limits` (additive): a child process without `timeout=`, or text output without a stated encoding. Marker `# child-ok: <reason>`. Nothing to do for existing consumers.
 
-- **Behaviour change.** `unread_declared_field` no longer switches itself off for the whole tree at the first `asdict(`, `fields(` or `__dict__`: a generic read exempts the class whose body has it, or a class named in the function that has it; result types (built by the tree, taken by no function) are exempt. What to do: wire the field, remove it, or add the line marker.
+- **Behaviour change.** `unread_declared_field` no longer switches itself off for the whole tree at the first `asdict(`, `fields(` or `__dict__`: a generic read of an object whose class the code says (`self`, an annotated argument, a construction) exempts that class only, one of an unknown object still exempts the tree; result types (built by the tree, taken by no function) are exempt. What to do: wire the field, remove it, or add the line marker.
 
 - **Behaviour change.** `persisted_negative_probe` follows any string a handler binds around a hardware probe through one more assignment into a write, also by a helper named write, save, store, persist or dump. What to do: store only what the probe returned, or mark `# probe-ok: <reason>`.
 

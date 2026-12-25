@@ -23,12 +23,15 @@ from pathlib import Path
 from typing import Optional, Union
 from collections.abc import Iterator
 
-from ._core import Baseline, Finding, child_nodes, scan_python
+from ._core.scan import ParsedFile
+from ._core.gate_scan import findings_over
+from ._core.markers import has_marker, own_lines
+from ._core.node_index import walk
+from ._core import Baseline, Finding, ImportAliases, child_nodes
 
 __all__ = ["RULE", "assert_unicode_line_split", "find_unicode_line_split"]
 
 RULE = "unicode-line-split"
-SUPPRESSION = "# split-ok:"
 _SPLITTERS = frozenset({"splitlines", "aiter_lines", "iter_lines"})
 _JSON_PARSERS = frozenset({"loads", "raw_decode", "model_validate_json"})
 _LINE_NUMBERS = frozenset({"lineno", "end_lineno"})
@@ -45,26 +48,25 @@ def _own_nodes(scope: ast.AST) -> Iterator[ast.AST]:
             todo.extend(child_nodes(node))
 
 
-def _called_name(node: ast.AST) -> str:
+def _called_name(node: ast.AST, aliases: ImportAliases) -> str:
+    """The last part of the name of what is called, as it was imported: ``loads`` also for ``from json import loads as read``."""
     if not isinstance(node, ast.Call):
         return ""
-    return str(getattr(node.func, "attr", None) or getattr(node.func, "id", ""))
+    if isinstance(node.func, ast.Name):
+        return (aliases.qualified_name(node.func) or node.func.id).rsplit(".", 1)[-1]
+    return str(getattr(node.func, "attr", ""))
 
 
-def _marked(lines: list[str], number: int) -> bool:
-    text = lines[number - 1] if 0 < number <= len(lines) else ""
-    at = text.find(SUPPRESSION)
-    return at >= 0 and bool(text[at + len(SUPPRESSION) :].strip())
-
-
-def _findings_in(tree: ast.Module, rel: str, source: str) -> list[Finding]:
+def _findings_in(parsed: ParsedFile) -> list[Finding]:
     """The findings in one parsed file."""
+    tree, rel, source = parsed.tree, parsed.rel, parsed.source
     out: list[Finding] = []
     lines = source.split("\n")
-    scopes: list[ast.AST] = [tree, *(node for node in ast.walk(tree) if isinstance(node, _SCOPES))]
+    aliases = ImportAliases.from_tree(tree)
+    scopes: list[ast.AST] = [tree, *(node for node in walk(tree) if isinstance(node, _SCOPES))]
     for scope in scopes:
         nodes = list(_own_nodes(scope))
-        parses = any(_called_name(node) in _JSON_PARSERS for node in nodes)
+        parses = any(_called_name(node, aliases) in _JSON_PARSERS for node in nodes)
         numbered = any(isinstance(node, ast.Attribute) and node.attr in _LINE_NUMBERS for node in nodes)
         reason = "parses JSON" if parses else "reads ast line numbers" if numbered else ""
         for node in nodes:
@@ -72,7 +74,7 @@ def _findings_in(tree: ast.Module, rel: str, source: str) -> list[Finding]:
                 continue
             if not (reason or node.func.attr == "aiter_lines"):
                 continue
-            if _marked(lines, node.lineno) or _marked(lines, int(node.end_lineno or node.lineno)):
+            if has_marker(lines, "split-ok", *own_lines(node)):
                 continue
             where = f"in a scope that {reason}" if reason else "of a stream of records"
             message = f'{node.func.attr}() {where} also splits at U+2028, U+0085 and form feed; split on "\\n"'
@@ -92,12 +94,7 @@ def find_unicode_line_split(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that
     cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return findings_over(root, _findings_in, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
 
 
 def assert_unicode_line_split(

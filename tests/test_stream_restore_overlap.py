@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 
 from py_ci_shared.standard_stream_restore import find_unconditional_stream_restores
@@ -60,8 +61,8 @@ def _overlap(source: str) -> bool:
     import sys
 
     original = sys.stdout
-    sys.stdout = stream = io.StringIO()
-    try:
+    stream = io.StringIO()
+    with contextlib.redirect_stdout(stream):
         namespace: dict = {}
         exec(compile(source, "silencer", "exec"), namespace)
         first, second = namespace["silenced"](), namespace["silenced"]()
@@ -69,9 +70,9 @@ def _overlap(source: str) -> bool:
         second.__enter__()
         first.__exit__(None, None, None)
         second.__exit__(None, None, None)
-        return sys.stdout is stream and not sys.stdout.closed
-    finally:
-        sys.stdout = original
+        survived = sys.stdout is stream and not sys.stdout.closed
+    assert sys.stdout is original
+    return survived
 
 
 def test_the_shape_that_is_reported_fails_the_overlap_and_the_shared_one_passes(tmp_path):

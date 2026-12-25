@@ -23,7 +23,12 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, scan_python
+from ._core.scan import ParsedFile
+from ._core.gate_scan import findings_over
+from ._core.markers import has_marker
+from ._core.node_index import walk
+from ._core import Baseline, Finding
+from ._core.source import text_lines
 from ._core.unparse import unparse_stable
 
 __all__ = ["RULE", "assert_unescaped_url_part", "find_unescaped_url_part"]
@@ -31,7 +36,6 @@ __all__ = ["RULE", "assert_unescaped_url_part", "find_unescaped_url_part"]
 RULE = "unescaped-url-part"
 
 
-_MARKER = re.compile(r"#\s*url-part-ok:\s*\S")
 _SCHEME = re.compile(r"(?:[a-z][a-z0-9+.\-]*://|\bfile:)[^\s/?#]*$|(?:[a-z][a-z0-9+.\-]*://\S*[:@])$|\bfile:$", re.IGNORECASE)
 _SAFE_CALL = re.compile(r"quote|encode|escape", re.IGNORECASE)
 _SAFE_NAME = re.compile(r"(?:^|_)(?:host|port|scheme|netloc|url|uri|base)(?:_|$)|quoted|encoded|escaped", re.IGNORECASE)
@@ -102,15 +106,16 @@ def _raw_pattern(call: ast.Call, assigned: dict[str, list[ast.expr]]) -> bool:
     return "escape" not in unparse_stable(pattern)
 
 
-def _findings_in(tree: ast.Module, rel: str, lines: list[str]) -> list[Finding]:
+def _findings_in(parsed: ParsedFile) -> list[Finding]:
     """The findings in one parsed file."""
+    tree, rel, lines = parsed.tree, parsed.rel, text_lines(parsed.source)
     assigned: dict[str, list[ast.expr]] = {}
-    for n in ast.walk(tree):
+    for n in walk(tree):
         if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
             assigned.setdefault(n.targets[0].id, []).append(n.value)
     found: dict[int, str] = {}
     inner: set[int] = set()
-    for node in ast.walk(tree):
+    for node in walk(tree):
         if isinstance(node, ast.BinOp):
             inner.update(id(c) for c in (node.left, node.right) if isinstance(c, ast.BinOp))
         if isinstance(node, ast.Call) and _raw_pattern(node, assigned):
@@ -118,7 +123,7 @@ def _findings_in(tree: ast.Module, rel: str, lines: list[str]) -> list[Finding]:
         elif isinstance(node, (ast.JoinedStr, ast.BinOp)) and id(node) not in inner:
             for value in _unquoted(node, assigned):
                 found.setdefault(node.lineno, f"`{unparse_stable(value)}` goes into a URL or connection string as it is")
-    return [Finding(rel, line, RULE, message) for line, message in sorted(found.items()) if not _MARKER.search(lines[line - 1])]
+    return [Finding(rel, line, RULE, message) for line, message in sorted(found.items()) if not has_marker(lines, "url-part-ok", line)]
 
 
 def find_unescaped_url_part(
@@ -133,12 +138,7 @@ def find_unescaped_url_part(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that
     cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source.splitlines()))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return findings_over(root, _findings_in, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
 
 
 def assert_unescaped_url_part(

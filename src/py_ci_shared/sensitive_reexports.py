@@ -23,6 +23,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Optional, Union
 
+from ._core.node_index import walk
 from ._core import Baseline, Finding, parse_file, scan_python
 
 __all__ = ["RULE", "SENSITIVE", "assert_sensitive_reexports", "find_sensitive_reexports"]
@@ -61,7 +62,7 @@ class _Resolver:
     def __init__(self) -> None:
         self._cache: dict[Path, dict[str, str]] = {}
 
-    def sensitive_names(self, path: Path) -> dict[str, str]:  # noqa: C901 - one branch per kind of top-level import
+    def sensitive_names(self, path: Path) -> dict[str, str]:
         """``{module name: the sensitive library it stands for}`` for the file at *path*."""
         if path in self._cache:
             return self._cache[path]
@@ -69,30 +70,35 @@ class _Resolver:
         self._cache[path] = names  # set before recursing: import cycles end here
         try:
             tree = parse_file(path)
-        except (OSError, SyntaxError, ValueError):
+        except (OSError, SyntaxError, ValueError):  # best-effort: scan_python already fails the gate for a file it cannot parse
             return names
         for node in _top_level(tree.body):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    root = alias.name.split(".")[0]
-                    if root in SENSITIVE:
-                        names[alias.asname or root] = alias.name if alias.asname else root
-            elif isinstance(node, ast.ImportFrom) and node.level == 0 and (node.module or "").split(".")[0] in SENSITIVE:
-                for alias in node.names:
-                    names[alias.asname or alias.name] = f"{node.module}.{alias.name}"
-            elif isinstance(node, ast.ImportFrom) and node.level > 0:
-                target = _target(path, node.level, node.module)
-                if target is not None:
-                    source = self.sensitive_names(target)
-                    for alias in node.names:
-                        if alias.name in source:
-                            names[alias.asname or alias.name] = source[alias.name]
+            if isinstance(node, ast.ImportFrom) and node.level > 0:
+                names.update(self._relayed(path, node))
+            else:
+                names.update(_imported(node))
         return names
+
+    def _relayed(self, path: Path, node: ast.ImportFrom) -> dict[str, str]:
+        """The sensitive names that a relative import takes over from its target."""
+        target = _target(path, node.level, node.module)
+        source = self.sensitive_names(target) if target is not None else {}
+        return {alias.asname or alias.name: source[alias.name] for alias in node.names if alias.name in source}
+
+
+def _imported(node: ast.stmt) -> dict[str, str]:
+    """The sensitive names that a statement imports straight from a library."""
+    if isinstance(node, ast.Import):
+        roots = [(alias, alias.name.split(".")[0]) for alias in node.names]
+        return {alias.asname or root: alias.name if alias.asname else root for alias, root in roots if root in SENSITIVE}
+    if isinstance(node, ast.ImportFrom) and node.level == 0 and (node.module or "").split(".")[0] in SENSITIVE:
+        return {alias.asname or alias.name: f"{node.module}.{alias.name}" for alias in node.names}
+    return {}
 
 
 def _findings_in(tree: ast.Module, path: Path, rel: str, resolver: _Resolver) -> list[Finding]:
     out: list[Finding] = []
-    for node in ast.walk(tree):
+    for node in walk(tree):
         if not isinstance(node, ast.ImportFrom) or node.level == 0:
             continue
         target = _target(path, node.level, node.module)

@@ -29,6 +29,7 @@ import re
 from pathlib import Path
 from typing import Optional, Union
 
+from ._core.markers import marker_reason
 from ._core import ImportAliases, parse_text
 from ._core import walk as shared_walk
 from ._core.source import spelled_out, text_lines
@@ -44,10 +45,6 @@ WAIT_PATTERNS = (
     re.compile(r"\btime\s*\.\s*sleep\s*\("),  # Python
     re.compile(r"\b(?:asyncio|trio|anyio)\.sleep\((?!\s*0?\s*\))"),  # Python async
 )
-
-
-#: A wait that is the subject of the test, with its reason, on the line of the call.
-_MARKED = re.compile(r"#\s*wallclock-ok:\s*\S.{9,}")
 
 
 _SLEEPS = frozenset({"time.sleep", "asyncio.sleep", "trio.sleep", "anyio.sleep"})
@@ -118,8 +115,9 @@ def find_wallclock_test_waits(root: Union[str, Path], *, python_mode: str = "ast
             continue  # every wait call and every text pattern for Python spells `sleep` (or the Dart `Future.delayed`): nothing to flag here
         docstrings = _docstring_lines(file.text) if file.rel.endswith(".py") else set()
         real = _python_sleep_lines(file.text) if python_mode == "ast" and file.rel.endswith(".py") else None
-        for number, line in enumerate(text_lines(file.text), start=1):
-            if line.lstrip().startswith("#") or number in docstrings or _MARKED.search(line):
+        lines = text_lines(file.text)
+        for number, line in enumerate(lines, start=1):
+            if line.lstrip().startswith("#") or number in docstrings or len(marker_reason(lines, "wallclock-ok", number) or "") >= 10:
                 continue
             if real is not None and file.rel.endswith(".py"):
                 waits = number in real

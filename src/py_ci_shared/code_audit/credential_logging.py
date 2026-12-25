@@ -91,13 +91,6 @@ def _credential_names_in(arg: ast.AST, tree: ast.Module) -> set[str]:
     return out
 
 
-def _str_constant(node: ast.AST | None) -> str | None:
-    """The value of a string-literal node, else ``None``."""
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return node.value
-    return None
-
-
 def _redacting_assignments(tree: ast.AST) -> "list[tuple[int, str]]":
     """``(line, name)`` for every name bound to a redaction call or split (code, never comments)."""
     return [

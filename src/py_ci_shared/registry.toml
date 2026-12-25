@@ -146,7 +146,7 @@ name = "blind_decorator"
 kind = "gate"
 entries = ["assert_blind_decorator"]
 since = "1.23.28"
-summary = "a public decorator that treats coroutines, generators and partials like plain functions"
+summary = "A public decorator whose wrapper takes a coroutine or generator function, or a partial, for a plain function"
 
 [[gate]]
 name = "bump_pin"
@@ -219,7 +219,7 @@ name = "child_process_limits"
 kind = "gate"
 entries = ["assert_child_process_limits"]
 since = "1.23.28"
-summary = "a child process without a timeout, or one whose text output is decoded without a stated encoding"
+summary = "A child process with no time limit, or with output decoded with the code page of the locale"
 
 [[gate]]
 name = "ci_default_branch_never_cancelled"
@@ -692,7 +692,7 @@ name = "cwd_program_lookup"
 kind = "gate"
 entries = ["assert_cwd_program_lookup"]
 since = "1.23.28"
-summary = "shutil.which, which on Windows looks in the current folder first"
+summary = "``shutil.which``, which on Windows looks in the current folder before ``PATH``"
 
 [[gate]]
 name = "dart_doc_examples"
@@ -941,7 +941,7 @@ name = "exact_container_type"
 kind = "gate"
 entries = ["assert_exact_container_type"]
 since = "1.23.28"
-summary = "type(x) compared with a builtin container, and type(x)(generator): subclasses are turned away"
+summary = "``type(x)`` compared with ``list``, ``tuple``, ``dict``, ``set`` is false for a subclass"
 
 [[gate]]
 name = "external_fact_tables"
@@ -1099,7 +1099,7 @@ name = "handler_misses_documented_error"
 kind = "gate"
 entries = ["assert_handler_misses_documented_error"]
 since = "1.23.28"
-summary = "a try with named handlers that lacks the documented exception of a call inside"
+summary = "A ``try`` with named handlers whose list lacks the documented exception of a call inside"
 
 [[gate]]
 name = "hardcoded_seed_in_library"
@@ -1155,7 +1155,7 @@ name = "hook_setup_consistency"
 kind = "gate"
 entries = ["assert_hook_setup_consistency"]
 since = "1.23.28"
-summary = "Hook stages get installed, uvx runs are pinned, python -m modules are declared, MANIFEST.in covers its directories"
+summary = "The hook setup, the tools the hooks start and ``MANIFEST.in`` agree with what they describe"
 
 [[gate]]
 name = "hooks_check_what_is_pushed"
@@ -1479,7 +1479,7 @@ name = "non_finite_float_parse"
 kind = "gate"
 entries = ["assert_non_finite_float_parse"]
 since = "1.23.28"
-summary = "float() of outside text in a try for ValueError that lets nan and inf through"
+summary = "``float()`` of outside text in a ``try`` for ``ValueError``, which nan and inf do not raise"
 
 [[gate]]
 name = "nondiscriminating_shapes"
@@ -1526,7 +1526,7 @@ name = "option_effects"
 kind = "gate"
 entries = ["assert_option_effects"]
 since = "1.23.28"
-summary = "Every optional parameter of a listed function changes the answer, raises or is warned about."
+summary = "Every optional parameter of a listed function changes the answer, raises or is warned about"
 
 [[gate]]
 name = "optional_collaborator_wired"
@@ -2277,7 +2277,7 @@ name = "unescaped_url_part"
 kind = "gate"
 entries = ["assert_unescaped_url_part"]
 since = "1.23.28"
-summary = "a value spliced into a URL, a connection string or a glob pattern without escaping"
+summary = "A name or a password spliced into a URL, a connection string or a ``glob`` pattern as it is"
 
 [[gate]]
 name = "unexecuted_function_bodies"
@@ -2291,7 +2291,7 @@ name = "unicode_line_split"
 kind = "gate"
 entries = ["assert_unicode_line_split"]
 since = "1.23.28"
-summary = "splitlines()/aiter_lines() on JSON records or on source indexed by ast line numbers"
+summary = "Splitlines on JSON records or on source indexed by ast line numbers"
 
 [[gate]]
 name = "unpruned_tree_walk"

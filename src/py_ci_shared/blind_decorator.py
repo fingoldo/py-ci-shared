@@ -24,7 +24,10 @@ import ast
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, scan_python
+from ._core.scan import ParsedFile
+from ._core.gate_scan import findings_over
+from ._core.node_index import walk
+from ._core import Baseline, Finding, ImportAliases
 
 __all__ = ["RULE", "assert_blind_decorator", "find_blind_decorator"]
 
@@ -38,33 +41,39 @@ def _name_of(node: ast.AST) -> str:
     return str(getattr(node, "attr", None) or getattr(node, "id", ""))
 
 
-def _wraps_target(function: ast.AST) -> str:
+def _wraps_target(function: ast.AST, aliases: ImportAliases) -> str:
     """``f`` for a function decorated with ``wraps(f)``, "" otherwise."""
     for decorator in getattr(function, "decorator_list", []):
-        if isinstance(decorator, ast.Call) and _name_of(decorator.func) == "wraps" and decorator.args and isinstance(decorator.args[0], ast.Name):
-            return decorator.args[0].id
+        if not isinstance(decorator, ast.Call):
+            continue
+        if _name_of(decorator.func) != "wraps" and aliases.qualified_name(decorator.func) != "functools.wraps":
+            continue
+        wrapped = [*decorator.args[:1], *(keyword.value for keyword in decorator.keywords if keyword.arg == "wrapped")]
+        if wrapped and isinstance(wrapped[0], ast.Name):
+            return wrapped[0].id
     return ""
 
 
 def _asks_the_kind(outer: ast.AST) -> bool:
-    return any(isinstance(node, ast.Call) and any(word in _name_of(node.func).lower() for word in _KIND_WORDS) for node in ast.walk(outer))
+    return any(isinstance(node, ast.Call) and any(word in _name_of(node.func).lower() for word in _KIND_WORDS) for node in walk(outer))
 
 
-def _decorator_problems(outer: ast.AST) -> list[tuple[int, str]]:
+def _decorator_problems(outer: ast.AST, aliases: ImportAliases) -> list[tuple[int, str]]:
     """``(line, what)`` for one public module-level function and the wrappers it defines."""
-    wrappers = [(node, _wraps_target(node)) for node in ast.walk(outer) if node is not outer and isinstance(node, _FUNCTIONS) and _wraps_target(node)]
+    inner = [node for node in walk(outer) if node is not outer and isinstance(node, _FUNCTIONS)]
+    wrappers = [(node, target) for node in inner for target in [_wraps_target(node, aliases)] if target]
     if not wrappers:
         return []
     targets = {target for _wrapper, target in wrappers}
     out = [
         (node.lineno, f"{node.value.id}.__name__ of the decorated callable: a partial has none, use getattr with a fallback")
-        for node in ast.walk(outer)
+        for node in walk(outer)
         if isinstance(node, ast.Attribute) and node.attr == "__name__" and isinstance(node.value, ast.Name) and node.value.id in targets
     ]
     if _asks_the_kind(outer):
         return out
     for wrapper, target in wrappers:
-        calls = any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == target for node in ast.walk(wrapper))
+        calls = any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == target for node in walk(wrapper))
         if isinstance(wrapper, ast.FunctionDef) and calls:
             out.append(
                 (
@@ -80,14 +89,16 @@ def _marked(line: str) -> bool:
     return at >= 0 and bool(line[at + len(SUPPRESSION) :].strip())
 
 
-def _findings_in(tree: ast.Module, rel: str, source: str) -> list[Finding]:
+def _findings_in(parsed: ParsedFile) -> list[Finding]:
     """The findings in one parsed file."""
+    tree, rel, source = parsed.tree, parsed.rel, parsed.source
     lines = source.split("\n")
+    aliases = ImportAliases.from_tree(tree)
     return [
         Finding(rel, line, RULE, message)
         for outer in tree.body
         if isinstance(outer, _FUNCTIONS) and not outer.name.startswith("_") and not _marked(lines[outer.lineno - 1])
-        for line, message in _decorator_problems(outer)
+        for line, message in _decorator_problems(outer, aliases)
     ]
 
 
@@ -103,12 +114,7 @@ def find_blind_decorator(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that
     cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return findings_over(root, _findings_in, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
 
 
 def assert_blind_decorator(

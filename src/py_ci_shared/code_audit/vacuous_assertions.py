@@ -4,7 +4,7 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-from ._base import walk_tree, Finding, is_test_file, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse
+from ._base import walk_tree, Finding, is_test_file, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_tautological_is_not_none_only_tests", "scan_vacuous_assertions"]
 
@@ -84,7 +84,7 @@ def _weak_tail(node: ast.BoolOp) -> bool:
             continue
         subject = ast.dump(operand.left)
         others = node.values[:index] + node.values[index + 1 :]
-        if all(any(isinstance(sub, ast.expr) and ast.dump(sub) == subject for sub in ast.walk(other)) for other in others):
+        if all(any(isinstance(sub, ast.expr) and ast.dump(sub) == subject for sub in walk_nodes(other)) for other in others):
             return True
     return False
 

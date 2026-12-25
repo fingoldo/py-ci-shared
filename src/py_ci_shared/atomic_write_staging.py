@@ -29,6 +29,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Optional, Union
 
+from ._core.node_index import walk
 from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ParsedFile, ScanResult, child_nodes, scan_python
 from ._core.node_index import walk as _fast_walk
 from ._core.markers import has_marker, own_lines
@@ -198,7 +199,7 @@ def _origin(expr: ast.expr, assigned: dict[str, ast.expr]) -> tuple[set[str], st
     while todo:
         current = todo.pop()
         texts.append(unparse_stable(current))
-        for node in ast.walk(current):
+        for node in walk(current):
             if isinstance(node, ast.Name) and node.id not in names:
                 names.add(node.id)
                 if node.id in assigned:
@@ -211,7 +212,7 @@ def _scratch_names(nodes: list[ast.AST]) -> set[str]:
     out: set[str] = set()
     for node in nodes:
         if isinstance(node, ast.Assign) and _SCRATCH.search(unparse_stable(node.value)):
-            out.update(n.id for t in node.targets for n in ast.walk(t) if isinstance(n, ast.Name))
+            out.update(n.id for t in node.targets for n in walk(t) if isinstance(n, ast.Name))
         elif isinstance(node, (ast.With, ast.AsyncWith)):
             out.update(i.optional_vars.id for i in node.items if isinstance(i.optional_vars, ast.Name) and _SCRATCH.search(unparse_stable(i.context_expr)))
     return out

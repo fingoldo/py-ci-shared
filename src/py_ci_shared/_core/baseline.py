@@ -30,6 +30,7 @@ metadata keys, which are ignored.
 """
 
 from __future__ import annotations
+from .env_values import env_flag
 from .outcome import entries_word
 
 import json
@@ -308,7 +309,7 @@ class Baseline:
     def refresh_text(self) -> str:
         """The refresh command to print: under ``py-ci-shared`` a pytest-flag command is replaced by ``py-ci-shared refresh <gate>`` (49-F4)."""
         pytest_form = self.refresh_command.startswith(("pytest ", "PY_CI_SHARED_REFRESH=", "set PY_CI_SHARED_REFRESH="))
-        if os.environ.get(CLI_ENV_VAR) == "1" and self.gate and pytest_form:
+        if env_flag(CLI_ENV_VAR) and self.gate and pytest_form:
             return f"`py-ci-shared refresh {self.gate}` (or PY_CI_SHARED_REFRESH={self.gate})"
         return self.refresh_command
 

@@ -11,7 +11,7 @@ from .._core.aliases import ImportAliases
 from .._core.node_index import nodes_of
 from .._core.shared_helpers import final_name
 from .._core.unparse import unparse_stable
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_tree, is_line_exempt
+from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_tree, is_line_exempt, child_nodes
 
 __all__ = ["scan_unread_declared_fields"]
 
@@ -24,11 +24,8 @@ __all__ = ["scan_unread_declared_fields"]
 # format string). A comment or a docstring reads nothing. Writes such as ``obj.name = v`` also count, so a field that is only
 # ever assigned is a false negative, never a false positive.
 #
-# A dataclass that is read generically (``asdict``, ``astuple``, ``fields``, ``__dict__``) has every field read through that path. That is judged per
-# class: the class body itself, or a function that names the class and reads generically. One such call elsewhere in the tree says nothing about it.
-
-_GENERIC_READ_RE = re.compile(r"\b(?:asdict|astuple|fields)\s*\(|__dict__")
-_OWN_READ_RE = re.compile(r"\b(?:asdict|astuple|fields)\s*\(\s*(?:self|cls|type\(self\))\b|\bself\.__dict__\b(?!\[|\.(?:get|setdefault|pop)\()")
+# A dataclass that is read generically (``asdict``, ``astuple``, ``fields``, ``vars``, ``__dict__``) has every field read through that path. When the code
+# says whose object is read (``self``, an annotated argument, a construction) only that class is exempt; otherwise any class may be it and nothing is flagged.
 
 _GENERIC_READERS = frozenset({"asdict", "astuple", "fields", "vars"})
 _ATTR_RE = re.compile(r"\.([A-Za-z_][A-Za-z0-9_]*)\b")
@@ -54,28 +51,81 @@ def _declared_fields(cls: ast.ClassDef) -> list[tuple[str, ast.AnnAssign]]:
     return fields
 
 
-def _generically_read(trees: "list[ast.Module]") -> set[str]:
-    """Classes read in bulk: one whose body reads generically, or one that a function reading generically takes as an argument or builds."""
+def _is_generic_call(call: ast.Call, aliases: ImportAliases) -> bool:
+    """Whether the call reads all the fields of an object at once. A method of the same name (``schema.fields()``) is another function."""
+    module, _, name = (aliases.qualified_name(call.func) or "").rpartition(".")
+    return name in _GENERIC_READERS and (isinstance(call.func, ast.Name) or module == "dataclasses")
+
+
+def _keyed_own_dicts(tree: ast.Module) -> set[int]:
+    """``self.__dict__`` nodes that are read by one key (``[...]``, ``.get``): that is no read of every field."""
+    keyed: set[int] = set()
+    for node in walk_tree(tree):
+        if isinstance(node, ast.Subscript):
+            keyed.add(id(node.value))
+        elif isinstance(node, ast.Attribute) and node.attr in ("get", "setdefault", "pop"):
+            keyed.add(id(node.value))
+    return keyed
+
+
+def _subject_classes(subject: ast.expr, annotated: dict[str, set[str]], owner: str | None) -> set[str] | None:
+    """The classes whose object *subject* is, or None when the code does not say."""
+    if isinstance(subject, ast.Name):
+        if subject.id in ("self", "cls") and owner:
+            return {owner}
+        return annotated.get(subject.id)
+    if isinstance(subject, ast.Call) and isinstance(subject.func, ast.Name):
+        if subject.func.id == "type" and owner:
+            return {owner}
+        if subject.func.id[:1].isupper():
+            return {subject.func.id}
+    return None
+
+
+def _annotated_inside(node: ast.AST, outer: dict[str, set[str]]) -> dict[str, set[str]]:
+    """The names with a known class inside *node*: those of *outer*, updated by the arguments of a function."""
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return outer
+    arguments = node.args
+    annotated = dict(outer)
+    for argument in [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs]:
+        if argument.annotation is None:
+            annotated.pop(argument.arg, None)
+        else:
+            annotated[argument.arg] = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", unparse_stable(argument.annotation)))
+    return annotated
+
+
+def _bulk_subject(node: ast.AST, aliases: ImportAliases, keyed: set[int]) -> ast.expr | None:
+    """The object that *node* reads all the fields of, or None when *node* is no such read."""
+    if isinstance(node, ast.Call):
+        if not _is_generic_call(node, aliases) or not (node.args or node.keywords):
+            return None
+        return node.args[0] if node.args else node.keywords[0].value
+    if isinstance(node, ast.Attribute) and node.attr == "__dict__":
+        own = isinstance(node.value, ast.Name) and node.value.id == "self"
+        return None if own and id(node) in keyed else node.value
+    return None
+
+
+def _generically_read(tree: ast.Module, aliases: ImportAliases) -> tuple[bool, set[str]]:
+    """``(anything, classes)``: the classes this file reads in bulk, and whether it reads in bulk an object whose class it does not say."""
     named: set[str] = set()
-    for tree in trees:
-        for node in walk_tree(tree):
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                continue
-            text = unparse_stable(node)
-            if isinstance(node, ast.ClassDef):
-                if _OWN_READ_RE.search(text):
-                    named.add(node.name)
-            elif _GENERIC_READ_RE.search(text):
-                arguments = node.args
-                for argument in [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs]:
-                    if argument.annotation is not None:
-                        named.update(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", unparse_stable(argument.annotation)))
-                named.update(
-                    call.func.id if isinstance(call.func, ast.Name) else call.func.attr
-                    for call in ast.walk(node)
-                    if isinstance(call, ast.Call) and isinstance(call.func, (ast.Name, ast.Attribute))
-                )
-    return named
+    anything = False
+    keyed = _keyed_own_dicts(tree)
+    pending: list[tuple[ast.AST, dict[str, set[str]], str | None]] = [(tree, {}, None)]
+    while pending:
+        node, annotated, owner = pending.pop()
+        if isinstance(node, ast.ClassDef):
+            owner = node.name
+        annotated = _annotated_inside(node, annotated)
+        subject = _bulk_subject(node, aliases, keyed)
+        if subject is not None:
+            classes = _subject_classes(subject, annotated, owner)
+            anything = anything or classes is None
+            named.update(classes or ())
+        pending.extend((child, annotated, owner) for child in child_nodes(node))
+    return anything, named
 
 
 def _result_types(trees: "list[ast.Module]") -> set[str]:
@@ -123,8 +173,8 @@ def scan_unread_declared_fields(
 ) -> list[Finding]:
     """Find public dataclass fields whose name is never read as ``.<name>`` anywhere in the scanned tree.
 
-    A class read through a generic path (``asdict`` / ``astuple`` / ``fields`` / ``__dict__`` in its body, or in a function
-    that names it) is not reported, and neither is a result type: one that the tree builds and no function takes as an argument. Suppress one field with ``# audit-exempt: unread_declared_field -- <reason of 20+ chars>``.
+    A class read through a generic path (``asdict`` / ``astuple`` / ``fields`` / ``vars`` / ``__dict__``) is not reported, nothing is when
+    the code does not say which class is read that way, and neither is a result type: one that the tree builds and no function takes as an argument. Suppress one field with ``# audit-exempt: unread_declared_field -- <reason of 20+ chars>``.
     Severity P2: the declared knob silently does nothing, which is a documentation-versus-behaviour gap, not a crash.
     """
     findings: list[Finding] = []
@@ -138,7 +188,12 @@ def scan_unread_declared_fields(
         parsed.append((py, tree, ImportAliases.from_tree(tree)))
         read |= _names_read(tree)
     trees = [tree for _py, tree, _aliases in parsed]
-    in_bulk = _generically_read(trees) | _result_types(trees)
+    in_bulk = _result_types(trees)
+    for _py, tree, aliases in parsed:
+        anything, classes = _generically_read(tree, aliases)
+        if anything:
+            return findings
+        in_bulk |= classes
 
     for py, tree, aliases in parsed:
         src_lines = _read_src_lines(py)

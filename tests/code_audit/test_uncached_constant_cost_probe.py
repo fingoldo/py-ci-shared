@@ -170,8 +170,3 @@ def test_flags_cpu_probe(tmp_path: Path) -> None:
     findings = _scan(tmp_path, "hw.py", "import cpuinfo\n\n\ndef cpu():\n    return cpuinfo.get_cpu_info()\n")
     assert len(findings) == 1
     assert "cpuinfo.get_cpu_info" in findings[0].detail
-
-
-def test_a_reasoned_marker_exempts_the_line(tmp_path: Path) -> None:
-    source = "import os\n\n\ndef prepare():\n    os.makedirs('x', exist_ok=True)  # audit-exempt: uncached_constant_cost_probe -- the folder can be removed between calls\n"
-    assert _scan(tmp_path, "paths.py", source) == []

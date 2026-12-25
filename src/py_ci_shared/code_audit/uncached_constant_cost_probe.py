@@ -6,7 +6,7 @@ import ast
 from pathlib import Path
 
 from .._core import ImportAliases
-from ._base import walk_tree, Finding, is_cached, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _own_nodes, _line_text, _read_src_lines, _safe_parse, walk_nodes, is_line_exempt
+from ._base import walk_tree, Finding, is_cached, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _own_nodes, _line_text, _read_src_lines, _safe_parse, walk_nodes
 from ._base import is_test_file
 
 __all__ = ["scan_uncached_constant_cost_probe"]
@@ -181,7 +181,7 @@ def scan_uncached_constant_cost_probe(
                 if not isinstance(node, ast.Call):
                     continue
                 hit = _probe_call(node, aliases)
-                if hit is None or is_line_exempt(src_lines, node.lineno, "uncached_constant_cost_probe"):
+                if hit is None:
                     continue
                 dotted, cost = hit
                 findings.append(
