@@ -2,7 +2,7 @@
 
 Milestones only; the commit log has the detail. Versions are the release tags (`vX.Y.Z`).
 
-## 1.23.30
+## 1.23.31
 
 - New gate `sensitive_reexports`: flags a relative import of a name that the target module got by importing a sensitive library, which other gates cannot resolve.
 
@@ -76,9 +76,13 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 - New gate `blind_decorator` (additive): a public decorator whose wrapper treats coroutine and generator functions like plain ones, or reads `f.__name__`. Marker `# sync-only: <reason>`. Nothing to do for existing consumers.
 
+## 1.23.30
+
+- Tag only: its release run failed because v1.23.29 was not listed as a dead tag. Everything meant for it ships in 1.23.31.
+
 ## 1.23.29
 
-- Tag only: its release run failed because the changelog heading was not renamed. Everything meant for it ships in 1.23.30.
+- Tag only: its release run failed because the changelog heading was not renamed. Everything meant for it ships in 1.23.31.
 
 ## 1.23.28
 

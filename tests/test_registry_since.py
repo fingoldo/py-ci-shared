@@ -1,7 +1,7 @@
 """``since`` in registry.toml is the first LIVE release that contains the module (the README catalogue renders it).
 
-v1.22.0, v1.22.2, v1.23.12 to v1.23.16 and v1.23.27 are dead tags (the first four of the 1.23 series were tagged on commits that ``release_guard prepare``
-had not prepared, v1.23.16 failed this test over them, v1.23.27 failed on lint; none was published), so a module they carried says the next live release.
+v1.22.0, v1.22.2, v1.23.12 to v1.23.16, v1.23.27, v1.23.29 and v1.23.30 are dead tags (the first four of the 1.23 series were tagged on commits that ``release_guard prepare``
+had not prepared, v1.23.16 failed this test over them, v1.23.27 failed on lint, v1.23.29 on its changelog heading, v1.23.30 on this list; none was published), so a module they carried says the next live release.
 Read from the tags themselves, so it needs a checkout with tag history and skips without one."""
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from py_ci_shared.registry import load_gates
 from py_ci_shared.version_tag_currency import semver_tags
 
 REPO = Path(__file__).resolve().parents[1]
-DEAD_TAGS = frozenset({"v1.22.0", "v1.22.2", "v1.23.12", "v1.23.13", "v1.23.14", "v1.23.15", "v1.23.16", "v1.23.27"})
+DEAD_TAGS = frozenset({"v1.22.0", "v1.22.2", "v1.23.12", "v1.23.13", "v1.23.14", "v1.23.15", "v1.23.16", "v1.23.27", "v1.23.29", "v1.23.30"})
 FIRST_CHECKED = (1, 22, 3)  # older releases predate the layout this reads
 
 
