@@ -32,7 +32,9 @@ from typing import Any, Optional, Union
 from ._core import EmptyScanError, Finding, read_source
 from ._core.corpus import git_listing
 from ._ci_install_parts import Repo, norm
-from .ci_install_covers_conftest import BUILTIN_ALIASES, _declared, is_stdlib
+from ._ci_markers import is_stdlib
+from ._import_names import BUILTIN_ALIASES
+from .ci_install_covers_conftest import _declared
 
 __all__ = ["assert_hook_setup_consistency", "find_hook_setup_consistency"]
 

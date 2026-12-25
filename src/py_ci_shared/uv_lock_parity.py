@@ -181,8 +181,13 @@ def _findings_for(rel: str, pyproject: "dict[str, Any]", lock: "dict[str, Any]")
     return out
 
 
-def _load(path: Path) -> "dict[str, Any]":
-    data: "dict[str, Any]" = tomllib.loads(read_source(path))
+def _load(path: Path, base: Path, unparsed: "list[str]") -> "Optional[dict[str, Any]]":
+    """The data of a TOML file; ``None`` for one that cannot be read or parsed, which is then named in *unparsed*."""
+    try:
+        data: "dict[str, Any]" = tomllib.loads(read_source(path))
+    except (SourceError, ValueError) as exc:  # best-effort: the caller raises for every file named here
+        unparsed.append(f"{relative_posix(path, base)}: {exc}")
+        return None
     return data
 
 
@@ -206,13 +211,11 @@ def find_uv_lock_parity(
     unparsed: "list[str]" = []
     for lock_path in locks:
         pyproject_path = lock_path.with_name("pyproject.toml")
-        rel = relative_posix(lock_path, base)
         if not pyproject_path.is_file():
             continue
-        try:
-            out.extend(_findings_for(rel, _load(pyproject_path), _load(lock_path)))
-        except (SourceError, ValueError) as exc:
-            unparsed.append(f"{rel}: {exc}")
+        pyproject, lock = _load(pyproject_path, base, unparsed), _load(lock_path, base, unparsed)
+        if pyproject is not None and lock is not None:
+            out.extend(_findings_for(relative_posix(lock_path, base), pyproject, lock))
     if unparsed and not allow_unparsed:
         raise UnparsedFilesError(f"{len(unparsed)} file(s) could not be read or parsed:\n  " + "\n  ".join(unparsed))
     return sorted(out, key=lambda f: (f.path, f.rule, f.message))

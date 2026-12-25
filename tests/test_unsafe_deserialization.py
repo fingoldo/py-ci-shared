@@ -237,3 +237,15 @@ def test_a_verify_or_produce_call_on_the_loaded_value_still_exempts_it(tmp_path)
     assert _found(tmp_path / "b", via_name) == []
     produced = "import pickle\n\n\ndef f(req):\n    blob = pickle.dumps(req)\n    return pickle.loads(blob)\n"
     assert _found(tmp_path / "c", produced) == []
+
+
+def test_a_flag_named_once_in_the_file_is_the_literal(tmp_path):
+    torch = "import torch\n\nSAFE = {value}\n\n\ndef load(path):\n    return torch.load(path, weights_only=SAFE)\n"
+    assert _found(tmp_path, torch.format(value=True)) == []
+    assert len(_found(tmp_path, torch.format(value=False))) == 1
+    assert len(_found(tmp_path, torch.format(value="read_setting()"))) == 1
+    assert len(_found(tmp_path, torch.format(value=True) + "\n\nSAFE = False\n")) == 1
+    numpy = "import numpy as np\n\nPICKLED = {value}\n\n\ndef load(path):\n    return np.load(path, allow_pickle=PICKLED)\n"
+    assert _found(tmp_path, numpy.format(value=False)) == []
+    assert _found(tmp_path, numpy.format(value=True)) == ["np.load(allow_pickle=True) unpickles object arrays, which executes code"]
+    assert ["<variable>" in message for message in _found(tmp_path, numpy.format(value="read_setting()"))] == [True]

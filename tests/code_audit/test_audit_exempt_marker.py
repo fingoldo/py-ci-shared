@@ -46,7 +46,7 @@ def test_helper_marker_without_reason_is_not_an_exemption(marker: str):
     assert is_line_exempt(_lines(marker), 5, _CHECK) is False
 
 
-@pytest.mark.parametrize("reason", ["x", "ok", "fix me", "temporary"])
+@pytest.mark.parametrize("reason", ["x", "ok", "fix me", "temporary", "a" * 19, "a" * 19 + "   "])
 def test_helper_marker_with_a_reason_under_twenty_characters_is_not_an_exemption(reason: str):
     assert is_line_exempt(_lines(f"# audit-exempt: {_CHECK} -- {reason}"), 5, _CHECK) is False
 
@@ -64,6 +64,26 @@ def test_helper_marker_for_a_different_check_does_not_suppress():
 def test_helper_marker_on_another_line_does_not_suppress():
     lines = [*_lines(""), f"# audit-exempt: {_CHECK} -- reason on a different line"]
     assert is_line_exempt(lines, 5, _CHECK) is False
+
+
+def test_helper_reads_every_marker_of_a_line():
+    """Two checks can report one line. Only the first marker counted, so the line stayed red whatever was written on it."""
+    other = "getattr_unknown_attribute"
+    first, second = f"# audit-exempt: {_CHECK} -- optional guard, reviewed", f"# audit-exempt: {other} -- the name is set by the caller"
+    for marker in (f"{first}  {second}", f"{second}  {first}", f"# noqa: E501  {first}  {second}  # nosec"):
+        assert is_line_exempt(_lines(marker), 5, _CHECK) is True and is_line_exempt(_lines(marker), 5, other) is True, marker
+    assert is_line_exempt(_lines(f"{first}  # audit-exempt: {other} -- short"), 5, other) is False, "each marker needs a reason of its own"
+
+
+def test_helper_reads_a_comment_not_the_text_of_a_string():
+    marker = f"# audit-exempt: {_CHECK} -- optional guard, reviewed"
+    assert is_line_exempt([f'SAMPLE = "x()  {marker}"'], 1, _CHECK) is False
+    assert is_line_exempt([f'SAMPLE = "x()"  {marker}'], 1, _CHECK) is True
+    assert is_line_exempt([f"    prose of a docstring, which isn't code  {marker}"], 1, _CHECK) is True
+
+
+def test_helper_reason_may_hold_an_issue_number():
+    assert is_line_exempt([f"x()  # audit-exempt: {_CHECK} -- see #12 for the whole story"], 1, _CHECK) is True
 
 
 def test_helper_out_of_range_line_is_not_exempt():

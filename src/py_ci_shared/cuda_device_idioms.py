@@ -1,15 +1,22 @@
 """Three CUDA device idioms that are each one line, each with a documented replacement, and each a regression to catch the moment it is written.
 
-* ``cuda-literal-device-id`` (hard): ``gpu_capability_summary(0)``, ``cp.cuda.Device(0)``, ``getDeviceProperties(0)``, ``setDevice(0)``, ``select_device(0)`` with an integer literal as the device.
-  The launch geometry is derived from the device the kernel runs on; a literal 0 reads another card's limits on a multi-GPU host. A name, a call (``launch_device_id()``) or
-  ``get_current_device()`` is not reported.
+* ``cuda-literal-device-id`` (hard): ``gpu_capability_summary(0)``, ``cp.cuda.Device(0)``, ``getDeviceProperties(0)``, ``setDevice(0)``, ``select_device(0)``
+with an integer literal as the device,
+  by position or as ``device=`` / ``device_id=``.
+  The launch geometry is derived from the device the kernel runs on; a literal 0 reads another card's limits on a multi-GPU host. A name that is bound once,
+  to a literal (``card = 0``),
+  is that literal; any other name, a call (``launch_device_id()``) and ``get_current_device()`` are not reported.
 
-* ``cuda-cupy-small-power`` (hard): ``cp.power(x, e)`` / ``xp.power(x, e)`` with an exponent of 2, 3, -1, -2 or -3 (literal, positional or keyword). CUDA.md 19.7: the product
-  (``x * x``) is the same value with fewer instructions and an exact rounding; ``power`` is kept for every other exponent. ``x ** 2`` on a cupy array is not statically typed and is not
-  reported.
+* ``cuda-cupy-small-power`` (hard): ``cp.power(x, e)`` / ``xp.power(x, e)`` with an exponent of 2, 3, -1, -2 or -3 (a literal such as ``2`` or ``2.0``,
+positional or keyword). CUDA.md 19.7: the
+  product (``x * x``) is the same value with fewer instructions and an exact rounding; ``power`` is kept for every other exponent and for an integer array,
+  whose dtype is not visible here: mark
+  that call ``# power-ok: integer dtype``. ``x ** 2`` on a cupy array is not statically typed and is not reported.
 
-* ``cuda-direct-device-sort`` (hard): ``cp.sort(a, axis=0)`` / ``cp.argsort(a, axis=0)`` written directly. CUDA.md 16: above roughly 80000 rows the library sort along axis 0 is
-  slower than the wrapper ``device_argsort`` / ``device_sort``. The row count is not known statically, so every explicit ``axis=0`` device sort is reported unless it is marked; the bodies of
+* ``cuda-direct-device-sort`` (hard): ``cp.sort(a, axis=0)`` / ``cp.argsort(a, 0)`` written directly. CUDA.md 16: above roughly 80000 rows the library sort
+along axis 0 is
+  slower than the wrapper ``device_argsort`` / ``device_sort``. The row count is not known statically, so every device sort whose axis is the literal 0 is
+  reported unless it is marked; the bodies of
   the wrappers themselves are exempt. A 1-D sort (no ``axis``) and ``axis=1`` (the contiguous direction) are not reported.
 
 Suppression: ``# <word>-ok: <reason>`` on the first or last line of the call, with ``device-ok`` for the device id, ``power-ok`` for the power, ``sort-ok`` for the sort. A marker with an
@@ -26,11 +33,15 @@ Usage in a consumer's meta test::
 from __future__ import annotations
 
 import ast
-import re
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Finding, nodes_of, scan_python
+from ._core import Finding, ImportAliases, nodes_of
+from ._core.markers import marker_hint, marker_reason, own_lines
+from ._core.shared_helpers import argument, constant_of
+from ._core.vocabulary import CUPY_NAMES
+from ._core.scan import by_rule, findings_under
+from ._core import ParsedFile
 
 __all__ = [
     "RULE_DEVICE_ID",
@@ -46,12 +57,12 @@ RULE_DIRECT_SORT = "cuda-direct-device-sort"
 
 _DEVICE_CALLS = frozenset({"gpu_capability_summary", "Device", "getDeviceProperties", "setDevice", "set_device", "select_device"})
 _SMALL_POWERS = frozenset({2, 3, -1, -2, -3})
-_ARRAY_MODULES = frozenset({"cp", "cupy", "xp"})
+_ARRAY_MODULES = CUPY_NAMES | {"xp"}
 _WRAPPERS = frozenset({"device_argsort", "device_sort"})
-_MARKERS = {RULE_DEVICE_ID: "device-ok:", RULE_SMALL_POWER: "power-ok:", RULE_DIRECT_SORT: "sort-ok:"}
+_MARKERS = {RULE_DEVICE_ID: "device-ok", RULE_SMALL_POWER: "power-ok", RULE_DIRECT_SORT: "sort-ok"}
 _GUIDANCE = {
     RULE_DEVICE_ID: "take the device from the launch (launch_device_id()) rather than a literal, or mark `# device-ok: <reason>`",
-    RULE_SMALL_POWER: "write the product (x * x, x * x * x, 1.0 / x) as CUDA.md 19.7 says, or mark `# power-ok: <reason>`",
+    RULE_SMALL_POWER: "write the product (x * x, x * x * x, 1.0 / x) as CUDA.md 19.7 says, or mark `# power-ok: <reason>` (an integer array keeps power)",
     RULE_DIRECT_SORT: "use device_argsort / device_sort (CUDA.md 16), or mark `# sort-ok: <reason>` with the row count it is bounded by",
 }
 
@@ -65,39 +76,36 @@ def _int(node: ast.AST) -> Optional[int]:
     return None
 
 
-def _called(call: ast.Call) -> Optional[str]:
-    """The last name of the callee (``cp.cuda.Device`` -> ``Device``), or ``None`` for a call through a subscript or a call result."""
-    func = call.func
-    if isinstance(func, ast.Name):
-        return func.id
-    if isinstance(func, ast.Attribute):
-        return func.attr
-    return None
+def _is_array_function(call: ast.Call, functions: "frozenset[str]", aliases: ImportAliases) -> bool:
+    """*call* calls one of *functions* of cupy, however it was imported (``cp.sort``, ``from cupy import sort``, ``from ._gpu import cp``), or of an ``xp``
+    handed in."""
+    parts = [name.rpartition(".") for name in aliases.qualified_names(call.func)]
+    return any(module.rpartition(".")[2] in _ARRAY_MODULES and name in functions for module, _, name in parts)
 
 
-def _module_of(call: ast.Call) -> Optional[str]:
-    """The name at the head of an attribute call (``cp`` for ``cp.sort``), or ``None``."""
-    func = call.func
-    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
-        return func.value.id
-    return None
+def _value_of(expr: Optional[ast.expr], tree: ast.AST) -> Optional[ast.AST]:
+    """*expr*, or the constant it names (``axis = 0`` above ``cp.sort(x, axis=axis)``)."""
+    return constant_of(expr, tree) or expr
 
 
-def _device_id_hit(call: ast.Call) -> bool:
-    return _called(call) in _DEVICE_CALLS and bool(call.args) and _int(call.args[0]) is not None
+def _device_id_hit(call: ast.Call, aliases: ImportAliases, tree: ast.AST) -> bool:
+    device = _value_of(argument(call, 0, "device", "device_id"), tree) if aliases.is_called(call, _DEVICE_CALLS) else None
+    return device is not None and _int(device) is not None
 
 
-def _power_hit(call: ast.Call) -> bool:
-    if _called(call) != "power" or _module_of(call) not in _ARRAY_MODULES:
-        return False
-    exponent = call.args[1] if len(call.args) >= 2 else next((k.value for k in call.keywords if k.arg == "exponent"), None)
-    return exponent is not None and _int(exponent) in _SMALL_POWERS
+def _power_hit(call: ast.Call, aliases: ImportAliases, tree: ast.AST) -> bool:
+    exponent = _value_of(argument(call, 1, "exponent"), tree) if _is_array_function(call, frozenset({"power"}), aliases) else None
+    if isinstance(exponent, ast.UnaryOp) and isinstance(exponent.op, ast.USub):
+        sign, exponent = -1, exponent.operand
+    else:
+        sign = 1
+    value = exponent.value if isinstance(exponent, ast.Constant) else None
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and sign * value in _SMALL_POWERS
 
 
-def _sort_hit(call: ast.Call) -> bool:
-    if _called(call) not in {"sort", "argsort"} or _module_of(call) not in _ARRAY_MODULES:
-        return False
-    return any(k.arg == "axis" and _int(k.value) == 0 for k in call.keywords)
+def _sort_hit(call: ast.Call, aliases: ImportAliases, tree: ast.AST) -> bool:
+    axis = _value_of(argument(call, 1, "axis"), tree) if _is_array_function(call, frozenset({"sort", "argsort"}), aliases) else None
+    return axis is not None and _int(axis) == 0
 
 
 _RULES = (
@@ -107,34 +115,27 @@ _RULES = (
 )
 
 
-def _marked(rule: str, call: ast.Call, lines: "list[str]") -> bool:
-    """A ``# <word>-ok: <reason>`` marker with a non-empty reason on the first or last line of the call."""
-    marker = re.compile(re.escape(_MARKERS[rule]) + r"\s*[^\s#]")
-    for number in {call.lineno, getattr(call, "end_lineno", None) or call.lineno}:
-        if 0 < number <= len(lines):
-            line = lines[number - 1]
-            if "#" in line and marker.search(line[line.index("#") :]):
-                return True
-    return False
-
-
-def _findings_in(tree: ast.Module, rel: str, lines: "list[str]") -> "list[Finding]":
+def _findings_in(parsed: ParsedFile) -> "list[Finding]":
+    tree, rel, lines = parsed.tree, parsed.rel, parsed.lines
     wrapper_calls: "set[int]" = set()
     for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
         if fn.name in _WRAPPERS:
             wrapper_calls.update(id(c) for c in nodes_of(fn, ast.Call))
     out: "list[Finding]" = []
+    aliases = ImportAliases.from_tree(tree)
     for call in nodes_of(tree, ast.Call):
         for rule, hit in _RULES:
-            if rule == RULE_DIRECT_SORT and id(call) in wrapper_calls:
+            if not hit(call, aliases, tree) or (rule == RULE_DIRECT_SORT and id(call) in wrapper_calls):
                 continue
-            if hit(call) and not _marked(rule, call, lines):
-                out.append(Finding(rel, call.lineno, rule, f"{_describe(call, rule)}: {_GUIDANCE[rule]}"))
+            reason = marker_reason(lines, _MARKERS[rule], *own_lines(call))
+            if reason:
+                continue
+            lacking = marker_hint(_MARKERS[rule], reason) if reason == "" else ""
+            out.append(Finding(rel, call.lineno, rule, f"{_describe(aliases.called(call) or 'call', rule)}: {_GUIDANCE[rule]}{lacking}"))
     return out
 
 
-def _describe(call: ast.Call, rule: str) -> str:
-    name = _called(call) or "call"
+def _describe(name: str, rule: str) -> str:
     return {
         RULE_DEVICE_ID: f"{name}(<literal device>)",
         RULE_SMALL_POWER: f"power with a small integer exponent ({name})",
@@ -153,12 +154,7 @@ def find_cuda_device_idioms(
 
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that cannot be read or parsed (unless *allow_unparsed*).
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: "list[Finding]" = []
-    for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source.splitlines()))
-    return sorted(out, key=lambda f: (f.path, f.line, f.rule))
+    return findings_under(root, _findings_in, order=by_rule, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
 
 
 def assert_cuda_device_idioms(

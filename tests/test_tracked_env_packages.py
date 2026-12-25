@@ -7,7 +7,10 @@ from pathlib import Path
 import pytest
 
 from py_ci_shared._core import EmptyScanError, UnparsedFilesError
-from py_ci_shared.tracked_env_packages import RULE, assert_tracked_env_packages, find_tracked_env_packages
+from py_ci_shared.code_audit import DEFAULT_EXCLUDE_DIRS
+from py_ci_shared.tracked_env_packages import RULE, assert_tracked_env_packages, find_tracked_env_packages, pruned_dir_names
+
+from _git_repo_helper import make_repo
 
 BOM = b"\xef\xbb\xbf"
 
@@ -24,6 +27,27 @@ def test_reports_a_tracked_file_under_env(tmp_path):
     found = find_tracked_env_packages(root, use_git=False)
     assert [(f.path, f.line, f.rule) for f in found] == [("src/app/env/seed.py", 1, RULE)]
     assert "'env/'" in found[0].message
+
+
+def test_in_a_repository_only_tracked_files_are_reported(tmp_path):
+    """A virtual environment in ``env/`` was called tracked, and the reader was told to rename the package."""
+    skipped = ["src/env/a.py", "src/build/b.py", "dist/c.py", "venv/d.py", "node_modules/e.py", ".idea/f.py", ".vscode/g.py", "htmlcov/h.py"]
+    root = make_repo(tmp_path, {**dict.fromkeys(skipped, "x = 1\n"), "src/ok.py": "x = 1\n"})
+    _corpus(root, {"env/Scripts/activate_this.py": b"x = 1\n", "src/new.py": b"x = 1\n"})
+    found = find_tracked_env_packages(root)
+    assert [f.path for f in found] == sorted(skipped)
+    assert all(f.message.startswith("tracked Python under ") for f in found)
+
+
+def test_without_git_nothing_is_called_tracked(tmp_path):
+    root = _corpus(tmp_path, {"src/app/env/seed.py": b"def seed(): return 1\n"})
+    assert find_tracked_env_packages(root, use_git=False)[0].message.startswith("Python under 'env/'")
+
+
+def test_the_names_are_those_that_only_the_code_audit_skips():
+    names = pruned_dir_names()
+    assert {"env", ".env", "venv", "build", "dist", "node_modules", "htmlcov", ".idea"} <= names
+    assert names <= DEFAULT_EXCLUDE_DIRS and not names & {".git", "__pycache__", ".claude", ".venv"}
 
 
 def test_negative_control_names_that_are_not_pruned_directories_are_not_reported(tmp_path):

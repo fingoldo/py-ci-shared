@@ -22,6 +22,12 @@ def test_a_short_list_is_one_chunk_and_an_oversized_name_goes_alone():
     assert format_warn._chunks(["a.py", long_name, "b.py"], limit=100) == [["a.py"], [long_name], ["b.py"]]
 
 
+def test_an_option_is_refused_and_a_file_that_is_no_python_file_is_not(capsys):
+    assert format_warn.main(["--check", "README.md"]) == 2
+    assert "unknown option --check" in capsys.readouterr().err
+    assert format_warn.main(["README.md"]) == 0
+
+
 def test_main_runs_every_tool_on_every_chunk_within_the_command_limit(monkeypatch):
     files = [f"pkg/module_{i:04d}.py" for i in range(2000)]
     calls: list[list[str]] = []

@@ -1,12 +1,20 @@
-"""(internal) part of pyutilz.dev.code_audit; see package __init__ for docs."""
+"""(internal) part of py_ci_shared.code_audit; see package __init__ for docs."""
 
 from __future__ import annotations
 
 import ast
 import difflib
+import re
+from collections.abc import Iterator
 from pathlib import Path
 
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, _subscript_index
+from .._core.aliases import ImportAliases
+from .._core.assignments import ASSIGNMENTS, assigned
+from .._core.node_index import docstring_ids, nodes_of
+from .._core.shared_helpers import argument, constant_of, final_name, value_behind
+from ._class_bases import modules_of
+from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, _subscript_index, module_level_names
+from .getattr_unknown_attribute import _class_attribute_names, _own_classes, _receivers_defined_in_tree
 
 __all__ = ["scan_record_field_flow"]
 
@@ -30,7 +38,27 @@ __all__ = ["scan_record_field_flow"]
 # The default-bearing read is what makes the first direction dangerous, so a `.get(k)` or
 # `getattr(o, k)` WITHOUT a default is not reported: it raises, which is a loud failure, not a silent one.
 
+#
+# "Nothing writes it" is a claim about the whole tree, so every way to give a field counts, not only a dict: an attribute
+# (`self.k = v`), a field or a method of a class, a keyword argument (`Record(k=v)`), the name as a value (a column in a list, an
+# option, a word that a Counter counts), and a query or a sample of JSON that names it (`SELECT a AS k`, `{ k other }`, `"k": 1`).
+# So does a read without a default elsewhere, `row["k"]` or `o.k`: it would raise. Prose does not count, and neither does an adapter
+# that hands the default on, `Record(k=raw.get("k", ""))`: the read cannot be its own proof.
+#
+# `getattr(o, "k", default)` is judged when `o` is known to be one of ours: `self`, a name annotated with a class of the tree or built from one.
+# What an object of another package has, this tree cannot tell: a provider's `model_name` is no misspelling of our `module_name`.
+
 _MIN_KEY_LEN = 3  # single letters and two-letter keys are loop variables and axis labels, not record fields
+#: Mappings that somebody else fills: the environment, and what the other side of a connection sends.
+_FILLED_OUTSIDE = frozenset({"environ", "env", "headers", "cookies"})
+
+_SELECT, _FROM = re.compile(r"\bselect\b", re.IGNORECASE), re.compile(r"\bfrom\b", re.IGNORECASE)
+#: A selection of GraphQL. ``{count}`` in a message is none.
+_SELECTION = re.compile(r"\{\s+\w|\{\w+\s+\w")
+_WORD = re.compile(r"\w+")
+_JSON_KEY = re.compile(r"""["'](\w+)["']\s*:""")
+
+_Place = tuple[str, int]  # file and line
 
 
 def _is_field_like(value: object) -> bool:
@@ -38,53 +66,146 @@ def _is_field_like(value: object) -> bool:
     return isinstance(value, str) and len(value) >= _MIN_KEY_LEN and not value.startswith("_") and value.replace("_", "").isalnum() and not value[0].isdigit()
 
 
-def _collect(tree: ast.Module) -> tuple[dict[str, int], dict[str, int], dict[str, int]]:
-    """(writes, defaulted_reads, plain_reads) as key -> first line number.
+class _Fields:
+    """The fields that one file names, a dict with the line of the first place."""
 
-    ``plain_reads`` (``d["k"]`` with no default) is deliberately kept SEPARATE: such a read raises
-    on a missing key, which is a loud failure, so it must not be reported as "read with a default".
-    It still counts as a read for the written-never-read direction.
-    """
-    writes: dict[str, int] = {}
-    reads: dict[str, int] = {}
-    plain_reads: dict[str, int] = {}
-    for node in walk_tree(tree):
-        _note_write_site(node, writes)
-        _note_read_site(node, reads, plain_reads)
-    return writes, reads, plain_reads
+    def __init__(self) -> None:
+        self.written: dict[str, int] = {}  # into a record: {"k": v}, d["k"] = v, d.setdefault("k", v)
+        self.keys: dict[str, int] = {}  # read as d.get("k", default)
+        self.attributes: dict[str, int] = {}  # read as getattr(o, "k", default)
+        self.plain: dict[str, int] = {}  # read as d["k"], which raises where the field is missing: a loud failure, not a silent one
+        self.given: set[str] = set()  # to an object: o.k = v, a field or a method in a class body
+        self.named: set[str] = set()  # k=v in a call, "k" as a value (a column, an option, a word that is counted), a word of a query
 
 
-def _note_site(store: dict[str, int], key: object, line: int) -> None:
-    """Record one field-access site, keyed so the same field is not reported twice."""
-    if _is_field_like(key) and key not in store:
-        store[str(key)] = line
+def _note(store: dict[str, int], node: "ast.expr | None", tree: ast.Module, line: int = 0) -> "ast.Constant | None":
+    """Record the field that *node* spells, keyed so the same field is not reported twice; the constant behind *node*."""
+    key = constant_of(node, tree) if node is not None else None
+    if key is not None and node is not None and _is_field_like(key.value):
+        store.setdefault(str(key.value), line or node.lineno)
+    return key
 
 
-def _note_write_site(node: ast.AST, writes: dict[str, int]) -> None:
-    """Record the field keys this node writes: dict literal keys, subscript assignments and ``setdefault``."""
-    if isinstance(node, ast.Dict):
-        for k in node.keys:
-            if isinstance(k, ast.Constant):
-                _note_site(writes, k.value, k.lineno)  # the key's own line, not the literal's opening brace
-    elif isinstance(node, ast.Assign):
-        for target in node.targets:
-            if isinstance(target, ast.Subscript) and isinstance(key := _subscript_index(target), ast.Constant):
-                _note_site(writes, key.value, node.lineno)
-    elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-        if node.func.attr == "setdefault" and node.args and isinstance(node.args[0], ast.Constant):
-            _note_site(writes, node.args[0].value, node.lineno)
+def _filled_outside(mapping: ast.expr, tree: ast.Module) -> bool:
+    """Whether somebody else gives *mapping* its keys: by its own name, by what the name stands for, or by what that copies (``dict(response.headers)``)."""
+    aliases, value = ImportAliases.from_tree(tree), value_behind(mapping, tree)
+    seen = [mapping, value]
+    if isinstance(value, ast.BoolOp):  # response.headers or {}
+        seen += value.values
+    elif isinstance(value, ast.Call) and aliases.is_called(value, {"dict", "copy"}):
+        copied = argument(value, 0) or (value.func.value if isinstance(value.func, ast.Attribute) else value)
+        seen += [copied, value_behind(copied, tree)]
+    return any(aliases.is_called(node, _FILLED_OUTSIDE) for node in seen)
 
 
-def _note_read_site(node: ast.AST, reads: dict[str, int], plain_reads: dict[str, int]) -> None:
-    """Record the field keys this node reads: ``get(k, default)``, ``getattr(o, k, default)`` and plain ``d[k]`` loads."""
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-        if node.func.attr == "get" and len(node.args) == 2 and isinstance(node.args[0], ast.Constant):
-            _note_site(reads, node.args[0].value, node.lineno)
-    elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr" and len(node.args) == 3:
-        if isinstance(node.args[1], ast.Constant):
-            _note_site(reads, node.args[1].value, node.lineno)
-    elif isinstance(node, ast.Subscript) and isinstance(key := _subscript_index(node), ast.Constant) and isinstance(node.ctx, ast.Load):
-        _note_site(plain_reads, key.value, node.lineno)
+def _asked_for(call: ast.Call, found: _Fields, tree: ast.Module, ours: set[int]) -> "ast.Constant | None":
+    """Record the field that *call* reads with a default; the name that it asks for with or without one, which is no sign that the field is there. *ours* are
+    the expressions that stand for an object of this tree."""
+    first, second = argument(call, 0), argument(call, 1)
+    if isinstance(call.func, ast.Name) and call.func.id in {"getattr", "hasattr"}:
+        judged = len(call.args) == 3 and id(first) in ours
+        return _note(found.attributes if judged else {}, second, tree, call.lineno)
+    if not isinstance(call.func, ast.Attribute) or call.func.attr not in {"get", "pop"}:
+        return None
+    judged = call.func.attr == "get" and len(call.args) == 2 and not _filled_outside(call.func.value, tree)
+    return _note(found.keys if judged else {}, first, tree, call.lineno)
+
+
+_Reads = dict[object, set[int]]  # the texts by which each field is read through get, pop or getattr
+
+
+def _hands_on(name: str, value: "ast.expr | None", reads: _Reads, tree: ast.Module) -> bool:
+    """Whether *value*, which the field *name* gets, reads that field itself: ``Record(k=raw.get("k", ""))``, also through names for parts of it."""
+    texts = reads.get(name)
+    if not texts or value is None:
+        return False
+    todo, seen = [value], {id(value)}
+    while todo:
+        for node in nodes_of(todo.pop(), ast.Constant, ast.Name):
+            if id(constant_of(node, tree)) in texts:
+                return True
+            behind = value_behind(node, tree) if isinstance(node, ast.Name) else node
+            if behind is not node and id(behind) not in seen:
+                seen.add(id(behind))
+                todo.append(behind)
+    return False
+
+
+def _stored_attributes(tree: ast.Module, reads: _Reads) -> "Iterator[str]":
+    """The attributes that the file gives to an object, without those that get what a read of the same field gave."""
+    values = {id(target): value for node in nodes_of(tree, *ASSIGNMENTS) for target, value in assigned(node)}
+    for node in nodes_of(tree, ast.Attribute):
+        if isinstance(node.ctx, ast.Store) and not _hands_on(node.attr, values.get(id(node)), reads, tree):
+            yield node.attr
+
+
+def _note_the_keys(tree: ast.Module, found: _Fields, asked: "set[int]") -> None:
+    """The keys of subscripts and of dict literals, and the strings that only ask whether a key is there."""
+    for test in nodes_of(tree, ast.Compare):
+        if isinstance(test.ops[0], (ast.In, ast.NotIn)):
+            asked.add(id(constant_of(test.left, tree)))
+    for item in nodes_of(tree, ast.Subscript):
+        asked.add(id(_note(found.plain if isinstance(item.ctx, ast.Load) else found.written, _subscript_index(item), tree, item.lineno)))
+    for record in nodes_of(tree, ast.Dict):
+        for key in record.keys:
+            _note(found.written, key, tree)  # the key's own line, not the literal's opening brace
+
+
+def _collect(tree: ast.Module, own_classes: set[str], modules: "frozenset[str]") -> _Fields:
+    """Every place of the file that gives a field, names it or asks for it."""
+    found = _Fields()
+    asked: set[int] = set()  # the strings that only ask: row.get("k"), "k" in row
+    reads: _Reads = {}
+    calls = nodes_of(tree, ast.Call)
+    ours = _receivers_defined_in_tree(tree, own_classes, modules) if any(final_name(call.func) == "getattr" for call in calls) else set()
+    for call in calls:
+        key = _asked_for(call, found, tree, ours)
+        asked.add(id(key))
+        if key is not None and final_name(call.func) != "hasattr":
+            reads.setdefault(key.value, set()).add(id(key))
+        if final_name(call.func) == "setdefault":
+            _note(found.written, argument(call, 0), tree, call.lineno)
+    _note_the_keys(tree, found, asked)
+    found.named.update(word.arg for call in calls for word in call.keywords if word.arg and not _hands_on(word.arg, word.value, reads, tree))
+    found.given.update(_stored_attributes(tree, reads))
+    found.given.update(*(module_level_names(node) for node in nodes_of(tree, ast.ClassDef)))
+    prose = docstring_ids(tree)
+    for text in nodes_of(tree, ast.Constant):
+        if isinstance(text.value, str) and id(text) not in asked and id(text) not in prose:
+            found.named.update(_names_in(text.value))
+    return found
+
+
+def _is_query(text: str) -> bool:
+    """SQL, or a selection of GraphQL: every word of it can be a field of the answer."""
+    select = _SELECT.search(text)
+    return (select is not None and _FROM.search(text, select.end()) is not None) or _SELECTION.search(text) is not None
+
+
+def _names_in(text: str) -> list[str]:
+    """The fields that a text names: the text itself when it is one word, those of a query and of a sample of JSON; none for prose."""
+    if _is_field_like(text):
+        return [text]
+    return (_WORD if _is_query(text) else _JSON_KEY).findall(text)
+
+
+class _Tree:
+    """The fields of all files: where each is written and read first, and the names that are there in any form."""
+
+    def __init__(self) -> None:
+        self.written: dict[str, _Place] = {}
+        self.keys: dict[str, _Place] = {}
+        self.attributes: dict[str, _Place] = {}
+        self.plain: dict[str, _Place] = {}
+        self.given: set[str] = set()
+        self.named: set[str] = set()
+
+    def add(self, rel: str, found: _Fields) -> None:
+        for total, names in ((self.written, found.written), (self.keys, found.keys), (self.attributes, found.attributes), (self.plain, found.plain)):
+            for name, line in names.items():
+                total.setdefault(name, (rel, line))
+        self.given |= found.given
+        self.named |= found.named
 
 
 def scan_record_field_flow(
@@ -115,55 +236,54 @@ def scan_record_field_flow(
     Severity: P1 for a defaulted read of a key nothing writes (the default wins on every run, so the
     code behind it is unreachable), P2 for a written key nothing reads.
     """
-    writes: dict[str, tuple[str, int]] = {}
-    reads: dict[str, tuple[str, int]] = {}
-    plain_reads: dict[str, tuple[str, int]] = {}
+    own_classes = _own_classes(root, exclude_dirs)
+    modules = modules_of(root, exclude_dirs)
+    fields = _Tree()
     lines_by_file: dict[str, list[str]] = {}
-
     for py in _iter_py_files(root, exclude_dirs):
         tree = _safe_parse(py)
-        if tree is None:
-            continue
-        rel = py.relative_to(root).as_posix()
-        lines_by_file[rel] = _read_src_lines(py)
-        file_writes, file_reads, file_plain_reads = _collect(tree)
-        for key, line in file_writes.items():
-            writes.setdefault(key, (rel, line))
-        for key, line in file_reads.items():
-            reads.setdefault(key, (rel, line))
-        for key, line in file_plain_reads.items():
-            plain_reads.setdefault(key, (rel, line))
+        if tree is not None:
+            rel = py.relative_to(root).as_posix()
+            lines_by_file[rel] = _read_src_lines(py)
+            fields.add(rel, _collect(tree, own_classes, modules))
 
+    there = set(fields.written) | set(fields.plain) | fields.given | fields.named | known_external_fields
     findings: list[Finding] = []
-    written_names = sorted(set(writes))
-    for key in sorted(set(reads) - set(writes) - known_external_fields):
-        near = difflib.get_close_matches(key, written_names, n=1, cutoff=0.85)
-        if near_miss_only and not near:
-            continue
-        rel, line = reads[key]
-        near_note = f" Did you mean {near[0]!r}?" if near else ""
-        findings.append(
-            Finding(
-                check="field_read_never_written",
-                severity="P1",
-                file=rel,
-                line=line,
-                snippet=_line_text(lines_by_file.get(rel, []), line),
-                detail=(f"{key!r} is read with a default but nothing in this tree writes it -- the default wins on every run, so whatever depends on it never fires.{near_note}"),
-            )
-        )
-    if not report_written_never_read:
-        return findings
-    for key in sorted(set(writes) - set(reads) - set(plain_reads) - known_external_fields):
-        rel, line = writes[key]
-        findings.append(
-            Finding(
-                check="field_written_never_read",
-                severity="P2",
-                file=rel,
-                line=line,
-                snippet=_line_text(lines_by_file.get(rel, []), line),
-                detail=f"{key!r} is written but never read -- provenance nobody consumes costs storage and delivers no guarantee.",
-            )
-        )
+    for reads, known, similar in (
+        (fields.keys, there, fields.written.keys()),
+        (fields.attributes, there | _class_attribute_names(root, exclude_dirs), fields.given),
+    ):
+        names = sorted(similar)
+        for key in sorted(set(reads) - known):
+            near = difflib.get_close_matches(key, names, n=1, cutoff=0.85)
+            if near or not near_miss_only:
+                findings.append(_never_written(key, reads[key], near, lines_by_file))
+    if report_written_never_read:
+        unread = set(fields.written) - set(fields.keys) - set(fields.attributes) - set(fields.plain) - known_external_fields
+        findings += [_never_read(key, fields.written[key], lines_by_file) for key in sorted(unread)]
     return findings
+
+
+def _never_written(key: str, place: _Place, near: list[str], lines_by_file: dict[str, list[str]]) -> Finding:
+    rel, line = place
+    near_note = f" Did you mean {near[0]!r}?" if near else ""
+    return Finding(
+        check="field_read_never_written",
+        severity="P1",
+        file=rel,
+        line=line,
+        snippet=_line_text(lines_by_file[rel], line),
+        detail=f"{key!r} is read with a default but nothing in this tree writes it -- the default wins on every run, so whatever depends on it never fires.{near_note}",
+    )
+
+
+def _never_read(key: str, place: _Place, lines_by_file: dict[str, list[str]]) -> Finding:
+    rel, line = place
+    return Finding(
+        check="field_written_never_read",
+        severity="P2",
+        file=rel,
+        line=line,
+        snippet=_line_text(lines_by_file[rel], line),
+        detail=f"{key!r} is written but never read -- provenance nobody consumes costs storage and delivers no guarantee.",
+    )

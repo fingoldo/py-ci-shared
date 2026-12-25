@@ -1,4 +1,4 @@
-"""(internal) part of pyutilz.dev.code_audit; see package __init__ for docs.
+"""(internal) part of py_ci_shared.code_audit; see package __init__ for docs.
 
 Shared-gate counterpart: py_ci_shared.unresolved_imports reports a first-party from-import whose name does
 not exist. This scanner reports a third-party import missing from the declared dependencies.
@@ -9,7 +9,7 @@ import ast
 from pathlib import Path, PurePosixPath
 from typing import Optional
 
-from .._ci_install_parts import is_stdlib
+from .._ci_markers import is_stdlib
 from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["scan_undeclared_imports"]

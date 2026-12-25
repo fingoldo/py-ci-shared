@@ -38,7 +38,9 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, nodes_of, scan_python
-from .cuda_kernel_integer_width import _Unit, _strip_comments, _units, reasoned_marker
+from ._core.markers import has_marker, own_lines
+from ._core.source import spelled_out
+from ._cuda_units import KernelUnit, strip_comments, kernel_units, kernel_marked
 
 __all__ = ["MARKER", "RULE_DOUBLE", "RULE_FLOAT", "RULE_PROBE", "assert_cuda_kernel_pointer_types", "find_cuda_kernel_pointer_types"]
 
@@ -55,12 +57,15 @@ _ALIAS = r"(?:typedef\s+{ctype}\s+(\w+)\s*;|#\s*define\s+(\w+)\s+{ctype}\s*(?:\n
 
 
 def _pointer_pattern(code: str, ctype: str) -> "re.Pattern[str]":
-    """A parameter that is ``ctype*`` / ``ctypeN*`` / ``ctype name[]``, spelled with *ctype* itself or with a ``typedef`` / ``#define`` / ``using`` alias of it declared in *code* (53-T10)."""
+    """A parameter that is ``ctype*`` / ``ctype const*`` / ``ctypeN*`` / ``ctype name[]``.
+
+    It is spelled with *ctype* itself or with a ``typedef`` / ``#define`` / ``using`` alias of it declared in *code* (53-T10).
+    """
     spellings = [ctype + "[234]?"]
     for found in re.finditer(_ALIAS.format(ctype=ctype), code):
         spellings.extend(re.escape(name) for name in found.groups() if name)
     word = "(?:" + "|".join(spellings) + ")"
-    return re.compile(rf"\b{word}\s*\*|\b{word}\s+(?:const\s+)?\w+\s*\[\s*\]")
+    return re.compile(rf"\b{word}(?:\s+const)?\s*\*|\b{word}\s+(?:const\s+)?\w+\s*\[\s*\]")
 
 
 def _param_names(params: str, pattern: "re.Pattern[str]") -> list[str]:
@@ -73,22 +78,8 @@ def _param_names(params: str, pattern: "re.Pattern[str]") -> list[str]:
     return names
 
 
-def _marked(unit: _Unit, kernel_lines: list[str], offset: int, py_lines: list[str]) -> bool:
-    """``// dtype-ok:`` on the signature line or the one above, in the kernel text; ``# dtype-ok:`` on the statement's ends."""
-    for index in (offset, offset - 1):
-        if 0 <= index < len(kernel_lines) and "//" in kernel_lines[index] and reasoned_marker(kernel_lines[index][kernel_lines[index].index("//") :], MARKER):
-            return True
-    for number in {unit.stmt_first, unit.stmt_last, unit.line}:
-        if 0 < number <= len(py_lines):
-            line = py_lines[number - 1]
-            if "#" in line and reasoned_marker(line[line.index("#") :], MARKER):
-                return True
-    return False
-
-
-def _unit_findings(unit: _Unit, rel: str, py_lines: list[str], include_float: bool, float32_module: bool = False) -> list[Finding]:
-    code = _strip_comments(unit.text)
-    kernel_lines = unit.text.split("\n")
+def _unit_findings(unit: KernelUnit, rel: str, py_lines: list[str], include_float: bool, float32_module: bool = False) -> list[Finding]:
+    code = strip_comments(unit.text)
     out: list[Finding] = []
     for match in _KERNEL.finditer(code):
         name, params = match.group(1), match.group(2)
@@ -100,7 +91,7 @@ def _unit_findings(unit: _Unit, rel: str, py_lines: list[str], include_float: bo
                 continue
             pattern = _pointer_pattern(code, ctype)
             names = _param_names(params, pattern)
-            if names and not _marked(unit, kernel_lines, offset, py_lines):
+            if names and not kernel_marked(unit, py_lines, MARKER, offset):
                 out.append(
                     Finding(
                         rel,
@@ -138,8 +129,7 @@ def _probe_findings(tree: ast.Module, rel: str, py_lines: list[str]) -> list[Fin
             ):
                 continue
             probed = unparse_stable(node.test.left.value)
-            line = py_lines[node.lineno - 1] if 0 < node.lineno <= len(py_lines) else ""
-            if probed in named or ("#" in line and MARKER in line[line.index("#") :]):
+            if probed in named or has_marker(py_lines, MARKER, *own_lines(node)):
                 continue
             out.append(
                 Finding(
@@ -174,12 +164,13 @@ def find_cuda_kernel_pointer_types(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: list[Finding] = []
     for parsed in scan:
-        if not _can_find(parsed.source):
+        text = spelled_out(parsed.source)
+        if not _can_find(text):
             continue
-        py_lines = parsed.source.splitlines()
+        py_lines = parsed.lines
         aliases = ImportAliases.from_tree(parsed.tree)
-        float32_module = "float32" in parsed.source  # the module says it deals in float32 buffers: its `float*` kernels are deliberate (53-T13)
-        for unit in _units(parsed.tree, aliases):
+        float32_module = "float32" in text  # the module says it deals in float32 buffers: its `float*` kernels are deliberate (53-T13)
+        for unit in kernel_units(parsed.tree, aliases):
             out.extend(_unit_findings(unit, parsed.rel, py_lines, include_advisory, float32_module))
         out.extend(_probe_findings(parsed.tree, parsed.rel, py_lines))
     return sorted(out, key=lambda f: (f.path, f.line, f.rule))

@@ -68,9 +68,9 @@ def test_clearing_the_cache_makes_the_next_listing_probe_again(repo, monkeypatch
     seen: list[str] = []
     real = corpus._git
 
-    def counting(root, *args):
+    def counting(root, *args, **options):
         seen.append(args[0])
-        return real(root, *args)
+        return real(root, *args, **options)
 
     monkeypatch.setattr(corpus, "_git", counting)
     git_listing(repo)

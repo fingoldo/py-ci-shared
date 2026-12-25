@@ -31,9 +31,10 @@ from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, child_nodes, scan_python
+from ._core import Baseline, Finding, ImportAliases, child_nodes, scan_python
 from ._core import walk as shared_walk
-from ._core.call_names import call_name_or_none as _call_name
+from ._core.markers import has_marker, own_lines
+from ._core.shared_helpers import reads_any_name
 
 __all__ = ["DEFAULT_GROUP_PARAMS", "DEFAULT_SPLITTERS", "RULE", "SUPPRESSION", "assert_group_blind_split", "find_group_blind_split"]
 
@@ -53,16 +54,12 @@ def _params(func: Union[ast.FunctionDef, ast.AsyncFunctionDef]) -> list[str]:
     return names
 
 
-def _mentions(node: ast.AST, names: Collection[str]) -> bool:
-    return any(isinstance(n, ast.Name) and n.id in names for n in shared_walk(node))
-
-
 def _guarded_by_groups_test(call: ast.Call, parents: dict[int, ast.AST], func: ast.AST, group_names: Collection[str]) -> bool:
     cur = parents.get(id(call))
     while cur is not None and cur is not func:
-        if isinstance(cur, ast.If) and _mentions(cur.test, group_names):
+        if isinstance(cur, ast.If) and reads_any_name(cur.test, group_names):
             return True
-        if isinstance(cur, ast.IfExp) and _mentions(cur.test, group_names):
+        if isinstance(cur, ast.IfExp) and reads_any_name(cur.test, group_names):
             return True
         cur = parents.get(id(cur))
     return False
@@ -78,21 +75,22 @@ def _findings_in(
 ) -> list[Finding]:
     out: list[Finding] = []
     seen: set[int] = set()
+    aliases = ImportAliases.from_tree(tree)
     for func in (n for n in shared_walk(tree) if isinstance(n, _FUNCTIONS)):
         mine = [p for p in _params(func) if p in group_params]
         if not mine or f"{rel}::{func.name}" in allowed:
             continue
         parents = {id(c): p for p in shared_walk(func) for c in child_nodes(p)}
         for call in (n for n in shared_walk(func) if isinstance(n, ast.Call)):
-            name = _call_name(call)
-            if name not in splitters or call.lineno in seen:
+            name = aliases.called(call)
+            if not aliases.is_called(call, splitters) or call.lineno in seen:
                 continue
-            if any(kw.arg == "groups" for kw in call.keywords) or _mentions(call, mine):
+            if any(kw.arg == "groups" for kw in call.keywords) or reads_any_name(call, mine):
                 continue
             if _guarded_by_groups_test(call, parents, func, mine):
                 continue
             seen.add(call.lineno)
-            if 1 <= call.lineno <= len(lines) and SUPPRESSION in lines[call.lineno - 1]:
+            if has_marker(lines, SUPPRESSION, *own_lines(call)):
                 continue
             out.append(
                 Finding(
@@ -126,7 +124,7 @@ def find_group_blind_split(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: list[Finding] = []
     for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source.splitlines(), group_params, splitters, allowed or {}))
+        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.lines, group_params, splitters, allowed or {}))
     return sorted(out, key=lambda f: (f.path, f.line))
 
 

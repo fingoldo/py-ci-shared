@@ -53,6 +53,10 @@ from ._core.node_index import import_statements
 from ._core.errors import SourceError
 from ._core.gate_contract import check_scan
 from ._core.shared_helpers import head_name as _head
+from ._core.shared_helpers import is_test_path
+from ._core.source import spelled_out
+from ._core.aliases import module_file
+from ._core.shared_helpers import is_private_name
 
 __all__ = ["AMBIGUOUS_RULE", "RULE", "assert_cross_package_private_names", "find_cross_package_private_names"]
 
@@ -90,29 +94,12 @@ def _resolve_specs(packages: Mapping[str, PackageSpec]) -> dict[str, _Package]:
     return out
 
 
-def _is_test_file(path: Path) -> bool:
-    name = path.name
-    return name == "conftest.py" or name.startswith("test_") or name.endswith("_test.py")
-
-
 def _top_level_names(root: Path) -> frozenset[str]:
     if not root.is_dir():
         raise CorpusError(f"package root does not exist or is not a directory: {root}")
     names = {p.stem for p in root.glob("*.py")}
     names |= {p.name for p in root.iterdir() if p.is_dir() and (p / "__init__.py").is_file()}
     return frozenset(names)
-
-
-def _module_file(root: Path, dotted: str) -> Optional[Path]:
-    base = root.joinpath(*dotted.split("."))
-    for candidate in (base.with_suffix(".py"), base / "__init__.py"):
-        if candidate.is_file():
-            return candidate
-    return None
-
-
-def _is_private(name: str) -> bool:
-    return name.startswith("_") and name != "_" and not (name.startswith("__") and name.endswith("__"))
 
 
 def _type_checking(test: ast.expr) -> bool:
@@ -147,7 +134,7 @@ class _Owners:
         return holders
 
     def is_module(self, owner: str, dotted: str) -> bool:
-        return _module_file(self.specs[owner].root, dotted) is not None
+        return module_file(dotted, self.specs[owner].root) is not None
 
 
 @dataclass(frozen=True)
@@ -207,7 +194,7 @@ def _reach_finding(parsed: ParsedFile, importer: _Package, owners: _Owners, cach
         why = f"skipped, the module name is found in several packages; give {importer.label} a sys_path to say which one it imports"
         return Finding(parsed.rel, line, AMBIGUOUS_RULE, f"{where}: {why}")
     owner = cands[0]
-    file = _module_file(owners.specs[owner].root, module)
+    file = module_file(module, owners.specs[owner].root)
     alias = _public_alias(file, name, cache) if file is not None else None
     return _Reach(importer.label, owner, module, name, parsed.rel, line, alias).finding()
 
@@ -229,9 +216,9 @@ def _candidate_nodes(parsed: ParsedFile) -> "list[ast.AST]":
     """The nodes a reach can come from, in an order the verdict does not depend on: every import, and every attribute that names something private.
 
     A module with no ``TYPE_CHECKING`` has all its nodes at runtime, so the type index answers (no walk of every node); one that has it keeps the walk that skips the guarded body."""
-    if "TYPE_CHECKING" in parsed.source:
+    if "TYPE_CHECKING" in spelled_out(parsed.source):
         return list(_runtime_nodes(parsed.tree))
-    return [*import_statements(parsed.tree), *(n for n in nodes_of(parsed.tree, ast.Attribute) if _is_private(n.attr))]
+    return [*import_statements(parsed.tree), *(n for n in nodes_of(parsed.tree, ast.Attribute) if is_private_name(n.attr))]
 
 
 def _reaches_in(parsed: ParsedFile, importer: _Package, owners: _Owners, cache: "_AliasCache") -> list[Finding]:
@@ -241,8 +228,8 @@ def _reaches_in(parsed: ParsedFile, importer: _Package, owners: _Owners, cache: 
     reaches: list[tuple[str, str, int]] = []
     for node in nodes:
         if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-            reaches.extend((node.module, a.name, node.lineno) for a in node.names if _is_private(a.name))
-        elif isinstance(node, ast.Attribute) and _is_private(node.attr):
+            reaches.extend((node.module, a.name, node.lineno) for a in node.names if is_private_name(a.name))
+        elif isinstance(node, ast.Attribute) and is_private_name(node.attr):
             module = _module_of_attribute(node, aliases, importer, owners)
             if module is not None:
                 reaches.append((module, node.attr, node.lineno))
@@ -272,7 +259,7 @@ def find_cross_package_private_names(
         scan = scan_python(pkg.root, exclude=exclude, use_git=use_git)
         check_scan(scan, min_files=min_files, allow_unparsed=allow_unparsed)
         for parsed in scan:
-            if not include_tests and _is_test_file(parsed.path):
+            if not include_tests and is_test_path(parsed.rel):
                 continue
             out.extend(_reaches_in(parsed, pkg, owners, cache))
     return sorted(out, key=lambda f: (f.path, f.line, f.message))

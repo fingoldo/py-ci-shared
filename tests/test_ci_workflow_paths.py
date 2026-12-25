@@ -44,6 +44,37 @@ class TestPaths:
         wf, root = _repo(tmp_path, "jobs:\n  a:\n    steps:\n      - run: python tool/ok.py\n", "tool/ok.py")
         assert find_missing_workflow_paths(wf, root) == []
 
+    @pytest.mark.parametrize(
+        "command",
+        [
+            'python "tool/x.py"',
+            "python 'tool/x.py' --all",
+            "python -u tool/x.py",
+            "python -X utf8 tool/x.py",
+            "python -X utf8 -W error -B 'tool/x.py'",
+            "python -Werror tool/x.py",
+            "python3 --check-hash-based-pycs=always tool/x.py",
+            "(python tool/x.py)",
+            "cd . && python -u tool/x.py | tee out.txt",
+        ],
+    )
+    def test_a_script_behind_options_or_in_quotes_is_checked(self, tmp_path, command):
+        workflow = f"jobs:\n  a:\n    steps:\n      - run: |\n          {command}\n"
+        wf, root = _repo(tmp_path / "gone", workflow)
+        problems = find_missing_workflow_paths(wf, root)
+        assert len(problems) == 1 and "tool/x.py" in problems[0]
+        wf, root = _repo(tmp_path / "there", workflow, "tool/x.py")
+        assert find_missing_workflow_paths(wf, root) == []
+
+    @pytest.mark.parametrize("command", ["python -m tool x.py", "python -c 'import x' tool/x.py", "python -m pytest tool/x.py", "echo python -m tool/x.py"])
+    def test_what_follows_a_module_or_a_program_text_is_no_script(self, tmp_path, command):
+        wf, root = _repo(tmp_path, f"jobs:\n  a:\n    steps:\n      - run: |\n          {command}\n")
+        assert find_missing_workflow_paths(wf, root) == []
+
+    def test_a_long_run_of_options_is_read_in_linear_time(self, tmp_path):
+        wf, root = _repo(tmp_path, "jobs:\n  a:\n    steps:\n      - run: python " + "-X " * 4000 + "\n")
+        assert find_missing_workflow_paths(wf, root) == []
+
     def test_script_resolved_against_a_cd_in_the_same_command(self, tmp_path):
         wf, root = _repo(
             tmp_path,

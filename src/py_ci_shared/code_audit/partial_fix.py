@@ -1,4 +1,4 @@
-"""(internal) part of pyutilz.dev.code_audit; see package __init__ for docs."""
+"""(internal) part of py_ci_shared.code_audit; see package __init__ for docs."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import ast
 import re
 from pathlib import Path
 
-from .._core.source import source_segment
+from .._core.source import code_text
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _safe_parse, split_src_lines
 
 __all__ = ["scan_inconsistent_filter", "scan_partial_guard_across_siblings"]
@@ -78,7 +78,7 @@ def scan_partial_guard_across_siblings(
             guarded: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
             unguarded: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
             for member in members:
-                body = source_segment(src, member) or ""
+                body = code_text(src, member)
                 (guarded if any(g.search(body) for g in guards) else unguarded).append(member)
             if not unguarded or len(guarded) / len(members) < min_share:
                 continue
@@ -129,7 +129,7 @@ def scan_inconsistent_filter(
         for fn in walk_tree(tree):
             if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
-            body = source_segment(src, fn) or ""
+            body = code_text(src, fn)
             for accessor, required in filter_pairs:
                 if fn.name in (accessor, required):
                     continue

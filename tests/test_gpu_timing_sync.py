@@ -459,3 +459,100 @@ def test_marker_without_a_reason_does_not_suppress(tmp_path: Path) -> None:
     assert _timed(tmp_path, "", "cp.matmul(x, x)  # gpu-timing-async-intentional") == ["direct-gpu-call"]
     assert _timed(tmp_path, "", "cp.matmul(x, x)  # gpu-timing-async-intentional:") == ["direct-gpu-call"]
     assert _timed(tmp_path, "", "cp.matmul(x, x)  # gpu-timing-async-intentional: measuring launch latency") == []
+
+
+_MEASURED = """
+import time
+{imports}
+
+
+def measure(a, b):
+    {start}
+    {work}
+    {wait}
+    return time.perf_counter() - t0
+"""
+
+
+def _details(tmp_path: Path, imports: str, work: str, wait: str = "pass", start: str = "t0 = time.perf_counter()") -> list[str]:
+    path = _write(tmp_path, "kern.py", _MEASURED.format(imports=imports, work=work, wait=wait, start=start))
+    return [f.detail for f in find_unsynchronized_gpu_timings([path])]
+
+
+@pytest.mark.parametrize("imports, work", [("from cupy import matmul", "matmul(a, b)"), ("from cupy import matmul as mm", "mm(a, b)"), ("import cupy as gpu", "gpu.matmul(a, b)")])
+def test_device_work_is_known_by_where_the_name_comes_from(tmp_path: Path, imports: str, work: str) -> None:
+    (detail,) = _details(tmp_path, imports, work)
+    assert work.split("(")[0] in detail
+    assert _details(tmp_path, imports.replace("cupy", "numpy"), work) == []
+
+
+@pytest.mark.parametrize(
+    "imports, wait",
+    [("from cupy import asnumpy as to_host", "to_host(b)"), ("from torch.cuda import synchronize as wait_for_device", "wait_for_device()")],
+)
+def test_a_renamed_wait_is_a_wait(tmp_path: Path, imports: str, wait: str) -> None:
+    assert _details(tmp_path, f"import cupy as cp\n{imports}", "cp.matmul(a, b)", wait) == []
+
+
+@pytest.mark.parametrize("start", ["t0: float = time.perf_counter()", "t0, runs = time.perf_counter(), 1"], ids=["annotated", "unpacked"])
+def test_a_timer_starts_however_its_reading_is_stored(tmp_path: Path, start: str) -> None:
+    assert len(_details(tmp_path, "import cupy as cp", "cp.matmul(a, b)", start=start)) == 1
+
+
+@pytest.mark.parametrize("bound", ["kernel = cp.RawKernel(SRC, 'k')", "kernel: object = Raw(SRC, 'k')", "kernel, size = Raw(SRC, 'k'), 1"], ids=["plain", "annotated-renamed", "unpacked"])
+def test_a_kernel_object_is_known_however_it_is_bound(tmp_path: Path, bound: str) -> None:
+    assert len(_details(tmp_path, f"import cupy as cp\nfrom cupy import RawKernel as Raw\n\n{bound}", "kernel(a, b)")) == 1
+
+
+@pytest.mark.parametrize(
+    ("imports", "work"),
+    [
+        ("from ._facade import cupy", "cupy.matmul(a, b)"),
+        ("from ._facade import cupy as gpu", "gpu.matmul(a, b)"),
+        ("from ._facade import cp", "cp.linalg.svd(a)"),
+        ("from ._facade import cuda", "cuda.launch(a)"),
+        ("try:\n    import cupy as cp\nexcept ImportError:\n    import numpy as cp", "cp.matmul(a, b)"),
+    ],
+)
+def test_a_gpu_package_that_a_project_module_hands_on_is_device_work(tmp_path: Path, imports: str, work: str) -> None:
+    assert len(_details(tmp_path, imports, work)) == 1
+    assert _details(tmp_path, imports, work, wait="cp.cuda.Device().synchronize()") == []
+
+
+def test_a_name_that_only_looks_like_a_gpu_package_is_not_one(tmp_path: Path) -> None:
+    assert _details(tmp_path, "import checkpoint as cp", "cp.save(a)") == []
+    assert _details(tmp_path, "from tools.cuda import table", "table.look_up(a)") == []
+
+
+@pytest.mark.parametrize(
+    "work",
+    [
+        "z = cp.matmul(a, b).get()",
+        "z = cp.matmul(a, b).get(stream=None, blocking=True)",
+        "z = float(cp.matmul(a, b).sum())",
+        "z = int((cp.matmul(a, b) * 2)[0])",
+        "z = cp.matmul(a, b); y = z.get()",
+        "z = cp.matmul(a, b); total = z.sum(); y = bool(total)",
+    ],
+)
+def test_a_copy_to_the_host_waits_for_the_device(tmp_path: Path, work: str) -> None:
+    assert _details(tmp_path, "import cupy as cp", work.replace("; ", "\n    ")) == []
+
+
+@pytest.mark.parametrize(
+    "work",
+    [
+        "z = cp.matmul(a, b); y = jobs.get()",
+        "z = cp.matmul(a, b); y = z.get(blocking=False)",
+        "z = cp.matmul(a, b); y = names.get(z)",
+        "z = cp.matmul(a, b); y = float(a)",
+        "y = float(cp.matmul(a, b).get()); z = cp.matmul(a, b)",
+    ],
+)
+def test_what_reads_nothing_back_does_not_wait(tmp_path: Path, work: str) -> None:
+    assert len(_details(tmp_path, "import cupy as cp", work.replace("; ", "\n    "))) == 1
+
+
+def test_one_file_may_be_given_as_a_path_or_a_string(tmp_path: Path) -> None:
+    path = _write(tmp_path, "kern.py", _MEASURED.format(imports="import cupy as cp", work="cp.matmul(a, b)", wait="pass", start="t0 = time.perf_counter()"))
+    assert find_unsynchronized_gpu_timings(path) == find_unsynchronized_gpu_timings(str(path)) == find_unsynchronized_gpu_timings([path]) != []

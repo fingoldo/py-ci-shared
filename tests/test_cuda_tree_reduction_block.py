@@ -45,8 +45,20 @@ def test_a_kernel_with_a_contract_or_a_warp_shuffle_is_not_a_tree(tmp_path):
     assert _found(tmp_path, "block_size_for(kernel, work_items=n)", src=guarded) == []
     declared = TREE.replace("  int tid", "  // pow2-ok: host launches pow2=True\n  int tid")
     assert _found(tmp_path, "block_size_for(kernel, work_items=n)", src=declared) == []
+    above = "// pow2-ok: host launches pow2=True\n" + TREE
+    assert _found(tmp_path, "block_size_for(kernel, work_items=n)", src=above) == []
     warp = TREE.replace("int s = nt >> 1", "int s = 16")
     assert _found(tmp_path, "block_size_for(kernel, work_items=n)", src=warp) == []
+
+
+@pytest.mark.parametrize("comment", ["// pow2-ok:", "// not pow2-ok: nobody checked", "// pow2-ok: <reason>"])
+def test_a_kernel_comment_that_gives_no_reason_declares_nothing(tmp_path, comment):
+    assert len(_found(tmp_path, "block_size_for(kernel, work_items=n)", src=TREE.replace("  int tid", f"  {comment}\n  int tid"))) == 1
+
+
+def test_the_contract_of_another_kernel_is_not_this_ones(tmp_path):
+    other = TREE.replace("rowsum", "other").replace("  int tid", "  // pow2-ok: host launches pow2=True\n  int tid")
+    assert len(_found(tmp_path, "block_size_for(kernel, work_items=n)", src=other + TREE)) == 1
 
 
 def test_an_unbound_or_other_kernel_is_not_judged(tmp_path):
@@ -88,3 +100,33 @@ def test_assert_names_the_fix(tmp_path: Path):
     (tmp_path / "m.py").write_bytes(_module("block_size_for(kernel, work_items=n)"))
     with pytest.raises(AssertionError, match=r"rowsum.*pow2=True"):
         assert_cuda_tree_reduction_block(tmp_path, use_git=False)
+
+
+def test_a_contract_in_a_comment_checks_nothing(tmp_path):
+    noted = TREE.replace("  int tid", "  // the host keeps blockDim.x & (blockDim.x - 1) == 0, no __trap() here\n  int tid")
+    assert len(_found(tmp_path, "block_size_for(kernel, work_items=n)", src=noted)) == 1
+    halved = TREE.replace("  for (int s", "  /* for (int s = 32 >> 1; s > 0; s >>= 1) { } */\n  for (int s")
+    assert len(_found(tmp_path, "block_size_for(kernel, work_items=n)", src=halved)) == 1
+
+
+def test_a_renamed_helper_is_the_helper(tmp_path):
+    text = _module("width_of(kernel, work_items=n)").replace(b"import block_size_for", b"import block_size_for as width_of")
+    (tmp_path / "m.py").write_bytes(text)
+    assert [f.line for f in _find(tmp_path)] == [14]
+
+
+@pytest.mark.parametrize("stored", [b"threads: int = ", b"threads, spare = "], ids=["annotated", "unpacked"])
+def test_the_width_is_judged_however_it_is_stored(tmp_path, stored):
+    value = b"block_size_for(kernel, work_items=n), 1\n" if b"," in stored else b"block_size_for(kernel, work_items=n)\n"
+    text = _module("@")
+    assert text.count(b"threads = @\n") == 1
+    (tmp_path / "m.py").write_bytes(text.replace(b"threads = @\n", stored + value))
+    assert [f.line for f in _find(tmp_path)] == [14]
+
+
+@pytest.mark.parametrize("stored", ["kernel: object = ", "kernel, spare = "], ids=["annotated", "unpacked"])
+def test_the_kernel_is_found_however_it_is_stored(tmp_path, stored):
+    value = 'cp.RawKernel(_SRC, "rowsum")' + (", 1" if "," in stored else "")
+    text = _module("block_size_for(kernel, work_items=n)").replace(b'kernel = cp.RawKernel(_SRC, "rowsum")', (stored + value).encode())
+    (tmp_path / "m.py").write_bytes(text)
+    assert [f.line for f in _find(tmp_path)] == [14]

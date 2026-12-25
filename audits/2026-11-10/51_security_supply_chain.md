@@ -36,6 +36,8 @@ Counts: 5 findings (P2: 1, P3: 4). Resolved in this round: 0. Verified-clean ite
   header must go through an opener that has `SameHostRedirects`.
 - AST-checkable: True; FP risk: low.
 
+**Disposition:** RESOLVED: a redirect to another host is refused before the token is sent (`_SameHostRedirects`); `test_a_redirect_to_another_host_is_refused_so_the_token_stays_home` pins it
+
 ## 51-R2 [P2] The release gates come from the tagged commit, so a v* tag from any branch reaches RELEASE_TOKEN (overlaps accepted 51-F8)
 
 - Evidence:
@@ -61,6 +63,8 @@ Counts: 5 findings (P2: 1, P3: 4). Resolved in this round: 0. Verified-clean ite
   Recommendation: (a) now, and record in the 51-F8 row that the tag path is also covered by the accepted risk.
 - AST-checkable: False; FP risk: low.
 
+**Disposition:** ACCEPTED RISK (owner decision 2026-11-10): documented in CLAUDE.md with the deployment policy that limits it; no further check
+
 ## 51-R3 [P3] self-ci.yml runs an unpinned `uvx black`; the 51-F2 meta-test does not scan it
 
 - Evidence: .github/workflows/self-ci.yml:108 `BLACK_CMD: "uvx black"`, used by the smoke step at self-ci.yml:110-111 that runs
@@ -73,6 +77,8 @@ Counts: 5 findings (P2: 1, P3: 4). Resolved in this round: 0. Verified-clean ite
 - Proposed disposition: pin black through tool_versions.py (as the other tools are) and set `BLACK_CMD` to `uvx "black==<pin>"`.
   Widen the meta-test to every workflow in .github/workflows, so the next unpinned `uvx` fails the suite.
 - AST-checkable: True; FP risk: low.
+
+**Disposition:** RESOLVED by the 46-F20 fix (2881aa9): self-ci pins `uvx black==$BLACK_VERSION`, `test_self_ci_never_runs_an_unpinned_black` scans it, and no other workflow runs an unpinned black
 
 ## 51-R4 [P3] release.yml puts the base64 release token in git's argv in two places
 
@@ -91,6 +97,8 @@ Counts: 5 findings (P2: 1, P3: 4). Resolved in this round: 0. Verified-clean ite
   that no `git -c` line in release.yml contains `$auth` or `$RELEASE_TOKEN`.
 - AST-checkable: True; FP risk: low.
 
+**Disposition:** RESOLVED: both pushes pass the header through `GIT_CONFIG_*` environment variables, as `_consumers` does; `test_the_release_push_passes_the_token_header_through_the_environment_not_argv` pins it
+
 ## 51-R5 [P3] Dev extras are floor-only and unconstrained on the release verify path and in self-ci
 
 - Evidence: pyproject.toml:35-80 declares the `dev` extra with `>=` floors only (pytest, black, pytest-cov, numba, numpy and
@@ -106,6 +114,8 @@ Counts: 5 findings (P2: 1, P3: 4). Resolved in this round: 0. Verified-clean ite
   release.yml:65 and self-ci.yml:97. Extend the existing test that holds runtime pins (tests/test_reusable_workflows.py) to
   cover it.
 - AST-checkable: True; FP risk: low.
+
+**Disposition:** RESOLVED (owner decision (б)): `.github/constraints/dev.txt` pins pytest, black, ruff and mypy exactly; self-ci and the release verify job use it; the other dev extras resolve per interpreter; `test_the_dev_constraints_pin_the_verdict_tools_to_the_pinned_versions` pins it
 
 ---
 

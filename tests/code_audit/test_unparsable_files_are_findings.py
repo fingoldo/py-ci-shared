@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 from pathlib import Path
 
 from py_ci_shared.code_audit.registry import run_all_checked
@@ -13,6 +14,24 @@ def test_an_unparsable_file_is_reported_by_run_all_checked(tmp_path: Path) -> No
     assert failed == {}
     unparsable = [f for f in findings if f.check == "unparsable"]
     assert [(f.file, f.severity) for f in unparsable] == [("broken.py", "P2")]
+
+
+def test_a_file_that_the_parser_gives_up_on_is_one_too(tmp_path: Path, monkeypatch) -> None:
+    """A generated sum of 3,000 terms ended the whole run with a RecursionError that named no file."""
+    real_parse = ast.parse
+
+    def parse(text, *args, **kwargs):
+        if "DEEP" in text:
+            raise RecursionError("maximum recursion depth exceeded during ast construction")
+        return real_parse(text, *args, **kwargs)
+
+    (tmp_path / "deep.py").write_text("DEEP = 1\n", encoding="utf-8")
+    (tmp_path / "ok.py").write_text("def f(x=[]):\n    x.append(1)\n    return x\n", encoding="utf-8")
+    monkeypatch.setattr(ast, "parse", parse)
+    findings, failed = run_all_checked(tmp_path, checks=["mutable_default"], parallel=False)
+    assert failed == {}
+    assert sorted((f.check, f.file) for f in findings) == [("mutable_default", "ok.py"), ("unparsable", "deep.py")]
+    assert "nested too deeply for the parser" in next(f.detail for f in findings if f.check == "unparsable")
 
 
 def test_a_clean_tree_has_no_unparsable_finding(tmp_path: Path) -> None:

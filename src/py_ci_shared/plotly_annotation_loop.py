@@ -31,7 +31,8 @@ from typing import Any, Optional, Union
 
 from ._core import Finding, ImportAliases, ParsedFile, ScanResult, child_nodes
 from ._core.node_index import walk as _fast_walk
-from ._gate_report import enclosing_functions, line_has_marker, report, scan_tree, skip_set
+from ._core.markers import has_marker, own_lines
+from ._gate_report import enclosing_functions, report, scan_tree, skip_set
 
 __all__ = ["RULE", "REFRESH_FLAG", "SLOW_METHODS", "find_plotly_annotation_loops", "assert_no_plotly_annotation_loops"]
 
@@ -94,11 +95,11 @@ def _looped_calls(tree: ast.AST, limit: int) -> Iterator[ast.Call]:
 def _file_findings(parsed: ParsedFile, limit: int) -> list[Finding]:
     if not _imports_plotly(ImportAliases.from_tree(parsed.tree)):
         return []
-    lines = parsed.source.splitlines()
+    lines = parsed.lines
     functions = enclosing_functions(parsed.tree)
     out: list[Finding] = []
     for call in _looped_calls(parsed.tree, limit):
-        if line_has_marker(lines, call.lineno, MARKER):
+        if has_marker(lines, MARKER, *own_lines(call), bare=True):
             continue
         method = call.func.attr if isinstance(call.func, ast.Attribute) else "?"
         where = functions.get(id(call), "<module>")
@@ -145,7 +146,7 @@ def assert_no_plotly_annotation_loops(
         findings,
         gate="plotly-annotation-loop",
         flag=REFRESH_FLAG,
-        guidance="build go.layout.Annotation/Shape objects in the loop and assign them once: fig.layout.annotations += tuple(batch)",
+        guidance="build go.layout.Annotation/Shape objects in the loop and assign them once: fig.layout.annotations += tuple(batch); accept one with `# plotly-loop-ok: <reason>`",
         parsed_count=scan.parsed_count,
         problems=[] if allow_unparsed else scan.unparsed,
         min_files=min_files,

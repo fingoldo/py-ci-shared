@@ -1,13 +1,13 @@
 """AST-based code-audit scanners for recurring Python production-bug classes.
 
 Library + CLI for the kinds of static checks we kept rebuilding from
-throwaway scripts inside subagent runs. Promoted into pyutilz so they
-stop living in D:/Temp and can run against any project (mlframe,
-pyutilz itself, downstream applications) with a single import or
-``python -m pyutilz.dev.code_audit ./src``.
+throwaway scripts inside subagent runs. They live here so they stop
+living in D:/Temp and can run against any project (mlframe, pyutilz,
+downstream applications) with a single import or
+``python -m py_ci_shared.code_audit ./src``.
 
 The catalogue of record is GENERATED from the registry, not this docstring:
-``python -m pyutilz.dev.code_audit --list-checks`` (or ``describe_scanners()``)
+``python -m py_ci_shared.code_audit --list-checks`` (or ``describe_scanners()``)
 lists every registered check with its one-line summary and marks the ones
 ``run_all`` skips unless asked for explicitly. Prefer it -- the prose below is
 background on the older checks and is not, and cannot be, complete.
@@ -82,6 +82,10 @@ list[Finding]):
 - ``scan_stale_source_citations``: a comment or docstring citing
   ``file:line`` where the file resolves to nothing in the tree, or the line
   is past the end of the file it resolves to.
+
+- ``scan_typeerror_retry_with_fewer_arguments``: the same call again with fewer
+  arguments after ``except TypeError``, which also answers a ``TypeError`` raised
+  inside the callee.
 
 - ``scan_signature_gated_kwarg_drops``: an argument forwarded only when
   the callee's signature names it and dropped in silence when it does
@@ -295,7 +299,7 @@ list[Finding]):
   omits it in another, the strongest signal available without
   understanding what the operation actually does.
 - ``scan_stale_test_spy_arity``: a test's hand-written spy/recorder
-  function, passed as ``patch(..., side_effect=<local def>)`` in place of
+  function, put by a patch (as the new value or as ``side_effect=``) in place of
   a real production function, whose own positional-arg arity has fallen
   behind that production function's real call sites -- the production
   function grew a new parameter (safe for real callers, since it has a
@@ -441,7 +445,8 @@ decision a project takes rather than inherits on upgrade. Name them in
   contract. ``field_read_never_written`` (P1) is a ``.get(k, default)``
   or ``getattr(o, k, default)`` for a key nothing writes -- the default
   wins on every run. Restricted to NEAR MISSES by default, because
-  "this dict came from outside" is not statically decidable.
+  "this dict came from outside" is not statically decidable; an attribute
+  is judged on objects of the tree's own classes only.
   ``field_written_never_read`` (P2) is off by default; it measured 732
   hits on the source project, which is an allowlist longer than the rule.
 
@@ -561,6 +566,7 @@ from .dead_endpoint_params import scan_dead_endpoint_parameters
 from .stale_source_citations import scan_stale_source_citations
 from .write_count_from_input import scan_write_counted_from_input
 from .signature_gated_kwargs import scan_signature_gated_kwarg_drops
+from .typeerror_retry import scan_typeerror_retry_with_fewer_arguments
 from .silent_escalation import scan_log_only_except, DEFAULT_ESCALATION_ATTRS
 from .sql_migrations import scan_sql_migration_idempotency
 from .duplicate_conditions import scan_duplicate_conditions
@@ -678,6 +684,7 @@ __all__ = [
     "scan_stale_source_citations",
     "scan_write_counted_from_input",
     "scan_signature_gated_kwarg_drops",
+    "scan_typeerror_retry_with_fewer_arguments",
     "scan_log_only_except",
     "DEFAULT_ESCALATION_ATTRS",
     "scan_sql_migration_idempotency",

@@ -53,9 +53,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional, Union
 
-from ._core import SourceError, child_nodes, parse_file, parse_source, relative_posix, walk
+from ._core import ImportAliases, SourceError, child_nodes, parse_file, parse_source, relative_posix, walk
 from ._core import walk as shared_walk
 from ._core.call_names import func_name as _call_name
+from ._core.shared_helpers import assigned, union_members
 
 __all__ = ["BOUND_NAMES", "assert_optionals_test_for_none", "find_attribute_truthiness_tests", "find_truthiness_tests", "finding_key"]
 
@@ -74,39 +75,11 @@ _FuncLike = Union[ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda]
 _LINE = re.compile(r"^(?P<path>.*?):\d+: ")
 
 
-def _union_members(annotation: ast.AST) -> list[str]:
-    """The parts of ``A | B | None`` / ``Optional[A]`` / ``Union[A, None]``, as source text. ``Annotated[T, ...]`` is ``T``."""
-    if isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
-        return _union_members(annotation.left) + _union_members(annotation.right)
-    if isinstance(annotation, ast.Subscript):
-        base = unparse_stable(annotation.value).split(".")[-1]
-        inner = annotation.slice
-        if base == "Annotated":
-            first = inner.elts[0] if isinstance(inner, ast.Tuple) and inner.elts else inner
-            return _union_members(first)
-        if base in ("Optional", "Union"):
-            members = [m for e in inner.elts for m in _union_members(e)] if isinstance(inner, ast.Tuple) else _union_members(inner)
-            # Optional[X] means X | None: the None is implicit and has to be added, or the
-            # whole spelling reads as non-optional.
-            return [*members, "None"] if base == "Optional" else members
-        return [unparse_stable(annotation)]  # dict[str, int] stays one opaque member
-    if isinstance(annotation, ast.Constant) and annotation.value is None:
-        return ["None"]
-    if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
-        # A string annotation ("int | None"): parse it rather than matching substrings.
-        try:
-            return _union_members(ast.parse(annotation.value, mode="eval").body)
-        except SyntaxError as exc:
-            logger.warning("string annotation %r does not parse, kept as one opaque member and not split: %s", annotation.value, type(exc).__name__)
-            return [annotation.value]
-    return [unparse_stable(annotation)]
-
-
-def _optional_of_meaningful_falsy(annotation: ast.AST | None) -> bool:
+def _optional_of_meaningful_falsy(annotation: ast.AST | None, aliases: ImportAliases) -> bool:
     """True for ``int | None``, ``Optional[float]``, ``Union[Decimal, None]``, ``Annotated[int | None, ...]``."""
     if annotation is None:
         return False
-    members = [m.strip().split(".")[-1] for m in _union_members(annotation)]
+    members = [m.strip().split(".")[-1] for m in union_members(annotation, aliases)]
     return "None" in members and any(m in _MEANINGFUL_FALSY for m in members)
 
 
@@ -116,8 +89,8 @@ def _all_params(fn: _FuncLike) -> "list[ast.arg]":
     return list(args.posonlyargs) + list(args.args) + list(args.kwonlyargs) + extra
 
 
-def _optional_params(fn: "ast.FunctionDef | ast.AsyncFunctionDef") -> set[str]:
-    return {a.arg for a in _all_params(fn) if _optional_of_meaningful_falsy(a.annotation)}
+def _optional_params(fn: "ast.FunctionDef | ast.AsyncFunctionDef", aliases: ImportAliases) -> set[str]:
+    return {a.arg for a in _all_params(fn) if _optional_of_meaningful_falsy(a.annotation, aliases)}
 
 
 def _own_nodes(fn: _FuncLike) -> Iterator[ast.AST]:
@@ -222,9 +195,9 @@ def _message(rel: str, line: int, name: str) -> str:
     )
 
 
-def _scan_function(fn: _FuncLike, inherited: "frozenset[str]", rel: str, out: "list[str]") -> None:
+def _scan_function(fn: _FuncLike, inherited: "frozenset[str]", rel: str, out: "list[str]", aliases: ImportAliases) -> None:
     own = {a.arg for a in _all_params(fn)}
-    optional = (set(inherited) - own) | (_optional_params(fn) if not isinstance(fn, ast.Lambda) else set())
+    optional = (set(inherited) - own) | (_optional_params(fn, aliases) if not isinstance(fn, ast.Lambda) else set())
     seen: set[int] = _zero_handled(fn) if optional else set()
     if optional:
         for node in _own_nodes(fn):
@@ -234,7 +207,7 @@ def _scan_function(fn: _FuncLike, inherited: "frozenset[str]", rel: str, out: "l
                         seen.add(id(expr))
                         out.append(_message(rel, expr.lineno, expr.id))
     for inner in _nested(fn):
-        _scan_function(inner, frozenset(optional), rel, out)
+        _scan_function(inner, frozenset(optional), rel, out, aliases)
 
 
 def find_truthiness_tests(path: Path, *, repo_root: Optional[Path] = None) -> list[str]:
@@ -251,9 +224,10 @@ def find_truthiness_tests(path: Path, *, repo_root: Optional[Path] = None) -> li
         logger.debug("could not parse file, reported as a problem: %s", type(exc).__name__)
         return [f"{rel}:{(exc.line if exc.line is not None else 1)}: {exc.kind}: {exc.message}"]
     out: list[str] = []
+    aliases = ImportAliases.from_tree(tree)
     for node in tree.body:
         for fn in [node] if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) else _nested(node):
-            _scan_function(fn, frozenset(), rel, out)
+            _scan_function(fn, frozenset(), rel, out, aliases)
     return sorted(out)
 
 
@@ -280,6 +254,10 @@ class _AttrModel:
     owned: "dict[int, set[str]]" = field(default_factory=dict)  # id(ClassDef) -> attrs the class assigns or declares
     verdict: "dict[int, dict[str, bool]]" = field(default_factory=dict)  # id(ClassDef) -> attr -> optional number?
     funcs: "dict[str, list[tuple[str, _FuncLike]]]" = field(default_factory=dict)  # def name -> (rel, def)
+    trees: "dict[str, ast.Module]" = field(default_factory=dict)  # rel -> its tree
+
+    def aliases_of(self, rel: str) -> ImportAliases:
+        return ImportAliases.from_tree(self.trees[rel])  # remembered per tree
 
     def qualifies(self, attr: str, cls: "Optional[ast.ClassDef]", rel: str, bound: "re.Pattern[str]") -> bool:
         """A class that defines *attr* answers for its own methods. A mixin method or a module-level ``def f(self)``
@@ -311,25 +289,29 @@ def _self_name(fn: _FuncLike, in_class: bool) -> "Optional[str]":
     return "self" if positional[0].arg == "self" else None
 
 
-def _self_assignments(fn: "ast.FunctionDef | ast.AsyncFunctionDef", me: "Optional[str]") -> "Iterator[tuple[str, ast.AST]]":
-    """``(attr, assignment)`` for every ``<me>.attr = ...`` / ``<me>.attr: T = ...`` in *fn*."""
+def _self_assignments(fn: "ast.FunctionDef | ast.AsyncFunctionDef", me: "Optional[str]") -> "Iterator[tuple[str, Optional[ast.AST], Optional[ast.AST]]]":
+    """``(attr, annotation, value)`` for every ``<me>.attr = ...``, ``<me>.attr: T = ...`` and ``<me>.attr: T`` in *fn*, unpacking
+    (``<me>.a, <me>.b = a, b``) included."""
     for node in shared_walk(fn):
-        targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, ast.AnnAssign) else []
-        for target in targets:
+        annotation = node.annotation if isinstance(node, ast.AnnAssign) else None
+        pairs: "list[tuple[ast.AST, Optional[ast.AST]]]" = [(node.target, node.value)] if isinstance(node, ast.AnnAssign) else [*assigned(node)]
+        for target, value in pairs:
             if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id == me:
-                yield target.attr, node
+                yield target.attr, annotation, value
 
 
-def _init_verdict(assign: ast.AST, params: "dict[str, Optional[ast.expr]]") -> "Optional[bool]":
+def _init_verdict(
+    annotation: "Optional[ast.AST]", value: "Optional[ast.AST]", params: "dict[str, Optional[ast.expr]]", aliases: ImportAliases
+) -> "Optional[bool]":
     """Whether an ``__init__`` assignment types the attribute as an optional number; None when it does not type it."""
-    if isinstance(assign, ast.AnnAssign):
-        return _optional_of_meaningful_falsy(assign.annotation)
-    if isinstance(assign, ast.Assign) and isinstance(assign.value, ast.Name) and assign.value.id in params:
-        return _optional_of_meaningful_falsy(params[assign.value.id])
+    if annotation is not None:
+        return _optional_of_meaningful_falsy(annotation, aliases)
+    if isinstance(value, ast.Name) and value.id in params:
+        return _optional_of_meaningful_falsy(params[value.id], aliases)
     return None
 
 
-def _model_class(cls: ast.ClassDef, rel: str, model: _AttrModel) -> None:
+def _model_class(cls: ast.ClassDef, rel: str, model: _AttrModel, aliases: ImportAliases) -> None:
     owned = model.owned.setdefault(id(cls), set())
     verdict = model.verdict.setdefault(id(cls), {})
 
@@ -340,13 +322,13 @@ def _model_class(cls: ast.ClassDef, rel: str, model: _AttrModel) -> None:
 
     for stmt in cls.body:
         if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
-            typed(stmt.target.id, _optional_of_meaningful_falsy(stmt.annotation))
+            typed(stmt.target.id, _optional_of_meaningful_falsy(stmt.annotation, aliases))
         if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         params = {a.arg: a.annotation for a in _all_params(stmt)}
-        for attr, assign in _self_assignments(stmt, _self_name(stmt, True)):
+        for attr, annotation, value in _self_assignments(stmt, _self_name(stmt, True)):
             owned.add(attr)
-            ok = _init_verdict(assign, params) if stmt.name == "__init__" else None
+            ok = _init_verdict(annotation, value, params, aliases) if stmt.name == "__init__" else None
             if ok is not None:
                 typed(attr, ok)
 
@@ -354,11 +336,11 @@ def _model_class(cls: ast.ClassDef, rel: str, model: _AttrModel) -> None:
 def _build_model(trees: "list[tuple[str, ast.Module]]", relevant: "list[tuple[str, ast.Module]]") -> _AttrModel:
     """Attribute definitions from the *relevant* files (those naming a bound attribute at all); the function index, which
     forwarding resolves callees in, from every file's module-level functions and class methods."""
-    model = _AttrModel()
+    model = _AttrModel(trees=dict(trees))
     for rel, tree in relevant:
         for node in walk(tree):
             if isinstance(node, ast.ClassDef):
-                _model_class(node, rel, model)
+                _model_class(node, rel, model, model.aliases_of(rel))
     for rel, tree in trees:
         for node in tree.body:
             members = node.body if isinstance(node, ast.ClassDef) else [node]
@@ -423,11 +405,10 @@ def _scan_attr_function(fn: _FuncLike, scope: _Scope, model: _AttrModel, bound: 
     nodes = list(_own_nodes(fn))
     if scope.carried or any(_carried_attr(n, scope, model, bound) for n in nodes if isinstance(n, (ast.Attribute, ast.Call))):
         for node in nodes:
-            if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
-                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                attr = _carried_attr(node.value, scope, model, bound)
-                if attr is not None and len(targets) == 1 and isinstance(targets[0], ast.Name):
-                    scope.carried[targets[0].id] = attr
+            for target, value in assigned(node):
+                attr = _carried_attr(value, scope, model, bound)
+                if attr is not None and isinstance(target, ast.Name):
+                    scope.carried[target.id] = attr
         for expr, attr in _truth_tests_of(fn, lambda e: _carried_attr(e, scope, model, bound)):
             why = f"(bound from `self.{attr}`)" if isinstance(expr, ast.Name) else ""
             out.add((scope.rel, getattr(expr, "lineno", 1), unparse_stable(expr), why))
@@ -455,14 +436,14 @@ def _passed(call: ast.Call, callee: _FuncLike) -> "Iterator[tuple[str, ast.expr]
 def _follow_call(call: ast.Call, scope: _Scope, model: _AttrModel, bound: "re.Pattern[str]", out: "set[tuple[str, int, str, str]]") -> None:
     """One hop: ``f(..., name=<carried value>)`` (or the value in ``name``'s position) into the one function of that name,
     which tests ``name`` for truth."""
-    targets = model.funcs.get(_call_name(call.func), [])
+    targets = model.funcs.get(model.aliases_of(scope.rel).called(call) or "", [])
     if len(targets) != 1:
         return  # unknown or ambiguous callee: no guess
     rel, callee = targets[0]
     annotations = {a.arg: a.annotation for a in _all_params(callee)}
     for param, value in _passed(call, callee):
         attr = _carried_attr(value, scope, model, bound)
-        if attr is None or param not in annotations or _optional_of_meaningful_falsy(annotations[param]):
+        if attr is None or param not in annotations or _optional_of_meaningful_falsy(annotations[param], model.aliases_of(rel)):
             continue  # an annotated optional parameter is already the per-function check's finding
         for expr in _forwarded(callee, param):
             out.add((rel, getattr(expr, "lineno", 1), param, f"(passed `self.{attr}` from {scope.rel})"))

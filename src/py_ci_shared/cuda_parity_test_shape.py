@@ -32,6 +32,8 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Baseline, Finding, nodes_of, scan_python
+from ._core.markers import has_marker, own_lines
+from ._core.vocabulary import SEED_KEYWORDS
 
 __all__ = ["MARKER", "RULE", "assert_cuda_parity_test_shape", "find_cuda_parity_test_shape"]
 
@@ -45,7 +47,7 @@ _NOT_PARITY = re.compile(r"fall|dispatch|thresh|downgrad|demot|fail|clamp|probe|
 _SEED_NAME = re.compile(r"seed|rng|dataset|data|case", re.IGNORECASE)
 _RNG_CTORS = frozenset({"default_rng", "RandomState", "Generator", "seed", "manual_seed", "PCG64"})
 _RNG_METHODS = frozenset({"rand", "randn", "randint", "normal", "uniform", "standard_normal", "integers", "permutation", "choice", "random_sample", "standard_t"})
-_SEED_KEYWORDS = frozenset({"seed", "random_state", "random_seed"})
+_SEED_KEYWORDS = SEED_KEYWORDS
 _BACKEND_KEYWORDS = frozenset({"backend", "device", "impl", "implementation", "engine", "mode"})
 
 
@@ -63,7 +65,7 @@ def _leaf(call: ast.Call) -> str:
     return _dotted(call.func).rpartition(".")[2]
 
 
-def _names_in(node: ast.AST) -> "list[str]":
+def _identifiers_in_order(node: ast.AST) -> "list[str]":
     """The identifiers and attribute names under *node* (a comparison's operands)."""
     out: "list[str]" = []
     for sub in nodes_of(node, ast.Name, ast.Attribute):
@@ -101,18 +103,6 @@ def _seed_sources(fn: "ast.FunctionDef | ast.AsyncFunctionDef") -> int:
     return count
 
 
-def _marked(fn: "ast.FunctionDef | ast.AsyncFunctionDef", lines: "list[str]") -> bool:
-    end = getattr(fn, "end_lineno", None) or fn.lineno
-    for number in range(fn.lineno - len(fn.decorator_list) - 1, end + 1):
-        if 0 < number <= len(lines):
-            line = lines[number - 1]
-            if "#" in line:
-                comment = line[line.index("#") :]
-                if MARKER in comment and comment.split(MARKER, 1)[1].strip():
-                    return True
-    return False
-
-
 def _is_parity_test(fn: "ast.FunctionDef | ast.AsyncFunctionDef") -> bool:
     gpu = host = compares = False
     calls = list(nodes_of(fn, ast.Call))
@@ -121,7 +111,7 @@ def _is_parity_test(fn: "ast.FunctionDef | ast.AsyncFunctionDef") -> bool:
         names = [leaf]
         if _COMPARE.search(leaf):
             compares = True
-            names.extend(n for arg in (*call.args, *(k.value for k in call.keywords)) for n in _names_in(arg))
+            names.extend(n for arg in (*call.args, *(k.value for k in call.keywords)) for n in _identifiers_in_order(arg))
         names.extend(
             k.value.value for k in call.keywords if k.arg in _BACKEND_KEYWORDS and isinstance(k.value, ast.Constant) and isinstance(k.value.value, str)
         )
@@ -150,11 +140,11 @@ def find_cuda_parity_test_shape(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: "list[Finding]" = []
     for parsed in scan:
-        lines = parsed.source.splitlines()
+        lines = parsed.lines
         for fn in nodes_of(parsed.tree, ast.FunctionDef, ast.AsyncFunctionDef):
             if not fn.name.startswith("test") or _NOT_PARITY.search(fn.name):
                 continue
-            if not _is_parity_test(fn) or _seed_sources(fn) >= 2 or _marked(fn, lines):
+            if not _is_parity_test(fn) or _seed_sources(fn) >= 2 or has_marker(lines, MARKER, own_lines(fn)[0], fn.end_lineno):
                 continue
             out.append(
                 Finding(

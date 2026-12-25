@@ -27,11 +27,11 @@ Usage in a consumer's meta test::
 from __future__ import annotations
 
 import ast
-import re
 from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, child_nodes, nodes_of, scan_python
+from ._core.markers import has_marker, own_lines
 from ._core.unparse import unparse_stable
 
 __all__ = ["MARKER", "RULE", "assert_cuda_ktc_residency", "find_cuda_ktc_residency"]
@@ -96,19 +96,6 @@ def _is_api_call(call: ast.Call, aliases: ImportAliases, api_names: "tuple[str, 
         return qualified.rsplit(".", 1)[-1] in api_names
     func = call.func
     return (isinstance(func, ast.Name) and func.id in api_names) or (isinstance(func, ast.Attribute) and func.attr in api_names)
-
-
-def _marked(call: ast.Call, py_lines: "list[str]") -> bool:
-    last = getattr(call, "end_lineno", None) or call.lineno
-    for number in range(call.lineno, last + 1):
-        if 0 < number <= len(py_lines):
-            line = py_lines[number - 1]
-            if "#" in line:
-                comment = line[line.index("#") :]
-                match = re.search(re.escape(MARKER) + r"\s*(\S)", comment)
-                if match:
-                    return True
-    return False
 
 
 def _lookup(scopes: "list[dict[str, Optional[ast.expr]]]", name: str) -> Optional[ast.expr]:
@@ -176,7 +163,7 @@ def _findings_in(
             continue  # no gpu_capable at all: a CPU-only registration
         if isinstance(gpu, ast.Constant) and gpu.value is False:
             continue
-        if any(k in keywords for k in declaring_keywords) or module_declared or _marked(call, py_lines):
+        if any(k in keywords for k in declaring_keywords) or module_declared or has_marker(py_lines, MARKER, *own_lines(call)):
             continue
         name = _registration_name(keywords, name_keyword, scopes)
         why = (
@@ -219,7 +206,7 @@ def find_cuda_ktc_residency(
             _findings_in(
                 parsed.tree,
                 parsed.rel,
-                parsed.source.splitlines(),
+                parsed.lines,
                 api_names=api_names,
                 gpu_keyword=gpu_keyword,
                 name_keyword=name_keyword,

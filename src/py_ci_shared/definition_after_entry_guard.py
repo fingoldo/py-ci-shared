@@ -27,23 +27,12 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Baseline, Finding, scan_python, walk
+from ._core.shared_helpers import is_main_guard
 
 __all__ = ["RULE", "assert_definition_after_entry_guard", "find_definitions_after_entry_guard"]
 
 RULE = "definition-after-entry-guard"
 _BUILTINS = frozenset(dir(builtins))
-
-
-def _is_main_guard(node: ast.stmt) -> bool:
-    if not isinstance(node, ast.If) or not isinstance(node.test, ast.Compare):
-        return False
-    test = node.test
-    if len(test.ops) != 1 or not isinstance(test.ops[0], ast.Eq):
-        return False
-    sides = [test.left, test.comparators[0]]
-    names = any(isinstance(s, ast.Name) and s.id == "__name__" for s in sides)
-    literal = any(isinstance(s, ast.Constant) and s.value == "__main__" for s in sides)
-    return names and literal
 
 
 def _calls_a_module_name(guard: ast.If) -> bool:
@@ -55,7 +44,7 @@ def _calls_a_module_name(guard: ast.If) -> bool:
 
 
 def _findings_in(tree: ast.Module, rel: str) -> list:
-    guards = [i for i, node in enumerate(tree.body) if _is_main_guard(node) and _calls_a_module_name(node)]  # type: ignore[arg-type]
+    guards = [i for i, node in enumerate(tree.body) if is_main_guard(node) and _calls_a_module_name(node)]  # type: ignore[arg-type]
     if not guards:
         return []
     first = guards[0]

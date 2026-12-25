@@ -31,6 +31,9 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import CoreError, Finding, read_source
+from ._core.markers import has_marker
+from ._core.rewrite import rewrite_file
+from ._core.source import text_lines
 
 logger = logging.getLogger(__name__)
 
@@ -86,11 +89,11 @@ def _has_update_channel(root: Path) -> bool:
     return any((root / rel).is_file() for rel in _RENOVATE)
 
 
-def _yaml_lines(text: str) -> "Iterator[tuple[int, str, str]]":
-    """``(number, line, code)`` for each workflow line that is YAML structure: a ``run:``/``name:``-style value, and the
+def _yaml_lines(lines: Sequence[str]) -> "Iterator[tuple[int, str]]":
+    """``(number, code)`` for each workflow line that is YAML structure: a ``run:``/``name:``-style value, and the
     ``|``/``>`` block under one, is prose or a script, so a runner label named there is text, not a runner."""
     block_indent = -1  # indent of the text-valued key whose block scalar we are inside
-    for no, line in enumerate(text.splitlines(), start=1):
+    for no, line in enumerate(lines, start=1):
         code = _code(line)
         indent = len(line) - len(line.lstrip())
         if block_indent >= 0:
@@ -101,7 +104,7 @@ def _yaml_lines(text: str) -> "Iterator[tuple[int, str, str]]":
             if _BLOCK_SCALAR.search(code):
                 block_indent = indent
             continue
-        yield no, line, code
+        yield no, code
 
 
 def find_workflow_runner_label_problems(repo_root: PathLike, *, min_files: int = 0, allow_unparsed: bool = False) -> list[Finding]:
@@ -124,10 +127,11 @@ def find_workflow_runner_label_problems(repo_root: PathLike, *, min_files: int =
             if allow_unparsed:
                 continue
             raise
-        for no, line, code in _yaml_lines(text):
+        lines = text_lines(text)
+        for no, code in _yaml_lines(lines):
             if _USES.match(code) and not code.split("uses:", 1)[1].strip().strip("'\"").startswith("./"):
                 pinned += 1
-            if MARKER in line[len(code) :]:
+            if has_marker(lines, MARKER, no):
                 continue
             out.extend(
                 Finding(rel, no, "moving-runner-label", f"`{m.group(0)}` moves when GitHub re-points it; pin `{PINNED_LABELS[m.group(1).lower()]}`")
@@ -155,11 +159,9 @@ def assert_workflow_runner_labels_pinned(repo_root: PathLike, *, min_files: int 
         )
 
 
-def _write_like(path: Path, text: str) -> None:
-    """Write *text* keeping the file's CRLF line endings when it had them."""
-    crlf = path.is_file() and b"\r\n" in path.read_bytes()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes((text.replace("\n", "\r\n") if crlf else text).encode("utf-8"))
+def _write_like(path: Path, before: bytes, text: str) -> None:
+    """Write *text* in place of *before*, with CRLF line endings when that had them."""
+    rewrite_file(path, before, (text.replace("\n", "\r\n") if b"\r\n" in before else text).encode("utf-8"))
 
 
 def fix_workflow_runner_labels(repo_root: PathLike, *, labels: Optional[Mapping[str, str]] = None) -> list[str]:
@@ -168,24 +170,26 @@ def fix_workflow_runner_labels(repo_root: PathLike, *, labels: Optional[Mapping[
     mapping = {**PINNED_LABELS, **dict(labels or {})}
     changed: list[str] = []
     for path in _workflows(root):
+        before = path.read_bytes()
         lines = read_source(path).replace("\r\n", "\n").split("\n")
         new = []
-        for line in lines:
+        for number, line in enumerate(lines, 1):
             code = _code(line)
-            if MARKER not in line[len(code) :]:
+            if not has_marker(lines, MARKER, number):
                 code = _LATEST.sub(lambda m: mapping[m.group(1).lower()], code)
             new.append(code + line[len(_code(line)) :])
         if new != lines:
-            _write_like(path, "\n".join(new))
+            _write_like(path, before, "\n".join(new))
             changed.append(path.relative_to(root).as_posix())
     # The fixer extends an existing dependabot file and never creates one (audit 37-F21); without one the finding stays for the human.
     existing = next((root / rel for rel in _DEPENDABOT if (root / rel).is_file()), None)
     if existing is not None and any(f.rule == "no-actions-update-channel" for f in find_workflow_runner_label_problems(root, min_files=0)):
+        before = existing.read_bytes()
         text = read_source(existing).replace("\r\n", "\n")
         top = [line.split(":", 1)[0] for line in text.split("\n") if line and not line[0].isspace() and not line.startswith("#")]
         if not top or top[-1] != "updates":
             raise CoreError(f"{existing}: `updates:` is not the last top-level key; add the github-actions entry by hand")
-        _write_like(existing, text.rstrip("\n") + "\n" + _DEPENDABOT_ENTRY)
+        _write_like(existing, before, text.rstrip("\n") + "\n" + _DEPENDABOT_ENTRY)
         changed.append(existing.relative_to(root).as_posix())
     return changed
 
@@ -204,7 +208,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             for rel in fix_workflow_runner_labels(args.repo, labels=labels):
                 write_text(f"fixed {rel}" + "\n")
         found = find_workflow_runner_label_problems(args.repo, min_files=0 if args.allow_empty else 1)
-    except (CoreError, ValueError) as exc:
+    except (CoreError, OSError, ValueError) as exc:
         logger.warning("substituted a fallback after %s: %s", type(exc).__name__, exc)
         write_text(err=True, text=f"workflow_runner_labels: {exc}" + "\n")
         return 2 if isinstance(exc, CoreError) else 1

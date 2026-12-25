@@ -16,34 +16,53 @@ the path and line. Whether an unparsable file fails the gate is then a decision 
 from __future__ import annotations
 
 import ast
+import codecs
+import contextlib
 import functools
 import hashlib
 import io
 import os
 import re
+import sys
 import threading
 import time
 import tokenize
+import unicodedata
+import warnings
+import weakref
+from collections import OrderedDict
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
+from .env_values import env_number
 from .errors import SourceParseError, SourceReadError
+from .node_index import nodes_of
 
 PathLike = Union[str, "os.PathLike[str]"]
 
 _PYTHON_SUFFIXES = frozenset({".py", ".pyi", ".pyw"})
 
-# resolved path -> (content digest, source, tree). One entry per path: a changed file replaces its entry
+# resolved path -> (content digest, source, tree), the entry used last at the end. One entry per path: a changed file replaces its entry
 # rather than accumulating stale ones, so the cache is bounded by the corpus size. Keyed on the bytes, not on
 # mtime and size: a same-size rewrite inside one mtime tick would otherwise serve the old tree.
-_CACHE: dict[str, tuple[bytes, str, ast.Module]] = {}
-_LOCK = threading.RLock()  # re-entrant: _note_cost takes it again while parse_source holds it
+_CACHE: "OrderedDict[str, tuple[bytes, str, ast.Module]]" = OrderedDict()
+_LOCK = threading.RLock()  # re-entrant, for a helper that takes it again while its caller holds it
+_FILTERS = threading.Lock()  # warning filters belong to the process: two threads that swap them at once can leave the wrong ones behind
 
-# resolved path -> estimated resident bytes of the entry (its text, its tree and what ``node_index`` derives from the tree: ``memory.TREE_BYTES_PER_SOURCE_BYTE`` per character), and their sum. When the sum passes the budget
-# (``memory.parse_cache_budget_bytes``) the whole cache is dropped, as the bytes cache below is: the trees are cheap to rebuild and a process that scanned two corpora holds gigabytes of them (mlframe: 2.8 GB of trees and 1.3 GB of
-# derived tables for src + tests), which a pool of workers multiplies.
+# key of an entry of ``_CACHE`` -> estimated resident bytes of the entry (its text, its tree and what ``node_index`` derives from the tree:
+# ``memory.TREE_BYTES_PER_SOURCE_BYTE`` per character), and their sum. When the sum passes the budget (``memory.parse_cache_budget_bytes``) the entries used
+# longest ago go: the trees are cheap to rebuild, and a process that scanned two corpora holds gigabytes of them (mlframe: 2.8 GB of trees and 1.3 GB of derived
+# tables for src + tests), which a pool of workers multiplies.
 _COST: dict[str, int] = {}
 _COST_TOTAL = 0
+
+# The entries used last stay whatever the budget is. A gate asks for the tree of the file it works on several times and parses what that file imports in
+# between, and whatever it keeps about a tree (``id(node)``, a weak reference) means nothing in a second tree of the same file.
+_ALWAYS_KEPT = 8
+
+# key and digest of an entry -> its tree, for as long as anybody holds that tree: a file asked for again after its entry was dropped gets the tree in use.
+_IN_USE: "weakref.WeakValueDictionary[str, ast.Module]" = weakref.WeakValueDictionary()
 
 # path as given -> (stat signature, time it was read, cache key, digest). A stable file is recognised by its stat alone, without reading, hashing or resolving it again:
 # a gate suite asks for each of a few thousand files tens of times. The signature is trusted only when the file's mtime is older than the moment it was read by more than
@@ -53,9 +72,10 @@ _FAST: dict[str, tuple[tuple[int, int, int, int], int, str, bytes]] = {}
 _RACY_NS = 3_000_000_000
 _RESOLVED: dict[str, Path] = {}
 
-# module text -> tree, for gates handed a source STRING rather than a path (the same module is judged by many gates in one run). Only module-sized text is kept: a comment
-# body or a one-line annotation is parsed afresh, so the table is bounded by the corpus and never fills with snippets.
-_TEXT_TREES: dict[str, ast.Module] = {}
+# module text -> key of its entry in ``_CACHE``, for gates handed a source STRING rather than a path (the same module is judged by many gates in one run).
+# Only module-sized text is kept: a comment body or a one-line annotation is parsed afresh, so the table never fills with snippets.
+_TEXT_KEYS: dict[str, str] = {}
+_TEXT_KEY = "text:"
 _TEXT_MIN_CHARS = 1000
 
 
@@ -79,8 +99,9 @@ _BYTES_MAX_FILE = 4_000_000
 _BYTES_MAX_TOTAL = 400_000_000
 
 # A file larger than this is refused by the scanning readers (read_source, read_text_if_not_binary, parse_source) instead of being read whole: a 260 MiB
-# file took 780 MiB peak to parse (audit 51-T2). Override with PY_CI_SHARED_MAX_SCANNED_BYTES for a legitimately huge generated module.
-MAX_SCANNED_BYTES = int(os.environ.get("PY_CI_SHARED_MAX_SCANNED_BYTES") or 16 * 1024 * 1024)
+# file took 780 MiB peak to parse (audit 51-T2). Override with PY_CI_SHARED_MAX_SCANNED_BYTES for a legitimately huge generated module: read when a file
+# is, not at import, where a typo in it stopped every pytest run on the machine that loads the plugin.
+MAX_SCANNED_BYTES = 16 * 1024 * 1024
 
 
 @functools.lru_cache(maxsize=8192)  # above the 512-file LRU that thrashed on corpora of 2,000+ files (48-T5); each entry is one file's comments
@@ -88,8 +109,9 @@ def comment_tokens(source: str) -> tuple[tuple[int, str], ...]:
     """``(line, text)`` of every COMMENT token of *source*, in token order (``text`` keeps its ``#``).
 
     Several gates read the comments of the same file in one process, so the tokenizer runs once per source; a source that does not
-    tokenize raises the tokenizer's error, and that error is not cached, so every caller sees it."""
-    return tuple((tok.start[0], tok.string) for tok in tokenize.generate_tokens(io.StringIO(source).readline) if tok.type == tokenize.COMMENT)
+    tokenize raises the tokenizer's error, and that error is not cached, so every caller sees it. The lines are numbered as ``ast`` numbers
+    them: a lone CR ends one too."""
+    return tuple((tok.start[0], tok.string) for tok in tokenize.generate_tokens(io.StringIO(source, newline=None).readline) if tok.type == tokenize.COMMENT)
 
 
 _SOURCE_LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
@@ -102,6 +124,15 @@ def source_lines(source: str) -> tuple[str, ...]:
     Memoised on the text: ``ast.get_source_segment`` re-splits the whole source on every call, which made gates that slice one
     segment per function quadratic in the functions of a file (audit 2026-11-16 48-T1)."""
     return tuple(_SOURCE_LINE.findall(source))
+
+
+def text_lines(source: str) -> list[str]:
+    """The lines of *source* without their endings, numbered as ``ast`` numbers them.
+
+    ``str.splitlines`` also ends a line at a form feed, U+0085, U+2028 and some control characters, so behind one of those every line number of a node
+    points at the wrong line: a marker is not found, or the one of another statement is."""
+    lines = source.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    return lines if lines[-1] else lines[:-1]
 
 
 def segment(lines: "tuple[str, ...] | list[str]", node: ast.AST) -> Optional[str]:
@@ -123,6 +154,78 @@ def segment(lines: "tuple[str, ...] | list[str]", node: ast.AST) -> Optional[str
 def source_segment(source: str, node: ast.AST) -> Optional[str]:
     """``ast.get_source_segment(source, node)`` without re-splitting *source* on every call."""
     return segment(source_lines(source), node)
+
+
+@functools.lru_cache(maxsize=8)
+def code_lines(source: str) -> tuple[str, ...]:
+    """:func:`source_lines` without the comments; the code keeps its columns.
+
+    For a rule that takes a word of the text as evidence that the code is right: ``# TODO: ties get different ranks`` names what the code does
+    not do."""
+    lines = list(source_lines(source))
+    try:
+        comments = comment_tokens(source)
+    except (SyntaxError, tokenize.TokenError):  # best-effort: text that does not tokenize keeps its comments, as before
+        return tuple(lines)
+    for number, comment in comments:
+        before, _, after = lines[number - 1].rpartition(comment)
+        lines[number - 1] = before + after
+    return tuple(lines)
+
+
+def _blank(lines: "list[str]", node: ast.expr) -> None:
+    """Overwrite the text of *node* with spaces, so that the positions behind it stay right."""
+    first, last = node.lineno - 1, (node.end_lineno or node.lineno) - 1
+    for index in range(first, last + 1):
+        raw = lines[index].encode()
+        start = node.col_offset if index == first else 0
+        end = (node.end_col_offset or len(raw)) if index == last else len(raw.rstrip(b"\r\n"))
+        lines[index] = (raw[:start] + b" " * (end - start) + raw[end:]).decode()
+
+
+#: Where one string literal ends and the next begins with nothing but white space between them.
+_ADJACENT = re.compile(r"""("{3}|'{3}|"|')[ \t\r\n\\]+[bBfFrRuU]{0,2}\1""")
+
+
+def code_text(source: str, *nodes: ast.AST) -> str:
+    """The source of *nodes* without comments and docstrings, spelled out, adjacent literals joined (``"wt" "ree"`` is ``"wtree"``), a blank line between
+    two nodes: where a rule may look for a word that clears the code (see :func:`code_lines` and :func:`spelled_out`)."""
+    lines = list(code_lines(source))
+    for node in nodes:
+        for statement in nodes_of(node, ast.Expr):
+            if isinstance(statement.value, ast.Constant) and isinstance(statement.value.value, str):
+                _blank(lines, statement.value)
+    # The position of a function or a class begins behind its decorators, and these hold code too: ``@query("UPDATE ...")``.
+    texts = ["\n".join(segment(lines, part) or "" for part in (*getattr(node, "decorator_list", ()), node)) for node in nodes]
+    return spelled_out("\n\n".join(_ADJACENT.sub("", text) for text in texts))
+
+
+_ESCAPED = re.compile(r"\\\\|\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|([0-7]{1,3})|N\{([^}\n]+)\}|\r?\n)")
+_BEYOND_ASCII = re.compile(r"[^\x00-\x7f]+")
+
+
+def _unescaped(match: "re.Match[str]") -> str:
+    """What one escape of a string literal stands for; an escaped backslash stays as it is, a line continued inside the literal joins."""
+    two, four, eight, octal, name = match.groups()
+    if name:
+        try:
+            return unicodedata.lookup(name)
+        except KeyError:  # best-effort: no such character, so the text is no literal Python would accept
+            return ""
+    digits = two or four or eight
+    if digits or octal:
+        code = int(digits, 16) if digits else int(octal, 8)
+        return chr(code) if code <= sys.maxunicode else ""
+    return match.group() if match.group() == "\\\\" else ""
+
+
+def spelled_out(source: str) -> str:
+    """*source* with the escapes decoded and the letters of its names as Python reads them (NFKC): the text in which to look a word up.
+
+    For a gate that skips a file because its text does not hold a word: ``"\\x2ftmp"`` is ``/tmp`` and ``ｅnviron`` is ``environ``, and the raw text holds
+    neither. Positions move, so nothing else may be read from the result. A word split over two adjacent literals (``"/t" "mp"``) stays split."""
+    text = _ESCAPED.sub(_unescaped, source) if "\\" in source else source
+    return text if text.isascii() else _BEYOND_ASCII.sub(lambda run: unicodedata.normalize("NFKC", run.group()), text)
 
 
 def read_bytes_cached(path: PathLike) -> bytes:
@@ -198,8 +301,9 @@ def _read_scanned(p: Path) -> bytes:
         size = os.stat(p).st_size
     except OSError as exc:
         raise SourceReadError(p, f"cannot read: {exc.strerror or exc}") from exc
-    if size > MAX_SCANNED_BYTES:
-        raise SourceReadError(p, f"larger than {MAX_SCANNED_BYTES} bytes, not scanned")
+    limit = env_number("PY_CI_SHARED_MAX_SCANNED_BYTES", int, least=1, unit="a whole number of bytes") or MAX_SCANNED_BYTES
+    if size > limit:
+        raise SourceReadError(p, f"larger than {limit} bytes, not scanned (PY_CI_SHARED_MAX_SCANNED_BYTES sets the limit)")
     try:
         return read_bytes_cached(p)
     except OSError as exc:
@@ -221,22 +325,69 @@ def read_source(path: PathLike) -> str:
 _BINARY_PROBE_BYTES = 8000
 
 
+#: Byte-order marks of the encodings whose text is full of NUL bytes. UTF-32 comes first: its little-endian mark begins with the one of UTF-16.
+_WIDE_MARKS = ((codecs.BOM_UTF32_LE, "utf-32"), (codecs.BOM_UTF32_BE, "utf-32"), (codecs.BOM_UTF16_LE, "utf-16"), (codecs.BOM_UTF16_BE, "utf-16"))
+
+
+def wide_text(raw: bytes) -> Optional[str]:
+    """The text of UTF-16 or UTF-32 bytes that start with a byte-order mark (what a redirect in Windows PowerShell 5.1 writes), else ``None``."""
+    for mark, encoding in _WIDE_MARKS:
+        if raw.startswith(mark):
+            try:
+                text = raw.decode(encoding)
+            except UnicodeDecodeError:  # best-effort: a binary file that happens to start with these bytes
+                continue
+            return None if "\0" in text else text
+    return None
+
+
 def read_text_if_not_binary(path: PathLike) -> Optional[str]:
     """The decoded text of *path*, or ``None`` when its first bytes hold a NUL (a binary file: an image, an archive, a profile).
 
-    Binary files are not text and not unreadable text, so a gate reading a text corpus skips them instead of reporting them.
-    Undecodable text still raises :class:`SourceReadError`. Shares the bytes cache with :func:`read_source`: one open per file.
+    Binary files are not text and not unreadable text, so a gate reading a text corpus skips them instead of reporting them. UTF-16 and UTF-32 text
+    with a byte-order mark is text. Undecodable text still raises :class:`SourceReadError`. Shares the bytes cache with :func:`read_source`: one open per file.
     """
     p = Path(path)
     raw = _read_scanned(p)
     if b"\x00" in raw[:_BINARY_PROBE_BYTES]:
-        return None
+        return wide_text(raw)
     return _decode(p, raw)
+
+
+@contextlib.contextmanager
+def no_compiler_warnings() -> Iterator[None]:
+    """What Python says about scanned source (an invalid escape, ``x is "a"``) is no business of a gate: it was printed once for each run, and where a test run
+    turns warnings into errors ``ast.parse`` refused the file, which then counted as unparsable."""
+    with _FILTERS, warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        yield
+
+
+def _parse(text: str, filename: str, mode: str) -> Any:
+    """``ast.parse`` under :func:`no_compiler_warnings`. A text that is nested too deeply for the parser (a sum of 3,000 terms in a generated file) is a
+    ``SyntaxError``, like every other text that it cannot read: its own RecursionError or MemoryError ended the whole scan and named no file."""
+    with no_compiler_warnings():
+        try:
+            return ast.parse(text, filename=filename, mode=mode)
+        except (RecursionError, MemoryError) as exc:
+            raise SyntaxError(f"nested too deeply for the parser ({type(exc).__name__})") from exc
+
+
+def quiet_parse(text: str, filename: str = "<unknown>") -> ast.Module:
+    """The tree of module *text*, and one of the caller's own. :func:`parse_text` shares its trees."""
+    tree: ast.Module = _parse(text, filename, "exec")
+    return tree
+
+
+def parse_expression(text: str) -> ast.expr:
+    """The expression that *text* is, such as a quoted annotation. Raises ``SyntaxError`` for any other text."""
+    body: ast.expr = _parse(text, "<unknown>", "eval").body
+    return body
 
 
 def _parse_text(path: Path, text: str) -> ast.Module:
     try:
-        return ast.parse(text, filename=str(path), type_comments=False)
+        return quiet_parse(text, str(path))
     except SyntaxError as exc:
         raise SourceParseError(path, exc.msg or "invalid syntax", exc.lineno) from exc
     except ValueError as exc:  # "source code string cannot contain null bytes" before 3.12
@@ -253,6 +404,7 @@ def _fast_lookup(spath: str, sig: "Optional[tuple[int, int, int, int]]", mtime_n
             return None
         hit = _CACHE.get(fast[2])
         if hit is not None and hit[0] == fast[3]:
+            _CACHE.move_to_end(fast[2])
             return hit[1], hit[2]
     return None
 
@@ -269,7 +421,8 @@ def parse_source(path: PathLike) -> tuple[str, ast.Module]:
 
     The cache key is (resolved path, digest of the file's bytes): a gate suite that runs forty gates over one
     package parses it once, and an edited file is re-parsed however quickly it was rewritten. The returned tree is
-    SHARED between callers; treat it as read-only.
+    SHARED between callers; treat it as read-only. An unchanged file never has two trees in use: whoever asks for it
+    while the first is held gets the first, also when the cache has dropped it.
     """
     p = Path(path)
     spath = os.fspath(path)
@@ -292,45 +445,69 @@ def parse_source(path: PathLike) -> tuple[str, ast.Module]:
     with _LOCK:
         hit = _CACHE.get(key)
         if hit is not None and hit[0] == digest:
+            _CACHE.move_to_end(key)
             return hit[1], hit[2]
         text = _decode(p, raw)
-        tree = _parse_text(p, text)
-        _CACHE[key] = (digest, text, tree)
-        over_budget = _note_cost(key, len(text))
-    if over_budget:
-        clear_parse_cache()  # the caller still holds its tree; only the next reader parses again
+        in_use = f"{key}:{digest.hex()}"
+        tree = _IN_USE.get(in_use) or _parse_text(p, text)
+        _IN_USE[in_use] = tree
+        _keep(key, (digest, text, tree))
     return text, tree
 
 
-def _note_cost(key: str, chars: int) -> bool:
-    """Record the estimated resident size of the entry *key* (called with ``_LOCK`` held); ``True`` when the cache now holds more than its budget."""
+def _keep(key: str, entry: "tuple[bytes, str, ast.Module]") -> None:
+    """Put *entry* into the cache and make room for it (the caller holds ``_LOCK``)."""
     from .memory import TREE_BYTES_PER_SOURCE_BYTE, parse_cache_budget_bytes
 
     global _COST_TOTAL
-    cost = int(chars) * TREE_BYTES_PER_SOURCE_BYTE
-    with _LOCK:
-        _COST_TOTAL += cost - _COST.get(key, 0)
-        _COST[key] = cost
-        total = _COST_TOTAL
+    cost = len(entry[1]) * TREE_BYTES_PER_SOURCE_BYTE
+    _COST_TOTAL += cost - _COST.get(key, 0)
+    _COST[key] = cost
+    _CACHE[key] = entry
+    _CACHE.move_to_end(key)
     budget = parse_cache_budget_bytes()
-    return budget is not None and total > budget
+    if budget is not None and _COST_TOTAL > budget:
+        _make_room(budget)
+
+
+def _make_room(budget: int) -> None:
+    """Drop the entries that were used longest ago until half of *budget* is free, never the last :data:`_ALWAYS_KEPT`.
+
+    The bytes of all files go too: nothing needs them beside a tree, and they are no part of the budget."""
+    global _BYTES_TOTAL, _COST_TOTAL
+    for key in list(_CACHE)[:-_ALWAYS_KEPT]:
+        if _COST_TOTAL <= budget // 2:
+            break
+        _, text, _ = _CACHE.pop(key)
+        _COST_TOTAL -= _COST.pop(key)
+        if key.startswith(_TEXT_KEY):
+            del _TEXT_KEYS[text]
+    _BYTES.clear()
+    _BYTES_TOTAL = 0
 
 
 def parse_text(text: str, filename: str = "<unknown>") -> ast.Module:
     """The AST of module *text*, shared between callers while the text is the same (module-sized text only); the tree is READ-ONLY.
 
-    The string counterpart of :func:`parse_source` for a gate that is handed source text. It raises ``SyntaxError`` / ``ValueError`` exactly as ``ast.parse`` does, so a caller keeps
-    its own decision about an unparsable text. *filename* is only for the error message and the nodes' ``filename``; a text that was already parsed returns the first tree.
+    The string counterpart of :func:`parse_source` for a gate that is handed source text. It raises ``SyntaxError`` / ``ValueError`` as
+    ``ast.parse`` does, so a caller keeps its own decision about an unparsable text. *filename* is only for the error message and the nodes'
+    ``filename``; a text that was already parsed returns the first tree.
     """
     if len(text) < _TEXT_MIN_CHARS:
-        return ast.parse(text, filename=filename)
+        return quiet_parse(text, filename)
     with _LOCK:
-        hit = _TEXT_TREES.get(text)
-    if hit is not None:
-        return hit
-    tree = ast.parse(text, filename=filename)
+        known = _TEXT_KEYS.get(text)
+        if known is not None:
+            _CACHE.move_to_end(known)
+            return _CACHE[known][2]
+    digest = hashlib.blake2b(text.encode("utf-8", "surrogatepass"), digest_size=16)
+    key = _TEXT_KEY + digest.hexdigest()
+    tree = _IN_USE.get(key) or quiet_parse(text, filename)
     with _LOCK:
-        return _TEXT_TREES.setdefault(text, tree)
+        tree = _IN_USE.setdefault(key, tree)  # another thread may have parsed the same text meanwhile
+        _TEXT_KEYS.setdefault(text, key)
+        _keep(key, (digest.digest(), text, tree))
+    return tree
 
 
 def parse_file(path: PathLike) -> ast.Module:
@@ -367,13 +544,15 @@ def clear_parse_cache() -> None:
         _COST.clear()
         _COST_TOTAL = 0
         _FAST.clear()
+        _IN_USE.clear()
         _RESOLVED.clear()
-        _TEXT_TREES.clear()
+        _TEXT_KEYS.clear()
     node_index.clear()
     corpus.clear_listing_cache()
 
 
 def parse_cache_size() -> int:
+    """How many modules the parse cache holds, files and texts."""
     with _LOCK:
         return len(_CACHE)
 

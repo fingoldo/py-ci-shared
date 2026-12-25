@@ -1,4 +1,4 @@
-"""Boolean environment flags read by hand, each with its own idea of what "on" means.
+"""Switches and numbers from the environment, each read by hand with its own idea of what a typo means.
 
 ``not os.environ.get(NAME)`` treats any non-empty value as on, so setting the flag to ``0`` turns it on. ``lower() in
 {"1", "true", "yes"}`` silently ignores ``on``. ``== "1"`` ignores everything else. The shipped instance had all three in
@@ -16,25 +16,40 @@ Usage from a repository's meta tests::
 
     def test_env_flags_go_through_env_flag():
         assert_env_flags_use_one_parser(files=SRC_FILES, repo_root=REPO_ROOT, prefixes=("MYPROJ_",), allowed={})
+
+**Numbers** have a check of their own, :func:`assert_env_numbers_answer_a_typo`: ``int(...)`` or ``float(...)`` of an environment value has to answer a text
+that is no number. ``int(os.environ["PORT"])`` ends in ``invalid literal for int() with base 10: '80a'``, which names no variable. ``except ValueError:
+return 4`` and ``int(raw) if raw.isdigit() else 4`` take the default without a word: a worker limit written as ``one`` limited nothing. An answer is
+an exception, a log line above debug, a printed line or a message that is built, in the handler or in a branch of the test, or a message anywhere in the
+function that shows the variable and its text. Not followed: a value that goes through another function first.
 """
 
 from __future__ import annotations
 
 import ast
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 
-from ._core import ImportAliases, ScanResult, scan_python
+from ._core.ast_try import TRY_NODES
+from ._core import ImportAliases, ScanResult, nodes_of, parent_of, scan_python
+from ._core.node_index import child_nodes
 from ._core.node_index import walk as _fast_walk
+from ._core.scopes import SCOPE_TYPES, own_nodes
+from ._core.shared_helpers import argument, constant_of, final_name, leaves, value_behind
+from ._core.source import spelled_out
 
-__all__ = ["EnvFlagRead", "find_hand_parsed_env_flags", "assert_env_flags_use_one_parser"]
-
-_GETTERS = frozenset({"getenv", "environ"})
+__all__ = [
+    "EnvFlagRead",
+    "assert_env_flags_use_one_parser",
+    "assert_env_numbers_answer_a_typo",
+    "find_env_numbers_without_answer",
+    "find_hand_parsed_env_flags",
+]
 
 
 class EnvFlagRead:
-    """One hand-parsed boolean env read: where it is, which variable, and what shape the parse took."""
+    """One env read parsed by hand: where it is, which variable, and what shape the parse took."""
 
     __slots__ = ("function", "lineno", "path", "shape", "var")
 
@@ -59,65 +74,36 @@ _NOT_A_FLAG = re.compile(
 )
 
 
+#: What leaves a word the same word.
+_TIDIES = frozenset({"strip", "lstrip", "rstrip", "lower", "upper", "casefold"})
+
+
 class _Ctx:
-    """What a file binds that makes an env read recognisable behind a name: ``env = os.environ``, ``N = "MY_F"``, ``v = os.environ.get(N)``."""
+    """Which variable an expression reads from the environment, also behind a name: ``env = os.environ``, ``N = "MY_F"``, ``v = os.environ.get(N)``."""
 
     def __init__(self, tree: ast.Module, prefixes: Sequence[str]) -> None:
+        self.tree = tree
         self.prefixes = tuple(p.lower() for p in prefixes)
-        self.strings: dict[str, str] = {}
-        self.environ_names: set[str] = {"environ"}
-        self.getenv_names: set[str] = {"getenv"}
-        # `from os import environ as E` and `from os import getenv as ge` read the same environment
-        aliases = ImportAliases.from_tree(tree)
-        self.environ_names |= {local for local, target in aliases.mapping.items() if target == "os.environ"}
-        self.getenv_names |= {local for local, target in aliases.mapping.items() if target == "os.getenv"}
-        self.bound: dict[str, str] = {}
-        counts: dict[str, int] = {}
-        pending: list[tuple[str, ast.AST]] = []
-        for node in _fast_walk(tree):
-            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-                name = node.targets[0].id
-                counts[name] = counts.get(name, 0) + 1
-                if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
-                    self.strings[name] = node.value.value
-                elif _is_environ(node.value, self.environ_names):
-                    self.environ_names.add(name)
-                else:
-                    pending.append((name, node.value))
-            elif isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name):
-                counts[node.target.id] = counts.get(node.target.id, 0) + 1
-                pending.append((node.target.id, node.value))
-            elif isinstance(node, (ast.AugAssign, ast.AnnAssign, ast.For)) and isinstance(node.target, ast.Name):
-                name = node.target.id
-                counts[name] = counts.get(name, 0) + 2  # rebound by something else: not a single assignment
-        for name, value in pending:
-            var = self.read(value)
-            if var is not None and counts.get(name) == 1:
-                self.bound[name] = var
+        self.aliases = ImportAliases.from_tree(tree)
 
     def read(self, node: ast.AST) -> str | None:
         """The variable name when ``node`` reads the environment for one of the prefixes (directly, through a walrus, or through a once-assigned local)."""
         target = node
-        while isinstance(target, ast.Call) and isinstance(target.func, ast.Attribute) and target.func.attr in {"strip", "lower", "upper", "casefold"}:
+        while isinstance(target, ast.Call) and isinstance(target.func, ast.Attribute) and target.func.attr in _TIDIES:
             target = target.func.value
         if isinstance(target, ast.NamedExpr):
             return self.read(target.value)
         if isinstance(target, ast.Name):
-            return self.bound.get(target.id)
+            value = value_behind(target, self.tree)
+            return None if isinstance(value, ast.Name) else self.read(value)
         name = None
         if isinstance(target, ast.Call):
-            func = target.func
-            attr = getattr(func, "attr", getattr(func, "id", None))
-            if isinstance(func, ast.Name) and func.id in self.getenv_names:
-                attr = "getenv"
-            if attr in {"getenv", "get"} and target.args:
-                ok = attr == "getenv" or _is_environ(getattr(func, "value", None), self.environ_names)
-                name = self._key(target.args[0]) if ok else None
-        elif isinstance(target, ast.Subscript) and _is_environ(target.value, self.environ_names):
-            name = self._key(target.slice)
-        if name is None or not any(name.lower().startswith(p) for p in self.prefixes):
-            return None
-        return name
+            key, what = argument(target, 0, "key"), self.aliases.called(target)
+            if key is not None and (what == "getenv" or (what == "get" and isinstance(target.func, ast.Attribute) and self.is_environ(target.func.value))):
+                name = self.key(key)
+        elif isinstance(target, ast.Subscript) and self.is_environ(target.value):
+            name = self.key(target.slice)
+        return name if name is not None and self.is_ours(name) else None
 
     def unnamed_read(self, node: ast.AST) -> str | None:
         """The source of the name, in angle brackets, when ``node`` reads a variable whose name the file does not spell out (held in an attribute or a parameter).
@@ -125,34 +111,33 @@ class _Ctx:
         Only for a comparison with boolean words, which says by itself that the value is a flag.
         """
         target = node
-        while isinstance(target, ast.Call) and isinstance(target.func, ast.Attribute) and target.func.attr in {"strip", "lower", "upper", "casefold"}:
+        while isinstance(target, ast.Call) and isinstance(target.func, ast.Attribute) and target.func.attr in _TIDIES:
             target = target.func.value
         key: ast.expr | None = None
-        if isinstance(target, ast.Call) and target.args:
-            func = target.func
-            attr = getattr(func, "attr", getattr(func, "id", None))
-            if (isinstance(func, ast.Name) and func.id in self.getenv_names) or attr == "getenv":
-                key = target.args[0]
-            elif attr == "get" and _is_environ(getattr(func, "value", None), self.environ_names):
-                key = target.args[0]
-        elif isinstance(target, ast.Subscript) and _is_environ(target.value, self.environ_names):
+        if isinstance(target, ast.Call):
+            what = self.aliases.called(target)
+            if what == "getenv" or (what == "get" and isinstance(target.func, ast.Attribute) and self.is_environ(target.func.value)):
+                key = argument(target, 0, "key")
+        elif isinstance(target, ast.Subscript) and self.is_environ(target.value):
             key = target.slice
-        if key is None or self._key(key) is not None:
+        if key is None or self.key(key) is not None:
             return None
         return f"<{ast.unparse(key)}>"
 
-    def _key(self, node: ast.AST) -> str | None:
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            return node.value
-        if isinstance(node, ast.Name):
-            return self.strings.get(node.id)
+    def key(self, node: ast.expr) -> str | None:
+        """The name of the variable that *node* spells; the literal start of ``f"MY_{name}"`` decides whether it is ours."""
+        constant = constant_of(node, self.tree)
+        if constant is not None:
+            return constant.value if isinstance(constant.value, str) else None
         if isinstance(node, ast.JoinedStr) and node.values and isinstance(node.values[0], ast.Constant) and isinstance(node.values[0].value, str):
-            return node.values[0].value + "*"  # f"MY_{name}": the literal prefix decides whether it is ours
+            return node.values[0].value + "*"
         return None
 
+    def is_ours(self, name: str) -> bool:
+        return name.lower().startswith(self.prefixes)
 
-def _is_environ(node: ast.AST | None, names: set[str]) -> bool:
-    return getattr(node, "attr", getattr(node, "id", None)) in names
+    def is_environ(self, node: ast.expr) -> bool:
+        return self.aliases.is_called(value_behind(node, self.tree), "environ")
 
 
 def _boolean_literals(node: ast.AST) -> bool:
@@ -169,9 +154,9 @@ def _int_argument(node: ast.AST) -> ast.expr | None:
 
 
 def _compare_shape(node: ast.Compare, ctx: _Ctx) -> list[tuple[str, str]]:
-    if isinstance(node.ops[0], (ast.In, ast.NotIn)) and _is_environ(node.comparators[0], ctx.environ_names):
-        key = ctx._key(node.left)
-        if key is not None and any(key.lower().startswith(p) for p in ctx.prefixes):
+    if isinstance(node.ops[0], (ast.In, ast.NotIn)) and ctx.is_environ(node.comparators[0]):
+        key = ctx.key(node.left)
+        if key is not None and ctx.is_ours(key):
             return [(key, "presence test (`X in os.environ`: FLAG=0 turns it on)")]
         return []
     inner = _int_argument(node.left)
@@ -192,24 +177,35 @@ def _compare_shape(node: ast.Compare, ctx: _Ctx) -> list[tuple[str, str]]:
     return []
 
 
+def _tested(condition: ast.expr, shape: str, ctx: _Ctx) -> list[tuple[str, str]]:
+    """The env read whose truth decides *condition*: itself, or the last operand of its ``and``/``or`` (the other operands are judged with that node)."""
+    while isinstance(condition, ast.BoolOp):
+        if _supplies_a_default(condition):
+            return []
+        condition, shape = condition.values[-1], "truthiness in and/or"
+    var = ctx.read(condition)
+    return [(var, shape)] if var else []
+
+
+def _supplies_a_default(node: ast.BoolOp) -> bool:
+    """``read or "auto"``: a selector, not a flag."""
+    return any(isinstance(v, ast.Constant) and isinstance(v.value, str) and v.value.lower() not in _BOOL_WORDS for v in node.values)
+
+
 def _boolean_shapes(node: ast.AST, ctx: _Ctx) -> list[tuple[str, str]]:
     """``(var, shape)`` for each env read *node* uses as a boolean, in source order."""
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
-        var = ctx.read(node.operand)
-        return [(var, "not <read>")] if var else []
-    if isinstance(node, ast.BoolOp):
-        if any(isinstance(v, ast.Constant) and isinstance(v.value, str) and v.value.lower() not in _BOOL_WORDS for v in node.values):
-            return []  # `read or "auto"` supplies a default string: a selector, not a flag
-        return [(var, "truthiness in and/or") for var in (ctx.read(value) for value in node.values) if var]
+        return _tested(node.operand, "not <read>", ctx)
+    if isinstance(node, ast.BoolOp) and not _supplies_a_default(node):
+        # `given or read` hands the last one on, untested; a bracket before it is tested as a whole.
+        return [hit for value in node.values[:-1] for hit in _tested(value, "truthiness in and/or", ctx)]
     if isinstance(node, (ast.If, ast.While, ast.IfExp)):
-        var = ctx.read(node.test)
-        return [(var, "truthiness in a condition")] if var else []
+        return _tested(node.test, "truthiness in a condition", ctx)
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "bool" and len(node.args) == 1:
         inner = node.args[0]
         while isinstance(inner, ast.Call) and isinstance(inner.func, ast.Name) and inner.func.id == "int" and len(inner.args) == 1:
             inner = inner.args[0]  # bool(int(read)): the ad-hoc "0/1" parse
-        var = ctx.read(inner)
-        return [(var, "bool(<read>)")] if var else []
+        return _tested(inner, "bool(<read>)", ctx)
     if isinstance(node, ast.Compare) and node.comparators:
         return _compare_shape(node, ctx)
     return []
@@ -250,9 +246,8 @@ def _numeric_vars(tree: ast.Module, ctx: _Ctx) -> frozenset[str]:
         if id(node) in switch_parses or id(node) in compared_ints:
             continue
         for value in _consumed_values(node):
-            var = ctx.read(value)
-            if var is not None:
-                out.add(var)
+            parts = value.values if isinstance(value, ast.BoolOp) else [value]  # Path(read or default)
+            out.update(var for var in map(ctx.read, parts) if var is not None)
     return frozenset(out)
 
 
@@ -266,12 +261,144 @@ def _boolean_contexts(tree: ast.Module, prefixes: Sequence[str]):
                 yield node, var, shape
 
 
-def _reads_in(tree: ast.Module, rel: str, prefixes: Sequence[str]) -> list[EnvFlagRead]:
+#: Tests that a text is a number, of the text itself or of a pattern: ``raw.isdigit()``, ``DIGITS.fullmatch(raw)``.
+_NUMBER_TESTS = frozenset({"isdigit", "isdecimal", "isnumeric", "fullmatch", "match"})
+#: A call that somebody hears of: a log line above debug, a printed line, the end of the program or of a test.
+_HEARD = re.compile(r"warn|error|exception|critical|fatal|info|log|print|write|echo|say|exit|abort|fail|skip|report|notify", re.IGNORECASE)
+_CATCH_A_TYPO = frozenset({"ValueError", "Exception", "BaseException"})
+
+
+def _is_built_message(node: ast.AST, var: str) -> bool:
+    """``"... %r" % raw``, ``"...{}".format(raw)``, or a text that names the variable *var*."""
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+        return isinstance(node.left, ast.Constant) and isinstance(node.left.value, str)
+    if isinstance(node, ast.Call) and final_name(node.func) == "format":
+        return isinstance(getattr(node.func, "value", None), ast.Constant)
+    return bool(var) and isinstance(node, ast.Constant) and isinstance(node.value, str) and var in node.value
+
+
+def _answers(nodes: Iterable[ast.AST], var: str = "") -> bool:
+    """Whether this code tells somebody: an exception, a call such as ``logger.warning``, or a message that is put together."""
+    parts = [part for node in nodes for part in _fast_walk(node)]
+    return any(isinstance(p, (ast.Raise, ast.Assert, ast.JoinedStr)) or _is_heard(p) or _is_built_message(p, var) for p in parts)
+
+
+def _is_heard(node: ast.AST) -> bool:
+    return isinstance(node, ast.Call) and _HEARD.search(final_name(node.func) or "") is not None
+
+
+def _shown_in_a_message(scope: ast.AST, var: str, ctx: _Ctx) -> bool:
+    """Whether *scope* shows somebody the variable and its text, wherever that stands: ``logger.warning("MY_SHARE=%r is no share", raw)`` below the ``try``.
+
+    ``raise SystemExit("MY_SHARE is not set")`` shows no text: it answers another question.
+    """
+    for node in own_nodes(child_nodes(scope), SCOPE_TYPES):
+        if isinstance(node, ast.Raise) or _is_heard(node):
+            parts = list(_fast_walk(node))
+            if any(isinstance(p, ast.Constant) and isinstance(p.value, str) and var in p.value for p in parts) and any(ctx.read(p) == var for p in parts):
+                return True
+    return False
+
+
+def _catches_a_typo(kinds: ast.expr | None, tree: ast.Module) -> bool:
+    if kinds is None:
+        return True
+    value = value_behind(kinds, tree)
+    return any(final_name(kind) in _CATCH_A_TYPO for kind in (value.elts if isinstance(value, ast.Tuple) else [value]))
+
+
+def _around(call: ast.Call, var: str, ctx: _Ctx) -> str | None:
+    """What the ``try`` or the ``suppress`` around *call* does with a typo: ``""`` when it answers, ``None`` when nothing catches the error."""
+    child: ast.AST = call
+    parent = parent_of(ctx.tree, call)
+    while parent is not None and not isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        if isinstance(parent, TRY_NODES) and any(child is statement for statement in parent.body):
+            handler = next((h for h in parent.handlers if _catches_a_typo(h.type, ctx.tree)), None)
+            if handler is not None:
+                return "" if _answers(handler.body, var) else "the handler takes another value without a word"
+        if isinstance(parent, (ast.With, ast.AsyncWith)):
+            managers = [item.context_expr for item in parent.items if isinstance(item.context_expr, ast.Call)]
+            if any(ctx.aliases.is_called(m, "suppress") and any(_catches_a_typo(kind, ctx.tree) for kind in m.args) for m in managers):
+                return "suppress() drops the value without a word"
+        child, parent = parent, parent_of(ctx.tree, parent)
+    return None
+
+
+def _asks_for_a_number(node: ast.AST, var: str, ctx: _Ctx) -> bool:
+    """``raw.isdigit()``, ``DIGITS.fullmatch(raw)`` or ``raw in ("1", "2")`` for the variable *var*."""
+    if isinstance(node, ast.Call) and final_name(node.func) in _NUMBER_TESTS:
+        texts = [*node.args, *([node.func.value] if isinstance(node.func, ast.Attribute) else [])]
+        return any(ctx.read(text) == var for text in texts)
+    return isinstance(node, ast.Compare) and isinstance(node.ops[0], (ast.In, ast.NotIn)) and ctx.read(node.left) == var
+
+
+def _for_a_typo(branch: ast.If | ast.IfExp, asked: ast.AST, ctx: _Ctx) -> list[ast.AST]:
+    """The code that runs when the test *asked* of *branch* says "no number"."""
+    negated = isinstance(asked, ast.Compare) and isinstance(asked.ops[0], ast.NotIn)
+    node = parent_of(ctx.tree, asked)
+    while asked is not branch.test and node is not None and node is not branch:
+        negated ^= isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not)
+        node = parent_of(ctx.tree, node)
+    if isinstance(branch, ast.IfExp):
+        return [branch.body if negated else branch.orelse]
+    if negated:
+        return list(branch.body)
+    if branch.orelse or not leaves(branch.body, ctx.aliases):
+        return list(branch.orelse)
+    owner = parent_of(ctx.tree, branch)
+    blocks = [block for _, block in ast.iter_fields(owner) if isinstance(block, list) and any(s is branch for s in block)] if owner is not None else []
+    return [s for block in blocks for s in block[next(i for i, s in enumerate(block) if s is branch) + 1 :]]
+
+
+def _tested_before(scope: ast.AST, var: str, ctx: _Ctx) -> str | None:
+    """What the test of the text in *scope* does with a typo: ``""`` when it answers, ``None`` when nothing asks for a number."""
+    answer = None
+    for node in own_nodes(child_nodes(scope), SCOPE_TYPES):
+        if not _asks_for_a_number(node, var, ctx):
+            continue
+        branch: ast.AST | None = node
+        while branch is not None and branch is not scope and not isinstance(branch, (ast.If, ast.IfExp, ast.Assert)):
+            branch = parent_of(ctx.tree, branch)
+        if isinstance(branch, ast.Assert) or (isinstance(branch, (ast.If, ast.IfExp)) and _answers(_for_a_typo(branch, node, ctx))):
+            return ""
+        answer = "the test of the text drops a typo without a word"
+    return answer
+
+
+def _unanswered_numbers(tree: ast.Module, prefixes: Sequence[str]) -> Iterable[tuple[ast.expr, str, str]]:
+    """``(call, var, what a typo does)`` for each number that the environment gives and that a typo changes without an answer."""
+    ctx = _Ctx(tree, prefixes)
+    for call in nodes_of(tree, ast.Call):
+        if not (isinstance(call.func, ast.Name) and call.func.id in {"int", "float"} and call.args):
+            continue
+        texts = call.args[0].values if isinstance(call.args[0], ast.BoolOp) else call.args[:1]  # int(raw or "4")
+        var = next((v for v in map(ctx.read, texts) if v), None)
+        if var is None:
+            continue
+        scope: ast.AST = call
+        while not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.Module)):
+            scope = parent_of(tree, scope) or tree
+        what = _around(call, var, ctx)
+        if what is None:
+            what = _tested_before(scope, var, ctx)
+        if what is None:
+            what = f"{call.func.id}() ends in a ValueError that does not name the variable"
+        if what and not _shown_in_a_message(scope, var, ctx):
+            yield call, var, what
+
+
+_Reads = Iterable[tuple[ast.expr, str, str]]
+
+
+def _reads_in(tree: ast.Module, rel: str, reads: _Reads) -> list[EnvFlagRead]:
+    reads = list(reads)
+    if not reads:
+        return []
     owner: dict[int, str] = {}
-    for func in (n for n in _fast_walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
+    for func in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
         for child in _fast_walk(func):
             owner.setdefault(id(child), func.name)
-    return [EnvFlagRead(rel, owner.get(id(node), "<module>"), node.lineno, var, shape) for node, var, shape in _boolean_contexts(tree, prefixes)]
+    return [EnvFlagRead(rel, owner.get(id(node), "<module>"), node.lineno, var, shape) for node, var, shape in reads]
 
 
 def _dedup(out: list[EnvFlagRead]) -> list[EnvFlagRead]:
@@ -285,13 +412,47 @@ def _scan(files: Iterable[Path], repo_root: Path) -> ScanResult:
     return scan_python([Path(f) for f in files], root=Path(repo_root).resolve(), min_files=0)
 
 
+def _found(scan: ScanResult, prefixes: Sequence[str], judge: Callable[[ast.Module, Sequence[str]], _Reads]) -> list[EnvFlagRead]:
+    named = [f for f in scan if any(word in spelled_out(f.source) for word in ("environ", "getenv"))]
+    return _dedup([r for f in named for r in _reads_in(f.tree, f.rel, judge(f.tree, prefixes))])
+
+
 def find_hand_parsed_env_flags(files: Iterable[Path], repo_root: Path, prefixes: Sequence[str]) -> list[EnvFlagRead]:
     """Every boolean-context read of a ``prefixes`` environment variable that does not go through a shared parser.
 
     Files that cannot be read or parsed yield nothing here; :func:`assert_env_flags_use_one_parser` reports them.
     """
-    scan = _scan(files, repo_root)
-    return _dedup([r for f in scan for r in _reads_in(f.tree, f.rel, prefixes)])
+    return _found(_scan(files, repo_root), prefixes, _boolean_contexts)
+
+
+def find_env_numbers_without_answer(files: Iterable[Path], repo_root: Path, prefixes: Sequence[str]) -> list[EnvFlagRead]:
+    """Every ``int(...)`` or ``float(...)`` of a ``prefixes`` environment variable that gives a text without a number no answer; ``shape`` says what it does.
+
+    Files that cannot be read or parsed yield nothing here; :func:`assert_env_numbers_answer_a_typo` reports them.
+    """
+    return _found(_scan(files, repo_root), prefixes, _unanswered_numbers)
+
+
+def _fail_unless_allowed(
+    scan: ScanResult, reads: list[EnvFlagRead], allowed: Mapping[str, str] | None, min_files: int, allow_unparsed: bool, what: str, stale_text: str
+) -> None:
+    allowed = dict(allowed or {})
+    empty = sorted(k for k, v in allowed.items() if not str(v).strip())
+    if empty:
+        raise AssertionError(f"allowed env variables need a reason: {empty}")
+    if scan.parsed_count < min_files:
+        raise AssertionError(f"parsed only {scan.parsed_count} files (< {min_files}); the scan lost its subject")
+    bad = [r for r in reads if r.var not in allowed]
+    stale = sorted(set(allowed) - {r.var for r in reads})
+    msgs = []
+    if scan.unparsed and not allow_unparsed:
+        msgs.append("files that could not be read or parsed, so their env reads were not checked: " + "; ".join(u.render() for u in scan.unparsed))
+    if bad:
+        msgs.append(what + "; ".join(map(repr, bad)))
+    if stale and not scan.unparsed:
+        msgs.append(f"{stale_text}: {stale}")
+    if msgs:
+        raise AssertionError("\n".join(msgs))
 
 
 def assert_env_flags_use_one_parser(
@@ -308,25 +469,25 @@ def assert_env_flags_use_one_parser(
     to another tool); an empty reason is rejected, and an entry with nothing left to excuse must be removed.
     ``min_files`` is a floor on the files that PARSED.
     """
-    allowed = dict(allowed or {})
-    empty = sorted(k for k, v in allowed.items() if not str(v).strip())
-    if empty:
-        raise AssertionError(f"allowed env flags need a reason: {empty}")
     scan = _scan(files, repo_root)
-    if scan.parsed_count < min_files:
-        raise AssertionError(f"parsed only {scan.parsed_count} files (< {min_files}); the scan lost its subject")
-    reads = _dedup([r for f in scan for r in _reads_in(f.tree, f.rel, prefixes)])
-    bad = [r for r in reads if r.var not in allowed]
-    stale = sorted(set(allowed) - {r.var for r in reads})
-    msgs = []
-    if scan.unparsed and not allow_unparsed:
-        msgs.append("files that could not be read or parsed, so their env reads were not checked: " + "; ".join(u.render() for u in scan.unparsed))
-    if bad:
-        msgs.append(
-            "boolean env flags parsed by hand (each spelling of 'on' differs; route them through one shared "
-            "env_flag(name, default)): " + "; ".join(map(repr, bad))
-        )
-    if stale and not scan.unparsed:
-        msgs.append(f"allowed env flags that are no longer read by hand: {stale}")
-    if msgs:
-        raise AssertionError("\n".join(msgs))
+    what = "boolean env flags parsed by hand (each spelling of 'on' differs; route them through one shared env_flag(name, default)): "
+    reads = _found(scan, prefixes, _boolean_contexts)
+    _fail_unless_allowed(scan, reads, allowed, min_files, allow_unparsed, what, "allowed env flags that are no longer read by hand")
+
+
+def assert_env_numbers_answer_a_typo(
+    files: Iterable[Path],
+    repo_root: Path,
+    prefixes: Sequence[str],
+    allowed: Mapping[str, str] | None = None,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+) -> None:
+    """Fail on a number from the environment that a typo crashes or replaces without a word, and on any file that could not be read or parsed.
+
+    ``allowed``, ``min_files`` and ``allow_unparsed`` as in :func:`assert_env_flags_use_one_parser`.
+    """
+    scan = _scan(files, repo_root)
+    what = "numbers from the environment that give a typo no answer (read them through one helper that names the variable, its value and the number used): "
+    reads = _found(scan, prefixes, _unanswered_numbers)
+    _fail_unless_allowed(scan, reads, allowed, min_files, allow_unparsed, what, "allowed env numbers that answer a typo now, or are no longer read")

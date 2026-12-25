@@ -1,12 +1,12 @@
-"""(internal) part of pyutilz.dev.code_audit; see package __init__ for docs."""
+"""(internal) part of py_ci_shared.code_audit; see package __init__ for docs."""
 
 from __future__ import annotations
 
 import ast
 from pathlib import Path
 
+from .._core.aliases import ImportAliases
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, _subscript_index, walk_nodes
-from .._core.call_names import call_name as _call_name
 
 __all__ = ["scan_dead_endpoint_parameters"]
 
@@ -27,21 +27,24 @@ def _is_route(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     return False
 
 
-def _annotated_source(annotation: ast.expr | None) -> str:
+def _source_of(node: ast.expr | None, aliases: ImportAliases) -> str:
+    """The request source that a call like ``Query(...)`` names, else ``""``; ``Path`` of pathlib is none."""
+    if not isinstance(node, ast.Call) or aliases.qualified_name(node) == "pathlib.Path":
+        return ""
+    written = (node.func.id,) if isinstance(node.func, ast.Name) else ()  # ``QueryParam as Query``
+    return next((name for name in (*aliases.called_names(node), *written) if name in _REQUEST_SOURCES), "")
+
+
+def _annotated_source(annotation: ast.expr | None, aliases: ImportAliases) -> str:
     """The request source named in ``Annotated[T, Query(...)]`` metadata, else ``""``."""
-    if not isinstance(annotation, ast.Subscript):
+    if not isinstance(annotation, ast.Subscript) or not aliases.is_called(annotation.value, "Annotated"):
         return ""
     index = _subscript_index(annotation)  # 3.8 wraps the tuple in ast.Index; reading .slice directly never saw it
-    if not isinstance(index, ast.Tuple):
-        return ""
-    head = annotation.value
-    head_name = head.id if isinstance(head, ast.Name) else head.attr if isinstance(head, ast.Attribute) else ""
-    if head_name != "Annotated":
-        return ""
-    return next((_call_name(m) for m in index.elts[1:] if _call_name(m) in _REQUEST_SOURCES), "")
+    sources = [_source_of(item, aliases) for item in index.elts[1:]] if isinstance(index, ast.Tuple) else []
+    return next(filter(None, sources), "")
 
 
-def _request_bound_params(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> list[tuple[ast.arg, str]]:
+def _request_bound_params(fn: ast.FunctionDef | ast.AsyncFunctionDef, aliases: ImportAliases) -> list[tuple[ast.arg, str]]:
     """``(parameter, source)`` for each parameter bound from the request by a default or an ``Annotated`` marker."""
     args = fn.args
     positional = args.posonlyargs + args.args
@@ -51,7 +54,7 @@ def _request_bound_params(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> list[tu
     for arg, default in pairs:
         if arg.arg.startswith("_"):
             continue
-        source = _call_name(default) if default is not None and _call_name(default) in _REQUEST_SOURCES else _annotated_source(arg.annotation)
+        source = _source_of(default, aliases) or _annotated_source(arg.annotation, aliases)
         if source:
             out.append((arg, source))
     return out
@@ -98,10 +101,11 @@ def scan_dead_endpoint_parameters(
         # None, so a "have I read it yet" guard could not tell the two apart.
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
+        aliases = ImportAliases.from_tree(tree)
         for fn in walk_tree(tree):
             if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) or not _is_route(fn):
                 continue
-            params = _request_bound_params(fn)
+            params = _request_bound_params(fn, aliases)
             if not params:
                 continue
             loaded = _loaded_names(fn)

@@ -9,9 +9,10 @@ from typing import Optional, Union
 
 from ._core import Finding
 from ._core.node_index import walk as _fast_walk
+from ._core.vocabulary import BROAD_EXCEPTIONS, EXIT_BUILTINS, IMPORT_ERRORS
 
-_IMPORT_ERRORS = frozenset({"ImportError", "ModuleNotFoundError", "Exception", "BaseException"})
-_EXIT_CALLS = frozenset({"sys.exit", "exit", "quit", "os._exit", "SystemExit"})
+_CATCHES_A_FAILED_IMPORT = IMPORT_ERRORS | BROAD_EXCEPTIONS
+_EXIT_CALLS = EXIT_BUILTINS | {"sys.exit", "os._exit", "SystemExit"}
 
 
 def _imports_shared(stmts: Sequence[ast.stmt]) -> bool:
@@ -46,7 +47,7 @@ def _catches_import_error(handler: ast.ExceptHandler) -> bool:
     if handler.type is None:
         return True
     types = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
-    return any((t.attr if isinstance(t, ast.Attribute) else getattr(t, "id", "")) in _IMPORT_ERRORS for t in types)
+    return any((t.attr if isinstance(t, ast.Attribute) else getattr(t, "id", "")) in _CATCHES_A_FAILED_IMPORT for t in types)
 
 
 def _exit_code_zero(call: ast.Call) -> bool:

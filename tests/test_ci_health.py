@@ -321,10 +321,10 @@ def test_default_api_reads_private_repos_only_with_the_consumer_token(env, priva
 
 
 def test_default_api_falls_back_to_gh_then_anonymous(monkeypatch):
-    monkeypatch.setattr(ci_health.shutil, "which", lambda name: "/usr/bin/gh")
+    monkeypatch.setattr(ci_health, "find_program", lambda name: "/usr/bin/gh")
     api, ok = ci_health.default_api({})
     assert ok and api.__qualname__.startswith("gh_api")
-    monkeypatch.setattr(ci_health.shutil, "which", lambda name: None)
+    monkeypatch.setattr(ci_health, "find_program", lambda name: None)
     api, ok = ci_health.default_api({})
     assert not ok and api.__qualname__.startswith("urllib_api")
 

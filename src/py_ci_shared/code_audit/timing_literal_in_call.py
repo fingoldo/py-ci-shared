@@ -1,12 +1,12 @@
-"""(internal) part of pyutilz.dev.code_audit; see package __init__ for docs."""
+"""(internal) part of py_ci_shared.code_audit; see package __init__ for docs."""
 
 from __future__ import annotations
 
 import ast
 from pathlib import Path
 
+from .._core.aliases import ImportAliases
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
-from .._core.call_names import call_name_or_none as _call_name
 
 __all__ = ["scan_timing_literal_in_call"]
 
@@ -23,6 +23,7 @@ __all__ = ["scan_timing_literal_in_call"]
 # literals assigned to a name or used as a parameter default.
 
 _SLEEP_CALLS = frozenset({"sleep", "sleep_async"})
+_SLEEP_KEYWORDS = frozenset({"delay", "seconds", "secs"})
 _BACKOFF_KEYWORDS = frozenset({"backoff", "jitter", "retry_wait", "retry_delay"})
 _SKIPPED_TOP_DIRS = frozenset({"tests", "scripts"})
 
@@ -50,14 +51,15 @@ def _nonzero_numbers(node: ast.AST) -> list[ast.Constant]:
     ]
 
 
-def _timing_literals_in_calls(tree: ast.AST) -> list[ast.Constant]:
+def _timing_literals_in_calls(tree: ast.Module) -> list[ast.Constant]:
     """The duration literals found in sleep/wait arguments and duration-named keyword values."""
     hits: list[ast.Constant] = []
+    aliases = ImportAliases.from_tree(tree)
     for node in walk_tree(tree):
         if not isinstance(node, ast.Call):
             continue
-        if _call_name(node) in _SLEEP_CALLS:
-            for arg in node.args:
+        if aliases.is_called(node, _SLEEP_CALLS):
+            for arg in [*node.args, *(kw.value for kw in node.keywords if kw.arg in _SLEEP_KEYWORDS)]:
                 hits.extend(_nonzero_numbers(arg))
         for kw in node.keywords:
             if kw.arg in _BACKOFF_KEYWORDS:

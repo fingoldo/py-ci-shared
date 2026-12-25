@@ -19,7 +19,7 @@ from .baseline import (
     shrink_only,
     write_ratchet,
 )
-from .corpus import DEFAULT_EXCLUDE, git_listing, iter_files, relative_posix
+from .corpus import DEFAULT_EXCLUDE, git_listing, iter_files, relative_posix, shown_path
 from .errors import (
     BaselineError,
     BaselineGrowthError,
@@ -41,7 +41,7 @@ from .refresh import GROW_ENV_VAR as REFRESH_GROW_ENV_VAR
 from .refresh import GROW_OPTION as REFRESH_GROW_OPTION
 from .refresh import grow_requested, refresh_requested, register_refresh_options
 from .scan import ParsedFile, ScanResult, SourceProblem, scan_python, unparsed_listing
-from .scopes import Scope, iter_scopes, qualified_functions, scope_nodes
+from .scopes import Scope, iter_scopes, qualified_functions
 from .source import clear_parse_cache, parse_file, parse_source, parse_text, read_source, read_text_if_not_binary
 
 __all__ = [
@@ -102,11 +102,11 @@ __all__ = [
     "refresh_requested",
     "qualified_functions",
     "register_refresh_options",
-    "scope_nodes",
     "relative_posix",
     "resolve_relative",
     "run_git",
     "scan_python",
+    "shown_path",
     "unparsed_listing",
     "shrink_only",
     "write_ratchet",

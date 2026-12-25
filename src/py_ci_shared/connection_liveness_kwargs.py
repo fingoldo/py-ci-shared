@@ -50,7 +50,9 @@ from typing import Any, Optional, Union
 from ._core import Baseline, Finding, ImportAliases, ParsedFile, ScanResult
 from ._core import walk as shared_walk
 from ._core.gate_contract import check_scan
-from ._gate_report import enclosing_functions, line_has_marker, scan_tree, skip_set
+from ._core.markers import marker_hint, marker_reason, own_lines
+from ._core.shared_helpers import assigned_names, name_bindings
+from ._gate_report import enclosing_functions, scan_tree, skip_set
 
 __all__ = [
     "DEFAULT_KWARGS_CARRIERS",
@@ -124,11 +126,10 @@ def _text_parts(node: ast.AST) -> Iterable[str]:
 def _module_strings(tree: ast.Module) -> dict[str, str]:
     """``NAME = "literal text"`` at module level, so ``DSN = "host=h keepalives=1 ..."; connect(DSN)`` is read."""
     out: dict[str, str] = {}
-    for stmt in tree.body:
-        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
-            text = "".join(_text_parts(stmt.value))
-            if text:
-                out[stmt.targets[0].id] = text
+    for name, value in (pair for stmt in tree.body for pair in assigned_names(stmt)):
+        text = "".join(_text_parts(value))
+        if text:
+            out[name] = text
     return out
 
 
@@ -161,16 +162,11 @@ def _definitions(scan: ScanResult, names: frozenset[str]) -> _Definitions:
             if isinstance(stmt, ast.If) or isinstance(stmt, TRY_NODES):
                 stack.extend(stmt.body + stmt.orelse + (stmt.finalbody if isinstance(stmt, TRY_NODES) else []))
                 continue
-            target: Optional[ast.AST] = None
-            value: Optional[ast.AST] = None
-            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
-                target, value = stmt.targets[0], stmt.value
-            elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
-                target, value = stmt.target, stmt.value
-            if isinstance(target, ast.Name) and target.id in names and value is not None:
-                literal = _literal_mapping(value)
-                keys, off = literal if literal is not None else (set(), False)
-                out.setdefault(target.id, []).append((parsed.rel, keys, off))
+            for name, value in assigned_names(stmt):
+                if name in names:
+                    literal = _literal_mapping(value)
+                    keys, off = literal if literal is not None else (set(), False)
+                    out.setdefault(name, []).append((parsed.rel, keys, off))
     return out
 
 
@@ -288,7 +284,7 @@ class _Gate:
 def _rebound(tree: ast.Module, aliases: ImportAliases, openers: frozenset[str]) -> dict[str, str]:
     """``connect = psycopg2.connect`` (any scope): the bare name now opens a connection. Two passes reach a chain."""
     out: dict[str, str] = {}
-    pairs = [(n.targets[0].id, n.value) for n in shared_walk(tree) if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)]
+    pairs = list(name_bindings(tree))
     for _ in range(2):
         for name, value in pairs:
             if not isinstance(value, (ast.Name, ast.Attribute)):
@@ -297,16 +293,6 @@ def _rebound(tree: ast.Module, aliases: ImportAliases, openers: frozenset[str]) 
             if qualified in openers:
                 out[name] = qualified
     return out
-
-
-def _marker(parsed: ParsedFile, line: int) -> Optional[str]:
-    """The reason after ``# liveness-ok:`` on *line* or the one above; "" for a marker with no reason; None without one."""
-    lines = parsed.source.splitlines()
-    for number in (line, line - 1):
-        if line_has_marker(lines, number, MARKER):
-            comment = lines[number - 1].split("#", 1)[1]
-            return comment.split(MARKER, 1)[1].lstrip(" :\t-").strip()
-    return None
 
 
 def _file_findings(parsed: ParsedFile, gate: _Gate, exempt: Mapping[str, str], used: set[str]) -> list[Finding]:
@@ -331,14 +317,14 @@ def _file_findings(parsed: ParsedFile, gate: _Gate, exempt: Mapping[str, str], u
         if entry is not None:
             used.add(entry)
             continue
-        reason = _marker(parsed, node.lineno)
+        reason = marker_reason(parsed.lines, MARKER, *own_lines(node))
         if reason:
             continue
         what = f"{qualified}(...) in {where} " + (
             "cannot be shown to set keepalives: " + "; ".join(supplied.problems) if supplied.problems else f"is missing {', '.join(missing)}"
         )
         if reason == "":
-            what += f"; the # {MARKER} marker needs a reason after it"
+            what += marker_hint(MARKER, reason)
         out.append(Finding(parsed.rel, node.lineno, RULE, f"{what}. Pass **{spread} or the keywords literally"))
     return out
 
@@ -450,7 +436,7 @@ def assert_every_connection_has_liveness_kwargs(
         allow_unparsed=allow_unparsed,
         use_git=use_git,
     )
-    guidance = "a connection through a silent-drop tunnel hangs for the OS keepalive timer (two hours on Windows); spread KEEPALIVES into the call"
+    guidance = "a connection through a silent-drop tunnel hangs for the OS keepalive timer (two hours on Windows); spread KEEPALIVES into the call; accept a call with `# liveness-ok: <reason>`"
     if baseline_path is not None:
         baseline = Baseline(baseline_path, gate="connection_liveness_kwargs", refresh_command="PY_CI_SHARED_REFRESH=connection_liveness_kwargs")
         baseline.enforce(found, refresh=refresh, guidance=guidance, grow=grow, request=request).raise_for_pytest()

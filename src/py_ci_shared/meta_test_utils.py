@@ -56,7 +56,9 @@ from ._core.source import parse_source
 from ._repo_symbol_scan import scan_symbols
 from ._core.corpus import DEFAULT_EXCLUDE, iter_files_pruned
 from .code_audit import DEFAULT_EXCLUDE_DIRS as _DEFAULT_EXCLUDE_DIRS
+from .code_audit.todo_hygiene import ATTRIBUTION_RE, MARKER_LINE_RE, NOT_PRODUCTION, scan_todo_markers
 from .deferred_entries import count_user_deferred_entries
+from ._core.corpus import iter_test_modules
 
 logger = logging.getLogger(__name__)
 
@@ -86,22 +88,9 @@ __all__ = [
 # Corpus utilities
 # ---------------------------------------------------------------------------
 
-# Path fragments excluded from "production corpus" scans by default.
-# Project-specific tests can pass extra fragments via the `extra_excludes`
-# kwarg (e.g. mlframe excludes ``legacy/`` whose contents are pre-sunset).
-_DEFAULT_EXCLUDED_FRAGMENTS = ("test", "tests", "__pycache__")
-
-
-def _rglob_test_files(root: Path) -> "typing.Iterator[Path]":
-    """``root.rglob("test_*.py")``, skipping `_DEFAULT_EXCLUDE_DIRS` - most pointedly `.claude`, which holds
-    Claude Code's agent worktrees, each a COMPLETE checkout of the repo being scanned. Without this, a
-    caller passed the repo ROOT (rather than a narrow `tests/` subtree) walks every worktree's own test
-    suite too: measured on autopsia with 30 worktrees present, `unbacked_audit_dispositions` concatenated
-    7,989 duplicate test files into its search corpus instead of the real 295, at ~810s instead of a few.
-    """
-    for p in iter_files_pruned(root, (".py",), _DEFAULT_EXCLUDE_DIRS):
-        if p.name.startswith("test_"):
-            yield p
+# Tests are excluded from "production corpus" scans by default. Project-specific
+# tests can pass extra names via the `extra_excludes` kwarg (e.g. mlframe excludes
+# ``legacy/`` whose contents are pre-sunset).
 
 
 def consumer_corpus(
@@ -137,14 +126,12 @@ def consumer_corpus(
     contain non-utf-8 sequences (UnicodeDecodeError). Either case
     means "no signal here", not "test broken".
     """
-    excluded_fragments = set(_DEFAULT_EXCLUDED_FRAGMENTS) | set(extra_excludes)
+    excluded = NOT_PRODUCTION | frozenset(extra_excludes)
     excluded_resolved = {p.resolve() for p in exclude_files}
     chunks: list[str] = []
     unreadable: list[str] = []
-    for py in iter_files_pruned(package_dir, (".py",), DEFAULT_EXCLUDE):
-        if py.resolve() in excluded_resolved:
-            continue
-        if any(frag in py.parts for frag in excluded_fragments):
+    for py in iter_files_pruned(package_dir, (".py",), DEFAULT_EXCLUDE | excluded):
+        if py.name in excluded or py.resolve() in excluded_resolved:
             continue
         try:
             chunks.append(py.read_text(encoding="utf-8"))
@@ -168,7 +155,7 @@ def enumerate_test_files(tests_dir: Path) -> set[str]:
     out: set[str] = set()
     if not tests_dir.exists():
         return out
-    for py in _rglob_test_files(tests_dir):
+    for py in iter_test_modules(tests_dir, _DEFAULT_EXCLUDE_DIRS):
         out.add(py.stem)
     return out
 
@@ -385,55 +372,6 @@ def capture_module_surface(mod: object) -> dict[str, str]:
 
 
 # ---------------------------------------------------------------------------
-# Debt-marker scanning (TODO-style annotations)
-# ---------------------------------------------------------------------------
-
-
-MARKER_LINE_RE = re.compile(
-    r"#\s*(?P<kw>TODO|FIXME|XXX|HACK)\b(?P<rest>.*)$",
-    re.IGNORECASE,
-)
-
-# An attribution is one of:
-#   * (assignee) — anything in parens immediately after the keyword
-#   * 2026-04-28 — ISO date anywhere in the comment
-#   * @assignee  — at-mention anywhere in the comment
-ATTRIBUTION_RE = re.compile(r"(\([^)]+\)|\d{4}-\d{2}-\d{2}|@\w+)")
-
-
-def scan_todo_markers(
-    package_dir: Path,
-    *,
-    extra_excludes: Iterable[str] = (),
-) -> list[tuple[Path, int, str, str]]:
-    """Walk every production .py file under ``package_dir`` and yield
-    every debt-marker comment line (TODO / FIXME / XXX / HACK).
-
-    Returns ``[(path, lineno, marker_kw_uppercase, full_line_stripped)]``.
-    """
-    excluded_fragments = set(_DEFAULT_EXCLUDED_FRAGMENTS) | set(extra_excludes)
-    out: list[tuple[Path, int, str, str]] = []
-    unreadable: list[str] = []
-    for py in iter_files_pruned(package_dir, (".py",), DEFAULT_EXCLUDE):
-        if any(frag in py.parts for frag in excluded_fragments):
-            continue
-        try:
-            text = py.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            unreadable.append(f"{py}: {exc}")
-            continue
-        for lineno, line in enumerate(text.splitlines(), start=1):
-            m = MARKER_LINE_RE.search(line)
-            if not m:
-                continue
-            kw = m.group("kw").upper()
-            out.append((py, lineno, kw, line.strip()))
-    if unreadable:
-        logger.warning("%d file(s) could not be read and were not scanned: %s", len(unreadable), "; ".join(unreadable))
-    return out
-
-
-# ---------------------------------------------------------------------------
 # Drift tracking — count `_USER_DEFERRED_*` whitelist entries
 # ---------------------------------------------------------------------------
 
@@ -637,6 +575,9 @@ def findings_ratchet(findings: Iterable[str], baseline_path: Path) -> tuple[list
         marked = sorted(k for k in known if is_unjustified(notes.get(k)))
         if marked:
             raise BaselineError(f"{baseline_path}: {len(marked)} {entries_word(len(marked))} still marked {UNJUSTIFIED_MARKER!r}: {marked[0]!r}")
+        blank = sorted(k for k, note in notes.items() if not note.strip())  # a list, or {key: count}, holds no notes at all and stays valid
+        if blank:
+            raise BaselineError(f"{baseline_path}: {len(blank)} {entries_word(len(blank))} with an empty note: {blank[0]!r}; write why it is kept")
     current = set(findings)
     return sorted(current - known), sorted(known - current)
 
@@ -797,7 +738,7 @@ def unbacked_audit_dispositions(audit_dir: Path, repo_root: Path, test_name_pref
     Returns one string per unbacked row.
     """
     unbacked: list[str] = []
-    test_corpus = _TestDefs("".join(py.read_text(encoding="utf-8", errors="replace") for py in sorted(_rglob_test_files(repo_root))))
+    test_corpus = _TestDefs("".join(py.read_text(encoding="utf-8", errors="replace") for py in sorted(iter_test_modules(repo_root, _DEFAULT_EXCLUDE_DIRS))))
     by_name = _repo_filenames(repo_root)
 
     for doc in iter_files_pruned(audit_dir, (".md",)):

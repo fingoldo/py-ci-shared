@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core.node_index import walk as _fast_walk
+from ._core.source import parse_expression, quiet_parse
 from ._mutation_model import _CONTAINER_SAMPLE, Mutant, MutationHarnessError, read_target
 
 logger = logging.getLogger(__name__)
@@ -31,7 +32,7 @@ def _tree_of(source: str, tree: Optional[ast.AST]) -> Optional[ast.AST]:
     if tree is not None:
         return tree
     try:
-        return ast.parse(source)
+        return quiet_parse(source)
     except SyntaxError as exc:
         logger.debug("could not parse mutation source: %s", type(exc).__name__)
         return None
@@ -530,7 +531,7 @@ def _string_emptied(token: str) -> Optional[str]:
     ``r""`` -> ``""`` is the same value spelled differently: a mutant that cannot be killed.
     """
     try:
-        value = ast.literal_eval(token)
+        value = ast.literal_eval(parse_expression(token))
     except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError) as exc:
         logger.debug("could not evaluate string literal token: %s", type(exc).__name__)
         return None
@@ -789,7 +790,7 @@ def _compiles_if_risky(mutated: str, description: str) -> bool:
     """``False`` when the mutation kind can break syntax and the mutated text no longer parses."""
     if description.startswith(_SYNTAX_RISKY_PREFIXES):
         try:
-            ast.parse(mutated)
+            quiet_parse(mutated)
         except SyntaxError:  # best-effort: an unparsable mutant is rejected by the caller, which is the intended outcome
             return False
     return True
@@ -797,7 +798,7 @@ def _compiles_if_risky(mutated: str, description: str) -> bool:
 
 def _parse_target(path: Union[Path, str], source: str) -> ast.AST:
     try:
-        return ast.parse(source)
+        return quiet_parse(source)
     except SyntaxError as exc:
         raise MutationHarnessError(f"{path} does not parse ({exc.msg}, line {exc.lineno}), so no mutant of it would mean anything") from exc
 

@@ -8,8 +8,8 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Optional
 
-from ._base import SEVERITIES, Finding, UNKNOWN_SEVERITY_RANK, _DEFAULT_EXCLUDE_DIRS, severity_rank
-from .registry import get_check_aliases, get_scanners, render_check_catalogue, run_all
+from ._base import SEVERITIES, Finding, UNKNOWN_SEVERITY_RANK, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, severity_rank
+from .registry import get_check_aliases, get_scanners, render_check_catalogue, run_all_checked
 
 __all__ = ["main"]
 
@@ -41,7 +41,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     format (markdown or JSON), and a minimum severity threshold. Runs
     the selected scanners against ``root``, prints the rendered findings
     to stdout, and returns an exit code: ``1`` when any P0 or P1 finding
-    is present (so CI can gate on the result), ``0`` otherwise.
+    is present (so CI can gate on the result) or a check crashed, which
+    stderr then names, ``0`` otherwise.
 
     Returns the exit code rather than calling ``sys.exit`` directly so
     the function is testable from a process.
@@ -110,7 +111,12 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     exclude_dirs = frozenset(_DEFAULT_EXCLUDE_DIRS | set(args.exclude_dir or ()))
 
-    all_findings = run_all(root, checks=args.check, exclude_dirs=exclude_dirs)
+    if next(iter(_iter_py_files(root, exclude_dirs)), None) is None:
+        parser.error(f"no python file below {root}: nothing would be checked")
+
+    all_findings, failed = run_all_checked(root, checks=args.check, exclude_dirs=exclude_dirs)
+    for name, why in sorted(failed.items()):
+        write_text(err=True, text=f"error: the check {name} crashed, so its findings are not known: {why}\n")
     cutoff = severity_rank(args.min_severity)
     # An unrecognised severity ranks -1, ABOVE P0: it renders at every --min-severity setting and
     # gates the exit code, rather than sorting last and being filtered out of every report unseen.
@@ -123,7 +129,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     write_text(out)
     # exit code computed from the UNFILTERED findings: --min-severity only controls what's
     # rendered, it must never weaken the CI gate.
-    return 1 if any(severity_rank(f.severity) <= severity_rank("P1") for f in all_findings) else 0
+    return 1 if failed or any(severity_rank(f.severity) <= severity_rank("P1") for f in all_findings) else 0
 
 
 if __name__ == "__main__":

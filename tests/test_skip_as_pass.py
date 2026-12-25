@@ -182,6 +182,25 @@ def test_a_heredoc_body_is_not_shell(tmp_path: Path) -> None:
     assert find_skip_as_pass(_tree(tmp_path, "tool/c.sh", body)) == {}
 
 
+@pytest.mark.parametrize(
+    "before",
+    [
+        "# don't run it without docker\n",
+        "set -e  # it's a guard\n",
+        "cat <<'EOF'\nit's text\nEOF\n",
+        "note=\"$(cat <<'EOF'\nit's text\nEOF\n)\"\n",
+        "# a comment does not go on \\\n",
+    ],
+)
+def test_a_guard_is_found_behind_text_that_no_shell_reads(tmp_path: Path, before: str) -> None:
+    assert len(find_skip_as_pass(_tree(tmp_path, "tool/c.sh", f"#!/bin/sh\n{before}{BAD_SHELL}"))) == 1
+
+
+def test_the_body_of_a_function_ends_with_its_brace(tmp_path: Path) -> None:
+    body = 'say () {\n  echo "SKIPPED: no docker"\n}\npytest\nexit 0\n'
+    assert find_skip_as_pass(_tree(tmp_path, "tool/c.sh", body)) == {}
+
+
 def test_a_workflow_step_is_its_own_script(tmp_path: Path) -> None:
     assert find_skip_as_pass(_tree(tmp_path, ".github/workflows/w.yml", TWO_STEPS)) == {}
 

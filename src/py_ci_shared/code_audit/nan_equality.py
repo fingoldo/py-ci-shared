@@ -1,9 +1,11 @@
-"""(internal) part of pyutilz.dev.code_audit; see package __init__ for docs."""
+"""(internal) part of py_ci_shared.code_audit; see package __init__ for docs."""
 from __future__ import annotations
 
 import ast
 from pathlib import Path
 
+from .._core.aliases import ImportAliases
+from .._core.shared_helpers import constant_of
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["scan_nan_equality"]
@@ -11,34 +13,27 @@ __all__ = ["scan_nan_equality"]
 # --- nan-equality trap --------------------------------------------------
 
 
-def _is_nan_constant(node: ast.AST) -> bool:
+#: Modules whose ``nan`` is a NaN, also under the names they usually get.
+_NAN_MODULES = frozenset({"np", "numpy", "math", "cmath", "cp", "cupy", "torch"})
+
+
+def _is_nan_constant(node: ast.AST, tree: ast.Module) -> bool:
     """True if ``node`` is a literal NaN constant in any of the common forms.
 
     Catches:
     - ``float("nan")`` / ``float('NaN')``
-    - ``np.nan`` / ``numpy.nan`` / ``math.nan``
+    - ``np.nan`` / ``numpy.nan`` / ``math.nan`` / ``cupy.nan`` / ``torch.nan``, however imported
     - ``float("inf")`` is NOT NaN; not flagged.
     """
     # ``float("nan")`` form
-    if (
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "float"
-        and len(node.args) == 1
-        and isinstance(node.args[0], ast.Constant)
-        and isinstance(node.args[0].value, str)
-        and node.args[0].value.strip().lower() == "nan"
-    ):
-        return True
+    if isinstance(node, ast.Call):
+        text = constant_of(node.args[0], tree) if isinstance(node.func, ast.Name) and node.func.id == "float" and len(node.args) == 1 else None
+        return text is not None and isinstance(text.value, str) and text.value.strip().lower() in ("nan", "+nan", "-nan")
     # ``np.nan`` / ``numpy.nan`` / ``math.nan`` form -- require the base to look like one of
     # those modules/aliases, so an unrelated object's own ``.nan`` attribute isn't misflagged.
-    if isinstance(node, ast.Attribute) and node.attr == "nan":
-        base = node.value
-        base_name = base.id if isinstance(base, ast.Name) else (base.attr if isinstance(base, ast.Attribute) else None)
-        if base_name in ("np", "numpy", "math"):
-            return True
     # ``math.inf`` / ``np.inf`` are NOT NaN; let those through.
-    return False
+    module, _, name = (ImportAliases.from_tree(tree).qualified_name(node) or "").rpartition(".")
+    return name in ("nan", "NaN", "NAN") and module.rpartition(".")[2] in _NAN_MODULES
 
 
 def scan_nan_equality(root: Path,
@@ -73,9 +68,9 @@ def scan_nan_equality(root: Path,
                 lhs = operands[i]
                 rhs = operands[i + 1]
                 nan_side = None
-                if _is_nan_constant(lhs):
+                if _is_nan_constant(lhs, tree):
                     nan_side = "left"
-                elif _is_nan_constant(rhs):
+                elif _is_nan_constant(rhs, tree):
                     nan_side = "right"
                 if nan_side is None:
                     continue

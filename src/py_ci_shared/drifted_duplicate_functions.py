@@ -22,6 +22,7 @@ register while a changed statement does.
 """
 
 from __future__ import annotations
+from ._core.ast_try import TRY_NODES
 from ._core.outcome import entries_word
 
 import ast
@@ -137,15 +138,12 @@ def _module_level_functions(tree: ast.Module) -> Iterable[_FunctionNode]:
         elif isinstance(node, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)):
             stack.extend(node.body)
             stack.extend(getattr(node, "orelse", []))
-        elif isinstance(node, _TRY_TYPES):
+        elif isinstance(node, TRY_NODES):
             stack.extend(getattr(node, "body", []))
             for handler in getattr(node, "handlers", []):
                 stack.extend(handler.body)
             stack.extend(getattr(node, "orelse", []))
             stack.extend(getattr(node, "finalbody", []))
-
-
-_TRY_TYPES: tuple[type, ...] = (ast.Try,) + ((getattr(ast, "TryStar"),) if hasattr(ast, "TryStar") else ())
 
 
 def _best_pair_ratio(dumps: Sequence[str], similarity: float) -> float:

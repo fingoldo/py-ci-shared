@@ -1,0 +1,45 @@
+name: Dependabot auto-merge
+
+# Merges a Dependabot PR once every workflow that ran on its head commit succeeded. This repository has no required status checks, so
+# GitHub's own auto-merge would merge at once, without waiting for CI. Runs from the default branch and checks out no PR code.
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  auto-merge:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.actor.login == 'dependabot[bot]' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Merge when everything on this commit succeeded
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          waiting=$(gh api "repos/$REPO/actions/runs?head_sha=$SHA&event=pull_request&per_page=100" \
+            --jq '[.workflow_runs[] | select(.conclusion != "success" and .conclusion != "skipped")] | length')
+          if [ "$waiting" != "0" ]; then
+            echo "$waiting workflow run(s) on $SHA are unfinished or not successful"
+            exit 0
+          fi
+          number=$(gh pr list -R "$REPO" --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+          if [ -z "$number" ]; then
+            echo "no open PR for $BRANCH"
+            exit 0
+          fi
+          gh pr merge -R "$REPO" "$number" --squash --match-head-commit "$SHA"

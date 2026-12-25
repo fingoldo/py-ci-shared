@@ -153,6 +153,44 @@ class TestAuditRegressions:
         assert find_unpinned_git_dependencies(p, allow_unpinned_url_prefixes=["https://github.com/o/"]) == []
 
 
+class TestOtherToolsTables:
+    """A table with a ``git`` key is a dependency wherever a tool keeps its dependencies, and an array element may be an option line."""
+
+    def _unpinned(self, tmp_path, text):
+        path = tmp_path / "pyproject.toml"
+        path.write_text(text, encoding="utf-8")
+        return find_unpinned_git_dependencies(path)
+
+    @pytest.mark.parametrize(
+        "table",
+        [
+            "tool.pixi.pypi-dependencies",
+            "tool.pixi.feature.gpu.pypi-dependencies",
+            "tool.pixi.target.linux-64.dependencies",
+            "tool.poetry.dev-dependencies",
+            "tool.poetry.group.docs.dependencies",
+        ],
+    )
+    def test_the_table_of_any_tool_group_or_target_is_read(self, tmp_path, table):
+        assert self._unpinned(tmp_path, f'[{table}]\nm = {{ git = "https://github.com/o/m.git", branch = "main" }}\n') == ["m: branch=main"]
+        assert self._unpinned(tmp_path, f'[{table}]\nm = {{ git = "https://github.com/o/m.git", rev = "{_FULL_SHA}" }}\n') == []
+
+    def test_a_list_of_sources_with_markers(self, tmp_path):
+        text = '[tool.uv.sources]\nm = [{ git = "https://github.com/o/m", tag = "v1", marker = "x" }, { index = "own" }]\n'
+        assert self._unpinned(tmp_path, text) == ["m: tag=v1"]
+
+    @pytest.mark.parametrize("line", ["-e git+https://github.com/o/m.git@main#egg=m", "git+https://github.com/o/m.git@main"])
+    def test_an_option_line_or_a_bare_url_in_an_array(self, tmp_path, line):
+        assert self._unpinned(tmp_path, f'[tool.pdm.dev-dependencies]\ndev = ["{line}"]\n') == ["main"]
+
+    def test_what_installs_nothing_is_not_read(self, tmp_path):
+        text = (
+            '[project.urls]\nsource = "https://github.com/o/m"\ngit = "https://github.com/o/m.git"\n'
+            '[tool.py_ci_shared.gates.git_dependency_pins]\nallow_unpinned_url_prefixes = ["git+https://github.com/o/"]\n'
+        )
+        assert self._unpinned(tmp_path, text) == []
+
+
 class TestRequirementsFiles:
     """A requirements file is read as pip reads it, not as TOML."""
 
@@ -178,6 +216,59 @@ class TestRequirementsFiles:
         assert find_unpinned_git_dependencies(req) == ["main", "v1.2", "<no ref>"]
         with pytest.raises(pytest.fail.Exception, match="not pinned"):
             assert_all_git_dependencies_pinned(req)
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "-e URL",
+            "-eURL",
+            "-e\tURL",
+            '-e "URL"',
+            "--editable URL",
+            "--editable=URL",
+            "GIT+https://github.com/o/m.git@main",
+            "m @ GIT+https://github.com/o/m.git@main",
+        ],
+    )
+    def test_every_spelling_that_pip_installs_is_read(self, tmp_path, line):
+        req = tmp_path / "requirements.txt"
+        req.write_text(line.replace("URL", "git+https://github.com/o/m.git@main#egg=m") + "\n", encoding="utf-8")
+        assert find_unpinned_git_dependencies(req) == ["main"]
+        with pytest.raises(pytest.fail.Exception, match=r"\n  m: "):
+            assert_all_git_dependencies_pinned(req)
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "-r base.txt",
+            "-rbase.txt",
+            '-r "base.txt"',
+            "-r\tbase.txt",
+            "--requirement=base.txt",
+            "-cbase.txt",
+            "--constraint base.txt",
+            "-r ${SEED_NAME}.txt",
+        ],
+    )
+    def test_every_spelling_of_an_include_is_followed(self, tmp_path, monkeypatch, line):
+        monkeypatch.setenv("SEED_NAME", "base")
+        (tmp_path / "base.txt").write_text("lib @ git+https://github.com/org/lib@main\n", encoding="utf-8")
+        req = tmp_path / "requirements.txt"
+        req.write_text(line + "\n", encoding="utf-8")
+        assert find_unpinned_git_dependencies(req) == ["main"]
+
+    def test_an_include_whose_variable_is_not_set_is_an_error(self, tmp_path, monkeypatch):
+        """pip leaves the text as it is and then finds no such file."""
+        monkeypatch.delenv("SEED_NAME", raising=False)
+        req = tmp_path / "requirements.txt"
+        req.write_text("-r ${SEED_NAME}.txt\n", encoding="utf-8")
+        with pytest.raises(pytest.fail.Exception, match="SEED_NAME"):
+            assert_all_git_dependencies_pinned(req)
+
+    def test_other_options_are_left_alone(self, tmp_path):
+        req = tmp_path / "requirements.txt"
+        req.write_text("--index-url https://pypi.org/simple\n-i https://pypi.org/simple\n--no-binary :all:\n-f wheels\n", encoding="utf-8")
+        assert find_unpinned_git_dependencies(req) == []
 
     def test_an_include_cycle_is_read_once(self, tmp_path):
         (tmp_path / "a.txt").write_text("-r b.txt\nlib @ git+https://h/o/lib@main\n", encoding="utf-8")

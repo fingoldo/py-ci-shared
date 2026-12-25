@@ -18,6 +18,7 @@ from ._core.scan import record_files_read, take_files_read
 from ._core import DEFAULT_EXCLUDE
 from ._core.errors import CorpusError
 from ._core.outcome import add_note
+from ._core.shared_helpers import TEST_DIR_NAMES, is_test_path
 from ._gate_report import TextFile, read_text_corpus
 from .baseline_ratchet import Baseline
 
@@ -35,19 +36,11 @@ __all__ = [
 
 #: Where a consumer keeps its ratchet files; ``*_dir`` keyword arguments are resolved against the repo root.
 DEFAULT_BASELINE_DIR = "tool/meta/baselines"
-TEST_DIR_NAMES = frozenset({"test", "tests"})
 
 
 def normalize_line(text: str) -> str:
     """The line with its whitespace collapsed: indentation and re-wrapping do not change a key."""
     return " ".join(text.split())
-
-
-def is_test_path(rel: str) -> bool:
-    """A file under a ``test``/``tests`` directory, or named like a test module (``test_*.py``, ``*_test.py``, ``*_test.dart``)."""
-    parts = rel.split("/")
-    name = parts[-1]
-    return any(p in TEST_DIR_NAMES for p in parts[:-1]) or name.startswith("test_") or name.endswith(("_test.py", "_test.dart"))
 
 
 def text_scan(root: Union[str, Path], patterns: Sequence[str], *, under: Iterable[str] = ()) -> "tuple[list[TextFile], dict[str, str]]":

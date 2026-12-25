@@ -12,7 +12,7 @@ A parameter is flagged when some path through the function body consumes it twic
 ``x.extend(p)``/``x.update(p)``, ``x in p``, ``*p`` and ``yield from p``. Paths are followed through ``if``/``else``
 (the larger branch counts, not both), ``try`` and early ``return``/``raise`` (a branch that returns does not add to
 the code after it); a consumption inside a loop body, or in a nested comprehension's inner ``for``, runs once per
-outer item and counts as repeated.
+outer item and counts as repeated. ``# reiterable-ok: <reason>`` on the function's head, or alone above it, accepts its parameters.
 
 Usage::
 
@@ -34,7 +34,9 @@ from typing import Any, Optional, Union
 
 from ._core import Finding, ImportAliases, ParsedFile, child_nodes
 from ._core.node_index import walk as _fast_walk
-from ._gate_report import collect_findings, enclosing_functions, line_has_marker, report
+from ._core.markers import has_marker, own_lines
+from ._core.source import parse_expression, spelled_out
+from ._gate_report import collect_findings, enclosing_functions, report
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +59,7 @@ def _is_one_shot(ann: Optional[ast.expr], aliases: ImportAliases) -> bool:
         return False
     if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
         try:
-            return _is_one_shot(ast.parse(ann.value, mode="eval").body, aliases)
+            return _is_one_shot(parse_expression(ann.value), aliases)
         except SyntaxError as exc:
             logger.debug("annotation is not parseable: %s", type(exc).__name__)
             return False
@@ -181,10 +183,11 @@ def _rebound(func: _FunctionNode, name: str) -> bool:
 
 
 def _file_findings(parsed: ParsedFile) -> list[Finding]:
-    if not any(word in parsed.source for word in _ONE_SHOT_WORDS):
+    text = spelled_out(parsed.source)
+    if not any(word in text for word in _ONE_SHOT_WORDS):
         return []  # a finding is a parameter annotated with one of ONE_SHOT_TYPES (any alias, or a string annotation): each spells one of these words
     aliases = ImportAliases.from_tree(parsed.tree)
-    lines = parsed.source.splitlines()
+    lines = parsed.lines
     names = enclosing_functions(parsed.tree)
     out: list[Finding] = []
     for func in _fast_walk(parsed.tree):
@@ -192,7 +195,7 @@ def _file_findings(parsed: ParsedFile) -> list[Finding]:
             continue
         args = func.args
         for param in [*args.posonlyargs, *args.args, *args.kwonlyargs]:
-            if not _is_one_shot(param.annotation, aliases) or _rebound(func, param.arg) or line_has_marker(lines, func.lineno, MARKER):
+            if not _is_one_shot(param.annotation, aliases) or _rebound(func, param.arg) or has_marker(lines, MARKER, *own_lines(func)):
                 continue
             fall, term = _Counter(param.arg).walk(func.body)
             count = max(fall, term)
@@ -231,7 +234,7 @@ def assert_no_reiterated_iterable_params(
         findings,
         gate="reiterated-iterable-params",
         flag=REFRESH_FLAG,
-        guidance="materialise first (`p = list(p)`), or narrow the annotation to Sequence/list/tuple",
+        guidance="materialise first (`p = list(p)`), or narrow the annotation to Sequence/list/tuple; accept a function with `# reiterable-ok: <reason>`",
         parsed_count=scan.parsed_count,
         problems=scan.unparsed,
         min_files=min_files,

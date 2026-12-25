@@ -1,4 +1,4 @@
-"""(internal) part of pyutilz.dev.code_audit; see package __init__ for docs."""
+"""(internal) part of py_ci_shared.code_audit; see package __init__ for docs."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from .._core.ast_try import TRY_NODES
 from pathlib import Path
 from collections.abc import Iterator
 
+from .._core.aliases import ImportAliases
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt, walk_nodes, child_nodes
 
 __all__ = ["scan_retry_loops"]
@@ -63,16 +64,14 @@ def _loop_has_bounding_raise(loop: ast.While) -> bool:
     return any(isinstance(node, ast.Raise) for node in _own_nodes(loop))
 
 
-def _try_has_sleep_or_continue(node: ast.AST) -> bool:
+def _is_sleep(node: ast.AST, aliases: ImportAliases) -> bool:
+    """True for a call of a function or method named ``sleep``."""
+    return isinstance(node, ast.Call) and aliases.is_called(node, "sleep")
+
+
+def _try_has_sleep_or_continue(node: ast.AST, aliases: ImportAliases) -> bool:
     """True if ``node``'s subtree contains a ``continue`` or a call to a function/method named ``sleep``."""
-    for n in walk_nodes(node):
-        if isinstance(n, ast.Continue):
-            return True
-        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "sleep":
-            return True
-        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "sleep":
-            return True
-    return False
+    return any(isinstance(n, ast.Continue) or _is_sleep(n, aliases) for n in walk_nodes(node))
 
 
 def _handler_falls_into_next_pass(loop: ast.While) -> bool:
@@ -110,16 +109,6 @@ def _passes_a_counter_to_a_call(loop: ast.While) -> bool:
     )
 
 
-def _except_has_sleep(handler: ast.ExceptHandler) -> bool:
-    """True if ``handler``'s body contains a call to a function/method named ``sleep``."""
-    for n in walk_nodes(handler):
-        if isinstance(n, ast.Call) and (
-            (isinstance(n.func, ast.Attribute) and n.func.attr == "sleep") or (isinstance(n.func, ast.Name) and n.func.id == "sleep")
-        ):
-            return True
-    return False
-
-
 def _try_body_has_blocking_wait_with_timeout(try_node: ast.Try) -> bool:
     """True if the ``try:`` block itself (not its ``except`` handlers)
     contains a call passing a ``timeout=`` keyword -- e.g. the common
@@ -135,6 +124,28 @@ def _try_body_has_blocking_wait_with_timeout(try_node: ast.Try) -> bool:
             if isinstance(n, ast.Call) and any(kw.arg == "timeout" for kw in n.keywords):
                 return True
     return False
+
+
+#: ``{check: (severity, detail)}``. A loop has one shape; an accepted busy loop is not reported as the other one.
+_SHAPES = {
+    "busy_retry_loop": (
+        "P1",
+        (
+            "`while True:` retry loop's except handler has no `sleep()` -- a "
+            "persistently-failing operation busy-loops at 100% CPU forever instead "
+            "of backing off."
+        ),
+    ),
+    "unbounded_retry_loop": (
+        "Low",
+        (
+            "`while True:` retry loop with a sleep-backed except handler but no "
+            "visible `break` -- confirm this is a deliberate 'retry forever' design "
+            "(e.g. waiting for a service at startup), not a missing upper bound on a "
+            "condition that should eventually give up and raise."
+        ),
+    ),
+}
 
 
 def scan_retry_loops(
@@ -164,45 +175,25 @@ def scan_retry_loops(
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
         for node in walk_tree(tree):
-            if not (isinstance(node, ast.While) and isinstance(node.test, ast.Constant) and node.test.value is True):
+            if not (isinstance(node, ast.While) and isinstance(node.test, ast.Constant) and node.test.value):  # `while 1:` too
                 continue
             try_nodes = [n for n in walk_nodes(node) if isinstance(n, TRY_NODES)]
             if not try_nodes:
                 continue
-            has_retry_shape = any(_try_has_sleep_or_continue(t) for t in try_nodes) or _handler_falls_into_next_pass(node)
+            aliases = ImportAliases.from_tree(tree)
+            has_retry_shape = any(_try_has_sleep_or_continue(t, aliases) for t in try_nodes) or _handler_falls_into_next_pass(node)
             if not has_retry_shape:
                 continue
-            any_except_has_sleep = any(_except_has_sleep(h) for t in try_nodes for h in t.handlers)
+            any_except_has_sleep = any(_is_sleep(n, aliases) for t in try_nodes for h in t.handlers for n in walk_nodes(h))
             any_blocking_wait = any(_try_body_has_blocking_wait_with_timeout(t) for t in try_nodes)
-            if not any_except_has_sleep and not any_blocking_wait and not is_line_exempt(src_lines, node.lineno, "busy_retry_loop"):
-                findings.append(
-                    Finding(
-                        check="busy_retry_loop",
-                        severity="P1",
-                        file=rel,
-                        line=node.lineno,
-                        snippet=_line_text(src_lines, node.lineno),
-                        detail=(
-                            "`while True:` retry loop's except handler has no `sleep()` -- a "
-                            "persistently-failing operation busy-loops at 100% CPU forever instead "
-                            "of backing off."
-                        ),
-                    )
-                )
+            if not any_except_has_sleep and not any_blocking_wait:
+                check = "busy_retry_loop"
             elif not _loop_has_break(node) and not _loop_has_bounding_raise(node):
-                findings.append(
-                    Finding(
-                        check="unbounded_retry_loop",
-                        severity="Low",
-                        file=rel,
-                        line=node.lineno,
-                        snippet=_line_text(src_lines, node.lineno),
-                        detail=(
-                            "`while True:` retry loop with a sleep-backed except handler but no "
-                            "visible `break` -- confirm this is a deliberate 'retry forever' design "
-                            "(e.g. waiting for a service at startup), not a missing upper bound on a "
-                            "condition that should eventually give up and raise."
-                        ),
-                    )
-                )
+                check = "unbounded_retry_loop"
+            else:
+                continue
+            if is_line_exempt(src_lines, node.lineno, check):
+                continue
+            severity, detail = _SHAPES[check]
+            findings.append(Finding(check=check, severity=severity, file=rel, line=node.lineno, snippet=_line_text(src_lines, node.lineno), detail=detail))
     return findings

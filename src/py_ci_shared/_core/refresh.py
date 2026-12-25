@@ -22,13 +22,15 @@ import sys
 from collections.abc import Iterable
 from typing import Any, Optional
 
+from .env_values import env_flag
+from collections.abc import Callable
+
 logger = logging.getLogger(__name__)
 
 ENV_VAR = "PY_CI_SHARED_REFRESH"
 GENERIC_OPTION = "--py-ci-refresh"
 GROW_ENV_VAR = "PY_CI_SHARED_REFRESH_ALLOW_GROW"
 GROW_OPTION = "--py-ci-refresh-grow"
-_TRUTHY = frozenset({"1", "true", "yes", "on"})
 
 
 def _aliases(flag: str) -> set[str]:
@@ -100,7 +102,7 @@ def grow_requested(request_or_config: Optional[Any] = None) -> bool:
     ``PY_CI_SHARED_REFRESH_ALLOW_GROW`` set to 1/true/yes/on. Without it a refresh only removes what no longer fires."""
     if request_or_config is not None and _getoption(_config_of(request_or_config), GROW_OPTION):
         return True
-    if os.environ.get(GROW_ENV_VAR, "").strip().lower() in _TRUTHY:
+    if env_flag(GROW_ENV_VAR):
         return True
     return GROW_OPTION in sys.argv[1:]
 
@@ -156,3 +158,14 @@ def _add(parser: Any, name: str, **kwargs: Any) -> None:
         # Already registered: pytest raises ValueError for a clash inside one group, argparse raises ArgumentError for one
         # across groups (this package's pytest11 plugin registers --py-ci-refresh in its own group before any conftest).
         pass
+
+
+def refresh_option_registrar(flag: str, help_suffix: str = "baseline") -> "Callable[[Any], None]":
+    """A gate's ``register_refresh_option``: what a consuming repo calls from its ``pytest_addoption``, because pytest rejects an option that no
+    conftest or plugin registered before any test code runs."""
+
+    def register_refresh_option(parser: Any) -> None:
+        register_refresh_options(parser, [flag], help_suffix=help_suffix)
+
+    register_refresh_option.__doc__ = f"Register ``{flag}`` and ``{GENERIC_OPTION}`` on pytest's *parser*; call it from ``pytest_addoption``."
+    return register_refresh_option

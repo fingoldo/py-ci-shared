@@ -38,8 +38,10 @@ from typing import Any, Callable, Optional, Union
 
 from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ScanResult, scan_python
 from ._core.node_index import walk as _fast_walk
-from ._gate_report import line_has_marker
+from ._core.markers import has_marker
+from ._core.shared_helpers import assigned, assigned_names
 from ._gate_run import enforce_findings
+from ._core.vocabulary import TEST_DIR_NAMES
 
 __all__ = [
     "REFRESH_FLAG",
@@ -55,7 +57,7 @@ GATE = "pickle-state"
 RULE_NOT_EXCLUDED = "state-not-excluded"
 MARKER = "pickle-ok:"
 RULE_NO_GETSTATE = "unpicklable-without-getstate"
-_DEFAULT_EXCLUDE = frozenset({"tests", "test", "testing", "benchmarks", "bench", "examples", "scripts"})
+_DEFAULT_EXCLUDE = TEST_DIR_NAMES | {"testing", "benchmarks", "bench", "examples", "scripts"}
 #: The noun a runtime-state attribute ends in (``_adjacency_cache``, ``_cache_lock``, ``session``); a name that only uses one
 #: as a modifier (``_identity_cache_ycorr_``, a measured correlation) is not runtime state.
 _RUNTIME_NOUNS = frozenset(
@@ -174,15 +176,10 @@ def assert_pickle_round_trips(
 def _self_attr_targets(node: ast.AST) -> Iterable[tuple[str, ast.expr, int]]:
     """``(name, value, line)`` for each ``self.<name> = value`` (plain, annotated or augmented) under *node*."""
     for n in _fast_walk(node):
-        if isinstance(n, ast.Assign):
-            targets, value = n.targets, n.value
-        elif isinstance(n, (ast.AnnAssign, ast.AugAssign)) and n.value is not None:
-            targets, value = [n.target], n.value
-        else:
-            continue
-        for t in targets:
+        pairs = [(n.target, n.value)] if isinstance(n, ast.AugAssign) else assigned(n)
+        for t, value in pairs:
             if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self":
-                yield t.attr, value, n.lineno
+                yield t.attr, value, getattr(n, "lineno", 0)
 
 
 def _is_copy_form(getstate: ast.FunctionDef) -> bool:
@@ -200,15 +197,13 @@ def _string_collections(body: Iterable[ast.stmt]) -> dict[str, set[str]]:
     """``NAME = ("a", "b")`` (tuple/list/set/frozenset of strings, or a ``+``/``|`` of such names) at one scope level."""
     out: dict[str, set[str]] = {}
     for stmt in body:
-        target = stmt.targets[0] if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 else getattr(stmt, "target", None)
-        value = getattr(stmt, "value", None)
-        if isinstance(target, ast.Name) and value is not None and not isinstance(stmt, ast.AugAssign):
+        for name, value in assigned_names(stmt):
             strings = {n.value for n in _fast_walk(value) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
             for ref in _fast_walk(value):
                 if isinstance(ref, ast.Name) and ref.id in out:
                     strings |= out[ref.id]
             if strings:
-                out[target.id] = strings
+                out[name] = strings
     return out
 
 
@@ -271,12 +266,6 @@ def _class_findings(rel: str, cls: ast.ClassDef, aliases: ImportAliases, module_
     return out
 
 
-def _marked(lines: list[str], line: int) -> bool:
-    """``# pickle-ok:`` on *line*, or alone on the comment line above it."""
-    above = lines[line - 2].lstrip().startswith("#") if 2 <= line <= len(lines) + 1 else False
-    return line_has_marker(lines, line, MARKER) or (above and line_has_marker(lines, line - 1, MARKER))
-
-
 def find_pickle_state_gaps(
     root: Union[str, Path, Iterable[Union[str, Path]]],
     *,
@@ -289,10 +278,10 @@ def find_pickle_state_gaps(
     for f in scan:
         aliases = ImportAliases.from_tree(f.tree)
         module_collections = _string_collections(f.tree.body)
-        lines = f.source.splitlines()
+        lines = f.lines
         for node in _fast_walk(f.tree):
             if isinstance(node, ast.ClassDef):
-                findings.extend(x for x in _class_findings(f.rel, node, aliases, module_collections) if not _marked(lines, x.line))
+                findings.extend(x for x in _class_findings(f.rel, node, aliases, module_collections) if not has_marker(lines, MARKER, x.line))
     findings.sort(key=lambda x: (x.path, x.line))
     return findings, scan
 
@@ -322,5 +311,5 @@ def assert_no_pickle_state_gaps(
         baseline_path=baseline_path,
         refresh=refresh,
         request=request,
-        guidance="drop the attribute in __getstate__ (and rebuild it lazily), or add __getstate__/__setstate__",
+        guidance="drop the attribute in __getstate__ (and rebuild it lazily), or add __getstate__/__setstate__; accept an attribute with `# pickle-ok: <reason>`",
     )

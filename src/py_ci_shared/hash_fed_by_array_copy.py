@@ -42,6 +42,7 @@ from typing import Optional
 
 from ._core.scan import scan_roots_excluding
 from ._core import ImportAliases, nodes_of, ScanResult, unparsed_listing
+from ._core.shared_helpers import final_name, name_bindings
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +56,7 @@ __all__ = [
 _HASH_CONSTRUCTORS = frozenset(
     {"sha256", "sha512", "sha1", "md5", "blake2b", "blake2s", "sha224", "sha384", "sha3_256", "sha3_512", "new"}
     | {"crc32", "adler32", "xxh32", "xxh64", "xxh128", "xxh3_64", "xxh3_128", "xxh32_digest", "xxh64_digest", "xxh3_64_digest"}
+    | {"xxh128_digest", "xxh3_128_digest", "xxh32_intdigest", "xxh64_intdigest", "xxh128_intdigest", "xxh3_64_intdigest", "xxh3_128_intdigest"}
 )
 
 
@@ -112,10 +114,12 @@ def _hash_sink_arguments(node: ast.Call, aliases: Optional[ImportAliases] = None
     return list(node.args[:1]) + data_kw
 
 
-def _hash_fed_finding(path: Path, node: ast.Call, aliases: Optional[ImportAliases], copies: frozenset[str] = frozenset()) -> Optional[Finding]:
-    """A finding when *node* is a hash sink handed the result of ``.tobytes()``."""
+def _hash_fed_finding(
+    path: Path, node: ast.Call, aliases: Optional[ImportAliases], copies: frozenset[str] = frozenset(), arrays: frozenset[str] = frozenset()
+) -> Optional[Finding]:
+    """A finding when *node* is a hash sink handed the result of ``.tobytes()``, or a buffer that not every dtype can give."""
     for argument in _hash_sink_arguments(node, aliases):
-        if _is_tobytes_call(argument) or (isinstance(argument, ast.Name) and argument.id in copies):
+        if _is_tobytes_call(argument) or (isinstance(argument, ast.Name) and argument.id in copies) or _raw_buffer(argument, arrays):
             try:
                 rendered = unparse_stable(node)
             except Exception as exc:
@@ -125,16 +129,44 @@ def _hash_fed_finding(path: Path, node: ast.Call, aliases: Optional[ImportAliase
     return None
 
 
+_ARRAY_MAKERS = frozenset({"ascontiguousarray", "asarray", "array", "asanyarray", "require"})
+
+
+def _raw_buffer(node: ast.AST, arrays: frozenset[str]) -> bool:
+    """``np.ascontiguousarray(a).data`` or ``memoryview(...)`` of it: a datetime64 array has no buffer format, so the call raises."""
+    if isinstance(node, ast.Attribute) and node.attr == "data":
+        inner: ast.AST = node.value
+    elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "memoryview" and len(node.args) == 1:
+        inner = node.args[0]
+    else:
+        return False
+    return _is_array_as_it_is(inner) or (isinstance(inner, ast.Name) and inner.id in arrays)
+
+
+def _is_array_as_it_is(node: ast.AST) -> bool:
+    """A numpy call that keeps whatever dtype comes in."""
+    return isinstance(node, ast.Call) and final_name(node.func) in _ARRAY_MAKERS and len(node.args) < 2 and not any(kw.arg == "dtype" for kw in node.keywords)
+
+
+def _array_names(tree: ast.Module) -> frozenset[str]:
+    """Names bound once, to such a call."""
+    counts: dict[str, int] = {}
+    arrays: set[str] = set()
+    for name, value in name_bindings(tree):
+        counts[name] = counts.get(name, 0) + 1
+        if _is_array_as_it_is(value):
+            arrays.add(name)
+    return frozenset(n for n in arrays if counts[n] == 1)
+
+
 def _copy_names(tree: ast.Module) -> frozenset[str]:
     """Names assigned exactly once, to ``<array>.tobytes()`` (``b = a.tobytes(); sha256(b)`` is the same copy in two steps)."""
     counts: dict[str, int] = {}
     copies: set[str] = set()
-    for node in nodes_of(tree, ast.Assign):
-        for target in node.targets:
-            if isinstance(target, ast.Name):
-                counts[target.id] = counts.get(target.id, 0) + 1
-                if _is_tobytes_call(node.value):
-                    copies.add(target.id)
+    for name, value in name_bindings(tree):
+        counts[name] = counts.get(name, 0) + 1
+        if _is_tobytes_call(value):
+            copies.add(name)
     return frozenset(n for n in copies if counts[n] == 1)
 
 
@@ -143,8 +175,8 @@ def _findings(scan: ScanResult) -> list[Finding]:
     for parsed in scan:
         aliases = ImportAliases.from_tree(parsed.tree)
         calls = sorted(nodes_of(parsed.tree, ast.Call), key=lambda n: (n.lineno, n.col_offset))
-        copies = _copy_names(parsed.tree)
-        findings.extend(f for f in (_hash_fed_finding(parsed.path, c, aliases, copies) for c in calls) if f is not None)
+        copies, arrays = _copy_names(parsed.tree), _array_names(parsed.tree)
+        findings.extend(f for f in (_hash_fed_finding(parsed.path, c, aliases, copies, arrays) for c in calls) if f is not None)
     return findings
 
 

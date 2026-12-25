@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from py_ci_shared._core import ImportAliases
 from py_ci_shared.code_audit import (
     scan_default_via_or_trap,
 )
@@ -589,6 +590,12 @@ GETATTR_ALIAS_FALLBACK = """
 def f(m):
     return getattr(m, "a", 7) or getattr(m, "b", 7)
 """
+GETATTR_ALIAS_NAMED_DEFAULT = """
+NOTHING = 7
+
+def f(m):
+    return getattr(m, "a", NOTHING) or getattr(m, "b", 7)
+"""
 
 
 @pytest.mark.parametrize(
@@ -598,6 +605,7 @@ def f(m):
         pytest.param(SAME_COMPUTED_KEY, id="same-computed-key"),
         pytest.param(GETTER_DEFAULT_REPEATED, id="getter-default-repeated"),
         pytest.param(GETATTR_ALIAS_FALLBACK, id="getattr-alias-fallback"),
+        pytest.param(GETATTR_ALIAS_NAMED_DEFAULT, id="getattr-alias-named-default"),
     ],
 )
 def test_default_via_or_exemptions_hold_without_ast_unparse(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str):
@@ -646,6 +654,7 @@ def test_the_per_module_maps_read_the_shared_index_and_equal_the_walks_they_repl
                     reference[id(item)] = (node, field_name)
     got = module._build_parent_field_map(tree)
     assert got == reference
+    aliases = ImportAliases.from_tree(tree)
 
     def refuse(name):
         def raiser(*args, **kwargs):
@@ -658,7 +667,7 @@ def test_the_per_module_maps_read_the_shared_index_and_equal_the_walks_they_repl
         patched.setattr(module, "walk_tree", refuse("walk_tree copy"), raising=False)
         again = module._build_parent_field_map(tree)
         booleans = module._module_boolean_names(tree)
-        paths = module._module_path_names(tree)
+        paths = module._module_path_names(tree, aliases)
         ors = module._or_nodes_of(tree)
     assert again == reference
     assert booleans == frozenset({"flag"})

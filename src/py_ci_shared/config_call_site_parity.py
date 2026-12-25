@@ -37,10 +37,11 @@ from ._core.unparse import unparse_stable
 import logging
 from collections.abc import Iterable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple, Optional, Union
+from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 from ._core import SourceError, SourceProblem, UnparsedFilesError, child_nodes, parse_file, relative_posix, resolve_relative, scan_python
 from ._core.node_index import walk as _fast_walk
+from ._core.shared_helpers import argument
 
 __all__ = [
     "CfgGetCall",
@@ -111,16 +112,6 @@ def _is_cfg_call(node: ast.expr, cfg_function_names: frozenset[str]) -> bool:
     return False
 
 
-def _arg_node(call: ast.Call, position: int, keyword: str) -> Optional[ast.expr]:
-    if len(call.args) > position:
-        return call.args[position]
-    for kw in call.keywords:
-        if kw.arg == keyword:
-            return kw.value
-    return None
-
-
-_ScopeNode = Union[ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef]
 _NESTED_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
 
 
@@ -216,7 +207,7 @@ def _bound_to_cfg(name: str, chain: "list[tuple[ast.AST, set[str], set[str]]]") 
 
 
 def _string_arg(call: ast.Call, position: int, keyword: str) -> Optional[str]:
-    node = _arg_node(call, position, keyword)
+    node = argument(call, position, keyword)
     return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
 
 
@@ -227,7 +218,7 @@ def _calls_in_tree(tree: ast.Module, path: Path, root: Path, cfg_function_names:
         key = _string_arg(node, 1, "key")
         if section is None or key is None:
             continue
-        type_node = _arg_node(node, 3, "type_")
+        type_node = argument(node, 3, "type_")
         found.append(
             CfgGetCall(
                 file=relative_posix(path, root),
@@ -235,7 +226,7 @@ def _calls_in_tree(tree: ast.Module, path: Path, root: Path, cfg_function_names:
                 line=node.lineno,
                 section=section,
                 key=key,
-                default_node=_arg_node(node, 2, "default"),
+                default_node=argument(node, 2, "default"),
                 type_src=unparse_stable(type_node) if type_node is not None else None,
             )
         )

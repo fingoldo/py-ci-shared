@@ -78,6 +78,113 @@ def test_full_mask_under_a_warp_or_block_uniform_condition_is_clean(tmp_path, co
     assert _rules(tmp_path, body) == []
 
 
+def _under(tmp_path: Path, cond: str, before: str = "") -> bool:
+    """Whether a shuffle with the full mask is reported under *cond*, with the thread index in ``tid``."""
+    body = f"    const int tid = threadIdx.x, warp = tid >> 5;\n{before}\n    if ({cond}) {{ x[0] = __shfl_sync(0xffffffffu, x[0], 0); }}"
+    found = _rules(tmp_path, body, advisory=False)
+    assert found in ([], [(5, RULE_FULL_MASK)])
+    return bool(found)
+
+
+WARP_INDICES = [
+    "warp",
+    "tid >> 5",
+    "tid >> 5u",
+    "tid >> 0x5",
+    "tid >> 6",
+    "tid / 32",
+    "tid / 32u",
+    "tid / 64",
+    "tid / warpSize",
+    "threadIdx.x >> 5u",
+    "threadIdx.x / warpSize",
+    "(tid) >> 5",
+    "(tid >> 5)",
+    "(int)tid >> 5",
+    "(unsigned int)(tid) / 32",
+    "((long long)threadIdx.x) >> 5",
+    "int(tid) >> 5",
+    "static_cast<int>(tid) / 32",
+    "n - tid / 32",
+    "blockIdx.x * 4 + (tid >> 5)",
+    "tid / 32 % 2",
+    "f(n) + tid / 32",
+]
+#: Not the same in all lanes of a warp, although a thread index and a split by 32 stand in it.
+LANE_INDICES = [
+    "tid",
+    "tid & 31",
+    "tid % 32",
+    "tid >> 4",
+    "tid / 16",
+    "tid / 48",
+    "tid / n",
+    "(tid + 7) >> 5",
+    "tid + 7 >> 5",
+    "7 + tid >> 5",
+    "n - tid >> 5",
+    "tid * 3 >> 5",
+    "tid * 3 / 32",
+    "3 * tid / 32",
+    "tid << 1 >> 5",
+    "1 << tid >> 5",
+    "tid >> 5 - 1",
+    "~tid >> 5",
+    "tid / 32.0f",
+    "(float)tid / 32",
+    "(float)(tid) / 32",
+    "float(tid) / 32",
+    "static_cast<float>(tid) / 32",
+    "x[tid] / 32",
+    "out[tid] >> 5",
+    "f(tid) >> 5",
+    "half<int>(tid) >> 5",
+    "tid / 32 + (tid & 1)",
+]
+
+
+@pytest.mark.parametrize("index", WARP_INDICES)
+def test_the_warp_index_in_any_spelling_keeps_the_lanes_together(tmp_path, index):
+    assert not _under(tmp_path, f"{index} == 0")
+    assert not _under(tmp_path, "part == 0", f"    const int part = {index};")
+
+
+@pytest.mark.parametrize("index", LANE_INDICES)
+def test_a_split_of_anything_but_the_thread_index_is_no_warp_index(tmp_path, index):
+    assert _under(tmp_path, f"{index} == 0")
+    assert _under(tmp_path, "part == 0", f"    const int part = {index};")
+
+
+@pytest.mark.parametrize(
+    "before, reported",
+    [
+        pytest.param("int t = threadIdx.x;", False, id="copy"),
+        pytest.param("int s = tid; long long t = (long long)s;", False, id="copy of a copy"),
+        pytest.param("int a = n, t = tid;", False, id="second name of a declaration"),
+        pytest.param("auto t = threadIdx.x;", False, id="auto"),
+        pytest.param("int t = tid; { int t = tid & 3; } ", False, id="another variable of that name, gone"),
+        pytest.param("int t = tid + 1;", True, id="not a copy"),
+        pytest.param("float t = threadIdx.x;", True, id="float"),
+        pytest.param("float a = 0, t = threadIdx.x;", True, id="float, second name"),
+        pytest.param("unsigned char t = threadIdx.x;", True, id="too narrow"),
+        pytest.param("int t = tid; t += 3;", True, id="changed"),
+        pytest.param("int t = tid; t = out[tid];", True, id="another value"),
+        pytest.param("int t = tid; t++;", True, id="stepped"),
+        pytest.param("int t = tid; out[--t] = 1;", True, id="stepped inside an expression"),
+        pytest.param("int t = tid; if (n > 3) t = out[tid];", True, id="changed in a branch"),
+        pytest.param("int t = tid; while (t++ < n) { out[0] = 1; }", True, id="stepped in a condition"),
+        pytest.param("int t = tid; for (int k = 0; k < 3; ++k, t += k) { out[0] = 1; }", True, id="changed by a loop"),
+    ],
+)
+def test_a_variable_is_the_thread_index_only_while_it_holds_it(tmp_path, before, reported):
+    assert _under(tmp_path, "t >> 5 == 0", f"    {before}") is reported
+
+
+def test_a_loop_that_starts_at_the_thread_index_moves_away_from_it(tmp_path):
+    body = "    for (int r = threadIdx.x; r < n; r += 3) {\n        if (r >> 5 == 0) { x[0] = __shfl_sync(0xffffffffu, x[0], 0); }\n    }"
+    assert _rules(tmp_path, body, advisory=False) == [(4, RULE_FULL_MASK)]
+
+
 def test_a_partial_mask_in_a_divergent_branch_is_not_the_full_mask_rule(tmp_path):
     assert _rules(tmp_path, "    if (threadIdx.x < 16) { x[0] = __shfl_sync(0x0000ffffu, x[0], 0); }") == []
 
@@ -174,3 +281,28 @@ def test_baseline_accepts_known_findings_and_fails_new_ones(tmp_path, monkeypatc
     (tmp_path / "n.py").write_bytes(_src("    x[0] = __shfl_xor(x[0], 1);"))
     with pytest.raises(pytest.fail.Exception):
         assert_cuda_warp_intrinsics(tmp_path, baseline_path=base, use_git=False)
+
+
+@pytest.mark.parametrize(
+    ("before", "reported"),
+    [
+        ("    int t; t = threadIdx.x;", False),
+        ("    int t = 0; t = (int)threadIdx.x;", False),
+        ("    unsigned t; { t = threadIdx.x; }", False),
+        ("    float t; t = threadIdx.x;", True),
+        ("    int t; t = threadIdx.x; t += 7;", True),
+        ("    int t = 0; if (x[0] > 0) t = threadIdx.x;", True),
+        ("    int t; t = threadIdx.x + 1;", True),
+    ],
+    ids=["later", "again", "in-a-block", "float", "changed", "only-sometimes", "not-the-index"],
+)
+def test_a_variable_that_is_given_the_thread_index_later_is_a_copy_too(tmp_path, before, reported):
+    assert _under(tmp_path, "(t >> 5) == 0", before) is reported
+
+
+@pytest.mark.parametrize(
+    ("macro", "reported"), [("threadIdx.x", False), ("(threadIdx.x)", False), ("((int)threadIdx.x)", False), ("(threadIdx.x + 1)", True), ("threadIdx.y", True)]
+)
+def test_a_macro_for_the_thread_index_is_the_thread_index(tmp_path, macro, reported):
+    body = "    if ((TID >> 5) == 0) { x[0] = __shfl_sync(0xffffffffu, x[0], 0); }"
+    assert bool(_rules(tmp_path, body, advisory=False, head=f"#define TID {macro}\n")) is reported

@@ -40,6 +40,11 @@ def test_missing_baseline_names_grow_when_seeding_would_accept_findings(tmp_path
     [
         ("loc_budget", 'Add "loc_budget" to enable = [...]'),
         ("naive_utcnw", 'Did you mean "naive_utcnow"?'),
+        (
+            "import_cycle",
+            "no gate is called 'import_cycle'; `py-ci-shared list` shows every registered one (enabled: naive_utcnow). Did you mean \"import_cycles\"?",
+        ),
+        ("nosuchgate", "no gate is called 'nosuchgate'; `py-ci-shared list` shows every registered one (enabled: naive_utcnow)."),
         ("bandit_warn", "is a command-line tool, not a gate: run it as `py-ci-shared tool bandit_warn`"),
         ("pytest_run", "is a command-line tool, not a gate"),
     ],

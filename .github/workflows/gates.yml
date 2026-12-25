@@ -1,6 +1,7 @@
 name: Gates (the repo's enabled gates, reusable)
 
-# Runs `py-ci-shared run-all`: every gate the calling repo lists under [tool.py_ci_shared] `enable` in its pyproject.toml.
+# Runs `py-ci-shared run-all`: every gate the calling repo enables in its pyproject.toml, in the `enable` list of [tool.py_ci_shared]
+# or with a [tool.py_ci_shared.gates.<name>] table (unless it says `enabled = false`).
 # It exists so that gate execution does not depend on a consumer's own test sharding or path filters: a CI whose meta tests
 # are never collected runs no gates at all, and nothing says so. `run-all` fails with a ConfigError when no gate is enabled,
 # so an opted-in repo with an empty list is red, not silently green.
@@ -21,7 +22,7 @@ on:
           every release commit), so a caller pinned to a tag or SHA gets that release's gates rather than master's. A ref that
           cannot be installed (after three attempts) fails the job: it never falls back to master.
         type: string
-        default: "v1.23.27"
+        default: "v1.23.28"
       force-remote-fetch:
         description: "Install py-ci-shared at py-ci-shared-ref even when the caller is py-ci-shared itself (only self-ci sets it)."
         type: boolean
@@ -58,7 +59,7 @@ jobs:
         with:
           python-version: ${{ inputs.python-version }}
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           enable-cache: true
 

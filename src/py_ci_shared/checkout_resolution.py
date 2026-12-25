@@ -27,7 +27,7 @@ Usage::
 """
 
 from __future__ import annotations
-from ._core.paths import display_root
+from ._core.paths import display_root, is_junction
 
 import importlib
 import logging
@@ -38,6 +38,9 @@ import subprocess
 import sys
 from collections.abc import Iterable
 from pathlib import Path
+
+from ._core.git import git_env
+from ._core.scratch import copy_tree, remove_tree
 
 __all__ = ["assert_a_copy_imports_itself", "assert_modules_resolve_to_checkout", "module_resolution_problems", "resolved_in_a_copy"]
 
@@ -52,9 +55,38 @@ def _copy_ignore(directory: str, names: "list[str]") -> "set[str]":
     A venv kept in the checkout as ``.venv-311`` or ``env`` copied thousands of third-party files into the probe's workdir (53 s against 9-13 s on dash_app_core)."""
     skipped = set(shutil.ignore_patterns(*_COPY_IGNORE)(directory, names))
     for name in names:
-        if name not in skipped and os.path.isfile(os.path.join(directory, name, "pyvenv.cfg")):
+        path = os.path.join(directory, name)
+        if name not in skipped and (os.path.isfile(os.path.join(path, "pyvenv.cfg")) or is_junction(path)):
             skipped.add(name)
     return skipped
+
+
+#: Marks a folder that this module made, so that a later call may delete it.
+_COPY_MARK = ".copy-made-by-checkout-resolution"
+
+
+def _fresh_copy(repo_root: Path, workdir: Path) -> Path:
+    """A new copy of *repo_root* in ``workdir/copy``. One that an earlier call left there is deleted, any other folder of that name can be the user's."""
+    copy = workdir / "copy"
+    if copy.exists():
+        if not (copy / _COPY_MARK).is_file():
+            raise RuntimeError(f"{copy} was not made by this check, so it is not deleted; pass a work folder without a `copy` in it")
+        remove_tree(copy)  # a repository may hold read-only files
+    copy.mkdir(parents=True)
+    (copy / _COPY_MARK).touch()
+    # symlinks=True copies a link as a link. The default copies the TARGET's content, so a repo symlink to a home directory would put
+    # that directory's files into the probe's workdir, where pytest prints and an upload could publish them.
+    copy_tree(repo_root, copy, symlinks=True, ignore=_copy_ignore)
+    return copy
+
+
+def _tests_of(copy: Path) -> Path:
+    """The ``tests`` folder of *copy*. One that leads out of the copy is a link into a real folder: it is replaced, or the probe would be written there."""
+    tests = copy / "tests"
+    if tests.is_symlink() and not _is_within(tests.resolve(), copy.resolve()):
+        tests.unlink()
+    tests.mkdir(exist_ok=True)
+    return tests
 
 
 def _prefer_checkout(root: Path, module_names: list[str]) -> None:
@@ -112,17 +144,8 @@ def assert_modules_resolve_to_checkout(repo_root: Path, module_names: Iterable[s
 def _run_probe_in_a_copy(
     repo_root: Path, package: str, workdir: Path, *, timeout: int, pytest_args: Iterable[str], plugin_autoload: bool = True
 ) -> "tuple[str, subprocess.CompletedProcess[str]]":
-    copy = workdir / "copy"
-    if copy.exists():
-        # A second call with the same workdir must test a FRESH copy: files left from the previous one would
-        # otherwise survive in it, and copytree refuses an existing destination.
-        shutil.rmtree(copy)
-    # symlinks=True copies a link as a link. The default copies the TARGET's content, so a repo symlink to a home directory would put
-    # that directory's files into the probe's workdir, where pytest prints and an upload could publish them.
-    shutil.copytree(repo_root, copy, symlinks=True, ignore=_copy_ignore)
-    tests = copy / "tests"
-    tests.mkdir(exist_ok=True)
-    (tests / "test_zz_resolution_probe.py").write_text(
+    copy = _fresh_copy(repo_root, workdir)
+    (_tests_of(copy) / "test_zz_resolution_probe.py").write_text(
         f"import {package}\n\n\ndef test_probe():\n    print('RESOLVED:', {package}.__file__)\n",
         encoding="utf-8",
     )
@@ -143,7 +166,7 @@ def _run_probe_in_a_copy(
     ]
     # Plugin autoload costs about 8 s per interpreter start in this environment; a probe that only checks what a copy
     # contains (not what it imports at startup) can turn it off.
-    env = None if plugin_autoload else {**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
+    env = git_env({} if plugin_autoload else {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"})
     proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(copy), timeout=timeout, check=False, env=env)
     resolved = next((line.partition(": ")[2].strip() for line in proc.stdout.splitlines() if line.startswith("RESOLVED:")), "")
     return resolved, proc
@@ -154,7 +177,7 @@ def resolved_in_a_copy(
 ) -> str:
     """Copy the repository to *workdir*, import *package* inside the copy's own test run, return its ``__file__``.
 
-    A copy left in *workdir* by an earlier call is replaced, never merged into.
+    A copy left in *workdir* by an earlier call is replaced, never merged into. A folder ``copy`` that is not such a copy is an error.
     """
     return _run_probe_in_a_copy(repo_root, package, workdir, timeout=timeout, pytest_args=pytest_args, plugin_autoload=plugin_autoload)[0]
 

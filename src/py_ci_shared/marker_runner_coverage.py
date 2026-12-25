@@ -517,10 +517,6 @@ def _selects(runner: Runner, test: MarkedTest, repo_root: "Path | None") -> "tup
     return True, all(keyword_selects(runner.keyword, _names_of(test, m)) for m in members)
 
 
-def _reaches(runner: Runner, file: str) -> bool:
-    return any(_node_reached(p.split("::", 1)[0], file, "") for p in _anchored(runner, None))
-
-
 def find_unselected_marked_tests(
     tests_dir: Path,
     repo_root: Path,

@@ -53,10 +53,13 @@ import re
 from pathlib import Path
 from typing import Optional, Union
 
+from ._core.ast_try import TRY_NODES
 from ._core.scopes import own_nodes
 from ._core import Baseline, Finding, ImportAliases, scan_python
 from ._core.node_index import walk as _fast_walk
-from ._gate_report import line_has_marker
+from ._core.source import spelled_out, text_lines
+from ._core.markers import has_marker, own_lines
+from ._core.shared_helpers import argument, assigned_names
 
 __all__ = ["RULE", "MARKER", "assert_persisted_negative_probe", "find_persisted_negative_probe"]
 
@@ -138,7 +141,7 @@ def _negative_in(expr: ast.AST, bound: dict[str, ast.AST], depth: int = 0) -> st
 
 
 def _is_write_mode(call: ast.Call) -> bool:
-    mode: Optional[ast.AST] = call.args[1] if len(call.args) > 1 else next((k.value for k in call.keywords if k.arg == "mode"), None)
+    mode = argument(call, 1, "mode")
     return isinstance(mode, ast.Constant) and isinstance(mode.value, str) and any(c in mode.value for c in "wax")
 
 
@@ -151,8 +154,9 @@ def _persist_calls(nodes: list[ast.stmt], aliases: ImportAliases) -> list[tuple[
         qualified = aliases.qualified_name(call) or _dotted(call.func)
         attr = call.func.attr if isinstance(call.func, ast.Attribute) else ""
         args = [*call.args, *(k.value for k in call.keywords if k.arg not in ("mode", "encoding"))]
-        if qualified in _DUMPERS and call.args:
-            out.append((call, qualified, [call.args[0]]))
+        payload = argument(call, 0, "obj", "data") if qualified in _DUMPERS else None
+        if payload is not None:
+            out.append((call, qualified, [payload]))
         elif attr in _FILE_WRITERS:
             out.append((call, f".{attr}", args))
         elif attr == "write" and opens_for_write:
@@ -165,12 +169,7 @@ def _persist_calls(nodes: list[ast.stmt], aliases: ImportAliases) -> list[tuple[
 def _handler_bindings(handler: ast.ExceptHandler) -> dict[str, ast.AST]:
     bound: dict[str, ast.AST] = {}
     for node in own_nodes(handler.body, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    bound[target.id] = node.value
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
-            bound[node.target.id] = node.value
+        bound.update(assigned_names(node))
     return bound
 
 
@@ -179,12 +178,12 @@ def _names_in(exprs: list[ast.expr]) -> set[str]:
 
 
 def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, source: str) -> list[Finding]:
-    lines = source.splitlines()
+    lines = text_lines(source)
     out: list[Finding] = []
     for scope in [tree, *(n for n in _fast_walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)))]:
         trailing = list(own_nodes(scope.body, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)))
         for node in trailing:
-            if not isinstance(node, _TRY_TYPES):
+            if not isinstance(node, TRY_NODES):
                 continue
             body: list[ast.stmt] = getattr(node, "body", [])
             if not _probes_hardware(body, aliases):
@@ -198,7 +197,7 @@ def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, source: str
                 if hit is None:
                     continue
                 call, shape, marker = hit
-                if line_has_marker(lines, handler.lineno, MARKER) or line_has_marker(lines, call.lineno, MARKER):
+                if any(has_marker(lines, MARKER, *own_lines(n)) for n in (handler, call)):
                     continue
                 out.append(
                     Finding(
@@ -267,7 +266,7 @@ def find_persisted_negative_probe(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: list[Finding] = []
     for parsed in scan:
-        lowered = parsed.source.lower()
+        lowered = spelled_out(parsed.source).lower()
         if not any(token in lowered for token in _PROBE_WORDS):
             continue  # a finding needs a try body that probes hardware (`_probes_hardware`): a name spelling one of these words, which must then be in the text
         out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.source))

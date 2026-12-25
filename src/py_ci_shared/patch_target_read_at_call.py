@@ -24,7 +24,12 @@ The nearest correct code is ``service.py`` reading ``reexport.LIMIT`` at call ti
 
 Conservative by design: a name the module also rebinds, reads or exposes dynamically (``globals()``, ``vars()``) is live,
 so a doubt errs toward silence, never toward a false finding. A patch target that is not a first-party module, or a name
-the module does not bind at all, is not judged here.
+the module does not bind at all, is judged only by the rule below.
+
+Flagged too: a patch with the error switched off (``raising=False``, ``create=True``) of a name that the module does not have at all, which a module split
+leaves behind: the call creates the attribute, nothing reads it, and the test runs against the real thing. Silent when the module can have the name by a way this
+scan does not see (star import, ``globals()``, ``__getattr__``, ``setattr``, a submodule, a function that reads it as a global) or the test file spells the name
+elsewhere.
 
 A route that must stay as it is (a re-export kept for a third party that reads it) is accepted through the baseline,
 which can only shrink: ``assert_patch_target_read_at_call(test_paths, package_roots, baseline_path=...)``.
@@ -51,7 +56,9 @@ from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, ParsedFile, child_nodes, scan_python
 from ._core import walk as shared_walk
+from ._core.shared_helpers import argument, text_of
 from ._core.shared_helpers import head_name as _head
+from ._core.source import spelled_out
 
 __all__ = ["RULE", "assert_patch_target_read_at_call", "find_inert_patches"]
 
@@ -151,11 +158,11 @@ def _record_function_reads(facts: _Facts, module: _Module, func: ast.AST) -> Non
                 facts.function_qualified.add(qualified)
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr" and len(node.args) >= 2:
             target = module.aliases.qualified_name(node.args[0])
-            attr_node = node.args[1]
-            if isinstance(attr_node, ast.Constant) and isinstance(attr_node.value, str):
-                facts.function_attrs.add(attr_node.value)  # `getattr(sys.modules.get(pkg), NAME)`: a read through any object
+            attr = text_of(node.args[1], module.tree)
+            if attr is not None:
+                facts.function_attrs.add(attr)  # `getattr(sys.modules.get(pkg), NAME)`: a read through any object
                 if target is not None:
-                    facts.function_qualified.add(f"{target}.{attr_node.value}")
+                    facts.function_qualified.add(f"{target}.{attr}")
         elif isinstance(node, ast.ImportFrom):
             # A function-local `from X import NAME` reads the module's NAME at call time.
             facts.function_attrs.update(alias.name for alias in node.names)
@@ -209,6 +216,44 @@ def _is_inert(name: str, owner: _Module, facts: _Facts, all_facts: Mapping[str, 
     return not any(dotted in other.function_qualified for other in all_facts.values())
 
 
+def _reads_as_global(tree: ast.Module, name: str) -> bool:
+    """Whether a function of the module reads *name* and does not bind it itself: a local ``import time`` hides the module's name."""
+    for func in shared_walk(tree):
+        if isinstance(func, _FUNCTIONS):
+            read = bound = False
+            for node in shared_walk(func):
+                if isinstance(node, ast.Name) and node.id == name:
+                    read = read or isinstance(node.ctx, ast.Load)
+                    bound = bound or not isinstance(node.ctx, ast.Load)
+                elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                    bound = bound or name in {a.asname or a.name.split(".", 1)[0] for a in node.names}
+            if read and not bound:
+                return True
+    return False
+
+
+def _is_missing(name: str, owner: _Module, facts: _Facts, modules: Mapping[str, _Module]) -> bool:
+    """True when the module has no *name* by any way this scan can see."""
+    if facts.star_import or facts.dynamic_namespace or name in facts.module_bindings or name in facts.global_names or name.startswith("__"):
+        return False
+    if f"{owner.name}.{name}" in modules or "__getattr__" in facts.module_bindings:
+        return False
+    called = {node.func.id for node in shared_walk(owner.tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
+    return not called & {"globals", "vars", "setattr"} and not _reads_as_global(owner.tree, name)
+
+
+def _is_silenced(call: ast.Call) -> bool:
+    """``raising=False`` or ``create=True``: a name that is not there is made instead of reported."""
+    wanted = {"raising": False, "create": True}
+    return any(kw.arg in wanted and isinstance(kw.value, ast.Constant) and kw.value.value is wanted[kw.arg] for kw in call.keywords)
+
+
+def _spelled_elsewhere(tree: ast.Module, name: str, call: ast.Call) -> bool:
+    """Whether the test file has *name* as a text outside the patch: it looks the name up itself."""
+    inside = set(map(id, shared_walk(call)))
+    return any(isinstance(node, ast.Constant) and node.value == name and id(node) not in inside for node in shared_walk(tree))
+
+
 def _is_monkeypatch(node: ast.AST) -> bool:
     return (isinstance(node, ast.Name) and node.id == "monkeypatch") or (isinstance(node, ast.Attribute) and node.attr == "monkeypatch")
 
@@ -226,30 +271,23 @@ def _split_dotted(text: str) -> Optional[tuple[str, str]]:
     return (module, name) if dot and module and name else None
 
 
-def _str_const(node: Optional[ast.AST]) -> Optional[str]:
-    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
-
-
-def _patch_target(call: ast.Call, aliases: ImportAliases) -> Optional[tuple[str, str]]:
+def _patch_target(call: ast.Call, aliases: ImportAliases, tree: ast.Module) -> Optional[tuple[str, str]]:
     """``(module, NAME)`` for a patch call that names a module attribute, or ``None`` for any other call."""
     func = call.func
-    args = call.args
-    if isinstance(func, ast.Attribute) and func.attr == "setattr" and _is_monkeypatch(func.value) and args:
-        name = _str_const(args[1]) if len(args) >= 2 else None
-        if name is not None:
-            module = _module_expr(args[0], aliases)
-            return (module, name) if module is not None else None
-        dotted = _str_const(args[0])
-        return _split_dotted(dotted) if dotted is not None else None
-    qualified = aliases.qualified_name(func)
-    if qualified == _MOCK_PATCH_OBJECT and len(args) >= 2:
-        name = _str_const(args[1])
-        module = _module_expr(args[0], aliases)
-        return (module, name) if name is not None and module is not None else None
-    if qualified == _MOCK_PATCH and args:
-        dotted = _str_const(args[0])
-        return _split_dotted(dotted) if dotted is not None else None
-    return None
+    on_monkeypatch = isinstance(func, ast.Attribute) and func.attr == "setattr" and _is_monkeypatch(func.value)
+    qualified = _MOCK_PATCH_OBJECT if on_monkeypatch else aliases.qualified_name(func)
+    if qualified not in (_MOCK_PATCH_OBJECT, _MOCK_PATCH):
+        return None
+    target, attribute = argument(call, 0, "target"), argument(call, 1, "attribute", "name")
+    name = text_of(attribute, tree) if qualified == _MOCK_PATCH_OBJECT else None
+    if name is not None and target is not None:
+        module = _module_expr(target, aliases)
+        if module is not None:
+            return module, name
+    if qualified == _MOCK_PATCH_OBJECT and not on_monkeypatch:
+        return None
+    dotted = text_of(target, tree)  # monkeypatch.setattr("pkg.mod.NAME", stub), mock.patch("pkg.mod.NAME")
+    return _split_dotted(dotted) if dotted is not None else None
 
 
 def _index(package_roots: Iterable[Union[str, Path]], *, allow_unparsed: bool, use_git: Optional[bool]) -> dict[str, _Module]:
@@ -274,23 +312,30 @@ def _index(package_roots: Iterable[Union[str, Path]], *, allow_unparsed: bool, u
 def _findings_in(parsed: ParsedFile, modules: dict[str, _Module], facts: Mapping[str, _Facts]) -> list[Finding]:
     from .code_audit import is_line_exempt
 
-    if "patch" not in parsed.source:
+    if "patch" not in spelled_out(parsed.source):
         return []  # a patch call is `monkeypatch.setattr` or `unittest.mock.patch[.object]`: each spells "patch", whatever alias it came through
 
     out: list[Finding] = []
     aliases = ImportAliases.from_tree(parsed.tree)
-    src_lines = parsed.source.splitlines()
+    src_lines = parsed.lines
     for node in shared_walk(parsed.tree):
         if not isinstance(node, ast.Call):
             continue
-        target = _patch_target(node, aliases)
+        target = _patch_target(node, aliases, parsed.tree)
         if target is None:
             continue
         module_name, name = target
         owner = modules.get(module_name)
-        if owner is None or not _is_inert(name, owner, facts[module_name], facts):
+        if owner is None:
+            continue
+        missing = _is_silenced(node) and _is_missing(name, owner, facts[module_name], modules) and not _spelled_elsewhere(parsed.tree, name, node)
+        if not missing and not _is_inert(name, owner, facts[module_name], facts):
             continue
         if is_line_exempt(src_lines, node.lineno, MARKER_CHECK):  # a reasoned in-place exemption: the reader resolves the name through an accessor this static scan cannot follow
+            continue
+        if missing:
+            message = f"patch of {module_name}.{name} creates a name that nothing reads: {module_name} has no {name!r}; patch the module where the code now is, and drop raising=False/create=True"
+            out.append(Finding(parsed.rel, node.lineno, RULE, message))
             continue
         out.append(
             Finding(

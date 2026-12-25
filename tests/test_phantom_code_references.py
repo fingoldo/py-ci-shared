@@ -512,7 +512,7 @@ def test_declarations_constants_and_comment_lines_come_from_the_index_and_the_sh
     module._collect_file(path, names, got_members, got_bases)
     assert names == reference_names | {"mod"} and got_members == members and got_bases == bases
     assert module._names_imported_by(path) == frozenset({"os", "other"})
-    exact, words, constants = module._data_name_index([path])
+    exact, words, constants = module._data_name_index([path], tmp_path)
     assert {"key", "other_key"} <= exact and "key" in words and "key" in constants
 
 
@@ -535,3 +535,10 @@ def test_a_python_file_without_a_backtick_is_neither_tokenized_nor_asked_for_its
     assert any(v.startswith("ticked.py:5:") and "nosuchpkg.thing" in v for v in out)
     assert any(v.startswith("broken.py:") for v in out)
     assert len(comment_calls) == 1 and import_calls == ["ticked.py"]
+
+
+def test_a_checkout_below_a_directory_named_tests_still_has_production_code(tmp_path: Path) -> None:
+    """The role of a module was judged by its absolute path, so below ``tests/`` no value counted as handled and every comment naming one was a phantom."""
+    for root in (tmp_path / "plain" / "repo", tmp_path / "tests" / "repo"):
+        source = _write(root, "pkg/mod.py", 'def f(row):\n    # `jobs_archive` is the table read here\n    return row["jobs_archive"]\n')
+        assert find_phantom_code_references([source], root, python_declarations([source])) == [], root

@@ -1,0 +1,13 @@
+from pathlib import Path
+
+HERE = Path(__file__).parent
+
+
+def test_seed_floor():
+    offenders = [p for p in (HERE / "seed_pkg").rglob("*.py") if "TODO" in p.read_text()]
+    assert offenders == []
+
+
+def test_seed_moved():
+    offenders = list((HERE / "seed_gone").rglob("*.py"))
+    assert not offenders

@@ -82,12 +82,8 @@ at :func:`fingerprint`; ``extra_fingerprint_paths`` exists for the part no stati
 from __future__ import annotations
 
 import contextlib
-import importlib
-import json
 import logging
 import os
-import shutil
-import tempfile
 import threading
 import time
 import warnings
@@ -99,7 +95,10 @@ from typing import Any, Optional
 from ._core.paths import display_root
 from ._core.outcome import add_note
 from ._core import Baseline as CoreBaseline
-from ._core import atomic_write_text, refresh_requested, register_refresh_options
+from ._core import refresh_requested
+from ._core.scratch import copy_tree, scratch_dir
+from ._mutation_cache import _cache_lock as _cache_lock
+from ._mutation_cache import _load_cached_run, _store_cached_run
 from ._mutation_fingerprint import _first_party_imports as _first_party_imports
 from ._mutation_fingerprint import _installed_pytest_plugins as _installed_pytest_plugins
 from ._mutation_fingerprint import _python_files_patterns as _python_files_patterns
@@ -139,7 +138,6 @@ from ._mutation_runner import _lead_with as _lead_with
 from ._mutation_runner import _pytest_env as _pytest_env
 from ._mutation_runner import forget_bytecode as forget_bytecode
 from ._mutation_runner import _pytest_flags as _pytest_flags
-from ._mutation_runner import _remove_tree as _remove_tree
 from ._mutation_runner import _run_pytest as _run_pytest
 from ._mutation_runner import _WarmRunner as _WarmRunner
 from ._mutation_speed import CoverageMap, NearestKiller, SweepOptions, baseline_error, build_coverage_map, effective_timeout
@@ -157,6 +155,7 @@ from ._mutation_sweep import (
     _SweepState,
 )
 from ._mutation_worker import _CRASH_EXCEPTIONS as _CRASH_EXCEPTIONS
+from ._core.refresh import refresh_option_registrar
 
 logger = logging.getLogger(__name__)
 
@@ -176,24 +175,21 @@ __all__ = [
 ]
 
 
-#: How long a cache writer waits for another process's write to finish before giving up on storing.
-_CACHE_LOCK_TIMEOUT = 60.0
 # A progress line to stderr at most this often, so a long sweep shows how far it has got.
 _PROGRESS_EVERY_SECONDS = 300.0
 
 
 def _repo_relative(path: PathArg) -> Path:
-    """The *path* argument as a repo-relative ``Path``, refusing an absolute one.
+    """The *path* argument as a repo-relative ``Path``, refusing one that leads out of the sandbox.
 
-    An absolute path makes ``sandbox / relative`` resolve to the REAL checkout, so the tests load the original
-    module while the mutant is written into the copy; the sweep then reports every mutant as a survivor. The
-    refusal is stated here rather than left to the later existence check, which an absolute path passes.
+    ``sandbox / path`` is a file of the REAL checkout for an absolute path, for ``/repo/mod.py`` on Windows, which is not absolute there (it has no drive),
+    and for ``../repo/mod.py``. The mutant was written into that file, and as the tests load the other one, every mutant read as a survivor.
     """
     relative = Path(path)
-    if relative.is_absolute():
+    if relative.is_absolute() or relative.drive or relative.root or ".." in relative.parts:
         raise MutationHarnessError(
-            f"`path` must be relative to `repo_root`, got the absolute {relative.as_posix()}. "
-            "An absolute path resolves inside the real checkout, not the sandbox, so every mutant would read as a survivor."
+            f"`path` must be relative to `repo_root` and stay below it, got {relative.as_posix()}. "
+            "It would name a file of the real checkout, not of the sandbox."
         )
     return relative
 
@@ -353,120 +349,6 @@ def _scope_key(
     return (*base, list(extra_flags)) if extra_flags else base
 
 
-def _try_lock(fd: int) -> bool:
-    """One non-blocking attempt at an exclusive lock on *fd*."""
-    try:
-        if os.name == "nt":
-            msvcrt: Any = importlib.import_module("msvcrt")
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-        else:
-            fcntl: Any = importlib.import_module("fcntl")
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as exc:
-        logger.warning("substituted a fallback after %s: %s", type(exc).__name__, exc)
-        logger.debug("could not lock cache file: %s", type(exc).__name__)
-        return False
-    return True
-
-
-def _unlock(fd: int) -> None:
-    try:
-        if os.name == "nt":
-            msvcrt: Any = importlib.import_module("msvcrt")
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-        else:
-            fcntl: Any = importlib.import_module("fcntl")
-            fcntl.flock(fd, fcntl.LOCK_UN)
-    except OSError:  # swallow-ok: the descriptor is closed right after; a failed unlock releases with the close
-        pass
-
-
-@contextlib.contextmanager
-def _cache_lock(cache_file: Path, timeout: float = _CACHE_LOCK_TIMEOUT) -> Iterator[None]:
-    """An exclusive lock on a sibling ``.lock`` file, held across the cache's read-modify-write.
-
-    Two sweeps (pytest-xdist workers, two hooks) that stored at once each read the old file and
-    the last writer silently discarded the other's entry; both also staged into one fixed ``.tmp``.
-    """
-    cache_file.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = cache_file.with_name(cache_file.name + ".lock")
-    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o644)
-    try:
-        deadline = time.monotonic() + timeout
-        while not _try_lock(fd):
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"could not lock {lock_path} within {timeout}s")
-            time.sleep(0.05)
-        try:
-            yield
-        finally:
-            _unlock(fd)
-    finally:
-        os.close(fd)
-
-
-def _read_cache(cache_file: Path) -> dict[str, Any]:
-    try:
-        data = json.loads(cache_file.read_text(encoding="utf-8")) if cache_file.is_file() else {}
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        logger.debug("cache file unreadable, starting empty: %s", type(exc).__name__)
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
-def _load_cached_run(cache_file: Path, relative: Path, key: str) -> Optional[MutationRun]:
-    entry = _read_cache(cache_file).get(relative.as_posix())
-    if not isinstance(entry, dict) or entry.get("fingerprint") != key:
-        return None
-    try:
-        return MutationRun(
-            survivors=[_mutant_from_json(m) for m in entry["survivors"]],
-            coverage_gaps=[_mutant_from_json(m) for m in entry.get("coverage_gaps", [])],
-            inconclusive=[_mutant_from_json(m) for m in entry.get("inconclusive", [])],
-            killed_by_crash=entry.get("killed_by_crash", 0),
-            mutants_run=entry["mutants_run"],
-            killed=entry["killed"],
-            truncated=entry["truncated"],
-            candidates_total=entry["candidates_total"],
-            sampled_containers={k: (int(v[0]), int(v[1])) for k, v in entry.get("sampled_containers", {}).items()},
-            wider_net_note=entry.get("wider_net_note", ""),
-            from_cache=True,
-        )
-    except (KeyError, TypeError, ValueError, IndexError) as exc:
-        logger.debug("cache entry malformed, treated as a miss: %s", type(exc).__name__)
-        return None  # an entry written by something else is a miss, never a crash
-
-
-def _store_cached_run(cache_file: Path, relative: Path, key: str, outcome: MutationRun) -> None:
-    entry = {
-        "fingerprint": key,
-        "mutants_run": outcome.mutants_run,
-        "killed": outcome.killed,
-        "truncated": outcome.truncated,
-        "candidates_total": outcome.candidates_total,
-        "sampled_containers": {k: list(v) for k, v in outcome.sampled_containers.items()},
-        # Every caveat travels with the result. Dropping these made a replay read BETTER than
-        # the run it replayed, which is the one direction a cache must never fail in.
-        "killed_by_crash": outcome.killed_by_crash,
-        "coverage_gaps": [_mutant_json(m) for m in outcome.coverage_gaps],
-        "inconclusive": [_mutant_json(m) for m in outcome.inconclusive],
-        "wider_net_note": outcome.wider_net_note,
-        "survivors": [_mutant_json(m) for m in outcome.survivors],
-    }
-    try:
-        with _cache_lock(cache_file):
-            existing = _read_cache(cache_file)
-            existing[relative.as_posix()] = entry
-            # Atomic, through a unique temp file: a process killed mid-write left a truncated
-            # file, which the read path treats as an empty cache and so discards every other entry.
-            atomic_write_text(cache_file, json.dumps(existing, indent=2, sort_keys=True) + "\n")
-    except (OSError, TimeoutError) as exc:
-        # Not storing costs one re-run; failing the sweep over it would discard a finished answer.
-        warnings.warn(f"mutation teeth: result for {relative.as_posix()} not cached ({exc})", stacklevel=3)
-
-
 def _run_partitions(
     sandbox: Path,
     relative: Path,
@@ -492,7 +374,6 @@ def _run_partitions(
     if not partitions:
         return []
     sandboxes = [sandbox]
-    extras_parent: Optional[Path] = None
     results: list[tuple] = [()] * len(partitions)
     errors: list[BaseException] = []
 
@@ -513,15 +394,15 @@ def _run_partitions(
         except Exception as exc:  # collected here and re-raised by the caller (raise errors[0]), so nothing is swallowed
             errors.append(exc)
 
-    try:
+    with contextlib.ExitStack() as cleanup:
         if len(partitions) > 1:
             # Copied from the VERIFIED sandbox, not the live repo, into a directory this call owns
             # and removes: the repo may have changed since the baseline, and a fixed name next to a
             # shared sandbox already existed on the second file of a `sweep_files` run.
-            extras_parent = Path(tempfile.mkdtemp(prefix="mutation_teeth_extra_"))
+            extras_parent = cleanup.enter_context(scratch_dir("mutation_teeth_extra_"))
             for index in range(1, len(partitions)):
                 extra = extras_parent / f"{index}" / sandbox.name
-                shutil.copytree(sandbox, extra, ignore=ignore, symlinks=False)
+                copy_tree(sandbox, extra, ignore=ignore)
                 sandboxes.append(extra)
         threads = [threading.Thread(target=_one, args=(i,)) for i in range(1, len(partitions))]
         for thread in threads:
@@ -529,9 +410,6 @@ def _run_partitions(
         _one(0)
         for thread in threads:
             thread.join()
-    finally:
-        if extras_parent is not None:
-            _remove_tree(extras_parent)
     if errors:
         # A harness failure in any partition is a harness failure, full stop. Merging the
         # partitions that happened to finish would report a subset as if it were the whole.
@@ -612,7 +490,7 @@ def _sweep_in_sandbox(
     """The sweep itself, in a sandbox the caller provides or this function copies. Removing a sandbox it made is the caller's job."""
     opts = opts or SweepOptions(single_baseline=False)
     if not borrowed:
-        shutil.copytree(repo_root, sandbox, ignore=ignore, symlinks=False)
+        copy_tree(repo_root, sandbox, ignore=ignore)
     target = sandbox / relative
     if not target.is_file():
         raise MutationHarnessError(
@@ -745,17 +623,10 @@ def find_surviving_mutants(
     # baseline and the worker start are the fixed costs a multi-file sweep should pay once.
     # `_sweep_partition` restores the target in a `finally`, so a shared tree is clean for
     # the next file even when a sweep raises.
-    borrowed = _sandbox is not None
-    sandbox_parent: Optional[Path] = None
-    if _sandbox is not None:
-        sandbox = _sandbox
-    else:
-        sandbox_parent = Path(tempfile.mkdtemp(prefix="mutation_teeth_"))
-        sandbox = sandbox_parent / repo_root.name
-    try:
+    with _own_sandbox(repo_root) if _sandbox is None else contextlib.nullcontext(_sandbox) as sandbox:
         outcome = _sweep_in_sandbox(
             sandbox,
-            borrowed,
+            _sandbox is not None,
             repo_root,
             relative,
             ranges,
@@ -770,9 +641,6 @@ def find_surviving_mutants(
             opts,
             copy_ignore(copy_ignore_patterns),
         )
-    finally:
-        if sandbox_parent is not None:
-            _remove_tree(sandbox_parent)
 
     if cache_file:
         # Re-taken AFTER the run. The sweep takes minutes; anything edited during one would
@@ -786,9 +654,14 @@ def find_surviving_mutants(
     return outcome
 
 
-def register_refresh_option(parser: Any) -> None:
-    """Add ``--refresh-mutation-survivors-baseline`` (and the shared ``--py-ci-refresh``) to a repo's pytest options."""
-    register_refresh_options(parser, flags=(REFRESH_FLAG,), help_suffix="accepted mutation survivors")
+@contextlib.contextmanager
+def _own_sandbox(repo_root: Path) -> Iterator[Path]:
+    """Where a copy of *repo_root* goes for the time of one run. The folder keeps the name of the repository, which some tests read."""
+    with scratch_dir("mutation_teeth_") as parent:
+        yield parent / repo_root.name
+
+
+register_refresh_option = refresh_option_registrar(REFRESH_FLAG, "accepted mutation survivors")
 
 
 def sweep_files(
@@ -816,16 +689,14 @@ def sweep_files(
     fallback_by_source = fallback_by_source or {}
     out: dict[str, MutationRun] = {}
     shared: Optional[Path] = None
-    parent: Optional[Path] = None
-    try:
+    with contextlib.ExitStack() as cleanup:
         for source, test_paths in targets:
             key = str(source)
             if shared is None:
                 # Lazy: an all-cache-hit sweep copies nothing at all, which is the common case once
                 # the cache is warm and the reason the copy is not hoisted out of the loop.
-                parent = Path(tempfile.mkdtemp(prefix="mutation_teeth_"))
-                shared = parent / repo_root.name
-                shutil.copytree(repo_root, shared, ignore=copy_ignore(common.get("copy_ignore_patterns", ())), symlinks=False)
+                shared = cleanup.enter_context(_own_sandbox(repo_root))
+                copy_tree(repo_root, shared, ignore=copy_ignore(common.get("copy_ignore_patterns", ())))
             out[key] = find_surviving_mutants(
                 source,
                 test_paths,
@@ -835,9 +706,6 @@ def sweep_files(
                 _sandbox=shared,
                 **common,
             )
-    finally:
-        if parent is not None:
-            _remove_tree(parent)
     return out
 
 
@@ -955,10 +823,8 @@ def assert_revert_fails_tests(
     """
     repo_root = Path(repo_root).resolve()
     relative = _repo_relative(path)
-    sandbox_parent = Path(tempfile.mkdtemp(prefix="mutation_teeth_"))
-    sandbox = sandbox_parent / repo_root.name
-    try:
-        shutil.copytree(repo_root, sandbox, ignore=_COPY_IGNORE, symlinks=False)
+    with _own_sandbox(repo_root) as sandbox:
+        copy_tree(repo_root, sandbox, ignore=_COPY_IGNORE)
         target = sandbox / relative
         if not target.is_file():
             raise MutationHarnessError(f"{relative} does not exist under {display_root(repo_root)}")
@@ -995,5 +861,3 @@ def assert_revert_fails_tests(
                 "not on any path they execute. Either way this check cannot vouch for them.\n\n"
                 f"{result.stdout[-2000:]}"
             )
-    finally:
-        _remove_tree(sandbox_parent)

@@ -33,8 +33,11 @@ from pathlib import Path, PurePosixPath
 from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, child_nodes, nodes_of, scan_python, walk
+from ._core.markers import has_marker, own_lines
 from ._core.scopes import SCOPE_TYPES, iter_scopes
-from ._core.shared_helpers import is_test_path as _is_test_path
+from ._core.shared_helpers import is_main_guard, is_test_path as _is_test_path
+from ._core.source import spelled_out
+from ._core.vocabulary import EXIT_BUILTINS
 
 __all__ = ["RULE", "assert_no_systemexit_in_library", "find_systemexit_in_library"]
 
@@ -42,17 +45,12 @@ RULE = "systemexit-in-library"
 MARKER = "exit-ok"
 DEFAULT_ENTRY_NAMES = r"^_*(?:main|cli|run_cli|parse_args|entry|entrypoint)$|^_*(?:main|cli)_"
 DEFAULT_OPT_IN_PARAM = r"exit"
-_EXIT_CALLS = frozenset({"exit", "quit", "_exit"})
+_EXIT_CALLS = EXIT_BUILTINS | {"_exit"}
 _EXIT_WORDS = re.compile(r"exit|quit|abort", re.IGNORECASE)  # `SystemExit` matches through `exit`
 
 
 def _has_main_guard(tree: ast.Module) -> bool:
-    for node in tree.body:
-        if isinstance(node, ast.If) and isinstance(node.test, ast.Compare):
-            names = [node.test.left, *node.test.comparators]
-            if any(isinstance(n, ast.Name) and n.id == "__name__" for n in names) and any(isinstance(n, ast.Constant) and n.value == "__main__" for n in names):
-                return True
-    return False
+    return any(map(is_main_guard, tree.body))
 
 
 def _imported_names(trees: dict) -> dict:
@@ -93,9 +91,9 @@ def _exit_kind(node: ast.AST, aliases: Optional[ImportAliases] = None) -> Option
     if isinstance(node, ast.Call):
         func = node.func
         if aliases is not None:
-            qualified = aliases.qualified_name(func)
-            if qualified in _QUALIFIED_EXITS:  # `import sys as _sys`, `from sys import exit as bye`
-                return _QUALIFIED_EXITS[qualified]
+            for qualified in aliases.qualified_names(func):
+                if qualified in _QUALIFIED_EXITS:  # `import sys as _sys`, `from sys import exit as bye`
+                    return _QUALIFIED_EXITS[qualified]
         if isinstance(func, ast.Attribute) and func.attr in _EXIT_CALLS and isinstance(func.value, ast.Name) and func.value.id in {"sys", "os", "builtins"}:
             return f"{func.value.id}.{func.attr}()"
         if isinstance(func, ast.Name) and func.id in _EXIT_CALLS:
@@ -146,12 +144,8 @@ def _import_time_findings(rel: str, tree: ast.Module, aliases: ImportAliases, li
             "Move the exit into main()",
         )
         for node, kind in _import_time_exits(tree, aliases)
-        if not _marked(lines, node.lineno)
+        if not has_marker(lines, MARKER, *own_lines(node))
     ]
-
-
-def _marked(lines: list, line: int) -> bool:
-    return any(0 < n <= len(lines) and "#" in lines[n - 1] and MARKER in lines[n - 1].split("#", 1)[1] for n in (line, line - 1))
 
 
 def _params(fn: Union[ast.FunctionDef, ast.AsyncFunctionDef]) -> list:
@@ -182,11 +176,11 @@ def find_systemexit_in_library(
     out: list[Finding] = []
     for parsed in parsed_files:
         # Every exit spells exit, quit, abort or SystemExit, under whatever alias it was imported: a file without them has none.
-        if (not include_tests and _is_test_path(parsed.rel)) or not _EXIT_WORDS.search(parsed.source):
+        if (not include_tests and _is_test_path(parsed.rel)) or not _EXIT_WORDS.search(spelled_out(parsed.source)):
             continue
         guarded = _has_main_guard(parsed.tree)
         aliases = ImportAliases.from_tree(parsed.tree, scoped=True)
-        lines = parsed.source.splitlines()
+        lines = parsed.lines
         if not guarded and PurePosixPath(parsed.rel).name != "__main__.py":
             out.extend(_import_time_findings(parsed.rel, parsed.tree, aliases, lines))
         own_of = {id(scope.node): scope.nodes for scope in iter_scopes(parsed.tree) if scope.node is not None}  # the shared per-tree index
@@ -200,7 +194,7 @@ def find_systemexit_in_library(
                 continue
             why = "imported by another module" if guarded else "the module has no __main__ guard"
             for node, kind in _exits_in(own_of[id(fn)], aliases):
-                if _marked(lines, node.lineno):
+                if has_marker(lines, MARKER, *own_lines(node)):
                     continue
                 out.append(
                     Finding(

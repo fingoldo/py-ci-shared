@@ -61,6 +61,8 @@ open-without-encoding and raise-without-from only.
 
 - Covered by bandit (see the table above). Not a new gate.
 
+**Disposition:** WON'T FIX: bandit covers it; not a new gate.
+
 ## Summary
 
 - Candidates: 3 new (50-F7, 50-F8, 50-F9), plus 50-F10 noted as covered. Total IDs in this round: 4.

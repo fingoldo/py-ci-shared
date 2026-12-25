@@ -30,9 +30,12 @@ from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Optional, Union
 
+from ._core.ast_try import TRY_NODES
 from ._core.scan import scan_roots_excluding
 from ._core import child_nodes, ImportAliases, qualified_functions, ScanResult, unparsed_listing
 from ._core.node_index import walk as _fast_walk
+from ._core.shared_helpers import assigned
+from ._core.vocabulary import BROAD_EXCEPTIONS
 
 __all__ = [
     "Finding",
@@ -47,10 +50,9 @@ _FLAG_WORDS = frozenset({"HAVE", "HAS", "USE", "OK", "ENABLED", "DISABLED", "GPU
 _CACHE_DECORATORS = frozenset({"functools.cache", "functools.lru_cache", "functools.cached_property"})
 
 # The exception types that make a handler broad enough to swallow a transient fault, however they are spelled.
-_BROAD = frozenset({"Exception", "BaseException"})
+_BROAD = BROAD_EXCEPTIONS
 _BROAD_QUALIFIED = _BROAD | {f"builtins.{name}" for name in _BROAD}
 
-_TRY_TYPES: tuple[type, ...] = (ast.Try,) + ((getattr(ast, "TryStar"),) if hasattr(ast, "TryStar") else ())
 _FunctionNode = Union[ast.FunctionDef, ast.AsyncFunctionDef]
 
 
@@ -86,7 +88,7 @@ def _module_level_names(tree: ast.Module) -> set[str]:
         elif isinstance(node, (ast.If, ast.With, ast.AsyncWith)):
             stack.extend(node.body)
             stack.extend(getattr(node, "orelse", []))
-        elif isinstance(node, _TRY_TYPES):
+        elif isinstance(node, TRY_NODES):
             stack.extend(getattr(node, "body", []))
             for handler in getattr(node, "handlers", []):
                 stack.extend(handler.body)
@@ -123,11 +125,8 @@ def _own_scope(function: _FunctionNode) -> Iterator[ast.AST]:
 
 
 def _bool_targets(stmt: ast.AST) -> list[ast.Name]:
-    if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, bool):
-        return [t for t in stmt.targets if isinstance(t, ast.Name)]
-    if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, bool) and isinstance(stmt.target, ast.Name):
-        return [stmt.target]
-    return []
+    pairs = assigned(stmt)
+    return [target for target, value in pairs if isinstance(target, ast.Name) and isinstance(value, ast.Constant) and isinstance(value.value, bool)]
 
 
 def _handler_statements(handler: ast.ExceptHandler) -> Iterator[ast.AST]:
@@ -153,7 +152,7 @@ def _cached_falsy_returns(path: Path, qualname: str, function: _FunctionNode, ow
         return []
     out: list[Finding] = []
     for node in own:
-        if not isinstance(node, _TRY_TYPES):
+        if not isinstance(node, TRY_NODES):
             continue
         for handler in getattr(node, "handlers", []):
             if not _is_broad(handler, aliases):
@@ -181,7 +180,7 @@ def _findings(scan: ScanResult) -> list[Finding]:
             if not declared_global:
                 continue
             for node in own:
-                if not isinstance(node, _TRY_TYPES):
+                if not isinstance(node, TRY_NODES):
                     continue
                 for handler in getattr(node, "handlers", []):
                     if not _is_broad(handler, aliases):

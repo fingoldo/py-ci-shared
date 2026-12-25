@@ -28,6 +28,8 @@ FLAGGED = [
     ("blake2b_constructor", "d = hashlib.blake2b(arr.tobytes(), digest_size=16)"),
     ("sha256_constructor", "d = hashlib.sha256(arr.tobytes())"),
     ("already_contiguous", "h.update(np.ascontiguousarray(x).tobytes())"),
+    ("raw_buffer", "h.update(np.ascontiguousarray(a).data)"),
+    ("raw_memoryview", "h.update(memoryview(np.ascontiguousarray(a)))"),
 ]
 
 
@@ -41,7 +43,6 @@ def test_a_hash_fed_by_a_copy_is_reported(tmp_path: Path, label: str, line: str)
 
 
 NOT_FLAGGED = [
-    ("buffer_read", "h.update(np.ascontiguousarray(a).data)"),
     ("buffer_read_uint8_view", "h.update(np.ascontiguousarray(a).view(np.uint8).data)"),
     ("plain_bytes", "h.update(b'literal')"),
     ("encoded_string", "h.update(str(arr.dtype).encode())"),

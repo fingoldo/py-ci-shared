@@ -432,10 +432,247 @@ def test_the_init_file_of_a_directory_is_looked_for_once_per_scan(tmp_path, monk
     real = Path.is_file
 
     def counting(self, *args, **kwargs):
-        if self.name == "__init__.py":
+        if self.name == "__init__.py" and tmp_path in self.parents:  # the interpreter looks for packages of its own too
             asked.append(str(self))
         return real(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "is_file", counting)
     assert scan_module_attributes(tmp_path / "pkg", min_files=1).findings == []
     assert len(asked) <= 8, asked
+
+
+# ---------------------------------------------------------------- where a scanned module is found
+
+
+@pytest.mark.parametrize("statement", ["from pkg import helpers", "import pkg.helpers as helpers", "import pkg.helpers\nhelpers = pkg"])
+@pytest.mark.parametrize(
+    ("package", "roots"), [("pkg", ["pkg", "tests"]), ("src/pkg", ["src/pkg", "tests"]), ("src/pkg", ["."]), ("src/pkg", ["src", "tests"])]
+)
+def test_a_test_folder_beside_a_package_is_compared_with_it(tmp_path, statement, package, roots):
+    """The folder above a root that is a package was searched for the files of that package only: with the roots ``[package, tests]`` each read in ``tests/``
+    counted as one on a foreign module."""
+    lines = statement.count("\n") + 1
+    user = f"{statement}\nassert {'pkg.helpers.VALUE' if lines > 1 else 'helpers.VALUE'}\nassert {'pkg' if lines > 1 else 'helpers'}.gone\n"
+    _corpus(tmp_path, {f"{package}/__init__.py": "", f"{package}/helpers.py": HELPERS, "tests/test_a.py": user})
+    report = scan_module_attributes([tmp_path / root for root in roots], use_git=False)
+    assert [(Path(f.path).name, f.line) for f in report.findings] == [("test_a.py", lines + 2)]
+    assert (report.checked_reads, report.external_reads, report.skipped) == (2, 0, [])
+
+
+def test_a_scanned_module_in_a_folder_that_is_not_searched_is_skipped_and_reported(tmp_path):
+    files = {"tools/db.py": "KEPT = 1\n", "tests/test_a.py": "import db\nimport numpy\n\nassert db.gone\nassert numpy.gone\n"}
+    report = _report(tmp_path, files)
+    assert report.findings == [] and report.external_reads == 1
+    assert [(s.path, s.line, s.alias) for s in report.skipped] == [("tests/test_a.py", 4, "db")]
+    assert "below the folder 'tools'" in report.skipped[0].reason and "resolve_roots" in report.skipped[0].reason
+    assert _hits(tmp_path, files, resolve_roots=[tmp_path / "tools"]) == ["tests/test_a.py:4:'db.gone'"]
+
+
+def test_an_object_of_a_scanned_module_is_no_module(tmp_path):
+    files = {"pkg/__init__.py": "", "pkg/mod.py": "def func():\n    pass\n", "tests/test_a.py": "from pkg.mod import func\nfunc.calls\n"}
+    report = _report(tmp_path, files)
+    assert (report.findings, report.skipped, report.external_reads) == ([], [], 1)
+
+
+def test_a_root_that_is_a_package_does_not_shadow_the_standard_library(tmp_path):
+    user = "import io\n\n\ndef run():\n    return io.BytesIO\n"
+    root = _corpus(tmp_path, {"pkg/__init__.py": "", "pkg/io.py": "FAKE = 1\n", "pkg/user.py": user, "tests/test_a.py": user})
+    assert scan_module_attributes([root / "pkg", root / "tests"], use_git=False).findings == []
+
+
+@pytest.mark.parametrize(
+    "init",
+    [
+        "from . import helpers\n",
+        "from . import helpers as helpers, other\n",
+        "from pkg import helpers\n",
+        "import pkg.helpers as helpers\n",
+        "__all__ = ['helpers']\n",
+        "from . import helpers\n\n__all__ = ['helpers']\n",
+        "from .helpers import VALUE\n",
+    ],
+)
+def test_a_submodule_stays_a_module_when_its_package_imports_it(tmp_path, init):
+    """The package binds the name, so the reads were taken for reads on an object of the package, and counted as external."""
+    files = {"pkg/__init__.py": init, "pkg/other.py": "", "pkg/helpers.py": HELPERS, "pkg/user.py": "from . import helpers\nhelpers.VALUE\nhelpers.gone\n"}
+    report = _report(tmp_path, files)
+    assert [f.message for f in report.findings] == ["'helpers.gone': module '.helpers' (pkg/helpers.py) does not define 'gone'"]
+    assert (report.external_reads, report.skipped) == (0, [])
+
+
+@pytest.mark.parametrize(
+    "init",
+    [
+        "from .impl import helpers\n",
+        "from .impl import *\n",
+        "def helpers():\n    pass\n",
+        "try:\n    from . import helpers\nexcept ImportError:\n    helpers = None\n",
+        "__all__ = ['helpers']\n\n\ndef load():\n    global helpers\n    helpers = 1\n",
+    ],
+)
+def test_a_name_that_a_package_binds_beside_a_submodule_is_skipped_and_reported(tmp_path, init):
+    files = {
+        "pkg/__init__.py": init,
+        "pkg/impl.py": "def helpers():\n    pass\n",
+        "pkg/helpers.py": HELPERS,
+        "pkg/user.py": "from . import helpers\nhelpers.gone\n",
+    }
+    report = _report(tmp_path, files)
+    assert (report.findings, report.external_reads) == ([], 0)
+    assert [(s.alias, s.reason) for s in report.skipped] == [("helpers", "its package binds that name to something else, beside the module helpers.py")]
+
+
+# ---------------------------------------------------------------- annotations and defaults
+
+
+@pytest.mark.parametrize(
+    "definition",
+    [
+        "def f(x: helpers.gone):\n    pass",
+        "def f(x) -> helpers.gone:\n    pass",
+        "def f(x: 'list[int]', y: list[helpers.gone] = []):\n    pass",
+        "def f(x: helpers.gone, /, y=1):\n    pass",
+        "def f(*args: helpers.gone):\n    pass",
+        "def f(**kwargs: helpers.gone):\n    pass",
+        "def f(*, x: helpers.gone):\n    pass",
+        "async def f(x: helpers.gone):\n    pass",
+        "class C:\n    def f(self, x: helpers.gone):\n        pass",
+        "f = lambda *, x=helpers.gone: x",
+    ],
+)
+def test_the_annotations_and_defaults_of_a_function_are_read(tmp_path, definition):
+    """An annotation runs when the module is imported (up to Python 3.13), so a missing name ends the import."""
+    files = {"helpers.py": HELPERS, "user.py": f"import helpers\n{definition}\n"}
+    assert [hit.rpartition(":")[2] for hit in _hits(tmp_path, files)] == ["'helpers.gone'"]
+    assert _hits(tmp_path, {**files, "user.py": files["user.py"].replace("helpers.gone", "helpers.VALUE")}) == []
+
+
+# ---------------------------------------------------------------- what is there, or missing, on purpose
+
+_CASE = "import unittest\n\n\nclass T(unittest.TestCase):\n    def test(self):\n"
+
+
+@pytest.mark.parametrize(
+    "expected",
+    [
+        "from pytest import raises\nwith raises(AttributeError):\n    helpers.new",
+        "from pytest import raises as fails\nwith fails(AttributeError):\n    helpers.new",
+        "import pytest\nwith pytest.raises(expected_exception=AttributeError):\n    helpers.new",
+        "import pytest\nwith pytest.raises((KeyError, AttributeError), match='new'):\n    helpers.new",
+        "import pytest\npytest.raises(AttributeError, lambda: helpers.new)",
+        _CASE + "        with self.assertRaises(AttributeError):\n            helpers.new",
+        _CASE + "        with self.assertRaisesRegex(AttributeError, 'new'):\n            helpers.new",
+        _CASE + "        self.assertRaises(AttributeError, lambda: helpers.new)",
+        "import contextlib\nwith contextlib.suppress(AttributeError):\n    helpers.new",
+        "from contextlib import suppress\nwith suppress(KeyError, AttributeError):\n    helpers.new",
+    ],
+)
+def test_a_read_that_is_expected_to_fail_is_deliberate(tmp_path, expected):
+    files = {"helpers.py": HELPERS, "user.py": f"import helpers\n{expected}\n"}
+    assert _hits(tmp_path, files) == []
+    assert len(_hits(tmp_path, {**files, "user.py": files["user.py"].replace("AttributeError", "ValueError")})) == 1
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "hasattr(helpers, 'new')",
+        "'new' in dir(helpers)",
+        "'new' not in dir(helpers)",
+        "'new' in vars(helpers)",
+        "'new' in helpers.__dict__",
+        "hasattr(helpers, NAME)",
+    ],
+)
+def test_a_name_that_the_file_asks_for_is_not_reported(tmp_path, question):
+    files = {"helpers.py": HELPERS, "user.py": f"import helpers\nNAME = 'new'\nif {question}:\n    helpers.new\n"}
+    assert _hits(tmp_path, files) == []
+    assert _hits(tmp_path, {**files, "user.py": files["user.py"].replace("'new'", "'old'")}) == ["user.py:4:'helpers.new'"]
+
+
+@pytest.mark.parametrize(
+    "gift",
+    [
+        "def test(monkeypatch):\n    monkeypatch.setattr('pkg.helpers.new', 1, raising=False)",
+        "def test(monkeypatch):\n    monkeypatch.setattr(target=helpers, name='new', value=1, raising=False)",
+        "WHERE = 'pkg.helpers'\n\n\ndef test(monkeypatch):\n    monkeypatch.setattr(f'{WHERE}.new', 1, raising=False)",
+        "def test(mocker):\n    mocker.patch('pkg.helpers.new', create=True)",
+        "from unittest.mock import patch\nwith patch('pkg.helpers.new', create=True):\n    pass",
+        "from unittest.mock import patch\n\n\n@patch('pkg.helpers.new', create=True)\ndef test(fake):\n    pass",
+        "from unittest import mock\nmock.patch.object(target=helpers, attribute='new', create=True).start()",
+        "from unittest import mock\nmock.patch.multiple(helpers, new=1, create=True).start()",
+        "from unittest import mock\nmock.patch.multiple('pkg.helpers', new=1, create=True).start()",
+        "vars(helpers)['new'] = 1",
+        "helpers.__dict__['new'] = 1",
+        "import pkg.helpers as same\nsame.new = 1",
+        "import pkg.helpers\npkg.helpers.new = 1",
+    ],
+)
+def test_a_name_that_the_file_gives_to_the_module_is_not_reported(tmp_path, gift):
+    """Only ``helpers.new = 1`` and a patch of ``helpers`` through the same alias were known."""
+    files = {"pkg/__init__.py": "", "pkg/helpers.py": HELPERS, "pkg/others.py": "", "user.py": f"from pkg import helpers, others\n{gift}\nprint(helpers.new)\n"}
+    assert _hits(tmp_path, files) == []
+    elsewhere = gift.replace("pkg.helpers", "pkg.others").replace("(helpers", "(others").replace("=helpers", "=others").replace("helpers.__", "others.__")
+    assert len(_hits(tmp_path, {**files, "user.py": f"from pkg import helpers, others\n{elsewhere}\nprint(helpers.new)\n"})) == 1
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        "def test(monkeypatch):\n    monkeypatch.setattr('pkg.helpers.new', 1)",
+        "def test(monkeypatch):\n    monkeypatch.setattr(helpers, 'new', 1, raising=True)",
+        "def test(monkeypatch):\n    monkeypatch.delattr(helpers, 'new')",
+        "from unittest.mock import patch\nwith patch('pkg.helpers.new'):\n    pass",
+        "from unittest import mock\nmock.patch.object(helpers, 'new').start()",
+        "from unittest import mock\nmock.patch.multiple(helpers, new=1).start()",
+    ],
+)
+def test_a_patch_that_fails_without_the_name_does_not_give_it(tmp_path, patch):
+    """Such a patch of a deleted constant raises ``AttributeError`` itself, and it vouched for the read beside it."""
+    files = {"pkg/__init__.py": "", "pkg/helpers.py": HELPERS, "user.py": f"from pkg import helpers\n{patch}\nprint(helpers.new)\n"}
+    line = len(files["user.py"].splitlines())
+    assert _hits(tmp_path, files) == [f"user.py:{line}:'helpers.new'"]
+
+
+def test_a_builtin_can_be_patched_into_any_module(tmp_path):
+    user = "from unittest.mock import patch\nfrom pkg import helpers\nwith patch('pkg.helpers.open'):\n    helpers.open.assert_not_called()\n"
+    assert _hits(tmp_path, {"pkg/__init__.py": "", "pkg/helpers.py": HELPERS, "user.py": user}) == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "import lazy_loader as lazy\n__getattr__, __dir__, __all__ = lazy.attach(__name__, ['made'])\n",
+        "from somewhere import __getattr__\n",
+        "def make():\n    pass\n\n\n__getattr__ = make()\n",
+        "if True:\n    def __getattr__(name):\n        return name\n",
+        "import sys\nsys.modules[__name__] = object()\n",
+        "import sys\nsys.modules[__name__].made = 1\n",
+        "import sys\nthis = sys.modules[__name__]\nthis.made = 1\n",
+        "import sys\nthis = sys.modules[__name__]\nfor name in ['made']:\n    setattr(this, name, 1)\n",
+        "from sys import modules\nmodules[__name__].made = 1\n",
+        "import importlib\nthis = importlib.import_module(__name__)\nthis.made = 1\n",
+        "import sys\nvars(sys.modules[__name__])['made'] = 1\n",
+        "globals().setdefault('made', 1)\n",
+        "names = globals()\nnames['made'] = 1\n",
+        "names = globals()\nnames.update(made=1)\n",
+        "locals()['made'] = 1\n",
+    ],
+)
+def test_a_module_that_gets_its_names_at_run_time_is_skipped_and_reported(tmp_path, body):
+    report = _report(tmp_path, {"target.py": body, "user.py": "import target\ntarget.made\n"})
+    assert report.findings == []
+    assert ["dynamically" in s.reason for s in report.skipped] == [True]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "import sys\nsys.modules['cupy'] = object()\n",
+        "registry = {}\nregistry['made'] = 1\nregistry.update(made=1)\n",
+        "class C:\n    def __getattr__(self, name):\n        return name\n",
+        "import other\nother.made = 1\nvars(other)['made'] = 1\n",
+    ],
+)
+def test_a_module_that_writes_elsewhere_is_judged(tmp_path, body):
+    assert _hits(tmp_path, {"other.py": "", "target.py": body, "user.py": "import target\ntarget.made\n"}) == ["user.py:2:'target.made'"]

@@ -16,14 +16,11 @@ import logging
 import os
 import queue
 import re
-import shutil
 import signal
-import stat
 import subprocess
 import sys
 import threading
 import time
-import warnings
 from collections.abc import Sequence
 from pathlib import Path
 from collections.abc import Iterator
@@ -540,37 +537,6 @@ def run_with_deadline(cmd: Sequence[str], *, cwd: Union[Path, str], env: Optiona
     _close_drained(process, readers)
     scan.finish()
     return CapturedRun(list(cmd), process.returncode, out_tail.text(), err_tail.text(), scan)
-
-
-def _remove_tree(path: Union[Path, str]) -> None:
-    """``shutil.rmtree`` that clears read-only bits, retries briefly, and WARNS about what it could not remove.
-
-    ``ignore_errors=True`` hid every failure, so a sandbox pinned by a leaked process stayed on
-    disk, run after run, with nothing saying so.
-    """
-    target = Path(path)
-    failures: list[str] = []
-
-    def on_error(func: Any, name: str, _exc: Any) -> None:
-        try:
-            os.chmod(name, stat.S_IWRITE)
-            func(name)
-        except OSError as exc:
-            failures.append(f"{name}: {exc}")
-
-    for attempt in range(3):
-        if not target.exists():
-            return
-        failures.clear()
-        if sys.version_info >= (3, 12):
-            shutil.rmtree(target, onexc=on_error)
-        else:  # pragma: no cover - exercised on 3.9-3.11
-            shutil.rmtree(target, onerror=on_error)
-        if not target.exists():
-            return
-        time.sleep(0.2 * (attempt + 1))
-    shown = "; ".join(failures[:3]) or "the directory still exists"
-    warnings.warn(f"mutation teeth could not remove its sandbox {target}: {shown}", stacklevel=2)
 
 
 def _run_pytest(test_paths: Sequence[Union[Path, str]], cwd: Path, timeout: float, *extra_flags: str):

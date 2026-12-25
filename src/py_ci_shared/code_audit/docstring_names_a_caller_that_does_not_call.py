@@ -1,4 +1,4 @@
-"""(internal) part of pyutilz.dev.code_audit; see package __init__ for docs."""
+"""(internal) part of py_ci_shared.code_audit; see package __init__ for docs."""
 
 from __future__ import annotations
 
@@ -6,7 +6,8 @@ import ast
 import re
 from pathlib import Path
 
-from ._base import walk_tree, _DEFAULT_EXCLUDE_DIRS, Finding, _iter_py_files, _line_text, _safe_parse, walk_nodes
+from .._core.aliases import ImportAliases
+from ._base import walk_tree, _DEFAULT_EXCLUDE_DIRS, Finding, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_docstring_names_a_caller_that_does_not_call"]
 
@@ -43,9 +44,14 @@ __all__ = ["scan_docstring_names_a_caller_that_does_not_call"]
 _CLAIM = re.compile(r"\b(?:called|invoked)\s+(?:from|by)\s+(?:`(?P<quoted>[A-Za-z_]\w*)(?:\(\))?`|(?P<bare>[A-Za-z_]\w*)\(\))", re.I)
 
 
+#: Words before the claim, in its own sentence, that make it a denial or a matter of the past.
+_DENIED = re.compile(r"\b(?:not|never|no\s+longer|was|were|used\s+to)\b|n't\b", re.I)
+
+
 def _documented_callers(text: str) -> set[str]:
     """The function names this prose claims call the thing it documents."""
-    return {match.group("quoted") or match.group("bare") for match in _CLAIM.finditer(text)}
+    claims = (match for match in _CLAIM.finditer(text) if not _DENIED.search(re.split(r"[.!?]\s", text[: match.start()])[-1]))
+    return {match.group("quoted") or match.group("bare") for match in claims}
 
 
 def _calls_made_by(func: ast.AST) -> set[str]:
@@ -67,20 +73,29 @@ def _parse_tree_files(root: Path, exclude_dirs: frozenset[str]) -> list[tuple[st
     for py in _iter_py_files(root, exclude_dirs):
         tree = _safe_parse(py)
         if tree is not None:
-            parsed.append((py.relative_to(root).as_posix(), tree, py.read_text(encoding="utf-8", errors="replace").splitlines()))
+            parsed.append((py.relative_to(root).as_posix(), tree, _read_src_lines(py)))
     return parsed
 
 
+def _names_used_by(func: "ast.FunctionDef | ast.AsyncFunctionDef", aliases: ImportAliases) -> set[str]:
+    """Every name the body of *func* reads, as written and as imported: a function that is handed over (``pool.map(helper, xs)``) is called all the same."""
+    read = [node for statement in func.body for node in walk_nodes(statement) if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load)]
+    written = {node.id if isinstance(node, ast.Name) else node.attr for node in read}
+    return written | {qualified.rpartition(".")[2] for qualified in map(aliases.qualified_name, read) if qualified}
+
+
 def _call_graph(parsed: list[tuple[str, ast.Module, list[str]]]) -> tuple[dict[str, set[str]], set[str]]:
-    """(function name -> names it calls, union of every name called anywhere) across the tree."""
+    """(function name -> names it uses, union of every name called anywhere) across the tree."""
     calls_by_function: dict[str, set[str]] = {}
     called_anywhere: set[str] = set()
     for _rel, tree, _lines in parsed:
+        aliases = ImportAliases.from_tree(tree)
         for node in walk_tree(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 made = _calls_made_by(node)
-                calls_by_function.setdefault(node.name, set()).update(made)
+                calls_by_function.setdefault(node.name, set()).update(_names_used_by(node, aliases))
                 called_anywhere |= made
+                called_anywhere |= {called for call in walk_nodes(node) if isinstance(call, ast.Call) for called in [aliases.called(call)] if called}
     return calls_by_function, called_anywhere
 
 

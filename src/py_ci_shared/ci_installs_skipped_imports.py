@@ -28,9 +28,12 @@ from importlib import metadata
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._ci_install_parts import Repo, norm
+from ._ci_install_parts import Repo, norm, table
+from ._ci_jobs import read_jobs
+from ._ci_markers import is_stdlib
 from ._core import Finding, ImportAliases, ParsedFile, scan_python
-from .ci_install_covers_conftest import ConftestImport, _candidates, _first_party, _pytest_runs, is_stdlib
+from ._import_names import distributions
+from .ci_install_covers_conftest import _installed, _pytest_runs
 
 __all__ = ["RULE", "assert_ci_installs_skipped_imports", "find_ci_installs_skipped_imports"]
 
@@ -83,14 +86,26 @@ def _with_requirements(dists: set[str]) -> set[str]:
 
 def _installed_by_some_job(repo: Repo) -> tuple[set[str], list[str]]:
     """The distributions any pytest run of any job has, and the install forms that could not be read."""
-    runs, _read = _pytest_runs(repo)
+    jobs, _read = read_jobs(repo)
     installed: set[str] = set()
     unread: list[str] = []
-    for run in runs:
-        for python in run.pythons:
-            installed |= run.provided.available(python)
+    for run in _pytest_runs(jobs):
+        installed |= _installed(run).dists
         unread.extend(run.provided.unresolved)
     return _with_requirements(installed), list(dict.fromkeys(unread))
+
+
+def _first_party(repo: Repo, path: Path, extra: tuple[str, ...]) -> set[str]:
+    """Top-level names importable from the checkout near *path*: its folder and every folder above it (and their ``src``), and each project's own name."""
+    names = set(extra)
+    for level in repo.upwards(path.parent):
+        project = table(repo.pyproject(level), "project").get("name")
+        if isinstance(project, str):
+            names.add(project.replace("-", "_"))
+        for folder in (level, level / "src"):
+            if folder.is_dir():
+                names.update(child.stem for child in folder.iterdir() if not child.name.startswith(".") and (child.is_dir() or child.suffix == ".py"))
+    return names
 
 
 def find_ci_installs_skipped_imports(
@@ -125,7 +140,7 @@ def find_ci_installs_skipped_imports(
     out: list[Finding] = []
     needed: set[str] = set()
     for top, (parsed, line, module) in seen.items():
-        dists, _confident = _candidates(ConftestImport(module, top, parsed.rel, line, lambda _: True), dict(aliases or {}))
+        dists = distributions(module, dict(aliases or {}), installed)
         if any(dist in installed for dist in dists):
             continue
         if top in allowed:

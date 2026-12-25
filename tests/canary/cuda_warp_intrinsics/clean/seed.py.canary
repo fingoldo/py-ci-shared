@@ -23,6 +23,14 @@ extern "C" __global__ void seed_reviewed(float* x, const int n) {
 }
 """
 
+SEED_LEAD_SRC = r"""
+extern "C" __global__ void seed_lead(float* x) {
+    const int warp = threadIdx.x / 32;
+    if (warp == 0) { x[blockIdx.x] = __shfl_down_sync(0xffffffffu, x[threadIdx.x], 1); }
+}
+"""
+
 seed_full_kernel = cp.RawKernel(SEED_FULL_SRC, "seed_full")
+seed_lead_kernel = cp.RawKernel(SEED_LEAD_SRC, "seed_lead")
 seed_ballot_kernel = cp.RawKernel(SEED_BALLOT_SRC, "seed_ballot")
 seed_reviewed_kernel = cp.RawKernel(SEED_REVIEWED_SRC, "seed_reviewed")

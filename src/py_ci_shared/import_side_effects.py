@@ -41,7 +41,6 @@ from typing import Any, Optional
 from ._core import (
     DEFAULT_EXCLUDE,
     BaselineGrowthError,
-    CorpusError,
     ImportAliases,
     child_nodes,
     iter_files,
@@ -50,6 +49,8 @@ from ._core import (
     scan_python,
     write_ratchet,
 )
+from ._core.shared_helpers import assigned, is_main_guard
+from ._core.source import spelled_out
 
 logger = logging.getLogger(__name__)
 
@@ -65,8 +66,7 @@ __all__ = [
 
 ENV_REFRESH_FLAG = "--refresh-import-env-mutation-baseline"
 
-_MUTATING_METHODS = frozenset({"setdefault", "update", "pop", "clear", "popitem"})
-_SCOPE_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+_GLOBAL_STATE_WRITERS = frozenset({"setdefault", "update", "pop", "clear", "popitem"})
 _ENV_WRITERS = frozenset({"os.putenv", "os.unsetenv"})
 _ENV_WORDS = ("environ", "putenv", "unsetenv")
 
@@ -90,6 +90,9 @@ def _import_time_nodes(tree: ast.Module):
             stack.extend(node.args.defaults)
             stack.extend(d for d in node.args.kw_defaults if d is not None)
             continue
+        if isinstance(node, ast.If) and is_main_guard(node):
+            stack.extend(node.orelse)  # no import runs the block itself
+            continue
         if isinstance(node, ast.Lambda):
             stack.extend(node.args.defaults)
             stack.extend(d for d in node.args.kw_defaults if d is not None)
@@ -111,8 +114,8 @@ def import_time_env_mutations(tree: ast.Module) -> list[tuple[int, str]]:
     out: list[tuple[int, str]] = []
     for node in _import_time_nodes(tree):
         hit = False
-        if isinstance(node, (ast.Assign, ast.AugAssign)):
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            targets = [node.target] if isinstance(node, ast.AugAssign) else [target for target, _ in assigned(node)]
             hit = any(
                 (isinstance(t, ast.Subscript) and _is_environ(t.value, aliases)) or (isinstance(node, ast.AugAssign) and _is_environ(t, aliases))
                 for t in targets
@@ -121,9 +124,9 @@ def import_time_env_mutations(tree: ast.Module) -> list[tuple[int, str]]:
             hit = any(isinstance(t, ast.Subscript) and _is_environ(t.value, aliases) for t in node.targets)
         elif isinstance(node, ast.Call):
             f = node.func
-            hit = (isinstance(f, ast.Attribute) and ((f.attr in _MUTATING_METHODS and _is_environ(f.value, aliases)) or f.attr in ("putenv", "unsetenv"))) or (
-                aliases.qualified_name(f) in _ENV_WRITERS
-            )
+            hit = (
+                isinstance(f, ast.Attribute) and ((f.attr in _GLOBAL_STATE_WRITERS and _is_environ(f.value, aliases)) or f.attr in ("putenv", "unsetenv"))
+            ) or (aliases.qualified_name(f) in _ENV_WRITERS)
         if hit:
             out.append((getattr(node, "lineno", 0), unparse_stable(node)[:160]))
     return sorted(out)
@@ -131,15 +134,15 @@ def import_time_env_mutations(tree: ast.Module) -> list[tuple[int, str]]:
 
 def _scan_env(root: Path, pattern: str) -> tuple[int, list[str], list[str]]:
     """``(files parsed, keys, unparsable "path:line: why")`` under *root*."""
-    try:
-        files = iter_files(root, (pattern,), exclude=DEFAULT_EXCLUDE)
-    except CorpusError as exc:
-        logger.warning("could not list files to probe, nothing examined: %s", type(exc).__name__)
+    if not root.is_dir():
+        logger.warning("%s is not a directory, nothing examined", root)
         return 0, [], []
+    files = iter_files(root, (pattern,), exclude=DEFAULT_EXCLUDE)  # a folder that cannot be listed raises: it must not read as clean
     scan = scan_python(files, root=root)
     keys: list[str] = []
     for parsed in scan:
-        if not any(word in parsed.source for word in _ENV_WORDS):
+        spelled = spelled_out(parsed.source)
+        if not any(word in spelled for word in _ENV_WORDS):
             continue  # a write, del or putenv names `environ`, `putenv` or `unsetenv` (under any import alias): a file spelling none of them has none
         seen: Counter[str] = Counter()
         for _line, text in import_time_env_mutations(parsed.tree):
@@ -219,7 +222,6 @@ def assert_no_new_import_time_env_mutations(
 
 
 _RESULT_TAG = "IMPORT_SIDE_EFFECT_PROBE_RESULT:"
-_MARK = "IMPORT-SIDE-EFFECT"
 
 _PROBE = r"""
 import builtins, json, os, socket, sys

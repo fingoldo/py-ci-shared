@@ -8,24 +8,18 @@ import pytest
 
 from py_ci_shared import (
     _mutation_fingerprint,
-    effect_assertion_parity,
     llm_call_archive_gate,
     repo_hygiene,
     test_partition_reachability,
     timezone_honest,
 )
-from py_ci_shared._core import DEFAULT_EXCLUDE, UnparsedFilesError
+from py_ci_shared._core import UnparsedFilesError
 
 
 def _write(path: Path, text: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(text.encode("utf-8"))
     return path
-
-
-def test_the_local_skip_sets_are_the_canonical_one():
-    assert effect_assertion_parity._SKIP_DIRS is DEFAULT_EXCLUDE
-    assert llm_call_archive_gate._SKIP_DIRS is DEFAULT_EXCLUDE
 
 
 def test_llm_finders_raise_on_an_unparsable_file_instead_of_skipping_it(tmp_path):

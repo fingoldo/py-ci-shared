@@ -20,19 +20,18 @@ import ast
 from ._core.unparse import unparse_stable
 import logging
 import os
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Optional
 
 from ._core import ImportAliases, ParsedFile, ScanResult, relative_posix, scan_python
 from ._core.node_index import binop_operands, nodes_of
 from ._core.node_index import walk as _fast_walk
+from ._core.shared_helpers import module_statements
 
 __all__ = ["assert_no_identity_comparisons", "find_identity_comparisons", "string_constant_names"]
 
 logger = logging.getLogger(__name__)
-
-_TRY_TYPES: tuple[type, ...] = (ast.Try,) + ((getattr(ast, "TryStar"),) if hasattr(ast, "TryStar") else ())
 
 
 def _stringish(node: ast.AST, known: "set[str] | frozenset[str]" = frozenset()) -> bool:
@@ -54,35 +53,12 @@ def _stringish(node: ast.AST, known: "set[str] | frozenset[str]" = frozenset()) 
     return False
 
 
-def _parse(path: Path) -> "ast.Module | None":
-    """Kept for callers; parsing goes through ``_core`` (BOM-safe, cached). None for a file that cannot be parsed."""
-    scan = scan_python([Path(path)])
-    return scan.files[0].tree if scan.files else None
-
-
-def _scope_statements(body: list[ast.stmt]) -> Iterator[ast.stmt]:
-    """Statements that bind in this scope: *body* and the bodies of its ``if``/``try``/``with``/loops, not nested defs."""
-    stack = list(body)
-    while stack:
-        node = stack.pop(0)
-        yield node
-        if isinstance(node, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)):
-            stack.extend(node.body)
-            stack.extend(getattr(node, "orelse", []))
-        elif isinstance(node, _TRY_TYPES):
-            stack.extend(getattr(node, "body", []))
-            for handler in getattr(node, "handlers", []):
-                stack.extend(handler.body)
-            stack.extend(getattr(node, "orelse", []))
-            stack.extend(getattr(node, "finalbody", []))
-
-
 def _bound_strings(body: list[ast.stmt]) -> set[str]:
     """Names bound in this scope to a string/bytes value: ``X = "a"``, ``X: str = f"..."``, ``A, B = "a", "b"``, and
     ``Y = X + "suffix"`` where ``X`` is one of them."""
     names: set[str] = set()
     rebound: set[str] = set()  # names the scope also binds to something that is not a string: not a constant
-    for node in _scope_statements(body):
+    for node in module_statements(body):
         if isinstance(node, ast.Assign):
             for target in node.targets:
                 found = _pairs(target, node.value, names)
@@ -198,6 +174,9 @@ class _Index:
                 return False
             # `self.SQL` / `Cls.SQL` / `obj.SQL`: an attribute read through an instance cannot be resolved statically, so
             # it is matched against the CLASS constants of the scanned modules (not their module-level names).
+            # A lower-case class attribute read through an instance is a field and its default, not a constant: ``around.func`` is a node.
+            if not (node.attr.isupper() or _name(node.value) in here.classes):
+                return False
             return node.attr in here.class_names or node.attr in self.all_class_names
         return False
 

@@ -33,13 +33,12 @@ whose target was renamed must fail loudly, not pass by finding nothing.
 from __future__ import annotations
 
 import ast
-from collections.abc import Iterator
 from pathlib import Path
-from typing import Union
 
 from ._core.node_index import dotted_name
 from ._core import parse_file, qualified_functions
 from ._core.node_index import walk as _fast_walk
+from ._core.shared_helpers import module_statements
 
 __all__ = [
     "exception_handlers",
@@ -47,9 +46,6 @@ __all__ = [
     "imported_top_level",
     "parse",
 ]
-
-_FunctionNode = Union[ast.FunctionDef, ast.AsyncFunctionDef]
-_TRY_TYPES: tuple[type, ...] = (ast.Try,) + ((getattr(ast, "TryStar"),) if hasattr(ast, "TryStar") else ())
 
 
 def parse(path: Path | str) -> ast.Module:
@@ -86,24 +82,6 @@ def function_parameters(path: Path | str, function: str) -> set[str]:
     return names
 
 
-def _module_scope(body: list[ast.stmt]) -> Iterator[ast.stmt]:
-    """Statements that run when the module is imported: the body, and the bodies of module-level ``if``/``try``/
-    ``with``/loops, but not function or class bodies."""
-    stack = list(body)
-    while stack:
-        node = stack.pop(0)
-        yield node
-        if isinstance(node, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)):
-            stack.extend(node.body)
-            stack.extend(getattr(node, "orelse", []))
-        elif isinstance(node, _TRY_TYPES):
-            stack.extend(getattr(node, "body", []))
-            for handler in getattr(node, "handlers", []):
-                stack.extend(handler.body)
-            stack.extend(getattr(node, "orelse", []))
-            stack.extend(getattr(node, "finalbody", []))
-
-
 def imported_top_level(path: Path | str) -> set[str]:
     """Top-level package names this module imports, at MODULE scope only.
 
@@ -114,7 +92,7 @@ def imported_top_level(path: Path | str) -> set[str]:
     package, and is not reported.
     """
     names: set[str] = set()
-    for node in _module_scope(parse(path).body):
+    for node in module_statements(parse(path).body):
         if isinstance(node, ast.Import):
             names |= {a.name.split(".")[0] for a in node.names}
         elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:

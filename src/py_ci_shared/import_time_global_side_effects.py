@@ -42,6 +42,9 @@ where hundreds of one-off scripts legitimately configure logging and nothing imp
 dotted path from ``root``'s own name (``scripts.lang_onboarding.x``) or by any trailing part of it (``lang_onboarding.x``,
 ``x``), so a ``sys.path`` insert in the importer still resolves.
 
+With ``imported_by`` only, one shape more: ``device-mask``, a write of ``*_VISIBLE_DEVICES``, ``*DISABLE_GPU`` or ``NUMBA_DISABLE_*`` to the environment. A module
+that a test imports hides the device from every later test of the process. A script that nothing imports may hide it from itself.
+
 Usage in a consumer's meta test::
 
     from py_ci_shared.import_time_global_side_effects import assert_import_time_global_side_effects
@@ -53,6 +56,7 @@ Usage in a consumer's meta test::
 from __future__ import annotations
 
 import ast
+import re
 from ._core.ast_try import TRY_NODES
 from collections.abc import Iterator
 from pathlib import Path
@@ -61,11 +65,15 @@ from typing import Optional, Union
 from ._core import Baseline, Finding, ImportAliases, ParsedFile, child_nodes, scan_python
 from ._core import walk as shared_walk
 from ._core.aliases import resolve_relative
+from ._core.shared_helpers import argument, is_main_guard
+from .import_side_effects import import_time_env_mutations
+from ._core.vocabulary import OUTPUT_STREAMS
+from ._core.shared_helpers import callee_name
 
 __all__ = ["RULE", "assert_import_time_global_side_effects", "find_import_time_global_side_effects"]
 
 RULE = "import-time-global-side-effects"
-_STREAMS = ("stdout", "stderr", "stdin")
+_STREAMS = (*OUTPUT_STREAMS, "stdin",)
 _ROOT_CALLS = frozenset({"setLevel", "addHandler", "removeHandler"})
 _HANDLER_MUTATORS = frozenset({"clear", "pop", "remove", "append", "extend", "insert"})
 _ROOT_ATTRS = frozenset({"handlers", "level", "disabled"})
@@ -73,26 +81,18 @@ _PLAIN_CALLS = {"os.chdir": "os-chdir", "locale.setlocale": "locale-setlocale", 
 _Loc = tuple[int, str, str]  # line, shape, message
 
 
-def _is_main_guard(test: ast.AST) -> bool:
-    """``__name__ == "__main__"`` (either order)."""
-    if not isinstance(test, ast.Compare) or len(test.ops) != 1 or not isinstance(test.ops[0], ast.Eq):
-        return False
-    sides = [test.left, test.comparators[0]]
-    return any(isinstance(s, ast.Name) and s.id == "__name__" for s in sides) and any(isinstance(s, ast.Constant) and s.value == "__main__" for s in sides)
-
-
 def _sub_bodies(stmt: ast.stmt, safe_warnings: bool) -> Optional[list[tuple[list[ast.stmt], bool]]]:
     """The statement lists a compound statement runs on import, each with its ``catch_warnings`` state; None for a simple statement."""
     if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
         return []
     if isinstance(stmt, ast.If):
-        parts = [stmt.orelse] if _is_main_guard(stmt.test) else [stmt.body, stmt.orelse]
+        parts = [stmt.orelse] if is_main_guard(stmt) else [stmt.body, stmt.orelse]
         return [(p, safe_warnings) for p in parts]
     if isinstance(stmt, TRY_NODES):
         parts = [stmt.body, stmt.orelse, stmt.finalbody, *(h.body for h in stmt.handlers)]  # type: ignore[attr-defined]
         return [(p, safe_warnings) for p in parts]
     if isinstance(stmt, (ast.With, ast.AsyncWith)):
-        return [(stmt.body, safe_warnings or any(_final(i.context_expr) == "catch_warnings" for i in stmt.items))]
+        return [(stmt.body, safe_warnings or any(callee_name(i.context_expr) == "catch_warnings" for i in stmt.items))]
     if isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
         return [(stmt.body, safe_warnings), (stmt.orelse, safe_warnings)]
     if isinstance(stmt, ast.ClassDef):
@@ -112,16 +112,6 @@ def _import_time_statements(body: list[ast.stmt], safe_warnings: bool = False) -
             yield from _import_time_statements(part, scoped)
 
 
-def _final(node: ast.AST) -> Optional[str]:
-    if isinstance(node, ast.Call):
-        node = node.func
-    if isinstance(node, ast.Attribute):
-        return node.attr
-    if isinstance(node, ast.Name):
-        return node.id
-    return None
-
-
 def _walk(node: ast.AST) -> Iterator[ast.AST]:
     """*node* and everything under it that runs when the statement does (not lambda bodies)."""
     stack = [node]
@@ -131,15 +121,6 @@ def _walk(node: ast.AST) -> Iterator[ast.AST]:
         stack.extend(c for c in child_nodes(current) if not isinstance(c, ast.Lambda))
 
 
-def _arg(call: ast.Call, index: int, name: str) -> Optional[ast.AST]:
-    if index < len(call.args):
-        return call.args[index]
-    for kw in call.keywords:
-        if kw.arg == name:
-            return kw.value
-    return None
-
-
 def _is_str(node: Optional[ast.AST], value: str) -> bool:
     return isinstance(node, ast.Constant) and node.value == value
 
@@ -147,13 +128,13 @@ def _is_str(node: Optional[ast.AST], value: str) -> bool:
 def _blanket_warnings(call: ast.Call, qualified: str, aliases: ImportAliases) -> bool:
     """``filterwarnings("ignore")`` / ``simplefilter("ignore")`` with nothing narrowing it."""
     simple = qualified == "warnings.simplefilter"
-    if not _is_str(_arg(call, 0, "action"), "ignore"):
+    if not _is_str(argument(call, 0, "action"), "ignore"):
         return False
     if simple:
-        category, narrowing = _arg(call, 1, "category"), [_arg(call, 2, "lineno")]
+        category, narrowing = argument(call, 1, "category"), [argument(call, 2, "lineno")]
     else:
-        category = _arg(call, 2, "category")
-        narrowing = [_arg(call, 1, "message"), _arg(call, 3, "module"), _arg(call, 4, "lineno")]
+        category = argument(call, 2, "category")
+        narrowing = [argument(call, 1, "message"), argument(call, 3, "module"), argument(call, 4, "lineno")]
     for extra in narrowing:
         if extra is None or _is_str(extra, "") or (isinstance(extra, ast.Constant) and extra.value == 0):
             continue
@@ -167,7 +148,7 @@ def _is_root_logger(node: ast.AST, aliases: ImportAliases, bound: set[str]) -> b
     if isinstance(node, ast.Name):
         return node.id in bound
     if isinstance(node, ast.Call) and aliases.qualified_name(node) == "logging.getLogger":
-        arg = _arg(node, 0, "name")
+        arg = argument(node, 0, "name")
         return arg is None or (isinstance(arg, ast.Constant) and arg.value in (None, "", "root"))
     return aliases.qualified_name(node) == "logging.root"
 
@@ -228,6 +209,17 @@ def _call_locations(call: ast.Call, in_catch: bool, aliases: ImportAliases, boun
                 yield call.lineno, "root-logger", f"mutates root logger .handlers via .{func.attr}(...)"
 
 
+_DEVICE_MASK = re.compile(r"\b(\w*_VISIBLE_DEVICES|\w*DISABLE_GPU|NUMBA_DISABLE_\w+)\b")
+
+
+def _device_masks(parsed: ParsedFile) -> Iterator[Finding]:
+    for line, text in import_time_env_mutations(parsed.tree):
+        named = _DEVICE_MASK.search(text)
+        if named:
+            message = f"{text} hides a device or switches the compiler off at import time; do it in the `__main__` block, or with monkeypatch in the test"
+            yield Finding(parsed.rel, line, RULE, message, key=f"{parsed.rel}::device-mask:{named.group(1)}")
+
+
 def _scan_file(parsed: ParsedFile) -> list[Finding]:
     aliases = ImportAliases.from_tree(parsed.tree)
     bound = _root_logger_names(parsed.tree, aliases)
@@ -267,6 +259,16 @@ def _imported_names(tree: ast.AST, package: str, *, module_level_only: bool) -> 
             out.add(base)
             out |= {f"{base}.{a.name}" for a in node.names if a.name != "*"}
     return out
+
+
+def _dotted_root(root: Path) -> str:
+    """``pkg.sub._benchmarks`` for a root inside packages: a test imports its modules by the whole path."""
+    parts = [root.name]
+    folder = root.parent
+    while folder != folder.parent and (folder / "__init__.py").is_file():
+        parts.insert(0, folder.name)
+        folder = folder.parent
+    return ".".join(parts)
 
 
 def _names_of(rel: str, root_name: str) -> list[str]:
@@ -324,9 +326,11 @@ def find_import_time_global_side_effects(
         importer_scan.assert_ok(allow_unparsed=allow_unparsed)  # names an unparsable test file before the floor does
         importer_scan.min_files = 1
         importer_scan.check_floor()
-        reached = _imported_files(files, list(importer_scan), Path(root).resolve().name)
+        reached = _imported_files(files, list(importer_scan), _dotted_root(Path(root).resolve()))
         files = [f for f in files if f.rel in reached]
     out = [finding for f in files for finding in _scan_file(f)]
+    if imported_by is not None:
+        out += [finding for f in files for finding in _device_masks(f)]
     return sorted(out, key=lambda f: (f.path, f.line))
 
 

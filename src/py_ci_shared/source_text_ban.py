@@ -39,6 +39,7 @@ from typing import Optional
 
 from ._core import ImportAliases, SourceError, parse_source, read_source
 from ._core.node_index import walk as _fast_walk
+from ._core.source import text_lines
 
 logger = logging.getLogger(__name__)
 
@@ -117,7 +118,7 @@ def _docstring_lines(tree: ast.Module) -> set[int]:
 
 def _without_comments(source: str) -> list[str]:
     """*source*'s lines with every comment blanked (tokenizer-exact); the raw lines when it cannot tokenize."""
-    lines = source.splitlines()
+    lines = text_lines(source)
     try:
         tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
     except (tokenize.TokenError, IndentationError, SyntaxError) as exc:
@@ -203,9 +204,9 @@ def offending_lines(path: Path, *, extra_patterns: tuple[re.Pattern[str], ...] =
             source = read_source(path)
         except SourceError:
             source = Path(path).read_bytes().decode("utf-8", errors="replace")
-        lines = source.splitlines()
+        lines = text_lines(source)
         hits = _line_offending(lines, extra_patterns)
     else:
-        lines = source.splitlines()
+        lines = text_lines(source)
         hits = _ast_offending(tree, lines, extra_patterns)
     return [(n, lines[n - 1].strip()) for n in sorted(hits) if n - 1 < len(lines)]

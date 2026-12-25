@@ -26,7 +26,10 @@ import ast
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import Baseline, Finding, refresh_requested, nodes_of, scan_python
+from ._core import Baseline, Finding, ImportAliases, refresh_requested, nodes_of
+from ._core.markers import has_marker, own_lines
+from ._core.scan import by_line, findings_under
+from ._core import ParsedFile
 
 __all__ = ["DEFAULT_NOTE", "REFRESH_FLAG", "BLOCK_SIZERS", "MARKER", "RULE", "SORTS", "assert_cuda_block_slack_declared", "find_cuda_block_slack_declared"]
 
@@ -38,41 +41,20 @@ BLOCK_SIZERS = frozenset({"fit_items", "pool_column_block", "max_items"})
 SORTS = frozenset({"sort", "argsort", "lexsort", "device_sort", "device_argsort", "unique"})
 
 
-def _call_name(call: ast.Call) -> str:
-    func = call.func
-    if isinstance(func, ast.Name):
-        return func.id
-    if isinstance(func, ast.Attribute):
-        return func.attr
-    return ""
-
-
-def _marked(lines: "list[str]", first: int, last: int) -> bool:
-    for number in range(max(first, 1), min(last, len(lines)) + 1):
-        line = lines[number - 1]
-        if "#" not in line:
-            continue
-        tail = line[line.index("#") :]
-        position = tail.find(MARKER)
-        if position >= 0 and tail[position + len(MARKER) :].strip():
-            return True
-    return False
-
-
-def _findings_in(tree: ast.Module, rel: str, lines: "list[str]") -> "list[Finding]":
+def _findings_in(parsed: ParsedFile) -> "list[Finding]":
+    tree, rel, lines = parsed.tree, parsed.rel, parsed.lines
     found: "dict[int, Finding]" = {}
+    aliases = ImportAliases.from_tree(tree)
     for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
         calls = list(nodes_of(fn, ast.Call))
-        if not any(_call_name(c) in SORTS for c in calls):
+        if not any(aliases.is_called(c, SORTS) for c in calls):
             continue
         for call in calls:
-            name = _call_name(call)
-            if name not in BLOCK_SIZERS or any(kw.arg == "slack" for kw in call.keywords):
+            if not aliases.is_called(call, BLOCK_SIZERS) or any(kw.arg == "slack" for kw in call.keywords):
                 continue
-            last = getattr(call, "end_lineno", call.lineno) or call.lineno
-            if _marked(lines, call.lineno, last):
+            if has_marker(lines, MARKER, *own_lines(call)):
                 continue
-            message = f"{name}(...) sizes a block in a function that sorts on the device without declaring the sort's scratch: pass `slack=<factor>` or mark `# slack-ok: <reason>`"
+            message = f"{aliases.called(call)}(...) sizes a block in a function that sorts on the device without declaring the sort's scratch: pass `slack=<factor>` or mark `# slack-ok: <reason>`"
             found.setdefault(call.lineno, Finding(rel, call.lineno, RULE, message))
     return list(found.values())
 
@@ -89,12 +71,7 @@ def find_cuda_block_slack_declared(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code
     must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: "list[Finding]" = []
-    for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source.splitlines()))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return findings_under(root, _findings_in, order=by_line, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
 
 
 def assert_cuda_block_slack_declared(

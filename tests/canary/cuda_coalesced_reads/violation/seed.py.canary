@@ -38,6 +38,15 @@ extern "C" __global__ void macro_k(const float* X, int F, float* out) {
 }
 """
 
+# a row offset worked out once, with both factors widened
+HOISTED_SRC = r"""
+extern "C" __global__ void hoisted_k(const double* X, int K, int N, double* out) {
+    int s = blockIdx.x * blockDim.x + threadIdx.x;
+    long long row_offset = (long long)s * (long long)N;
+    for (int i = 0; i < N; ++i) out[s] += X[row_offset + i];
+}
+"""
+
 # 53-T5: a second kernel of the same name keeps its own baseline key
 DUPLICATE_SRC = r"""
 extern "C" __global__ void strided(const int* X, int n, int F, int* out) {

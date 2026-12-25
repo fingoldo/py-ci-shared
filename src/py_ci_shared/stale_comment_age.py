@@ -45,7 +45,6 @@ import ast
 import logging
 import re
 import subprocess
-import time
 import tokenize
 import warnings
 from collections.abc import Iterable, Sequence
@@ -53,9 +52,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from ._core.source import comment_tokens
+from ._core.inputs import utc_now
+from ._core.source import comment_tokens, text_lines
 from ._core import DEFAULT_EXCLUDE, CorpusError, SourceReadError, iter_files, parse_text, read_source
 from ._core import walk as shared_walk
+from ._core.vocabulary import HASH_COMMENT_SUFFIXES
 
 __all__ = [
     "BlameError",
@@ -86,7 +87,7 @@ _NOT_ISSUE_KEYS = frozenset({"UTF", "UCS", "ISO", "SHA", "MD", "CP", "RFC", "PEP
 # statement has no terminator, so a bare call is enough there.
 _COMMENTED_CODE_RE = re.compile(rf"^\s*(?://+|#)\s*(?!{_MARKERS})[\w.]+\s*\([^;]*\)\s*[;,]\s*$", re.IGNORECASE)
 _COMMENTED_HASH_CALL_RE = re.compile(rf"^\s*#\s*(?!{_MARKERS})[\w.]+\s*\([^;]*\)\s*[;,]?\s*$", re.IGNORECASE)
-_HASH_SUFFIXES = frozenset({".py", ".sh", ".yaml", ".yml"})
+_HASH_SUFFIXES = HASH_COMMENT_SUFFIXES | {".py"}
 _DEFAULT_SUFFIXES = (".dart", ".py", ".ts", ".tsx", ".js", ".mjs", ".sh", ".sql", ".yaml", ".yml")
 #: Directory names never scanned, on top of the shared default set.
 DEFAULT_SKIP_DIRS: frozenset[str] = DEFAULT_EXCLUDE | frozenset({".dart_tool"})
@@ -274,11 +275,12 @@ def _ranges(lines: Sequence[int]) -> list[tuple[int, int]]:
 
 def _git(repo_root: Path, *args: str) -> "subprocess.CompletedProcess[str]":
     """git through the ``_core`` runner; a missing git or a timeout surfaces as the ``OSError`` its callers report."""
-    from ._core.git import GitError, git_text, run_git
+    from ._core.errors import CoreError
+    from ._core.git import git_text, run_git
 
     try:
         proc = run_git(repo_root, *args)
-    except GitError as exc:
+    except CoreError as exc:
         raise OSError(str(exc)) from exc
     return subprocess.CompletedProcess(proc.args, proc.returncode, git_text(proc.stdout), git_text(proc.stderr))
 
@@ -380,7 +382,7 @@ def _candidates(path: Path, require_issue_ref: bool, unreadable: Optional[list[s
             unreadable.append(f"{path}: cannot be read as text, so its comments were not checked: {exc}")
             return {}
         source = path.read_bytes().decode("utf-8", errors="replace")  # comment text only; a lossy decode cannot hide a marker
-    file_lines = source.splitlines()
+    file_lines = text_lines(source)
     out: dict[int, tuple[str, str]] = {}
     hash_lang = path.suffix in _HASH_SUFFIXES
     matched_shapes: Optional[frozenset[str]] = None
@@ -513,7 +515,7 @@ def find_stale_comments(
     seconds) freezes the clock; the default is the real one.
     """
     problems, dated = _scan(repo_root, scan_dirs, suffixes=suffixes, require_issue_ref=require_issue_ref, skip_dirs=skip_dirs)
-    return problems + _stale(dated, max_age_days, time.time() if now is None else now)
+    return problems + _stale(dated, max_age_days, utc_now().timestamp() if now is None else now)
 
 
 def find_comments_going_stale(
@@ -531,7 +533,7 @@ def find_comments_going_stale(
     ``warn_days`` days, naming ``file:line`` and the UTC date it goes stale. Never a failure; a line that cannot be
     dated is left to :func:`find_stale_comments`, which reports it."""
     _, dated = _scan(repo_root, scan_dirs, suffixes=suffixes, require_issue_ref=require_issue_ref, skip_dirs=skip_dirs)
-    return _going_stale(dated, max_age_days, warn_days, time.time() if now is None else now)
+    return _going_stale(dated, max_age_days, warn_days, utc_now().timestamp() if now is None else now)
 
 
 def assert_no_stale_todos(
@@ -558,7 +560,7 @@ def assert_no_stale_todos(
     """
     import pytest
 
-    at = time.time() if now is None else now
+    at = utc_now().timestamp() if now is None else now
     problems, dated = _scan(
         repo_root,
         scan_dirs,
@@ -608,7 +610,7 @@ def stale_warning_summary(
     come from the arguments, else the repo's own gate table, else ``["."]``, 30 and 7 days. A repo whose comments cannot be
     dated (shallow clone, not a git tree, missing scan dir) is listed as not checked and counted, never as zero.
     """
-    at = time.time() if now is None else now
+    at = utc_now().timestamp() if now is None else now
     lines: list[str] = []
     total = unchecked = 0
     for repo in repos:

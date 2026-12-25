@@ -61,7 +61,7 @@ class _Resolver:
     def __init__(self) -> None:
         self._cache: dict[Path, dict[str, str]] = {}
 
-    def sensitive_names(self, path: Path) -> dict[str, str]:
+    def sensitive_names(self, path: Path) -> dict[str, str]:  # noqa: C901 - one branch per kind of top-level import
         """``{module name: the sensitive library it stands for}`` for the file at *path*."""
         if path in self._cache:
             return self._cache[path]

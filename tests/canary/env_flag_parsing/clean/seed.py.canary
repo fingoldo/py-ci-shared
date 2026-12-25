@@ -1,3 +1,11 @@
 import os
 
 SEED_PATH = os.environ.get("SEED_FLAG", "")
+
+
+def seed_limit():
+    raw = os.environ.get("SEED_LIMIT", "")
+    if raw.isdigit():
+        return int(raw)
+    print("SEED_LIMIT is no number:", raw)
+    return 4

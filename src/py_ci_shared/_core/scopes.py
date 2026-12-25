@@ -5,7 +5,7 @@ nested function, class and lambda bodies are other scopes. Written by hand that 
 re-walks the body again for every question asked of it; on a large tree it was the single most expensive thing a gate did
 (``shared_mutable_placeholder``: 180 s of a 324 s run, three body walks per function). :func:`iter_scopes` walks each scope's own nodes
 exactly once per tree and memoises the result next to the tree (:func:`~py_ci_shared._core.node_index.tree_memo`, weakly keyed, so it is
-freed with the tree), and :func:`scope_nodes` hands a single scope's nodes out of that same memo.
+freed with the tree).
 
 The nodes of a scope are in no particular order. A nested definition node itself belongs to the scope it is written in (so ``bound``
 names and decorators can be read), its body to the scope it opens. Class bodies are scopes of their own here, and a function defined in
@@ -20,7 +20,7 @@ from typing import NamedTuple, Optional, Union
 
 from .node_index import _FIELDS, child_nodes, tree_memo
 
-__all__ = ["SCOPE_TYPES", "Scope", "iter_scopes", "qualified_functions", "scope_nodes"]
+__all__ = ["SCOPE_TYPES", "Scope", "iter_scopes", "qualified_functions"]
 
 #: Node types that open a scope of their own (a lambda opens one too, but holds no statements, so it is only a boundary).
 SCOPE_TYPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
@@ -93,14 +93,6 @@ def iter_scopes(tree: ast.Module) -> "list[Scope]":
         return scopes
 
     return tree_memo(tree, "py_ci_shared.scopes", build)
-
-
-def scope_nodes(tree: ast.Module, opener: _Opener) -> "list[ast.AST]":
-    """The nodes that execute in *opener*'s own body (see :func:`iter_scopes`); *opener* must be the module or a definition inside *tree*."""
-    for scope in iter_scopes(tree):
-        if scope.node is opener or (scope.node is None and opener is tree):
-            return scope.nodes
-    raise ValueError("opener is not a scope of this tree")
 
 
 def function_param_names(func: ast.AST) -> set[str]:

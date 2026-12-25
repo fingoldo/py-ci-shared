@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import re
 from collections.abc import Iterator
+from ._core.shared_helpers import balanced_body
 
 
 def _key(found: dict, rel: str) -> str:
@@ -99,21 +100,6 @@ def _string_end(source: str, i: int) -> int:
     return n
 
 
-def _balanced_body(source: str, open_index: int, opener: str = "{", closer: str = "}") -> str:
-    """Return the text between ``open_index`` (at an opener) and its matching closer."""
-    depth = 0
-    i = open_index
-    while i < len(source):
-        if source[i] == opener:
-            depth += 1
-        elif source[i] == closer:
-            depth -= 1
-            if depth == 0:
-                return source[open_index + 1 : i]
-        i += 1
-    return source[open_index + 1 :]
-
-
 def _mask_strings(source: str) -> str:
     """*source* with every string literal's contents blanked to spaces, so brackets inside text never count as code."""
     out: list[str] = []
@@ -155,7 +141,7 @@ def _enclosing_calls(masked: str, pos: int) -> Iterator[tuple[str, int]]:
 
 def _top_level_args(masked: str, open_index: int) -> str:
     """The argument text of the call opening at *open_index* with every nested bracket's contents removed."""
-    body = _balanced_body(masked, open_index, "(", ")")
+    body = balanced_body(masked, open_index, "(", ")")
     out: list[str] = []
     depth = 0
     for ch in body:

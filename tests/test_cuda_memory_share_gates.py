@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 from pathlib import Path
 
@@ -110,3 +111,14 @@ def test_assert_message_and_baseline(tmp_path, monkeypatch):
     (root / "n.py").write_bytes(b"def f(need, room):\n    return need <= 0.25 * room\n")
     with pytest.raises(pytest.fail.Exception):
         assert_cuda_memory_share_gates(root, baseline_path=baseline, use_git=False)
+
+
+@pytest.mark.parametrize(
+    "block",
+    ["async for x in xs:", "for x in xs:", "async with lock:", "with lock:", "while xs:", pytest.param("match xs:\n        case _:", marks=pytest.mark.skipif(not hasattr(ast, "Match"), reason="3.10+"))],
+)
+def test_the_marker_of_another_statement_does_not_cover_the_block(tmp_path, block):
+    indent = "    " * (3 if "match" in block else 2)
+    body = f"async def f(free, xs, lock):\n    {block}\n{indent}a = 1  # share-ok: a pool limit\n{indent}if a > free * 0.5:\n{indent}    b = 2\n"
+    assert len(_find(_corpus(tmp_path, {"m.py": body.encode()}))) == 1
+    assert _find(_corpus(tmp_path, {"m.py": body.replace("0.5:", "0.5:  # share-ok: measured").encode()})) == []

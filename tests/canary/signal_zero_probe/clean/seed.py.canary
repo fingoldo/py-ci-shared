@@ -1,0 +1,17 @@
+import os
+import signal
+import sys
+
+
+def is_alive(pid):
+    if sys.platform == "win32":
+        return windows_says(pid)
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def stop(pid):
+    os.kill(pid, signal.SIGTERM)

@@ -1,4 +1,4 @@
-"""(internal) part of pyutilz.dev.code_audit; see package __init__ for docs."""
+"""(internal) part of py_ci_shared.code_audit; see package __init__ for docs."""
 
 from __future__ import annotations
 
@@ -16,7 +16,8 @@ from . import comment_names_missing_symbol as _m_comment_names
 from . import getattr_unknown_attribute as _m_getattr_unknown
 from . import lazy_log_assertion as _m_lazy_log
 from . import spy_arity as _m_spy_arity
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, severity_rank
+from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, require_folder, severity_rank
+from .._core.env_values import env_number
 from .._core.scan import _collection_paused
 from .._core.source import SourceParseError, SourceReadError, check_parses
 from .mutable_defaults import scan_mutable_defaults, scan_parameter_aliasing_mutation
@@ -38,6 +39,7 @@ from .dead_endpoint_params import scan_dead_endpoint_parameters
 from .stale_source_citations import scan_stale_source_citations
 from .write_count_from_input import scan_write_counted_from_input
 from .signature_gated_kwargs import scan_signature_gated_kwarg_drops
+from .typeerror_retry import scan_typeerror_retry_with_fewer_arguments
 from .silent_escalation import scan_log_only_except
 from .sql_migrations import scan_sql_migration_idempotency
 from .duplicate_conditions import scan_duplicate_conditions
@@ -126,6 +128,7 @@ __all__ = [
     "get_check_aliases",
     "get_scanners",
     "physical_cpu_count",
+    "python_files",
     "register_check_alias",
     "register_scanner",
     "render_check_catalogue",
@@ -196,6 +199,7 @@ register_scanner("dead_endpoint_parameter", scan_dead_endpoint_parameters)
 register_scanner("stale_source_citation", scan_stale_source_citations)
 register_scanner("write_counted_from_input", scan_write_counted_from_input)
 register_scanner("signature_gated_kwarg_drop", scan_signature_gated_kwarg_drops)
+register_scanner("typeerror_retry_with_fewer_arguments", scan_typeerror_retry_with_fewer_arguments)
 register_scanner("log_only_except", scan_log_only_except)
 register_scanner("sql_migration_not_idempotent", scan_sql_migration_idempotency)
 register_scanner("duplicate_condition", scan_duplicate_conditions)
@@ -489,13 +493,13 @@ def _run_scanner(
         return [], f"{type(exc).__name__}: {exc}"
 
 
-# Below this many scanners, process-pool startup (import pyutilz + its scanner modules in
+# Below this many scanners, process-pool startup (import the package and its scanner modules in
 # each fresh interpreter) costs more than it saves -- e.g. a single-scanner unit test
 # calling run_all(checks=["default_via_or"]) stays sequential and instant.
 _MIN_SCANNERS_FOR_PARALLEL = 4
 
 # Each worker pays a FIXED cost that does not shrink as workers are added: a fresh
-# interpreter spawn, `import pyutilz.dev.code_audit`, and a full re-parse of the corpus into
+# interpreter spawn, `import py_ci_shared.code_audit`, and a full re-parse of the corpus into
 # that process's own _PARSE_CACHE (workers share no memory). Measured on glossum_backend_
 # scripts' 300-file package: ~1.07s parse + ~0.3s import per worker, against ~45.8s of total
 # scan work. So past a point each extra worker costs more than the slice of scan work it
@@ -516,10 +520,8 @@ _POOL_MIN_SOURCE_BYTES = 64 * 1024
 
 
 def _pool_min_source_bytes() -> int:
-    import os
-
-    raw = os.environ.get("PY_CI_SHARED_AUDIT_POOL_MIN_BYTES", "").strip()
-    return int(raw) if raw.isdigit() else _POOL_MIN_SOURCE_BYTES
+    wanted = env_number("PY_CI_SHARED_AUDIT_POOL_MIN_BYTES", int, least=0, unit="a whole number of bytes")
+    return _POOL_MIN_SOURCE_BYTES if wanted is None else wanted
 
 
 def physical_cpu_count() -> int:
@@ -631,6 +633,11 @@ def _size_or_zero(path: Path) -> int:
         return 0
 
 
+def python_files(root: Path, exclude_dirs: frozenset[str] = _DEFAULT_EXCLUDE_DIRS) -> list[Path]:
+    """The files under *root* that the scanners read, in the order in which they read them."""
+    return list(_iter_py_files(root, exclude_dirs))
+
+
 def _corpus_source_bytes(root: Path, exclude_dirs: frozenset[str]) -> int:
     """Bytes of Python source under *root* that a scanner would parse (what one worker holds, 55 times over, once it has scanned)."""
     return sum(_size_or_zero(path) for path in _iter_py_files(root, exclude_dirs))
@@ -643,14 +650,10 @@ def _workers_for_memory(max_workers: int, root: Path, exclude_dirs: frozenset[st
     0.5 GB of derived tables in each worker). This process's own parsed corpus is of no use to them and is released first: a run beside a test session that had scanned ``src`` and ``tests`` (5.5 GB resident, 4.1 GB of it
     trees and tables) started four workers of about 1 GB each on a 16 GB host and ran it out of memory. ``PY_CI_SHARED_AUDIT_MAX_WORKERS`` caps the count (``1``: no pool); an unknown host memory leaves *max_workers* as it is.
     """
-    import os
-
     from .._core import memory
     from .._core.source import clear_parse_cache
 
-    raw = os.environ.get("PY_CI_SHARED_AUDIT_MAX_WORKERS", "").strip()
-    if raw.isdigit() and int(raw) > 0:
-        max_workers = min(max_workers, int(raw))
+    max_workers = min(max_workers, env_number("PY_CI_SHARED_AUDIT_MAX_WORKERS", int, least=1, instead="the workers are not limited") or max_workers)
     if max_workers < 2:
         return max_workers
     clear_parse_cache()
@@ -717,7 +720,7 @@ def _collect_pool_results(
 #: Built-in scanners that summarise the whole corpus through the named :func:`._batched.corpus_index` helpers and then look at one file at a time; a sliced run computes those summaries slice by slice first.
 INDEXED_SCANNERS: "dict[str, tuple[Callable[..., Any], ...]]" = {
     "comment_names_missing_symbol": (_m_comment_names._defined_names,),
-    "getattr_unknown_attribute": (_m_getattr_unknown._class_attribute_names, _m_getattr_unknown._in_tree_class_names),
+    "getattr_unknown_attribute": (_m_getattr_unknown._class_attribute_names, _m_getattr_unknown._in_tree_classes, _m_getattr_unknown.tree_modules),
     "lazy_log_assertion": (_m_lazy_log._format_strings,),
     "stale_test_spy_arity": (_m_spy_arity._collect_prod_call_max,),
 }
@@ -812,7 +815,7 @@ def _unparsable_findings(root: Path, exclude_dirs: frozenset[str]) -> list[Findi
         for path in _iter_py_files(root, exclude_dirs):
             try:
                 check_parses(path)
-            except (SourceReadError, SourceParseError) as exc:  # noqa: PERF203 - one unparsable file must not stop the scan of the others
+            except (SourceReadError, SourceParseError, RecursionError, MemoryError) as exc:  # noqa: PERF203 - one bad file must not stop the others
                 rel = path.relative_to(root).as_posix()
                 out.append(Finding("unparsable", "P2", rel, 1, "", f"skipped by every check: {exc}"))
     return out
@@ -840,6 +843,7 @@ def run_all_checked(
     (workers don't share memory), a real but much smaller cost than the AST-walk time saved
     by running scanners concurrently across cores.
     """
+    require_folder(root)
     selected = _select_scanners(checks)
     consumers = tuple(Path(c) for c in consumer_roots)
     # Only built-in scanners are cached: a scanner registered at runtime (a test's, say) is not a function of the tree alone.
@@ -871,7 +875,7 @@ def run_all_checked(
     # Unknown severities rank -1, i.e. ABOVE P0: a stray value is loud, never silently last.
     out.sort(key=lambda f: (severity_rank(f.severity), f.check, f.file, f.line))
     if cacheable:
-        _scan_cache.store(digest, signature, out, failed)  # unbound-ok: bound under the same `cacheable` condition at line 662
+        _scan_cache.store(digest, signature, out, failed)  # unbound-ok: bound above under the same `cacheable` condition
     return out, failed
 
 

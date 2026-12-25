@@ -13,7 +13,8 @@ Three rules, in files that import polars:
   and pandas columns skip NaN the same way, but are not polars and are left alone: a file importing polars also
   handles plenty of numpy);
 * ``polars-compare-none``: ``pl.col(...) == None`` / ``!= None`` / ``== pl.lit(None)`` / ``.eq(None)`` and
-  ``pl.col(...).is_in([None])``: always null (or never matching), never True; the intent is ``is_null()``/``is_not_null()``;
+  ``pl.col(...).is_in([None])``: always null (or never matching), never True; the intent is ``is_null()``/``is_not_null()``. A name stands for ``None``
+  only when nothing else can give it a value: a parameter that is set to ``None`` in one branch does not;
 * ``polars-null-propagating-eq``: ``==``/``!=``/``.eq()``/``.ne()`` between two ``pl.col(...)`` expressions, or between two
   ``frame["a"]`` / ``frame["b"]`` columns of a visibly polars frame, where a null on either side drops the row.
 
@@ -34,13 +35,16 @@ from __future__ import annotations
 import ast
 from ._core.unparse import unparse_stable
 import warnings
+from collections import Counter
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import Finding, ImportAliases, ParsedFile, ScanResult, child_nodes
+from ._core import Finding, ImportAliases, ParsedFile, ScanResult, child_nodes, nodes_of
 from ._core.node_index import walk as _fast_walk
-from ._gate_report import enclosing_functions, line_has_marker, report, scan_tree, skip_set
+from ._core.markers import has_marker, own_lines
+from ._core.shared_helpers import name_bindings, text_of, value_behind
+from ._gate_report import enclosing_functions, report, scan_tree, skip_set
 
 __all__ = [
     "RULE_MINMAX",
@@ -57,6 +61,14 @@ RULE_NONE = "polars-compare-none"
 RULE_COLUMNS = "polars-null-propagating-eq"
 REFRESH_FLAG = "--refresh-polars-null-equality-baseline"
 MARKER = "null-eq-ok"
+_POLARS_ACCESSORS = frozenset({"get_column", "to_series", "drop_nulls", "fill_null"})
+#: Methods and attributes that give no polars object: what follows compares numpy, pandas or Python values, or data types.
+_LEAVES_POLARS = frozenset(
+    {"to_numpy", "to_list", "to_pandas", "to_arrow", "to_torch", "to_jax", "to_dict", "to_dicts", "to_init_repr", "item", "row", "rows", "iter_rows"}
+    | {"rows_by_key", "schema", "collect_schema", "dtypes", "flags"}
+)
+#: How many calls, attributes and names of one expression are followed: a name may stand for a value that is made from the name itself.
+_MOST_LINKS = 100
 
 
 class PolarsNullEqualityWarning(UserWarning):
@@ -67,114 +79,136 @@ def _imports_polars(aliases: ImportAliases) -> bool:
     return any(target == "polars" or target.startswith("polars.") for target in aliases.mapping.values())
 
 
-def _method_call(node: ast.AST, name: str) -> Optional[ast.expr]:
-    """The receiver of ``receiver.name()`` (no arguments), else ``None``."""
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == name and not node.args:
-        return node.func.value
-    return None
+class _Scope:
+    """What the expressions of one function are, as far as the file shows it."""
 
+    def __init__(self, tree: ast.Module, aliases: ImportAliases, local: dict[str, ast.expr]) -> None:
+        self.tree = tree
+        self.aliases = aliases
+        self.local = local
 
-def _is_col(node: ast.AST, aliases: ImportAliases) -> bool:
-    """``pl.col(...)`` (however polars is imported), possibly followed by method calls (``pl.col("a").cast(...)``)."""
-    while isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and not (aliases.qualified_name(node) or "").startswith("polars."):
-        node = node.func.value
-    return isinstance(node, ast.Call) and (aliases.qualified_name(node) or "") in ("polars.col", "polars.functions.col")
+    def _held(self, node: ast.expr) -> ast.expr:
+        """What a name holds: its one assignment in the function (a parameter that is rebound counts), else what it stands for outside. Anything else is
+        itself. Good enough to tell a polars object; for the value itself see :meth:`_is_none`."""
+        return value_behind(self.local.get(node.id, node), self.tree) if isinstance(node, ast.Name) else node
 
+    def _calls(self, node: ast.expr, *functions: str) -> bool:
+        return isinstance(node, ast.Call) and self.aliases.qualified_name(node) in functions
 
-_POLARS_ACCESSORS = frozenset({"get_column", "to_series", "drop_nulls", "fill_null"})
+    def _receiver(self, node: ast.expr, *methods: str) -> Optional[ast.expr]:
+        """The receiver of ``receiver.name()`` (no arguments) for one of *methods*, else ``None``."""
+        node = self._held(node)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in methods and not node.args:
+            return self._held(node.func.value)
+        return None
 
+    def is_col(self, node: ast.expr) -> bool:
+        """``pl.col(...)`` (however polars is imported), possibly followed by method calls (``pl.col("a").cast(...)``), in place or behind names."""
+        for _ in range(_MOST_LINKS):
+            node = self._held(node)
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)) or (self.aliases.qualified_name(node) or "").startswith("polars."):
+                break
+            node = node.func.value
+        return self._calls(node, "polars.col", "polars.functions.col")
 
-def _is_polars_value(node: ast.AST, aliases: ImportAliases, local: dict[str, ast.expr], depth: int = 0) -> bool:
-    """Is *node* visibly a polars expression or Series (see the module docstring)?"""
-    if isinstance(node, ast.Name) and depth < 3 and node.id in local:
-        return _is_polars_value(local[node.id], aliases, local, depth + 1)
-    while isinstance(node, (ast.Call, ast.Attribute, ast.Subscript)):
-        if isinstance(node, ast.Call):
-            qualified = aliases.qualified_name(node) or ""
-            if qualified == "polars" or qualified.startswith("polars."):
-                return True
-            if isinstance(node.func, ast.Attribute) and node.func.attr in _POLARS_ACCESSORS:
-                return True
-            node = node.func
-        else:
-            node = node.value
-    return False
+    def is_value(self, node: ast.expr) -> bool:
+        """Is *node* visibly a polars expression or Series (see the module docstring)?"""
+        for _ in range(_MOST_LINKS):
+            node = self._held(node)
+            if isinstance(node, ast.Call):
+                qualified = self.aliases.qualified_name(node) or ""
+                method = node.func.attr if isinstance(node.func, ast.Attribute) else ""
+                if method in _LEAVES_POLARS or qualified.endswith("_schema"):  # pl.read_parquet_schema(path) is a dict of data types
+                    return False
+                if qualified.startswith("polars.") or method in _POLARS_ACCESSORS:
+                    return True
+                node = node.func
+            elif isinstance(node, (ast.Attribute, ast.Subscript)):
+                if isinstance(node, ast.Attribute) and node.attr in _LEAVES_POLARS:
+                    return False
+                node = node.value
+            else:
+                return False
+        return False
 
+    def _is_none(self, node: ast.expr) -> bool:
+        """``None`` or ``pl.lit(None)``, in place or behind a name that is bound nowhere else, not even as a parameter or by a loop."""
+        node = value_behind(node, self.tree)
+        if isinstance(node, ast.Call) and self._calls(node, "polars.lit", "polars.functions.lit") and len(node.args) == 1:
+            node = value_behind(node.args[0], self.tree)
+        return isinstance(node, ast.Constant) and node.value is None
 
-def _is_none(node: ast.AST, aliases: Optional[ImportAliases] = None) -> bool:
-    """``None``, or (given *aliases*) ``pl.lit(None)``."""
-    if isinstance(node, ast.Constant) and node.value is None:
-        return True
-    return (
-        aliases is not None
-        and isinstance(node, ast.Call)
-        and (aliases.qualified_name(node) or "") in ("polars.lit", "polars.functions.lit")
-        and len(node.args) == 1
-        and isinstance(node.args[0], ast.Constant)
-        and node.args[0].value is None
-    )
+    def _holds_none(self, node: ast.expr) -> bool:
+        """A list, tuple or set with a ``None`` in it, in place or behind a name that nothing changes (``values.remove(None)``)."""
+        if isinstance(node, ast.Name) and any(isinstance(use.value, ast.Name) and use.value.id == node.id for use in self._possible_changes()):
+            return False
+        items = value_behind(node, self.tree)
+        return isinstance(items, (ast.List, ast.Tuple, ast.Set)) and any(isinstance(item, ast.Constant) and item.value is None for item in items.elts)
 
+    def _possible_changes(self) -> list[Union[ast.Attribute, ast.Subscript]]:
+        """The methods that are taken from an object and the items that are set: whatever can change a list."""
+        return [use for use in nodes_of(self.tree, ast.Attribute, ast.Subscript) if isinstance(use, ast.Attribute) or not isinstance(use.ctx, ast.Load)]
 
-def _is_column_item(node: ast.AST, aliases: ImportAliases, local: dict[str, ast.expr]) -> bool:
-    """``frame["name"]`` where ``frame`` is visibly a polars DataFrame."""
-    return (
-        isinstance(node, ast.Subscript)
-        and isinstance(node.slice, ast.Constant)
-        and isinstance(node.slice.value, str)
-        and _is_polars_value(node.value, aliases, local)
-    )
+    def _is_column_item(self, node: ast.expr) -> bool:
+        """``frame["name"]`` where ``frame`` is visibly a polars DataFrame."""
+        node = self._held(node)
+        return isinstance(node, ast.Subscript) and text_of(node.slice, self.tree) is not None and self.is_value(node.value)
 
+    def _same_minmax(self, left: ast.expr, right: ast.expr) -> bool:
+        """``X.min()`` against ``X.max()`` of the same polars *X*, in either order."""
+        for one, other in (("min", "max"), ("max", "min")):
+            receivers = self._receiver(left, one), self._receiver(right, other)
+            if receivers[0] is not None and receivers[1] is not None and ast.dump(receivers[0]) == ast.dump(receivers[1]):
+                return self.is_value(receivers[0])
+        return False
 
-def _compare_findings(node: ast.Compare, aliases: ImportAliases, local: dict[str, ast.expr]) -> list[tuple[str, str]]:
-    out: list[tuple[str, str]] = []
-    left = node.left
-    for op, right in zip(node.ops, node.comparators):
-        if isinstance(op, (ast.Eq, ast.NotEq)):
-            recv_l = _method_call(left, "min") or _method_call(left, "max")
-            recv_r = _method_call(right, "max") or _method_call(right, "min")
-            same = recv_l is not None and recv_r is not None and ast.dump(recv_l) == ast.dump(recv_r) and ast.dump(left) != ast.dump(right)
-            if same and recv_l is not None and _is_polars_value(recv_l, aliases, local):
-                out.append(
-                    (
-                        RULE_MINMAX,
-                        f"`{unparse_stable(node)}` skips nulls: an all-null column is not constant, [1, null] is; count nulls or compare with eq_missing",
+    def compared(self, node: ast.Compare) -> list[tuple[str, str]]:
+        out: list[tuple[str, str]] = []
+        left = node.left
+        for op, right in zip(node.ops, node.comparators):
+            if isinstance(op, (ast.Eq, ast.NotEq)):
+                if self._same_minmax(left, right):
+                    out.append(
+                        (
+                            RULE_MINMAX,
+                            f"`{unparse_stable(node)}` skips nulls: an all-null column is not constant, [1, null] is; count nulls or compare with eq_missing",
+                        )
                     )
-                )
-            elif (_is_col(left, aliases) and _is_none(right, aliases)) or (_is_none(left, aliases) and _is_col(right, aliases)):
-                out.append((RULE_NONE, f"`{unparse_stable(node)}` is always null; use is_null()/is_not_null()"))
-            elif (_is_col(left, aliases) and _is_col(right, aliases)) or (_is_column_item(left, aliases, local) and _is_column_item(right, aliases, local)):
-                out.append((RULE_COLUMNS, f"`{unparse_stable(node)}` drops rows where either side is null; use eq_missing/ne_missing if null should match null"))
-        left = right
-    return out
+                elif (self.is_col(left) and self._is_none(right)) or (self._is_none(left) and self.is_col(right)):
+                    out.append((RULE_NONE, f"`{unparse_stable(node)}` is always null; use is_null()/is_not_null()"))
+                elif (self.is_col(left) and self.is_col(right)) or (self._is_column_item(left) and self._is_column_item(right)):
+                    out.append(
+                        (RULE_COLUMNS, f"`{unparse_stable(node)}` drops rows where either side is null; use eq_missing/ne_missing if null should match null")
+                    )
+            left = right
+        return out
 
-
-def _call_findings(node: ast.Call, aliases: ImportAliases) -> list[tuple[str, str]]:
-    func = node.func
-    if isinstance(func, ast.Attribute) and func.attr == "is_in" and len(node.args) == 1 and _is_col(func.value, aliases):
-        items = node.args[0]
-        if isinstance(items, (ast.List, ast.Tuple, ast.Set)) and any(_is_none(item) for item in items.elts):
-            return [(RULE_NONE, f"`{unparse_stable(node)}` never matches a null; test is_null() separately")]
-    if not isinstance(func, ast.Attribute) or func.attr not in ("eq", "ne") or len(node.args) != 1 or not _is_col(func.value, aliases):
+    def called(self, node: ast.Call) -> list[tuple[str, str]]:
+        func = node.func
+        if not isinstance(func, ast.Attribute) or func.attr not in ("eq", "ne", "is_in") or len(node.args) != 1 or not self.is_col(func.value):
+            return []
+        arg = node.args[0]
+        if func.attr == "is_in":
+            return [(RULE_NONE, f"`{unparse_stable(node)}` never matches a null; test is_null() separately")] if self._holds_none(arg) else []
+        if self._is_none(arg):
+            return [(RULE_NONE, f"`{unparse_stable(node)}` is always null; use is_null()/is_not_null()")]
+        if self.is_col(arg):
+            return [(RULE_COLUMNS, f"`{unparse_stable(node)}` drops rows where either side is null; use {func.attr}_missing if null should match null")]
         return []
-    arg = node.args[0]
-    if _is_none(arg, aliases):
-        return [(RULE_NONE, f"`{unparse_stable(node)}` is always null; use is_null()/is_not_null()")]
-    if _is_col(arg, aliases):
-        return [(RULE_COLUMNS, f"`{unparse_stable(node)}` drops rows where either side is null; use {func.attr}_missing if null should match null")]
-    return []
 
 
 def _single_assignments(tree: ast.Module) -> dict[int, dict[str, ast.expr]]:
-    """``{id(function): {name: value}}`` for names assigned exactly once in a function (a rebound name is ambiguous)."""
+    """``{id(function): {name: value}}`` for names assigned exactly once in a function (a rebound name is ambiguous, and so is one that a loop or a ``with``
+    binds as well)."""
     out: dict[int, dict[str, ast.expr]] = {}
     for func in _fast_walk(tree):
         if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         seen: dict[str, list[ast.expr]] = {}
-        for n in _fast_walk(func):
-            if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
-                seen.setdefault(n.targets[0].id, []).append(n.value)
-        out[id(func)] = {k: v[0] for k, v in seen.items() if len(v) == 1}
+        for name, value in name_bindings(func):
+            seen.setdefault(name, []).append(value)
+        stored = Counter(name.id for name in nodes_of(func, ast.Name) if isinstance(name.ctx, ast.Store))
+        out[id(func)] = {k: v[0] for k, v in seen.items() if len(v) == stored[k] == 1}
     return out
 
 
@@ -195,19 +229,19 @@ def _file_findings(parsed: ParsedFile) -> list[Finding]:
     aliases = ImportAliases.from_tree(parsed.tree)
     if not _imports_polars(aliases):
         return []
-    lines = parsed.source.splitlines()
+    lines = parsed.lines
     functions = enclosing_functions(parsed.tree)
     out: list[Finding] = []
     local_by_scope = _single_assignments(parsed.tree)
     scope_of = _scope_ids(parsed.tree)
     for node in _fast_walk(parsed.tree):
         if isinstance(node, ast.Compare):
-            hits = _compare_findings(node, aliases, local_by_scope.get(scope_of.get(id(node), 0), {}))
+            hits = _Scope(parsed.tree, aliases, local_by_scope.get(scope_of.get(id(node), 0), {})).compared(node)
         elif isinstance(node, ast.Call):
-            hits = _call_findings(node, aliases)
+            hits = _Scope(parsed.tree, aliases, local_by_scope.get(scope_of.get(id(node), 0), {})).called(node)
         else:
             continue
-        if hits and line_has_marker(lines, node.lineno, MARKER):
+        if hits and has_marker(lines, MARKER, *own_lines(node), bare=True):
             continue
         where = functions.get(id(node), "<module>")
         out += [Finding(parsed.rel, node.lineno, rule, f"{where}: {message}") for rule, message in hits]
@@ -252,7 +286,7 @@ def assert_polars_null_equality(
         findings,
         gate="polars-null-equality",
         flag=REFRESH_FLAG,
-        guidance="null handling differs between ==/min/max and eq_missing; decide which one the check means",
+        guidance="null handling differs between ==/min/max and eq_missing; decide which one the check means; accept one with `# null-eq-ok: <reason>`",
         parsed_count=scan.parsed_count,
         problems=scan.unparsed,
         min_files=min_files,

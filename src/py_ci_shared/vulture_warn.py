@@ -2,9 +2,9 @@
 """Warn-only dead-code check for the pre-commit hook.
 
 Runs ``vulture`` (min-confidence 80, matching the CI step) over the staged Python
-files under the project's source path and ALWAYS exits 0, so findings surface
+files under the project's source path and exits 0 whatever it finds, so findings surface
 locally as WARNINGS at commit time instead of only showing up later in the CI
-artifact.
+artifact. A command line it cannot use exits 2.
 
 Vulture has real false positives on dynamic-dispatch code (lazy-import proxies,
 pydantic fields, pytest fixtures, tuple-unpacking placeholders) -- that's why this
@@ -31,6 +31,8 @@ import posixpath
 import subprocess
 import sys
 from typing import Optional
+
+from ._core.command_line import wrong_options
 
 __all__ = ["VULTURE_FOUND_DEAD_CODE", "in_scope", "main", "parse_args"]
 
@@ -70,11 +72,15 @@ def in_scope(path: str, src_path: str) -> bool:
 
 def parse_args(argv: "list[str]") -> "tuple[argparse.Namespace, list[str]]":
     """``(options, remaining arguments)``. ``--src-path X`` and ``--src-path=X`` both work; a flag with no value is a
-    usage error (exit 2) naming the flag, not an IndexError."""
+    usage error (exit 2) naming the flag, not an IndexError, and so is an option it does not know."""
     parser = argparse.ArgumentParser(prog="py_ci_shared.vulture_warn", allow_abbrev=False)
     parser.add_argument("--src-path", default=None, help="only files under this path are scanned (env: PY_CI_SHARED_SRC_PATH)")
     parser.add_argument("--whitelist", default=None, help="the calling project's vulture whitelist (env: PY_CI_SHARED_VULTURE_WHITELIST)")
-    return parser.parse_known_args(argv)
+    options, rest = parser.parse_known_args(argv)
+    wrong = wrong_options(rest)
+    if wrong:
+        parser.error(wrong)
+    return options, rest
 
 
 def main(argv: Optional["list[str]"] = None) -> int:

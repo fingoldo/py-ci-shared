@@ -30,7 +30,8 @@ import ast
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, nodes_of, scan_python, walk
+from ._core import Baseline, Finding, ImportAliases, nodes_of, scan_python, walk
+from ._core.markers import has_marker, own_lines
 
 __all__ = [
     "MARKER",
@@ -85,23 +86,21 @@ def _reject_rule(body: "list[ast.stmt]") -> Optional[str]:
     return None
 
 
-def _has_float_evidence(fn: ast.AST) -> bool:
+def _has_float_evidence(fn: ast.AST, aliases: ImportAliases) -> bool:
     for node in walk(fn):
-        if isinstance(node, ast.Name) and node.id in _FLOAT_NAMES:
-            return True
-        if isinstance(node, ast.Attribute) and node.attr in _FLOAT_NAMES:
+        if isinstance(node, (ast.Name, ast.Attribute)) and aliases.is_called(node, _FLOAT_NAMES):
             return True
         if isinstance(node, ast.arg) and isinstance(node.annotation, ast.Name) and node.annotation.id == "float":
             return True
     return False
 
 
-def _checks_nan_before(fn: ast.AST, name: str, line: int) -> bool:
+def _checks_nan_before(fn: ast.AST, name: str, line: int, aliases: ImportAliases) -> bool:
     """An ``isnan``/``isfinite`` call on *name*, or ``name != name`` / ``name == name``, earlier in the function."""
     for node in walk(fn):
         if getattr(node, "lineno", line) >= line:
             continue
-        if isinstance(node, ast.Call) and getattr(node.func, "attr", getattr(node.func, "id", "")) in _NAN_TESTS:
+        if isinstance(node, ast.Call) and aliases.is_called(node, _NAN_TESTS):
             if any(_identifier(a) == name for a in node.args):
                 return True
         if isinstance(node, ast.Compare) and isinstance(node.left, ast.Name) and node.left.id == name:
@@ -110,21 +109,14 @@ def _checks_nan_before(fn: ast.AST, name: str, line: int) -> bool:
     return False
 
 
-def _marked(lines: "list[str]", number: int) -> bool:
-    if not 0 < number <= len(lines):
-        return False
-    line = lines[number - 1]
-    return "#" in line and MARKER in line[line.index("#") :]
-
-
-def _function_findings(fn: "ast.FunctionDef | ast.AsyncFunctionDef", rel: str, lines: "list[str]") -> "list[Finding]":
-    if not _has_float_evidence(fn):
+def _function_findings(fn: "ast.FunctionDef | ast.AsyncFunctionDef", rel: str, lines: "list[str]", aliases: ImportAliases) -> "list[Finding]":
+    if not _has_float_evidence(fn, aliases):
         return []
     out: "list[Finding]" = []
     for node in nodes_of(fn, ast.If):
         names = _compared_names(node.test)
         rule = _reject_rule(node.body) if not node.orelse else None
-        if names is None or rule is None or _marked(lines, node.lineno) or _checks_nan_before(fn, names[0], node.lineno):
+        if names is None or rule is None or has_marker(lines, MARKER, *own_lines(node)) or _checks_nan_before(fn, names[0], node.lineno, aliases):
             continue
         out.append(
             Finding(
@@ -154,9 +146,9 @@ def find_nan_admitted_by_reject_guard(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: "list[Finding]" = []
     for parsed in scan:
-        lines = parsed.source.splitlines()
+        lines, aliases = parsed.lines, ImportAliases.from_tree(parsed.tree)
         for fn in nodes_of(parsed.tree, ast.FunctionDef, ast.AsyncFunctionDef):
-            out.extend(_function_findings(fn, parsed.rel, lines))
+            out.extend(_function_findings(fn, parsed.rel, lines, aliases))
     return sorted(set(out), key=lambda f: (f.path, f.line, f.rule))
 
 

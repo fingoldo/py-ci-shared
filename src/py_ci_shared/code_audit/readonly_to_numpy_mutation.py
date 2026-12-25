@@ -1,9 +1,13 @@
-"""(internal) part of pyutilz.dev.code_audit; see package __init__ for docs."""
+"""(internal) part of py_ci_shared.code_audit; see package __init__ for docs."""
 from __future__ import annotations
 
 import ast
 from pathlib import Path
 
+from .._core.aliases import ImportAliases
+from .._core.node_index import nodes_of
+from .._core.shared_helpers import argument, assigned_names, constant_of
+from .._core.unparse import unparse_stable
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _own_nodes, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["scan_readonly_to_numpy_mutation"]
@@ -14,7 +18,7 @@ __all__ = ["scan_readonly_to_numpy_mutation"]
 _INPLACE_MUTATORS = frozenset({"fill_diagonal", "copyto"})
 
 
-def _is_to_numpy_call_without_copy(call: ast.Call) -> bool:
+def _is_to_numpy_call_without_copy(call: ast.Call, tree: ast.Module) -> bool:
     """True for ``<anything>.to_numpy(...)`` with no ``copy=True`` keyword argument.
 
     Under pandas Copy-on-Write (default from pandas 3.0, opt-in in 2.x via
@@ -26,33 +30,23 @@ def _is_to_numpy_call_without_copy(call: ast.Call) -> bool:
     func = call.func
     if not (isinstance(func, ast.Attribute) and func.attr == "to_numpy"):
         return False
-    for kw in call.keywords:
-        if kw.arg == "copy":
-            return not (isinstance(kw.value, ast.Constant) and kw.value.value is True)
-    return True
+    copy = constant_of(argument(call, 1, "copy"), tree)
+    return copy is None or copy.value is not True
 
 
-def _is_np_inplace_mutator_call(call: ast.Call) -> "str | None":
-    """Return the mutated arg's Name id if ``call`` is ``np.fill_diagonal(X, ...)`` / ``np.copyto(X, ...)``, else None."""
-    func = call.func
-    if not (isinstance(func, ast.Attribute) and func.attr in _INPLACE_MUTATORS):
+def _mutated_argument(call: ast.Call, aliases: ImportAliases) -> "ast.expr | None":
+    """The array that ``np.fill_diagonal(X, ...)`` / ``np.copyto(X, ...)`` writes into, or None for any other call."""
+    module, _, name = (aliases.qualified_name(call) or "").rpartition(".")
+    if name not in _INPLACE_MUTATORS or module not in ("np", "numpy"):
         return None
-    if not (isinstance(func.value, ast.Name) and func.value.id in ("np", "numpy")):
-        return None
-    if not call.args:
-        return None
-    first = call.args[0]
-    return first.id if isinstance(first, ast.Name) else None
+    return argument(call, 0, "a", "dst")
 
 
-def _risky_to_numpy_names(func_node: ast.AST) -> set[str]:
+def _risky_to_numpy_names(func_node: ast.AST, tree: ast.Module) -> set[str]:
     """Names assigned directly from an uncopied ``.to_numpy()`` call within this function's own scope."""
     risky_names: set[str] = set()
     for node in _own_nodes(func_node):
-        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call) and _is_to_numpy_call_without_copy(node.value):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    risky_names.add(target.id)
+        risky_names.update(name for name, value in assigned_names(node) if isinstance(value, ast.Call) and _is_to_numpy_call_without_copy(value, tree))
     return risky_names
 
 
@@ -71,27 +65,31 @@ def scan_readonly_to_numpy_mutation(
 
     False-negative-biased by design (matches this package's other heuristic scanners): only
     same-function, same-name tracking (no cross-function/attribute flow), only the two mutators
-    listed above, and only a direct ``Name = <call>.to_numpy()`` assignment shape.
+    listed above, and only a direct ``Name = <call>.to_numpy()`` assignment shape, or that call right in the argument.
     """
     findings: list[Finding] = []
     for py in _iter_py_files(root, exclude_dirs):
         tree = _safe_parse(py)
         if tree is None:
             continue
+        aliases = ImportAliases.from_tree(tree)
+        if not any(_mutated_argument(call, aliases) for call in nodes_of(tree, ast.Call)):
+            continue  # a finding needs an in-place mutator somewhere in the module
         src_lines = _read_src_lines(py)
-        text = "\n".join(src_lines)
-        if "to_numpy" not in text or not any(mutator in text for mutator in _INPLACE_MUTATORS):
-            continue  # a finding needs both a to_numpy() result and an in-place mutator spelled out in the module
         rel = py.relative_to(root).as_posix()
         for func_node in walk_tree(tree):
             if not isinstance(func_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
-            risky_names = _risky_to_numpy_names(func_node)
+            risky_names = _risky_to_numpy_names(func_node, tree)
             for node in _own_nodes(func_node):
                 if not isinstance(node, ast.Call):
                     continue
-                target_name = _is_np_inplace_mutator_call(node)
-                if target_name is None or target_name not in risky_names:
+                target = _mutated_argument(node, aliases)
+                if isinstance(target, ast.Name):
+                    uncopied = target.id in risky_names
+                else:
+                    uncopied = isinstance(target, ast.Call) and _is_to_numpy_call_without_copy(target, tree)
+                if target is None or not uncopied:
                     continue
                 findings.append(Finding(
                     check="readonly_to_numpy_mutation",
@@ -100,7 +98,7 @@ def scan_readonly_to_numpy_mutation(
                     line=node.lineno,
                     snippet=_line_text(src_lines, node.lineno),
                     detail=(
-                        f"`{target_name}` came from an uncopied `.to_numpy()` and is passed to an in-place "
+                        f"`{unparse_stable(target)}` came from an uncopied `.to_numpy()` and is passed to an in-place "
                         f"numpy mutator; under pandas Copy-on-Write this raises `ValueError: underlying "
                         f"array is read-only`. Use `.to_numpy(copy=True)`."
                     ),

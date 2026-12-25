@@ -48,6 +48,22 @@ class TestByName:
         root = _repo(tmp_path, {"tests/test_meta/test_no_import_cycles.py": _WALKER})
         assert _found(root) == [("tests/test_meta/test_no_import_cycles.py", "import_cycles")]
 
+    @pytest.mark.parametrize(
+        "walker",
+        [
+            "from ast import walk as nodes, parse as read\ndef test_x():\n    nodes(read('x'))\n",
+            "import os as system\ndef test_x():\n    system.walk('.')\n",
+            "import ast\nclass V(ast.NodeVisitor):\n    pass\ndef test_x():\n    V()\n",
+        ],
+    )
+    def test_a_walk_counts_under_any_import(self, tmp_path, walker):
+        root = _repo(tmp_path, {"tests/test_meta/test_no_import_cycles.py": walker})
+        assert _found(root) == [("tests/test_meta/test_no_import_cycles.py", "import_cycles")]
+
+    def test_a_test_that_only_mentions_a_walk_in_a_string_is_not_a_copy(self, tmp_path):
+        root = _repo(tmp_path, {"tests/test_meta/test_no_import_cycles.py": "def test_x():\n    assert explain() == 'uses ast.walk(tree)'\n"})
+        assert _found(root) == []
+
     def test_generic_words_and_plurals_do_not_block_a_match(self, tmp_path):
         root = _repo(tmp_path, {"tests/test_meta/test_no_new_module_level_import_cycle.py": _WALKER})
         assert _found(root) == [("tests/test_meta/test_no_new_module_level_import_cycle.py", "import_cycles")]

@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 from ._core import Baseline, Finding, scan_python, walk
+from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import is_test_path as _is_test_path
 
 __all__ = ["RULE", "assert_optional_collaborator_wired", "find_unwired_optional_collaborators"]
@@ -120,8 +121,7 @@ def find_unwired_optional_collaborators(
         site_calls = [c for c in calls.get(name, []) if c is not fn]
         if not params or not site_calls:
             continue
-        lines = parsed.source.splitlines()
-        if any(0 < n <= len(lines) and MARKER in lines[n - 1] for n in (fn.lineno, fn.lineno - 1)):
+        if has_marker(parsed.lines, MARKER, *own_lines(fn)):
             continue
         for param, index in params.items():
             if not any(_passes_value(c, param, index) for c in site_calls):
@@ -152,7 +152,7 @@ def assert_optional_collaborator_wired(
     found = find_unwired_optional_collaborators(
         root, param_regex=param_regex, include_tests=include_tests, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git
     )
-    guidance = "pass the memo/cache/hook at a production call site, or delete the parameter"
+    guidance = "pass the memo/cache/hook at a production call site, or delete the parameter; accept one with `# unwired-ok: <reason>`"
     if baseline_path is not None:
         baseline = Baseline(baseline_path, gate="optional_collaborator_wired", refresh_command="PY_CI_SHARED_REFRESH=optional_collaborator_wired")
         baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()

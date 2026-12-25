@@ -35,6 +35,7 @@ from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, scan_python
 from ._core import walk as shared_walk
+from ._core.markers import has_marker, own_lines
 
 __all__ = ["DEFAULT_CONSTRUCTORS", "RULE", "SUPPRESSION", "assert_unseeded_rng_fallback", "find_unseeded_rng_fallback"]
 
@@ -63,10 +64,6 @@ def _entropy_call(call: ast.Call) -> bool:
     return len(args) == 1 and isinstance(args[0], ast.Constant) and args[0].value is None
 
 
-def _marked(lines: list[str], line: int) -> bool:
-    return any(1 <= n <= len(lines) and SUPPRESSION in lines[n - 1] for n in (line, line - 1))
-
-
 def _findings_in(
     tree: ast.Module,
     rel: str,
@@ -86,7 +83,7 @@ def _findings_in(
             if qualified not in constructors or not _entropy_call(call) or id(call) in seen:
                 continue
             seen.add(id(call))
-            if _marked(lines, call.lineno):
+            if has_marker(lines, SUPPRESSION, *own_lines(call)):
                 continue
             out.append(
                 Finding(
@@ -122,7 +119,7 @@ def find_unseeded_rng_fallback(
     for parsed in scan:
         if any(fragment in parsed.rel for fragment in skipped):
             continue
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source.splitlines(), constructors, allowed or {}, allowed_functions))
+        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.lines, constructors, allowed or {}, allowed_functions))
     return sorted(out, key=lambda f: (f.path, f.line))
 
 

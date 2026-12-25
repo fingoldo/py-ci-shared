@@ -1,4 +1,4 @@
-"""Merge ``origin/<branch>`` into the local branch and push, repeating while the remote moves under the push.
+"""Merge ``origin/<branch>`` into the checked-out commit and push it to that branch, repeating while the remote moves under the push.
 
 WHY. A shared branch is pushed to by several sessions at once, and the pre-push hooks take minutes, so a plain ``git push`` is rejected as
 non-fast-forward more often than not. Each attempt: fetch, merge what arrived (committing the merge, retrying the hook that rewrites line
@@ -12,7 +12,9 @@ Usage::
 
     python -m py_ci_shared.sync_and_push [--branch NAME] [--max-attempts N] [--log-dir DIR]
 
-The branch defaults to the checked-out one. The log of each attempt goes to ``<log-dir>/sync_and_push_<attempt>_*.log``; without ``--log-dir`` that is a fresh directory the run prints with its findings.
+The branch defaults to the checked-out one. With ``--branch`` what is pushed is still the checked-out commit (``HEAD:<branch>``): that is how a worktree
+on a branch of its own lands its commits on ``master``, and the run says so before it pushes. The log of each attempt goes to
+``<log-dir>/sync_and_push_<attempt>_*.log``; without ``--log-dir`` that is a fresh directory the run prints with its findings.
 """
 
 from __future__ import annotations
@@ -28,7 +30,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Optional
 
-from ._core.git import GitError, git_text, run_git
+from ._core.errors import CoreError
+from ._core.git import git_text, run_git
 
 __all__ = ["EXIT_CONFLICT", "EXIT_ENVIRONMENT", "EXIT_GAVE_UP", "EXIT_HOOK_FAILED", "EXIT_MERGE_FAILED", "EXIT_NO_REMOTE", "EXIT_OK", "main", "sync_and_push"]
 
@@ -45,7 +48,9 @@ FETCH_RETRY_S = 5.0
 FETCH_TIMEOUT_S = 300.0
 #: git prints localized text under other locales, and the retry decisions below match the English messages.
 _ENV = {"LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0"}
-_REMOTE_MOVED = re.compile(r"rejected|cannot lock|fetch first|non-fast-forward")
+#: git's own line about a ref that moved: `` ! [rejected] HEAD -> master (fetch first)``, or the remote losing a race for the ref lock. The words alone
+#: also occur in a hook's output (a test named ``..._is_rejected``), and a protected branch refuses every retry the same way.
+_REMOTE_MOVED = re.compile(r"^\s*! \[(?:rejected\]|remote rejected\].*\([^)]*(?:\block|incorrect old value))", re.MULTILINE)
 _FAILED_HOOK = re.compile(r"^(?P<name>.*?)\.*Failed$", re.MULTILINE)
 _LINE_ENDING_HOOK = "mixed line ending"
 _LOCK_MISSING = re.compile(r"No module named ['\"]?(?:py_ci_shared\.)?host_gate_lock")
@@ -61,7 +66,7 @@ def _git(repo: Path, *args: str, timeout: Optional[float] = 600.0, stdin: Option
     """``(exit code, combined output)`` of a git command; a missing git or a timeout is a failed command, reported in the output."""
     try:
         proc = run_git(repo, *args, timeout=timeout, stdin=stdin, env=_ENV)
-    except GitError as exc:
+    except CoreError as exc:
         return 1, str(exc)
     return proc.returncode, git_text(proc.stdout) + git_text(proc.stderr)
 
@@ -81,7 +86,7 @@ def _ahead_behind(repo: Path, branch: str) -> Optional[tuple[int, int]]:
 
 
 def _conflicted_paths(repo: Path) -> list[str]:
-    return _git(repo, "diff", "--name-only", "--diff-filter=U")[1].split()
+    return [path for path in _git(repo, "diff", "--name-only", "-z", "--diff-filter=U")[1].split("\0") if path]
 
 
 def _merge_in_progress(repo: Path) -> bool:
@@ -94,13 +99,14 @@ def _restage_merge(repo: Path) -> None:
     """Re-stage only the paths the merge already staged (a hook may have rewritten them): ``git add -u`` would also stage another
     session's half-finished edits in a shared working tree and push them inside the merge commit."""
     try:
-        staged = run_git(repo, "diff", "--cached", "--name-only", "-z", env=_ENV).stdout
-    except GitError as exc:
+        staged = run_git(repo, "diff", "--cached", "--name-only", "-z", "--diff-filter=d", env=_ENV).stdout  # git add knows no file that the merge deletes
+    except CoreError as exc:
         _say(f"could not list the staged paths: {exc}")
         return
-    paths = [p for p in git_text(staged).split("\0") if p]
-    if paths:
-        _git(repo, "add", "--", *paths)
+    if staged:  # by stdin: the names of a large merge do not fit into one command line
+        code, out = _git(repo, "--literal-pathspecs", "add", "--pathspec-from-file=-", "--pathspec-file-nul", stdin=staged)
+        if code != 0:
+            _say(f"could not stage what a hook changed in the merge: {out.strip()[:300]}")
 
 
 def _commit_merge(repo: Path, log: Path) -> bool:
@@ -155,17 +161,19 @@ def _push(repo: Path, branch: str, logdir: Path, attempt: int) -> Optional[int]:
     if code == 0:
         _say(_git(repo, "log", "--oneline", "-1")[1].strip())
         return EXIT_OK
-    return _after_failed_push(out, push_log)
+    return _after_failed_push(repo, out, push_log)
 
 
-def _after_failed_push(out: str, push_log: Path) -> Optional[int]:
+def _after_failed_push(repo: Path, out: str, push_log: Path) -> Optional[int]:
     """Decide from a failed push's output: None to try again, otherwise the exit code that stops the loop."""
     if _REMOTE_MOVED.search(out):
         _say("remote moved under the push; retrying")
         return None
     if _only_line_ending_hook_failed(out):
-        _say("line-ending hook autofixed files; retrying")
-        return None
+        # The push takes the commit, and the fix lies in the working tree: every other try would fail in the same way.
+        fixed = [path for path in _git(repo, "diff", "--name-only", "-z")[1].split("\0") if path]
+        _say(f"the line-ending hook rewrote files that are committed ({', '.join(fixed[:20]) or 'see `git status`'}): commit the fix, then push again")
+        return EXIT_HOOK_FAILED
     if _LOCK_MISSING.search(out):
         return _repair_or_stop()
     _say(f"pre-push hook failed; findings (full log: {push_log}):")
@@ -223,10 +231,13 @@ def _attempt(repo: Path, branch: str, logdir: Path, attempt: int) -> Optional[in
 
 def sync_and_push(repo: Path, branch: Optional[str] = None, max_attempts: int = 6, logdir: Optional[Path] = None) -> int:
     """Sync *branch* (default: the checked-out one) with ``origin`` and push it; returns the exit code described in the module doc."""
-    name = branch or _current_branch(repo)
+    current = _current_branch(repo)
+    name = branch or current
     if name is None:
         _say("detached HEAD: pass --branch")
         return EXIT_NO_REMOTE
+    if name != current:
+        _say(f"pushing the commit checked out here ({current or 'detached HEAD'}) to origin/{name}")
     directory = logdir or Path(tempfile.mkdtemp(prefix="sync_and_push_"))
     directory.mkdir(parents=True, exist_ok=True)
     for attempt in range(1, max_attempts + 1):
@@ -240,14 +251,14 @@ def sync_and_push(repo: Path, branch: Optional[str] = None, max_attempts: int = 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """Command line entry: syncs and pushes the repository the command runs in."""
     parser = argparse.ArgumentParser(prog="py_ci_shared.sync_and_push", description=__doc__.split("\n\n")[0] if __doc__ else None)
-    parser.add_argument("--branch", default=None, help="the branch to sync and push (default: the checked-out one)")
+    parser.add_argument("--branch", default=None, help="the branch of origin that the checked-out commit is merged with and pushed to (default: the checked-out branch)")
     parser.add_argument("--max-attempts", type=int, default=6, help="fetch, merge and push this many times at most (default 6)")
     parser.add_argument("--log-dir", type=Path, default=None, help="where the per-attempt logs go (default: a fresh private directory)")
     args = parser.parse_args(argv)
     try:
         top = Path(git_text(run_git(None, "rev-parse", "--show-toplevel", env=_ENV, check=True).stdout).strip())
-    except GitError as exc:
-        _say(f"not inside a git repository: {exc}")
+    except CoreError as exc:
+        _say(f"git does not say which repository this is: {exc}")
         return EXIT_NO_REMOTE
     return sync_and_push(top, args.branch, args.max_attempts, args.log_dir)
 

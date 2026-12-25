@@ -338,7 +338,7 @@ def test_prepare_refuses_when_the_releases_cannot_be_read(tmp_path: Path, monkey
 
     monkeypatch.setattr(guard, "_github", lambda token: unreachable)
     assert guard.main(argv) == 2
-    assert "cannot read the GitHub releases of owner/name" in capsys.readouterr().out
+    assert "the newest published release of owner/name is unknown (GitHub could not be read" in capsys.readouterr().out
     monkeypatch.setattr(guard, "_github", lambda token: (lambda path: [{"tag_name": "v1.18.0"}]))
     assert guard._published_release("owner/name", "", ["v1.19.0"]) == "v1.18.0"
 

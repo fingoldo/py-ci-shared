@@ -1,4 +1,4 @@
-"""``.github/scripts/release_local.py``: the release path while GitHub Actions cannot run on this account.
+"""``.github/scripts/release_local.py``: the release path for the time when GitHub Actions does not run.
 
 Every side effect (git state, running a check, tagging, pushing, the confirmation prompt) is injected, so these tests drive the decisions
 without a network, a tag or a subprocess: it refuses a dirty tree, a HEAD that is not origin/master and any failing check, never tags before
@@ -163,7 +163,7 @@ def test_bad_version_is_usage_error() -> None:
 
 
 def test_checks_cover_every_blocking_ci_step() -> None:
-    """The workflow jobs that cannot run on this account each have a local step here."""
+    """Each blocking job of the workflows has a local step here."""
     steps = rl.check_steps("1.22.9", pythons=rl.PYTHONS, venv_root=Path("v"), workers=4)
     names = [s.name for s in steps]
     argvs = [" ".join(s.argv) for s in steps]
@@ -180,11 +180,12 @@ def test_checks_cover_every_blocking_ci_step() -> None:
         "--config configs/ruff-base.toml --show-settings",
         "black_filtered_apply --config pyproject.toml --check",
         "--follow-imports=silent src/py_ci_shared/__init__.py",
-        f"-c {rl.RUNTIME_CONSTRAINTS} -e .[dev]",
     ):
         assert any(needle in a for a in argvs), needle
-    black = next(s for s in steps if s.name.startswith("black-filtered"))
-    assert black.env["BLACK_CMD"] == f"uvx black=={rl.black_version()}"
+    installs = [a for a in argvs if "-e .[dev]" in a]
+    assert len(installs) == len(rl.PYTHONS) and all("-c .github/constraints/dev.txt -c .github/constraints/runtime.txt -e .[dev]" in a for a in installs)
+    blacks = [s.env["BLACK_CMD"] for s in steps if "BLACK_CMD" in s.env]
+    assert len(blacks) == len(rl.PYTHONS) + 1 and set(blacks) == {f"uvx black=={rl.black_version()}"}
 
 
 def test_python_matrix_and_mypy_pin_follow_self_ci() -> None:

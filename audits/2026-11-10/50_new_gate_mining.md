@@ -32,6 +32,8 @@ Counts: 6 candidates. ADD as gate: 1. DEFERRED: 4. WON'T FIX: 1.
 - False-positive risk: medium. Most such loops are over literal steps or are bounded by a `for` over a precomputed range; the guard-recognition heuristic must accept `assert`, `raise`, and early `return`.
 - Proposed disposition: DEFERRED. Needs a measured hit count across mlframe and algopacksimple before the guard heuristic is chosen; the single known instance is already fixed.
 
+**Disposition:** DEFERRED: new-gate candidate from the 2026-11-10 mining. Waits on a measured hit count across mlframe and algopacksimple before a guard heuristic is chosen (false-positive risk medium); the one known instance is already fixed in algopacksimple
+
 ## 50-R2 [P2] Counter or state advanced before the write that it counts
 
 - Defect class: a function does `self.n += 1` (or `counts[k] += 1`, or appends to a "sent" list) and then performs the commit or external write inside a `try`. When the write raises and is caught, the counter reports a success that did not happen.
@@ -65,6 +67,8 @@ Counts: 6 candidates. ADD as gate: 1. DEFERRED: 4. WON'T FIX: 1.
 - False-positive risk: medium. `INSERT ... ON CONFLICT DO NOTHING` and idempotent deletes legitimately affect zero rows; these need a marker (`# zero-rows-ok: <reason>`). Dynamic SQL built by concatenation is out of reach and is skipped, not flagged.
 - Proposed disposition: ADD as gate (`sql_write_rowcount_checked`), with the marker form above and a shrink-only baseline. Measure first on glossum_backend_scripts, where the helper already exists, so the gate's baseline shows the remaining unwrapped writes.
 
+**Disposition:** PARTLY RESOLVED: report-only gate (f8999f0); test code is now excluded (src/py_ci_shared/raw_write_row_count.py `_EXCLUDED_PARTS`; tests/test_raw_write_excludes_tests.py fails on the old gate). Recounted 2026-11-11 on the current glossum tree: 21 findings (16 in scripts, 5 in the glossum package). DEFERRED for blocking: the owner's call is to keep it report-only in py-ci-shared and block in glossum through its own baseline once those 21 are worked.
+
 ## 50-R4 [P3] Per-item log line inside a network page loop with no throttle
 
 - Defect class: a warning or info log inside a per-page or per-item loop over a remote source. On a partially failing source the log volume grows with the page count and drowns the run.
@@ -93,6 +97,8 @@ Counts: 6 candidates. ADD as gate: 1. DEFERRED: 4. WON'T FIX: 1.
 - Detector idea: in test files, flag `assert` comparisons where one side is `str(...)`, `repr(...)` or `.to_string()` of a value built from pandas/polars null constructors, or a string literal containing `\\` or a drive letter used with os.path comparisons.
 - False-positive risk: medium. Literal repr checks are sometimes the point of the test; a marker should allow them.
 - Proposed disposition: DEFERRED. The class is real but the detector needs the same allowlist design as the existing machine_specific_paths gate; evaluate that extension before a new module.
+
+**Disposition:** DEFERRED: a new gate, which waits on the owner's decision on the 50-series new-gate programme (50-F3, see its decision row); building it now would pre-empt that decision. Evidence and the minimal reproduction are in audits/2026-11-10/50_new_gate_mining.md
 
 ## 50-R6 [P3] Doctests and assertions that hold only on one pandas major
 

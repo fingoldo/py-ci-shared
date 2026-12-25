@@ -18,10 +18,10 @@ def test_f02_only_one_of_the_pair_runs_by_default():
 
 
 def test_f02_dotted_helper_is_the_shared_one():
-    """The scanner's private `_dotted` copy is gone: it uses the one `dotted_name`, defined in `_core.node_index` (duplicate_function_body)."""
+    """The scanner's private `_dotted` copy is gone: the shared import table says what a patched name means (duplicate_function_body)."""
     from py_ci_shared.code_audit import patch_target_is_a_reexport
 
     assert not hasattr(patch_target_is_a_reexport, "_dotted")
-    from py_ci_shared._core import node_index
+    from py_ci_shared._core import aliases
 
-    assert patch_target_is_a_reexport.dotted_name is node_index.dotted_name
+    assert patch_target_is_a_reexport.ImportAliases is aliases.ImportAliases

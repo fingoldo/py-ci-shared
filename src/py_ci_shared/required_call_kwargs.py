@@ -1,14 +1,15 @@
 """A configured call must pass one of its configured keywords.
 
 ``asyncpg.create_pool(dsn, min_size, max_size)`` without ``command_timeout`` lets one hung query hold a pool connection
-forever, until the fixed-size pool starves. ``asyncpg.connect(dsn)`` without ``timeout`` waits without bound. Each is a
-call that compiles and runs, so no other gate notices the missing keyword.
+forever, until the fixed-size pool starves. ``asyncpg.connect(dsn)`` waits up to 60 seconds, the library's default, and
+``timeout=None`` waits without bound. Each is a call that compiles and runs, so no other gate notices it.
 
 A rule is ``{"call": "<dotted name>", "any_of": [keywords]}``. The callee is resolved through the module's imports
 (``import asyncpg as apg`` and ``from asyncpg import connect as open_conn`` both resolve). A call is accepted when it
 passes at least one keyword of *any_of* by name, or unpacks ``**mapping`` (the mapping may carry it, so the gate cannot
-call it missing). The default preset :data:`ASYNCPG` holds the two asyncpg rows; a consumer passes its own table
-(``rules=[{"call": "stanza.Pipeline", "any_of": ["package"]}]``) and replaces the preset.
+call it missing). With ``"none_is_missing": True`` a keyword that is ``None`` (or a name bound once, to ``None``) does not
+count; set it where ``None`` means "no limit". The default preset :data:`ASYNCPG` holds the two asyncpg rows; a consumer
+passes its own table (``rules=[{"call": "stanza.Pipeline", "any_of": ["package"]}]``) and replaces the preset.
 
 Accepted deliberately with ``# call-kwarg-ok: <reason>`` on the call's line or the line above. A marker with no reason is
 itself a finding.
@@ -31,44 +32,48 @@ from typing import Any, Optional, Union
 from ._core import Finding, ImportAliases
 from ._core import walk as shared_walk
 from ._core.gate_contract import check_scan
-from ._gate_report import line_has_marker, scan_tree, skip_set
+from ._core.markers import marker_hint, marker_reason, own_lines
+from ._core.shared_helpers import constant_of
+from ._gate_report import scan_tree, skip_set
 
 __all__ = ["ASYNCPG", "MARKER", "RULE", "assert_required_call_kwargs", "find_required_call_kwargs"]
 
 RULE = "required-call-kwargs"
 MARKER = "call-kwarg-ok"
-#: asyncpg's pool and connect functions take their timeouts as keyword-only arguments, so the keyword is the only way to set them.
+#: asyncpg's pool and connect functions take their timeouts as keyword-only arguments, so the keyword is the only way to set them. ``None`` is no limit.
 ASYNCPG: list[dict[str, Any]] = [
-    {"call": "asyncpg.create_pool", "any_of": ("command_timeout",)},
-    {"call": "asyncpg.connect", "any_of": ("timeout",)},
+    {"call": "asyncpg.create_pool", "any_of": ("command_timeout",), "none_is_missing": True},
+    {"call": "asyncpg.connect", "any_of": ("timeout",), "none_is_missing": True},
 ]
 
 
-def _table(rules: Sequence[Mapping[str, Any]]) -> dict[str, frozenset[str]]:
-    """``{dotted callee: keywords}``; a rule that names no call or no keyword is a usage error, not a pass."""
-    table: dict[str, frozenset[str]] = {}
+def _table(rules: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, bool]]:
+    """``{dotted callee: {keyword: None counts as missing}}``; a rule that names no call or no keyword is a usage error, not a pass."""
+    table: dict[str, dict[str, bool]] = {}
     for rule in rules:
         call = str(rule.get("call", "")).strip()
-        names = frozenset(str(k) for k in rule.get("any_of", ()))
+        names = {str(k): bool(rule.get("none_is_missing", False)) for k in rule.get("any_of", ())}
         if not call or not names:
             raise ValueError(f"required_call_kwargs: each rule needs a call and at least one keyword, got {dict(rule)!r}")
-        table[call] = table.get(call, frozenset()) | names
+        table.setdefault(call, {}).update(names)
     return table
 
 
-def _passes(call: ast.Call, names: frozenset[str]) -> bool:
-    """True when one keyword of *names* is passed by name, or a ``**mapping`` is unpacked (``kw.arg is None``)."""
-    return any(kw.arg is None or kw.arg in names for kw in call.keywords)
-
-
-def _marker(source: str, line: int) -> Optional[str]:
-    """The reason after ``# call-kwarg-ok:`` on *line* or the one above; "" for a marker with no reason; None without one."""
-    lines = source.splitlines()
-    for number in (line, line - 1):
-        if line_has_marker(lines, number, MARKER):
-            comment = lines[number - 1].split("#", 1)[1]
-            return comment.split(MARKER, 1)[1].lstrip(" :\t-").strip()
-    return None
+def _missing(call: ast.Call, keywords: dict[str, bool], tree: ast.AST) -> Optional[str]:
+    """What is wrong with *call*, or ``None`` when it passes one of *keywords* or unpacks a ``**mapping`` (``kw.arg is None``)."""
+    unset: list[str] = []
+    for kw in call.keywords:
+        if kw.arg is None:
+            return None
+        if kw.arg not in keywords:
+            continue
+        value = constant_of(kw.value, tree) if keywords[kw.arg] else None
+        if value is None or value.value is not None:
+            return None
+        unset.append(f"{kw.arg}=None")
+    if unset:
+        return f"passes {', '.join(unset)}, which sets no limit; pass a value, or forward **kwargs that carry one"
+    return f"passes none of {', '.join(sorted(keywords))}; pass one of them, or forward **kwargs that carry it"
 
 
 def find_required_call_kwargs(
@@ -95,21 +100,14 @@ def find_required_call_kwargs(
             if not isinstance(node, ast.Call):
                 continue
             qualified = aliases.qualified_name(node.func)
-            names = table.get(qualified or "")
-            if names is None or _passes(node, names):
+            keywords = table.get(qualified or "")
+            problem = _missing(node, keywords, parsed.tree) if keywords else None
+            if problem is None:
                 continue
-            reason = _marker(parsed.source, node.lineno)
+            reason = marker_reason(parsed.lines, MARKER, *own_lines(node))
             if reason:
                 continue
-            suffix = "; the # call-kwarg-ok marker needs a reason after it" if reason == "" else ""
-            out.append(
-                Finding(
-                    parsed.rel,
-                    node.lineno,
-                    RULE,
-                    f"`{qualified}(...)` passes none of {', '.join(sorted(names))}; pass one of them, or forward **kwargs that carry it{suffix}",
-                )
-            )
+            out.append(Finding(parsed.rel, node.lineno, RULE, f"`{qualified}(...)` {problem}{marker_hint(MARKER, reason)}"))
     return sorted(out, key=lambda f: (f.path, f.line))
 
 

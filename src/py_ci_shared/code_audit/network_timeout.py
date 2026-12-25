@@ -1,13 +1,15 @@
-"""(internal) part of pyutilz.dev.code_audit; see package __init__ for docs."""
+"""(internal) part of py_ci_shared.code_audit; see package __init__ for docs."""
 
 from __future__ import annotations
 
 import ast
 from pathlib import Path
-from typing import Optional
+from typing import NamedTuple, Optional
 
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, child_nodes
 from .._core.aliases import ImportAliases
+from .._core.node_index import tree_memo
+from .._core.shared_helpers import ASSIGNMENTS, assigned, constant_of
 
 __all__ = ["scan_missing_network_timeout"]
 
@@ -20,31 +22,56 @@ __all__ = ["scan_missing_network_timeout"]
 # indefinitely on a real network failure (not a hypothetical -- both were flagged High).
 
 
-# Attrs of a network call that accept timeout= as a kwarg.
-_NETWORK_CALL_ATTRS = frozenset(
-    {
-        "get",
-        "post",
-        "put",
-        "delete",
-        "patch",
-        "head",
-        "options",
-        "request",
-        "urlopen",
-    }
-)
-_NETWORK_MODULE_ROOTS = frozenset({"requests", "grequests", "httpx", "urllib"})
+# Functions of requests, grequests and httpx, and methods of their clients, that accept timeout= as a kwarg.
+_NETWORK_CALL_ATTRS = frozenset({"get", "post", "put", "delete", "patch", "head", "options", "request"})
+_NETWORK_MODULE_ROOTS = frozenset({"requests", "grequests", "httpx"})
 # Constructors whose instances carry a timeout that every method call inherits.
 _SESSION_CONSTRUCTORS = frozenset({"requests.Session", "requests.session", "requests.sessions.Session", "httpx.Client", "httpx.AsyncClient"})
+# Callables of the standard library that open a connection and wait as long as the socket default, which is no limit, with the place of ``timeout`` among
+# their positional arguments. Newer Python versions take it by keyword only in some of them; a call written for those never reaches the place named here.
+_STDLIB_OPENERS = {
+    "socket.create_connection": 1,
+    "urllib.request.urlopen": 2,
+    "http.client.HTTPConnection": 2,
+    "http.client.HTTPSConnection": 4,
+    "ftplib.FTP": 4,
+    "ftplib.FTP_TLS": 7,
+    "smtplib.SMTP": 3,
+    "smtplib.SMTP_SSL": 5,
+    "smtplib.LMTP": 4,
+    "poplib.POP3": 2,
+    "poplib.POP3_SSL": 4,
+    "imaplib.IMAP4": 2,
+    "imaplib.IMAP4_SSL": 5,
+    "telnetlib.Telnet": 2,
+}
 
 
-def _has_timeout(call: ast.Call) -> bool:
-    """A real ``timeout=`` keyword. ``timeout=None`` means no timeout at all, so it does not count."""
-    for kw in call.keywords:
-        if kw.arg == "timeout":
-            return not (isinstance(kw.value, ast.Constant) and kw.value.value is None)
-    return False
+class _Client(NamedTuple):
+    """What an expression builds: a session of requests or httpx (or something else that was given a timeout), and whether its calls wait for a limited time."""
+
+    is_session: bool
+    limited: bool
+
+
+#: The bindings of each function, the function each call sits in, the bindings of the module, and the attributes bound anywhere in the file.
+_ScopeTables = tuple[dict[int, dict[str, _Client]], dict[int, ast.AST], dict[str, _Client], dict[str, _Client]]
+
+
+def _timeout_of(call: ast.Call, tree: ast.AST, position: Optional[int] = None) -> Optional[bool]:
+    """``True`` for a timeout that limits the wait, ``False`` for ``timeout=None``, ``None`` when *call* passes no timeout, by keyword or at *position*."""
+    value = next((kw.value for kw in call.keywords if kw.arg == "timeout"), None)
+    if value is None and position is not None and len(call.args) > position:
+        value = call.args[position]
+    if value is None:
+        return None
+    constant = constant_of(value, tree)
+    return constant is None or constant.value is not None
+
+
+def _is_limited(given: Optional[bool], name: str) -> bool:
+    """Whether a call of requests or httpx that was *given* this timeout stops waiting. Without one, httpx stops after 5 seconds and requests never does."""
+    return name.split(".")[0] == "httpx" if given is None else given
 
 
 def _has_unknown_kwargs(call: ast.Call) -> bool:
@@ -62,52 +89,46 @@ def _receiver_key(expr: ast.expr) -> Optional[str]:
     return None
 
 
-def _session_ctor_binding(value: ast.expr, aliases: ImportAliases) -> Optional[bool]:
-    """For ``x = <call>``: ``True`` if the call carries a real timeout, ``False`` if it is a session
-    constructor without one, ``None`` when the value says nothing about a timeout."""
+def _client(value: Optional[ast.expr], tree: ast.AST, aliases: ImportAliases) -> Optional[_Client]:
+    """The client that the call *value* builds, else ``None``. A helper that was given a timeout builds a configured client: a same-file heuristic."""
     if not isinstance(value, ast.Call):
         return None
-    if aliases.qualified_name(value.func) in _SESSION_CONSTRUCTORS:
-        return _has_timeout(value)
-    if _has_timeout(value):
-        return True  # a helper that builds a configured client: same-file heuristic, as before
-    return None
+    name, given = aliases.qualified_name(value.func), _timeout_of(value, tree)
+    if name in _SESSION_CONSTRUCTORS:
+        return _Client(True, _is_limited(given, name))
+    return _Client(False, True) if given else None
 
 
-def _bindings_in(nodes: list[ast.AST], aliases: ImportAliases) -> dict[str, bool]:
-    """``{receiver key -> has timeout}`` for every assignment or ``with ... as`` among ``nodes``."""
-    out: dict[str, bool] = {}
+def _bindings_in(nodes: list[ast.AST], tree: ast.AST, aliases: ImportAliases) -> dict[str, _Client]:
+    """``{receiver key -> the client bound to it}`` for every assignment or ``with ... as`` among ``nodes``."""
+    out: dict[str, _Client] = {}
     for node in nodes:
-        pairs: list[tuple[ast.expr, Optional[ast.expr]]] = []
-        if isinstance(node, ast.Assign):
-            pairs = [(t, node.value) for t in node.targets]
-        elif isinstance(node, ast.AnnAssign) and node.value is not None:
-            pairs = [(node.target, node.value)]
-        elif isinstance(node, ast.withitem) and node.optional_vars is not None:
+        pairs = assigned(node) if isinstance(node, ASSIGNMENTS) else []
+        if isinstance(node, ast.withitem) and node.optional_vars is not None:
             pairs = [(node.optional_vars, node.context_expr)]
         for target, value in pairs:
             key = _receiver_key(target)
-            verdict = _session_ctor_binding(value, aliases) if value is not None else None
-            if key is not None and verdict is not None:
-                out[key] = verdict
+            client = _client(value, tree, aliases)
+            if key is not None and client is not None:
+                out[key] = client
     return out
 
 
-def _scope_tables(tree: ast.Module, aliases: ImportAliases) -> tuple[dict[int, dict[str, bool]], dict[int, ast.AST], dict[str, bool], dict[str, bool]]:
+def _scope_tables(tree: ast.Module, aliases: ImportAliases) -> _ScopeTables:
     """Per-function binding tables, the scope each call sits in, the module table, and the file-wide
     attribute table (``self.session`` is bound in ``__init__`` and used in another method)."""
     walked = list(walk_tree(tree))
     functions = [n for n in walked if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
-    per_function: dict[int, dict[str, bool]] = {}
+    per_function: dict[int, dict[str, _Client]] = {}
     call_scope: dict[int, ast.AST] = {}
     for func in functions:  # BFS order: an inner function comes after its outer one, so it wins below
         inner = list(walk_tree(func))
-        per_function[id(func)] = _bindings_in(inner, aliases)
+        per_function[id(func)] = _bindings_in(inner, tree, aliases)
         for node in inner:
             if isinstance(node, ast.Call):
                 call_scope[id(node)] = func
-    module_table = {k: v for k, v in _bindings_in(_top_level(tree), aliases).items() if "." not in k}
-    attr_table = {k: v for k, v in _bindings_in(walked, aliases).items() if "." in k}
+    module_table = {k: v for k, v in _bindings_in(_top_level(tree), tree, aliases).items() if "." not in k}
+    attr_table = {k: v for k, v in _bindings_in(walked, tree, aliases).items() if "." in k}
     return per_function, call_scope, module_table, attr_table
 
 
@@ -126,50 +147,68 @@ def _top_level(tree: ast.Module) -> list[ast.AST]:
     return out
 
 
-def _receiver_has_no_timeout(recv: ast.expr, call: ast.Call, scope_tables: tuple) -> bool:
-    """Whether a method call on a bound receiver is a session built without a timeout (and the call itself sets none)."""
+def _bound_client(recv: ast.expr, call: ast.Call, scope_tables: _ScopeTables) -> Optional[_Client]:
+    """The client that the receiver of *call* is bound to: in the same function, else in the module, or as an attribute anywhere in the file."""
     per_function, call_scope, module_table, attr_table = scope_tables
     key = _receiver_key(recv)
     if key is None:
-        return False
+        return None
     if "." in key:
-        verdict = attr_table.get(key)
-    else:
-        scope = call_scope.get(id(call))
-        table = per_function.get(id(scope), {}) if scope is not None else {}
-        verdict = table[key] if key in table else module_table.get(key)
-    return verdict is False
+        return attr_table.get(key)
+    scope = call_scope.get(id(call))
+    table = per_function.get(id(scope), {}) if scope is not None else {}
+    return table[key] if key in table else module_table.get(key)
 
 
-def _network_verdict(node: ast.Call, aliases: ImportAliases, scope_tables: tuple) -> Optional[str]:
+def _sets_socket_default(tree: ast.Module, aliases: ImportAliases) -> bool:
+    """Whether the module calls ``socket.setdefaulttimeout`` with a limit, which every callable of ``_STDLIB_OPENERS`` then uses."""
+
+    def look() -> bool:
+        calls = [n for n in walk_tree(tree) if isinstance(n, ast.Call) and aliases.qualified_name(n.func) == "socket.setdefaulttimeout" and n.args]
+        return any(constant is None or constant.value is not None for constant in (constant_of(call.args[0], tree) for call in calls))
+
+    return tree_memo(tree, "network_timeout.socket_default", look)
+
+
+def _opens_without_limit(call: ast.Call, name: str, tree: ast.Module, aliases: ImportAliases) -> bool:
+    """Whether the standard library callable *name* opens a connection here that nothing limits. Without a host ``FTP()`` and ``SMTP()`` open nothing yet."""
+    names_a_host = bool(call.args) or any(kw.arg in ("host", "address", "url") for kw in call.keywords)
+    if not names_a_host or any(isinstance(arg, ast.Starred) for arg in call.args):
+        return False
+    return not _timeout_of(call, tree, _STDLIB_OPENERS[name]) and not _sets_socket_default(tree, aliases)
+
+
+def _network_verdict(node: ast.Call, tree: ast.Module, aliases: ImportAliases, scope_tables: _ScopeTables) -> Optional[str]:
     """A label naming the call when it is a network call with no timeout, else ``None``."""
-    if _has_unknown_kwargs(node) or _has_timeout(node):
+    if _has_unknown_kwargs(node):
         return None
-    func = node.func
-    if isinstance(func, ast.Attribute) and func.attr in _NETWORK_CALL_ATTRS:
-        if isinstance(func.value, ast.Call) and aliases.qualified_name(func.value.func) in _SESSION_CONSTRUCTORS:
-            return f"{aliases.qualified_name(func.value.func)}(...).{func.attr}" if not _has_timeout(func.value) else None
-        qualified = aliases.qualified_name(func)
-        if qualified is not None and qualified.split(".")[0] in _NETWORK_MODULE_ROOTS:
-            return qualified
-        if _receiver_has_no_timeout(func.value, node, scope_tables):
-            return f"{_receiver_key(func.value)}.{func.attr}"
+    func, given = node.func, _timeout_of(node, tree)
+    name = aliases.qualified_name(func) or ""
+    if name in _STDLIB_OPENERS:
+        return name if _opens_without_limit(node, name, tree, aliases) else None
+    if name.split(".")[0] in _NETWORK_MODULE_ROOTS and name.rsplit(".", 1)[-1] in _NETWORK_CALL_ATTRS:
+        return None if _is_limited(given, name) else name
+    if not isinstance(func, ast.Attribute) or func.attr not in _NETWORK_CALL_ATTRS:
         return None
-    if isinstance(func, ast.Name):
-        qualified = aliases.qualified_name(func)
-        if qualified is not None and qualified.split(".")[0] in _NETWORK_MODULE_ROOTS and qualified.rsplit(".", 1)[-1] in _NETWORK_CALL_ATTRS:
-            return qualified
-    return None
+    client = _client(func.value, tree, aliases) or _bound_client(func.value, node, scope_tables)
+    if client is None or (client.limited if given is None else given or not client.is_session):
+        return None
+    receiver = f"{aliases.qualified_name(func.value.func)}(...)" if isinstance(func.value, ast.Call) else _receiver_key(func.value)
+    return f"{receiver}.{func.attr}"
 
 
 def scan_missing_network_timeout(
     root: Path,
     exclude_dirs: frozenset[str] = _DEFAULT_EXCLUDE_DIRS,
 ) -> list[Finding]:
-    """Find HTTP/socket calls (``requests.get/post/...``, ``urllib.request.urlopen``,
-    ``grequests.get/post``, ``httpx.get/post``, and the methods of a ``requests.Session`` or
-    ``httpx.Client`` built without a timeout) that have no ``timeout=`` keyword, or ``timeout=None``
-    -- a call that can hang forever on a real network failure instead of raising after a bounded wait.
+    """Find network calls that can hang forever on a real network failure instead of raising after a bounded wait.
+
+    - ``requests.get/post/...``, ``grequests.get/post/...`` and the methods of a ``requests.Session``: no ``timeout=``, or ``timeout=None``.
+    - ``httpx.get/post/...`` and the methods of an ``httpx.Client`` or ``AsyncClient``: ``timeout=None`` only, in the call or in the client's constructor.
+      Without a ``timeout=`` httpx stops after 5 seconds.
+    - The callables of the standard library that open a connection (``socket.create_connection``, ``urllib.request.urlopen`` and the classes of
+      ``http.client``, ``ftplib``, ``smtplib``, ``poplib``, ``imaplib`` and ``telnetlib``): no timeout by keyword or by position, or ``None``. A module that
+      calls ``socket.setdefaulttimeout`` with a limit has one for all of them.
 
     Callees are resolved through the module's import aliases (``import requests as rq``,
     ``from requests import Session``). A session receiver is judged by its own binding in the same
@@ -190,7 +229,7 @@ def scan_missing_network_timeout(
         for node in walk_tree(tree):
             if not isinstance(node, ast.Call):
                 continue
-            label = _network_verdict(node, aliases, scope_tables)
+            label = _network_verdict(node, tree, aliases, scope_tables)
             if label is None:
                 continue
             findings.append(
@@ -201,7 +240,7 @@ def scan_missing_network_timeout(
                     line=node.lineno,
                     snippet=_line_text(src_lines, node.lineno),
                     detail=(
-                        f"`{label}(...)` has no `timeout=` -- can hang "
+                        f"`{label}(...)` has no `timeout=` other than None -- can hang "
                         "indefinitely on an unresponsive server/black-holed connection instead of "
                         "raising after a bounded wait."
                     ),

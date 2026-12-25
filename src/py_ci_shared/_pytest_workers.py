@@ -11,11 +11,10 @@ and ``CI`` set to a true value is serial: a shared runner's free memory says not
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Mapping
 from typing import Optional
 
-logger = logging.getLogger(__name__)
+from ._core.env_values import env_number
 
 __all__ = ["DEFAULT_WORKER_GIB", "MIN_WORKERS", "RESERVE_FLOOR_GIB", "plan_workers"]
 
@@ -44,30 +43,14 @@ def plan_workers(
     ``0`` means serial. An explicit ``PY_CI_SHARED_WORKERS`` integer is returned as given (a negative value is serial).
     """
     environ: Mapping[str, str] = env or {}
-    explicit = environ.get("PY_CI_SHARED_WORKERS", "").strip()
-    if explicit:
-        try:
-            return max(0, int(explicit))
-        except ValueError:
-            logger.warning("PY_CI_SHARED_WORKERS=%r is not an integer; running serial", explicit)
-            return 0
+    if environ.get("PY_CI_SHARED_WORKERS", "").strip():
+        return max(0, env_number("PY_CI_SHARED_WORKERS", int, unit="an integer", instead="running serial", environ=environ) or 0)
     if environ.get("CI", "").strip().lower() in _TRUE:
         return 0
-    per_worker = _gib(environ.get("PY_CI_SHARED_WORKER_GIB"), DEFAULT_WORKER_GIB) * GIB
+    default = f"using the {DEFAULT_WORKER_GIB} GiB default"
+    per_worker = (env_number("PY_CI_SHARED_WORKER_GIB", float, least=0.01, unit="a number", instead=default, environ=environ) or DEFAULT_WORKER_GIB) * GIB
     reserve = max(RESERVE_FLOOR_GIB * GIB, 0.2 * total_bytes)
     by_memory = int((free_bytes - reserve) // per_worker) if free_bytes > reserve else 0
     idle_cores = int(max(physical_cores - 1 - busy_cores, 0.0))
     workers = min(by_memory, idle_cores)
     return workers if workers >= MIN_WORKERS else 0
-
-
-def _gib(text: Optional[str], default: float) -> float:
-    try:
-        value = float(text) if text else default
-    except ValueError:
-        logger.warning("PY_CI_SHARED_WORKER_GIB=%r is not a number; using the %s GiB default", text, default)
-        return default
-    if value <= 0:
-        logger.warning("PY_CI_SHARED_WORKER_GIB=%r is not positive; using the %s GiB default", text, default)
-        return default
-    return value

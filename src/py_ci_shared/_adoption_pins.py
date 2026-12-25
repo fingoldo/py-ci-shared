@@ -13,10 +13,18 @@ import logging
 
 from ._core import CoreError, iter_files, read_source
 from ._adoption_pin_comments import COMMENT_TAG, with_comments
+from ._shell_blocks import value_beside
 from ._toml_compat import tomllib
 
 logger = logging.getLogger(__name__)
 PathLike = Union[str, Path]
+
+#: The files a pin can be in, as ``fnmatch`` patterns; ``bump_pin`` moves the pins of the same files.
+PYPROJECT_FILES = ("pyproject.toml",)
+REQUIREMENTS_FILES = ("requirements*.txt", "requirements*.in", "*requirements.txt", "constraints*.txt")
+LOCK_FILES = ("uv.lock",)
+PRECOMMIT_FILES = (".pre-commit-config.yaml", ".pre-commit-config.yml")
+WORKFLOW_FILES = (".github/*.yml", ".github/*.yaml")
 
 MOVING_KINDS = frozenset({"branch", "moving-tag", "unpinned", "sibling"})
 _SHA = re.compile(r"^[0-9a-f]{7,40}$")
@@ -28,12 +36,10 @@ _USES = re.compile(r"\buses:\s*['\"]?[\w.-]+/py-ci-shared(/[^@\s'\"]*)?@([^\s'\"
 _REF_INPUT = re.compile(r"\bpy-ci-shared-ref:\s*['\"]?([^\s'\"#]+)")
 _CLONE = re.compile(r"\bgit\s+clone\b.*?[\w.-]+/py-ci-shared(?:\.git)?\b")
 _CLONE_BRANCH = re.compile(r"(?:--branch|-b)[=\s]+['\"]?([^\s'\"]+)")
-_CHECKOUT_REPO = re.compile(r"\brepository:\s*['\"]?[\w.-]+/py-ci-shared['\"]?\s*$")
-_REF_KEY = re.compile(r"^\s*ref:\s*['\"]?([^\s'\"#]+)")
+_CHECKOUT_REPO = re.compile(r"\brepository:\s*['\"]?[\w.-]+/py-ci-shared['\"]?\s*(?:\s#.*)?$")
 _SIBLING = re.compile(r"(?:^|[\s\"'=])(?:-e\s+|file:(?://)?)?(\.\.[/\\][^\s\"']*py-ci-shared)\b")
 _PIP_LINE = re.compile(r"\b(pip|uv)\b.*\binstall\b")
-_PRECOMMIT_REPO = re.compile(r"^\s*-?\s*repo:\s*['\"]?\S*/py-ci-shared(?:\.git)?['\"]?\s*$")
-_REV = re.compile(r"^\s*rev:\s*['\"]?([^\s'\"#]+)")
+_PRECOMMIT_REPO = re.compile(r"^\s*-?\s*repo:\s*['\"]?\S*/py-ci-shared(?:\.git)?['\"]?\s*(?:\s#.*)?$")
 
 
 @dataclass(frozen=True)
@@ -102,7 +108,7 @@ def _pin_from_requirement(req: str, rel: str, line: int, location: str) -> Optio
     return None
 
 
-def _line_of(lines: list[str], needle: str, used: set[int]) -> int:
+def _next_unused_line(lines: list[str], needle: str, used: set[int]) -> int:
     for i, ln in enumerate(lines, 1):
         if needle in ln and i not in used:
             used.add(i)
@@ -137,7 +143,7 @@ def _pyproject_pins(path: Path, root: Path) -> list[Pin]:
     for req in _dependency_strings(data):
         pin = _pin_from_requirement(req, rel, 0, "pyproject")
         if pin is not None:
-            pins.append(_with_line(pin, _line_of(lines, f'"{req}"', used) if f'"{req}"' in text else _line_of(lines, req, used)))
+            pins.append(_with_line(pin, _next_unused_line(lines, f'"{req}"', used) if f'"{req}"' in text else _next_unused_line(lines, req, used)))
     tool = data.get("tool", {}) if isinstance(data.get("tool"), dict) else {}
     poetry = tool.get("poetry", {}) or {}
     for table in [poetry.get("dependencies", {}), poetry.get("dev-dependencies", {})] + [
@@ -145,13 +151,13 @@ def _pyproject_pins(path: Path, root: Path) -> list[Pin]:
     ]:
         for name, spec in (table or {}).items():
             if _PKG_NAME.match(name):
-                pins.append(_with_line(_source_table_pin(spec, rel), _line_of(lines, name, used)))
+                pins.append(_with_line(_source_table_pin(spec, rel), _next_unused_line(lines, name, used)))
     for name, spec in ((tool.get("uv", {}) or {}).get("sources", {}) or {}).items():
         if _PKG_NAME.match(name):
-            pins.append(_with_line(_source_table_pin(spec, rel), _line_of(lines, name, used)))
+            pins.append(_with_line(_source_table_pin(spec, rel), _next_unused_line(lines, name, used)))
     extend = (tool.get("ruff", {}) or {}).get("extend")
     if isinstance(extend, str) and "py-ci-shared" in extend and not extend.startswith("$"):
-        pins.append(_pin(rel, _line_of(lines, extend, used), "pyproject", "ruff-extend", None, sibling=True))
+        pins.append(_pin(rel, _next_unused_line(lines, extend, used), "pyproject", "ruff-extend", None, sibling=True))
     return pins
 
 
@@ -210,13 +216,7 @@ def _precommit_pins(path: Path, root: Path) -> list[Pin]:
     pins = []
     for idx, ln in enumerate(lines):
         if _PRECOMMIT_REPO.match(ln):
-            ref = None
-            for nxt in lines[idx + 1 : idx + 6]:
-                m = _REV.match(nxt)
-                if m:
-                    ref = m.group(1)
-                    break
-            pins.append(_pin(rel, idx + 1, "pre-commit", "pre-commit", ref))
+            pins.append(_pin(rel, idx + 1, "pre-commit", "pre-commit", value_beside(lines, idx, "rev")))
     return pins + [p for p in _yaml_install_pins(path, root, "pre-commit")]
 
 
@@ -258,16 +258,7 @@ def _workflow_pins(path: Path, root: Path) -> list[Pin]:
             pins.append(_pin(rel, i, "workflow", "ref-input", m.group(1)))
             continue
         if _CHECKOUT_REPO.search(ln):
-            indent = len(ln) - len(ln.lstrip())
-            ref = None
-            for nxt in raw[i : i + 6]:
-                if nxt.strip() and len(nxt) - len(nxt.lstrip()) < indent:
-                    break
-                r = _REF_KEY.match(nxt)
-                if r:
-                    ref = r.group(1)
-                    break
-            pins.append(_pin(rel, i, "workflow", "checkout", ref))
+            pins.append(_pin(rel, i, "workflow", "checkout", value_beside(raw, i - 1, "ref")))
     return pins + _yaml_install_pins(path, root, "workflow")
 
 
@@ -280,18 +271,20 @@ def _safe(reader: Callable[[Path, Path], list[Pin]], path: Path, root: Path) -> 
         return []
 
 
-def find_pins(repo_root: PathLike) -> list[Pin]:
-    """Every py-ci-shared pin in the repo's tracked files, sorted by path and line."""
+_READERS: tuple[tuple[tuple[str, ...], Callable[[Path, Path], list[Pin]]], ...] = (
+    (PYPROJECT_FILES, _pyproject_pins),
+    (REQUIREMENTS_FILES, _requirements_pins),
+    (LOCK_FILES, _uv_lock_pins),
+    (PRECOMMIT_FILES, _precommit_pins),
+    (WORKFLOW_FILES, _workflow_pins),
+)
+
+
+def find_pins(repo_root: PathLike, *, use_git: Optional[bool] = None) -> list[Pin]:
+    """Every py-ci-shared pin in the repo's tracked files, sorted by path and line. ``use_git=False`` reads every file of a plain directory."""
     root = Path(repo_root)
     pins: list[Pin] = []
-    for path in iter_files(root, ("pyproject.toml",), include_untracked=False):
-        pins.extend(_safe(_pyproject_pins, path, root))
-    for path in iter_files(root, ("requirements*.txt", "requirements*.in", "*requirements.txt", "constraints*.txt"), include_untracked=False):
-        pins.extend(_safe(_requirements_pins, path, root))
-    for path in iter_files(root, ("uv.lock",), include_untracked=False):
-        pins.extend(_safe(_uv_lock_pins, path, root))
-    for path in iter_files(root, (".pre-commit-config.yaml", ".pre-commit-config.yml"), include_untracked=False):
-        pins.extend(_safe(_precommit_pins, path, root))
-    for path in iter_files(root, (".github/*.yml", ".github/*.yaml"), include_untracked=False):
-        pins.extend(_safe(_workflow_pins, path, root))
+    for patterns, reader in _READERS:
+        for path in iter_files(root, patterns, include_untracked=False, use_git=use_git):
+            pins.extend(_safe(reader, path, root))
     return sorted(set(with_comments(pins, root)), key=lambda p: (p.path, p.line, p.target))

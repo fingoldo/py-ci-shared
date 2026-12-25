@@ -249,3 +249,36 @@ def test_scopes_are_found_through_statement_blocks_without_visiting_expressions(
     found = gate.find_hardcoded_seed_in_library(tmp_path)
     assert [f.line for f in found] == [11]
     assert not set(visited) & {"Call", "Name", "Attribute", "Constant", "Compare"}
+
+
+REPLACED = {
+    "the parameter itself": "    random_state = 42\n    return split(X, random_state=random_state)\n",
+    "annotated": "    random_state: int = 42\n    return split(X, random_state=random_state)\n",
+    "unpacked": "    random_state, n = 42, 1\n    return split(X, random_state=random_state)\n",
+    "given to a generator": "    random_state = 42\n    return np.random.default_rng(random_state)\n",
+    "a local that is annotated": "    s: int = 42\n    return split(X, random_state=s)\n",
+    "a local in a with block": "    with lock:\n        s = 42\n        return split(X, random_state=s)\n",
+}
+KEPT = {
+    "the default for a missing seed": "    if random_state is None:\n        random_state = 42\n    return split(X, random_state=random_state)\n",
+    "a conditional default": "    random_state = 42 if random_state is None else random_state\n    return split(X, random_state=random_state)\n",
+    "used before it is replaced": "    out = split(X, random_state=random_state)\n    random_state = 42\n    return out\n",
+    "assigned again": "    random_state = 42\n    random_state = derive(X)\n    return split(X, random_state=random_state)\n",
+    "changed by a loop": "    random_state = 42\n    for random_state in seeds:\n        split(X, random_state=random_state)\n",
+}
+
+
+@pytest.mark.parametrize("body", REPLACED.values(), ids=REPLACED)
+def test_a_callers_seed_that_the_function_replaces_is_reported(tmp_path, body):
+    assert len(_found(tmp_path, f"import numpy as np\n\n\ndef fit(X, random_state=None):\n{body}")) == 1
+
+
+@pytest.mark.parametrize("body", KEPT.values(), ids=KEPT)
+def test_a_callers_seed_that_still_counts_is_clean(tmp_path, body):
+    assert _found(tmp_path, f"import numpy as np\n\n\ndef fit(X, random_state=None):\n{body}") == []
+
+
+def test_the_message_says_what_replaced_the_seed(tmp_path):
+    source = "def fit(X, random_state=None):\n    random_state = 42\n    return split(X, random_state=random_state)\n"
+    (tmp_path / "m.py").write_text(source, encoding="utf-8")
+    assert "(after random_state = 42)" in find_hardcoded_seed_in_library(tmp_path, use_git=False)[0].message

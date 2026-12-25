@@ -16,6 +16,10 @@ class CoreError(Exception):
     """Base class for every ``_core`` error."""
 
 
+class ConfigError(CoreError):
+    """A setting is malformed or names something that does not exist: in ``[tool.py_ci_shared]``, or in a variable of the environment."""
+
+
 class SourceError(CoreError):
     """A file could not be turned into source text or an AST. Carries where and why."""
 

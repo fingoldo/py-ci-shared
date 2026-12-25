@@ -11,7 +11,7 @@ from ._core import CoreError, read_source
 
 __all__ = ["COMMENT_TAG", "comment_mismatches", "with_comments"]
 
-COMMENT_TAG = re.compile(r"^(v\d+\.\d+\.\d+)(?![\w.-])")
+COMMENT_TAG = re.compile(r"^(?:frozen:\s*)?(v\d+\.\d+\.\d+)(?![\w.-])")
 _TRAILING_COMMENT = re.compile(r"\s#\s*(\S.*?)\s*$")
 
 

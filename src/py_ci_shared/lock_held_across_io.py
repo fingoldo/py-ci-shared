@@ -36,9 +36,11 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Finding, ImportAliases, ParsedFile, child_nodes, scan_python
-from ._core import walk as shared_walk
+from ._core import Finding, ImportAliases, ParsedFile, child_nodes
 from ._core.node_index import nodes_of, parent_map, tree_memo
+from ._core.markers import has_marker, own_lines
+from ._core.shared_helpers import ASSIGNMENTS, assigned
+from ._core.scan import by_line, findings_under
 
 __all__ = ["RULE", "assert_no_lock_held_across_io", "find_lock_held_across_io", "is_lock_like", "module_lock_names"]
 
@@ -91,9 +93,10 @@ def _module_lock_names(tree: ast.Module) -> frozenset[str]:
     names of guard helpers: a function whose body takes such a lock in a ``with``, so ``with self._guard():`` holds it."""
     names: set[str] = set()
     aliases = ImportAliases.from_tree(tree)
-    for node in nodes_of(tree, ast.Assign):
-        if isinstance(node.value, ast.Call) and _constructor_name(node.value, aliases) in LOCK_CONSTRUCTORS:
-            names.update(_last_segment(t) for t in node.targets if _last_segment(t))
+    for node in nodes_of(tree, *ASSIGNMENTS):
+        for target, value in assigned(node):
+            if isinstance(value, ast.Call) and _constructor_name(value, aliases) in LOCK_CONSTRUCTORS and _last_segment(target):
+                names.add(_last_segment(target))
     # The with-statements under each function (nested ones under every enclosing function), from one climb of the parent table per
     # with-statement instead of a walk of every function's subtree; the functions are still judged in walk order against the growing name set.
     parents = parent_map(tree)
@@ -180,34 +183,23 @@ def _calls_under(body: list[ast.stmt]) -> Iterator[ast.Call]:
         stack.extend(child_nodes(node))
 
 
-_REVIEWED_MARKER = "# lock-io-ok:"
-
-
-def _reviewed_io(source_lines: list[str], lineno: int) -> bool:
-    """True when the call's own line carries ``# lock-io-ok: <reason>`` with a non-empty reason.
-
-    The reason is the reviewed decision: a site where the I/O must stay under the lock (a cross-process file lock
-    whose append would tear without it) says so next to the call, and the gate accepts only that explicit form.
-    """
-    line = source_lines[lineno - 1] if 0 < lineno <= len(source_lines) else ""
-    marker = line.find(_REVIEWED_MARKER)
-    return marker >= 0 and bool(line[marker + len(_REVIEWED_MARKER) :].strip())
+#: A site where the I/O must stay under the lock (a cross-process file lock whose append would tear without it) says why next to the call.
+_REVIEWED_MARKER = "lock-io-ok"
 
 
 def _asyncio_bound_names(tree: ast.Module, aliases: ImportAliases) -> frozenset[str]:
     """Names (attributes or variables) bound in the module to an ``asyncio.*`` constructor, e.g. ``self.semaphore = asyncio.Semaphore(4)``."""
     names: set[str] = set()
-    for node in shared_walk(tree):
-        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
-            qualified = aliases.qualified_name(node.value.func) or ""
-            if qualified.split(".", 1)[0] == "asyncio":
-                names.update(_last_segment(t) for t in node.targets if _last_segment(t))
+    for node in nodes_of(tree, *ASSIGNMENTS):
+        for target, value in assigned(node):
+            if isinstance(value, ast.Call) and (aliases.qualified_name(value.func) or "").split(".", 1)[0] == "asyncio" and _last_segment(target):
+                names.add(_last_segment(target))
     return frozenset(names)
 
 
 def _findings_in(parsed: ParsedFile) -> list[Finding]:
     aliases = ImportAliases.from_tree(parsed.tree)
-    source_lines = parsed.source.splitlines()
+    source_lines = parsed.lines
     lock_names = module_lock_names(parsed.tree)
     asyncio_names = _asyncio_bound_names(parsed.tree, aliases)
     out: list[Finding] = []
@@ -224,7 +216,7 @@ def _findings_in(parsed: ParsedFile) -> list[Finding]:
             continue
         for call in _calls_under(node.body):
             label = io_label(call, aliases)
-            if label is None or id(call) in reported or _reviewed_io(source_lines, call.lineno):
+            if label is None or id(call) in reported or has_marker(source_lines, _REVIEWED_MARKER, *own_lines(call)):
                 continue
             reported.add(id(call))
             out.append(
@@ -251,12 +243,7 @@ def find_lock_held_across_io(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed, and ``UnparsedFilesError`` for a file that cannot be read
     or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    scan = scan_python(list(files), min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        out.extend(_findings_in(parsed))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return findings_under(list(files), _findings_in, order=by_line, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
 
 
 def assert_no_lock_held_across_io(
@@ -270,6 +257,6 @@ def assert_no_lock_held_across_io(
     found = find_lock_held_across_io(files, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
     if found:
         raise AssertionError(
-            f"{len(found)} lock-held-across-io finding(s): a blocking call under a lock stalls every thread that needs the lock:\n  "
+            f"{len(found)} lock-held-across-io finding(s): a blocking call under a lock stalls every thread that needs the lock; accept one with `# lock-io-ok: <reason>`:\n  "
             + "\n  ".join(f.render() for f in found)
         )

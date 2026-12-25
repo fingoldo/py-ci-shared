@@ -7,8 +7,9 @@ Zero (or two) hits on mlframe today, so these are preventive; opt in per repo.
    too few (mlframe a8c1982bc, 695b44fba). LightGBM's ``best_iteration_`` is already a count and is not matched.
    A ``+ 1`` (any arithmetic) makes the value a different expression and is accepted.
 2. ``argmax-vs-raw-label``: ``proba.argmax(axis=1) == y_true`` compares a COLUMN position with a raw label; it is
-   only right when labels are ``0..K-1`` in sorted order (mlframe 29f4c905a). Reported when the function never
-   mentions ``classes``, ``searchsorted``, ``unique`` or ``label`` (mapping vocabulary).
+   only right when labels are ``0..K-1`` in sorted order (mlframe 29f4c905a). Reported when the code of the function
+   never uses ``classes``, ``searchsorted``, ``unique`` or ``label`` (mapping vocabulary). A comment, a docstring and
+   the compared name itself (``labels``) are no mapping.
 3. ``init-rewrites-param``: in an ``__init__`` of a class deriving ``BaseEstimator`` (or an sklearn mixin),
    ``self.p = <anything but the bare parameter p>`` breaks the ``get_params``/``clone`` round trip.
 
@@ -30,9 +31,11 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, scan_python
+from ._core import Baseline, Finding, nodes_of, scan_python
 from ._core import walk as shared_walk
-from ._core.source import source_segment
+from ._core.markers import has_marker
+from ._core.source import code_text, spelled_out
+from ._core.shared_helpers import ASSIGNMENTS, assigned, assigned_names
 
 __all__ = ["RULES", "SUPPRESSION", "assert_ml_api_contracts", "find_ml_api_contracts"]
 
@@ -61,39 +64,38 @@ def _is_argmax_call(node: ast.AST) -> bool:
 
 def _best_iteration_findings(tree: ast.Module, rel: str) -> list[Finding]:
     out: list[Finding] = []
-    for node in shared_walk(tree):
-        if not isinstance(node, (ast.Assign, ast.Call)):
-            continue
-        pairs: list[tuple[str, ast.AST]] = []
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            pairs.append((node.targets[0].id, node.value))
-        if isinstance(node, ast.Call):
-            pairs.extend((kw.arg, kw.value) for kw in node.keywords if kw.arg)
+    for node in nodes_of(tree, ast.Call, *ASSIGNMENTS):
+        pairs = [(kw.arg, kw.value) for kw in node.keywords if kw.arg] if isinstance(node, ast.Call) else assigned_names(node)
         for name, value in pairs:
             if _COUNT_NAME.search(name) and _is_best_iteration(value):
-                out.append(Finding(rel, node.lineno, RULES[0], f"'{name}' takes best_iteration, a 0-based index, as a count: use best_iteration + 1"))
+                line = getattr(node, "lineno", 0)
+                out.append(Finding(rel, line, RULES[0], f"'{name}' takes best_iteration, a 0-based index, as a count: use best_iteration + 1"))
     return out
+
+
+def _argmax_comparisons(func: ast.AST) -> Iterator[tuple[ast.Compare, str]]:
+    """``(comparison, compared name)`` of every ``<...>.argmax(...) == <labels>`` in *func*, either way round."""
+    for cmp_ in (n for n in shared_walk(func) if isinstance(n, ast.Compare)):
+        if len(cmp_.ops) != 1 or not isinstance(cmp_.ops[0], (ast.Eq, ast.NotEq)):
+            continue
+        sides = (cmp_.left, cmp_.comparators[0])
+        for a, b in (sides, sides[::-1]):
+            if _is_argmax_call(a) and isinstance(b, ast.Name) and _LABEL_NAME.match(b.id):
+                yield cmp_, b.id
+
+
+def _maps_classes(code: str, compared: str) -> bool:
+    """Whether *code* maps between class positions and labels; the compared name itself is no evidence of it."""
+    return bool(_MAPPING_WORDS.search(re.sub(rf"(?<![\w.]){compared}\b", "", code)))
 
 
 def _argmax_findings(tree: ast.Module, rel: str, source: str) -> list[Finding]:
     out: list[Finding] = []
     for func in (n for n in shared_walk(tree) if isinstance(n, _FUNCTIONS)):
-        if _MAPPING_WORDS.search(source_segment(source, func) or ""):
-            continue
-        for cmp_ in (n for n in shared_walk(func) if isinstance(n, ast.Compare)):
-            if len(cmp_.ops) != 1 or not isinstance(cmp_.ops[0], (ast.Eq, ast.NotEq)):
-                continue
-            sides = (cmp_.left, cmp_.comparators[0])
-            for a, b in (sides, sides[::-1]):
-                if _is_argmax_call(a) and isinstance(b, ast.Name) and _LABEL_NAME.match(b.id):
-                    out.append(
-                        Finding(
-                            rel,
-                            cmp_.lineno,
-                            RULES[1],
-                            f"argmax column position compared with raw labels '{b.id}' in '{func.name}' with no class mapping: map through classes_ first",
-                        )
-                    )
+        for cmp_, compared in _argmax_comparisons(func):
+            if not _maps_classes(code_text(source, *func.body), compared):
+                message = f"argmax column position compared with raw labels '{compared}' in '{func.name}' with no class mapping: map through classes_ first"
+                out.append(Finding(rel, cmp_.lineno, RULES[1], message))
     return out
 
 
@@ -101,15 +103,19 @@ def _class_bases(cls: ast.ClassDef) -> set[str]:
     return {b.id if isinstance(b, ast.Name) else b.attr for b in cls.bases if isinstance(b, (ast.Name, ast.Attribute))}
 
 
-def _rewrites(init: ast.FunctionDef) -> Iterator[tuple[ast.Assign, str]]:
+def _rewrites(init: ast.FunctionDef) -> Iterator[tuple[int, str]]:
+    """``(line, parameter)`` of every assignment to ``self.<parameter>`` of anything but the bare parameter, also of a parameter that got another value above."""
     params = {a.arg for a in (*init.args.args, *init.args.kwonlyargs)} - {"self"}
-    for node in shared_walk(init):
-        if not isinstance(node, ast.Assign):
-            continue
-        for t in node.targets:
-            is_self_param = isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self" and t.attr in params
-            if is_self_param and not (isinstance(node.value, ast.Name) and node.value.id == t.attr):  # type: ignore[attr-defined]
-                yield node, t.attr  # type: ignore[attr-defined]
+    rebound: "dict[str, int]" = {}
+    for name in nodes_of(init, ast.Name):
+        if isinstance(name.ctx, ast.Store) and name.id in params:
+            rebound[name.id] = min(name.lineno, rebound.get(name.id, name.lineno))
+    for node in nodes_of(init, *ASSIGNMENTS):
+        for t, value in assigned(node):
+            if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self" and t.attr in params:
+                line = getattr(node, "lineno", 0)
+                if not (isinstance(value, ast.Name) and value.id == t.attr) or rebound.get(t.attr, line) < line:
+                    yield getattr(node, "lineno", 0), t.attr
 
 
 def _init_findings(tree: ast.Module, rel: str) -> list[Finding]:
@@ -117,20 +123,21 @@ def _init_findings(tree: ast.Module, rel: str) -> list[Finding]:
     for cls in (n for n in shared_walk(tree) if isinstance(n, ast.ClassDef) and _class_bases(n) & _ESTIMATOR_BASES):
         for init in (n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "__init__"):
             out.extend(
-                Finding(rel, node.lineno, RULES[2], f"{cls.name}.__init__ rewrites its parameter '{attr}': get_params/clone no longer round-trip")
-                for node, attr in _rewrites(init)
+                Finding(rel, line, RULES[2], f"{cls.name}.__init__ rewrites its parameter '{attr}': get_params/clone no longer round-trip")
+                for line, attr in _rewrites(init)
             )
     return out
 
 
 def _findings_in(tree: ast.Module, rel: str, source: str, lines: list[str]) -> list[Finding]:
     # Each rule needs a word only its own findings spell (an attribute or call named so, a class naming one of the estimator bases): a rule whose word the file lacks is not run.
-    found = _best_iteration_findings(tree, rel) if "best_iteration" in source else []
-    if "argmax" in source:
+    text = spelled_out(source)
+    found = _best_iteration_findings(tree, rel) if "best_iteration" in text else []
+    if "argmax" in text:
         found += _argmax_findings(tree, rel, source)
-    if any(base in source for base in _ESTIMATOR_BASES):
+    if any(base in text for base in _ESTIMATOR_BASES):
         found += _init_findings(tree, rel)
-    return [f for f in found if not (1 <= f.line <= len(lines) and SUPPRESSION in lines[f.line - 1])]
+    return [f for f in found if not has_marker(lines, SUPPRESSION, f.line)]
 
 
 def find_ml_api_contracts(
@@ -149,7 +156,7 @@ def find_ml_api_contracts(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: list[Finding] = []
     for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source, parsed.source.splitlines()))
+        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source, parsed.lines))
     return sorted(set(out), key=lambda f: (f.path, f.line, f.rule))
 
 

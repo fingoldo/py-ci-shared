@@ -45,6 +45,16 @@ GIT_ISOLATION = {
 }
 
 
+def _drop_coverage_variables() -> None:
+    """Take out what would make a Python started by this suite measure into its data. pytest-cov is already measuring when this file is loaded."""
+    for key in [name for name in os.environ if name.startswith(("COV_CORE_", "COVERAGE_"))]:
+        del os.environ[key]
+
+
+# once for the whole run too: a fixture of a module, and code that runs at import, come before the per-test fixture below
+_drop_coverage_variables()
+
+
 @pytest.fixture(autouse=True)
 def _no_inherited_coverage_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """A test that starts pytest in a subprocess must not inherit the coverage run that is measuring this suite.
@@ -59,10 +69,11 @@ def _no_inherited_coverage_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _fresh_tree_digests(request: pytest.FixtureRequest) -> Iterator[None]:
-    """A test that rewrites files must not leave a gate of a later test a digest of the old tree.
+def _fresh_tree_digests(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """A test that rewrites files must not leave a gate of a later test a digest of the old tree, and must not be answered by the gate cache in the home
+    directory: under a fixed ``--basetemp`` the second run of the suite got the PASS of the first one, without the gate's note.
 
-    Only the self-gate module shares one tree digest across its gates: it runs the gates over this checkout and writes nothing.
+    Only the self-gate module shares one tree digest across its gates, and the cache: it runs the gates over this checkout and writes nothing.
     Every other test starts and ends with the digests forgotten.
     """
     from py_ci_shared._core import gate_cache
@@ -70,6 +81,7 @@ def _fresh_tree_digests(request: pytest.FixtureRequest) -> Iterator[None]:
     shares = request.node.path.name == "test_self_gates.py"
     if not shares:
         gate_cache.forget_tree_digests()
+        monkeypatch.setenv(gate_cache.NO_CACHE_ENV, "1")
     yield
     if not shares:
         gate_cache.forget_tree_digests()

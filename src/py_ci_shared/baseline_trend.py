@@ -34,7 +34,8 @@ import subprocess
 from collections.abc import Iterable, Sequence
 from typing import Optional
 
-from ._core.git import GitError as CoreGitError, git_text, read_blobs, run_git
+from ._core.errors import CoreError
+from ._core.git import git_text, read_blobs, run_git
 
 __all__ = ["DEFAULT_DIRECTORIES", "GitError", "baseline_files", "count_entries", "history", "main", "report"]
 
@@ -90,7 +91,7 @@ def count_entries(text: str) -> Optional[int]:
 def _run_git(repo: str, *args: str) -> "subprocess.CompletedProcess[str]":
     try:
         proc = run_git(repo, *args)
-    except CoreGitError as exc:
+    except CoreError as exc:
         raise GitError(f"git {args[0]}: {exc}") from exc
     return subprocess.CompletedProcess(proc.args, proc.returncode, git_text(proc.stdout), git_text(proc.stderr))
 
@@ -139,7 +140,7 @@ def _blobs(repo: str, specs: list[str]) -> list[Optional[bytes]]:
     (48-F12). Raises :class:`GitError` when git fails."""
     try:
         return read_blobs(repo, specs)
-    except CoreGitError as exc:
+    except CoreError as exc:
         raise GitError(f"git cat-file: {exc}") from exc
 
 

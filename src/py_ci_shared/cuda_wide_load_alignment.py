@@ -30,6 +30,8 @@ from collections.abc import Iterable
 from typing import Optional, Union
 
 from ._core import Finding
+from ._core.markers import has_marker
+from ._core.source import text_lines
 from .cuda_kernel_sources import find_cuda_kernel_sources
 
 __all__ = ["MARKER", "RULE", "assert_cuda_wide_load_alignment", "find_cuda_wide_load_alignment"]
@@ -43,7 +45,6 @@ _BYTE_DECL = re.compile(r"\b" + _BYTE_TYPE + r"\s*\*\s*(?:const\s+)?(\w+)")
 _C_CAST = re.compile(r"\(\s*((?:const\s+)?[\w ]+?)\s*\*\s*\)\s*")
 _REINTERPRET = re.compile(r"reinterpret_cast\s*<\s*((?:const\s+)?[\w ]+?)\s*\*\s*>\s*\(")
 _PITCH_NAME = re.compile(r"(?i)stride|pitch|pad|(?:^|_)ld(?:_|\d|$)")
-_MARKER_WITH_REASON = re.compile(re.escape(MARKER) + r"\s*[^\s#]")
 
 
 def _normal(type_text: str) -> str:
@@ -76,7 +77,7 @@ def _operand(text: str, start: int) -> str:
 
 def _findings(key: str, source: str) -> "list[Finding]":
     out: "list[Finding]" = []
-    lines = source.splitlines()
+    lines = text_lines(source)
     for sig in _KERNEL_SIGNATURE.finditer(source):
         kernel, params_text = sig.group(1), sig.group(2)
         params = _params(params_text)
@@ -102,8 +103,7 @@ def _findings(key: str, source: str) -> "list[Finding]":
                 continue
             absolute = body_start + cast.start()
             line_no = source.count("\n", 0, absolute) + 1
-            text_line = lines[line_no - 1] if 0 < line_no <= len(lines) else ""
-            if "//" in text_line and _MARKER_WITH_REASON.search(text_line[text_line.index("//") :]):
+            if has_marker(lines, MARKER, line_no, comment="//"):
                 continue
             out.append(
                 Finding(

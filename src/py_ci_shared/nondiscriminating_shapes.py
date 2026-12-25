@@ -26,7 +26,7 @@ Each shape below passed a test through a real defect:
 ``shape_reasons(func)`` returns the slugs one test function exhibits; a repository's own meta test decides scope and
 baseline (see mlframe's ``test_no_nondiscriminating_assert.py``).
 
-Counterpart: ``pyutilz.dev.code_audit.nondiscriminating_test`` also flags an assertion whose both sides come from the
+Counterpart: ``py_ci_shared.code_audit.nondiscriminating_test`` also flags an assertion whose both sides come from the
 identical call expression (always true by construction); this module does not attempt that shape, since resolving
 "the identical call" without false positives on two calls that happen to render the same needs the wider scanner's
 heuristics.

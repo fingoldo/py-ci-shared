@@ -1,4 +1,4 @@
-"""(internal) part of pyutilz.dev.code_audit; see package __init__ for docs."""
+"""(internal) part of py_ci_shared.code_audit; see package __init__ for docs."""
 
 from __future__ import annotations
 import logging
@@ -15,9 +15,15 @@ from pathlib import Path
 from collections.abc import Iterable, Iterator
 from typing import Optional
 
+from .._core.corpus import git_ignored, refuse_unlistable, relative_posix
+from .._core.errors import CorpusError
+from .._core.markers import marker_texts
 from .._core.node_index import child_nodes, walk as walk_nodes
+from .._core.shared_helpers import argument, final_name, constant_of, is_test_path, module_statements, stored_targets
 from .._core.source import SourceParseError, SourceReadError, parse_file, read_bytes_cached
 from .._core.node_index import dotted_name as dotted_name  # the one copy lives in _core
+from .._core import ImportAliases, nodes_of
+from .._core.aliases import file_in_tree as file_in_tree  # the scanners look a module up through this module
 
 # Parse trees live in ONE cache, ``_core.source`` (see ``_safe_parse``); this module keeps only the source-line cache below.
 
@@ -142,21 +148,9 @@ _DEFAULT_EXCLUDE_DIRS = frozenset(
 CACHING_DECORATOR_NAMES = frozenset({"lru_cache", "cache", "cached_property", "cached", "memoize", "once"})
 
 
-def decorator_name(node: ast.expr) -> str:
-    """The bare name of a decorator expression: ``@lru_cache`` / ``@functools.lru_cache(maxsize=1)`` -> ``lru_cache``."""
-    if isinstance(node, ast.Call):
-        node = node.func
-    if isinstance(node, ast.Attribute):
-        return node.attr
-    if isinstance(node, ast.Name):
-        return node.id
-    return ""
-
-
-def is_cached(func: "ast.FunctionDef | ast.AsyncFunctionDef", decorator_names: Iterable[str] = CACHING_DECORATOR_NAMES) -> bool:
-    """True if ``func`` carries a decorator that memoizes its result, so repeated calls cost nothing."""
-    names = set(decorator_names)
-    return any(decorator_name(d) in names for d in getattr(func, "decorator_list", ()))
+def is_cached(func: "ast.FunctionDef | ast.AsyncFunctionDef", aliases: ImportAliases) -> bool:
+    """True if ``func`` carries a decorator that memoizes its result (``@lru_cache``, ``@functools.lru_cache(maxsize=1)``), so repeated calls cost nothing."""
+    return any(aliases.is_called(decorator, CACHING_DECORATOR_NAMES) for decorator in func.decorator_list)
 
 
 def is_locals_or_globals_call(node: ast.expr) -> bool:
@@ -164,42 +158,38 @@ def is_locals_or_globals_call(node: ast.expr) -> bool:
     return isinstance(node, ast.Call) and not node.args and not node.keywords and isinstance(node.func, ast.Name) and node.func.id in ("locals", "globals")
 
 
-def module_level_names(tree: ast.Module) -> "frozenset[str]":
-    """Every name bound at module scope: assignments, imports, and def/class names.
+def setattr_names(tree: ast.Module) -> "set[str]":
+    """The attribute names that ``setattr(anything, "name", value)`` or ``__setattr__`` binds somewhere in *tree*."""
+    calls = (call for call in nodes_of(tree, ast.Call) if final_name(call.func) in ("setattr", "__setattr__"))
+    # ``super().__setattr__("name", value)`` names no object in front of the name.
+    named = (constant_of(argument(call, 0 if final_name(call.func) == "__setattr__" and len(call.args) == 2 else 1), tree) for call in calls)
+    return {name.value for name in named if name is not None and isinstance(name.value, str)}
+
+
+def module_level_names(tree: "ast.Module | ast.ClassDef") -> "frozenset[str]":
+    """Every name bound at module scope, or in the body of a class: assignments, imports, and def/class names.
 
     Tells a write into a shared module-level structure (``_inflight[key] = ...``) apart from one
     into a function-local (``local_map[key] = ...``).
     """
     names: set[str] = set()
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            targets: list = list(node.targets)
-        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
-            targets = [node.target]
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+    for node in module_statements(tree.body):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             names.add(node.name)
-            continue
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
             names.update(a.asname if a.asname is not None else a.name.split(".")[0] for a in node.names)
-            continue
         else:
-            continue
-        for t in targets:
-            if isinstance(t, ast.Name):
-                names.add(t.id)
+            targets = [node.target] if isinstance(node, ast.AnnAssign) else stored_targets(node)  # `_lock: Lock` alone declares the name too
+            names.update(target.id for target in targets if isinstance(target, ast.Name))
     return frozenset(names)
-
-
-_TEST_DIR_NAMES = frozenset({"tests", "test"})
 
 
 def is_test_file(path: "Path | str", root: Optional[Path] = None, extra_test_globs: Iterable[str] = ()) -> bool:
     """Whether ``path`` is test code. ONE definition, called from every scanner that needs it.
 
-    True when the file name matches either pytest naming convention (``test_*.py`` / ``*_test.py``)
-    OR the file lives under a directory component named ``tests``/``test`` OR its name matches one
-    of ``extra_test_globs`` (the escape hatch for a project whose tests are named something else,
-    e.g. ``("check_*.py",)``).
+    True when ``_core.shared_helpers.is_test_path`` says so (either pytest naming convention, a ``conftest.py``,
+    a directory component named ``tests``/``test``) OR its name matches one of ``extra_test_globs`` (the escape
+    hatch for a project whose tests are named something else, e.g. ``("check_*.py",)``).
 
     Thirteen scanners each grew their own version of this predicate, with six mutually incompatible
     semantics -- name-prefix only, prefix-or-suffix, prefix-or-``tests``-in-parts, and so on. The
@@ -223,12 +213,7 @@ def is_test_file(path: "Path | str", root: Optional[Path] = None, extra_test_glo
         parts = tuple(str(path).replace("\\", "/").split("/"))
     if not parts:
         return False
-    name = parts[-1]
-    if name.startswith("test_") or name.endswith("_test.py"):
-        return True
-    if any(part in _TEST_DIR_NAMES for part in parts[:-1]):
-        return True
-    return any(fnmatch(name, pattern) for pattern in extra_test_globs)
+    return is_test_path("/".join(parts)) or any(fnmatch(parts[-1], pattern) for pattern in extra_test_globs)
 
 
 # (root, exclude_dirs, files) while a batched run is in progress, else None: ``_iter_py_files`` for that root and exclusion set then yields exactly *files* (a slice of the corpus), so a scanner
@@ -252,6 +237,8 @@ def _iter_py_files(root: Path, exclude_dirs: frozenset[str]) -> Iterable[Path]:
     """Yield every ``.py`` file under ``root`` in a stable, sorted-by-path order, skipping
     files whose path BELOW ``root`` has a component matching ``exclude_dirs``. Where the root
     itself lives is never a reason to skip anything - see the comment on the check below.
+    A file that git ignores is skipped too: a scratch file made the local verdict differ from
+    that of CI, which does not have it. A ``root`` that is no folder is an error.
 
     ``Path.rglob`` iteration order is filesystem-dependent (not guaranteed, and differs
     between platforms/filesystems in practice) -- scanners that compare files pairwise
@@ -273,15 +260,31 @@ def _iter_py_files(root: Path, exclude_dirs: frozenset[str]) -> Iterable[Path]:
     if pinned is not None and pinned[0] == root and pinned[1] == exclude_dirs:
         yield from pinned[2]
         return
-    candidates: list[Path] = []
-    for dirpath, dirnames, filenames in os.walk(root):
+    require_folder(root)
+    candidates: dict[str, Path] = {}
+    above = len(os.fspath(root))
+    for dirpath, dirnames, filenames in os.walk(root, onerror=refuse_unlistable(root)):
         dirnames[:] = [d for d in dirnames if d not in exclude_dirs]
+        folder = dirpath[above:].replace(os.sep, "/").strip("/")
         for name in filenames:
             path = Path(dirpath) / name
             if name.lower().endswith(_PY_EXTS) or _is_python_script(path, name):
-                candidates.append(path)
-    candidates.sort(key=lambda p: p.as_posix())
-    yield from candidates
+                candidates[f"{folder}/{name}" if folder else name] = path
+    ignored = git_ignored(root, candidates)
+    yield from sorted((path for name, path in candidates.items() if name not in ignored), key=lambda p: p.as_posix())
+
+
+def require_folder(root: Path) -> None:
+    """``CorpusError`` for a *root* that is no folder: a scan of nothing finds nothing, and a moved source folder turned every check off."""
+    if not os.path.isdir(root):
+        raise CorpusError(f"the code audit has no folder to read at {os.fspath(root)!r}")
+
+
+def not_ignored(root: Path, paths: Iterable[Path]) -> "list[Path]":
+    """*paths* without those that git ignores, for a scanner that walks *root* by itself."""
+    names = {relative_posix(path, root): path for path in paths}
+    ignored = git_ignored(root, names)
+    return [path for name, path in names.items() if name not in ignored]
 
 
 _SHEBANG_PYTHON = re.compile(rb"^#!.*\bpython[0-9.]*\b")
@@ -308,12 +311,10 @@ def _safe_parse(path: Path) -> Optional[ast.Module]:
     try:
         return parse_file(path)
     except (SourceReadError, SourceParseError) as exc:
+        # Also a syntactically VALID file with a deeply nested expression (a generated parser table, a long `a + a + ...`): one input's
+        # parser-resource failure is handled like an unparsable file instead of killing the whole run (and, under the process pool, an
+        # opaque worker death naming no file).
         logger.debug("_safe_parse: %s skipped by the code audit: %s", path, exc)
-        return None
-    except (RecursionError, MemoryError) as exc:
-        logger.warning("_safe_parse: %s skipped, parser resources exhausted: %s", path, type(exc).__name__)
-        # a syntactically VALID file with a deeply nested expression (a generated parser table, a long `a + a + ...`) blows the recursion limit in ast.parse; one input's parser-resource
-        # failure is handled like an unparseable file instead of killing the whole run (and, under the process pool, an opaque worker death naming no file).
         return None
 
 
@@ -376,22 +377,23 @@ def _line_text(src_lines: list[str], lineno: int) -> str:
     return ""
 
 
-# Inline exemption marker: ``# audit-exempt: <check_id> -- <reason>`` on the finding's own line.
-# The reason is mandatory and must be non-empty; a marker without one is not an exemption.
-_EXEMPT_RE = re.compile(r"#\s*audit-exempt:\s*(?P<check>[A-Za-z0-9_]+)\s*--\s*(?P<reason>\S.{18,}?)\s*$")
+# Inline exemption marker: ``# audit-exempt: <check_id> -- <reason>`` on the finding's own line, one comment for each check.
+# The reason is mandatory and has at least 20 characters; a marker with a shorter one is not an exemption.
+_EXEMPT_RE = re.compile(r"(?P<check>\w+)\s*--\s*(?P<reason>\S.{18,}\S)")
 
 
 def is_line_exempt(src_lines: list[str], lineno: int, check: str) -> bool:
     """Whether 1-based line ``lineno`` carries a valid ``audit-exempt`` marker naming ``check``.
 
-    A marker for a different check does not suppress, and a marker whose reason is empty or missing
-    does not suppress either. Scanners call this on the line they would report, so the exemption
-    lives beside the code it excuses and survives edits elsewhere in the file.
+    A marker for a different check does not suppress, and a marker whose reason is missing or shorter than
+    20 characters does not suppress either. Scanners call this on the line they would report, so the exemption
+    lives beside the code it excuses and survives edits elsewhere in the file. A line that two checks report
+    carries two markers, ``# audit-exempt: a -- ...  # audit-exempt: b -- ...``.
     """
     if not 1 <= lineno <= len(src_lines):
         return False
-    match = _EXEMPT_RE.search(src_lines[lineno - 1])
-    return match is not None and match.group("check") == check
+    markers = map(_EXEMPT_RE.fullmatch, marker_texts(src_lines[lineno - 1], "audit-exempt"))
+    return any(marker is not None and marker.group("check") == check for marker in markers)
 
 
 def _arg_names(func_node: ast.AST) -> list[str]:
@@ -406,66 +408,6 @@ def _arg_names(func_node: ast.AST) -> list[str]:
     if a.kwarg:
         args.append(a.kwarg.arg)
     return args
-
-
-# An f-string interpolation renders as this in recovered SQL, never as nothing. Dropping it
-# splices the text on either side together: `f"SELECT COUNT(*) FROM {table} WHERE ..."` collapsed
-# to "... FROM  WHERE ...", and a scanner read the table name as `where`. `?` cannot start an
-# identifier, so a pattern declines the query instead of misreading it.
-_SQL_INTERPOLATION = "?"
-
-
-def _string_constants_in_body(body: Iterable[ast.stmt]) -> dict[str, str]:
-    """Names bound to a plain string literal by a direct statement of ``body``."""
-    out: dict[str, str] = {}
-    for stmt in body:
-        targets = list(stmt.targets) if isinstance(stmt, ast.Assign) else ([stmt.target] if isinstance(stmt, ast.AnnAssign) else [])
-        value = stmt.value if isinstance(stmt, (ast.Assign, ast.AnnAssign)) else None
-        for target in targets:
-            if isinstance(target, ast.Name) and isinstance(value, ast.Constant) and isinstance(value.value, str):
-                out[target.id] = value.value
-    return out
-
-
-def _module_sql_constants(tree: ast.Module) -> dict[str, str]:
-    """Names bound to a string literal, for scanners that follow SQL held in a constant.
-
-    Covers module level AND class bodies - keeping SQL in a ``class Queries:`` is the common
-    alternative layout, and scanning only ``tree.body`` left every constant-resolving scanner
-    silent on such a repository. A class constant is recorded under both its qualified
-    ``Queries.SELECT_X`` name (how call sites spell it) and its bare name; module level wins
-    any collision.
-    """
-    out: dict[str, str] = {}
-    for node in tree.body:
-        if isinstance(node, ast.ClassDef):
-            for name, text in _string_constants_in_body(node.body).items():
-                out[f"{node.name}.{name}"] = text
-                out.setdefault(name, text)
-    out.update(_string_constants_in_body(tree.body))
-    return out
-
-
-def _sql_text(node: ast.expr, constants: dict[str, str]) -> "Optional[str]":
-    """The SQL an argument carries: a literal, an f-string, a concatenation, or a module constant.
-
-    Shared rather than copied, because two scanners had drifting copies of it and this package's
-    own duplicate_function_body check said so.
-    """
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return node.value
-    if isinstance(node, ast.Name):
-        return constants.get(node.id)
-    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-        return constants.get(f"{node.value.id}.{node.attr}")
-    if isinstance(node, ast.JoinedStr):
-        return "".join(value.value if isinstance(value, ast.Constant) and isinstance(value.value, str) else _SQL_INTERPOLATION for value in node.values)
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        left = _sql_text(node.left, constants)
-        right = _sql_text(node.right, constants)
-        if left is not None and right is not None:
-            return left + right
-    return None
 
 
 def _subscript_index(node: ast.Subscript) -> ast.expr:
@@ -494,24 +436,6 @@ def _dotted_module_path(rel: str) -> str:
     if stem.endswith("/__init__"):
         stem = stem[: -len("/__init__")]
     return stem.replace("/", ".")
-
-
-def _module_aliases(tree: ast.Module) -> "dict[str, str]":
-    """Local name -> dotted MODULE path, from this file's own ``import`` statements.
-
-    Both `import x.y as z` and `from x.y import z` bind a local name that a later dotted
-    expression has to be resolved through; shared by every scanner that needs to turn a local
-    name back into what it actually refers to.
-    """
-    aliases: "dict[str, str]" = {}
-    for node in walk_nodes(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                aliases[alias.asname or alias.name.split(".")[0]] = alias.name if alias.asname else alias.name.split(".")[0]
-        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
-            for alias in node.names:
-                aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
-    return aliases
 
 
 def _own_nodes(func: ast.AST) -> "Iterator[ast.AST]":

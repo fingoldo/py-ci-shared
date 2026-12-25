@@ -1,0 +1,10 @@
+import numpy as np
+try:
+    from numba import njit
+except ImportError:
+    from ._numba_fallback import njit
+
+
+@njit
+def med(x):
+    return np.median(x)

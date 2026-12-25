@@ -2,7 +2,7 @@
 
 Exercises assert_no_new_code_audit_findings() and register_refresh_option()
 against a real (tiny, hand-written) scratch source tree -- no mocking of
-pyutilz.dev.code_audit itself, since the whole point is verifying the
+py_ci_shared.code_audit itself, since the whole point is verifying the
 seed/compare/refresh/report cycle around it.
 """
 
@@ -15,8 +15,11 @@ from pathlib import Path
 
 import pytest
 
+from py_ci_shared._core.errors import CorpusError, EmptyScanError
+from py_ci_shared.code_audit import Finding
 from py_ci_shared.code_audit_meta import (
     REFRESH_FLAG,
+    _exempt_by_marker,
     assert_no_new_code_audit_findings,
     register_refresh_option,
 )
@@ -96,6 +99,23 @@ class TestAssertNoNewCodeAuditFindings:
         baseline.write_text("[not json", encoding="utf-8")
         with pytest.raises(AssertionError, match=r"_code_audit_baseline\.json"):
             assert_no_new_code_audit_findings(root=src, baseline_path=baseline)
+
+    @pytest.mark.parametrize("wrong", ["a moved folder", "an empty folder", "a file", "everything excluded", "a higher floor"])
+    def test_a_run_that_reads_nothing_is_no_clean_run(self, tmp_path, wrong):
+        """The gate passed on each of them, and with a baseline it called the old findings fixed: the refresh it asked for emptied the baseline."""
+        src = tmp_path / "src"
+        src.mkdir()
+        _write_mutable_default_module(src)
+        baseline = tmp_path / "_code_audit_baseline.json"
+        _seed(src, baseline)
+        before = baseline.read_bytes()
+        (tmp_path / "empty").mkdir()
+        roots = {"a moved folder": tmp_path / "lib", "an empty folder": tmp_path / "empty", "a file": src / "bad.py", "everything excluded": tmp_path}
+        options = {"everything excluded": {"exclude_dirs": frozenset({"src"})}, "a higher floor": {"min_files": 2}}.get(wrong, {})
+        for request in (None, _RefreshRequest()):
+            with pytest.raises((EmptyScanError, CorpusError), match=r"expected at least|no folder to read"):
+                assert_no_new_code_audit_findings(root=roots.get(wrong, src), baseline_path=baseline, request=request, **options)
+        assert baseline.read_bytes() == before
 
     def test_new_finding_fails(self, tmp_path):
         src = tmp_path / "src"
@@ -178,6 +198,7 @@ class TestAssertNoNewCodeAuditFindings:
         (src / "__pycache__" / "junk.py").write_text("def f(items=[]): items.append(1)\n", encoding="utf-8")
         (src / "legacy").mkdir()
         (src / "legacy" / "old.py").write_text("def g(items=[]): items.append(1)\n", encoding="utf-8")
+        (src / "kept.py").write_text("x = 1\n", encoding="utf-8")
         baseline = tmp_path / "_code_audit_baseline.json"
 
         with pytest.raises(pytest.skip.Exception):
@@ -185,6 +206,45 @@ class TestAssertNoNewCodeAuditFindings:
 
         seeded = json.loads(baseline.read_text(encoding="utf-8"))
         assert seeded == [], "both __pycache__ (default) and legacy (caller-supplied) must be excluded"
+
+
+class TestTheExemptionMarker:
+    """The gate reads ``# audit-exempt: <check> -- <reason>`` itself, for every check. The scanner used here, nan_equality, does not know the marker."""
+
+    @staticmethod
+    def _check(tmp_path: Path, *lines: str) -> None:
+        """The gate on a module that ends with *lines*, against a baseline without findings."""
+        src, baseline = tmp_path / "src", tmp_path / "_code_audit_baseline.json"
+        src.mkdir()
+        (src / "mod.py").write_text("x = 1\n", encoding="utf-8")
+        _seed(src, baseline)
+        (src / "mod.py").write_text("\n".join(["import math", "", "", "def f(x, y):", *lines, ""]), encoding="utf-8")
+        assert_no_new_code_audit_findings(root=src, baseline_path=baseline)
+
+    def test_a_marker_with_a_reason_accepts_the_finding(self, tmp_path):
+        self._check(tmp_path, "    return x == math.nan  # audit-exempt: nan_equality -- the library returns this very object")
+
+    @pytest.mark.parametrize(
+        "comment",
+        [
+            "",
+            "  # audit-exempt: nan_equality",
+            "  # audit-exempt: nan_equality -- too short",
+            "  # audit-exempt: mutable_default -- the library returns this very object",
+        ],
+    )
+    def test_anything_less_does_not(self, tmp_path, comment):
+        with pytest.raises(pytest.fail.Exception, match="nan_equality"):
+            self._check(tmp_path, f"    return x == math.nan{comment}")
+
+    def test_a_marker_covers_its_own_line_only(self, tmp_path):
+        marked = "    one = x == math.nan  # audit-exempt: nan_equality -- the library returns this very object"
+        with pytest.raises(pytest.fail.Exception) as failure:
+            self._check(tmp_path, marked, "    two = y == math.nan", "    return one, two")
+        assert "mod.py:6" in str(failure.value) and "mod.py:5" not in str(failure.value)
+
+    def test_a_finding_in_a_file_that_is_gone_stays(self, tmp_path):
+        assert not _exempt_by_marker(tmp_path, Finding(check="nan_equality", severity="P1", file="gone.py", line=1, snippet="", detail=""))
 
 
 class TestRegisterRefreshOption:

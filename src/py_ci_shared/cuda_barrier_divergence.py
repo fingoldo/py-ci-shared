@@ -3,17 +3,18 @@
 ``__syncthreads()`` is only defined when every thread of the block reaches it (NVIDIA programming guide: in conditional code, only if the condition is identical across the block).
 Kernel source kept in a Python string (see ``cuda_kernel_pointer_types`` for what counts as one) is checked for:
 
-* ``cuda-barrier-in-divergent-branch`` (hard): a barrier (``__syncthreads``, ``__syncthreads_count/and/or``) inside an ``if``/``else``, loop or ``switch`` whose condition depends on
-  ``threadIdx``. A ``for (r = tid; r < n; r += blockDim.x)`` loop counts: its trip count differs per thread. NVIDIA-DOCUMENTED, not measured here.
+* ``cuda-barrier-in-divergent-branch`` (hard): a barrier (``__syncthreads``, ``__syncthreads_count/and/or``) inside an ``if``/``else``, loop or ``switch`` whose
+  condition depends on ``threadIdx``. A ``for (r = tid; r < n; r += blockDim.x)`` loop counts: its trip count differs per thread. So does a condition on the
+  warp index (``threadIdx.x >> 5 == 0``): it is the same for the lanes of a warp, not for the block. NVIDIA-DOCUMENTED, not measured here.
 * ``cuda-barrier-after-divergent-return`` (advisory): a barrier met after a ``return`` that only some threads take (``if (t >= K) return;``). Formally the same undefined category,
   but the hardware counts exited threads as arrived, so this is reported only with ``include_advisory``; ``compute-sanitizer --tool synccheck`` is the dynamic authority.
   Audit 2026-11-16, finding 54-T7: ``row_attention_stage4_fused`` has three such barriers (latent: its only launch uses exactly K threads).
 
-Thread dependence is the scoped taint of ``cuda_warp_intrinsics`` (``_Walker``). Pinned by tests: conditions on ``blockIdx`` (any member, ``blockIdx.y`` is not a variable ``y``),
-kernel parameters, constants, and memory read at a block-uniform address are uniform; a loop with a thread-independent bound is uniform; a variable declared inside a branch or
-loop does not inherit that branch's class. Conservative by design (a miss over a false positive): a condition made only of the warp index (``threadIdx.x >> 5``) is not reported
-(it is block-divergent in fact, but whole warps are uniform and the mask/hardware behaviour differs); ``break``/``continue`` under a thread-dependent condition, results of atomics,
-shared-memory values written by other threads and function-like macros are treated as uniform; a kernel using a construct the reader cannot parse is skipped.
+Thread dependence is the scoped taint of ``cuda_warp_intrinsics`` (``_Walker``). Pinned by tests: conditions on ``blockIdx`` (any member, ``blockIdx.y`` is not
+a variable ``y``), kernel parameters, constants, and memory read at a block-uniform address are uniform; a loop with a thread-independent bound is uniform; a
+variable declared inside a branch or loop does not inherit that branch's class. Conservative by design (a miss over a false positive): ``break``/``continue``
+under a thread-dependent condition, results of atomics, shared-memory values written by other threads and function-like macros are treated as uniform; a kernel
+using a construct the reader cannot parse is skipped.
 
 Suppression: ``// barrier-ok: <reason>`` on the barrier line or the line above, or on the line (or the one above) of the controlling condition or ``return``, inside the kernel
 string (for example "the launch block equals K, so the guard is vacuous"); ``# barrier-ok: <reason>`` on the first or last line of the Python statement holding the string.
@@ -32,18 +33,12 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Callable, Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, scan_python
-from .cuda_kernel_integer_width import _Unit, _units
-from .cuda_warp_intrinsics import (
-    THREAD,
-    _Call,
-    _Func,
-    _prepare_unit,
-    line_offset,
-    marked_lines,
-    python_marked,
-    walk_functions,
-)
+from ._core import Baseline, Finding
+from ._cuda_units import KernelUnit, kernel_marked, statement_marked
+from ._cuda_walk import UNIFORM, KernelCall, KernelFunc, prepare_unit, line_offset, walk_functions
+from ._core.scan import by_message, findings_under
+from functools import partial
+from ._cuda_walk import findings_of_kernels
 
 __all__ = ["MARKER", "RULE_BRANCH", "RULE_RETURN", "assert_cuda_barrier_divergence", "find_cuda_barrier_divergence"]
 
@@ -53,24 +48,23 @@ MARKER = "barrier-ok:"
 _BARRIERS = frozenset({"__syncthreads", "__syncthreads_count", "__syncthreads_and", "__syncthreads_or"})
 
 
-def _unit_findings(unit: _Unit, rel: str, py_lines: list[str], include_advisory: bool) -> list[Finding]:
-    if python_marked(unit, py_lines, MARKER):
+def _unit_findings(unit: KernelUnit, rel: str, py_lines: list[str], include_advisory: bool) -> list[Finding]:
+    if statement_marked(unit, py_lines, MARKER):
         return []
-    prep = _prepare_unit(unit.text)
-    marked = marked_lines(unit.text, MARKER)
+    prep = prepare_unit(unit.text)
     out: list[Finding] = []
 
     def add(rule: str, off: int, message: str, cause_off: int) -> None:
         line, cause = line_offset(prep, off), line_offset(prep, cause_off)
-        if any(n in marked or n - 1 in marked for n in (line, cause)):
+        if any(kernel_marked(unit, (), MARKER, n) for n in (line, cause)):
             return
         out.append(Finding(rel, unit.line + line, rule, message.format(cause=unit.line + cause)))
 
-    def make(func: _Func) -> Callable[[_Call], None]:
-        def on_call(call: _Call) -> None:
+    def make(func: KernelFunc) -> Callable[[KernelCall], None]:
+        def on_call(call: KernelCall) -> None:
             if call.name not in _BARRIERS:
                 return
-            divergent = [c for c in call.ctrl if c[0] == THREAD]
+            divergent = [c for c in call.ctrl if c[0] != UNIFORM]
             if divergent:
                 add(
                     RULE_BRANCH,
@@ -107,15 +101,7 @@ def find_cuda_barrier_divergence(
     Sorted by path and line. Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that cannot be read or parsed
     (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        py_lines = parsed.source.splitlines()
-        aliases = ImportAliases.from_tree(parsed.tree)
-        for unit in _units(parsed.tree, aliases):
-            out.extend(_unit_findings(unit, parsed.rel, py_lines, include_advisory))
-    return sorted(set(out), key=lambda f: (f.path, f.line, f.rule, f.message))
+    return findings_under(root, partial(findings_of_kernels, unit_findings=_unit_findings, include_advisory=include_advisory), order=by_message, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, unique=True)
 
 
 def assert_cuda_barrier_divergence(

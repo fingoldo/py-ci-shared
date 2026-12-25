@@ -29,13 +29,15 @@ from typing import Optional, Union
 
 from ._core import DEFAULT_EXCLUDE, Baseline, Finding, scan_python
 from ._core import walk as shared_walk
+from ._core.shared_helpers import assigned_names, stored_targets
+from ._core.vocabulary import CONTAINER_CONSTRUCTORS, MAPPING_MUTATORS
 
 __all__ = ["RULE", "assert_module_state_test_reset", "find_module_state_test_reset"]
 
 RULE = "module-state-no-test-reset"
 
-_CONTAINER_CALLS = frozenset({"dict", "list", "set", "defaultdict", "OrderedDict", "deque", "Counter"})
-_MUTATORS = frozenset({"append", "add", "update", "extend", "setdefault", "pop", "popitem", "remove", "discard", "insert", "appendleft", "popleft", "clear"})
+_CONTAINER_CALLS = CONTAINER_CONSTRUCTORS
+_MUTATORS = MAPPING_MUTATORS | {"append", "add", "extend", "setdefault", "remove", "discard", "insert", "appendleft", "popleft", "clear"}
 _NOT_PRODUCTION = frozenset({"tests", "test", "testing", "scripts", "probes", "benchmarks", "examples", "docs", "migrations"})
 
 
@@ -54,19 +56,16 @@ def _module_containers(tree: ast.Module) -> dict[str, int]:
     """Module-level names bound to a mutable container, with the line of the binding."""
     out: dict[str, int] = {}
     for stmt in tree.body:
-        if isinstance(stmt, ast.Assign) and _is_mutable_container(stmt.value):
-            for target in stmt.targets:
-                if isinstance(target, ast.Name):
-                    out.setdefault(target.id, stmt.lineno)
-        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and _is_mutable_container(stmt.value):
-            out.setdefault(stmt.target.id, stmt.lineno)
+        for name, value in assigned_names(stmt):
+            if _is_mutable_container(value):
+                out.setdefault(name, stmt.lineno)
     return out
 
 
 def _written_names(node: ast.AST, declared_global: set[str]) -> list[str]:
     """The names *node* writes to: ``name[k] = v``, ``del name[k]``, a rebinding of a ``global`` name, or a mutator call such as ``name.append(x)``."""
     if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign, ast.Delete)):
-        targets = node.targets if isinstance(node, (ast.Assign, ast.Delete)) else [node.target]
+        targets = node.targets if isinstance(node, ast.Delete) else stored_targets(node)
         out = []
         for t in targets:
             if isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name):

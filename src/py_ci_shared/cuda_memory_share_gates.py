@@ -29,8 +29,12 @@ import re
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import Baseline, Finding, refresh_requested, nodes_of, scan_python, walk
-from ._core.ast_try import TRY_NODES
+from ._core import Baseline, Finding, refresh_requested, nodes_of, walk
+from ._core.markers import has_marker, own_lines
+from ._core.shared_helpers import assigned_names
+from ._core.scan import by_line, findings_under
+from ._core import ParsedFile
+from ._core.shared_helpers import identifiers_in
 
 __all__ = ["DEFAULT_NOTE", "REFRESH_FLAG", "MARKER", "RULE", "assert_cuda_memory_share_gates", "find_cuda_memory_share_gates"]
 
@@ -51,13 +55,8 @@ def _is_memory_name(name: str) -> bool:
     return any(w in {"free", "room", "vram", "avail", "available", "memgetinfo"} for w in words)
 
 
-def _names_in(node: ast.AST) -> "set[str]":
-    out = {n.id for n in walk(node) if isinstance(n, ast.Name)} | {n.attr for n in walk(node) if isinstance(n, ast.Attribute)}
-    return out
-
-
 def _is_memory(node: ast.AST) -> bool:
-    return any(_is_memory_name(name) for name in _names_in(node))
+    return any(_is_memory_name(name) for name in identifiers_in(node))
 
 
 def _share_literal(node: ast.AST, constants: "dict[str, float]") -> Optional[float]:
@@ -68,38 +67,17 @@ def _share_literal(node: ast.AST, constants: "dict[str, float]") -> Optional[flo
     return None
 
 
-def _marked(lines: "list[str]", first: int, last: int) -> bool:
-    for number in range(max(first, 1), min(last, len(lines)) + 1):
-        line = lines[number - 1]
-        if "#" not in line:
-            continue
-        tail = line[line.index("#") :]
-        position = tail.find(MARKER)
-        if position >= 0 and tail[position + len(MARKER) :].strip():
-            return True
-    return False
-
-
 def _statement_spans(tree: ast.Module) -> "dict[int, tuple[int, int]]":
-    """Line of every node -> the span of the innermost simple statement holding it (a marker anywhere on the statement counts)."""
-    spans: "dict[int, tuple[int, int]]" = {}
-    for stmt in walk(tree):
-        if isinstance(stmt, ast.stmt) and not isinstance(
-            stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.If, ast.For, ast.While, ast.With, *TRY_NODES)
-        ):
-            first, last = stmt.lineno, getattr(stmt, "end_lineno", stmt.lineno) or stmt.lineno
-            for number in range(first, last + 1):
-                spans[number] = (first, last)
-    return spans
+    """Line of every node -> the span of the simple statement, or of the head of the block, holding it (a marker anywhere in it counts)."""
+    return {number: span for stmt in walk(tree) if isinstance(stmt, ast.stmt) for span in [own_lines(stmt)] for number in range(span[0], span[1] + 1)}
 
 
 def _share_constants(tree: ast.Module) -> "dict[str, float]":
     constants: "dict[str, float]" = {}
     for stmt in tree.body:
-        if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, float) and 0.0 < stmt.value.value < 1.0:
-            for target in stmt.targets:
-                if isinstance(target, ast.Name) and _CONST_NAME.search(target.id):
-                    constants[target.id] = stmt.value.value
+        for name, value in assigned_names(stmt):
+            if isinstance(value, ast.Constant) and isinstance(value.value, float) and 0.0 < value.value < 1.0 and _CONST_NAME.search(name):
+                constants[name] = value.value
     return constants
 
 
@@ -124,7 +102,8 @@ def _message_for(node: ast.BinOp, constants: "dict[str, float]") -> str:
     return ""
 
 
-def _findings_in(tree: ast.Module, rel: str, lines: "list[str]") -> "list[Finding]":
+def _findings_in(parsed: ParsedFile) -> "list[Finding]":
+    tree, rel, lines = parsed.tree, parsed.rel, parsed.lines
     constants = _share_constants(tree)
     spans = _statement_spans(tree)
     found: "dict[int, Finding]" = {}
@@ -133,7 +112,7 @@ def _findings_in(tree: ast.Module, rel: str, lines: "list[str]") -> "list[Findin
         if not message:
             continue
         first, last = spans.get(node.lineno, (node.lineno, getattr(node, "end_lineno", node.lineno) or node.lineno))
-        if _marked(lines, first, last):
+        if has_marker(lines, MARKER, first, last):
             continue
         found.setdefault(node.lineno, Finding(rel, node.lineno, RULE, message))
     return list(found.values())
@@ -151,12 +130,7 @@ def find_cuda_memory_share_gates(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code
     must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: "list[Finding]" = []
-    for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source.splitlines()))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return findings_under(root, _findings_in, order=by_line, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
 
 
 def assert_cuda_memory_share_gates(

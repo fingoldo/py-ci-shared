@@ -19,7 +19,6 @@ Usage in a consumer's meta test::
 from __future__ import annotations
 
 import ast
-import re
 from pathlib import Path
 from typing import Union
 from collections.abc import Iterable
@@ -27,7 +26,9 @@ from collections.abc import Iterable
 from ._core import nodes_of
 from ._core.aliases import ImportAliases
 from ._core.findings import Finding
+from ._core.markers import has_marker, own_lines
 from ._core.scan import scan_python
+from ._core.source import text_lines
 
 __all__ = ["BASE", "MIXINS", "find_estimator_mixin_order", "assert_estimator_mixin_order"]
 
@@ -50,12 +51,12 @@ MIXINS = frozenset(
         "SelectorMixin",
     )
 )
-_WAIVER = re.compile(r"#\s*mixin-order-ok:\s*\S")
+_WAIVER = "mixin-order-ok"
 
 
 def _find_in_tree(tree: ast.AST, source: str, rel: str) -> list[Finding]:
     aliases = ImportAliases.from_tree(tree)
-    lines = source.splitlines()
+    lines = text_lines(source)
     out: list[Finding] = []
     for node in nodes_of(tree, ast.ClassDef):
         names = [aliases.qualified_name(b) for b in node.bases]
@@ -65,8 +66,7 @@ def _find_in_tree(tree: ast.AST, source: str, rel: str) -> list[Finding]:
         bad = [n for i, n in enumerate(names) if n in MIXINS and i > base_at]
         if not bad:
             continue
-        line = lines[node.lineno - 1] if node.lineno - 1 < len(lines) else ""
-        if _WAIVER.search(line):
+        if has_marker(lines, _WAIVER, *own_lines(node)):
             continue
         out.append(
             Finding(
@@ -105,4 +105,4 @@ def assert_estimator_mixin_order(
     """Raise ``AssertionError`` naming the gate when any class has a mixin after ``BaseEstimator``."""
     findings = find_estimator_mixin_order(files_or_root, min_files=min_files, allow_unparsed=allow_unparsed)
     if findings:
-        raise AssertionError(f"{RULE}: {len(findings)} finding(s):\n" + "\n".join(f.render() for f in findings))
+        raise AssertionError(f"{RULE}: {len(findings)} finding(s); accept a class with `# mixin-order-ok: <reason>`:\n" + "\n".join(f.render() for f in findings))

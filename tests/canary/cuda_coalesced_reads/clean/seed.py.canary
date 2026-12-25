@@ -19,6 +19,18 @@ extern "C" __global__ void reviewed(const int* X, int n, int F, int* out) {
 }
 """
 
+# threads that share a row read adjacent columns of it
+GROUP_SRC = r"""
+extern "C" __global__ void row_groups(const int* X, int n, int K, int tile, int* out) {
+    const int row = threadIdx.x / tile, column = threadIdx.x % tile;
+    for (int i = row; i < n; i += blockDim.x / tile) out[column] += X[i * K + column];
+}
+extern "C" __global__ void warps(const int* X, int n, int K, int* out) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    for (int i = warp; i < n; i += blockDim.x >> 5) out[lane] += X[i * K + lane];
+}
+"""
+
 # block-level rows and a pointer into a block's row are coalesced
 BLOCK_SRC = r"""
 extern "C" __global__ void block_rows(const float* X, const int* idx, int F, float* out) {

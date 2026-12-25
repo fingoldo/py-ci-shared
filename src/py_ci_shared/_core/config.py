@@ -31,11 +31,14 @@ from .paths import display_root
 import difflib
 import glob as _glob
 import inspect
+import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from .errors import CoreError
+from .corpus import refuse_unlistable
+from .errors import ConfigError
 from .source import resolve_cached
 
 __all__ = [
@@ -52,18 +55,16 @@ BUDGET_MODES = ("warn", "fail", "off")
 SKIP_MODES = ("ok", "fail")
 RESERVED_KEYS = frozenset({"module", "entry", "budget_s", "enabled"})
 #: Boolean keys of the table that load the opt-in pytest plugin of the same name (``py_ci_shared.<key>``).
+#: The keys of ``[tool.py_ci_shared]`` itself. `secret_shapes` is the data table of the tracked_secret_shapes gate (name = regex), read by that gate.
+TABLE_KEYS = ("enable", "budget", "skip", "gates", "secret_shapes")
 PLUGIN_KEYS = ("resource_leak_guard", "stub_signature_guard", "secret_safe_test_output", "offline_suite_without_credentials")
 
-# Keyword names whose value is one path, and those whose value is a list of paths (globs expanded).
+# Keyword names whose value is one path, and those whose value is a list of paths (globs expanded), for a parameter whose annotation says neither path nor text.
 _PATH_KEYS = frozenset({"root", "repo", "repo_root", "path", "tracker", "verifier", "package_root", "readme_path", "manifest_path"})
 _PATH_SUFFIXES = ("_dir", "_path", "_root")
 _PATH_LIST_KEYS = frozenset({"files", "md_files", "roots", "scan_roots", "package_roots", "test_files", "paths", "audit_files", "test_paths", "catalogues"})
 # Parameters the runner fills with the repo root when the table leaves them out.
 _ROOT_PARAMS = ("repo_root", "root", "repo", "project_root")
-
-
-class ConfigError(CoreError):
-    """``[tool.py_ci_shared]`` is malformed or names something that does not exist."""
 
 
 @dataclass(frozen=True)
@@ -104,16 +105,17 @@ class RepoConfig:
         try:
             spec = registry.by_name(wanted)
         except KeyError:
-            close = difflib.get_close_matches(wanted, [_canonical(n) for n in enabled_names], n=1)
+            gates = [spec.name for spec in registry.GATES if spec.kind == "gate"]
+            close = difflib.get_close_matches(wanted, [_canonical(n) for n in enabled_names], n=1) or difflib.get_close_matches(wanted, gates, n=1)
             hint = f' Did you mean "{close[0]}"?' if close else ""
-        else:
-            if spec.kind != "gate":
-                # A registered command-line tool or library (bandit_warn, pytest_run): enabling it cannot help.
-                what = "a command-line tool" if spec.kind == "cli" else f"a {spec.kind} module"
-                use = f"run it as `py-ci-shared tool {wanted}`" if spec.kind == "cli" else "import it from your own tests"
-                raise ConfigError(f"{name!r} is {what}, not a gate: {use}; it cannot be listed in enable = [...].")
-            hint = f' Add "{wanted}" to enable = [...] under [tool.py_ci_shared] to run it.'
-        raise ConfigError(f"gate {name!r} is not enabled in [tool.py_ci_shared] of pyproject.toml (enabled: {enabled}).{hint}")
+            raise ConfigError(f"no gate is called {name!r}; `py-ci-shared list` shows every registered one (enabled: {enabled}).{hint}") from None
+        if spec.kind != "gate":
+            # A registered command-line tool or library (bandit_warn, pytest_run): enabling it cannot help.
+            what = "a command-line tool" if spec.kind == "cli" else f"a {spec.kind} module"
+            use = f"run it as `py-ci-shared tool {wanted}`" if spec.kind == "cli" else "import it from your own tests"
+            raise ConfigError(f"{name!r} is {what}, not a gate: {use}; it cannot be listed in enable = [...].")
+        hint = f'Add "{wanted}" to enable = [...] under [tool.py_ci_shared] to run it.'
+        raise ConfigError(f"gate {name!r} is not enabled in [tool.py_ci_shared] of pyproject.toml (enabled: {enabled}). {hint}")
 
 
 def _canonical(name: str) -> str:
@@ -163,10 +165,9 @@ def load_config(repo_root: Path) -> Optional[RepoConfig]:
     skip = table.get("skip", "ok")
     if skip not in SKIP_MODES:
         raise ConfigError(f"{_shown(pyproject)}: [tool.py_ci_shared] skip = {skip!r}; expected one of {SKIP_MODES}")
-    # `secret_shapes` is the data table of the tracked_secret_shapes gate (name = regex), read by that gate, not by the plugin.
-    unknown = set(table) - {"enable", "budget", "skip", "gates", "secret_shapes", *PLUGIN_KEYS}
+    valid = sorted({*TABLE_KEYS, *PLUGIN_KEYS})
+    unknown = set(table) - set(valid)
     if unknown:
-        valid = sorted({"enable", "budget", "skip", "gates", "secret_shapes", *PLUGIN_KEYS})
         raise ConfigError(
             f"{_shown(pyproject)}: unknown key(s) in [tool.py_ci_shared]: {sorted(unknown)}; valid keys: {', '.join(valid)}. "
             'Enable a gate with `enable = ["name"]`, or give it settings in a [tool.py_ci_shared.gates.<name>] table'
@@ -274,8 +275,13 @@ def _outside_collections(ann: str) -> str:
     return "".join(out)
 
 
+#: An annotation that takes text. Without ``Path`` beside it the gate does something else with the text than open it: it hands a pathspec to git, compares it
+#: with the start of a name, or joins it to the root itself and shows it as it was written.
+_TEXT = re.compile(r"\bstr\b")
+
+
 def _wants_paths(key: str, param: Optional[inspect.Parameter]) -> tuple[bool, bool]:
-    """``(one path, list of paths)`` for *key*: from the parameter's annotation when it names ``Path``, else its name.
+    """``(one path, list of paths)`` for *key*: from the parameter's annotation when that names ``Path`` or ``str``, else from its name.
 
     Both are true for ``Union[str, Path, Iterable[...]]``: one path or many, so a plain string stays one path (a
     directory the gate enumerates) and only a glob or a list becomes a list."""
@@ -283,13 +289,31 @@ def _wants_paths(key: str, param: Optional[inspect.Parameter]) -> tuple[bool, bo
     if "Path" in ann:
         many = any(word in ann for word in _COLLECTION_WORDS)
         return ((not many) or "Path" in _outside_collections(ann), many)
+    if _TEXT.search(ann):
+        return (False, False)
     return (_is_path_key(key), key in _PATH_LIST_KEYS)
+
+
+#: An annotation that takes a set and nothing else. ``Sequence[str] | frozenset[str]`` and ``Collection[str]`` take a list as it is.
+_ONLY_A_SET = re.compile(r"(?:(?:typing\.)?Optional\[)?(?:\w+\.)*(?P<kind>frozenset|FrozenSet|AbstractSet|set|Set)(?:\[.*\])?\]?(?:\|None)?")
+
+
+def _as_a_set(values: list[Any], param: Optional[inspect.Parameter]) -> Optional["set[Any] | frozenset[Any]"]:
+    """*values* as the set that *param* takes, or ``None`` when it takes something else. TOML has lists only, and ``names - ["a"]`` is a TypeError."""
+    written = _annotation(param).strip("\"'").replace("<class '", "").replace("'>", "").replace(" ", "")
+    match = _ONLY_A_SET.fullmatch(written)
+    if match is None:
+        return None
+    members = (tuple(v) if isinstance(v, list) else v for v in values)
+    return set(members) if match["kind"] in ("set", "Set") else frozenset(members)
 
 
 def _expand(repo_root: Path, item: str) -> list[Path]:
     if any(ch in item for ch in "*?["):
         # The ROOT is escaped: a checkout under "proj[1]" read "[1]" as a character class and every glob matched
         # nothing (audit 2026-10-03 K-3). A glob that matches nothing is a config error, never an empty corpus.
+        if "**" in item:
+            _listable(repo_root, item)  # glob passes over a folder that it cannot list, and the files in it go unjudged
         pattern = _glob.escape(str(repo_root)) + "/" + item
         found = sorted(Path(p) for p in _glob.glob(pattern, recursive=True) if "__pycache__" not in Path(p).parts)
         if not found:
@@ -297,6 +321,17 @@ def _expand(repo_root: Path, item: str) -> list[Path]:
         resolved_root = repo_root.resolve()
         return [_inside_root(resolved_root, path, item) for path in found]
     return [_inside_root(repo_root.resolve(), repo_root / item, item)]
+
+
+def _listable(repo_root: Path, item: str) -> None:
+    """Raise ``CorpusError`` for a folder below the fixed start of the glob *item* that cannot be listed."""
+    start = repo_root
+    for part in Path(item).parts:
+        if any(ch in part for ch in "*?["):
+            break
+        start = start / part
+    for _, folders, _ in os.walk(start, onerror=refuse_unlistable(repo_root)):  # walk-ok: dot folders, .claude among them, are pruned below
+        folders[:] = [name for name in folders if not name.startswith(".") and name != "__pycache__"]
 
 
 def _inside_root(resolved_root: Path, path: Path, item: str) -> Path:
@@ -316,10 +351,11 @@ def resolve_kwargs(func: Callable[..., Any], kwargs: dict[str, Any], repo_root: 
     """Turn TOML values into the call's arguments.
 
     A parameter annotated with ``Path`` gets paths: a string becomes ``repo_root / value``, a list becomes paths with
-    globs expanded (``**`` recursive). Without an annotation the key's name decides: ``root``, ``repo_root``,
+    globs expanded (``**`` recursive). One annotated with ``str`` alone gets the text as it stands in the table, whatever it is called.
+    Without an annotation the key's name decides: ``root``, ``repo_root``,
     ``*_dir``, ``*_path``, ``*_root`` ... take one path, ``files``, ``roots``, ``md_files`` ... a list. A parameter
     named ``repo_root``/``root``/``repo``/``project_root`` that the table leaves out is set to the repo root.
-    Unknown keys raise :class:`ConfigError` naming the signature.
+    A list for a parameter that takes a set becomes one. Unknown keys raise :class:`ConfigError` naming the signature.
     """
     params = inspect.signature(func).parameters
     accepts_any = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
@@ -334,7 +370,8 @@ def resolve_kwargs(func: Callable[..., Any], kwargs: dict[str, Any], repo_root: 
         elif isinstance(value, list) and (one or many) and all(isinstance(v, str) for v in value):
             out[key] = [p for v in value for p in _expand(repo_root, v)]
         else:
-            out[key] = value
+            as_a_set = _as_a_set(value, params.get(key)) if isinstance(value, list) else None
+            out[key] = value if as_a_set is None else as_a_set
     for name in _ROOT_PARAMS:
         if name in params and name not in out and params[name].kind != inspect.Parameter.VAR_KEYWORD:
             out[name] = repo_root

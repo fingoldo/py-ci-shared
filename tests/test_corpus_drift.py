@@ -14,7 +14,20 @@ import yaml
 
 from py_ci_shared import corpus_drift, registry
 from py_ci_shared._core.errors import EmptyScanError
-from py_ci_shared.corpus_drift import NON_CORPUS, Drift, bind, compare, count_of, finders, main, render_table, snapshot, unbound_finders
+from py_ci_shared.corpus_drift import (
+    NO_SIGNAL,
+    NON_CORPUS,
+    Drift,
+    bind,
+    compare,
+    count_of,
+    finders,
+    main,
+    render_table,
+    runnable_finders,
+    snapshot,
+    unbound_finders,
+)
 
 
 def _stdlib_names() -> frozenset[str]:
@@ -130,6 +143,17 @@ def test_no_listed_entry_is_stale_or_needless():
         covered = [fn for name, fn in found if name == key or name.split(".", 1)[0] == key]
         assert covered, f"NON_CORPUS[{key!r}] names no registered finder"
         assert any(n not in corpus_drift.BINDINGS for fn in covered for n in corpus_drift._required(fn)), f"{key} is bindable; run it instead"
+
+
+def test_a_finder_whose_number_is_no_property_of_the_repo_is_not_counted():
+    """pyutilz moved its pins to the version of this package, 11 findings became 0, and the nightly was BLIND for three nights (46-U3). ``find_ptxas`` gave
+    the length of a path (52-U16)."""
+    found, run = [key for key, _ in finders()], [key for key, _ in runnable_finders()]
+    for name, reason in NO_SIGNAL.items():
+        covered = [key for key in found if key == name or key.split(".", 1)[0] == name]
+        assert covered and len(reason) >= 20, f"NO_SIGNAL[{name!r}] names no registered finder, or gives no reason"
+        assert not set(covered) & set(run)
+    assert "ci_pin_version_skew.find_pin_skew_findings" in found
 
 
 def test_bind_maps_names_and_counts_unparsed_files_rather_than_raising(tmp_path):

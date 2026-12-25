@@ -42,6 +42,36 @@ def test_self_ci_never_runs_an_unpinned_black():
     assert not re.search(r"uvx black(?!==)", text), "self-ci.yml runs an unpinned black; use BLACK_CMD=uvx black==$BLACK_VERSION"
 
 
+def _tool_files() -> "dict[str, str]":
+    """The files besides the constraints that install or start a tool, with their text."""
+    found = [REPO / "pyproject.toml", REPO / ".pre-commit-config.yaml", REPO / "src/py_ci_shared/tool_versions.py"]
+    found += [*(REPO / ".github" / "workflows").glob("*.yml"), *(REPO / ".github" / "scripts").glob("*.py")]
+    return {path.relative_to(REPO).as_posix(): path.read_text(encoding="utf-8") for path in found}
+
+
+def test_the_update_bot_leaves_alone_what_is_pinned_in_a_second_place():
+    """46-U4: the bot moved ruff in dev.txt alone, the ``[dev]`` extra kept the old version, and its pull request could not install."""
+    import yaml
+
+    config = yaml.safe_load((REPO / ".github" / "dependabot.yml").read_text(encoding="utf-8"))
+    (channel,) = [update for update in config["updates"] if update["package-ecosystem"] == "pip"]
+    assert channel["directory"] == "/.github/constraints"
+    ignored = {entry["dependency-name"] for entry in channel["ignore"]}
+    twice = {
+        name
+        for name in {*_pins("dev.txt"), *_pins("runtime.txt")}
+        if any(re.search(rf"(?i:\b{name}==\d)|^{name.upper()}_VERSION = ", text, re.MULTILINE) for text in _tool_files().values())
+    }
+    assert twice == ignored, "pinned in a constraints file and elsewhere too, so only a person can move it: list it under `ignore` in dependabot.yml"
+
+
+def test_a_pinned_tool_is_never_started_without_its_version():
+    """46-U11: ``uvx black`` in the local release script ran whatever black was newest on PyPI."""
+    pattern = re.compile(rf"uvx ({'|'.join(sorted(_pins('dev.txt')))})(?!==|@)\b")
+    commands = {name: re.sub(r"(?m)^\s*#.*$", "", text) for name, text in _tool_files().items()}  # the comments say why it must not be done
+    assert [f"{name}: {match.group()}" for name, text in commands.items() for match in pattern.finditer(text)] == []
+
+
 def _pins(name: str) -> dict:
     """The exact ``name==version`` pins of a constraints file, for Python 3.10 and later (a ``python_version < "3.10"`` line is the older interpreter's pin)."""
     lines = (REPO / ".github" / "constraints" / name).read_text(encoding="utf-8").splitlines()

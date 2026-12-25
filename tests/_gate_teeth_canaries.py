@@ -58,6 +58,21 @@ def _fatal(marker: str) -> bool:
     return marker.startswith("fatal_failed")
 
 
+def _env_canary(d: Path) -> None:
+    """Both entries of env_flag_parsing over the same files; the message holds what either of them reports."""
+    gate = _gate("env_flag_parsing")
+
+    def told_by(entry: Callable) -> str:
+        try:
+            entry(_py(d), d, ("SEED_",), {})
+        except AssertionError as exc:
+            return str(exc)
+        return ""
+
+    told = "\n".join(filter(None, map(told_by, (gate.assert_env_flags_use_one_parser, gate.assert_env_numbers_answer_a_typo))))
+    assert not told, told
+
+
 def _committed_line_endings_canary(d: Path) -> None:
     """The gate reads git index blobs: commit the corpus first, with ``{CR}`` in a fixture written as a bare CR (a real
     one in a committed fixture would trip this repository's own line-ending checks)."""
@@ -134,7 +149,7 @@ CANARIES: dict[str, Canary] = {
         Canary(
             "machine_specific_paths",
             lambda d: _gate("machine_specific_paths").assert_no_machine_specific_paths(d, use_git=False),
-            tokens=("[user-home-path]", "[model-cache-path]", "[db-url]", "[drive-path]"),
+            tokens=("[user-home-path]", "[model-cache-path]", "[db-url]", "[drive-path]", "run.ps1"),
         ),
         Canary(
             "swallowed_exceptions",
@@ -159,11 +174,7 @@ CANARIES: dict[str, Canary] = {
             token="221",
             tokens=("literal-set", "named-constant"),
         ),
-        Canary(
-            "env_flag_parsing",
-            lambda d: _gate("env_flag_parsing").assert_env_flags_use_one_parser(_py(d), d, ("SEED_",), {}),
-            token="SEED_FLAG",
-        ),
+        Canary("env_flag_parsing", _env_canary, token="SEED_FLAG", tokens=("SEED_FLAG (bool", "SEED_PORT", "SEED_LIMIT", "SEED_SHARE")),
         Canary("epsilon_padded_denominators", lambda d: _gate("epsilon_padded_denominators").assert_no_epsilon_padded_power_denominators([d])),
         Canary("standard_stream_restore", lambda d: _gate("standard_stream_restore").assert_standard_streams_restored_only_if_still_ours([d])),
         Canary(
@@ -294,6 +305,11 @@ CANARIES: dict[str, Canary] = {
             lambda d: _gate("ci_workflow_gate").assert_continue_on_error_is_reviewed(d / "seed.yml", set()),
             token="seed step",
             parses=False,  # a line scanner by design; GitHub itself rejects a workflow that is not YAML
+        ),
+        Canary(
+            "wrap_prepush_hooks",
+            lambda d: _gate("wrap_prepush_hooks").assert_pre_push_hooks_under_lock(d / ".pre-commit-config.yaml"),
+            token="seed-types",
         ),
         Canary("ci_workflow_timeout_gate", lambda d: _gate("ci_workflow_timeout_gate").assert_all_jobs_have_timeout(d / "seed.yml"), token="seed_job"),
         Canary(
@@ -651,7 +667,11 @@ CANARIES: dict[str, Canary] = {
                 "--out_dir is spelled differently from --out-dir",
             ),
         ),
-        Canary("njit_fastmath_nan", lambda d: _gate("njit_fastmath_nan").assert_njit_fastmath_nan(d, use_git=False)),
+        Canary(
+            "njit_fastmath_nan",
+            lambda d: _gate("njit_fastmath_nan").assert_njit_fastmath_nan(d, use_git=False),
+            tokens=("seed.py:", "fallback.py:"),
+        ),
         Canary("ordinal_rank_scatter", lambda d: _gate("ordinal_rank_scatter").assert_ordinal_rank_scatter(d, use_git=False)),
         Canary("group_blind_split", lambda d: _gate("group_blind_split").assert_group_blind_split(d, use_git=False)),
         Canary("oof_buffer_zero_init", lambda d: _gate("oof_buffer_zero_init").assert_oof_buffer_zero_init(d, use_git=False)),
@@ -666,7 +686,11 @@ CANARIES: dict[str, Canary] = {
                 "labels \x27y_test\x27",
             ),
         ),
-        Canary("njit_unsupported_calls", lambda d: _gate("njit_unsupported_calls").assert_njit_unsupported_calls(d, use_git=False)),
+        Canary(
+            "njit_unsupported_calls",
+            lambda d: _gate("njit_unsupported_calls").assert_njit_unsupported_calls(d, use_git=False),
+            tokens=("seed.py:", "fallback.py:"),
+        ),
         Canary("truncating_discretisation", lambda d: _gate("truncating_discretisation").assert_truncating_discretisation(d, use_git=False)),
         Canary("unseeded_rng_fallback", lambda d: _gate("unseeded_rng_fallback").assert_unseeded_rng_fallback(d, use_git=False)),
         Canary("caller_frame_mutation", lambda d: _gate("caller_frame_mutation").assert_caller_frame_mutation(d, use_git=False, advisory=False)),
@@ -725,6 +749,12 @@ CANARIES: dict[str, Canary] = {
             lambda d: _gate("cuda_kernel_names").assert_cuda_kernel_names(d, compiled=_compiled_sources(d), exclude=("excluded",), use_git=False),
             tokens=("the kernel lost_kernel", "the kernel lb_lost", "the kernel ab_TYPENAME", "the kernel covered_kernel"),
         ),
+        Canary(  # one scanner that looks at a file and one that compares files
+            "code_audit_meta",
+            lambda d: _gate("code_audit_meta").assert_no_new_code_audit_findings(d, _baseline(d)),
+            token="seed.py:1",
+            tokens=("mutable_default", "duplicate_function_body"),
+        ),
         Canary(
             "tracked_env_packages",
             lambda d: _gate("tracked_env_packages").assert_tracked_env_packages(d, use_git=False),
@@ -750,6 +780,16 @@ CANARIES: dict[str, Canary] = {
             "cuda_block_slack_declared",
             lambda d: _gate("cuda_block_slack_declared").assert_cuda_block_slack_declared(d, use_git=False),
             tokens=("seed.py:5", "fit_items"),
+        ),
+        Canary(  # the plain question, the wrong side of a platform test, send_signal with the 0 behind a name, the right part of an `and`
+            "signal_zero_probe",
+            lambda d: _gate("signal_zero_probe").assert_signal_zero_probe(d, use_git=False),
+            tokens=("seed.py:11", "seed.py:19", "seed.py:25", "seed.py:31"),
+        ),
+        Canary(  # compared with a list, an empty list for the parser, a [project.scripts] target
+            "entry_points_read_argv",
+            lambda d: _gate("entry_points_read_argv").assert_entry_points_read_argv(d, use_git=False),
+            tokens=("main() is started", "seed_parser() is started", "seed_console() is started"),
         ),
         Canary("unicode_line_split", lambda d: _gate("unicode_line_split").assert_unicode_line_split(d, use_git=False), tokens=("seed.py:5", "splitlines")),
         Canary(
@@ -796,7 +836,6 @@ EXEMPT: dict[str, str] = {
     "checkpoint_isolation": "single path predicate, no corpus",
     "contract_ledger": "library of ledger, fixture-freshness and writer-probe helpers; the subject is a committed JSON ledger or a probe the consumer drives, covered by tests/test_contract_ledger.py",
     "closed_audit_rounds": "compares audit files across a git revision range; needs git history",
-    "code_audit_meta": "wraps pyutilz code_audit checks behind a baseline; the checks live in pyutilz",
     "commit_metadata": "checks commit messages over a git revision range or a commit-msg file; needs git history",
     "function_complexity": "a compatibility API over complexity_ratchet, whose canary seeds the same measurement",
     "config_getattr_default_parity": "needs live pydantic schema classes as input, not a file corpus",

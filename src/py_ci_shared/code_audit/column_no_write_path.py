@@ -1,12 +1,14 @@
-"""(internal) part of pyutilz.dev.code_audit; see package __init__ for docs."""
+"""(internal) part of py_ci_shared.code_audit; see package __init__ for docs."""
 
 from __future__ import annotations
 
+import ast
 import re
 from pathlib import Path
 
 from .._core.corpus import iter_files_pruned
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines
+from .._core.source import SourceReadError, code_text, read_source, spelled_out
+from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, not_ignored
 
 __all__ = ["scan_column_no_write_path"]
 
@@ -48,7 +50,11 @@ _COLUMN = re.compile(r"^\s*(?P<name>[a-z_][\w]*)\s+(?P<rest>.+)$", re.I)
 _SELF_FILLING = re.compile(r"\b(DEFAULT|GENERATED|SERIAL|BIGSERIAL|SMALLSERIAL|IDENTITY)\b", re.I)
 _NOT_A_COLUMN = re.compile(r"^\s*(PRIMARY|FOREIGN|UNIQUE|CHECK|CONSTRAINT|EXCLUDE|LIKE|INHERITS)\b", re.I)
 _PRIMARY_KEY = re.compile(r"\bPRIMARY\s+KEY\b", re.I)
-_WRITES = re.compile(r"\b(INSERT\s+INTO|UPDATE\s+\w|SET\s+\w|DO\s+UPDATE|EXCLUDED\.)", re.I)
+_WRITES = re.compile(
+    r"\b(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|REPLACE\s+INTO|UPDATE\s+\w|SET\s+\w|DO\s+UPDATE|EXCLUDED\.|COPY\s+[\w.\"]+\s*\([^)]*\)\s*FROM)"
+    r"|\bNEW\.\w+\s*:?=|\binsert\(|\.values\(|\.add\(\s*[A-Z]\w*\(",
+    re.I,
+)
 
 
 def _strip_comments(text: str) -> str:
@@ -104,7 +110,7 @@ def _collect_sql_declarations(root: Path, sql_root: Path) -> tuple[dict[str, lis
     """`{table: [(column, line, rel_path)]}` over every .sql file, plus each file's comment-stripped text."""
     declarations: dict[str, list[tuple[str, int, str]]] = {}
     sql_texts: list[str] = []
-    for path in iter_files_pruned(sql_root, (".sql",)):
+    for path in not_ignored(sql_root, iter_files_pruned(sql_root, (".sql",))):
         text = _strip_comments(path.read_text(encoding="utf-8", errors="replace"))
         sql_texts.append(text)
         for table, columns in _declared_columns(text).items():
@@ -113,12 +119,40 @@ def _collect_sql_declarations(root: Path, sql_root: Path) -> tuple[dict[str, lis
     return declarations, sql_texts
 
 
+def _statements(source: str, tree: ast.Module) -> list[str]:
+    """One piece of code for each function and one for the statements of the module or a class body, each without blank lines: the rules below cut a text
+    there, and a comment between a statement and the names it writes must not part them."""
+    pieces: list[str] = []
+    bodies: "list[list[ast.stmt]]" = [tree.body]
+    while bodies:
+        rest: list[ast.stmt] = []
+        for node in bodies.pop():
+            if isinstance(node, ast.ClassDef):
+                bodies.append([*node.body])
+                rest += [ast.Expr(value=decorator, **_position(decorator)) for decorator in node.decorator_list]
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                pieces.append(code_text(source, node))
+            else:
+                rest.append(node)
+        pieces.append(code_text(source, *rest))
+    return [re.sub(r"\n\s*\n", "\n", piece) for piece in pieces]
+
+
+def _position(node: ast.expr) -> "dict[str, int]":
+    return {"lineno": node.lineno, "col_offset": node.col_offset, "end_lineno": node.end_lineno or node.lineno, "end_col_offset": node.end_col_offset or 0}
+
+
 def _collect_py_corpus(root: Path, exclude_dirs: frozenset[str]) -> tuple[list[str], set[str]]:
-    """Every .py source text under root, plus the names read by a SELECT in those sources."""
+    """Every .py source text under root without its comments and docstrings (they write and read nothing), plus the names read by a SELECT in it."""
     corpus: list[str] = []
     read_names: set[str] = set()
     for py in _iter_py_files(root, exclude_dirs):
-        text = py.read_text(encoding="utf-8", errors="replace")
+        try:
+            source = read_source(py)  # decoded as the tree is, so that the positions of the one fit the other
+        except SourceReadError:
+            source = py.read_text(encoding="utf-8", errors="replace")
+        tree = _safe_parse(py)
+        text = spelled_out(source) if tree is None else ";".join(_statements(source, tree))
         corpus.append(text)
         read_names.update(_select_names(text))
     return corpus, read_names

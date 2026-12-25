@@ -34,6 +34,8 @@ from pathlib import Path
 
 from ._core import DEFAULT_EXCLUDE, SourceError, UnparsedFilesError, iter_files, parse_source, read_source, relative_posix
 from ._core.node_index import walk as _fast_walk
+from ._core.shared_helpers import assigned_names
+from ._core.source import spelled_out
 from ._toml_compat import tomllib
 
 __all__ = [
@@ -186,10 +188,10 @@ def _module_string_constants(tree: ast.Module) -> "dict[str, list[str]]":
     """Module-level ``NAME = <string or tuple/list/set of strings>`` bindings."""
     constants: dict[str, list[str]] = {}
     for statement in tree.body:
-        if isinstance(statement, ast.Assign) and len(statement.targets) == 1 and isinstance(statement.targets[0], ast.Name):
-            values = _literal_strings(statement.value)
+        for name, value in assigned_names(statement):
+            values = _literal_strings(value)
             if values is not None:
-                constants[statement.targets[0].id] = values
+                constants[name] = values
     return constants
 
 
@@ -261,7 +263,7 @@ def used_markers(tests_dir: Path, repo_root: Path, *, exclude: Iterable[Path] = 
         except SourceError as exc:
             problems.append(str(exc))
             continue
-        for name in sorted(set(_MARK_RE.findall(text))):
+        for name in sorted(set(_MARK_RE.findall(spelled_out(text)))):
             seen.setdefault(name, []).append(relative_posix(path, repo_root))
     if problems and not allow_unparsed:
         raise UnparsedFilesError("test file(s) could not be read, so their markers are unknown:\n  " + "\n  ".join(problems))

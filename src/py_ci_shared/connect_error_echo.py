@@ -18,7 +18,7 @@ through ``import ... as`` and a simple ``connect = psycopg2.connect`` alias):
 
 Not reported: ``type(e)``, ``isinstance(e, ...)``, ``getattr(e, "pgcode")``, the exception passed through a call whose
 name says it scrubs (*sanitizers*: ``redact_secrets(str(e))``), a bare ``raise`` and ``raise X from e``.
-A handler can be accepted with ``# dsn-echo-ok: <reason>`` on the ``except`` line or the line above.
+``# dsn-echo-ok: <reason>`` on the ``except`` line, or alone above it, accepts the whole handler; on the statement that echoes, that echo.
 
 Relation to its neighbours: ``swallowed_exceptions`` reports a handler that says nothing and ``fail_open_handlers`` one
 whose fallback disables a gate; this gate reports a handler that says too much. Fixing a swallow by adding ``print(e)``
@@ -39,8 +39,13 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any, Callable, Optional, Union
 
+from ._core.ast_try import TRY_NODES
 from ._core import Finding, ImportAliases, ParsedFile, ScanResult, child_nodes
 from ._core import walk as shared_walk
+from ._core.markers import has_marker, own_lines
+from ._core.node_index import parent_map
+from ._core.shared_helpers import name_bindings
+from ._core.source import spelled_out
 from ._gate_report import enclosing_functions, report, scan_tree, skip_set
 
 __all__ = ["DEFAULT_CALLEES", "DEFAULT_SANITIZERS", "DEFAULT_SINKS", "RULE", "REFRESH_FLAG", "find_connect_error_echo", "assert_no_connect_error_echo"]
@@ -104,7 +109,6 @@ _SAFE_WRAPPERS = frozenset({"type", "isinstance", "issubclass", "getattr", "hasa
 #: A call whose name contains one of these scrubs what it is given (``redact_secrets(str(e))``), so it is not a sink.
 DEFAULT_SANITIZERS: tuple[str, ...] = ("redact", "sanitize", "sanitise", "scrub", "mask")
 _TRACEBACK_PRINTERS = frozenset({"print_exc", "format_exc", "print_exception", "format_exception"})
-_TRY_TYPES: tuple[type, ...] = (ast.Try,) + ((getattr(ast, "TryStar"),) if hasattr(ast, "TryStar") else ())
 
 
 def _final_name(func: ast.AST) -> Optional[str]:
@@ -137,9 +141,7 @@ class _Callees:
         self.rebound: set[str] = set()
         # `connect = psycopg2.connect` (anywhere, any scope): the name now opens a connection. Two passes reach a
         # re-binding of a re-binding.
-        pairs = [
-            (n.targets[0].id, n.value) for n in shared_walk(tree) if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)
-        ]
+        pairs = list(name_bindings(tree))
         for _ in range(2):
             self.rebound.update(target for target, value in pairs if isinstance(value, (ast.Name, ast.Attribute)) and self.matches(value))
 
@@ -237,30 +239,31 @@ def _echoes(handler: ast.ExceptHandler, sinks: frozenset[str], sanitizers: tuple
             yield node, what
 
 
-def _marked(lines: list[str], handler: ast.ExceptHandler) -> bool:
-    for line in (handler.lineno, handler.lineno - 1):
-        if 0 < line <= len(lines) and "#" in lines[line - 1] and MARKER in lines[line - 1].split("#", 1)[1]:
-            return True
-    return False
+def _statement_of(node: ast.AST, parents: "dict[int, Optional[ast.AST]]") -> ast.AST:
+    """The statement *node* stands in."""
+    while not isinstance(node, ast.stmt):
+        node = parents[id(node)] or node
+    return node
 
 
 def _file_findings(parsed: ParsedFile, callees: frozenset[str], sinks: frozenset[str], sanitizers: tuple[str, ...]) -> list[Finding]:
     tree = parsed.tree
+    parents = parent_map(tree)
     resolver = _Callees(tree, callees)
     functions = enclosing_functions(tree)
-    lines = parsed.source.splitlines()
+    lines = parsed.lines
     out: list[Finding] = []
     for node in shared_walk(tree):
-        if not isinstance(node, _TRY_TYPES) or not resolver.in_body(node.body):  # type: ignore[attr-defined]
+        if not isinstance(node, TRY_NODES) or not resolver.in_body(node.body):  # type: ignore[attr-defined]
             continue
         for handler in node.handlers:  # type: ignore[attr-defined]
-            if _marked(lines, handler):
+            if has_marker(lines, MARKER, *own_lines(handler)):
                 continue
             where = functions.get(id(node), "<module>")
             seen: set[int] = set()  # print(f"{e}") is one echo, not an f-string plus a print
             for sink, what in sorted(_echoes(handler, sinks, sanitizers), key=lambda pair: getattr(pair[0], "lineno", 0)):
                 line = getattr(sink, "lineno", handler.lineno)
-                if line in seen:
+                if line in seen or has_marker(lines, MARKER, *own_lines(_statement_of(sink, parents))):
                     continue
                 seen.add(line)
                 out.append(Finding(parsed.rel, line, RULE, f"{where}: {what} after a connect/DSN call; print type(e).__name__ and the SQLSTATE only"))
@@ -281,7 +284,11 @@ def _collect(
     wanted, sink_names = frozenset(callees), frozenset(sinks)
     spelled = tuple(sorted({c.rsplit(".", 1)[-1] for c in wanted}))  # a connect call spells its final name, under any import alias or re-binding
     lowered = tuple(x.lower() for x in sanitizers)
-    findings = [f for parsed in scan if any(name in parsed.source for name in spelled) for f in _file_findings(parsed, wanted, sink_names, lowered)]
+    findings: list[Finding] = []
+    for parsed in scan:
+        text = spelled_out(parsed.source)
+        if any(name in text for name in spelled):
+            findings.extend(_file_findings(parsed, wanted, sink_names, lowered))
     return sorted(findings, key=lambda f: (f.path, f.line)), scan
 
 
@@ -327,7 +334,7 @@ def assert_no_connect_error_echo(
         findings,
         gate="connect-error-echo",
         flag=REFRESH_FLAG,
-        guidance="libpq echoes the connection string in its error text; report type(e).__name__ and getattr(e, 'pgcode', None) only",
+        guidance="libpq echoes the connection string in its error text; report type(e).__name__ and getattr(e, 'pgcode', None) only; accept a handler or one echo with `# dsn-echo-ok: <reason>`",
         parsed_count=scan.parsed_count,
         problems=scan.unparsed,
         min_files=min_files,

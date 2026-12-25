@@ -1,0 +1,15 @@
+﻿def seed(items=[]):
+    items.append(1)
+    return items
+
+
+def first(rows, limit):
+    """Sum the rows up to a limit."""
+    total = 0
+    for row in rows:
+        if row is None:
+            continue
+        total += row * 2
+        if total > limit:
+            break
+    return total - limit

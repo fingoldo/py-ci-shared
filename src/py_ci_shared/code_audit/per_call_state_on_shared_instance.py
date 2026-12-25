@@ -1,11 +1,13 @@
-"""(internal) part of pyutilz.dev.code_audit; see package __init__ for docs."""
+"""(internal) part of py_ci_shared.code_audit; see package __init__ for docs."""
 
 from __future__ import annotations
 
 import ast
 from pathlib import Path
 
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes, child_nodes
+from .._core.aliases import ImportAliases
+from .._core.shared_helpers import bindings, stored_targets
+from ._base import walk_tree, Finding, is_cached, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes, child_nodes
 
 __all__ = ["scan_per_call_state_on_shared_instance"]
 
@@ -49,10 +51,7 @@ def _self_attr_stores(func: ast.AST, self_name: str) -> dict[str, tuple[int, boo
             if isinstance(child, (ast.With, ast.AsyncWith)) and not locked:
                 child_locked = any(_mentions_lock(item.context_expr) for item in child.items)
             if isinstance(child, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
-                targets = child.targets if isinstance(child, ast.Assign) else [child.target]
-                for target in targets:
-                    if isinstance(child, ast.AnnAssign) and child.value is None:
-                        continue  # `self.x: int` declares the attribute's type; it stores nothing.
+                for target in stored_targets(child):  # none for `self.x: int`, which declares the attribute's type and stores nothing
                     if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id == self_name:
                         # First write wins for the reported line; guardedness is OR'd, so a single
                         # unguarded write among several locked ones still reports.
@@ -86,17 +85,12 @@ def _shared_from_stores_and_caches(trees: dict[Path, ast.Module]) -> set[str]:
     """Signals 1 and 2: classes constructed into a container subscript or inside an ``lru_cache`` factory."""
     shared: set[str] = set()
     for tree in trees.values():
+        aliases = ImportAliases.from_tree(tree)
+        built = [value for target, value in bindings(tree) if isinstance(target, ast.Subscript)]
         for node in walk_tree(tree):
-            if isinstance(node, ast.Assign):
-                for target in node.targets:
-                    if isinstance(target, ast.Subscript) and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name):
-                        shared.add(node.value.func.id)
-            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                decorators = " ".join(ast.dump(d) for d in node.decorator_list)
-                if "lru_cache" in decorators or "'cache'" in decorators or '"cache"' in decorators:
-                    for inner in walk_nodes(node):
-                        if isinstance(inner, ast.Call) and isinstance(inner.func, ast.Name):
-                            shared.add(inner.func.id)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and is_cached(node, aliases):
+                built.extend(inner for inner in walk_nodes(node) if isinstance(inner, ast.Call))
+        shared.update(filter(None, (aliases.called(value) for value in built if isinstance(value, ast.Call))))
     return shared
 
 
@@ -126,10 +120,10 @@ def _inherit_shared_bases(trees: dict[Path, ast.Module], shared_names: set[str])
     for _ in range(4):  # bounded transitive closure; provider hierarchies here are 2-3 deep
         grew = False
         for tree in trees.values():
+            aliases = ImportAliases.from_tree(tree)
             for node in walk_tree(tree):
                 if isinstance(node, ast.ClassDef) and node.name in shared_names:
-                    for base in node.bases:
-                        name = base.id if isinstance(base, ast.Name) else (base.attr if isinstance(base, ast.Attribute) else None)
+                    for name in map(aliases.called, node.bases):
                         if name and name not in shared_names:
                             shared_names.add(name)
                             grew = True

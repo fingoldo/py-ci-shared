@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from py_ci_shared._core import CoreError
+from py_ci_shared._core import CoreError, EmptyScanError
 from py_ci_shared._core.git import run_git
 from py_ci_shared.append_only_log_shrink import (
     DEFAULT_PATHS,
@@ -154,3 +154,40 @@ def test_unknown_revision_is_an_error_not_a_pass(tmp_path: Path) -> None:
     repo = _history(tmp_path, ("a", _lines(3)))
     with pytest.raises(CoreError):
         find_append_only_log_shrinks(repo, rev="no-such-revision")
+
+
+def _shallow(repo: Path, depth: int) -> Path:
+    clone = repo.parent / f"clone{depth}"
+    run_git(repo.parent, "clone", "-q", "--depth", str(depth), repo.resolve().as_uri(), str(clone), check=True)
+    return clone
+
+
+def test_a_shallow_clone_is_an_error_not_a_pass(tmp_path: Path) -> None:
+    repo = _history(tmp_path, ("a", _lines(3)), ("shrink", _lines(1)))
+    assert len(find_append_only_log_shrinks(repo)) == 1
+    with pytest.raises(CoreError, match="fetch-depth: 0"):
+        find_append_only_log_shrinks(_shallow(repo, 1))
+
+
+def test_a_shallow_clone_that_holds_every_commit_asked_for_is_compared(tmp_path: Path) -> None:
+    clone = _shallow(_history(tmp_path, ("a", _lines(4)), ("b", _lines(5)), ("shrink", _lines(1)), ("grow", _lines(2))), 3)
+    assert len(find_append_only_log_shrinks(clone, max_commits=2)) == 1
+    with pytest.raises(CoreError, match="shallow clone"):
+        find_append_only_log_shrinks(clone, max_commits=3)
+
+
+def test_a_path_that_no_commit_ever_touched_is_an_error(tmp_path: Path) -> None:
+    repo = _history(tmp_path, ("a", _lines(3)), ("shrink", _lines(1)))
+    with pytest.raises(EmptyScanError, match=r"\*\.josnl"):
+        find_append_only_log_shrinks(repo, paths=("*.jsonl", "*.josnl"))
+
+
+def test_the_default_paths_may_match_nothing(tmp_path: Path) -> None:
+    assert find_append_only_log_shrinks(make_repo(tmp_path / "repo", {"README.md": "x\n"})) == []
+
+
+def test_a_path_whose_file_was_deleted_is_still_known(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "repo", {"notes.txt": "a\nb\n", "README.md": "x\n"})
+    run_git(repo, "rm", "-q", "notes.txt", check=True)
+    _commit(repo, "drop")
+    assert len(find_append_only_log_shrinks(repo, paths=("notes.txt",))) == 1

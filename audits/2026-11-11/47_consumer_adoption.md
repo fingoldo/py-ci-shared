@@ -17,21 +17,21 @@ Already tracked (re-checked, not re-reported): 47-F1 to 47-F5 (2026-11-07) and 4
 - Failure scenario: a manual run with `allow-skipped-private: true` (token expired) checks the public consumers. The matrix finds any real finding, for example the daily 47-F6 or 47-F7 `moving-pin` or `stale-pin`, and exits 1. The summary and artifact list the checked repos and omit the "Not checked" section. The skipped private repos disappear from the output, which is the case 47-F9 was written to close. Only the earlier `::warning` annotation remains.
 - Why this is not already covered: the tracker's 47-F9 row (audits/TRACKER.md:39) says `_consumers not-checked` appends a table, and its test covers the report text, not the ordering of a failing step. The 47-F6 and 47-F7 findings keep this job red every day, so the failing path is the normal one.
 - Proposed disposition: move the `not-checked` append (and the sha_ref step) so they run whether or not the matrix passed, for example `python -m py_ci_shared.adoption_matrix ... || matrix_rc=$?` then the append, then `exit ${matrix_rc:-0}`, or put the not-checked output in its own `if: always()` step that reads `repos.toml`. Add a test that reads the workflow and checks the append is not after a bare `adoption_matrix` line.
-- ast_checkable: True; fp_risk: low. Disposition: OPEN. Partly reopens 47-F9.
+- ast_checkable: True; fp_risk: low. Disposition: RESOLVED (see TRACKER.md). Partly reopens 47-F9.
 
 ## 47-S14 [P2] The stale-pin check is silently off, with exit 0, when the resolver has no release tags or git fails
 
 - Evidence: `adoption_matrix.py:181-190`. `releases_behind` returns None when `releases()` is empty (line 184-185) and when `git tag --list v* --merged <sha>` fails (line 187-188). `scan_repo` at `:727-729` stores a `behind` entry only when the result is not None. `stale_pins` (`:644`) reads `self.behind.get(p.ref, (0, ""))`, so a missing entry counts as 0 behind and never fails. `report.known_tags` (`:731`) records that the resolver saw tags, but `stale_pins`, `failing` (`:656-663`) and `findings` (`:682`) never consult it. `comment_mismatches` does use `known_tags` (`:654`, and `_adoption_pin_comments`), so the stale check is the odd one out. The 47-F8 fix covers only the case where `--resolve-in` is absent. It does not cover a present resolver with no tags.
 - Failure scenario: the `--resolve-in` checkout has no release tags, because a shallow clone was used, the tags were not fetched, or the path points at a clone with no tags. Every fixed pin is resolved to a SHA, so `unresolvable-pin` does not fire either. The run reports no stale pin and exits 0, and the consumer-pins job is green while consumers are many releases behind. Nothing is printed to stderr about it, unlike the missing-`--resolve-in` case at `:972-974`.
 - Proposed disposition: when `resolver` is set and `resolver.releases()` is empty, write a stderr line and exit 1 (same rule as 47-F8: the lag check did not run, so exit 0 claims it passed). When `releases_behind` returns None for a resolved pin, add it to a `lag-unchecked` list in the report and fail on it. Add a test with a tagless temporary git repo that expects exit 1.
-- ast_checkable: True; fp_risk: low. Disposition: OPEN.
+- ast_checkable: True; fp_risk: low. Disposition: RESOLVED (see TRACKER.md).
 
 ## 47-S15 [P3] Waiver rows are silently unused when the name matches no repo or a name is duplicated
 
 - Evidence: `_adoption_waivers.py:41` `out[waiver.name] = waiver`: a second `[[waiver]]` table with the same name replaces the first with no error, so the first row's dates and reason vanish. `adoption_matrix.py:973` looks the waiver up by repo name with `waivers.get(name)`. A waiver whose name matches no repo gets no note at all (`waived_allowance` is never called for it), so the row grants nothing and nothing says so. `_unique_names` (`adoption_matrix.py:934-938`) renames a repo to `parent/name` when two roots share a name, so a waiver keyed on the plain name never matches it. The committed file is covered by `tests/test_adoption_waivers.py:58-63`, which checks that each name appears in `consumers.toml`. That test does not check a runtime `--waivers` file, and it does not check duplicates.
 - Failure scenario: a consumer's waiver is written under a name that differs from its `consumers.toml` name, or a renewal is added as a second row with the same name. The renewal is discarded (or the old row is), the run keeps failing with a stale-pin, and the owner sees no line saying the waiver was unused.
 - Proposed disposition: `load_waivers` raises CoreError on a duplicate name; `main` writes a `pin-waiver-unused` note for each waiver whose name matched no report. Small change, with a test per case.
-- ast_checkable: True; fp_risk: low. Disposition: OPEN.
+- ast_checkable: True; fp_risk: low. Disposition: RESOLVED (see TRACKER.md).
 
 ## Checked and not reported
 

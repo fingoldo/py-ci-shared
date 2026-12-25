@@ -213,3 +213,79 @@ def test_the_repair_needs_a_py_ci_shared_checkout(monkeypatch: pytest.MonkeyPatc
 @pytest.mark.parametrize("line", ["python.exe: No module named py_ci_shared.host_gate_lock", "No module named 'py_ci_shared.host_gate_lock'", "python.exe: No module named host_gate_lock"])
 def test_the_vanished_lock_is_recognised_in_either_quoting(line: str) -> None:
     assert sp._LOCK_MISSING.search(line)
+
+
+def test_a_hook_whose_output_says_rejected_is_reported_after_one_run(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    """The word used to read as "the remote moved": the hook ran six times and the finding was never printed."""
+    runs = world.a.parent / "runs.txt"
+    finding = "FAILED tests/test_api.py::test_a_bad_token_is_rejected - assert 200 == 401"
+    world.hook(f'echo run >> "{runs.as_posix()}"\necho "{finding}"\necho "non-fast-forward, fetch first, cannot lock"\nexit 1\n')
+    _commit_file(world.a, "a.txt", "a\n", "a")
+    assert sp.sync_and_push(world.a, "master", logdir=world.logs) == sp.EXIT_HOOK_FAILED
+    assert runs.read_text(encoding="utf-8").split() == ["run"]
+    assert finding in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "line, moved",
+    [
+        (" ! [rejected]        HEAD -> master (fetch first)", True),
+        (" ! [rejected]        HEAD -> master (non-fast-forward)", True),
+        (" ! [remote rejected] HEAD -> master (cannot lock ref 'refs/heads/master': is at 1 but expected 2)", True),
+        (" ! [remote rejected] HEAD -> master (failed to lock)", True),
+        (" ! [remote rejected] HEAD -> master (incorrect old value provided)", True),
+        (" ! [remote rejected] HEAD -> master (protected branch hook declined)", False),
+        (" ! [remote rejected] HEAD -> master (pre-receive hook declined)", False),
+        ("error: failed to push some refs to 'origin'", False),
+        ("tests/test_block.py: the request was [rejected]", False),
+    ],
+)
+def test_only_gits_own_line_about_a_moved_ref_is_worth_a_retry(line: str, moved: bool) -> None:
+    out = f"To origin\n{line}\nerror: failed to push some refs to 'origin'\n"
+    assert (sp._REMOTE_MOVED.search(out) is not None) is moved
+
+
+def test_pushing_to_another_branch_than_the_checked_out_one_is_announced(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    _git(world.a, "checkout", "-q", "-b", "feature")
+    _commit_file(world.a, "f.txt", "f\n", "f")
+    assert sp.sync_and_push(world.a, "master", logdir=world.logs) == sp.EXIT_OK
+    assert capsys.readouterr().out.startswith("pushing the commit checked out here (feature) to origin/master\n")
+    assert world.origin_has("f.txt")
+    assert sp.sync_and_push(world.b, "master", logdir=world.logs) == sp.EXIT_OK
+    assert "checked out here" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("arrives", ["a deletion", "many files"])
+def test_a_merge_is_finished_after_a_hook_has_rewritten_a_file(world: World, arrives: str) -> None:
+    """``git add`` got the name of the deleted file, or more names than fit into a command line, and then staged nothing: "could not commit the merge after 3
+    tries"."""
+    _commit_file(world.b, "text.txt", "one\n", "text")
+    if arrives == "a deletion":
+        _git(world.b, "rm", "-q", "base.txt")
+    else:
+        folder = world.b / ("long_folder_name_" * 5)
+        folder.mkdir()
+        for number in range(400):
+            (folder / f"file_{number:03}.txt").write_text("x\n", encoding="utf-8")
+        _git(world.b, "add", "-A")
+    _git(world.b, "commit", "-q", "-m", "more")
+    _git(world.b, "push", "-q", "origin", "HEAD:master")
+    _commit_file(world.a, "mine.txt", "mine\n", "mine")
+    hook = world.a / ".git" / "hooks" / "pre-merge-commit"
+    hook.write_bytes(b"#!/bin/sh\ngrep -q fixed text.txt && git diff --quiet -- text.txt && exit 0\necho fixed > text.txt\nexit 1\n")
+    hook.chmod(0o755)
+    commit = world.a / ".git" / "hooks" / "pre-commit"
+    commit.write_bytes(hook.read_bytes())
+    commit.chmod(0o755)
+    assert sp.sync_and_push(world.a, "master", logdir=world.logs) == sp.EXIT_OK
+    assert run_git(world.origin, "show", "master:text.txt").stdout == b"fixed\n" and world.origin_has("mine.txt")
+    assert world.origin_has("base.txt") is (arrives != "a deletion")
+
+
+def test_a_line_ending_hook_that_rewrote_a_committed_file_ends_the_loop_at_once(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    """The push takes the commit, and the fix lies in the working tree: every retry ran all hooks again for the same answer."""
+    _commit_file(world.a, "a.txt", "a\n", "a")
+    world.hook('echo run >> .git/runs\necho fixed > a.txt\necho "mixed line ending....................Failed"\nexit 1\n')
+    assert sp.sync_and_push(world.a, "master", logdir=world.logs) == sp.EXIT_HOOK_FAILED
+    assert "rewrote files that are committed (a.txt): commit the fix" in capsys.readouterr().out
+    assert (world.a / ".git" / "runs").read_text(encoding="utf-8").split() == ["run"]

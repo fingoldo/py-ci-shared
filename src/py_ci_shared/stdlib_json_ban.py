@@ -31,13 +31,16 @@ from typing import Any, Optional, Union
 
 from ._core import Finding, ImportAliases, ParsedFile, ScanResult
 from ._core.node_index import walk as _fast_walk
-from ._gate_report import line_has_marker, report, scan_tree, skip_set
+from ._core.markers import has_marker
+from ._core.source import spelled_out
+from ._gate_report import report, scan_tree, skip_set
 
 __all__ = ["RULE", "REFRESH_FLAG", "find_stdlib_json_imports", "assert_no_stdlib_json"]
 
 RULE = "stdlib-json-import"
 REFRESH_FLAG = "--refresh-stdlib-json-baseline"
 MARKER = "stdlib-json-ok"
+_IMPORTERS = frozenset({"importlib.import_module", "__import__"})
 
 
 def _is_json(module: Optional[str]) -> bool:
@@ -53,10 +56,9 @@ def _imports(tree: ast.Module) -> list[tuple[int, str]]:
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and _is_json(node.module):
             out.append((node.lineno, f"from {node.module} import {', '.join(a.name for a in node.names)}"))
         elif isinstance(node, ast.Call) and node.args:
-            name = aliases.qualified_name(node) or ""
             arg = node.args[0]
-            if name in ("importlib.import_module", "__import__") and isinstance(arg, ast.Constant) and isinstance(arg.value, str) and _is_json(arg.value):
-                out.append((node.lineno, f"{name}({arg.value!r})"))
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and _is_json(arg.value):
+                out += [(node.lineno, f"{name}({arg.value!r})") for name in aliases.qualified_names(node) if name in _IMPORTERS]
     return sorted(out)
 
 
@@ -78,10 +80,10 @@ def _scan_findings(scan: ScanResult, allow: Mapping[str, str]) -> tuple[list[Fin
 
 
 def _file_hits(parsed: ParsedFile) -> list[tuple[int, str]]:
-    if "json" not in parsed.source:
+    if "json" not in spelled_out(parsed.source):
         return []  # an import and an import_module("json") literal both spell the module's name
-    lines = parsed.source.splitlines()
-    return [(line, text) for line, text in _imports(parsed.tree) if not line_has_marker(lines, line, MARKER)]
+    lines = parsed.lines
+    return [(line, text) for line, text in _imports(parsed.tree) if not has_marker(lines, MARKER, line, bare=True)]
 
 
 def _collect(
@@ -131,7 +133,7 @@ def assert_no_stdlib_json(
         findings,
         gate="stdlib-json-ban",
         flag=REFRESH_FLAG,
-        guidance="use orjson (or the project's orjson-backed shim) instead of stdlib json",
+        guidance="use orjson (or the project's orjson-backed shim) instead of stdlib json; accept an import with `# stdlib-json-ok: <reason>`",
         parsed_count=scan.parsed_count,
         problems=scan.unparsed,
         min_files=min_files,

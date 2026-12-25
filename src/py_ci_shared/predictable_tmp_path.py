@@ -4,12 +4,12 @@
 ``os.path.join(tempfile.gettempdir(), sha256(path).lock)``, has a predictable name that another local user can create or symlink
 first, so the owner's lock or cache can be hijacked. The fix is a per-user subdirectory, or ``mkdtemp``/``mkstemp``.
 
-Reported: a join, ``Path(...)`` or ``/`` expression with a ``gettempdir()`` operand, unless the enclosing function (module, for top-level code) calls
-``mkdtemp``/``mkstemp``, or a per-user value (``getuid``, ``getlogin``, ``getpass``, ``USERNAME``) flows into the path expression itself (directly or through
-a name assigned from one) and the same function also checks whose the folder is (``st_uid``) or that it is no link (``islink``). A user name alone is as
-predictable as none: another local user can create the folder first. A bare ``tempfile.mktemp()`` is always reported (a race by design). A merely unused
-``uid = os.getuid()`` does not exempt. Nearest correct code, not reported: a ``mkdtemp`` directory. A deliberate site is marked
-``# tmp-path-ok: <reason>`` on the line.
+Reported: a join, ``Path(...)``, ``/`` or formatted string (``f"{gettempdir()}/x"``, ``"%s/x" % gettempdir()``) with a ``gettempdir()`` operand, unless the
+code of the enclosing function (module, for top-level code) calls ``mkdtemp``/``mkstemp`` (the word in a comment or a docstring does not count), or a
+per-user value (``getuid``, ``getlogin``, ``getpass``, ``USERNAME``) flows into the path expression itself (directly or through a name assigned from one)
+and the same function also checks whose the folder is (``st_uid``) or that it is no link (``islink``). A user name alone is as predictable as none: another
+local user can create the folder first. A bare ``tempfile.mktemp()`` is always reported (a race by design). A merely unused ``uid = os.getuid()`` does not
+exempt. Nearest correct code, not reported: a ``mkdtemp`` directory. A deliberate site is marked ``# tmp-path-ok: <reason>`` on the line.
 
 Usage in a consumer's meta test::
 
@@ -22,15 +22,19 @@ Usage in a consumer's meta test::
 from __future__ import annotations
 
 import ast
+import re
+from collections import Counter
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Baseline, Finding, scan_python
-from ._core import child_nodes
+from ._core import child_nodes, nodes_of
 from ._core import walk as shared_walk
+from ._core.markers import has_marker, own_lines
 from ._core.scopes import Scope, iter_scopes
-from ._core.source import source_segment
+from ._core.shared_helpers import name_bindings
+from ._core.source import code_text, spelled_out, text_lines
 from ._core.unparse import unparse_stable
 
 __all__ = ["RULE", "assert_predictable_tmp_path", "find_predictable_tmp_path"]
@@ -44,41 +48,56 @@ _USER_MARKERS = ("getuid", "getlogin", "getpass", "USERNAME")
 _UNIQUE_MARKERS = ("mkdtemp", "mkstemp")
 _OWNER_CHECKS = ("st_uid", "islink")
 _BUILDER_NAMES = frozenset({"join", "Path", "PurePath"})
+_PLACEHOLDER_THEN_SEPARATOR = re.compile(r"%(?:\(\w+\))?s[\\/]")
+_SPLIT_TMP = re.compile(r"""/t?m?['"](?:\s|\\\r?\n|\#[^\n]*\n)+[rRbBuUfF]{0,2}['"]""")  # `"/" "tmp/app.lock"`: adjacent literals are one string
 _SOURCE_WORDS = ("tempdir", "/tmp", "mktemp")  # gettempdir and tempfile.tempdir; the literal /tmp and /tmp/...; tempfile.mktemp under any alias
 
 
-def _is_gettempdir(node: ast.AST) -> bool:
-    if not isinstance(node, ast.Call):
-        return False
-    func = node.func
-    return getattr(func, "attr", None) == "gettempdir" or getattr(func, "id", None) == "gettempdir"
+class _Tempfile:
+    """How one file spells the ``tempfile`` module: its names for the module, for ``mktemp`` and for ``gettempdir``, and the names assigned exactly once
+    to the shared temp directory (``t = tempfile.gettempdir()``)."""
+
+    def __init__(self, tree: ast.Module) -> None:
+        self.modules = {"tempfile"}
+        self.functions: dict[str, str] = {"gettempdir": "gettempdir"}  # local name -> function
+        for node in nodes_of(tree, ast.Import, ast.ImportFrom):
+            if isinstance(node, ast.Import):
+                self.modules.update(a.asname for a in node.names if a.name == "tempfile" and a.asname)
+            elif node.module == "tempfile" and not node.level:
+                for a in node.names:
+                    self.functions["mktemp" if a.name == "*" else a.asname or a.name] = "mktemp" if a.name == "*" else a.name
+        self.names: set[str] = set()
+        bound = Counter(name for name, _ in name_bindings(tree))
+        self.names = {name for name, value in name_bindings(tree) if bound[name] == 1 and self.is_shared_dir(value)}
+
+    def is_shared_dir(self, node: ast.AST) -> bool:
+        """The shared temp directory itself: ``gettempdir()``, ``tempfile.tempdir``, a name bound to one, or a literal ``/tmp`` path."""
+        if isinstance(node, ast.Call):
+            return getattr(node.func, "attr", None) == "gettempdir" or self.functions.get(getattr(node.func, "id", "")) == "gettempdir"
+        if isinstance(node, ast.Name):
+            return node.id in self.names
+        if isinstance(node, ast.Attribute):
+            return node.attr == "tempdir" and getattr(node.value, "id", "") in self.modules
+        # tmp-path-ok: the detector's own literal
+        return isinstance(node, ast.Constant) and isinstance(node.value, str) and (node.value == "/tmp" or node.value.startswith("/tmp/"))
+
+    def is_mktemp(self, node: ast.AST) -> bool:
+        """``tempfile.mktemp()`` under any import. ``tmp_path_factory.mktemp("x")`` is pytest's numbered-directory factory (unique, race-free), so a bare
+        ``.mktemp`` attribute is not enough."""
+        if not isinstance(node, ast.Call):
+            return False
+        func = node.func
+        if isinstance(func, ast.Name):
+            return self.functions.get(func.id) == "mktemp"
+        if not (isinstance(func, ast.Attribute) and func.attr == "mktemp"):
+            return False
+        return func.value.id in self.modules if isinstance(func.value, ast.Name) else getattr(func.value, "attr", "") == "tempfile"  # `pkg.tempfile.mktemp`
 
 
-def _tmp_names(tree: ast.Module) -> set[str]:
-    """Names assigned exactly once, to the shared temp directory (``t = tempfile.gettempdir()``)."""
-    counts: dict[str, int] = {}
-    tmp: set[str] = set()
-    for node in shared_walk(tree):
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    counts[target.id] = counts.get(target.id, 0) + 1
-                    if _is_tmp_source(node.value, set()):
-                        tmp.add(target.id)
-    return {name for name in tmp if counts[name] == 1}
-
-
-def _is_tmp_source(node: ast.AST, names: set[str]) -> bool:
-    """The shared temp directory itself: ``gettempdir()``, ``tempfile.tempdir``, a name bound to one, or a literal ``/tmp`` path."""
-    if _is_gettempdir(node):
-        return True
-    if isinstance(node, ast.Name):
-        return node.id in names
-    if isinstance(node, ast.Attribute):
-        return node.attr == "tempdir" and getattr(node.value, "id", "") == "tempfile"
-    if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
-        return False
-    return node.value == "/tmp" or node.value.startswith("/tmp/")  # tmp-path-ok: the detector's own literal
+def _is_formatted_path(node: ast.BinOp) -> bool:
+    """``"%s/app.lock" % gettempdir()``: a percent format in which a separator follows a placeholder. ``"using %s" % gettempdir()`` is a message."""
+    text = node.left.value if isinstance(node.op, ast.Mod) and isinstance(node.left, ast.Constant) else None
+    return isinstance(text, str) and bool(_PLACEHOLDER_THEN_SEPARATOR.search(text))
 
 
 def _builds_path(node: ast.AST) -> Optional[list[ast.AST]]:
@@ -87,7 +106,7 @@ def _builds_path(node: ast.AST) -> Optional[list[ast.AST]]:
         return list(node.args)
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format" and isinstance(node.func.value, ast.Constant):
         return [*node.args, *(k.value for k in node.keywords)]  # "{}/a.lock".format(gettempdir())
-    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.Add)):
+    if isinstance(node, ast.BinOp) and (isinstance(node.op, (ast.Div, ast.Add)) or _is_formatted_path(node)):
         return [node.left, node.right]
     if isinstance(node, ast.JoinedStr):
         return [v.value for v in node.values if isinstance(v, ast.FormattedValue)]
@@ -122,7 +141,7 @@ def _owner_map(tree: ast.Module) -> dict[int, Optional[ast.AST]]:
 
 
 def _enclosing_text_of(tree: ast.Module, source: str) -> Callable[[ast.AST], str]:
-    """A function ``node -> source of its innermost enclosing function``; module-level code gets the module-level statements only
+    """A function ``node -> code of its innermost enclosing function`` (no comments, no docstrings); module-level code gets the module-level statements only
     (a ``getlogin`` in one function does not make an unrelated module-level temp path per-user). One pass records each node's scope;
     a function's source is cut only when a candidate asks for it, so a file with many functions and few candidates costs no slicing."""
     scope_of = _owner_map(tree)
@@ -135,10 +154,7 @@ def _enclosing_text_of(tree: ast.Module, source: str) -> Callable[[ast.AST], str
         scope = scope_of[id(node)]
         key = id(scope) if scope is not None else 0
         if key not in texts:
-            if scope is not None:
-                texts[key] = source_segment(source, scope) or ""
-            else:
-                texts[key] = "\n".join(source_segment(source, s) or "" for s in module_stmts)
+            texts[key] = code_text(source, *(module_stmts if scope is None else [scope]))
         return texts[key]
 
     return text_of
@@ -165,69 +181,26 @@ def _has_user_marker(node: ast.AST) -> bool:
 
 def _user_names(tree: ast.Module) -> set[str]:
     """Names assigned from an expression that holds a per-user value (``uid = os.getuid()``)."""
-    out: set[str] = set()
-    for node in shared_walk(tree):
-        if isinstance(node, ast.Assign) and _has_user_marker(node.value):
-            out.update(t.id for t in node.targets if isinstance(t, ast.Name))
-    return out
+    return {name for name, value in name_bindings(tree) if _has_user_marker(value)}
 
 
-def _mktemp_bindings(tree: ast.Module) -> tuple[set[str], set[str], bool]:
-    """``(names bound to the tempfile module, names bound to tempfile.mktemp, star-imported)`` from the file's imports.
-
-    ``tmp_path_factory.mktemp("x")`` is pytest's numbered-directory factory (unique, race-free); only a call that resolves to
-    ``tempfile.mktemp`` is the racy one, so a bare ``.mktemp`` attribute is not enough."""
-    modules: set[str] = set()
-    funcs: set[str] = set()
-    star = False
-    for node in shared_walk(tree):
-        if isinstance(node, ast.Import):
-            modules.update((a.asname or a.name) for a in node.names if a.name == "tempfile")
-        elif isinstance(node, ast.ImportFrom) and node.module == "tempfile" and not node.level:
-            for a in node.names:
-                if a.name == "mktemp":
-                    funcs.add(a.asname or a.name)
-                elif a.name == "*":
-                    star = True
-    return modules, funcs, star
-
-
-def _is_mktemp_call(node: ast.AST, bindings: tuple[set[str], set[str], bool]) -> bool:
-    if not isinstance(node, ast.Call):
-        return False
-    modules, funcs, star = bindings
-    func = node.func
-    if isinstance(func, ast.Name):
-        return func.id in funcs or (star and func.id == "mktemp")
-    if isinstance(func, ast.Attribute) and func.attr == "mktemp":
-        value = func.value
-        if isinstance(value, ast.Name):
-            return value.id in modules
-        return isinstance(value, ast.Attribute) and value.attr == "tempfile"  # `pkg.tempfile.mktemp`
-    return False
-
-
-def _tmp_bearing(tree: ast.Module, names: set[str]) -> set[int]:
+def _tmp_bearing(tree: ast.Module, tempfile: _Tempfile) -> set[int]:
     """The ids of the nodes whose subtree holds a temp-directory source. Computed once, children before parents (the breadth-first walk reversed),
     so a long ``+`` chain is one pass and not one subtree walk per operator."""
     has_tmp: set[int] = set()
     for node in reversed(list(shared_walk(tree))):
-        if _is_tmp_source(node, names) or any(id(child) in has_tmp for child in child_nodes(node)):
+        if tempfile.is_shared_dir(node) or any(id(child) in has_tmp for child in child_nodes(node)):
             has_tmp.add(id(node))
     return has_tmp
 
 
 def _findings_in(tree: ast.Module, rel: str, source: str) -> list[Finding]:
-    lines = source.splitlines()
+    lines = text_lines(source)
     enclosing_text = _enclosing_text_of(tree, source)
-    names = _tmp_names(tree)
     user_names = _user_names(tree)
-    bindings = _mktemp_bindings(tree)
-
-    def is_mktemp(n: ast.AST) -> bool:
-        return _is_mktemp_call(n, bindings)
-
-    has_tmp = _tmp_bearing(tree, names)
+    tempfile = _Tempfile(tree)
+    is_mktemp = tempfile.is_mktemp
+    has_tmp = _tmp_bearing(tree, tempfile)
     candidates: list[ast.AST] = []
     for node in shared_walk(tree):
         operands = _builds_path(node)
@@ -244,7 +217,7 @@ def _findings_in(tree: ast.Module, rel: str, source: str) -> list[Finding]:
             continue  # `Path(gettempdir()) / "x"`: one finding for the whole expression, not one per nested builder
         line_no = getattr(node, "lineno", 0)
         line = lines[line_no - 1] if 0 < line_no <= len(lines) else ""
-        if SUPPRESSION in line:
+        if has_marker(lines, SUPPRESSION, *own_lines(node)):
             continue
         enclosing = enclosing_text(node)
         if not is_mktemp(node) and (
@@ -289,7 +262,8 @@ def find_predictable_tmp_path(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: list[Finding] = []
     for parsed in scan:
-        if not any(word in parsed.source for word in _SOURCE_WORDS):
+        text = spelled_out(parsed.source)
+        if not any(word in text for word in _SOURCE_WORDS) and not _SPLIT_TMP.search(text):
             continue  # a shared-temp source, a /tmp literal and a mktemp call each spell one of these words
         out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source))
     return sorted(out, key=lambda f: (f.path, f.line))

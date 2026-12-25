@@ -2,9 +2,10 @@
 """Warn-only security-lint check for the pre-commit hook.
 
 Runs ``bandit -ll`` (medium+ severity, matching the CI step) over the staged Python
-files under the project's source path and ALWAYS exits 0, so findings surface
+files under the project's source path and exits 0 whatever it finds, so findings surface
 locally as WARNINGS at commit time instead of only showing up later in the CI
-artifact.
+artifact. An option it does not know, or ``--src-path`` without a value, exits 2: such a
+hook would scan nothing, and pre-commit does not show the output of one that exits 0.
 
 Never blocks the commit and never rewrites anything -- bandit has no auto-fix mode.
 
@@ -28,6 +29,8 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from typing import Optional
+
+from ._core.command_line import usage_error, wrong_options
 
 __all__ = ["main", "pop_option", "resolve_src_files", "select_src_files"]
 
@@ -108,7 +111,11 @@ def _tool_installed(module: str) -> bool:
 
 def main(argv: "Optional[Sequence[str]]" = None) -> int:
     """Run bandit at medium severity and above on the staged source files and print the findings as warnings; exits 0 even when it finds something."""
-    files = resolve_src_files(sys.argv[1:] if argv is None else argv, "bandit-warn")
+    args = list(sys.argv[1:] if argv is None else argv)
+    wrong = wrong_options(args, "--src-path")
+    if wrong:
+        return usage_error("bandit-warn", wrong)
+    files = resolve_src_files(args, "bandit-warn")
     if not files:
         return 0
     if not _tool_installed("bandit"):

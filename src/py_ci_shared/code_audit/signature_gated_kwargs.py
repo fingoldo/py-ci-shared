@@ -1,9 +1,11 @@
-"""(internal) part of pyutilz.dev.code_audit; see package __init__ for docs."""
+"""(internal) part of py_ci_shared.code_audit; see package __init__ for docs."""
 
 from __future__ import annotations
 
 import ast
 from .._core.ast_try import TRY_NODES
+from .._core.aliases import ImportAliases
+from .._core.shared_helpers import ASSIGNMENTS, assigned_names, name_bindings, stored_targets
 from pathlib import Path
 
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
@@ -16,32 +18,29 @@ __all__ = ["scan_signature_gated_kwarg_drops"]
 _REPORTING_CALLS = frozenset({"warn", "warning", "error", "exception", "critical", "log", "print", "fail", "raise_for_status"})
 
 
-def _signature_parameter_names(node: ast.AST) -> bool:
+def _signature_parameter_names(node: ast.AST, aliases: ImportAliases) -> bool:
     """True if *node* is ``inspect.signature(...).parameters``, or ``set``/``list``/``dict`` of it."""
     if isinstance(node, ast.Call):
-        return any(_signature_parameter_names(arg) for arg in node.args)
+        return any(_signature_parameter_names(arg, aliases) for arg in node.args)
     if isinstance(node, ast.Attribute) and node.attr == "parameters":
-        inner = node.value
-        return isinstance(inner, ast.Call) and isinstance(inner.func, ast.Attribute) and inner.func.attr == "signature"
+        return isinstance(node.value, ast.Call) and aliases.is_called(node.value, "signature")
     return False
 
 
-def _parameter_set_names(fn: ast.AST) -> set[str]:
+def _parameter_set_names(fn: ast.AST, aliases: ImportAliases) -> set[str]:
     """Local names bound to a signature's parameter names inside *fn*."""
     out: set[str] = set()
     for node in walk_nodes(fn):
-        if isinstance(node, ast.Assign) and _signature_parameter_names(node.value):
-            out |= {t.id for t in node.targets if isinstance(t, ast.Name)}
+        if isinstance(node, ASSIGNMENTS):
+            out |= {name for name, value in assigned_names(node) if _signature_parameter_names(value, aliases)}
         elif isinstance(node, TRY_NODES):
             # `try: params = set(signature(x).parameters)  except (ValueError, TypeError): params = set()`
             for handler in node.handlers:
-                for sub in walk_nodes(handler):
-                    if isinstance(sub, ast.Assign):
-                        out |= {t.id for t in sub.targets if isinstance(t, ast.Name) and t.id in out}
+                out |= {name for name, _ in name_bindings(handler) if name in out}
     return out
 
 
-def _gated_parameter(test: ast.expr, parameter_sets: set[str]) -> str:
+def _gated_parameter(test: ast.expr, parameter_sets: set[str], aliases: ImportAliases) -> str:
     """The literal name a membership test gates on, for ``"thinking" in provider_params``, else ``""``."""
     if not (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.In)):
         return ""
@@ -50,7 +49,7 @@ def _gated_parameter(test: ast.expr, parameter_sets: set[str]) -> str:
         return ""
     if isinstance(right, ast.Name) and right.id in parameter_sets:
         return left.value
-    if _signature_parameter_names(right):
+    if _signature_parameter_names(right, aliases):
         return left.value
     return ""
 
@@ -58,25 +57,20 @@ def _gated_parameter(test: ast.expr, parameter_sets: set[str]) -> str:
 def _passes_the_value_on(body: list[ast.stmt], name: str) -> bool:
     """True if *body* forwards the gated argument: ``kwargs["thinking"] = thinking`` or ``kwargs.update(...)``."""
     for node in walk_nodes(ast.Module(body=body, type_ignores=[])):
-        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Subscript) for t in node.targets):
+        if any(isinstance(part, ast.Subscript) for part in stored_targets(node)):
             return True
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("update", "setdefault", "append"):
             return True
-        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
+        if any(bound == name for bound, _ in assigned_names(node)):
             return True
     return False
 
 
-def _says_something(body: list[ast.stmt]) -> bool:
+def _says_something(body: list[ast.stmt], aliases: ImportAliases) -> bool:
     """True if *body* reports the drop: a log/warn/print call, or a raise."""
     for node in walk_nodes(ast.Module(body=body, type_ignores=[])):
-        if isinstance(node, ast.Raise):
+        if isinstance(node, ast.Raise) or (isinstance(node, ast.Call) and aliases.is_called(node, _REPORTING_CALLS)):
             return True
-        if isinstance(node, ast.Call):
-            func = node.func
-            named = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
-            if named in _REPORTING_CALLS:
-                return True
     return False
 
 
@@ -112,12 +106,13 @@ def scan_signature_gated_kwarg_drops(
         for fn in walk_tree(tree):
             if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
-            parameter_sets = _parameter_set_names(fn)
+            aliases = ImportAliases.from_tree(tree)
+            parameter_sets = _parameter_set_names(fn, aliases)
             for node in walk_nodes(fn):
                 # A gate whose negative branch reports the drop is the fix, not the defect; a silent else is still a drop.
-                if not isinstance(node, ast.If) or _says_something(node.orelse):
+                if not isinstance(node, ast.If) or _says_something(node.orelse, aliases):
                     continue
-                name = _gated_parameter(node.test, parameter_sets)
+                name = _gated_parameter(node.test, parameter_sets, aliases)
                 if not name or not _passes_the_value_on(node.body, name):
                     continue
                 findings.append(

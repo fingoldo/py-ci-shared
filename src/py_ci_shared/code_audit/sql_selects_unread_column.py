@@ -1,4 +1,4 @@
-"""(internal) part of pyutilz.dev.code_audit; see package __init__ for docs."""
+"""(internal) part of py_ci_shared.code_audit; see package __init__ for docs."""
 
 from __future__ import annotations
 
@@ -6,16 +6,16 @@ import ast
 import re
 from pathlib import Path
 
+from .._core.shared_helpers import assigned_names
+from .._core.sql_text import executed_sql
 from ._base import (
     walk_tree,
     Finding,
     _DEFAULT_EXCLUDE_DIRS,
     _iter_py_files,
     _line_text,
-    _module_sql_constants,
     _read_src_lines,
     _safe_parse,
-    _sql_text,
     walk_nodes,
 )
 
@@ -114,24 +114,18 @@ def _from_cursor(expr: ast.expr, cursor_names: "set[str]") -> bool:
 _SELECT_CALLS = frozenset({"execute", "execute_query", "fetch", "fetchall", "query"})
 
 
-def _executed_selects(func: ast.AST, constants: dict[str, str]) -> tuple[list[tuple[list[str], int]], set[str]]:
+def _executed_selects(func: ast.AST, tree: ast.Module) -> tuple[list[tuple[list[str], int]], set[str]]:
     """Return the SELECT lists ``func`` executes (with their call lines) and the cursor names they run on."""
     executed: list[tuple[list[str], int]] = []
     cursor_names: set[str] = set()
     for node in walk_nodes(func):
-        if not isinstance(node, ast.Call):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in _SELECT_CALLS):
             continue
-        callee = node.func
-        if not (isinstance(callee, ast.Attribute) and callee.attr in _SELECT_CALLS):
-            continue
-        if not node.args:
-            continue
-        sql = _sql_text(node.args[0], constants)
-        columns = _select_columns(sql) if sql else None
+        columns = _select_columns(executed_sql(node, tree))
         if columns:
             executed.append((columns, node.lineno))
-            if isinstance(callee.value, ast.Name):
-                cursor_names.add(callee.value.id)
+            if isinstance(node.func.value, ast.Name):
+                cursor_names.add(node.func.value.id)
     return executed, cursor_names
 
 
@@ -141,8 +135,7 @@ def _row_names_of_query(func: ast.AST, cursor_names: set[str]) -> set[str]:
     # unrelated `lo, hi = compute()` was reported as "this query fetches `name`".
     row_names: set[str] = set()
     for node in walk_nodes(func):
-        if isinstance(node, ast.Assign) and node.targets and isinstance(node.targets[0], ast.Name) and _from_cursor(node.value, cursor_names):
-            row_names.add(node.targets[0].id)
+        row_names.update(name for name, value in assigned_names(node) if _from_cursor(value, cursor_names))
     return row_names
 
 
@@ -210,14 +203,13 @@ def scan_sql_selects_unread_column(
         tree = _safe_parse(py)
         if tree is None:
             continue
-        constants = _module_sql_constants(tree)
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
 
         for func in walk_tree(tree):
             if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
-            executed, cursor_names = _executed_selects(func, constants)
+            executed, cursor_names = _executed_selects(func, tree)
             if len(executed) != 1:
                 # More than one SELECT in a function, and this cannot say which unpacking belongs
                 # to which query without following the cursor. Silence beats a coin flip.

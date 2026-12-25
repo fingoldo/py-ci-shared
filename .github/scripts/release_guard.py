@@ -7,6 +7,11 @@
   still running, fails when it failed or never ran.
 * ``prepare VERSION [--write | --check]``: bring pyproject, ``__version__``, the README install tag, the reusable workflows' default ref and the
   ``since`` of every not-yet-published module to ``VERSION`` (dry run by default; ``--check`` exits 1 while anything still differs). Run it BEFORE tagging.
+  Outside CI it first runs the fast blocking hook (ruff) over the tree and exits 1 when that fails, with nothing written; and it warns when this clone lacks
+  the git hooks, because then no local check ran on the commits being released.
+* ``tag VERSION [--push]``: the step after the prepared commit. It checks the commit once more, waits until self-ci has passed on it and only then makes
+  the annotated tag. v1.23.27 was tagged four seconds after its commit was pushed, and self-ci turned red ten minutes later.
+* ``published --repo R``: the published release tags, one per line. ``adoption_matrix --published`` reads them, so both ask one question in one place.
 * ``version`` (used by ``tests/test_release_version.py``): the declared version is ahead of every release tag, or
   is exactly the release whose tagged commit is ``HEAD``.
 
@@ -225,28 +230,34 @@ _RELEASE_PAGE_SIZE = 100
 _MAX_RELEASE_PAGES = 50
 
 
+def _token() -> str:
+    return os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+
+
 def _release_tag_names(api: Callable[[str], Any], repo: str) -> list[str]:
-    """Tag names of every GitHub release of *repo*, all pages: a target older than the newest page must still be found (46-F22).
+    """Tag names of every published GitHub release of *repo*, all pages: a target older than the newest page must still be found (46-F22). A draft and a
+    pre-release are no published release, and a token that may push gets both in the answer.
 
     Raises OSError past the page cap, so a caller treats the listing as unreadable rather than as complete."""
     names: list[str] = []
     for page in range(1, _MAX_RELEASE_PAGES + 1):
         batch = api(f"repos/{repo}/releases?per_page={_RELEASE_PAGE_SIZE}&page={page}")
-        names.extend(r.get("tag_name", "") for r in batch)
+        names.extend(r.get("tag_name", "") for r in batch if not (r.get("draft") or r.get("prerelease")))
         if len(batch) < _RELEASE_PAGE_SIZE:
             return names
     raise OSError(f"more than {_MAX_RELEASE_PAGES * _RELEASE_PAGE_SIZE} releases; the listing is not complete")
 
 
 def _published_release(repo: str, token: str, tags: Sequence[str]) -> Optional[str]:
-    """The newest tag that has a GitHub release (a tag whose Release run failed is not one), or ``None`` when the API cannot be read.
+    """The newest tag that has a published GitHub release (a tag whose Release run failed is not one), ``v0.0.0`` in a repository without release tags.
 
-    No fallback to local tags: a tag that was never published would be blamed as the newest release."""
+    ``None`` when that is unknown: the API cannot be read, or it lists no release although *tags* holds release tags. A local tag is never the answer, because
+    it may be one that was never published."""
     try:
         names = _release_tag_names(_github(token), repo)
     except OSError:
         return None
-    return highest(names) or highest(tags) or "v0.0.0"
+    return highest(names) if highest(tags) or highest(names) else "v0.0.0"
 
 
 def run_prep(repo_dir: Path, version: str, published_tag: str, *, write: bool) -> list[str]:
@@ -396,9 +407,8 @@ def _release_names(args: argparse.Namespace) -> Optional[list[str]]:
     """Tag names with a GitHub release, or ``None`` when ``--repo`` was not given or the API cannot be read."""
     if not getattr(args, "repo", None):
         return None
-    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
     try:
-        return _release_tag_names(_github(token), args.repo)
+        return _release_tag_names(_github(_token()), args.repo)
     except OSError:
         return None
 
@@ -415,23 +425,67 @@ def _warn_failed_legs(api: Callable[[str], Any], args: argparse.Namespace) -> No
         _say(f"::warning title=failed leg in a green run::{name}")
 
 
+#: The hook of ``.pre-commit-config.yaml`` that needs seconds and no network. mypy over three platforms is the business of ``release_local.py``.
+_TREE_HOOK = "ruff-blocking"
+
+
+def _checks_here(repo_dir: Path) -> bool:
+    """Whether the local checks belong to this run: not in CI, which starts the same tools itself, and not in a directory without a hook configuration."""
+    return not os.environ.get("CI") and (repo_dir / ".pre-commit-config.yaml").is_file()
+
+
+def _tree_problem(repo_dir: Path) -> Optional[str]:
+    """Why this tree must not get a tag: the fast blocking hook rejects it, or cannot run. v1.23.27 was tagged on a commit that the hook rejects, and
+    self-ci said so when the tag was already pushed: a spent version."""
+    if not _checks_here(repo_dir):
+        return None
+    command = [sys.executable, "-m", "pre_commit", "run", _TREE_HOOK, "--all-files"]
+    shown = " ".join(["python", *command[1:]])
+    try:
+        out = subprocess.run(command, cwd=repo_dir, capture_output=True, encoding="utf-8", errors="replace", check=False, timeout=600)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"`{shown}` could not run ({type(exc).__name__}), so nothing says that this tree may be released"
+    return None if out.returncode == 0 else f"`{shown}` fails on the tree to be released:\n{(out.stdout + out.stderr).strip()}"
+
+
+def _hooks_warning(repo_dir: Path) -> Optional[str]:
+    """What ``install_safe_hook --check`` says about this clone, or ``None``. Run as a program, because this script imports the standard library only."""
+    if not _checks_here(repo_dir):
+        return None
+    path = os.pathsep.join(p for p in (str((repo_dir / "src").resolve()), os.environ.get("PYTHONPATH")) if p)
+    env = {**os.environ, "PYTHONPATH": path, "PYTHONIOENCODING": "utf-8"}
+    try:
+        out = subprocess.run(
+            [sys.executable, "-m", "py_ci_shared.install_safe_hook", "--check"], cwd=repo_dir, env=env, capture_output=True, encoding="utf-8", errors="replace", check=False, timeout=60
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"the git hooks of this clone could not be checked ({type(exc).__name__})"
+    if out.returncode == 0:
+        return None
+    return " ".join(out.stdout.split()) or (out.stderr.strip().splitlines() or ["the git hooks of this clone could not be checked"])[-1]
+
+
 def _main_prepare(args: argparse.Namespace) -> int:
     repo_dir = Path(args.repo_dir)
-    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
     tags = _git_tags(repo_dir)
-    published = args.published or _published_release(args.repo, token, tags)
+    published = args.published or _published_release(args.repo, _token(), tags)
     if published is not None and not published.startswith("v"):
         published = f"v{published}"  # --published takes X.Y.Z as the error message says, or the tag
     if published is not None and release_key(published) == release_key(f"v{args.version}"):
         # verify re-runs after the release was published: check against the release before it (46-T2)
         published = previous_release(args.version, tags)
     if published is None:
-        _say(f"::error::cannot read the GitHub releases of {args.repo}, so the newest published release is unknown: re-run this job, or pass --published X.Y.Z")
+        why = "GitHub could not be read, or lists no vX.Y.Z release although release tags exist"
+        _say(f"::error::the newest published release of {args.repo} is unknown ({why}): re-run this job, or pass --published X.Y.Z")
         return 2
     taken = _origin_tag_problem(repo_dir, f"v{args.version}", allow_head=not args.write)
     if taken:
         _say(f"::error::{taken}")
         return 2
+    rejected = _tree_problem(repo_dir)
+    if rejected:
+        _say(f"::error::{rejected}")
+        return 1
     try:
         changed = run_prep(repo_dir, args.version, published, write=args.write)
     except ValueError as exc:
@@ -439,7 +493,70 @@ def _main_prepare(args: argparse.Namespace) -> int:
         return 2
     verb = "wrote" if args.write else "would change"
     _say(f"release {args.version} (newest published: {published}): " + (f"{verb} {', '.join(changed)}" if changed else "nothing differs, ready to tag"))
+    hooks = _hooks_warning(repo_dir)
+    if hooks:
+        _say(f"::warning::{hooks}")
     return 1 if (args.check and changed) else 0
+
+
+def _main_ci_green(args: argparse.Namespace) -> int:
+    bad = sha_problem(args.sha)
+    if bad:
+        _say(f"::error::{bad}")
+        return 2
+    api = _github(_token())
+    try:
+        state, why = wait_for_ci(api, args.repo, args.sha, workflow=args.workflow, wait=args.wait, poll=args.poll)
+    except urllib.error.HTTPError as exc:  # a client error (a wrong repository name, a token without access): a verdict line, not a traceback (46-F23)
+        _say(f"::error::GitHub API refused the request for {args.repo} ({exc.code}): check the repository name and GH_TOKEN")
+        return 1
+    _say(why if state == "green" else f"::error::{why}")
+    if state == "green":
+        _warn_failed_legs(api, args)
+    return 0 if state == "green" else 1
+
+
+def _main_published(args: argparse.Namespace) -> int:
+    api = _github(_token())
+    try:
+        names = _release_tag_names(lambda path: _api_with_retries(api, path, time.sleep), args.repo)
+    except (OSError, TransientApiError) as exc:
+        sys.stderr.write(f"::error::cannot read the GitHub releases of {args.repo}: {exc}\n")  # the list goes to stdout, often into a file
+        return 1
+    for tag in release_tags(names):
+        _say(tag)
+    return 0
+
+
+def _main_tag(args: argparse.Namespace) -> int:
+    """Tag ``HEAD`` when it is the prepared commit of the release and self-ci has passed on it."""
+
+    def git(*words: str) -> "subprocess.CompletedProcess[str]":
+        return subprocess.run(["git", *words], cwd=args.repo_dir, capture_output=True, encoding="utf-8", errors="replace", check=False, timeout=300)
+
+    tag = f"v{args.version}"
+    if git("status", "--porcelain", "--untracked-files=no").stdout.strip():
+        _say(f"::error::{tag} would name HEAD, and this checkout has changes that are not in it: commit them first")
+        return 2
+    args.sha = git("rev-parse", "HEAD").stdout.strip()
+    refused = _main_prepare(args) or _main_ci_green(args)
+    if refused:
+        _say(f"::error::{tag} was not made")
+        return refused
+    steps = [["tag", "-a", tag, "-m", f"Release {tag}", args.sha], ["push", "origin", f"refs/tags/{tag}"]]
+    for words in steps if args.push else steps[:1]:
+        done = git(*words)
+        if done.returncode:
+            _say(f"::error::git {' '.join(words[:2])} failed: {done.stderr.strip()}")
+            return 1
+    _say(f"{tag} is {'pushed' if args.push else 'made; publish it with: git ' + ' '.join(steps[1])}")
+    return 0
+
+
+def _add_ci_options(parser: argparse.ArgumentParser, wait: float) -> None:
+    parser.add_argument("--workflow", default="self-ci.yml")
+    parser.add_argument("--wait", type=float, default=wait, help="seconds to keep polling while the run is in progress (default: %(default)s)")
+    parser.add_argument("--poll", type=float, default=30.0)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -453,35 +570,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ci = sub.add_parser("ci-green")
     ci.add_argument("--repo", required=True)
     ci.add_argument("--sha", required=True)
-    ci.add_argument("--workflow", default="self-ci.yml")
-    ci.add_argument("--wait", type=float, default=0.0, help="seconds to keep polling while the run is in progress")
-    ci.add_argument("--poll", type=float, default=30.0)
-    prep = sub.add_parser("prepare")
-    prep.add_argument("version", help="X.Y.Z, the release about to be tagged")
-    prep.add_argument("--repo-dir", default=".")
-    prep.add_argument("--repo", default="fingoldo/py-ci-shared")
-    prep.add_argument("--published", help="newest PUBLISHED release tag (default: the newest GitHub release)")
+    _add_ci_options(ci, wait=0.0)
+    sub.add_parser("published").add_argument("--repo", default="fingoldo/py-ci-shared")
+    prep, tag = sub.add_parser("prepare"), sub.add_parser("tag")
+    for p in (prep, tag):
+        p.add_argument("version", help="X.Y.Z, the release about to be tagged")
+        p.add_argument("--repo-dir", default=".")
+        p.add_argument("--repo", default="fingoldo/py-ci-shared")
+        p.add_argument("--published", help="newest PUBLISHED release tag (default: the newest GitHub release)")
+    _add_ci_options(tag, wait=5400.0)
+    tag.add_argument("--push", action="store_true", help="push the tag too, which starts release.yml")
+    tag.set_defaults(write=False, check=True)
     mode = prep.add_mutually_exclusive_group()
     mode.add_argument("--write", action="store_true", help="write the edits")
     mode.add_argument("--check", action="store_true", help="exit 1 while any file still differs")
     args = parser.parse_args(argv)
-    if args.cmd == "prepare":
-        return _main_prepare(args)
-    if args.cmd == "ci-green":
-        bad = sha_problem(args.sha)
-        if bad:
-            _say(f"::error::{bad}")
-            return 2
-        token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
-        try:
-            state, why = wait_for_ci(_github(token), args.repo, args.sha, workflow=args.workflow, wait=args.wait, poll=args.poll)
-        except urllib.error.HTTPError as exc:  # a client error (a wrong repository name, a token without access): a verdict line, not a traceback (46-F23)
-            _say(f"::error::GitHub API refused the request for {args.repo} ({exc.code}): check the repository name and GH_TOKEN")
-            return 1
-        _say(why if state == "green" else f"::error::{why}")
-        if state == "green":
-            _warn_failed_legs(_github(token), args)
-        return 0 if state == "green" else 1
+    commands = {"prepare": _main_prepare, "ci-green": _main_ci_green, "tag": _main_tag, "published": _main_published}
+    if args.cmd in commands:
+        return commands[args.cmd](args)
     tags = _git_tags(Path(args.repo_dir))
     if args.cmd == "major-move":
         problem = major_move_problem(args.tag, tags)

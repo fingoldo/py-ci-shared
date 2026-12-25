@@ -78,6 +78,7 @@ from ._core.outcome import refreshed_skip
 from ._core import Baseline, CoreError, Finding, child_nodes, scan_python
 from ._core import walk as shared_walk
 from ._core.shared_helpers import is_type_checking_test as _is_type_checking
+from ._core.source import text_lines
 
 __all__ = [
     "DEFAULT_SKIP_DECORATORS",
@@ -289,7 +290,7 @@ def _stmt_starts(tree: ast.Module) -> "set[int]":
 
 
 def _pragma_lines(source: str) -> "set[int]":
-    return {i for i, line in enumerate(source.splitlines(), 1) if _PRAGMA.search(line)}
+    return {i for i, line in enumerate(text_lines(source), 1) if _PRAGMA.search(line)}
 
 
 @dataclass

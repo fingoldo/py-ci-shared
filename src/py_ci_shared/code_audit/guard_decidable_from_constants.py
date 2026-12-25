@@ -1,10 +1,11 @@
-"""(internal) part of pyutilz.dev.code_audit; see package __init__ for docs."""
+"""(internal) part of py_ci_shared.code_audit; see package __init__ for docs."""
 
 from __future__ import annotations
 
 import ast
 from pathlib import Path
 
+from .._core.shared_helpers import assigned_names, constant_of
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, _subscript_index
 
 __all__ = ["scan_guard_decidable_from_constants"]
@@ -83,33 +84,33 @@ def _externally_written_names(trees: dict[str, ast.Module]) -> tuple[set[str], d
     subscript_keys: dict[str, set[str]] = {}
     for rel, tree in trees.items():
         for node in walk_tree(tree):
-            _collect_external_write(rel, node, written, subscript_keys)
+            _collect_external_write(rel, node, written, subscript_keys, tree)
     return written, subscript_keys
 
 
-def _collect_external_write(rel: str, node: ast.AST, written: set[str], subscript_keys: dict[str, set[str]]) -> None:
+def _collect_external_write(rel: str, node: ast.AST, written: set[str], subscript_keys: dict[str, set[str]], tree: ast.Module) -> None:
     """Record the names one AST node writes from outside its defining module."""
     if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
         written.add(node.attr)
     elif isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store):
-        index = _subscript_index(node)
-        if isinstance(index, ast.Constant) and isinstance(index.value, str):
+        index = constant_of(_subscript_index(node), tree)
+        if index is not None and isinstance(index.value, str):
             # Per FILE. A string-keyed store is evidence about a name only where the two can
             # plausibly be the same thing; collected package-wide, `d['_ENABLED'] = 1` in an
             # unrelated module silenced `if _ENABLED:` everywhere.
             subscript_keys.setdefault(rel, set()).add(index.value)
     elif isinstance(node, ast.Call):
-        _collect_call_writes(node, written)
+        _collect_call_writes(node, written, tree)
 
 
-def _collect_call_writes(node: ast.Call, written: set[str]) -> None:
+def _collect_call_writes(node: ast.Call, written: set[str], tree: ast.Module) -> None:
     """Record names bound by a setattr/setdefault/update-style call."""
     func = node.func
     name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
-    if name in {"setattr", "delattr", "setdefault", "update", "monkeypatch"}:
-        for arg in node.args:
-            if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-                written.add(arg.value)
+    if name in {"setattr", "delattr", "setdefault", "update", "monkeypatch", "patch", "object", "multiple"}:
+        named = [constant_of(arg, tree) for arg in node.args]
+        # ``patch("mod._ENABLED", ...)`` names the module in front of what it replaces.
+        written.update(name.value.rpartition(".")[2] for name in named if name is not None and isinstance(name.value, str))
         # Keyword names count only for these rebinding calls: read from EVERY call,
         # an ordinary `helper(_ENABLED=1)` anywhere in the tree exempted the constant.
         for kw in node.keywords:
@@ -117,34 +118,18 @@ def _collect_call_writes(node: ast.Call, written: set[str]) -> None:
                 written.add(kw.arg)
 
 
-def _assignment_targets(stmt: ast.stmt) -> tuple[list[ast.expr], ast.expr | None]:
-    """The assignment targets and bound value of a plain or annotated module-level assignment."""
-    if isinstance(stmt, ast.Assign):
-        return list(stmt.targets), stmt.value
-    if isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
-        return [stmt.target], stmt.value
-    return [], None
-
-
-def _module_constants(tree: ast.Module) -> dict[str, object]:
+def _fixed_private_literals(tree: ast.Module) -> dict[str, object]:
     """Module-level names bound exactly once, to a literal, and shadowed by nothing."""
     counts, params = _all_bindings(tree)
     constants: dict[str, object] = {}
-    for stmt in tree.body:
-        targets, value = _assignment_targets(stmt)
-        for target in targets:
-            if not isinstance(target, ast.Name) or not isinstance(value, ast.Constant):
-                continue
-            # Underscore-private only. A PUBLIC module-level name is a configuration knob any
-            # importer can set -- `browser.undetectable = True` before calling `start_selenium()`
-            # is exactly how this package's own selenium module is driven -- and an attribute
-            # write from another file is invisible to a single-module AST walk. Reported
-            # unrestricted, that one pattern supplied eight of this rule's first eight hits.
-            if not target.id.startswith("_"):
-                continue
-            if counts.get(target.id, 0) != 1 or target.id in params:
-                continue
-            constants[target.id] = value.value
+    for name, value in (pair for stmt in tree.body for pair in assigned_names(stmt)):
+        # Underscore-private only. A PUBLIC module-level name is a configuration knob any
+        # importer can set -- `browser.undetectable = True` before calling `start_selenium()`
+        # is exactly how this package's own selenium module is driven -- and an attribute
+        # write from another file is invisible to a single-module AST walk. Reported
+        # unrestricted, that one pattern supplied eight of this rule's first eight hits.
+        if isinstance(value, ast.Constant) and name.startswith("_") and counts.get(name, 0) == 1 and name not in params:
+            constants[name] = value.value
 
     for node in walk_tree(tree):
         if isinstance(node, ast.Global):
@@ -195,7 +180,7 @@ def scan_guard_decidable_from_constants(
         if tree is None:
             continue
         excluded = externally_written | subscript_keys.get(rel, set())
-        constants = {n: v for n, v in _module_constants(tree).items() if n not in excluded}
+        constants = {n: v for n, v in _fixed_private_literals(tree).items() if n not in excluded}
         if not constants:
             continue
         src_lines = _read_src_lines(py)

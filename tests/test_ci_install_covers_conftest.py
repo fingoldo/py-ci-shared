@@ -203,9 +203,12 @@ def test_uv_lock_provides_everything_in_it(tmp_path: Path) -> None:
     assert _findings(root) == []
 
 
-def test_uv_sync_without_a_lock_cannot_be_evaluated(tmp_path: Path) -> None:
-    root = _repo(tmp_path, {".github/workflows/ci.yml": _job("uv sync")})
-    assert set(_missing(root).values()) == {gate.RULE_UNEVALUATED}
+def test_uv_sync_without_a_lock_installs_what_the_project_declares(tmp_path: Path) -> None:
+    """Its packages and those of its default group are there. What they bring along stands only in the lock that uv makes while it runs."""
+    root = _repo(tmp_path / "declared", {".github/workflows/ci.yml": _job("uv sync")})
+    assert _missing(root) == {}
+    root = _repo(tmp_path / "brought", {".github/workflows/ci.yml": _job("uv sync"), "tests/conftest.py": "import numpy\nimport polars\n"})
+    assert _missing(root) == {"polars": gate.RULE_UNEVALUATED}
 
 
 def test_a_path_outside_the_checkout_is_read_as_its_directory_name(tmp_path: Path) -> None:
@@ -354,7 +357,7 @@ def test_imports_that_run_at_collection_are_required(tmp_path: Path, conftest: s
 
 def test_only_the_conftests_a_run_reaches_are_required(tmp_path: Path) -> None:
     files = {
-        ".github/workflows/ci.yml": _job("pip install pytest", test="pytest tests/unit/test_a.py --ignore=tests/live tests/live"),
+        ".github/workflows/ci.yml": _job("pip install pytest", test="pytest tests/unit/test_a.py --ignore=tests/live"),
         "tests/conftest.py": "import pytest\n",
         "tests/unit/conftest.py": "import numpy\n",
         "tests/unit/test_a.py": "",
@@ -362,7 +365,11 @@ def test_only_the_conftests_a_run_reaches_are_required(tmp_path: Path) -> None:
         "tests/live/conftest.py": "import also_never_loaded\n",
         "tests/meta/conftest.py": "import py_ci_shared\n",
     }
-    assert _missing(_repo(tmp_path, files), aliases={"never_loaded": "x", "also_never_loaded": "y"}) == {"numpy": gate.RULE_MISSING}
+    aliases = {"never_loaded": "x", "also_never_loaded": "y"}
+    assert _missing(_repo(tmp_path / "ignored", files), aliases=aliases) == {"numpy": gate.RULE_MISSING}
+    # pytest never leaves out what it is given: `--ignore` holds only for what it finds by itself.
+    given = {**files, ".github/workflows/ci.yml": _job("pip install pytest", test="pytest tests/unit/test_a.py --ignore=tests/live tests/live")}
+    assert _missing(_repo(tmp_path / "given", given), aliases=aliases) == {"numpy": gate.RULE_MISSING, "y": gate.RULE_MISSING}
 
 
 def test_working_directory_selects_the_subproject(tmp_path: Path) -> None:

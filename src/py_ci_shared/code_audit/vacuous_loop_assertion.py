@@ -1,4 +1,4 @@
-"""(internal) part of pyutilz.dev.code_audit; see package __init__ for docs.
+"""(internal) part of py_ci_shared.code_audit; see package __init__ for docs.
 
 Shared-gate counterpart: py_ci_shared.vacuous_loop_assertions ratchets floorless assert-only loops by
 function and ordinal. The two disagree on what counts as a floor, so neither replaces the other.
@@ -9,7 +9,9 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-from ._base import walk_tree, _DEFAULT_EXCLUDE_DIRS, Finding, _iter_py_files, _line_text, _safe_parse, walk_nodes
+from .._core.aliases import ImportAliases
+from .._core.shared_helpers import name_bindings
+from ._base import walk_tree, _DEFAULT_EXCLUDE_DIRS, Finding, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_vacuous_loop_assertion"]
 
@@ -38,23 +40,20 @@ __all__ = ["scan_vacuous_loop_assertion"]
 _ASSERT_CALLS = ("assert_called", "assert_not_called", "assert_has_calls", "assert_any_call", "assert_awaited", "fail", "raises")
 
 
-def _assertion_nodes(func: ast.AST) -> list[ast.AST]:
+def _assertion_nodes(func: ast.AST, aliases: ImportAliases) -> list[ast.AST]:
     """Every statement that asserts something: a bare `assert`, a mock check, `pytest.raises`."""
     found: list[ast.AST] = []
     for node in walk_nodes(func):
         if isinstance(node, ast.Assert):
             found.append(node)
         elif isinstance(node, ast.Call):
-            name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
-            if any(name.startswith(prefix) or name == prefix for prefix in _ASSERT_CALLS):
+            if any(name.startswith(_ASSERT_CALLS) for name in aliases.called_names(node)):
                 found.append(node)
         elif isinstance(node, (ast.With, ast.AsyncWith)):
             for item in node.items:
                 call = item.context_expr
-                if isinstance(call, ast.Call):
-                    name = call.func.attr if isinstance(call.func, ast.Attribute) else getattr(call.func, "id", "")
-                    if name in {"raises", "warns"}:
-                        found.append(node)
+                if isinstance(call, ast.Call) and aliases.is_called(call, {"raises", "warns"}):
+                    found.append(node)
     return found
 
 
@@ -66,19 +65,7 @@ def _nonempty_literal_names(scopes: list[ast.AST]) -> set[str]:
     registries and constants -- `_PROVIDER_MODULES.items()`, `_CC_REGISTRY.items()`,
     `_KNOWN_STUB_ONLY_FILES` -- none of which can be empty and none of which is a defect.
     """
-    bound: set[str] = set()
-    for scope in scopes:
-        for node in walk_nodes(scope):
-            if not isinstance(node, (ast.Assign, ast.AnnAssign)):
-                continue
-            value = node.value
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            if value is None or not _is_nonempty_literal(value):
-                continue
-            for target in targets:
-                if isinstance(target, ast.Name):
-                    bound.add(target.id)
-    return bound
+    return {name for scope in scopes for name, value in name_bindings(scope) if _is_nonempty_literal(value)}
 
 
 def _is_nonempty_literal(node: ast.expr) -> bool:
@@ -90,17 +77,17 @@ def _is_nonempty_literal(node: ast.expr) -> bool:
     return False
 
 
-def _cannot_be_empty(node: ast.expr, known: set[str]) -> bool:
+def _cannot_be_empty(node: ast.expr, known: set[str], aliases: ImportAliases) -> bool:
     """Whether this iterable is provably non-empty by construction."""
     if _is_nonempty_literal(node):
         return True
-    if isinstance(node, ast.Name):
-        return node.id in known
+    if isinstance(node, (ast.Name, ast.Attribute)):
+        return aliases.is_called(node, known)
     if isinstance(node, ast.Call):
         func = node.func
         # `REGISTRY.items()` is as non-empty as `REGISTRY`.
         if isinstance(func, ast.Attribute) and func.attr in {"items", "keys", "values"}:
-            return _cannot_be_empty(func.value, known)
+            return _cannot_be_empty(func.value, known, aliases)
         #  in full, not just .  is an INDEX loop:
         # what could be empty is the frame, decided by a fixture this cannot see, and it supplied
         # the bulk of the remaining hits in one codebase. The shape this rule is for is iterating
@@ -108,23 +95,22 @@ def _cannot_be_empty(node: ast.expr, known: set[str]) -> bool:
         if isinstance(func, ast.Name) and func.id == "range":
             return True
         if isinstance(func, ast.Name) and func.id in {"enumerate", "sorted", "list", "tuple", "set", "reversed"} and node.args:
-            return _cannot_be_empty(node.args[0], known)
+            return _cannot_be_empty(node.args[0], known, aliases)
         if isinstance(func, ast.Name) and func.id == "zip" and node.args:
-            return all(_cannot_be_empty(arg, known) for arg in node.args)
-    if isinstance(node, ast.Attribute):
-        return node.attr in known
+            return all(_cannot_be_empty(arg, known, aliases) for arg in node.args)
     return False
 
 
 def _vacuous_loop_findings(
     func: ast.FunctionDef | ast.AsyncFunctionDef,
     module_constants: set[str],
+    aliases: ImportAliases,
     rel: str,
     src_lines: list[str],
 ) -> list[Finding]:
     """P2 findings for a test whose every assertion sits in a loop over a collection that may be empty."""
     known = module_constants | _nonempty_literal_names([func])
-    assertions = _assertion_nodes(func)
+    assertions = _assertion_nodes(func, aliases)
     if not assertions:
         return []
     loops = [node for node in walk_nodes(func) if isinstance(node, (ast.For, ast.AsyncFor))]
@@ -140,7 +126,7 @@ def _vacuous_loop_findings(
     findings: list[Finding] = []
     for loop in loops:
         owned = [node for node in assertions if id(node) in {id(sub) for sub in walk_nodes(loop)}]
-        if not owned or _cannot_be_empty(loop.iter, known):
+        if not owned or _cannot_be_empty(loop.iter, known, aliases):
             continue
         # Only a collection PRODUCED here: a call, or a comprehension. Iterating a name
         # handed in by a fixture or imported from a registry is where every one of this
@@ -208,10 +194,11 @@ def scan_vacuous_loop_assertion(
         test_funcs = [func for func in walk_tree(tree) if isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)) and func.name.startswith("test_")]
         if not test_funcs:
             continue  # only a test function can carry a finding
-        src_lines = py.read_text(encoding="utf-8", errors="replace").splitlines()
+        src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
 
         module_constants = everywhere | own_names[py]
+        aliases = ImportAliases.from_tree(tree)
         for func in test_funcs:
-            findings.extend(_vacuous_loop_findings(func, module_constants, rel, src_lines))
+            findings.extend(_vacuous_loop_findings(func, module_constants, aliases, rel, src_lines))
     return findings

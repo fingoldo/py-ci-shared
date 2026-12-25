@@ -1,10 +1,12 @@
-"""(internal) part of pyutilz.dev.code_audit; see package __init__ for docs."""
+"""(internal) part of py_ci_shared.code_audit; see package __init__ for docs."""
 
 from __future__ import annotations
 
 import ast
 from pathlib import Path
 
+from .._core.shared_helpers import assigned_names, final_name, head_name
+from ._class_bases import ClassFamilies
 from ._base import (
     walk_tree,
     Finding,
@@ -51,8 +53,8 @@ __all__ = ["scan_accumulator_helper_bypassed"]
 # Matched as whole `_`-separated SEGMENTS of the function name, never as substrings: as substrings
 # `load`/`copy`/`init` exempted `upload_batch`, `download_page`, `reload_rows`, `payload_scan` and
 # `recopy` -- ordinary methods, every one of them a possible bypass site.
-_SETUP_NAMES = frozenset({"init", "reset", "clear", "setup", "load", "restore", "from", "new", "copy", "snapshot", "getstate", "setstate"})
-_MUTATING_METHODS = frozenset({"append", "add", "extend", "update", "insert"})
+_REBUILDING_NAME_PARTS = frozenset({"init", "reset", "clear", "setup", "load", "restore", "from", "new", "copy", "snapshot", "getstate", "setstate"})
+_ACCUMULATING_METHODS = frozenset({"append", "add", "extend", "update", "insert"})
 _ACCUMULATOR_HINTS = ("stat", "count", "counter", "metric", "tally", "total", "histogram", "skipped", "errors", "failures", "seen")
 
 
@@ -65,7 +67,7 @@ def _mutated_structures(node: ast.AST, module_level: frozenset[str]) -> set[str]
             target = sub.value
         elif isinstance(sub, ast.AugAssign) and isinstance(sub.target, ast.Subscript):
             target = sub.target.value
-        elif isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and sub.func.attr in _MUTATING_METHODS:
+        elif isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and sub.func.attr in _ACCUMULATING_METHODS:
             target = sub.func.value
         if isinstance(target, ast.Attribute):
             written.add(target.attr)
@@ -76,7 +78,7 @@ def _mutated_structures(node: ast.AST, module_level: frozenset[str]) -> set[str]
 
 def _is_setup(name: str) -> bool:
     """Whether this function's job is to build the structure rather than accumulate into it."""
-    return bool(_SETUP_NAMES & set(name.lower().split("_")))
+    return bool(_REBUILDING_NAME_PARTS & set(name.lower().split("_")))
 
 
 def _module_assigned_names(tree: ast.Module) -> frozenset[str]:
@@ -85,7 +87,7 @@ def _module_assigned_names(tree: ast.Module) -> frozenset[str]:
     Narrower on purpose than ``_base.module_level_names``, which also counts imports and def/class
     names: a function name is not a structure this rule can be written around.
     """
-    return frozenset(target.id for stmt in tree.body if isinstance(stmt, ast.Assign) for target in stmt.targets if isinstance(target, ast.Name))
+    return frozenset(name for stmt in tree.body for name, _ in assigned_names(stmt))
 
 
 def _called_names(tree: ast.Module) -> set[str]:
@@ -222,11 +224,37 @@ def _owners_of_accumulators(parsed: list[tuple[str, ast.Module, list[str]]], cal
     return owners
 
 
+def _classes(parsed: list[tuple[str, ast.Module, list[str]]]) -> "tuple[ClassFamilies, dict[tuple[str, str], set[str]], dict[str, set[str]]]":
+    """The families of the tree's classes, ``{(file, method name) -> classes that define it}`` and ``{class -> attributes it creates itself}``."""
+    bases: dict[str, set[str]] = {}
+    methods: dict[tuple[str, str], set[str]] = {}
+    created: dict[str, set[str]] = {}
+    for rel, tree, _lines in parsed:
+        for cls in walk_tree(tree):
+            if not isinstance(cls, ast.ClassDef):
+                continue
+            bases.setdefault(cls.name, set()).update(final_name(base) or "" for base in cls.bases)
+            for method in cls.body:
+                if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    methods.setdefault((rel, method.name), set()).add(cls.name)
+                    if method.name in ("__init__", "__post_init__"):
+                        stored = (node for node in walk_nodes(method) if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store))
+                        created.setdefault(cls.name, set()).update(node.attr for node in stored if head_name(node) == "self")
+    return ClassFamilies(bases), methods, created
+
+
+def _can_use(writer: "set[str]", owner: "set[str]", families: ClassFamilies, has_its_own: bool) -> bool:
+    """Whether a method of one of the classes *writer* can call a helper of one of the classes *owner*. An unrelated class that creates the structure itself
+    cannot; one that creates none may be a mixin beside the owner."""
+    return not has_its_own or not owner or any(theirs in families.family(mine) for mine in writer for theirs in owner)
+
+
 def _bypasses_in(
     rel: str,
     tree: ast.Module,
     src_lines: list[str],
     owners: dict[str, list[tuple[str, str]]],
+    classes: "tuple[ClassFamilies, dict[tuple[str, str], set[str]], dict[str, set[str]]]",
 ) -> list[Finding]:
     """Every site in this module that accumulates into an owned structure without its helper."""
     findings: list[Finding] = []
@@ -236,7 +264,10 @@ def _bypasses_in(
             continue
         protected = _lines_under_a_lock(func)
         for structure in sorted(_mutated_structures(func, module_level)):
-            entry = owners.get(structure)
+            families, methods, created = classes
+            mine = methods.get((rel, func.name), set())
+            own = any(structure.rpartition(".")[2] in created.get(cls, ()) for cls in mine)
+            entry = [(name, file) for name, file in owners.get(structure, []) if _can_use(mine, methods.get((file, name), set()), families, own)]
             # (file, name), not the bare name: a same-named helper in an unrelated module must not
             # suppress a genuine bypass here.
             if not entry or any(name == func.name and owner_file == rel for name, owner_file in entry):
@@ -307,6 +338,7 @@ def scan_accumulator_helper_bypassed(
         called |= _called_names(tree)
 
     owners = _owners_of_accumulators(parsed, called)
+    classes = _classes(parsed)
     if not owners:
         return []
 
@@ -318,5 +350,5 @@ def scan_accumulator_helper_bypassed(
         # A test module's direct writes are fixture setup, not a bypassed accumulator.
         if is_test_file(rel):
             continue
-        findings.extend(_bypasses_in(rel, tree, src_lines, owners))
+        findings.extend(_bypasses_in(rel, tree, src_lines, owners, classes))
     return findings

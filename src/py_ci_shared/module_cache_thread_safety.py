@@ -38,8 +38,11 @@ from ._core.node_index import function_nodes
 from ._core.scopes import own_nodes
 from ._core import Finding, ImportAliases, ParsedFile, ScanResult, child_nodes
 from ._core.node_index import walk as _fast_walk
-from ._gate_report import line_has_marker, report, scan_tree, skip_set
+from ._core.markers import has_marker, own_lines
+from ._gate_report import report, scan_tree, skip_set
 from ._core.shared_helpers import module_statements as _module_statements
+from ._core.shared_helpers import assigned_names, stored_targets
+from ._core.vocabulary import MAPPING_CONSTRUCTORS
 
 __all__ = ["RULE_CACHE", "RULE_IMPORT", "REFRESH_FLAG", "find_thread_unsafe_module_state", "assert_thread_safe_module_caches"]
 
@@ -48,8 +51,7 @@ RULE_IMPORT = "lazy-import-in-delayed"
 REFRESH_FLAG = "--refresh-module-cache-baseline"
 IMPORT_MARKER = "joblib-import-race-ok"
 DEFAULT_CACHE_NAME = r"cache|memo"
-_DICT_FACTORIES = frozenset({"dict", "OrderedDict", "defaultdict", "Counter", "WeakValueDictionary", "WeakKeyDictionary", "LRUCache", "TTLCache"})
-_MUTATORS = frozenset({"setdefault", "update", "pop", "popitem", "clear", "__setitem__", "__delitem__", "move_to_end"})
+_DICT_FACTORIES = MAPPING_CONSTRUCTORS | {"Counter", "LRUCache", "TTLCache"}
 _LOCKS = frozenset({"Lock", "RLock", "Semaphore", "BoundedSemaphore", "Condition"})
 
 
@@ -65,17 +67,9 @@ def _is_dict_value(value: ast.expr, aliases: ImportAliases) -> bool:
 def _module_caches(tree: ast.Module, aliases: ImportAliases, name_re: re.Pattern[str]) -> dict[str, int]:
     out: dict[str, int] = {}
     for node in _module_statements(tree.body):
-        if isinstance(node, ast.Assign):
-            targets, value = node.targets, node.value
-        elif isinstance(node, ast.AnnAssign) and node.value is not None:
-            targets, value = [node.target], node.value
-        else:
-            continue
-        if not _is_dict_value(value, aliases):
-            continue
-        for t in targets:
-            if isinstance(t, ast.Name) and name_re.search(t.id):
-                out.setdefault(t.id, node.lineno)
+        for name, value in assigned_names(node):
+            if name_re.search(name) and _is_dict_value(value, aliases):
+                out.setdefault(name, node.lineno)
     return out
 
 
@@ -94,8 +88,8 @@ def _locally_bound(func: Union[ast.FunctionDef, ast.AsyncFunctionDef]) -> set[st
     args = func.args
     params = {a.arg for a in [*args.posonlyargs, *args.args, *args.kwonlyargs]}
     params |= {a.arg for a in (args.vararg, args.kwarg) if a is not None}
-    assigned = {t.id for node in _fast_walk(func) if isinstance(node, ast.Assign) for t in node.targets if isinstance(t, ast.Name)}
-    return (params | assigned) - declared_global
+    stored = {t.id for node in _fast_walk(func) for t in stored_targets(node) if isinstance(t, ast.Name)}
+    return (params | stored) - declared_global
 
 
 _INSERTS = frozenset({"setdefault", "update", "__setitem__"})
@@ -128,10 +122,10 @@ def _operations(func: ast.AST, caches: dict[str, int], declared_global: set[str]
     elements: dict[str, str] = {}
     nodes = list(own_nodes(child_nodes(func), (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)))
     for node in nodes:  # locals bound to an element: `sizes = C.setdefault(label, {})`
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            owner = _element_of(node.value, caches, {})
+        for name, value in assigned_names(node):
+            owner = _element_of(value, caches, {})
             if owner is not None:
-                elements[node.targets[0].id] = owner
+                elements[name] = owner
     for node in nodes:
         owner, kind = _classify(node, caches, elements, declared_global)
         if owner is not None and kind is not None:
@@ -156,12 +150,8 @@ def _classify(node: ast.AST, caches: dict[str, int], elements: dict[str, str], d
         if attr in _ELEMENT_MUTATORS:
             return _element_of(value, caches, elements), "element"
         return None, None
-    if isinstance(node, (ast.Assign, ast.AugAssign)):
-        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-        hit = [t.id for t in targets if isinstance(t, ast.Name) and t.id in declared_global and t.id in caches]
-        if hit:
-            return hit[0], "rebind"
-    return None, None
+    hit = [t.id for t in stored_targets(node) if isinstance(t, ast.Name) and t.id in declared_global and t.id in caches]
+    return (hit[0], "rebind") if hit else (None, None)
 
 
 def _is_racy(kinds: set[str], strict: bool) -> bool:
@@ -221,7 +211,7 @@ def _import_findings(parsed: ParsedFile, aliases: ImportAliases) -> list[Finding
     callees = _delayed_callees(parsed.tree, aliases)
     if not callees:
         return []
-    lines = parsed.source.splitlines()
+    lines = parsed.lines
     out: list[Finding] = []
     seen: set[int] = set()
     for func in function_nodes(parsed.tree):
@@ -231,7 +221,7 @@ def _import_findings(parsed: ParsedFile, aliases: ImportAliases) -> list[Finding
             if not isinstance(node, ast.ImportFrom) or node.module == "__future__" or id(node) in seen:
                 continue
             seen.add(id(node))
-            if line_has_marker(lines, node.lineno, IMPORT_MARKER):
+            if has_marker(lines, IMPORT_MARKER, *own_lines(node), bare=True):
                 continue
             names = ", ".join(a.name for a in node.names)
             module = "." * node.level + (node.module or "")
@@ -291,7 +281,7 @@ def assert_thread_safe_module_caches(
         findings,
         gate="module-cache-thread-safety",
         flag=REFRESH_FLAG,
-        guidance="guard the whole get-or-compute-or-evict sequence with a threading.Lock, and hoist `from X import` to module scope",
+        guidance="guard the whole get-or-compute-or-evict sequence with a threading.Lock, and hoist `from X import` to module scope; accept an import with `# joblib-import-race-ok: <reason>`",
         parsed_count=scan.parsed_count,
         problems=[] if allow_unparsed else scan.unparsed,
         min_files=min_files,

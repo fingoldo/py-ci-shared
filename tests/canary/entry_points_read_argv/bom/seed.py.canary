@@ -1,0 +1,17 @@
+﻿import argparse
+
+
+def main(argv=None):
+    if argv == ["--check"]:
+        return check()
+    return install()
+
+
+def seed_parser(args=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--check", action="store_true")
+    return parser.parse_args(args or []).check
+
+
+if __name__ == "__main__":
+    raise SystemExit(main() or seed_parser())

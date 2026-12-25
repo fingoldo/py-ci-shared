@@ -1,4 +1,4 @@
-"""(internal) part of pyutilz.dev.code_audit; see package __init__ for docs."""
+"""(internal) part of py_ci_shared.code_audit; see package __init__ for docs."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ import ast
 from collections.abc import Iterator
 from pathlib import Path
 
+from .._core.aliases import ImportAliases
+from .._core.shared_helpers import assigned
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_effect_flag_outside_its_effect"]
@@ -59,9 +61,9 @@ def _is_a_success_record(stmt: ast.stmt) -> tuple[str, set[str]] | None:
     """(what it records, tokens it mentions) if this statement records that work happened."""
     # `is True`, never `== True`: `1 == True` and `1.0 == True` in Python, so an ordinary counter
     # assignment (`counts['rows'] = 1`) would otherwise be read as a boolean success flag.
-    if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and isinstance(stmt.value, ast.Constant) and any(stmt.value.value is v for v in _RECORD_VALUES):
-        target = stmt.targets[0] if isinstance(stmt, ast.Assign) else stmt.target
-        return "a True flag", _shared_tokens(target)
+    for target, value in assigned(stmt):
+        if isinstance(value, ast.Constant) and any(value.value is v for v in _RECORD_VALUES):
+            return "a True flag", _shared_tokens(target)
     if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
         call = stmt.value
         # `.add` only, never `.append`. Appending to a list is ordinary accumulation and
@@ -97,7 +99,17 @@ def _tests_membership_of(test: ast.expr, record: ast.stmt) -> bool:
     return False
 
 
-def _only_initialises(block: list[ast.stmt]) -> bool:
+def _is_empty_container(value: ast.expr, aliases: ImportAliases) -> bool:
+    """``{}``, ``[]``, ``set()``, ``Counter()``, ``defaultdict(list)``."""
+    if isinstance(value, ast.Dict):
+        return not value.keys
+    if isinstance(value, (ast.List, ast.Set, ast.Tuple)):
+        return not value.elts
+    name = aliases.called(value) if isinstance(value, ast.Call) else None
+    return name == "defaultdict" or (name in {"set", "list", "dict", "Counter"} and not value.args)  # type: ignore[attr-defined]
+
+
+def _only_initialises(block: list[ast.stmt], aliases: ImportAliases) -> bool:
     """Does this block do nothing but create an empty container?
 
     ``if key not in d: d[key] = set()`` is a lazy-initialisation guard, not the
@@ -106,40 +118,25 @@ def _only_initialises(block: list[ast.stmt]) -> bool:
     Pairing the record with this guard reports the canonical seen-set idiom as a
     defect, and its suggested remedy -- move the record inside -- would break it.
     """
-    if not block:
+    values = [value for stmt in block for _, value in assigned(stmt)]
+    if not all(isinstance(stmt, (ast.Assign, ast.AnnAssign)) and assigned(stmt) for stmt in block):
         return False
-    for stmt in block:
-        if not isinstance(stmt, (ast.Assign, ast.AnnAssign)):
-            return False
-        value = stmt.value
-        if isinstance(value, ast.Dict) and not value.keys:
-            continue
-        if isinstance(value, (ast.List, ast.Set, ast.Tuple)) and not value.elts:
-            continue
-        if (
-            isinstance(value, ast.Call)
-            and isinstance(value.func, ast.Name)
-            and value.func.id in {"set", "list", "dict", "Counter", "defaultdict"}
-            and not value.args
-        ):
-            continue
-        return False
-    return True
+    containers = [value for value in values if not (isinstance(value, ast.Constant) and value.value is None)]
+    return bool(containers) and all(_is_empty_container(value, aliases) for value in containers)
 
 
-def _only_logs(block: list[ast.stmt]) -> bool:
+def _only_logs(block: list[ast.stmt], aliases: ImportAliases) -> bool:
     """Does this block do nothing but log? Then it is not the work a following record records."""
     calls = [sub for stmt in block for sub in walk_nodes(stmt) if isinstance(sub, ast.Call)]
     if not calls:
         return False
     for call in calls:
-        func = call.func
-        receiver = func.value if isinstance(func, ast.Attribute) else None
-        if isinstance(receiver, ast.Name) and receiver.id in _LOGGING_RECEIVERS:
-            continue
-        if isinstance(func, ast.Name) and func.id in {"print", "str", "len", "type", "repr"}:
-            continue
-        return False
+        *_, receiver, function = ["", *(aliases.qualified_name(call) or "").split(".")]
+        owner = call.func.value if isinstance(call.func, ast.Attribute) else None
+        written = owner.id if isinstance(owner, ast.Name) else (owner.attr if isinstance(owner, ast.Attribute) else "")  # ``LOG as logger``
+        logs = any(name.lower() in _LOGGING_RECEIVERS or name.lower().endswith(("logger", "_log")) for name in (receiver, written))
+        if not logs and (receiver or function not in {"print", "str", "len", "type", "repr"}):
+            return False
     return True
 
 
@@ -180,18 +177,19 @@ def scan_effect_flag_outside_its_effect(
             continue
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
+        aliases = ImportAliases.from_tree(tree)
         for func in walk_tree(tree):
             if isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                findings.extend(_function_findings(func, rel, src_lines, reported))
+                findings.extend(_function_findings(func, rel, src_lines, reported, aliases))
     return findings
 
 
-def _function_findings(func: ast.AST, rel: str, src_lines: list[str], reported: set[tuple[str, int]]) -> list[Finding]:
+def _function_findings(func: ast.AST, rel: str, src_lines: list[str], reported: set[tuple[str, int]], aliases: ImportAliases) -> list[Finding]:
     """Findings for every guard ``if`` in ``func`` whose following sibling records work it guards."""
     out: list[Finding] = []
     for block in _blocks(func):
         for index, stmt in enumerate(block[:-1]):
-            if not isinstance(stmt, ast.If) or _is_exempt_guard(stmt):
+            if not isinstance(stmt, ast.If) or _is_exempt_guard(stmt, aliases):
                 continue
             guarded_tokens = _shared_tokens(ast.Module(body=stmt.body, type_ignores=[]))
             finding = _first_unguarded_record(stmt, block[index + 1 :], guarded_tokens, rel, src_lines, reported)
@@ -200,11 +198,11 @@ def _function_findings(func: ast.AST, rel: str, src_lines: list[str], reported: 
     return out
 
 
-def _is_exempt_guard(stmt: ast.If) -> bool:
+def _is_exempt_guard(stmt: ast.If, aliases: ImportAliases) -> bool:
     """True when this guard must not be paired with a following record (no call, log-only, lazy init, or record inside)."""
     if stmt.orelse or not _calls_in(stmt):
         return True
-    if _only_logs(stmt.body) or _only_initialises(stmt.body):
+    if _only_logs(stmt.body, aliases) or _only_initialises(stmt.body, aliases):
         return True
     # The correct form records INSIDE the guarded block; if it does, say nothing.
     if any(_is_a_success_record(inner) for inner in stmt.body):

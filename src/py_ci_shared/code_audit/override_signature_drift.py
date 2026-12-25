@@ -1,12 +1,13 @@
-"""(internal) part of pyutilz.dev.code_audit; see package __init__ for docs."""
+"""(internal) part of py_ci_shared.code_audit; see package __init__ for docs."""
 
 from __future__ import annotations
 
 import ast
 from pathlib import Path
-from typing import Optional
+from typing import NamedTuple, Optional
 
-from ._base import walk_tree, _DEFAULT_EXCLUDE_DIRS, Finding, _iter_py_files, _line_text, _safe_parse
+from .._core.aliases import ImportAliases
+from ._base import walk_tree, _DEFAULT_EXCLUDE_DIRS, Finding, _iter_py_files, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["scan_override_signature_drift"]
 
@@ -29,26 +30,21 @@ __all__ = ["scan_override_signature_drift"]
 _MIN_SIBLINGS = 2
 
 
-def _decorator_names(func: ast.AST) -> set[str]:
-    """Every dotted component of every decorator on ``func``, as a flat set of names."""
-    found: set[str] = set()
-    for dec in getattr(func, "decorator_list", []):
-        node: ast.AST = dec.func if isinstance(dec, ast.Call) else dec
-        while isinstance(node, ast.Attribute):
-            found.add(node.attr)
-            node = node.value
-        if isinstance(node, ast.Name):
-            found.add(node.id)
-    return found
+class _Class(NamedTuple):
+    """One class of the tree: its file, its definition, and what the imports of that file mean."""
+
+    rel: str
+    node: ast.ClassDef
+    aliases: ImportAliases
 
 
-def _is_stub(func: "ast.FunctionDef | ast.AsyncFunctionDef") -> bool:
+def _is_stub(func: "ast.FunctionDef | ast.AsyncFunctionDef", aliases: ImportAliases) -> bool:
     """Whether ``func`` only declares a contract: abstract, or a body of ``pass``/``...``/``raise NotImplementedError``.
 
     Nothing inherits such a signature at run time -- every subclass must supply its own -- so a
     subclass parameter the declaration lacks cannot produce the ``TypeError`` this rule is about.
     """
-    if "abstractmethod" in _decorator_names(func):
+    if any(aliases.is_called(decorator, "abstractmethod") for decorator in func.decorator_list):
         return True
     body = [stmt for stmt in func.body if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant))]
     if not body:
@@ -58,7 +54,7 @@ def _is_stub(func: "ast.FunctionDef | ast.AsyncFunctionDef") -> bool:
     only = body[0]
     if isinstance(only, ast.Pass):
         return True
-    return isinstance(only, ast.Raise) and "NotImplementedError" in ast.dump(only)
+    return isinstance(only, ast.Raise) and only.exc is not None and aliases.is_called(only.exc, "NotImplementedError")
 
 
 def _declared_params(func: "ast.FunctionDef | ast.AsyncFunctionDef") -> set[str]:
@@ -82,38 +78,27 @@ def _placeholder_variants(func: "ast.FunctionDef | ast.AsyncFunctionDef") -> set
     return {name.lstrip("_") for name in _declared_params(func) if name.startswith("_")}
 
 
-def _methods(klass: ast.ClassDef) -> "dict[str, ast.FunctionDef | ast.AsyncFunctionDef]":
+def _methods(klass: _Class) -> "dict[str, ast.FunctionDef | ast.AsyncFunctionDef]":
     """The directly defined methods of ``klass``, by name, excluding dunders and ``@overload`` stubs."""
     found: "dict[str, ast.FunctionDef | ast.AsyncFunctionDef]" = {}
-    for node in klass.body:
+    for node in klass.node.body:
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         if node.name.startswith("__") and node.name.endswith("__"):
             continue
-        if "overload" in _decorator_names(node):
+        if any(klass.aliases.is_called(decorator, "overload") for decorator in node.decorator_list):
             continue
         found[node.name] = node
     return found
 
 
-def _base_names(klass: ast.ClassDef) -> list[str]:
-    """The names of ``klass``'s declared bases, keeping only the final component of a dotted one."""
-    names: list[str] = []
-    for base in klass.bases:
-        if isinstance(base, ast.Name):
-            names.append(base.id)
-        elif isinstance(base, ast.Attribute):
-            names.append(base.attr)
-    return names
-
-
-def _index_classes(root: Path, exclude_dirs: "frozenset[str]") -> "dict[str, Optional[tuple[str, ast.ClassDef]]]":
+def _index_classes(root: Path, exclude_dirs: "frozenset[str]") -> "dict[str, Optional[_Class]]":
     """Map every class name under ``root`` to its ``(relative file, node)``, or to ``None`` when the name is ambiguous.
 
     A name defined by two different modules cannot be resolved to one base without an import graph,
     and guessing would attribute a subclass's parameters to a class that never had them.
     """
-    index: "dict[str, Optional[tuple[str, ast.ClassDef]]]" = {}
+    index: "dict[str, Optional[_Class]]" = {}
     for py in _iter_py_files(root, exclude_dirs):
         tree = _safe_parse(py)
         if tree is None:
@@ -121,45 +106,44 @@ def _index_classes(root: Path, exclude_dirs: "frozenset[str]") -> "dict[str, Opt
         rel = py.relative_to(root).as_posix()
         for node in walk_tree(tree):
             if isinstance(node, ast.ClassDef):
-                index[node.name] = None if node.name in index else (rel, node)
+                index[node.name] = None if node.name in index else _Class(rel, node, ImportAliases.from_tree(tree))
     return index
 
 
 def _ancestors(
-    klass: ast.ClassDef,
-    index: "dict[str, Optional[tuple[str, ast.ClassDef]]]",
+    klass: _Class,
+    index: "dict[str, Optional[_Class]]",
     seen: Optional[set[str]] = None,
-) -> "list[tuple[str, str, ast.ClassDef]]":
-    """Resolvable ancestors of ``klass`` in declaration order, breadth first, as ``(name, file, node)``."""
+) -> "list[tuple[str, _Class]]":
+    """Resolvable ancestors of ``klass`` in declaration order, breadth first, as ``(name, class)``."""
     seen = set() if seen is None else seen
-    out: "list[tuple[str, str, ast.ClassDef]]" = []
-    for name in _base_names(klass):
+    out: "list[tuple[str, _Class]]" = []
+    for name in filter(None, map(klass.aliases.called, klass.node.bases)):
         entry = index.get(name)
         if entry is None or name in seen:
             continue
         seen.add(name)
-        out.append((name, entry[0], entry[1]))
-        out.extend(_ancestors(entry[1], index, seen))
+        out.append((name, entry))
+        out.extend(_ancestors(entry, index, seen))
     return out
 
 
-def _collect_widened_params(index: "dict[str, Optional[tuple[str, ast.ClassDef]]]") -> "dict[tuple[str, str], dict[str, set[str]]]":
+def _collect_widened_params(index: "dict[str, Optional[_Class]]") -> "dict[tuple[str, str], dict[str, set[str]]]":
     """(base class name, method name) -> parameter -> the subclasses whose override declares it but the base does not."""
     widened: "dict[tuple[str, str], dict[str, set[str]]]" = {}
     for name, entry in index.items():
         if entry is None:
             continue
-        klass = entry[1]
-        ancestors = _ancestors(klass, index)
+        ancestors = _ancestors(entry, index)
         if not ancestors:
             continue
-        for method_name, method in _methods(klass).items():
-            base = next(((bn, bnode) for bn, _, bnode in ancestors if method_name in _methods(bnode)), None)
+        for method_name, method in _methods(entry).items():
+            base = next(((bn, known) for bn, known in ancestors if method_name in _methods(known)), None)
             if base is None:
                 continue
-            base_name, base_node = base
-            base_method = _methods(base_node)[method_name]
-            if _is_stub(base_method) or _accepts_anything(base_method):
+            base_name, base_class = base
+            base_method = _methods(base_class)[method_name]
+            if _is_stub(base_method, base_class.aliases) or _accepts_anything(base_method):
                 continue
             extra = _declared_params(method) - _declared_params(base_method) - _placeholder_variants(base_method)
             for param in extra:
@@ -197,9 +181,8 @@ def scan_override_signature_drift(
         entry = index[base_name]
         if entry is None:
             continue
-        rel, base_node = entry
-        base_method = _methods(base_node)[method_name]
-        src_lines = (root / rel).read_text(encoding="utf-8", errors="replace").splitlines()
+        rel, base_method = entry.rel, _methods(entry)[method_name]
+        src_lines = _read_src_lines(root / rel)
         for param, subclasses in sorted(params.items()):
             if len(subclasses) < _MIN_SIBLINGS:
                 continue

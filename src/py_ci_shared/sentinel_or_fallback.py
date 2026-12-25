@@ -24,8 +24,10 @@ from typing import Any, Optional, Union
 
 from ._core import DEFAULT_EXCLUDE, Finding, ScanResult, scan_python
 from ._core.node_index import walk as _fast_walk
+from ._core.markers import has_marker, own_lines
 from ._gate_run import enforce_findings
 from ._text_ratchet import is_test_path
+from ._core.vocabulary import TEST_DIR_NAMES
 
 __all__ = ["DEFAULT_SENTINEL_NAMES", "REFRESH_FLAG", "assert_no_sentinel_or_fallback", "find_sentinel_or_fallback", "sentinel_read"]
 
@@ -38,8 +40,8 @@ DEFAULT_SENTINEL_NAMES = frozenset(
     | {"num_workers", "n_estimators", "max_depth", "learning_rate", "top_n", "min_samples"}
     | {"temperature", "top_k", "top_p", "max_retries", "retries", "max_rows", "n_samples", "offset"}
 )
-_DEFAULT_EXCLUDE = frozenset({"tests", "test", "testing"})
-_MARKER = re.compile(r"#\s*falsy-ok:\s*\S")
+_DEFAULT_EXCLUDE = TEST_DIR_NAMES | {"testing"}
+_MARKER = "falsy-ok"
 
 
 _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
@@ -81,12 +83,6 @@ def _falsy_constant(node: ast.expr) -> bool:
     return isinstance(node, ast.Constant) and not node.value
 
 
-def _marked(lines: list[str], node: ast.expr) -> bool:
-    """True when a ``# falsy-ok:`` marker sits on a line the expression spans."""
-    end = node.end_lineno or node.lineno
-    return any(_MARKER.search(lines[i]) for i in range(node.lineno - 1, min(end, len(lines))))
-
-
 def find_sentinel_or_fallback(
     root: Union[str, Path, Iterable[Union[str, Path]]],
     *,
@@ -103,16 +99,16 @@ def find_sentinel_or_fallback(
     for f in scan:
         if skip_test_modules and is_test_path(f.rel):
             continue  # a test module at the root is as much a test as one under tests/
-        lines = f.source.splitlines()
+        lines = f.lines
         for node in _fast_walk(f.tree):
             if isinstance(node, ast.IfExp):
                 read = sentinel_read(node.test, wanted)
-                if read is not None and ast.dump(node.test) == ast.dump(node.body) and not _falsy_constant(node.orelse) and not _marked(lines, node):
+                if read is not None and ast.dump(node.test) == ast.dump(node.body) and not _falsy_constant(node.orelse) and not has_marker(lines, _MARKER, *own_lines(node)):
                     findings.append(Finding(f.rel, node.lineno, RULE, f"`{unparse_stable(node)}` replaces a falsy {read} (0 is a value for it)"))
                 continue
             if not (isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or)):
                 continue
-            if _marked(lines, node):
+            if has_marker(lines, _MARKER, *own_lines(node)):
                 continue
             for i, operand in enumerate(node.values[:-1]):
                 name = sentinel_read(operand, wanted)

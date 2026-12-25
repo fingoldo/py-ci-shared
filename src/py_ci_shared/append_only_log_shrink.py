@@ -9,6 +9,9 @@ A row is a line; for ``.gz`` the lines after gunzip. A commit whose message carr
 ``Append-Only-Shrink: <reason>`` (non-empty) waives its shrinks. A file deleted on the chain counts as shrunk to 0 rows,
 and a ``.gz`` that cannot be decompressed in a commit is reported (its rows cannot be compared).
 
+A shallow clone (``actions/checkout`` makes one unless it gets ``fetch-depth: 0``) has no parents to compare with, so it is an error unless
+*max_commits* is covered by the history that is there. A path passed by the caller that no commit ever touched is an error too.
+
 Git runs only through ``_core.git``. Blobs are read in one ``cat-file --batch`` per commit.
 """
 
@@ -19,8 +22,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Finding
-from ._core.git import git_output, git_text, read_blobs, run_git
+from ._core import EmptyScanError, Finding
+from ._core.git import GitError, git_output, git_text, read_blobs, run_git
 from .commit_metadata import parse_trailers, read_commits
 
 __all__ = ["DEFAULT_PATHS", "RULE", "TRAILER", "assert_append_only_log_shrink", "find_append_only_log_shrinks"]
@@ -74,17 +77,30 @@ def _subject(repo: Path, commit: str) -> str:
     return ""
 
 
+def _check_history(repo: Path, rev: str, paths: Sequence[str], *, covered: bool) -> None:
+    """Raise when the history cannot answer: cut off by a shallow clone (unless *covered*), or without any commit for a path the caller asked for."""
+    if not covered and git_output(repo, "rev-parse", "--is-shallow-repository").strip() == "true":
+        raise GitError(
+            f"{RULE}: this is a shallow clone, so the first commit in it has no parent to compare with. Fetch the whole history "
+            "(actions/checkout: `fetch-depth: 0`), or pass a max_commits that the clone covers"
+        )
+    unknown = [path for path in paths if path not in DEFAULT_PATHS and not git_output(repo, "log", "--max-count=1", "--format=%H", rev, "--", path).strip()]
+    if unknown:
+        raise EmptyScanError(f"{RULE}: no commit of {rev} ever touched {', '.join(unknown)}; the gate would check nothing there. Correct or remove the path")
+
+
 def find_append_only_log_shrinks(
     repo_root: PathLike, *, rev: str = "HEAD", paths: Sequence[str] = DEFAULT_PATHS, max_commits: Optional[int] = None
 ) -> list[Finding]:
     """Every first-parent commit of *rev* that leaves a file matching *paths* with fewer rows than its first parent.
 
-    Raises ``CoreError`` (``GitError``) when *rev* does not resolve: an unknown revision is not a clean history."""
+    Raises ``CoreError`` when *rev* does not resolve, when a shallow clone hides older commits, and when a path other than the defaults matches nothing:
+    none of them is a clean history."""
     repo = Path(repo_root)
+    commits = _commits(repo, rev, paths, max_commits)
+    _check_history(repo, rev, paths, covered=max_commits is not None and len(commits) == max_commits)
     out: list[Finding] = []
-    for commit, parent in _commits(repo, rev, paths, max_commits):
-        if not parent:
-            continue
+    for commit, parent in commits:
         names = _changed(repo, parent, commit, paths)
         if not names:
             continue

@@ -78,3 +78,40 @@ def test_a_reasoned_marker_accepts_the_write(tmp_path):
 def test_an_empty_tree_fails_the_floor(tmp_path):
     with pytest.raises(EmptyScanError):
         assert_global_write_via_reexport_alias(tmp_path, use_git=False)
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ["def set_limit(v):", "    from . import facade as _f", "    _f._LIMIT = v"],
+        ["def set_limit(v):", "    from . import facade as _f", "    old, _f._LIMIT = _f._LIMIT, v"],
+        ["from . import facade", "", "def set_limit(v):", "    facade._LIMIT += v"],
+        ["from . import facade as _f", "", "def set_limit(v):", "    _f._LIMIT: int = v"],
+    ],
+    ids=["imported in the function", "unpacked", "added to", "annotated"],
+)
+def test_every_spelling_of_the_write_is_reported(tmp_path, lines):
+    found = find_global_write_via_reexport_alias(_pkg(tmp_path, {**INCIDENT, "user.py": lines}), use_git=False, min_files=1)
+    assert [(f.path, f.line) for f in found] == [("user.py", len(lines))]
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ["from . import facade as _f", "_f._LIMIT: int"],
+        ["def one():", "    from . import facade as m", "    return m._LIMIT", "", "def two(v):", "    from . import impl as m", "    m._LIMIT = v"],
+    ],
+    ids=["a bare annotation", "the same name for the owner in another function"],
+)
+def test_what_does_not_write_through_the_facade_is_clean(tmp_path, lines):
+    assert find_global_write_via_reexport_alias(_pkg(tmp_path, {**INCIDENT, "user.py": lines}), use_git=False, min_files=1) == []
+
+
+def test_a_facade_that_unpacks_its_own_value_is_not_a_re_export(tmp_path):
+    files = {**INCIDENT, "facade.py": ["from .impl import _LIMIT", "_LIMIT, _OTHER = 1, 2"]}
+    assert find_global_write_via_reexport_alias(_pkg(tmp_path, files), use_git=False, min_files=1) == []
+
+
+def test_a_module_of_a_subpackage_is_found(tmp_path):
+    files = {"sub/__init__.py": [""], "sub/impl.py": ["_LIMIT = 10"], "sub/facade.py": ["from .impl import _LIMIT"], "user.py": ["from .sub import facade as _f", "_f._LIMIT = 1"]}
+    assert [(f.path, f.line) for f in find_global_write_via_reexport_alias(_pkg(tmp_path, files), use_git=False, min_files=1)] == [("user.py", 2)]

@@ -9,8 +9,12 @@ Reading the same trees back from a pickle on disk instead of parsing them was me
 from __future__ import annotations
 
 import functools
-import os
+import logging
 from typing import Optional
+
+from .env_values import env_number
+
+logger = logging.getLogger(__name__)
 
 #: Bytes of resident memory one source byte costs once parsed and indexed (see the module docstring: 37 for text + trees, 45 percent more for the derived tables).
 TREE_BYTES_PER_SOURCE_BYTE = 55
@@ -42,24 +46,13 @@ def available_memory_bytes() -> Optional[int]:
     return int(psutil.virtual_memory().available)
 
 
-def process_rss_bytes() -> Optional[int]:
-    """Resident size of this process, or ``None`` when ``psutil`` is not installed."""
-    try:
-        import psutil
-    except ImportError:
-        return None
-    return int(psutil.Process(os.getpid()).memory_info().rss)
-
-
 def parse_cache_budget_bytes() -> Optional[int]:
-    """Bytes the parse cache and the tables derived from it may hold before the cache is dropped: ``PY_CI_SHARED_PARSE_CACHE_MB`` when set (``0`` or negative: no limit),
-    else half of the physical memory capped at 8 GiB, or ``None`` (no limit) when the host memory is unknown."""
-    raw = os.environ.get("PY_CI_SHARED_PARSE_CACHE_MB", "").strip()
-    if raw:
-        try:
-            mb = int(raw)
-        except ValueError:
-            mb = -1
+    """Bytes the parse cache and the tables derived from it may hold before what was used longest ago goes: ``PY_CI_SHARED_PARSE_CACHE_MB`` when set (``0``
+    or negative: no limit),
+    else half of the physical memory capped at 8 GiB, or ``None`` (no limit) when the host memory is unknown. A value that is not a number is reported and
+    ignored."""
+    mb = env_number("PY_CI_SHARED_PARSE_CACHE_MB", int, unit="a whole number of megabytes", instead="the default budget is used")
+    if mb is not None:
         return mb * 2**20 if mb > 0 else None
     total = total_memory_bytes()
     if total is None:

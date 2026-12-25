@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from py_ci_shared._core.corpus import iter_test_modules
 from py_ci_shared import meta_test_utils as mtu
 
 DECOY_DIR = ".claude/worktrees/agent-x"
@@ -41,10 +42,10 @@ def assert_never_entered(seen):
     assert [p for p in seen if ".claude" in Path(p).parts] == []
 
 
-def test_rglob_test_files(tmp_path, listed):
+def test_iter_test_modules(tmp_path, listed):
     write(tmp_path, "tests/test_a.py")
     write(tmp_path, f"{DECOY_DIR}/tests/test_b.py")
-    assert [p.name for p in mtu._rglob_test_files(tmp_path)] == ["test_a.py"]
+    assert [p.name for p in iter_test_modules(tmp_path, mtu._DEFAULT_EXCLUDE_DIRS)] == ["test_a.py"]
     assert_never_entered(listed)
 
 

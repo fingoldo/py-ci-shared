@@ -86,6 +86,13 @@ def test_lane_condition_with_a_shifted_index_is_still_thread_dependent(tmp_path)
     assert _rules(tmp_path, "    if (((threadIdx.x + 1) >> 5) == 0) { __syncthreads(); }", advisory=False) == [(3, RULE_BRANCH)]
 
 
+@pytest.mark.parametrize("cond", ["warp == 0", "threadIdx.x / 32 > 1", "tid >> 5 == 0", "tid / 32 > 1"])
+def test_a_condition_on_the_warp_index_is_reported(tmp_path, cond):
+    """All lanes of a warp take the same way, but the barrier waits for the other warps of the block."""
+    body = f"    const int tid = threadIdx.x, warp = threadIdx.x >> 5;\n    if ({cond}) {{ __syncthreads(); }}"
+    assert _rules(tmp_path, body, advisory=False) == [(4, RULE_BRANCH)]
+
+
 # ---- NOT reported: the taint decisions ---------------------------------------------------------------------------------------------------------------------------------
 
 
@@ -106,12 +113,6 @@ def test_uniform_conditions_do_not_report(tmp_path, cond):
 
 def test_loop_with_a_thread_independent_bound(tmp_path):
     body = "    __shared__ float sh[64];\n    for (int j = 0; j < K; ++j) { sh[threadIdx.x] = x[j]; __syncthreads(); y[j] = sh[0]; }\n    for (int s = blockDim.x / 2; s > 0; s >>= 1) { __syncthreads(); }"
-    assert _rules(tmp_path, body) == []
-
-
-def test_a_warp_index_condition_is_not_reported(tmp_path):
-    """Documented miss: a condition built only from the warp index is not reported."""
-    body = "    const int warp = threadIdx.x >> 5;\n    if (warp == 0) { __syncthreads(); }\n    if (threadIdx.x / 32 > 1) { __syncthreads(); }"
     assert _rules(tmp_path, body) == []
 
 

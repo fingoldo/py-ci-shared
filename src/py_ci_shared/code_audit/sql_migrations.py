@@ -1,10 +1,10 @@
-"""(internal) part of pyutilz.dev.code_audit; see package __init__ for docs."""
+"""(internal) part of py_ci_shared.code_audit; see package __init__ for docs."""
 from __future__ import annotations
 
 import re
 from pathlib import Path
 
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, split_src_lines
+from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, not_ignored, split_src_lines
 import logging
 
 __all__ = ["scan_sql_migration_idempotency"]
@@ -112,11 +112,9 @@ def scan_sql_migration_idempotency(
     findings: list[Finding] = []
     excluded = set(exclude_dirs)
     unreadable: list[str] = []
-    for sql_path in root.glob(sql_glob):
-        # Relative to the scan root: `sql_path.parts` is ABSOLUTE, so a repository checked out
-        # below any component named `build`/`dist`/`env`/`.git`/... reported zero SQL findings.
-        if any(part in excluded for part in sql_path.relative_to(root).parts):
-            continue
+    # Relative to the scan root: `sql_path.parts` is ABSOLUTE, so a repository checked out
+    # below any component named `build`/`dist`/`env`/`.git`/... reported zero SQL findings.
+    for sql_path in not_ignored(root, (path for path in root.glob(sql_glob) if excluded.isdisjoint(path.relative_to(root).parts))):
         try:
             text = sql_path.read_text(encoding="utf-8", errors="replace")
         except OSError as exc:

@@ -44,6 +44,8 @@ from typing import Any
 
 from ._core import DEFAULT_EXCLUDE, SourceError, UnparsedFilesError, iter_files, parse_source, parse_text, read_source
 from ._core.node_index import walk as _fast_walk
+from ._core.source import parse_expression
+from ._core.vocabulary import CONTAINER_TYPE_NAMES
 
 logger = logging.getLogger(__name__)
 
@@ -380,36 +382,7 @@ def persisted_names_writer_keys(writer_roots: Iterable[Path]) -> set[str]:
     return names
 
 
-_CONTAINERS = frozenset(
-    {
-        "list",
-        "dict",
-        "set",
-        "tuple",
-        "frozenset",
-        "List",
-        "Dict",
-        "Set",
-        "Tuple",
-        "FrozenSet",
-        "Sequence",
-        "MutableSequence",
-        "Mapping",
-        "MutableMapping",
-        "AbstractSet",
-        "MutableSet",
-        "Collection",
-        "Iterable",
-        "Iterator",
-        "Deque",
-        "deque",
-        "DefaultDict",
-        "defaultdict",
-        "OrderedDict",
-        "Counter",
-        "ChainMap",
-    }
-)
+_CONTAINERS = CONTAINER_TYPE_NAMES | {"MutableSequence", "MutableMapping", "AbstractSet", "MutableSet", "Collection", "Iterable", "Iterator", "Deque", "deque", "DefaultDict", "defaultdict", "OrderedDict", "Counter", "ChainMap"}
 _WRAPPERS = frozenset({"Optional", "Union", "Annotated", "ClassVar", "Final", "Required", "NotRequired", "ReadOnly"})
 
 
@@ -417,7 +390,7 @@ def _annotation_members(node: ast.AST) -> "list[ast.AST]":
     """Union members of an annotation, with ``Optional``/``Union``/``Annotated``/``ClassVar``... unwrapped."""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         try:
-            node = ast.parse(node.value, mode="eval").body
+            node = parse_expression(node.value)
         except SyntaxError as exc:
             logger.debug("annotation is not parseable, kept as-is: %s", type(exc).__name__)
             return [node]

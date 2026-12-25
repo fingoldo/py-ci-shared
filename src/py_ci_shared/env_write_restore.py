@@ -42,7 +42,10 @@ from typing import Any, Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, child_nodes, refresh_requested, scan_python
 from ._core import walk as shared_walk
-from .import_side_effects import _ENV_WRITERS, _MUTATING_METHODS, _is_environ
+from ._core.markers import has_marker
+from ._core.shared_helpers import assigned
+from ._core.source import spelled_out
+from .import_side_effects import _ENV_WRITERS, _GLOBAL_STATE_WRITERS, _is_environ
 
 logger = logging.getLogger(__name__)
 
@@ -55,7 +58,7 @@ DEFAULT_NOTE = "pre-existing when the gate was adopted; not yet triaged"
 REFRESH_FLAG = "--refresh-env-write-restore-baseline"
 
 _SCOPE_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
-_SETUP_NAMES = frozenset({"setUp", "setUpClass", "setup_method", "setup_class", "setup_function", "setup_module", "setup", "asyncSetUp"})
+_TEST_SETUP_NAMES = frozenset({"setUp", "setUpClass", "setup_method", "setup_class", "setup_function", "setup_module", "setup", "asyncSetUp"})
 _TEARDOWN_NAMES = frozenset(
     {"tearDown", "tearDownClass", "teardown_method", "teardown_class", "teardown_function", "teardown_module", "teardown", "asyncTearDown"}
 )
@@ -80,8 +83,8 @@ def _own_nodes(fn: ast.AST) -> Iterator[ast.AST]:
 
 def _env_write_text(node: ast.AST, aliases: ImportAliases) -> Optional[str]:
     """The text of the statement when *node* writes ``os.environ`` (assignment, ``del``, a mutating method, ``putenv``/``unsetenv``)."""
-    if isinstance(node, (ast.Assign, ast.AugAssign)):
-        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+    if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+        targets = [node.target] if isinstance(node, ast.AugAssign) else [target for target, _ in assigned(node)]
         if any(isinstance(t, ast.Subscript) and _is_environ(t.value, aliases) for t in targets):
             return unparse_stable(node)[:_MAX_TEXT]
     elif isinstance(node, ast.Delete):
@@ -89,7 +92,7 @@ def _env_write_text(node: ast.AST, aliases: ImportAliases) -> Optional[str]:
             return unparse_stable(node)[:_MAX_TEXT]
     elif isinstance(node, ast.Call):
         f = node.func
-        if isinstance(f, ast.Attribute) and f.attr in _MUTATING_METHODS and _is_environ(f.value, aliases):
+        if isinstance(f, ast.Attribute) and f.attr in _GLOBAL_STATE_WRITERS and _is_environ(f.value, aliases):
             return unparse_stable(node)[:_MAX_TEXT]
         if aliases.qualified_name(f) in _ENV_WRITERS or (isinstance(f, ast.Attribute) and f.attr in ("putenv", "unsetenv")):
             return unparse_stable(node)[:_MAX_TEXT]
@@ -176,13 +179,13 @@ def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, lines: Sequ
         writes = _writes(fn, aliases)
         if not writes or _RESTORER_NAME.search(name) or name in _TEARDOWN_NAMES or _registers_finalizer(fn):
             continue
-        if name in _SETUP_NAMES and _class_restores(owner, aliases):
+        if name in _TEST_SETUP_NAMES and _class_restores(owner, aliases):
             continue
         ranges = _protected_ranges(fn, aliases, [line for line, _ in writes])
         for line, text in writes:
             if any(lo <= line <= hi for lo, hi in ranges):
                 continue
-            if 0 < line <= len(lines) and SUPPRESSION in lines[line - 1]:
+            if has_marker(lines, SUPPRESSION, line):
                 continue
             out.append(
                 Finding(
@@ -211,9 +214,10 @@ def find_env_write_restore(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: list[Finding] = []
     for parsed in scan:
-        if not any(word in parsed.source for word in _WRITE_WORDS):
+        text = spelled_out(parsed.source)
+        if not any(word in text for word in _WRITE_WORDS):
             continue  # a write names environ, putenv or unsetenv, under any import alias
-        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.source.splitlines()))
+        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.lines))
     return sorted(out, key=lambda f: (f.path, f.line))
 
 
@@ -249,7 +253,7 @@ def assert_env_write_restore(
     guidance = (
         "an os.environ write inside a function is never undone, so it leaks into every later test in the process (a different victim each run, "
         "passing when run alone). Use monkeypatch.setenv / monkeypatch.delenv (pytest restores them), `with mock.patch.dict(os.environ, {...})`, "
-        "a yield-fixture that restores after the yield, or try/finally"
+        "a yield-fixture that restores after the yield, or try/finally; accept a write with `# env-write-ok: <reason>`"
     )
     if baseline_path is not None:
         baseline = Baseline(baseline_path, gate="env_write_restore", refresh_command="PY_CI_SHARED_REFRESH=env-write-restore", new_note=new_note)

@@ -1,4 +1,4 @@
-"""(internal) part of pyutilz.dev.code_audit; see package __init__ for docs.
+"""(internal) part of py_ci_shared.code_audit; see package __init__ for docs.
 
 Shared-gate counterpart: py_ci_shared.swallowed_exceptions reports a handler whose whole body is
 pass/continue, in production code only. This scanner reports any broad handler without a warning-level
@@ -8,28 +8,35 @@ log or re-raise, in every tree, so it stays.
 from __future__ import annotations
 
 import ast
+from .._core.aliases import ImportAliases
 from .._core.ast_try import TRY_NODES
+from .._core.shared_helpers import argument, assigned
 from pathlib import Path
 from typing import Optional
 
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from .._core.vocabulary import SERIOUS_LOG_METHODS
 
 __all__ = ["scan_broad_except_swallows"]
 
 # --- broad-except swallow (wave 16) -------------------------------------
 
 
-_LOG_METHODS = frozenset({"warning", "error", "critical", "exception", "warn"})
+_LOG_METHODS = SERIOUS_LOG_METHODS | {"warn"}
+_DEBUG = frozenset({"debug"})
 
 
-def _has_log_call(stmts: list[ast.stmt]) -> bool:
+def _is_log_call(node: ast.AST, methods: frozenset[str], aliases: ImportAliases) -> bool:
+    """True for ``logger.<method>(...)`` and for the function imported from its module (``from warnings import warn``); a function of this file that
+    happens to be called ``error`` is neither."""
+    if not isinstance(node, ast.Call) or not (isinstance(node.func, ast.Attribute) or aliases.is_imported(getattr(node.func, "id", ""))):
+        return False
+    return aliases.is_called(node, methods)
+
+
+def _has_log_call(stmts: list[ast.stmt], aliases: ImportAliases, methods: frozenset[str] = _LOG_METHODS) -> bool:
     """True if ``stmts`` contains a logger.warning/error/critical/exception call."""
-    for s in stmts:
-        for n in walk_nodes(s):
-            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute):
-                if n.func.attr in _LOG_METHODS:
-                    return True
-    return False
+    return any(_is_log_call(n, methods, aliases) for s in stmts for n in walk_nodes(s))
 
 
 def _has_raise(stmts: list[ast.stmt]) -> bool:
@@ -41,20 +48,14 @@ def _has_raise(stmts: list[ast.stmt]) -> bool:
     return False
 
 
-def _has_debug_only_log_call(stmts: list[ast.stmt]) -> bool:
+def _has_debug_only_log_call(stmts: list[ast.stmt], aliases: ImportAliases) -> bool:
     """True if ``stmts`` contains a ``logger.debug(...)`` call and no
     warning/error/critical/exception/warn call. Debug is off by default in
     production, so operators still get no signal from it -- but it's a
     materially different (weaker, downgradeable) signal than TRUE silence
     (``except: pass``), since it's visible the moment someone turns debug
     logging on for diagnosis."""
-    if _has_log_call(stmts):
-        return False
-    for s in stmts:
-        for n in walk_nodes(s):
-            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "debug":
-                return True
-    return False
+    return not _has_log_call(stmts, aliases) and _has_log_call(stmts, aliases, _DEBUG)
 
 
 def _is_default_literal(node: Optional[ast.expr]) -> bool:
@@ -66,23 +67,26 @@ def _is_default_literal(node: Optional[ast.expr]) -> bool:
     return False
 
 
-def _returns_or_assigns_default(stmts: list[ast.stmt]) -> bool:
-    """True if ``stmts`` return a bare default, or assign one at their own level (``x = None``, ``out[k] = inf``)."""
+def _message_names(stmts: list[ast.stmt], aliases: ImportAliases) -> set[str]:
+    """The names that carry the message of a ``logger.debug(...)`` call in ``stmts``: ``text = "Could not ..."; logger.debug(text, exc)``."""
+    calls = [n for s in stmts for n in walk_nodes(s) if isinstance(n, ast.Call) and _is_log_call(n, _DEBUG, aliases)]
+    return {message.id for message in (argument(call, 0, "msg") for call in calls) if isinstance(message, ast.Name)}
+
+
+def _returns_or_assigns_default(stmts: list[ast.stmt], aliases: ImportAliases) -> bool:
+    """True if ``stmts`` return a bare default, or assign one at their own level (``x = None``, ``out[k] = inf``). The text of the log message
+    is no default, with a name or without."""
+    messages = _message_names(stmts, aliases)
     for s in stmts:
         for n in walk_nodes(s):
             if isinstance(n, ast.Return) and _is_default_literal(n.value):
                 return True
-        if isinstance(s, ast.Assign) and _is_default_literal(s.value):
+        if any(_is_default_literal(value) and not (isinstance(target, ast.Name) and target.id in messages) for target, value in assigned(s)):
             return True
     return False
 
 
-def _is_debug_log_stmt(stmt: ast.stmt) -> bool:
-    """True if ``stmt`` is a bare ``<something>.debug(...)`` call."""
-    return isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call) and isinstance(stmt.value.func, ast.Attribute) and stmt.value.func.attr == "debug"
-
-
-def _is_tolerated_stmt(s: ast.stmt, debug_only: bool) -> bool:
+def _is_tolerated_stmt(s: ast.stmt, debug_only: bool, aliases: ImportAliases) -> bool:
     """True if ``s`` may sit in a silent handler: pass/continue/break, or, when the handler's only log is debug, the debug
     call itself and a bare-default return or assignment."""
     if isinstance(s, (ast.Pass, ast.Continue, ast.Break)):
@@ -92,14 +96,14 @@ def _is_tolerated_stmt(s: ast.stmt, debug_only: bool) -> bool:
         return True
     if not debug_only:
         return False
-    if _is_debug_log_stmt(s):
-        return True
-    if isinstance(s, ast.Assign):
+    if isinstance(s, ast.Expr):
+        return _is_log_call(s.value, _DEBUG, aliases)
+    if isinstance(s, ast.Return):
         return _is_default_literal(s.value)
-    return isinstance(s, ast.Return) and _is_default_literal(s.value)
+    return isinstance(s, (ast.Assign, ast.AnnAssign)) and all(_is_default_literal(value) for _, value in assigned(s))
 
 
-def _is_silent_swallow(handler: ast.ExceptHandler) -> bool:
+def _is_silent_swallow(handler: ast.ExceptHandler, aliases: ImportAliases) -> bool:
     """True if the handler body is silent: only pass/continue/return/break
     AND has no log call (of any level, including debug) AND has no re-raise.
 
@@ -107,18 +111,18 @@ def _is_silent_swallow(handler: ast.ExceptHandler) -> bool:
     (``except Exception as e: logger.debug(...); return False``): the caller decides on that default, so the
     handler is silent in every production log. Such a handler is silent too.
     """
-    if _has_log_call(handler.body):
+    if _has_log_call(handler.body, aliases):
         return False
     last = handler.body[-1] if handler.body else None
     if isinstance(last, ast.Raise):
         return False
-    debug_only = _has_debug_only_log_call(handler.body)
-    if debug_only and not _returns_or_assigns_default(handler.body):
+    debug_only = _has_debug_only_log_call(handler.body, aliases)
+    if debug_only and not _returns_or_assigns_default(handler.body, aliases):
         return False
     # If body contains a meaningful side-effect (assign, function call other
     # than logger), it's NOT a silent swallow.
     for s in handler.body:
-        if _is_tolerated_stmt(s, debug_only):
+        if _is_tolerated_stmt(s, debug_only, aliases):
             continue
         if isinstance(s, ast.Return):
             # Only a value-less `return` (or an explicit `return None`/`return False`) is silent.
@@ -184,21 +188,14 @@ def _try_body_is_imports_only(try_body: list[ast.stmt]) -> bool:
     return True
 
 
-def _try_body_is_best_effort_op(try_body: list[ast.stmt]) -> bool:
+def _try_body_is_best_effort_op(try_body: list[ast.stmt], aliases: ImportAliases) -> bool:
     """True if the try body is a single call (or attribute assignment) to a
     documented best-effort op (``os.chmod``, ``proc.kill``, ``file.close``,
     etc.). These swallows are intentional and don't degrade observability."""
     if len(try_body) != 1:
         return False
     s = try_body[0]
-    # ``os.chmod(path, mode)`` etc.
-    if isinstance(s, ast.Expr) and isinstance(s.value, ast.Call):
-        call = s.value
-        if isinstance(call.func, ast.Attribute) and call.func.attr in _BEST_EFFORT_OPS:
-            return True
-        if isinstance(call.func, ast.Name) and call.func.id in _BEST_EFFORT_OPS:
-            return True
-    return False
+    return isinstance(s, ast.Expr) and isinstance(s.value, ast.Call) and aliases.is_called(s.value, _BEST_EFFORT_OPS)
 
 
 _DOCUMENTED_RATIONALE_MARKERS = (
@@ -230,9 +227,9 @@ def _handler_has_documented_rationale(handler: ast.ExceptHandler, src_lines: lis
     return any(marker in window for marker in _DOCUMENTED_RATIONALE_MARKERS)
 
 
-def _is_flaggable_handler(handler: ast.ExceptHandler, src_lines: list[str]) -> bool:
+def _is_flaggable_handler(handler: ast.ExceptHandler, src_lines: list[str], aliases: ImportAliases) -> bool:
     """True for a broad, silently-swallowing handler with no documented rationale."""
-    return _is_broad_except(handler) and _is_silent_swallow(handler) and not _handler_has_documented_rationale(handler, src_lines)
+    return _is_broad_except(handler) and _is_silent_swallow(handler, aliases) and not _handler_has_documented_rationale(handler, src_lines)
 
 
 def _logging_emit_try_ids(tree: ast.AST) -> set[int]:
@@ -267,6 +264,7 @@ def scan_broad_except_swallows(
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
         handler_tries = _logging_emit_try_ids(tree)
+        aliases = ImportAliases.from_tree(tree)
         for node in walk_tree(tree):
             if not isinstance(node, TRY_NODES) or id(node) in handler_tries:
                 continue
@@ -275,10 +273,10 @@ def scan_broad_except_swallows(
             # body's silent swallow is intentional in these cases.
             if _try_body_is_imports_only(node.body):
                 continue
-            if _try_body_is_best_effort_op(node.body):
+            if _try_body_is_best_effort_op(node.body, aliases):
                 continue
             for handler in node.handlers:
-                if not _is_flaggable_handler(handler, src_lines):
+                if not _is_flaggable_handler(handler, src_lines, aliases):
                     continue
                 kind = "bare except" if handler.type is None else "except Exception"
                 findings.append(

@@ -22,6 +22,12 @@ updates:
       interval: weekly
     commit-message:
       prefix: deps
+    # The bot moves one file. These three are pinned in more of them (tool_versions.py, pyproject.toml, the workflows), so its pull request could never install.
+    # They are moved by hand, everywhere in one commit, with a CHANGELOG entry: a new version changes what the shared workflows run for every consumer.
+    ignore:
+      - dependency-name: black
+      - dependency-name: mypy
+      - dependency-name: ruff
     groups:
       constraints:
         patterns:

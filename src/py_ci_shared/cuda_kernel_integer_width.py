@@ -43,20 +43,16 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, child_nodes, scan_python
-from ._core import walk as shared_walk
+from ._core import Baseline, Finding, ImportAliases, scan_python
+from ._core.source import spelled_out, text_lines
+from ._cuda_units import _KERNEL_CLASSES, KernelUnit, strip_comments, kernel_units, kernel_marked
 
 __all__ = ["RULE_LONG", "RULE_PRODUCT", "MARKER", "assert_cuda_kernel_integer_width", "find_cuda_kernel_integer_width"]
 
 RULE_LONG = "cuda-platform-long"
 RULE_PRODUCT = "cuda-int-index-product"
 MARKER = "width-ok:"
-_KERNEL_CLASSES = frozenset({"RawKernel", "RawModule", "ElementwiseKernel", "ReductionKernel"})
-_NAME_SUFFIXES = ("_SRC", "_KERNEL", "_CODE")
 _KERNEL_WORDS = ("__global__", *sorted(_KERNEL_CLASSES))
-_PLACEHOLDER = "__PLACEHOLDER__"
-# one left-to-right pass, so a ``//`` inside a string is text and a quote inside a comment is prose
-_TOKEN = re.compile(r"/\*.*?\*/|//[^\n]*|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.[^'\n]*|[^'\\\n])'", re.DOTALL)
 _LONG_WORD = re.compile(r"\blong\b")
 _LONG_PAIR = re.compile(r"\blong\s+(?:long|double)\b")
 _INDEX_NAME = re.compile(r"(?i)idx|index|off|pos|row|col|ptr|addr|base|stride|start|gid|elem|slot")
@@ -69,143 +65,6 @@ _WIDE_CAST = re.compile(r"\(\s*(?:unsigned\s+)?(?:long\s+long|size_t|int64_t|uin
 _GRID_BUILTINS = ("threadIdx", "blockIdx", "blockDim", "gridDim")
 _LEFT_OPERAND = re.compile(r"([\w.]+|\)|\])\s*$")
 _RIGHT_OPERAND = re.compile(r"^\s*([\w.]+|\()")
-
-
-def _blank(match: "re.Match[str]") -> str:
-    """A comment becomes as many newlines as it held (line numbers inside the kernel stay exact); a string literal becomes ``""`` and a character literal ``0``."""
-    text = match.group(0)
-    if text.startswith("/"):
-        return "\n" * text.count("\n")
-    return '""' if text[0] == '"' else "0"
-
-
-def _strip_comments(text: str) -> str:
-    """*text* without C comments and without the content of string and character literals (``printf("a long way")`` is text, not a type)."""
-    return _TOKEN.sub(_blank, text)
-
-
-def reasoned_marker(tail: str, marker: str) -> bool:
-    """Whether *tail* holds *marker* followed by a non-empty reason: a bare ``// width-ok:`` is not a review and does not suppress."""
-    return re.search(re.escape(marker) + r"[ \t]*\S", tail) is not None
-
-
-def _static_text(node: ast.AST, constants: dict[str, ast.AST]) -> Optional[str]:
-    """The text of a string expression built from literals (``+``, f-strings, implicit concatenation), else ``None``."""
-    if isinstance(node, ast.Constant):
-        return node.value if isinstance(node.value, str) else None
-    if isinstance(node, ast.JoinedStr):
-        parts = []
-        for value in node.values:
-            piece = _static_text(value, constants) if isinstance(value, ast.Constant) else _PLACEHOLDER
-            parts.append(piece if piece is not None else _PLACEHOLDER)
-        return "".join(parts)
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        left, right = _static_text(node.left, constants), _static_text(node.right, constants)
-        if left is not None and right is not None:
-            return left + right
-        return None
-    if isinstance(node, ast.Name) and node.id in constants:
-        return _static_text(constants[node.id], {})
-    return None
-
-
-def _module_constants(tree: ast.Module) -> dict[str, ast.AST]:
-    out: dict[str, ast.AST] = {}
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            out[node.targets[0].id] = node.value
-    return out
-
-
-def _kernel_class_call(node: ast.AST, aliases: ImportAliases) -> bool:
-    if not isinstance(node, ast.Call):
-        return False
-    qualified = aliases.qualified_name(node) or ""
-    parts = qualified.split(".")
-    return parts[-1] in _KERNEL_CLASSES and parts[0] == "cupy"
-
-
-class _Unit:
-    """One kernel source string: its text, where it starts, and the statement it sits in."""
-
-    def __init__(self, text: str, node: ast.AST, stmt: ast.AST) -> None:
-        self.text = text
-        self.line = getattr(node, "lineno", 1)
-        self.stmt_first = getattr(stmt, "lineno", self.line)
-        self.stmt_last = getattr(stmt, "end_lineno", None) or self.stmt_first
-
-
-def _declared_sources(node: ast.AST, aliases: ImportAliases) -> Iterator[tuple[ast.expr, bool]]:
-    """``(expression, is_certainly_kernel_source)`` for a ``*_SRC``-style assignment and for every argument of a cupy kernel class."""
-    if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id.upper().endswith(_NAME_SUFFIXES) for t in node.targets):
-        yield node.value, False
-    if isinstance(node, ast.Call) and _kernel_class_call(node, aliases):
-        for arg in [*node.args, *(k.value for k in node.keywords)]:
-            yield arg, True
-
-
-def _is_text_expression(node: ast.AST) -> bool:
-    return isinstance(node, (ast.Constant, ast.JoinedStr)) or (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add))
-
-
-def _emit(tree: ast.Module, constants: dict[str, ast.AST], seen: set[int], expr: ast.AST, stmt: ast.AST, force: bool) -> Iterator[_Unit]:
-    """One unit for *expr* when it is kernel source (always when *force*, else only when it holds ``__global__``), once per string."""
-    text = _static_text(expr, constants)
-    if text is None or (not force and "__global__" not in text):
-        return
-    target = constants.get(expr.id, expr) if isinstance(expr, ast.Name) else expr
-    if id(target) in seen:
-        return
-    seen.add(id(target))
-    yield _Unit(text, target, stmt if target is expr else _statement_of(tree, target) or stmt)
-
-
-def _units(tree: ast.Module, aliases: ImportAliases) -> Iterator[_Unit]:
-    constants = _module_constants(tree)
-    seen: set[int] = set()
-
-    def emit(expr: ast.AST, stmt: ast.AST, force: bool) -> Iterator[_Unit]:
-        return _emit(tree, constants, seen, expr, stmt, force)
-
-    def visit(node: ast.AST, stmt: ast.AST) -> Iterator[_Unit]:
-        if isinstance(node, ast.stmt):
-            stmt = node
-        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
-            return  # a bare string statement is a docstring, never kernel source
-        for expr, force in _declared_sources(node, aliases):
-            yield from emit(expr, stmt, force)
-        if _is_text_expression(node):
-            if id(node) in seen:
-                return
-            before = len(seen)
-            yield from emit(node, stmt, False)
-            if len(seen) != before:
-                return  # the whole expression was one unit; its operand strings are not separate units
-        for child in child_nodes(node):
-            yield from visit(child, stmt)
-
-    yield from visit(tree, tree)
-
-
-def _statement_of(tree: ast.Module, target: ast.AST) -> Optional[ast.AST]:
-    for node in shared_walk(tree):
-        if isinstance(node, ast.stmt) and any(child is target for child in shared_walk(node)):
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                return node
-    return None
-
-
-def _marked(unit: _Unit, kernel_lines: list[str], offset: int, py_lines: list[str]) -> bool:
-    """``// width-ok:`` on the line or the one above, in the kernel text; ``# width-ok:`` on the statement's ends."""
-    for index in (offset, offset - 1):
-        if 0 <= index < len(kernel_lines) and "//" in kernel_lines[index] and reasoned_marker(kernel_lines[index][kernel_lines[index].index("//") :], MARKER):
-            return True
-    for number in {unit.stmt_first, unit.stmt_last, unit.line}:
-        if 0 < number <= len(py_lines):
-            line = py_lines[number - 1]
-            if "#" in line and reasoned_marker(line[line.index("#") :], MARKER):
-                return True
-    return False
 
 
 def _split_products(expr: str) -> Iterator[tuple[str, str]]:
@@ -317,13 +176,13 @@ def _wide_product_hits(code: str) -> list[tuple[int, str]]:
     return out
 
 
-def _unit_findings(unit: _Unit, rel: str, py_lines: list[str]) -> list[Finding]:
-    code = _strip_comments(unit.text)
-    kernel_lines, code_lines = unit.text.split("\n"), code.split("\n")
+def _unit_findings(unit: KernelUnit, rel: str, py_lines: list[str]) -> list[Finding]:
+    code = strip_comments(unit.text)
+    code_lines = code.split("\n")
     out: list[Finding] = []
 
     def add(rule: str, offset: int, message: str) -> None:
-        if not _marked(unit, kernel_lines, offset, py_lines):
+        if not kernel_marked(unit, py_lines, MARKER, offset):
             out.append(Finding(rel, unit.line + offset, rule, message))
 
     wide = {position for m in _LONG_PAIR.finditer(code) for position in (m.start(), m.end() - 4)}  # both words of `long long`
@@ -345,9 +204,9 @@ def _unit_findings(unit: _Unit, rel: str, py_lines: list[str]) -> list[Finding]:
 
 
 def _findings_in(parsed_tree: ast.Module, source: str, rel: str, aliases: ImportAliases) -> list[Finding]:
-    py_lines = source.splitlines()
+    py_lines = text_lines(source)
     out: list[Finding] = []
-    for unit in _units(parsed_tree, aliases):
+    for unit in kernel_units(parsed_tree, aliases):
         out.extend(_unit_findings(unit, rel, py_lines))
     return out
 
@@ -368,7 +227,8 @@ def find_cuda_kernel_integer_width(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: list[Finding] = []
     for parsed in scan:
-        if not any(word in parsed.source for word in _KERNEL_WORDS):
+        text = spelled_out(parsed.source)
+        if not any(word in text for word in _KERNEL_WORDS):
             continue  # a unit is an argument of a cupy kernel class or a string holding __global__: one of these words is in the text
         out.extend(_findings_in(parsed.tree, parsed.source, parsed.rel, ImportAliases.from_tree(parsed.tree)))
     return sorted(out, key=lambda f: (f.path, f.line, f.rule))

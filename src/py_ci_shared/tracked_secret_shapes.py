@@ -50,6 +50,7 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 from ._core.paths import display_root
+from ._core.source import wide_text
 from ._core.console import capped
 from ._core.outcome import unevaluated_skip
 from ._core import CorpusError, EmptyScanError, Finding
@@ -226,6 +227,8 @@ def _atom(pattern: str, i: int) -> Optional[tuple[int, Optional[str]]]:
         if i + 1 >= len(pattern):
             return None
         nxt = pattern[i + 1]
+        if nxt in "xuUN" or nxt.isdigit():
+            return None  # \x41, \u0041, \101: the characters after the letter belong to the escape and are not text
         return i + 2, (nxt if (not nxt.isalnum() and nxt.isascii()) else None)
     if ch in "^$.":
         return i + 1, None
@@ -326,11 +329,11 @@ def _prefiltered_contents(
     for path, sha in blobs.items():
         if sha not in sizes:
             contents[path] = None
-        elif path in nul_paths and b"\0" in nul_data.get(sha, b"")[:_BINARY_PROBE]:
+        elif path in nul_paths and _is_binary(nul_data.get(sha, b"")):
             binary += 1
         elif sizes[sha] > max_bytes:
             large += 1
-        elif path in hit_paths:
+        elif path in hit_paths or (path in nul_paths and b"\0" in nul_data.get(sha, b"")[:_BINARY_PROBE]):  # ``git grep`` finds no literal in UTF-16 text
             wanted.setdefault(sha, []).append(path)
         else:
             unread += 1
@@ -341,16 +344,22 @@ def _prefiltered_contents(
     return contents, binary, large, unread
 
 
+def _is_binary(data: bytes) -> bool:
+    """A NUL in the first bytes, unless the bytes are UTF-16 or UTF-32 text with a byte-order mark."""
+    return b"\0" in data[:_BINARY_PROBE] and wide_text(data) is None
+
+
 def _check_blob(path: str, data: Optional[bytes], shapes: Sequence[Shape], report: ScanReport, allow_marker: str, max_bytes: int) -> None:
     if data is None:
         report.unreadable.append(path)
-    elif b"\0" in data[:_BINARY_PROBE]:
+    elif _is_binary(data):
         report.skipped_binary += 1
     elif len(data) > max_bytes:
         report.skipped_large += 1
     else:
         report.scanned += 1
-        report.findings.extend(_scan_text(path, data.decode("utf-8-sig", "replace"), shapes, allow_marker))
+        text = wide_text(data) if b"\0" in data[:_BINARY_PROBE] else None
+        report.findings.extend(_scan_text(path, data.decode("utf-8-sig", "replace") if text is None else text, shapes, allow_marker))
 
 
 def _scan_index(root: Path, patterns: Sequence[str], compiled: Sequence[Shape], report: ScanReport, allow_marker: str, max_bytes: int) -> None:
@@ -375,11 +384,12 @@ def _scan_files(
     """Judge the named work-tree files (the pre-commit route)."""
     for item in sorted({Path(f) for f in files}):
         rel = item.as_posix()
-        if _excluded(rel, patterns):
+        file = item if item.is_absolute() else root / item
+        if _excluded(rel, patterns) or file.is_symlink():  # the index route reads no symlink either: git stores the name it points to, not that file
             report.skipped_excluded += 1
             continue
         try:
-            data: Optional[bytes] = (item if item.is_absolute() else root / item).read_bytes()
+            data: Optional[bytes] = file.read_bytes()
         except OSError:
             data = None
         _check_blob(rel, data, compiled, report, allow_marker, max_bytes)

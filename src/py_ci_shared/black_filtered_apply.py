@@ -22,9 +22,18 @@ from a scratch/CI checkout dir must not silently fall back to Black's
 Each file is piped to Black with ``--stdin-filename``, so Black's own force-exclude and
 .pyi mode apply to it exactly as they would to a path argument.
 
+Whatever is taken or left, the result is the same code: its syntax tree and its comments are
+compared with the original before it is used. Where the changes of one statement cannot be
+told apart line by line, that statement is taken from Black whole or left as it is.
+
+Exit codes: 1 when --check found something or a file could not be handled (the reason is on
+stderr, the other files are done), 2 when the command line cannot be run (an unknown option,
+a missing --config, no file at all, a path that is not there, a --check folder without .py files).
+
 Without --write and without --check: prints a unified diff of what WOULD
 change for each listed FILE and exits 0.
-With --write: rewrites each listed FILE in place.
+With --write: rewrites each listed FILE. A file that somebody saved while Black ran is left
+alone and named.
 With --check <roots>: each root may be a DIRECTORY (recursively discovers *.py under it,
 skipping .git/.venv/.pytest_cache/build/dist/__pycache__/legacy, plus any names in the
 EXTRA_EXCLUDED_DIRS env var) or an individual .py FILE path (included as-is, no directory
@@ -38,6 +47,7 @@ if any do (0 if the tree/file-set is fully filtered-Black-clean).
 
 from __future__ import annotations
 
+import ast
 import concurrent.futures
 import difflib
 import io
@@ -49,14 +59,20 @@ import shlex
 import subprocess
 import sys
 import tokenize
-from collections.abc import Iterable, Sequence
-from typing import Optional
+from collections import Counter
+from collections.abc import Iterable, Iterator, Sequence
+from typing import NamedTuple, NoReturn, Optional
 
 from py_ci_shared._core import CorpusError, iter_files
+from py_ci_shared._core.assignments import target_parts
+from py_ci_shared._core.command_line import usage_error, wrong_options
+from py_ci_shared._core.rewrite import rewrite_file
+from py_ci_shared._core.source import comment_tokens, parse_text, source_lines, text_lines
 
 __all__ = [
     "DiscoveryError",
     "EXCLUDED_DIR_NAMES",
+    "UnsafeMergeError",
     "discover_py_files",
     "files_black_would_change",
     "filtered_apply",
@@ -68,6 +84,7 @@ __all__ = [
     "run_black_stdin",
 ]
 
+_BOM = "\ufeff"
 _BLACK_TIMEOUT_S = 600  # a hung black must not hang the hook; subprocess.TimeoutExpired then propagates as the error it is
 
 logger = logging.getLogger(__name__)
@@ -90,11 +107,16 @@ def _split_command(value: str, *, windows: bool = os.name == "nt") -> list[str]:
     return parts
 
 
-_BLACK_CMD = _split_command(os.environ["BLACK_CMD"]) if os.environ.get("BLACK_CMD") else [sys.executable, "-I", "-m", "black"]
+# -I ignores PYTHONUTF8: without -X utf8 the names that Black prints come in the code page of the machine.
+_BLACK_CMD = _split_command(os.environ["BLACK_CMD"]) if os.environ.get("BLACK_CMD") else [sys.executable, "-I", "-X", "utf8", "-m", "black"]
 
 
 class DiscoveryError(Exception):
     """A --check root is missing, or a directory root holds nothing to check."""
+
+
+class UnsafeMergeError(RuntimeError):
+    """The wanted part of Black's changes cannot be told from the rest without changing what the code does."""
 
 
 def _relative_parts(p: pathlib.Path):
@@ -134,9 +156,9 @@ def discover_py_files(roots: Iterable[str | os.PathLike[str]]) -> list[str]:
     return sorted(files)
 
 
-def run_black_stdin(src: str, config_path: str, filename: Optional[str] = None) -> str:
+def run_black_stdin(src: str, config_path: str, filename: Optional[str] = None, *, encoding: str = "utf-8") -> str:
     """Black's output for *src*. With *filename*, Black sees the path (``--stdin-filename``): its force-exclude
-    and .pyi mode apply, and an excluded file comes back unchanged."""
+    and .pyi mode apply, and an excluded file comes back unchanged. *encoding* is the one that *src* itself names: Black reads the bytes by that name."""
     cmd = [*_BLACK_CMD, "-q", "--config", config_path]
     if filename:
         # Black drops a stdin path it cannot resolve outside the project root (files.resolves_outside_root_or_cannot_stat), and a relative
@@ -144,13 +166,13 @@ def run_black_stdin(src: str, config_path: str, filename: Optional[str] = None) 
         cmd += ["--stdin-filename", os.path.abspath(str(filename))]
     proc = subprocess.run(
         [*cmd, "-"],
-        input=src.encode("utf-8"),
+        input=src.encode(encoding),
         capture_output=True,
         timeout=_BLACK_TIMEOUT_S,
     )
     if proc.returncode not in (0,):
         raise RuntimeError(f"black failed: {proc.stderr.decode('utf-8', 'replace')}")
-    out = proc.stdout.decode("utf-8")
+    out = proc.stdout.decode(encoding)
     if filename and ((not out and src) or out.replace("\r\n", "\n") == src.replace("\r\n", "\n")):
         # Force-excluded: Black echoes the source (through a text-mode stdout, so CRLF on Windows) or prints nothing.
         return src
@@ -244,6 +266,11 @@ _FSTRING_START = getattr(tokenize, "FSTRING_START", None)
 _FSTRING_END = getattr(tokenize, "FSTRING_END", None)
 
 
+def _tokens(rows: Sequence[str]) -> "Iterator[tokenize.TokenInfo]":
+    """The tokens of *rows*, one row of the tokenizer for each of them whatever ends it (the tokenizer itself does not know a lone CR)."""
+    return tokenize.generate_tokens(iter([row.rstrip("\r\n") + "\n" if row.endswith("\r") else row for row in rows]).__next__)
+
+
 def _triple_quote_state_before_each_line(lines):
     """For each line in ``lines`` (plus one entry for the end of the file), whether we are INSIDE a
     multi-line string at that line's start.
@@ -257,7 +284,7 @@ def _triple_quote_state_before_each_line(lines):
     """
     state = [False] * (len(lines) + 1)
     try:
-        tokens = list(tokenize.generate_tokens(io.StringIO("".join(lines)).readline))
+        tokens = list(_tokens(lines))
     except (tokenize.TokenError, SyntaxError, IndentationError) as exc:
         logger.debug("could not tokenize for triple-quote state, using parity fallback: %s", type(exc).__name__)
         return _parity_state(lines)
@@ -329,6 +356,20 @@ def _sub_hunk(stag, s_old, s_new, orig_span, fmt_span, orig_string_state, fmt_st
     return list(s_new)
 
 
+class _WronglyAlignedError(Exception):
+    """The two texts were laid beside each other wrongly, so no hunk of them says what Black changed."""
+
+
+def _opcodes(old: Sequence[str], new: Sequence[str]) -> "list[tuple[str, int, int, int, int]]":
+    """The steps from *old* to *new*. Black takes no statement away and adds none. A step that does says that a blank line which Black inserts was matched with
+    one further down. The statement between them looks deleted then, which is always taken, and the hunk with its new form is no exploded call any more."""
+    steps: "list[tuple[str, int, int, int, int]]" = [(str(t), a, b, c, d) for t, a, b, c, d in difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes()]
+    lone = (old[i1:i2] or new[j1:j2] for tag, i1, i2, j1, j2 in steps if tag in ("delete", "insert"))
+    if any(norm("".join(block)) for block in lone):  # a comma or a bracket on its own line may come and go
+        raise _WronglyAlignedError
+    return steps
+
+
 def _replace_hunk(old_block, new_block, i1, j1, orig_string_state, fmt_string_state):
     """Lines to emit for a ``replace`` hunk starting at old line *i1* / new line *j1*.
 
@@ -338,24 +379,20 @@ def _replace_hunk(old_block, new_block, i1, j1, orig_string_state, fmt_string_st
     hunk because they're on consecutive lines). Always re-diff at a
     finer grain so only the excluded sub-part gets rejected.
     """
-    sub_sm = difflib.SequenceMatcher(None, old_block, new_block, autojunk=False)
     sub_out = []
-    for stag, si1, si2, sj1, sj2 in sub_sm.get_opcodes():
+    for stag, si1, si2, sj1, sj2 in _opcodes(old_block, new_block):
         s_old = old_block[si1:si2]
         s_new = new_block[sj1:sj2]
         sub_out.extend(_sub_hunk(stag, s_old, s_new, (i1 + si1, i1 + si2), (j1 + sj1, j1 + sj2), orig_string_state, fmt_string_state))
     return sub_out
 
 
-def filtered_apply(orig: str, formatted: str) -> str:
-    """The original text with only those black changes applied that touch its changed lines, keeping unrelated formatting as it was."""
-    orig_lines = orig.splitlines(keepends=True)
-    fmt_lines = formatted.splitlines(keepends=True)
+def _filter(orig_lines: Sequence[str], fmt_lines: Sequence[str]) -> "list[str]":
+    """*orig_lines* with the hunks of *fmt_lines* that are of no excluded class. Each hunk is judged alone, so the outcome need not be Python."""
     orig_string_state = _triple_quote_state_before_each_line(orig_lines)
     fmt_string_state = _triple_quote_state_before_each_line(fmt_lines)
-    sm = difflib.SequenceMatcher(None, orig_lines, fmt_lines, autojunk=False)
-    out = []
-    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+    out: "list[str]" = []
+    for tag, i1, i2, j1, j2 in _opcodes(orig_lines, fmt_lines):
         old_block = orig_lines[i1:i2]
         new_block = fmt_lines[j1:j2]
         if tag == "equal":
@@ -367,10 +404,256 @@ def filtered_apply(orig: str, formatted: str) -> str:
         elif tag == "replace":
             out.extend(_replace_hunk(old_block, new_block, i1, j1, orig_string_state, fmt_string_state))
         # "delete" emits nothing: a blank-line removal is accepted, and so is a non-blank deletion with nothing replacing it
-    return "".join(out)
+    return out
+
+
+def _filtered_piece(old: Sequence[str], new: Sequence[str]) -> "list[str]":
+    """:func:`_filter` for a part of a file. A part that cannot be judged stays as it is."""
+    try:
+        return _filter(old, new)
+    except _WronglyAlignedError:  # best-effort: the caller has a second version of this part, and checks the whole text
+        return list(old)
+
+
+class _Code(NamedTuple):
+    """What a text says, apart from its layout."""
+
+    tree: ast.Module
+    comments: "Counter[str]"
+
+
+#: What a comment is made of. Black adds a space after ``#`` and in ``type:ignore``, and puts the comments of two lines that it joins behind each other.
+_COMMENT_WORD = re.compile(r"\w+|[^\w\s#]")
+
+
+def _code(source: str) -> _Code:
+    return _Code(parse_text(source), Counter(word for _, comment in comment_tokens(source) for word in _COMMENT_WORD.findall(comment)))
+
+
+def _says(code: _Code, source: str) -> bool:
+    """Whether *source* is the same code as the text that *code* was read from: the same tree, and no comment lost or doubled."""
+    try:
+        other = _code(source)
+    except (SyntaxError, tokenize.TokenError):  # best-effort: a text that does not parse is not the same code
+        return False
+    return other.comments == code.comments and _same_tree(other.tree, code.tree)
+
+
+def _standalone_text(node: ast.AST) -> Optional[str]:
+    """The lines of a string that is a statement of its own, without the white space around them: Black indents a docstring anew."""
+    value = node.value if isinstance(node, ast.Expr) else None
+    if isinstance(value, ast.Constant) and isinstance(value.value, str):
+        return "\n".join(line.strip() for line in text_lines(value.value)).strip()
+    return None
+
+
+def _field(node: ast.AST, name: str) -> object:
+    value = getattr(node, name, None)
+    if isinstance(node, ast.Delete) and name == "targets":
+        return [part for target in node.targets for part in target_parts(target)]
+    return value
+
+
+def _same_tree(one: ast.AST, other: ast.AST) -> bool:
+    """Whether two trees are equal but for what Black may change: white space in a docstring, the prefix ``u``, the parentheses of ``del (a, b)``."""
+    pairs: "list[tuple[object, object]]" = [(one, other)]
+    while pairs:
+        a, b = pairs.pop()
+        if type(a) is not type(b):
+            return False
+        if isinstance(a, list) and isinstance(b, list) and len(a) == len(b):
+            pairs.extend(zip(a, b))
+        elif isinstance(a, ast.AST) and isinstance(b, ast.AST) and _standalone_text(a) == _standalone_text(b):
+            if _standalone_text(a) is None:
+                pairs.extend((_field(a, name), _field(b, name)) for name in a._fields if name != "kind")
+        elif a != b:
+            return False
+    return True
+
+
+#: Tokens that start no logical line.
+_LAYOUT_TOKENS = frozenset({tokenize.INDENT, tokenize.DEDENT, tokenize.NL, tokenize.COMMENT, tokenize.ENDMARKER})
+
+
+def _statements(nodes: Iterable[ast.AST]) -> "Iterator[ast.stmt]":
+    """Every statement at any depth, in the order of the text."""
+    for node in nodes:
+        if isinstance(node, ast.stmt):
+            yield node
+        for block in ("cases", "body", "handlers", "orelse", "finalbody"):
+            yield from _statements(getattr(node, block, ()))
+
+
+def _place(statement: ast.stmt) -> "tuple[int, int]":
+    """Row and column where *statement* starts, its first decorator included."""
+    decorators: "list[ast.expr]" = getattr(statement, "decorator_list", [])
+    return min([statement.lineno, *(decorator.lineno for decorator in decorators)]) - 1, statement.col_offset
+
+
+class _Layout:
+    """Where the logical lines of a text stand, and which statement starts which of them."""
+
+    def __init__(self, rows: Sequence[str], tree: ast.Module) -> None:
+        self.rows = rows
+        self.lines: "list[tuple[int, int, int]]" = []  # first row, the row behind the last one, column
+        start: "Optional[tuple[int, int]]" = None
+        for token in _tokens(rows):
+            if start is None and token.type not in _LAYOUT_TOKENS:
+                start = token.start
+            if start is not None and token.type == tokenize.NEWLINE:
+                self.lines.append((start[0] - 1, token.start[0], start[1]))
+                start = None
+        numbers = {(row, column): number for number, (row, _, column) in enumerate(self.lines)}
+        self.statements = [numbers.get(_place(statement)) for statement in _statements(tree.body)]
+
+    def span(self, lines: range) -> "tuple[int, int, int]":
+        """First row, the row behind the last one, and the column of the first of *lines*."""
+        first, _, column = self.lines[lines[0]]
+        return first, self.lines[lines[-1]][1], column
+
+
+def _shared_lines(old: _Layout, new: _Layout) -> "Iterator[tuple[range, range]]":
+    """The logical lines of both texts that belong together.
+
+    A statement that starts a line in both is a sure mark. Between two marks the lines go one by one when both texts have as many (a decorator, ``else:``),
+    and all together otherwise (``a = 1; b = 2``)."""
+    marks = [(a, b) for a, b in zip(old.statements, new.statements) if a is not None and b is not None]
+    for (a, c), (b, d) in zip([(0, 0), *marks], [*marks, (len(old.lines), len(new.lines))]):
+        if b - a == d - c:
+            yield from ((range(a + i, a + i + 1), range(c + i, c + i + 1)) for i in range(b - a))
+        else:
+            yield range(a, b), range(c, d)
+
+
+class _Piece(NamedTuple):
+    """One logical line, or what stands between two of them."""
+
+    wanted: "list[str]"  # as the filter leaves it
+    sure: "list[str]"  # a form that says the same whatever becomes of the other pieces
+
+
+def _indentation(row: str) -> str:
+    return row[: len(row) - len(row.lstrip(" \t\f"))]
+
+
+def _moved(rows: Sequence[str], column: int) -> "list[str]":
+    """The logical line *rows* starting at *column*. A row inside a string stays, and so does one that is further left than the first."""
+    lead = _indentation(rows[0])
+    inside = _triple_quote_state_before_each_line(rows)
+    return [" " * column + row[len(lead) :] if row.startswith(lead) and row.strip() and not within else row for row, within in zip(rows, inside)]
+
+
+def _line_piece(old_rows: Sequence[str], new_rows: Sequence[str], column: Optional[int], single: bool) -> _Piece:
+    """*column* is the new one of a line that Black indents in another way, *single* whether *old_rows* are one logical line."""
+    sure = list(old_rows)
+    if column is not None:
+        sure = _moved(old_rows, column) if single else list(new_rows)
+    return _Piece(_filtered_piece(sure, new_rows), sure)
+
+
+def _pieces(old: _Layout, new: _Layout) -> "Iterator[_Piece]":
+    """Both texts side by side, cut so that no hunk can reach from one statement into the next."""
+    row = new_row = 0
+    after_moved = False
+    for mine, theirs in _shared_lines(old, new):
+        first, end, column = old.span(mine)
+        new_first, new_end, new_column = new.span(theirs)
+        moved = column != new_column
+        between, new_between = old.rows[row:first], new.rows[new_row:new_first]
+        yield _Piece(_filtered_piece(between, new_between), list(new_between if moved or after_moved else between))
+        yield _line_piece(old.rows[first:end], new.rows[new_first:new_end], new_column if moved else None, len(mine) == 1)
+        row, new_row, after_moved = end, new_end, moved
+    rest, new_rest = old.rows[row:], new.rows[new_row:]
+    yield _Piece(_filtered_piece(rest, new_rest), list(new_rest if after_moved else rest))
+
+
+def _by_statement(code: _Code, orig_lines: Sequence[str], fmt_lines: Sequence[str]) -> str:
+    """The filtered text put together piece by piece: as many pieces as the filter wants them as leave the code as it is, the others in their sure form."""
+    old, new = _Layout(orig_lines, code.tree), _Layout(fmt_lines, parse_text("".join(fmt_lines)))
+    pieces = list(_pieces(old, new)) if len(old.statements) == len(new.statements) else []
+    taken = [piece.sure for piece in pieces]
+    if not _says(code, _joined(taken)):
+        raise UnsafeMergeError("Black's changes cannot be told apart here; format the file with Black alone, or leave it out")
+    groups = [[number for number, piece in enumerate(pieces) if piece.wanted != piece.sure]]
+    while groups:
+        group = groups.pop()
+        trial = list(taken)
+        for number in group:
+            trial[number] = pieces[number].wanted
+        if _says(code, _joined(trial)):
+            taken = trial
+        elif len(group) > 1:
+            groups += [group[len(group) // 2 :], group[: len(group) // 2]]
+    return _joined(taken)
+
+
+def _joined(parts: "Iterable[Sequence[str]]") -> str:
+    return "".join(row for part in parts for row in part)
+
+
+def filtered_apply(orig: str, formatted: str) -> str:
+    """The original text with every change of *formatted*, Black's version of it, that is of no excluded class.
+
+    The result is the same code as *orig*. Hunk by hunk it need not be: the closing quotes of a string can be in one hunk and the rest of it in another that is
+    refused, and a hunk can hold a line of the statement before. Then the two texts are walked statement by statement. :class:`UnsafeMergeError` when that does
+    not help either."""
+    if orig.startswith(_BOM):
+        return _BOM + filtered_apply(orig[1:], formatted[1:] if formatted.startswith(_BOM) else formatted)
+    orig_lines, fmt_lines = source_lines(orig), source_lines(formatted)
+    try:
+        result = "".join(_filter(orig_lines, fmt_lines))
+    except _WronglyAlignedError:  # best-effort: the walk by statements below does not need the hunks
+        result = ""
+    if result in (orig, formatted):
+        return result
+    try:
+        code = _code(orig)
+    except (SyntaxError, tokenize.TokenError) as exc:
+        version = ".".join(map(str, sys.version_info[:2]))
+        raise UnsafeMergeError(f"Python {version} cannot parse the file, so nothing shows that the filtered text is the same code: {exc}") from exc
+    return result if _says(code, result) else _by_statement(code, orig_lines, fmt_lines)
 
 
 _PREFILTER_BATCH = 200
+#: Windows takes 32,767 characters in one command line.
+_PREFILTER_CHARACTERS = 24_000
+
+
+def _batches(files: list[str]) -> Iterator[list[str]]:
+    """*files* in groups that fit into one command line each."""
+    batch: list[str] = []
+    length = 0
+    for name in files:
+        if batch and (len(batch) == _PREFILTER_BATCH or length + len(name) + 3 > _PREFILTER_CHARACTERS):
+            yield batch
+            batch, length = [], 0
+        batch.append(name)
+        length += len(name) + 3  # a space, and the quotes around a name with one
+    if batch:
+        yield batch
+
+
+def _flagged_in(batch: list[str], config_path: str) -> list[str]:
+    """The files of one *batch* that Black would change; all of them when Black could not say."""
+    # "--" ends the options: a tracked file named "-c" or "--fast" would otherwise be read as an option and change the verdict.
+    try:
+        proc = subprocess.run([*_BLACK_CMD, "--check", "--config", config_path, "--", *batch], capture_output=True, timeout=_BLACK_TIMEOUT_S)
+    except OSError as exc:
+        sys.stderr.write(f"black could not be started for {len(batch)} files at once, so each is checked alone: {exc}\n")
+        return batch
+    if proc.returncode == 0:
+        return []
+    err = proc.stderr.decode("utf-8", "replace").replace("\r\n", "\n")
+    named = set()
+    for line in err.splitlines():
+        for prefix in ("would reformat ", "error: cannot format "):
+            if line.startswith(prefix):
+                named.add(line[len(prefix) :].split(": ", 1)[0].strip())
+    by_normalised = {os.path.normpath(f): f for f in batch}
+    hits = [by_normalised[os.path.normpath(n)] for n in named if os.path.normpath(n) in by_normalised]
+    if proc.returncode not in (0, 1) or not hits or len(hits) < len(named):
+        hits = batch  # black itself failed, or a name in its report belongs to no file: check them all, the slow way
+    return hits
 
 
 def files_black_would_change(files: list[str], config_path: str) -> list[str]:
@@ -382,34 +665,29 @@ def files_black_would_change(files: list[str], config_path: str) -> list[str]:
     comparison. A batch Black cannot run at all (unusable config, crash) falls back to the full list, so the check is never weaker
     than the per-file path.
     """
-    flagged = []
-    for i in range(0, len(files), _PREFILTER_BATCH):
-        batch = files[i : i + _PREFILTER_BATCH]
-        # "--" ends the options: a tracked file named "-c" or "--fast" would otherwise be read as an option and change the verdict.
-        proc = subprocess.run([*_BLACK_CMD, "--check", "--config", config_path, "--", *batch], capture_output=True, timeout=_BLACK_TIMEOUT_S)
-        if proc.returncode == 0:
-            continue
-        err = proc.stderr.decode("utf-8", "replace").replace("\r\n", "\n")
-        named = set()
-        for line in err.splitlines():
-            for prefix in ("would reformat ", "error: cannot format "):
-                if line.startswith(prefix):
-                    named.add(line[len(prefix) :].split(": ", 1)[0].strip())
-        by_normalised = {os.path.normpath(f): f for f in batch}
-        hits = [by_normalised[os.path.normpath(n)] for n in named if os.path.normpath(n) in by_normalised]
-        if proc.returncode not in (0, 1) or not hits:
-            hits = batch  # black itself failed, or its report could not be matched to files: check them all, the slow way
-        flagged.extend(hits)
-    return flagged
+    return [name for batch in _batches(files) for name in _flagged_in(batch, config_path)]
+
+
+def _encoding_of(content: bytes) -> str:
+    """The encoding that the file names in its first two lines, or UTF-8. A byte order mark stays a character of the text."""
+    encoding, _ = tokenize.detect_encoding(io.BytesIO(content).readline)
+    return "utf-8" if encoding == "utf-8-sig" else encoding
+
+
+def _filtered(path: str, content: bytes, config_path: str) -> "tuple[str, str]":
+    encoding = _encoding_of(content)
+    orig = content.decode(encoding)
+    return orig, filtered_apply(orig, run_black_stdin(orig, config_path, filename=path, encoding=encoding))
 
 
 def process_one(path: str, config_path: str) -> tuple[bool, str, str]:
     """Returns (changed: bool, orig: str, result: str)."""
-    with open(path, "r", encoding="utf-8", newline="") as f:
-        orig = f.read()
-    formatted = run_black_stdin(orig, config_path, filename=path)
-    result = filtered_apply(orig, formatted)
+    orig, result = _filtered(path, pathlib.Path(path).read_bytes(), config_path)
     return result != orig, orig, result
+
+
+def _refuse(message: str) -> NoReturn:
+    raise SystemExit(usage_error("black_filtered_apply", message))
 
 
 def _pop_config(args):
@@ -420,7 +698,7 @@ def _pop_config(args):
         a = args[i]
         if a == "--config":
             if i + 1 >= len(args):
-                raise SystemExit("--config needs a value: --config <path-to-pyproject.toml>")
+                _refuse("--config needs a value: --config <path-to-pyproject.toml>")
             config_path = args[i + 1]
             i += 2
             continue
@@ -449,11 +727,11 @@ def _differs_or_unreadable(path, config_path):
 def _run_check(args, config_path):
     """``--check`` mode: report files with non-excluded-class Black findings and exit 1 if any."""
     if not args:
-        raise SystemExit("--check needs at least one directory or file to check")
+        _refuse("--check needs at least one directory or file to check")
     try:
         files = discover_py_files(args)
     except DiscoveryError as exc:
-        raise SystemExit(f"--check: {exc}")
+        _refuse(f"--check: {exc}")
 
     candidates = files_black_would_change(files, config_path)
     # One Black process per candidate, run side by side: the threads only wait on subprocesses.
@@ -468,25 +746,35 @@ def _run_check(args, config_path):
     print(f"All {len(files)} files are filtered-Black-clean.")
 
 
+def _format_file(path, write, config_path):
+    """Print the diff of one file, or rewrite it with *write*."""
+    content = pathlib.Path(path).read_bytes()
+    orig, result = _filtered(path, content, config_path)
+    if result == orig:
+        print(f"UNCHANGED: {path}")
+    elif write:
+        rewrite_file(path, content, result.encode(_encoding_of(content)))
+        print(f"WROTE: {path}")
+    else:
+        sys.stdout.writelines(difflib.unified_diff(source_lines(orig), source_lines(result), fromfile=path, tofile=path))
+
+
 def _run_format(files, write, config_path):
-    """Default mode: print a diff per changed file, or rewrite it with ``--write``."""
+    """Default mode: print a diff per changed file, or rewrite it with ``--write``. A file that cannot be handled is named, and the others are still done."""
+    if not files:
+        _refuse("no file to format: name at least one .py file")
+    missing = [path for path in files if not os.path.isfile(path)]
+    if missing:
+        _refuse(f"not a file: {', '.join(missing)} (only --check takes folders)")
+    failed = False
     for path in files:
-        changed, orig, result = process_one(path, config_path)
-        if not changed:
-            print(f"UNCHANGED: {path}")
-            continue
-        if write:
-            with open(path, "w", encoding="utf-8", newline="") as f:
-                f.write(result)
-            print(f"WROTE: {path}")
-        else:
-            diff = difflib.unified_diff(
-                orig.splitlines(keepends=True),
-                result.splitlines(keepends=True),
-                fromfile=path,
-                tofile=path,
-            )
-            sys.stdout.writelines(diff)
+        try:
+            _format_file(path, write, config_path)
+        except Exception as exc:  # noqa: PERF203 - whatever stops one file, the state of the ones behind it must not stay unknown
+            print(f"ERROR: {path}: {type(exc).__name__}: {exc}", file=sys.stderr)
+            failed = True
+    if failed:
+        raise SystemExit(1)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
@@ -495,11 +783,14 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     write = "--write" in args
     check = "--check" in args
     if write and check:
-        raise SystemExit("--check and --write are mutually exclusive: --check never rewrites files")
+        _refuse("--check and --write are mutually exclusive: --check never rewrites files")
     args = [a for a in args if a not in ("--write", "--check")]
     config_path, args = _pop_config(args)
+    wrong = wrong_options(args)
+    if wrong:
+        _refuse(wrong)
     if not config_path:
-        raise SystemExit("--config <path-to-pyproject.toml> is required")
+        _refuse("--config <path-to-pyproject.toml> is required")
 
     if check:
         _run_check(args, config_path)

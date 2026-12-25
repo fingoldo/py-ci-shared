@@ -167,3 +167,31 @@ def test_the_assert_fails_the_build_on_a_finding(tmp_path):
     _write(tmp_path, "mod.py", ["def old_name(x):", '    """Deprecated alias."""', "    return x"])
     with pytest.raises(AssertionError, match="deprecated-docstring-without-warn"):
         assert_deprecated_docstrings_warn(tmp_path, use_git=False)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        ["    def warn_again():", "        warnings.warn('old_name is deprecated')", "    return x"],
+        ["    def outer():", "        def inner():", "            warnings.warn('old_name is deprecated')", "        return inner", "    return x"],
+    ],
+)
+def test_a_warning_in_a_nested_function_that_nothing_names_does_not_count(tmp_path, body):
+    found = _find(tmp_path, ["import warnings", "def old_name(x):", '    """Deprecated alias of new_name."""', *body])
+    assert [(f.line, f.rule) for f in found] == [(2, RULE)]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        ["    def warn_again():", "        warnings.warn('old_name is deprecated')", "    warn_again()", "    return x"],
+        ["    def wrapper(*args):", "        warnings.warn('old_name is deprecated')", "        return x(*args)", "    return wrapper"],
+        ["    def outer():", "        def inner():", "            warnings.warn('old_name is deprecated')", "        return inner", "    return outer()"],
+        ["    return run(lambda: warnings.warn('old_name is deprecated'))"],
+        ["    if x is None:", "        return None", "    warnings.warn('old_name is deprecated')", "    return x"],
+        ["    global _warned", "    if not _warned:", "        _warned = True", "        warnings.warn('old_name is deprecated')", "    return x"],
+        ["    with lock:", "        warnings.warn('old_name is deprecated')", "    return x"],
+    ],
+)
+def test_a_warning_on_a_path_that_can_run_counts(tmp_path, body):
+    assert _find(tmp_path, ["import warnings", "def old_name(x):", '    """Deprecated alias of new_name."""', *body]) == []

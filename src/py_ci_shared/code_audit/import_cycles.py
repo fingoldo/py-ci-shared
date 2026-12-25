@@ -1,4 +1,4 @@
-"""(internal) part of pyutilz.dev.code_audit; see package __init__ for docs.
+"""(internal) part of py_ci_shared.code_audit; see package __init__ for docs.
 
 Shared-gate counterpart: py_ci_shared.import_cycles is the one implementation of the rule, the one that also judges order-dependent
 from-imports, TYPE_CHECKING and main guards, and failed-import guards. This module is the pyutilz face of it: it translates the

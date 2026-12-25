@@ -190,11 +190,8 @@ def test_a_clean_tree_passes(tmp_path):
 class TestDefaultSkipDirsArePinned:
     """Every default skip dir is pinned by name: dropping one from the list must fail a test, not only `build`."""
 
-    def test_the_default_list_is_the_shared_canonical_set(self):
-        from py_ci_shared.naive_utcnow import _DEFAULT_SKIP_DIRS
-
-        assert set(_DEFAULT_SKIP_DIRS) == set(DEFAULT_EXCLUDE)
-        assert {"build", "dist", ".venv", "venv", "site-packages", "node_modules", "__pycache__", ".tox"} <= set(_DEFAULT_SKIP_DIRS)
+    def test_the_usual_directories_are_in_the_shared_set(self):
+        assert {"build", "dist", ".venv", "venv", "site-packages", "node_modules", "__pycache__", ".tox"} <= set(DEFAULT_EXCLUDE)
 
     @pytest.mark.parametrize("skip_dir", sorted(DEFAULT_EXCLUDE))
     def test_each_default_skip_dir_is_skipped_and_a_sibling_is_not(self, tmp_path, skip_dir):

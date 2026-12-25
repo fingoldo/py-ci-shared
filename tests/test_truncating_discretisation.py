@@ -56,6 +56,30 @@ def test_negative_control_the_nearest_correct_code_is_not_reported(tmp_path):
     assert _lines(tmp_path, float_cast) == []
 
 
+@pytest.mark.parametrize(
+    "check",
+    ["(y.astype(int) == y).all()", "np.array_equal(y, y.astype(np.int64))", "np.all(y % 1 == 0)", "np.all(np.mod(y, 1) == 0)", "(y // 1 == y).all()", "is_integer_dtype(y)"],
+)
+def test_every_usual_way_to_test_for_whole_numbers_counts(tmp_path, check):
+    assert _lines(tmp_path, VIOLATION.replace("<= 32:", f"<= 32 and {check}:")) == []
+
+
+@pytest.mark.parametrize(
+    "cast",
+    [
+        "y = y.astype(np.int64)  # TODO: nobody checks is_integer here, 0.5 becomes 0",
+        "y = y.astype(np.int64)  # not truncating-ok: nobody looked",
+        "y = y.astype(np.int64)  # truncating-ok",
+        "log.info('the target is truncated to integers'); y = y.astype(np.int64)",
+        "z = y.astype(int) == 1; y = y.astype(np.int64)",
+        "z = y % 10; y = y.astype(np.int64)",
+    ],
+)
+def test_a_word_that_checks_nothing_does_not_hide_the_cast(tmp_path, cast):
+    """The gate searched the lines of the block, so a comment that describes the defect, or the marker's own name, hid it."""
+    assert 6 in _lines(tmp_path, VIOLATION.replace("y = y.astype(np.int64)", cast))
+
+
 def test_marker_suppresses(tmp_path):
     src = VIOLATION.replace("np.int64)\n", "np.int64)  # truncating-ok: labels\n")
     assert _lines(tmp_path, src) == []

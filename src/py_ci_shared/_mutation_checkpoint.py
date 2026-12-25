@@ -7,7 +7,8 @@ A resumed run therefore re-files the CURRENT objects under the recorded lists.
 
 The file is keyed by the same fingerprint as the cache. Any change to the code under test, to the tests, or to the
 scope changes the key, and the old lines are ignored rather than replayed. A torn last line (the process died while
-writing it) is skipped; the mutant it described is simply judged again.
+writing it) is skipped; the mutant it described is simply judged again. A file that holds something else is refused:
+lines are appended to it, and a path given by mistake can be a source file.
 """
 
 from __future__ import annotations
@@ -16,7 +17,22 @@ import json
 from pathlib import Path
 from typing import Any, Optional, Union
 
+from ._mutation_model import MutationHarnessError
+
 FILED_LISTS = ("survivors", "coverage_gaps", "inconclusive", "judged", "crashed")
+
+
+#: How a line of a checkpoint starts, to know a file of which nothing but the torn first line was written.
+_LINE_STARTS = ('{"budget"', '{"coverage"')
+
+
+def _entry_of(line: str) -> "Optional[dict[str, Any]]":
+    """The entry that *line* holds, or None for a torn line and for a text that no sweep wrote."""
+    try:
+        entry = json.loads(line)
+    except ValueError:  # best-effort: None is what a torn line means here
+        return None
+    return entry if isinstance(entry, dict) and "key" in entry and ("mutant" in entry or "coverage" in entry) else None
 
 
 class SweepCheckpoint:
@@ -38,12 +54,12 @@ class SweepCheckpoint:
         if self._path is None or not self._path.is_file():
             return {}
         done: dict[str, dict[str, Any]] = {}
-        for line in self._path.read_text(encoding="utf-8").splitlines():
-            try:
-                entry = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(entry, dict) or entry.get("key") != self._key:
+        text = self._path.read_text(encoding="utf-8", errors="replace")  # a line can be torn inside a character
+        entries = [entry for entry in map(_entry_of, text.split("\n")) if entry is not None]
+        if text.strip() and not entries and not text.startswith(_LINE_STARTS):
+            raise MutationHarnessError(f"{self._path} is no checkpoint of a sweep, and lines would be appended to it: name another file, or delete this one")
+        for entry in entries:
+            if entry["key"] != self._key:
                 continue
             if isinstance(entry.get("coverage"), dict):
                 self.coverage = entry["coverage"]

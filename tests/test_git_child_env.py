@@ -131,3 +131,32 @@ def test_a_test_file_that_does_not_parse_is_a_finding_not_a_traceback(tmp_path):
     _tree(tmp_path, "tests/test_broken.py", "def run(:\n")
     found = find_unscrubbed_git_spawns(tmp_path)
     assert any("test_broken.py" in key for key in found)
+
+
+@pytest.mark.parametrize(
+    "helper",
+    [
+        'def _env():\n    """GIT_DIR of a hook stays in here."""\n    return dict(os.environ)\n',
+        "def _env():\n    # GIT_DIR of a hook stays in here\n    return dict(os.environ)\n",
+    ],
+    ids=["docstring", "comment"],
+)
+def test_a_helper_that_only_talks_about_the_variables_drops_none(tmp_path: Path, helper: str) -> None:
+    body = f"import os, subprocess\n\n\n{helper}\n\ndef run(repo):\n    subprocess.run(['git', 'status'], cwd=repo, env=_env())\n"
+    (description,) = find_unscrubbed_git_spawns(_tree(tmp_path, "tests/test_repo.py", body)).values()
+    assert "neither drops GIT_*" in description
+
+
+@pytest.mark.parametrize("prefix", ["GIT_", "GIT"])
+def test_a_helper_that_drops_the_variables_is_accepted_with_or_without_the_underscore(tmp_path: Path, prefix: str) -> None:
+    helper = f"def _env():\n    return {{k: v for k, v in os.environ.items() if not k.startswith('{prefix}')}}\n"
+    body = f"import os, subprocess\n\n\n{helper}\n\ndef run(repo):\n    subprocess.run(['git', 'status'], cwd=repo, env=_env())\n"
+    assert find_unscrubbed_git_spawns(_tree(tmp_path, "tests/test_repo.py", body)) == {}
+
+
+@pytest.mark.parametrize("binding", ["env: dict = {scrubbed}", "env, other = {scrubbed}, 1"], ids=["annotated", "unpacked"])
+def test_an_environment_is_judged_by_its_value_however_it_is_assigned(tmp_path: Path, binding: str) -> None:
+    for scrubbed, count in (("{k: v for k, v in os.environ.items() if k[:4] != 'GIT_'}", 0), ("dict(os.environ)", 1)):
+        assignment = binding.replace("{scrubbed}", scrubbed)
+        body = f"import os, subprocess\n\n\ndef run(repo):\n    {assignment}\n    subprocess.run(['git', 'status'], cwd=repo, env=env)\n"
+        assert len(find_unscrubbed_git_spawns(_tree(tmp_path, "tests/test_repo.py", body))) == count

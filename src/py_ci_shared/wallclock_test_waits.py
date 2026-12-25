@@ -31,6 +31,8 @@ from typing import Optional, Union
 
 from ._core import ImportAliases, parse_text
 from ._core import walk as shared_walk
+from ._core.source import spelled_out, text_lines
+from ._core.shared_helpers import argument, constant_of
 from ._text_ratchet import DEFAULT_BASELINE_DIR, TEST_DIR_NAMES, enforce_findings, normalize_line, record_finding, require_text_floor, text_scan
 
 logger = logging.getLogger(__name__)
@@ -84,9 +86,9 @@ def _python_sleep_lines(text: str) -> Optional[set[int]]:
     aliases = ImportAliases.from_tree(tree, scoped=True)
     lines: set[int] = set()
     for node in shared_walk(tree):
-        if isinstance(node, ast.Call) and aliases.qualified_name(node) in _SLEEPS:
-            first = node.args[0] if node.args else None
-            if isinstance(first, ast.Constant) and first.value == 0:
+        if isinstance(node, ast.Call) and not _SLEEPS.isdisjoint(aliases.qualified_names(node)):
+            seconds = constant_of(argument(node, 0, "delay", "seconds"), tree)
+            if seconds is not None and seconds.value == 0:
                 continue  # sleep(0) yields the thread, it does not wait
             lines.add(node.lineno)
     return lines
@@ -112,11 +114,11 @@ def find_wallclock_test_waits(root: Union[str, Path], *, python_mode: str = "ast
     for file in files:
         if not is_wallclock_test_file(file.rel):
             continue
-        if file.rel.endswith(".py") and "sleep" not in file.text and "Future.delayed" not in file.text:
+        if file.rel.endswith(".py") and "sleep" not in spelled_out(file.text) and "Future.delayed" not in file.text:
             continue  # every wait call and every text pattern for Python spells `sleep` (or the Dart `Future.delayed`): nothing to flag here
         docstrings = _docstring_lines(file.text) if file.rel.endswith(".py") else set()
         real = _python_sleep_lines(file.text) if python_mode == "ast" and file.rel.endswith(".py") else None
-        for number, line in enumerate(file.text.splitlines(), start=1):
+        for number, line in enumerate(text_lines(file.text), start=1):
             if line.lstrip().startswith("#") or number in docstrings or _MARKED.search(line):
                 continue
             if real is not None and file.rel.endswith(".py"):

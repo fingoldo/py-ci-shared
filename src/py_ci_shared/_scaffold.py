@@ -6,7 +6,7 @@ It writes ``src/py_ci_shared/<name>.py`` (built on ``_core``: ``scan_python``, `
 ``tests/canary/<name>/{violation,clean,bom,unparsable}/`` with a ``CANARIES`` entry in ``tests/_gate_teeth_canaries.py``,
 the ``registry.toml`` entry (``since`` = the version in ``pyproject.toml``) and the README catalogue. Every generated
 test fails until it is written for real, and so does the canary, so an unfinished gate cannot pass CI. Nothing that
-exists is overwritten: the command checks every target first and changes nothing when one exists.
+exists is overwritten: the command checks every target and every file it has to extend first, and changes nothing when one of them stands in the way.
 """
 
 from __future__ import annotations
@@ -211,8 +211,11 @@ def _insert_registry(text: str, block: str, name: str) -> str:
 
 
 def _version(root: Path) -> str:
-    data = tomllib.loads(_read(root / "pyproject.toml").lstrip("\ufeff"))  # a Windows editor may save a BOM; tomllib rejects it (45-F11)
-    return str(data["project"]["version"])
+    try:
+        data = tomllib.loads(_read(root / "pyproject.toml").lstrip("\ufeff"))  # a Windows editor may save a BOM; tomllib rejects it (45-F11)
+        return str(data["project"]["version"])
+    except (OSError, KeyError, ValueError) as exc:  # TOMLDecodeError is a ValueError
+        raise ScaffoldError(f"cannot read the version from pyproject.toml ({type(exc).__name__}: {exc})") from exc
 
 
 def _targets(root: Path, name: str) -> list[Path]:
@@ -242,23 +245,33 @@ def _check(root: Path, name: str, kind: str, summary: str) -> None:
         raise ScaffoldError("refusing to overwrite: " + ", ".join(p.relative_to(root).as_posix() for p in existing))
     if _CANARIES_END not in _read(root / "tests" / "_gate_teeth_canaries.py"):
         raise ScaffoldError("tests/_gate_teeth_canaries.py has no CANARIES list end to add the entry before")
+    _catalogue_span(_read(root / "README.md"))
+
+
+def _catalogue_span(readme: str) -> tuple[int, int]:
+    """Where the generated gate catalogue starts and ends in *readme*, both markers included."""
+    from . import registry
+
+    start, end = readme.find(registry.CATALOGUE_START), readme.find(registry.CATALOGUE_END)
+    if start == -1 or end == -1:
+        raise ScaffoldError("README.md has no gate catalogue markers")
+    return start, end + len(registry.CATALOGUE_END)
 
 
 def _render_readme(root: Path, registry_path: Path) -> str:
     from . import registry
 
     readme = _read(root / "README.md")
-    start, end = readme.find(registry.CATALOGUE_START), readme.find(registry.CATALOGUE_END)
-    if start == -1 or end == -1:
-        raise ScaffoldError("README.md has no gate catalogue markers")
-    block = registry.render_catalogue(gates=registry.load_gates(registry_path))
-    return readme[:start] + block + readme[end + len(registry.CATALOGUE_END) :]
+    start, end = _catalogue_span(readme)
+    return readme[:start] + registry.render_catalogue(gates=registry.load_gates(registry_path)) + readme[end:]
 
 
 def new_gate(root: Path, name: str, *, kind: str = "gate", summary: str = "") -> Scaffold:
     """Scaffold *name* in the checkout at *root*; see the module docstring. Raises :class:`ScaffoldError`."""
     summary = summary or f"TODO: one line saying what {name} checks"
+    # Everything that can refuse is asked before the first write: a refused run leaves the checkout as it was.
     _check(root, name, kind, summary)
+    since = _version(root)
     module, tests, violation, clean, bom, broken = _targets(root, name)
     _write(module, _module_text(name, kind, summary))
     imports = ", ".join(sorted([f"find_{name}"] + ([f"assert_{name}"] if kind == "gate" else [])))
@@ -271,7 +284,7 @@ def new_gate(root: Path, name: str, *, kind: str = "gate", summary: str = "") ->
     broken.parent.mkdir(parents=True, exist_ok=True)
     broken.write_bytes(b"def broken(:\n")
     registry_path = root / "src" / "py_ci_shared" / "registry.toml"
-    block = _registry_block(name, kind, _version(root), summary)
+    block = _registry_block(name, kind, since, summary)
     _write(registry_path, _insert_registry(_read(registry_path), block, name), crlf=_crlf(registry_path))
     teeth = root / "tests" / "_gate_teeth_canaries.py"
     _write(teeth, _read(teeth).replace(_CANARIES_END, _canary_line(name, kind) + _CANARIES_END, 1), crlf=_crlf(teeth))

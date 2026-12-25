@@ -112,6 +112,17 @@ def test_main_without_arguments_is_a_usage_error(capsys):
     assert "buffers" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("first", ["test_sample.py", "test_sample.py::test_ok", "-x", "."])
+def test_a_forgotten_output_file_does_not_cost_the_test_file(first, tmp_path, monkeypatch, capsys):
+    """``pytest_run tests/test_a.py`` took the test for OUTFILE and wrote pytest's output over it."""
+    sample = _write_tests(tmp_path, "def test_ok():\n    pass\n")
+    monkeypatch.chdir(tmp_path)
+    assert main([first, "-k", "ok"]) == 2
+    assert "the first argument is the file that gets the output" in capsys.readouterr().err
+    assert sample.read_text(encoding="utf-8") == "def test_ok():\n    pass\n"
+    assert [p.name for p in tmp_path.iterdir()] == ["test_sample.py"]
+
+
 def test_summary_line_of_a_missing_file_is_empty(tmp_path):
     """A file that does not exist has no summary."""
     assert summary_line(tmp_path / "nope.txt") == ""

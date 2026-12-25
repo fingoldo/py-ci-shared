@@ -32,6 +32,9 @@ from typing import Any, Optional, Union
 
 from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ScanResult, scan_python
 from ._core.node_index import walk as _fast_walk
+from ._core.markers import has_marker, own_lines
+from ._core.source import code_lines, spelled_out
+from ._core.shared_helpers import name_bindings
 from ._gate_run import enforce_findings
 
 __all__ = ["REFRESH_FLAG", "assert_no_clock_day_boundary", "find_clock_day_boundary"]
@@ -47,7 +50,7 @@ _LIFETIME_CLAIMS = frozenset({"exp", "iat", "nbf"})
 _NORMALISERS = re.compile(r"//\s*86400|\.replace\(\s*hour|\.date\(\)")
 _FREEZER_DECORATORS = re.compile(r"freeze_time|time_machine|travel|freezegun")
 _FREEZER_FIXTURES = frozenset({"freezer", "time_machine", "frozen_time", "mock_time", "fake_clock"})
-_MARKER = re.compile(r"#\s*clock-ok:\s*\S")
+_MARKER = "clock-ok"
 #: Words that say a test is about calendar days: without one, an hour-shift is an mtime or a duration, not a boundary.
 _DAY_WORDS = frozenset({"day", "days", "daily", "midnight", "today", "yesterday", "tomorrow", "calendar", "cursor", "utc_day", "dayofweek"})
 _FunctionNode = Union[ast.FunctionDef, ast.AsyncFunctionDef]
@@ -129,9 +132,9 @@ def _speaks_of_days(fn: _FunctionNode) -> bool:
 
 def _clock_names(fn: _FunctionNode, aliases: ImportAliases) -> set[str]:
     names: set[str] = set()
-    for n in _fast_walk(fn):
-        if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name) and _is_clock(n.value, aliases, names):
-            names.add(n.targets[0].id)
+    for name, value in name_bindings(fn):
+        if _is_clock(value, aliases, names):
+            names.add(name)
     return names
 
 
@@ -144,7 +147,7 @@ def _in_lifetime_claim(fn: _FunctionNode, node: ast.AST) -> bool:
     return False
 
 
-def _fn_findings(rel: str, fn: _FunctionNode, aliases: ImportAliases, lines: list[str]) -> list[Finding]:
+def _fn_findings(rel: str, fn: _FunctionNode, aliases: ImportAliases, source: str, lines: list[str]) -> list[Finding]:
     if not fn.name.startswith("test") or _is_frozen(fn, aliases) or not _speaks_of_days(fn):
         return []
     clocks = _clock_names(fn, aliases)
@@ -155,8 +158,7 @@ def _fn_findings(rel: str, fn: _FunctionNode, aliases: ImportAliases, lines: lis
         for reading, offset in ((node.left, node.right), (node.right, node.left)):
             if not _is_clock(reading, aliases, clocks) or not _crosses_part_of_a_day(_offset_seconds(offset, aliases)):
                 continue
-            line = lines[node.lineno - 1] if node.lineno <= len(lines) else ""
-            if _NORMALISERS.search(line) or _MARKER.search(line) or _in_lifetime_claim(fn, node):
+            if _NORMALISERS.search(code_lines(source)[node.lineno - 1]) or has_marker(lines, _MARKER, *own_lines(node)) or _in_lifetime_claim(fn, node):
                 continue
             message = f"{fn.name} shifts the real clock by part of a day (`{unparse_stable(node)[:80]}`): pin both ends to a fixed instant"
             out.append(Finding(rel, node.lineno, RULE, message))
@@ -174,13 +176,13 @@ def find_clock_day_boundary(
     scan = scan_python(tests_root, exclude=DEFAULT_EXCLUDE | frozenset(exclude_parts), use_git=use_git)
     findings: list[Finding] = []
     for f in scan:
-        lowered = f.source.lower()
+        lowered = spelled_out(f.source).lower()
         if not any(word in lowered for word in _DAY_WORDS):
             continue  # a test is judged only when its name, identifiers or strings spell a day word (`_speaks_of_days`): a file without one has no finding
         aliases = ImportAliases.from_tree(f.tree)
-        lines = f.source.splitlines()
+        lines = f.lines
         for fn in (n for n in _fast_walk(f.tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
-            findings.extend(_fn_findings(f.rel, fn, aliases, lines))
+            findings.extend(_fn_findings(f.rel, fn, aliases, f.source, lines))
     findings.sort(key=lambda x: (x.path, x.line))
     return findings, scan
 
@@ -210,5 +212,5 @@ def assert_no_clock_day_boundary(
         baseline_path=baseline_path,
         refresh=refresh,
         request=request,
-        guidance="pin both instants (or freeze the clock) so the test means the same thing at 23:30 UTC",
+        guidance="pin both instants (or freeze the clock) so the test means the same thing at 23:30 UTC; accept a line with `# clock-ok: <reason>`",
     )

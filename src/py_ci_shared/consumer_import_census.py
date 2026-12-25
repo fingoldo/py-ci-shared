@@ -57,6 +57,7 @@ from ._core import CoreError, Finding, ParsedFile, ScanResult, parse_source, sca
 from ._core import walk as shared_walk
 from ._core.git import run_git
 from .unresolved_imports import ModuleIndex, _guarded_import_ids
+from ._core.shared_helpers import is_private_name
 
 logger = logging.getLogger(__name__)
 
@@ -168,14 +169,10 @@ def _consumer_findings(
     return findings, scan
 
 
-def _is_private(identifier: str) -> bool:
-    return identifier.startswith("_") and not (identifier.startswith("__") and identifier.endswith("__"))
-
-
 def _private_part(module: str, name: Optional[str]) -> Optional[str]:
     """The first underscore-private component of ``module`` (or *name*) that a consumer reaches, else None."""
     for part in [*module.split("."), *([name] if name else [])]:
-        if _is_private(part):
+        if is_private_name(part):
             return part
     return None
 
@@ -308,6 +305,7 @@ def _extract_ref(library_root: Path, ref: str, dest: Path) -> Path:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """Command line entry point: count which names of a library package its consumer checkouts import, and report the unused ones."""
+    from ._consumers import checkout_age
     from .adoption_matrix import load_repo_list
 
     parser = argparse.ArgumentParser(prog="python -m py_ci_shared.consumer_import_census", description=__doc__.split("\n", 1)[0])
@@ -350,6 +348,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     breaks = [f for f in found if f.rule == RULE]
     scope = f"resolved at {args.since_ref} and not now" if args.since_ref else "unresolved"
     write_text(f"consumer_import_census: {len(consumers)} consumer(s) of {args.package}, {len(breaks)} import(s) {scope}" + "\n")
+    for name, root in consumers:
+        write_text(f"  {name}: read at {checkout_age(Path(root)) or 'an unknown commit (no git checkout)'}\n")
     for f in found:
         write_text("  " + f.render() + "\n")
     for f in private:

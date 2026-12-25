@@ -233,3 +233,28 @@ def test_launch_marker_without_a_reason_does_not_suppress(tmp_path):
     assert len(_found(tmp_path, "kernel((n,), (256,), (x, out))  # launch-ok:")) == 1
     assert len(_found(tmp_path, "kernel((n,), (256,), (x, out))  # launch-ok:   ")) == 1
     assert _found(tmp_path, "kernel((n,), (256,), (x, out))  # launch-ok: warp per item") == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "b = 64\nb *= width(x)\nkernel((n,), (b,), (x,))",
+        "b = 64\nfor b in widths(x):\n    kernel((n,), (b,), (x,))",
+        "b = 64\nwith width(x) as b:\n    kernel((n,), (b,), (x,))",
+        "launch = lambda THREADS: kernel((n,), (THREADS,), (x,))",
+        "def inner(THREADS):\n    kernel((n,), (THREADS,), (x,))",
+        "[kernel((n,), (THREADS,), (x,)) for THREADS in widths(x)]",
+    ],
+    ids=["grown", "loop", "with", "lambda-parameter", "parameter", "comprehension"],
+)
+def test_a_size_that_changes_is_no_literal(tmp_path, body):
+    assert _found(tmp_path, body) == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    ["kernel((n,), (THREADS,), (x,))", "b = 64\nkernel((n,), (b,), (x,))", "b = 64\ndef inner():\n    kernel((n,), (b,), (x,))", "b: int = 64\nkernel((n,), (b,), (x,))"],
+    ids=["module", "local", "enclosing-function", "annotated"],
+)
+def test_a_size_that_is_bound_once_is_its_literal(tmp_path, body):
+    assert len(_found(tmp_path, body)) == 1

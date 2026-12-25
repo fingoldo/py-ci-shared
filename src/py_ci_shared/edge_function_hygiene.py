@@ -38,6 +38,7 @@ from pathlib import Path
 
 from ._core import DEFAULT_EXCLUDE, CorpusError, SourceReadError, iter_files, read_source, relative_posix
 from ._core.shared_helpers import line_of_index as _line_of
+from ._core.shared_helpers import balanced_body
 
 __all__ = ["assert_edge_functions_are_sound", "find_edge_function_problems"]
 
@@ -65,20 +66,6 @@ _REDACTION_RE = re.compile(r"redact|mask|truncate|anonymi[sz]e|hash", re.IGNOREC
 _LOG_CALL_RE = re.compile(r"console\.(?:log|info|warn|error|debug)\s*\(")
 _IP_WORD_RE = re.compile(r"\bip\b", re.IGNORECASE)
 _XFF_FIRST_HOP_RE = re.compile(r"""x-forwarded-for["']?\s*\)[^;\n]*?\.split\([^)]*\)\s*\[\s*0\s*\]""", re.IGNORECASE)
-
-
-def _balanced(source: str, open_index: int, opener: str = "{", closer: str = "}") -> str:
-    depth = 0
-    i = open_index
-    while i < len(source):
-        if source[i] == opener:
-            depth += 1
-        elif source[i] == closer:
-            depth -= 1
-            if depth == 0:
-                return source[open_index + 1 : i]
-        i += 1
-    return source[open_index + 1 :]
 
 
 # Comparing a secret with an empty value is a presence check, not a secret comparison: there is no prefix to time.
@@ -180,7 +167,7 @@ def _file_problems(rel: str, source: str) -> list[str]:
     """The per-file rules: catch blocks that answer 2xx, secrets compared by equality, raw IP logging, forgeable XFF."""
     problems: list[str] = []
     for m in _CATCH_BLOCK_RE.finditer(source):
-        body = _balanced(source, source.find("{", m.end() - 1))
+        body = balanced_body(source, source.find("{", m.end() - 1))
         if not _NEW_RESPONSE_RE.search(body):
             continue
         statuses = _STATUS_RE.findall(body)

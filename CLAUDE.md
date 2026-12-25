@@ -11,6 +11,9 @@
   `ImportAliases`. Never `ast.parse(path.read_text(...))` with `except SyntaxError: continue`: a file the gate
   cannot read is a finding (`UnparsedFilesError`), not a pass. Keep a `min_files` floor and an `allow_unparsed`
   switch (`tests/test_gate_entry_contract.py` fails a new corpus gate entry without them; `_core.gate_contract`).
+- An opt-out comment is read with `_core.markers` (`has_marker`, or `marker_reason` with `marker_hint` in the message), never with a pattern of its own,
+  and the text of the failure names it; `tests/test_marker_contract.py` holds every gate that has a canary to that one rule. Take lines from
+  `ParsedFile.lines` or `_core.source.text_lines`: `str.splitlines()` counts some files differently from `ast`.
 - Run git only through `_core.git.run_git`/`git_output` (UTF-8 output, a timeout, hook-safe `GIT_*` env);
   `tests/test_core_git.py` fails a direct `subprocess` git call and `text=True` without `encoding=`.
 - Register every public module in `src/py_ci_shared/registry.toml` (sorted by name; `since` = the version in
@@ -22,12 +25,12 @@
 
 ## Running tests
 
-- Run pytest through `py-ci-shared tool pytest_run OUTFILE <paths>` (README, "Running pytest on a developer machine"): unbuffered, `-s`, `--durations=200`, no coverage, one process, the whole output in a file that you read after the run. Do not use `-q`, and do not pipe a live run through `tail` or `grep`: the file stays empty until the process ends.
+- Run pytest through `py-ci-shared tool pytest_run OUTFILE <paths>` (README, "Running pytest on a developer machine"): unbuffered, `-s`, `--durations=200`, no coverage, the whole output in a file that you read after the run. Do not use `-q`, and do not pipe a live run through `tail` or `grep`: the file stays empty until the process ends.
 - Run the tests of what you changed, not a whole directory.
 
 ## Before pushing
 
-- Install with `python -m pip install -e .` from the checkout. `py-ci-shared run-all` warns when the package it imports is not this checkout (52-T2). After a non-editable `pip install .`, delete `build/` and `src/py_ci_shared.egg-info`: they hold stale copies of every module (52-T6).
+- Install from the checkout with `python -m pip install -e ".[dev]"` and `python -m pip install -e packages/host_gate_lock`; the hooks below start tools of both. `py-ci-shared run-all` warns when the package it imports is not this checkout (52-T2). After a non-editable `pip install .`, delete `build/` and `src/py_ci_shared.egg-info`: they hold stale copies of every module (52-T6).
 - Format with `uvx black==26.5.1` (`BLACK_VERSION` in `tool_versions.py`, which `black-filtered.yml` runs); lint with `uvx ruff@<RUFF_VERSION> check src tests` (`RUFF_VERSION` in `tool_versions.py`; a test fails when a literal `ruff@X` or `black==X` in this file differs from it).
 - Run `tests/test_package_inventory.py` and `tests/test_gate_teeth.py`, plus the tests of what you changed.
 - Code must support Python 3.9 and pass `mypy src/py_ci_shared`.
@@ -40,9 +43,9 @@
 ## Consumers
 
 - `configs/consumers.toml` feeds `consumer-pins.yml` (adoption_matrix with `--resolve-in . --allow-behind 2`: a pin
-  may lag the latest release by 2 tags; the tolerance only applies with `--resolve-in` and a full-history checkout),
+  may lag the latest published release by 2 releases; the tolerance only applies with `--resolve-in` and a full-history checkout),
   `ci-health.yml` (`ci_health`: days each consumer workflow has been red; billing-blocked runs reported apart) and
-  `corpus-drift.yml`. Private consumers need the `CONSUMER_READ_TOKEN` secret and are skipped with a warning without it.
+  `corpus-drift.yml`. Private consumers need the `CONSUMER_READ_TOKEN` secret; without it these jobs fail.
 
 ## Versions and releases
 
@@ -59,14 +62,14 @@
   heading for every tag from v1.23.0, and on the tagged commit itself the top heading must already be `## <version>`. A **Behaviour change** entry from 1.23.0
   on must contain `What to do:` or `Nothing to do` (`tests/test_changelog_actions.py`).
 - BEFORE tagging run `python .github/scripts/release_guard.py prepare X.Y.Z --write`, commit, and wait for green CI: it brings pyproject, `__version__`, the README install tag and gate catalogue, the four reusable workflows' default
-  ref and the `since` of every module not yet in a published release to X.Y.Z (`--check` exits 1 while anything differs; the Release run's `verify` job runs it too, so the tagged commit must be a fixed point). Rename the CHANGELOG's `Unreleased (next: X)` heading to `X` in the same commit. v1.22.0 and v1.22.2 were tagged without it, failed `verify`, and are dead tags: a pushed tag is never moved, so each cost a version.
+  ref and the `since` of every module not yet in a published release to X.Y.Z (`--check` exits 1 while anything differs; the Release run's `verify` job runs it too, so the tagged commit must be a fixed point). Outside CI it runs the `ruff-blocking` hook over the tree first and writes nothing when that fails. Rename the CHANGELOG's `Unreleased (next: X)` heading to `X` in the same commit. Then `python .github/scripts/release_guard.py tag X.Y.Z --push` waits until self-ci has passed on that commit and only then makes and pushes the tag; v1.23.27 was tagged by hand four seconds after the push, and is a dead tag too. v1.22.0 and v1.22.2 were tagged without it, failed `verify`, and are dead tags: a pushed tag is never moved, so each cost a version.
 - A release is a pushed `vX.Y.Z` tag equal to that version, on master, and the highest `v1.*.*` tag. The `verify`
   job of `.github/workflows/release.yml` checks those, waits for self-ci of the tagged commit to have succeeded
   (all OSes and Pythons), and runs the whole suite; `publish` then moves `v1` and creates the GitHub release. Both
   publish steps are idempotent: after a failure, "Re-run failed jobs". Nobody moves `v1` by hand. The rules live in
   `.github/scripts/release_guard.py`.
 - Without a working Actions run, `python .github/scripts/release_local.py X.Y.Z` on a clean checkout of `origin/master` does the
-  release.yml checks locally (`prepare --check`, every pre-commit hook over all files, the whole suite on Python 3.9 to 3.13, `run-all`,
+  release.yml checks locally (`prepare --check`, every commit-stage hook over all files, the whole suite on every Python of self-ci's matrix, `run-all`,
   ruff, mypy, black-filtered, the isolated mypy), then creates the annotated tag and prints the pushes. `--push` runs them after a typed
   confirmation; `--rollback-to vX.Y.Z` replaces the rollback dispatch. Only the release script or release.yml moves `v1`.
 - A back-port tag below the newest release (v1.18.1 after v1.19.0) is refused: it would move `v1` backwards for

@@ -36,6 +36,12 @@ class TestAuditRegressions:
         assert info.value.code == 2
         assert "--src-path" in capsys.readouterr().err
 
+    def test_a_misspelled_option_is_a_usage_error(self, capsys):
+        with pytest.raises(SystemExit) as info:
+            vulture_warn.main(["--srcpath", "src/pkg", "src/pkg/a.py"])
+        assert info.value.code == 2
+        assert "unknown option --srcpath" in capsys.readouterr().err
+
     @pytest.mark.parametrize(
         ("path", "src", "expected"),
         [

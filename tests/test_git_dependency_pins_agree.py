@@ -45,6 +45,101 @@ class TestPinsAgree:
             assert_pins_agree([tmp_path / "x.txt"], "pyutilz")
 
 
+_LOCKED = {
+    "uv.lock": '[[package]]\nname = "pyutilz"\nsource = {{ git = "https://github.com/o/pyutilz{0}#{1}" }}\n',
+    "poetry.lock": (
+        '[[package]]\nname = "pyutilz"\nversion = "1"\n\n[package.source]\ntype = "git"\n'
+        'url = "https://github.com/o/pyutilz{0}"\nreference = "main"\nresolved_reference = "{1}"\n'
+    ),
+    "pdm.lock": '[[package]]\nname = "pyutilz"\ngit = "https://github.com/o/pyutilz{0}"\nrevision = "{1}"\n',
+    "pylock.toml": '[[packages]]\nname = "pyutilz"\nvcs = {{ type = "git", url = "https://github.com/o/pyutilz{0}", commit-id = "{1}" }}\n',
+}
+_CHECKOUT = "      - uses: actions/checkout@v4\n        with:\n"
+
+
+class TestEveryPlaceThatHoldsAPin:
+    """Each of these installs one commit of ``pyutilz``; read as "no pin", another commit there passed unseen."""
+
+    def _found(self, tmp_path, name, text):
+        path = tmp_path / name
+        path.write_text(text, encoding="utf-8")
+        unread: "list[str]" = []
+        return pinned_shas([path], "pyutilz", root=tmp_path, unreadable=unread), unread
+
+    @pytest.mark.parametrize("lock", _LOCKED)
+    @pytest.mark.parametrize("ending", ["", ".git"])
+    def test_the_commit_in_a_lock(self, tmp_path, lock, ending):
+        text = _LOCKED[lock].format(ending, A)
+        line = next(number for number, row in enumerate(text.splitlines(), 1) if A in row)
+        assert self._found(tmp_path, lock, text) == ({A: [f"{lock}:{line}"]}, [])
+
+    @pytest.mark.parametrize("asked", ["?branch=main", f"?rev={B}", "?tag=v1.0", "?subdirectory=x&branch=main"])
+    def test_the_commit_that_uv_resolved_and_not_what_was_asked_for(self, tmp_path, asked):
+        for ending in ("", ".git"):
+            found, unread = self._found(tmp_path, "uv.lock", _LOCKED["uv.lock"].format(ending + asked, A))
+            assert (list(found), unread) == ([A], [])
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            '[tool.uv.sources]\npyutilz = {{ git = "https://github.com/o/pyutilz", rev = "{0}" }}\n',
+            '[tool.uv.sources.pyutilz]\ngit = "https://github.com/o/pyutilz.git"\nrev = "{0}"\n',
+            '[tool.poetry.group.dev.dependencies]\nPyUtilz = {{ rev = "{0}", git = "ssh://git@github.com/o/fork.git" }}\n',
+            '[tool.pixi.pypi-dependencies]\nutils = {{ git = "https://github.com/o/pyutilz.git", rev = "{0}" }}\n',
+            '[project]\ndependencies = ["pyutilz @ git+https://github.com/o/pyutilz@{0}"]\n',
+            "[project]\n# install note: pyutilz.git@{0}\n",
+        ],
+    )
+    def test_the_commit_in_a_pyproject(self, tmp_path, text):
+        text = text.format(A)
+        line = next(number for number, row in enumerate(text.splitlines(), 1) if A in row)
+        assert self._found(tmp_path, "pyproject.toml", text) == ({A: [f"pyproject.toml:{line}"]}, [])
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            f"      - run: pip install git+https://github.com/o/pyutilz@{A}\n",
+            f"      PYUTILZ_REF: {A}\n",
+            f'      pyutilz_sha: "{A}"\n',
+            f"      - run: PYUTILZ_COMMIT={A} make\n",
+            f"      - run: git -C ./pyutilz checkout {A}\n",
+            f'      - run: git -C "$RUNNER_TEMP/pyutilz" checkout --quiet --detach {A}\n',
+            f"      - run: cd ../pyutilz && git checkout -q {A}\n",
+            f"{_CHECKOUT}          repository: o/pyutilz  # ours\n          ref: {A}\n",
+            f"{_CHECKOUT}          ref: '{A}'\n          path: x\n          repository: 'o/pyutilz'\n",
+        ],
+    )
+    def test_the_commit_in_a_workflow(self, tmp_path, text):
+        found, unread = self._found(tmp_path, "ci.yml", "jobs:\n  t:\n    steps:\n" + text)
+        assert ({sha: len(places) for sha, places in found.items()}, unread) == ({A: 1}, [])
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            f"      - uses: o/pyutilz/.github/actions/setup@{A}\n",  # an action is an artifact of its own
+            f"      - run: pip install git+https://github.com/o/notpyutilz@{A}\n",
+            f"      - run: pip install git+https://github.com/pyutilz/other@{A}\n",
+            f"      NOT_PYUTILZ_REF: {A}\n",
+            f"      - run: git -C other checkout {A}\n",
+            f"{_CHECKOUT}          repository: o/pyutilz\n{_CHECKOUT}          ref: {A}\n",
+        ],
+    )
+    def test_the_commit_of_something_else(self, tmp_path, text):
+        assert self._found(tmp_path, "ci.yml", "jobs:\n  t:\n    steps:\n" + text) == ({}, [])
+
+    def test_a_lock_that_names_no_commit_and_one_that_cannot_be_parsed_are_reported(self, tmp_path):
+        found, unread = self._found(tmp_path, "uv.lock", _LOCKED["uv.lock"].format(".git", "main"))
+        assert found == {} and unread == ["uv.lock: pyutilz comes from git, and this check finds no commit there"]
+        found, unread = self._found(tmp_path, "uv.lock", _LOCKED["uv.lock"].format(".git", A) + "[[package\n")
+        assert list(found) == [A] and len(unread) == 1 and "not valid TOML" in unread[0]
+        with pytest.raises(pytest.fail.Exception, match="not valid TOML"):
+            assert_pins_agree([tmp_path / "uv.lock"], "pyutilz")
+
+    def test_a_lock_that_takes_the_package_from_an_index_holds_no_pin(self, tmp_path):
+        text = '[[package]]\nname = "pyutilz"\nsource = { registry = "https://pypi.org/simple" }\n'
+        assert self._found(tmp_path, "uv.lock", text) == ({}, [])
+
+
 def _git(cwd, *args):
     return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True, env=git_env()).stdout.strip()
 
@@ -71,6 +166,7 @@ class TestInstalledIncludesPin:
         _repo, first, second = checkout
         assert installed_pin_problem("pinpkg", first) == (None, None)
         assert_installed_includes_pin("pinpkg", second)
+        assert_installed_includes_pin("pinpkg", second.upper())
 
     def test_a_checkout_behind_the_pin_fails(self, checkout):
         repo, first, second = checkout

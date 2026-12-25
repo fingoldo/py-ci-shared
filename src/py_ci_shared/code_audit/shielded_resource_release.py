@@ -1,4 +1,4 @@
-"""(internal) part of pyutilz.dev.code_audit; see package __init__ for docs."""
+"""(internal) part of py_ci_shared.code_audit; see package __init__ for docs."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ import ast
 from .._core.ast_try import TRY_NODES
 from pathlib import Path
 
+from .._core.aliases import ImportAliases
+from .._core.shared_helpers import argument
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["DEFAULT_RELEASE_CALL_NAMES", "scan_shielded_resource_release_race"]
@@ -29,7 +31,7 @@ def _names_read_in(node: ast.AST) -> set[str]:
     return {n.id for n in walk_nodes(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
 
 
-def _release_call_args_in_finally_blocks(func_node: ast.AST, exclude_subtree: ast.AST, release_call_names: frozenset[str]) -> set[str]:
+def _release_call_args_in_finally_blocks(func_node: ast.AST, exclude_subtree: ast.AST, release_call_names: frozenset[str], aliases: ImportAliases) -> set[str]:
     """Names passed as the FIRST argument to a release-shaped call inside any
     ``finally:`` block within ``func_node``, excluding anything inside
     ``exclude_subtree`` (the shielded closure's own body -- its own finally
@@ -52,23 +54,18 @@ def _release_call_args_in_finally_blocks(func_node: ast.AST, exclude_subtree: as
             for call in walk_nodes(stmt):
                 if call in exclude_nodes or not isinstance(call, ast.Call):
                     continue
-                func = call.func
-                name = func.id if isinstance(func, ast.Name) else (func.attr if isinstance(func, ast.Attribute) else None)
-                if name in release_call_names and call.args and isinstance(call.args[0], ast.Name):
-                    found.add(call.args[0].id)
+                given = [*call.args[:1], *(kw.value for kw in call.keywords)]
+                if aliases.is_called(call, release_call_names) and given and isinstance(given[0], ast.Name):
+                    found.add(given[0].id)
     return found
 
 
-def _shielded_closure_name(node: ast.AST) -> str | None:
+def _shielded_closure_name(node: ast.AST, aliases: ImportAliases) -> str | None:
     """The bare name ``f`` of an ``asyncio.shield(f(...))`` call, or None for any other node."""
-    if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "shield"):
+    if not (isinstance(node, ast.Call) and aliases.qualified_name(node) == "asyncio.shield"):
         return None
-    if not (isinstance(node.func.value, ast.Name) and node.func.value.id == "asyncio"):
-        return None
-    if not node.args or not isinstance(node.args[0], ast.Call):
-        return None
-    shielded_func = node.args[0].func
-    return shielded_func.id if isinstance(shielded_func, ast.Name) else None
+    shielded = argument(node, 0, "arg")
+    return shielded.func.id if isinstance(shielded, ast.Call) and isinstance(shielded.func, ast.Name) else None
 
 
 def scan_shielded_resource_release_race(
@@ -106,6 +103,7 @@ def scan_shielded_resource_release_race(
             continue
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
+        aliases = ImportAliases.from_tree(tree)
 
         for outer in walk_tree(tree):
             if not isinstance(outer, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -114,12 +112,12 @@ def scan_shielded_resource_release_race(
             if not nested_async_defs:
                 continue
             for node in walk_nodes(outer):
-                closure_name = _shielded_closure_name(node)
+                closure_name = _shielded_closure_name(node, aliases)
                 if closure_name is None or closure_name not in nested_async_defs:
                     continue
                 closure_node = nested_async_defs[closure_name]
                 closure_reads = _names_read_in(closure_node)
-                released_elsewhere = _release_call_args_in_finally_blocks(outer, closure_node, release_call_names)
+                released_elsewhere = _release_call_args_in_finally_blocks(outer, closure_node, release_call_names, aliases)
                 overlap = closure_reads & released_elsewhere
                 if not overlap:
                     continue

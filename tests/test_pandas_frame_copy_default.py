@@ -90,3 +90,82 @@ def test_advisory_warns_and_strict_mode_fails(tmp_path):
         warnings.simplefilter("error")
         with pytest.raises(AssertionError, match="1 pandas-frame-copy-default finding"):
             assert_pandas_frame_copy_default(root, advisory=False, use_git=False)
+
+
+def _reported(tmp_path: Path, *lines: str) -> "list[int]":
+    source = "\n".join(["import numpy as np, pandas as pd", *lines]) + "\n"
+    return [f.line for f in find_pandas_frame_copy_default(_corpus(tmp_path, {"m.py": source.encode("utf-8")}), use_git=False)]
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ["pd.DataFrame({'a': ['p'] * 98 + ['q'] * 2})"],
+        ["pd.DataFrame({'a': list(q), 'b': sorted(q), 'c': tuple(q), 'd': 5})"],
+        ["pd.DataFrame({k: [1, 2] for k in 'ab'})"],
+        ["pd.DataFrame(dict(a=[1, 2], b=None))"],
+        ["pd.DataFrame({'a': pd.Series([1, 2], dtype=object)})"],
+        ["pd.DataFrame({'a': [1, 2] if q else None})"],
+        ["found = [{'a': 1}]", "found.append({'a': 2})", "found += more", "pd.DataFrame(found)"],
+        ["def f(q):", "    found = []", "    for x in q:", "        found.append((x, 1))", "    return pd.DataFrame(found, columns=['a', 'b'])"],
+        ["data = {'a': ['p'] * 9}", "len(data), data['a'], [k for k in data]", "pd.DataFrame(data)", "pd.DataFrame(data=data)"],
+        ["DATA = {'a': [1, 2]}", "def f():", "    return pd.DataFrame(DATA)"],
+        ["frame = pd.DataFrame({'a': [1]})", "column = pd.Series(np.zeros(3))", "pd.DataFrame(frame)", "pd.DataFrame(column)", "pd.DataFrame(pd.Series(x))"],
+        ["a, b = [1, 2], {'x': [3]}", "pd.DataFrame(a), pd.DataFrame(b)"],
+    ],
+)
+def test_data_that_copy_false_makes_no_cheaper_is_not_reported(tmp_path, lines):
+    assert _reported(tmp_path, *lines) == []
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ["pd.DataFrame({'a': np.arange(9)})"],
+        ["pd.DataFrame({k: np.zeros(3) for k in 'ab'})"],
+        ["pd.DataFrame({k: v for k, v in n.items()})"],
+        ["pd.DataFrame({'a': range(9)})"],
+        ["pd.DataFrame({'a': column, 'b': [1]})"],
+        ["pd.DataFrame({**more, 'b': [1]})"],
+        ["pd.DataFrame(2 * arr)"],
+        ["pd.DataFrame([1, 2] + arr)"],
+        ["pd.DataFrame({'a': pd.Series(arr)})"],
+        ["pd.DataFrame({'a': [1, 2] if q else arr})"],
+        ["pd.DataFrame(dict(more, a=[1]))"],
+        ["make = lambda x: pd.DataFrame(x)"],
+        ["frames = [pd.DataFrame(x) for x in lists]"],
+    ],
+)
+def test_data_with_an_array_in_it_is_reported(tmp_path, lines):
+    assert _reported(tmp_path, *lines) == [2]
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ["x = [1, 2]", "x = np.asarray(x)", "pd.DataFrame(x)"],
+        ["def f(x):", "    x = x or [1]", "    return pd.DataFrame(x)"],
+        ["def f(x=[1]):", "    y = x", "    return pd.DataFrame(y)"],
+        ["d = {}", "d['a'] = arr", "pd.DataFrame(d)"],
+        ["d = {'a': [1]}", "d.update(a=arr)", "pd.DataFrame(d)"],
+        ["d = {'a': [1]}", "fill(d)", "pd.DataFrame(d)"],
+        ["x = [1]", "for x in arrays: pass", "pd.DataFrame(x)"],
+        ["d = {'a': [1]}", "def f(): d['b'] = arr", "pd.DataFrame(d)"],
+    ],
+)
+def test_a_name_that_may_hold_an_array_is_reported(tmp_path, lines):
+    assert _reported(tmp_path, *lines) == [4]
+
+
+@pytest.mark.parametrize(
+    ("lines", "is_reported"),
+    [
+        (["pd.DataFrame(" + " + ".join(["[1]"] * 900) + ")"], False),
+        (["pd.DataFrame(" + " + ".join(["a"] * 900) + ")"], True),
+        (["a0 = [1]", *(f"a{i} = a{i - 1}" for i in range(1, 20)), "pd.DataFrame(a19)"], False),
+        (["a0 = [1]", *(f"a{i} = a{i - 1}" for i in range(1, 900)), "pd.DataFrame(a899)"], True),  # behind so many names nothing is known
+    ],
+    ids=["long-sum-of-lists", "long-sum-of-names", "chain-of-names", "endless-chain-of-names"],
+)
+def test_long_generated_code_is_judged_without_a_crash(tmp_path, lines, is_reported):
+    assert bool(_reported(tmp_path, *lines)) is is_reported

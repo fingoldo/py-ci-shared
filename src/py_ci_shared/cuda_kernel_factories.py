@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, scan_python
+from ._core.shared_helpers import assigned_names
 
 __all__ = ["RULE", "assert_cuda_kernel_factories", "find_cuda_kernel_factories"]
 
@@ -48,14 +49,12 @@ def _is_factory(node: ast.FunctionDef) -> bool:
     return params[:2] == ["cp", "real"]
 
 
-def _factory_name(node: ast.stmt) -> Optional[str]:
-    """The name a module-level statement defines as a ``kernel(cp, real)`` factory: a ``def`` of that shape, or ``kernel = <call>`` (a name ``kernel`` / ``kernel_*`` bound to the result of a call: the factory a helper built)."""
+def _factory_names(node: ast.stmt) -> "list[str]":
+    """The names a module-level statement defines as ``kernel(cp, real)`` factories: a ``def`` of that shape, or ``kernel = <call>`` (a name ``kernel`` /
+    ``kernel_*`` bound to the result of a call: the factory a helper built)."""
     if isinstance(node, ast.FunctionDef):
-        return node.name if _is_factory(node) else None
-    if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-        name = node.targets[0].id
-        return name if name == "kernel" or name.startswith("kernel_") else None
-    return None
+        return [node.name] if _is_factory(node) else []
+    return [name for name, value in assigned_names(node) if isinstance(value, ast.Call) and (name == "kernel" or name.startswith("kernel_"))]
 
 
 def _is_registered(dotted: str, name: str, registered: "set[tuple[str, str]]") -> bool:
@@ -76,8 +75,8 @@ def _findings_in(tree: ast.Module, rel: str, registered: "set[tuple[str, str]]",
             f"the kernel factory {name}(cp, real, ...) is not in the register-pressure registry: its spills are never checked on a device; register it or rename it if it is not a kernel factory",
         )
         for node in tree.body
-        for name in [_factory_name(node)]
-        if name is not None and not _is_registered(dotted, name, registered)
+        for name in _factory_names(node)
+        if not _is_registered(dotted, name, registered)
     ]
 
 

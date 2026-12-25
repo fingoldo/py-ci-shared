@@ -3,7 +3,7 @@
 Every consuming repo (glossum_backend_scripts, llm_bench,
 realtime_applications, production_scrapers, pyutilz itself, mlframe,
 algopacksimple) wired an identical ~90-line pytest test that runs
-``pyutilz.dev.code_audit.run_all()`` against its own source and gates on a
+``py_ci_shared.code_audit.run_all()`` against its own source and gates on a
 committed baseline JSON so pre-existing debt doesn't block adoption --
 only a NET-NEW finding fails the test. This module is that logic,
 factored out to one place so a bug fix or format change lands everywhere
@@ -33,27 +33,24 @@ if there's only one), register the refresh flag so pytest accepts it::
     def pytest_addoption(parser):
         register_refresh_option(parser)
 
-Deliberately dependency-light like the rest of this package: ``pyutilz``,
-and ``pytest`` are imported LAZILY inside the functions below,
-not at module level, so importing ``py_ci_shared`` itself never requires
-them -- every actual caller already depends on ``pyutilz`` directly (it's
-what's being scanned) and runs under ``pytest``, so this costs nothing in
-practice while keeping this package's own install graph unchanged.
+Deliberately dependency-light like the rest of this package: ``pytest`` is
+imported LAZILY inside the functions below, not at module level, so importing
+``py_ci_shared`` itself never requires it.
 """
 
 from __future__ import annotations
 from ._core.outcome import entries_word
 from ._core.console import write_text
 
-import inspect
 import logging
-import warnings
 from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ._core.outcome import refreshed_skip
-from ._core import BaselineGrowthError, dump_json, load_json, refresh_requested, register_refresh_options, write_ratchet
+from ._core import BaselineGrowthError, EmptyScanError, dump_json, load_json, refresh_requested, write_ratchet
+from ._core.source import text_lines
+from ._core.refresh import refresh_option_registrar
 
 if TYPE_CHECKING:
     from .code_audit import Finding
@@ -81,18 +78,7 @@ DEFAULT_EXCLUDE_DIRS: frozenset[str] = frozenset(
 )
 
 
-def register_refresh_option(parser: Any) -> None:
-    """Register ``--refresh-code-audit-baseline`` (and the shared ``--py-ci-refresh``) as boolean flags.
-
-    pytest rejects unrecognized CLI options before test code runs
-    (independent of ``--strict-config``, which only affects INI parsing),
-    so every consuming repo's conftest.py must call this from its own
-    ``pytest_addoption`` -- there is no way to register an option from
-    inside a plugin/module that isn't itself a conftest.py or a real
-    pytest plugin entry point. Idempotent; a thin wrapper over
-    ``py_ci_shared._core.register_refresh_options``.
-    """
-    register_refresh_options(parser, [REFRESH_FLAG], help_suffix="code-audit baseline JSON")
+register_refresh_option = refresh_option_registrar(REFRESH_FLAG, "code-audit baseline JSON")
 
 
 def _legacy_key(f: "Finding") -> str:
@@ -182,7 +168,7 @@ def _exempt_by_marker(root: Path, f: "Finding") -> bool:
     from .code_audit import is_line_exempt
 
     try:
-        lines = (root / f.file).read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = text_lines((root / f.file).read_text(encoding="utf-8", errors="replace"))
     except OSError as exc:
         log.warning("cannot read %s to check its audit-exempt markers (%s); the finding stays", f.file, type(exc).__name__)
         return False
@@ -195,22 +181,17 @@ def _run_scanners(
     """Every scanner's findings, and the scanners that raised (name -> error)."""
     from .code_audit import registry
 
-    run_all_checked = getattr(registry, "run_all_checked", None)
-    consumers = list(consumer_roots)
-    # A pyutilz older than the consumer_roots parameter runs without consumers rather than raising TypeError.
-    if run_all_checked is not None and consumers and "consumer_roots" in inspect.signature(run_all_checked).parameters:
-        findings, failed = run_all_checked(root, checks=checks, exclude_dirs=exclude_dirs, consumer_roots=consumers)
-        return list(findings), dict(failed)
-    if run_all_checked is None:
-        # A consumer pinned to a pyutilz older than run_all_checked must not turn red on an ImportError under @v1; it
-        # keeps the old behaviour, where a crashed scanner is indistinguishable from a clean one, and is told so.
-        warnings.warn(
-            "pyutilz has no code_audit.registry.run_all_checked; a scanner that raises is not detected. Upgrade pyutilz.",
-            stacklevel=3,
-        )
-        return list(registry.run_all(root, checks=checks, exclude_dirs=exclude_dirs)), {}
-    findings, failed = run_all_checked(root, checks=checks, exclude_dirs=exclude_dirs)
+    findings, failed = registry.run_all_checked(root, checks=checks, exclude_dirs=exclude_dirs, consumer_roots=list(consumer_roots))
     return list(findings), dict(failed)
+
+
+def _check_floor(root: Path, exclude_dirs: frozenset[str], min_files: int) -> None:
+    """``EmptyScanError`` when the scanners get fewer than *min_files* files: a moved source folder looked like a clean one, its findings like fixed ones."""
+    from .code_audit.registry import python_files
+
+    count = len(python_files(root, exclude_dirs))
+    if count < min_files:
+        raise EmptyScanError(f"the code audit reads {count} Python file(s) under {root}, expected at least {min_files}: check root and exclude_dirs")
 
 
 def _refresh_code_audit_baseline(baseline_path: Path, current_keys: set[str], request) -> None:
@@ -240,8 +221,9 @@ def assert_no_new_code_audit_findings(
     request: Any = None,
     fail_on_drained: bool = True,
     consumer_roots: Iterable[Path] | None = None,
+    min_files: int = 1,
 ) -> None:
-    """Run ``pyutilz.dev.code_audit.run_all()`` against ``root`` and either
+    """Run ``py_ci_shared.code_audit.run_all()`` against ``root`` and either
     rewrite ``baseline_path`` (a refresh was requested: ``--refresh-code-audit-baseline``,
     ``--py-ci-refresh=code-audit`` or ``PY_CI_SHARED_REFRESH=code-audit``), or ``pytest.fail()``
     if any finding is NOT already in the baseline. A MISSING baseline fails too: seeding it
@@ -271,10 +253,15 @@ def assert_no_new_code_audit_findings(
         consumer_roots: trees that only read ``root`` (the repo's ``tests/`` and ``benchmarks/``). A name they
             import or access counts as used by the possibly_dead_import check. ``None`` (the default) derives them
             with :func:`repo_consumer_roots`; ``[]`` disables that.
+        min_files: the fewest Python files that ``root`` may hold; with fewer the test fails, also when a refresh was asked for.
+
+    A file that cannot be parsed is a finding (check ``unparsable``). A file that git ignores is not read, so a scratch file
+    does not make this test red on one machine only.
     """
     import pytest
 
     merged_exclude = DEFAULT_EXCLUDE_DIRS | exclude_dirs
+    _check_floor(root, merged_exclude, min_files)
     if consumer_roots is None:
         consumer_roots = repo_consumer_roots(root)
     current, failed = _run_scanners(root, checks, merged_exclude, consumer_roots)

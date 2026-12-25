@@ -6,12 +6,13 @@ import ast
 import os
 import sys
 import time
+import warnings
 from pathlib import Path
 
 import pytest
 
-from py_ci_shared._core import SourceParseError, SourceReadError, clear_parse_cache, parse_file, parse_source, read_source
-from py_ci_shared._core.source import parse_cache_size, read_bytes_cached
+from py_ci_shared._core import SourceParseError, SourceReadError, clear_parse_cache, parse_file, parse_source, read_source, scan_python
+from py_ci_shared._core.source import check_parses, parse_cache_size, parse_expression, parse_text, quiet_parse, read_bytes_cached
 
 
 @pytest.fixture(autouse=True)
@@ -204,3 +205,70 @@ class TestSizeCap:
         monkeypatch.setattr(source_mod, "MAX_SCANNED_BYTES", 6)
         p = _write(tmp_path, b"X = 1\n")
         assert read_source(p) == "X = 1\n"
+
+
+@pytest.mark.parametrize("action", ["always", "error"])
+@pytest.mark.parametrize("source", ['PATTERN = "\\d"\n', 'PATTERN = "\\d"\n' + "x = 1\n" * 400])
+def test_what_python_says_about_a_scanned_file_is_neither_printed_nor_an_error(tmp_path, source, action):
+    """With ``filterwarnings = error`` each gate called a file with an invalid escape unparsable; otherwise each run printed the warning."""
+    path = tmp_path / "a.py"
+    path.write_text(source, encoding="utf-8")
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter(action)
+        parse_source(path)
+        parse_text(source)
+        assert warnings.filters[0][0] == action, "the caller's own filters are back"
+    assert said == []
+
+
+#: Valid Python that a generator writes, and that is nested deeper than the parser of 3.11 goes.
+NESTED_DEEPLY = {
+    "a sum": "X = " + " + ".join(["1"] * 3000) + "\n",
+    "a chain of calls": "X = a" + ".b()" * 1500 + "\n",
+    "a chain of elif": "def w(a):\n    if a == 0:\n        return 0\n" + "".join(f"    elif a == {i}:\n        return {i}\n" for i in range(1, 3000)),
+    "a row of not": "X = " + "not " * 3000 + "1\n",
+}
+
+
+@pytest.fixture
+def usual_recursion_limit():
+    """How deep the parser goes follows the recursion limit, which a plugin of the running pytest may have raised."""
+    before = sys.getrecursionlimit()
+    sys.setrecursionlimit(1000)
+    yield
+    sys.setrecursionlimit(before)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="an older parser may end the process on such a text (41-T1)")
+@pytest.mark.parametrize("text", list(NESTED_DEEPLY.values()), ids=list(NESTED_DEEPLY))
+def test_a_file_nested_too_deeply_is_named_and_does_not_end_the_scan(tmp_path, text, usual_recursion_limit):
+    _write(tmp_path, text.encode(), "deep.py")
+    _write(tmp_path, b"x = 1\n", "ok.py")
+    scan = scan_python(tmp_path, use_git=False)
+    read, refused = {file.rel for file in scan.files}, {problem.rel: problem.message for problem in scan.unparsed}
+    assert read | set(refused) == {"deep.py", "ok.py"} and "ok.py" in read  # a newer parser may go deep enough
+    assert all(message.startswith("nested too deeply for the parser") for message in refused.values()), refused
+    if sys.version_info[:2] == (3, 11):
+        assert "deep.py" in refused, "the sample is not deep enough to show anything"
+
+
+@pytest.mark.parametrize("error", [RecursionError, MemoryError])
+@pytest.mark.parametrize("parse", [quiet_parse, parse_text, parse_expression])
+def test_what_the_parser_gives_up_on_is_a_syntax_error(monkeypatch, parse, error):
+    def give_up(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(ast, "parse", give_up)
+    with pytest.raises(SyntaxError, match=rf"^nested too deeply for the parser \({error.__name__}\)"):
+        parse("1 + 1")
+
+
+@pytest.mark.parametrize("read", [parse_file, parse_source, check_parses])
+def test_a_file_that_the_parser_gives_up_on_is_named(tmp_path, monkeypatch, read):
+    def give_up(*args, **kwargs):
+        raise RecursionError
+
+    path = _write(tmp_path, b"x = 1\n", "deep.py")
+    monkeypatch.setattr(ast, "parse", give_up)
+    with pytest.raises(SourceParseError, match=r"deep\.py.*nested too deeply"):
+        read(path)

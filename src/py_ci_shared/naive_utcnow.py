@@ -43,11 +43,9 @@ from typing import Optional
 
 from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ScanResult, scan_python
 from ._core.node_index import walk as _fast_walk
+from ._core.source import spelled_out
 
 __all__ = ["NAIVE_UTC_METHODS", "RULE", "assert_no_naive_utcnow", "collect_naive_utcnow", "find_naive_utcnow"]
-
-#: Kept for callers that imported it; the walk now uses the shared ``_core.DEFAULT_EXCLUDE`` (a superset).
-_DEFAULT_SKIP_DIRS = tuple(sorted(DEFAULT_EXCLUDE))
 
 #: ``datetime`` methods that return a NAIVE value meant as UTC. ``utcfromtimestamp`` has the same deprecation
 #: and the same convention-carried frame as ``utcnow``.
@@ -63,6 +61,13 @@ def _root_name(node: ast.AST) -> str:
     while isinstance(node, ast.Attribute):
         node = node.value
     return node.id if isinstance(node, ast.Name) else ""
+
+
+def _from_aware_library(node: ast.AST, aliases: ImportAliases) -> bool:
+    """Whether *node* comes from a library whose ``utcnow`` is aware, whichever of its imports ran (``try: import arrow`` / ``except: import datetime as
+    arrow``)."""
+    names = aliases.qualified_names(node)
+    return bool(names) and all(name.split(".", 1)[0] in _AWARE_LIBRARIES for name in names) and aliases.is_imported(_root_name(node))
 
 
 def _offending_nodes(tree: ast.Module) -> list[ast.expr]:
@@ -89,16 +94,13 @@ def _offending_nodes(tree: ast.Module) -> list[ast.expr]:
             and isinstance(node.args[1], ast.Constant)
             and node.args[1].value in NAIVE_UTC_METHODS
         ):
-            owner = aliases.qualified_name(node.args[0]) or ""
-            if not (owner.split(".", 1)[0] in _AWARE_LIBRARIES and aliases.is_imported(_root_name(node.args[0]))):
+            if not _from_aware_library(node.args[0], aliases):
                 out.append(node)  # getattr(datetime.datetime, "utcnow"): the same reference, spelled with a literal name
             continue
         if not (isinstance(node, ast.Attribute) and node.attr in NAIVE_UTC_METHODS):
             continue
-        qualified = aliases.qualified_name(node)
-        if qualified is not None and qualified.split(".", 1)[0] in _AWARE_LIBRARIES and aliases.is_imported(_root_name(node)):
-            continue
-        out.append(called.get(id(node), node))
+        if not _from_aware_library(node, aliases):
+            out.append(called.get(id(node), node))
     return sorted(out, key=lambda n: (n.lineno, n.col_offset))
 
 
@@ -109,7 +111,7 @@ def collect_naive_utcnow(root: Path, *, skip_dir_names: Iterable[str] = (), use_
     findings = [
         Finding(f.rel, node.lineno, RULE, unparse_stable(node))
         for f in scan
-        if any(name in f.source for name in NAIVE_UTC_METHODS)
+        if any(name in spelled_out(f.source) for name in NAIVE_UTC_METHODS)
         for node in _offending_nodes(f.tree)
     ]
     return findings, scan

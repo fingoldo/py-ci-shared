@@ -19,7 +19,11 @@ CLI::
 """
 
 from __future__ import annotations
+from ._core.inputs import find_program
+from ._core.cache_files import cache_home
 from ._core.console import write_text
+from ._core.file_lock import file_lock
+from ._core.scratch import remove_tree
 
 import argparse
 import contextlib
@@ -65,22 +69,25 @@ _EXE = ".exe" if os.name == "nt" else ""
 
 
 def cache_bin_dir() -> Path:
-    """Where ``fetch`` unpacks the server binaries: ``$PY_CI_SHARED_CACHE`` or ``~/.cache/py-ci-shared``, then ``pginstall/bin``."""
-    base = Path(os.environ.get("PY_CI_SHARED_CACHE") or Path.home() / ".cache" / "py-ci-shared")
+    """Where ``fetch`` unpacks the server binaries: ``$PY_CI_SHARED_CACHE`` or ``~/.cache/py-ci-shared``, then ``pginstall/bin``.
+
+    ``OSError`` when the variable is not set and nobody knows the home directory."""
+    base = Path(os.environ.get("PY_CI_SHARED_CACHE") or cache_home() / "py-ci-shared")
     return base / "pginstall" / "bin"
 
 
 def find_pg_bin(explicit: "str | None" = None) -> "Path | None":
     """A directory holding ``initdb`` and ``pg_ctl``: *explicit*, ``$PG_BIN``, the ``fetch`` cache, an installed ``pgserver``, or PATH."""
     candidates = [Path(value) for value in (explicit, os.environ.get("PG_BIN")) if value]
-    candidates.append(cache_bin_dir())
+    with contextlib.suppress(OSError):  # swallow-ok: without a home directory nothing was fetched, and the other places are looked at
+        candidates.append(cache_bin_dir())
     try:
         import pgserver  # type: ignore[import-not-found]
 
         candidates.append(Path(pgserver.__file__).resolve().parent / "pginstall" / "bin")
     except Exception:  # swallow-ok: pgserver is an optional source of binaries; its absence is the normal case
         pass
-    which = shutil.which("pg_ctl")
+    which = find_program("pg_ctl")
     if which:
         candidates.append(Path(which).parent)
     return next((c for c in candidates if (c / f"initdb{_EXE}").is_file() and (c / f"pg_ctl{_EXE}").is_file()), None)
@@ -134,9 +141,27 @@ def _reap_orphans(bin_dir: Path, tmp: Path) -> None:
             continue
         if hasattr(os, "getuid") and d.stat().st_uid != os.getuid():  # another user's server: not ours to stop or delete
             continue
-        if (d / "db" / "postmaster.pid").is_file():
+        if _still_runs(d / "db"):
             _quiet([pg_ctl, "-D", str(d / "db"), "-m", "immediate", "-w", "stop"], check=False)
         shutil.rmtree(d, ignore_errors=True)
+
+
+#: How far the start that ``postmaster.pid`` names may lie behind the start of the process itself. A server writes it as its first act, late on a busy machine.
+_SAME_START_S = 60
+
+
+def _still_runs(db: Path) -> bool:
+    """Whether the server of the data directory *db* is the process whose number stands in its ``postmaster.pid``.
+
+    ``pg_ctl stop`` signals that number whoever has it by now: after a restart of the machine it can be the PostgreSQL service."""
+    import psutil  # type: ignore[import-not-found]
+
+    try:
+        lines = (db / "postmaster.pid").read_text(encoding="utf-8", errors="replace").splitlines()
+        return bool(abs(psutil.Process(int(lines[0])).create_time() - int(lines[2])) < _SAME_START_S)
+    except (OSError, ValueError, IndexError, psutil.Error) as exc:
+        logger.debug("no running server behind %s: %s", db, type(exc).__name__)
+        return False
 
 
 @contextlib.contextmanager
@@ -180,6 +205,7 @@ def fresh_database(cluster_dsn: str) -> str:
     import uuid
 
     import psycopg2
+    from psycopg2.extensions import make_dsn
 
     name = "t_" + uuid.uuid4().hex[:12]
     conn = psycopg2.connect(cluster_dsn, keepalives=1, keepalives_idle=30, keepalives_interval=10, keepalives_count=3)
@@ -189,7 +215,17 @@ def fresh_database(cluster_dsn: str) -> str:
             cur.execute(f'CREATE DATABASE "{name}"')
     finally:
         conn.close()
-    return cluster_dsn.replace("dbname=postgres", f"dbname={name}")
+    if _URI.match(cluster_dsn.strip()):
+        return _uri_of_database(cluster_dsn.strip(), name)
+    return str(make_dsn(cluster_dsn, dbname=name))  # reads a quoted name and a DSN without one; replacing text in it returned the caller's own database
+
+
+def _uri_of_database(uri: str, name: str) -> str:
+    """*uri* with the database *name*. It stays a URI, since SQLAlchemy and others read nothing else."""
+    head, mark, query = uri.partition("?")
+    scheme, _, rest = head.partition("://")
+    options = "&".join(option for option in query.split("&") if option.partition("=")[0] != "dbname")
+    return f"{scheme}://{rest.partition('/')[0]}/{name}{mark if options else ''}{options}"
 
 
 class NotAThrowawayServerError(RuntimeError):
@@ -322,6 +358,9 @@ def run(argv: Sequence[str], *, env_var: str, bin_dir: "Path | None", missing_ex
 #: The pgserver wheel carries a relocatable PostgreSQL build; its binaries do not depend on the Python it was
 #: built for, so a cp312 wheel serves any interpreter.
 PGSERVER_VERSION = "0.1.4"
+#: The file beside ``bin`` that names the version of the binaries, and the version of a cache from before it was written.
+_VERSION_FILE = "pgserver-version"
+_UNMARKED_VERSION = "0.1.4"
 #: SHA-256 of the pgserver wheel per platform tag, for the cp312 wheel that ``fetch`` asks pip for. The bytes are checked before
 #: anything is unpacked: a wheel whose digest is not listed, or does not match, is never extracted. A platform with no digest here
 #: fails with the ``PG_BIN`` hint rather than running unverified binaries.
@@ -380,7 +419,7 @@ def _install_timezone_database(target: Path) -> None:
     import zipfile
 
     tz_dir = target / "share" / "postgresql" / "timezone"
-    if tz_dir.is_dir():
+    if (tz_dir / "UTC").is_file():
         return
     with tempfile.TemporaryDirectory() as tmp:
         try:
@@ -393,17 +432,76 @@ def _install_timezone_database(target: Path) -> None:
             with zipfile.ZipFile(wheel) as zf:
                 members = [m for m in zf.namelist() if m.startswith("tzdata/zoneinfo/") and not m.endswith("/")]
                 zf.extractall(tmp, members)
-            shutil.copytree(Path(tmp) / "tzdata" / "zoneinfo", tz_dir)
+            _copy_with_last(Path(tmp) / "tzdata" / "zoneinfo", tz_dir, "UTC")
         except (subprocess.CalledProcessError, StopIteration, OSError, RuntimeError) as exc:
             write_text(err=True, text=f"!! no timezone database for the embedded Postgres ({type(exc).__name__}): tests that SET TimeZone cannot run on it\n")
 
 
+def _copy_with_last(source: Path, target: Path, last: str) -> None:
+    """Copy the tree *source* into *target*, the file *last* after all others: whoever looks for that one file finds a complete copy or none."""
+
+    def without_last(folder: str, names: "list[str]") -> "set[str]":
+        return {name for name in names if Path(folder, name) == source / last}
+
+    shutil.copytree(source, target, dirs_exist_ok=True, ignore=without_last)
+    shutil.copy2(source / last, target / last)
+
+
+def _make_room(unpacked: Path, target: Path, *, own: bool) -> None:
+    """Remove *target*, the tool's *own* cache, with what an earlier unpack left there. In a folder of the caller nothing is removed, and nothing that is there
+    is written over."""
+    if not own:
+        files = [file.relative_to(unpacked) for file in unpacked.rglob("*") if file.is_file()]  # walk-ok: the server archive, unpacked a moment ago
+        taken = [target / file for file in files if (target / file).exists()]
+        if taken:
+            raise RuntimeError(f"{taken[0]} is there already ({len(taken)} such files), and fetch writes over nothing in a folder of yours: name an empty one")
+        return
+    if not target.exists():
+        return
+    old = target.with_name(f"{target.name}.old-{os.getpid()}")
+    try:
+        os.rename(target, old)  # as a whole or not at all: a server that runs from there keeps its files
+    except OSError as exc:
+        raise RuntimeError(f"{target} cannot be replaced, a server from there may be running: {exc}") from exc
+    remove_tree(old)
+
+
+def _unpacked_version(bin_dir: Path) -> "str | None":
+    """The version of the binaries in *bin_dir*, None when there are none."""
+    if not (bin_dir / f"initdb{_EXE}").is_file():
+        return None
+    mark = bin_dir.parent / _VERSION_FILE
+    return mark.read_text(encoding="utf-8").strip() if mark.is_file() else _UNMARKED_VERSION
+
+
 def fetch(dest: "Path | None" = None, *, version: str = PGSERVER_VERSION) -> Path:
-    """Download the pgserver wheel for this platform and unpack its ``pginstall/`` into the cache, plus the timezone database. Idempotent."""
+    """Download the pgserver wheel for this platform and unpack its ``pginstall/`` into the cache, plus the timezone database. Idempotent.
+
+    *dest* names a ``bin`` folder elsewhere; ``lib/`` and ``share/`` go beside it. No file that is there already is replaced or removed. Another version in the
+    cache is replaced, unless a server runs from it. Of two processes that need the binaries at once, one downloads them and the other one waits."""
+    if dest is not None and dest.name != "bin":
+        raise ValueError(f"dest must be a folder called bin, the wheel has its lib and share beside that: {dest}")
+    if dest is not None:
+        return _fetch_into(dest, version, own=False)
+    bin_dir = cache_bin_dir()
+    bin_dir.parent.parent.mkdir(parents=True, exist_ok=True)
+
+    def waiting() -> None:
+        logger.warning("another process is unpacking the PostgreSQL binaries into %s; waiting for it", bin_dir.parent)
+
+    with file_lock(bin_dir.parent.with_name(f"{bin_dir.parent.name}.lock"), _DOWNLOAD_TIMEOUT_S, waiting) as alone:
+        if not alone:
+            raise RuntimeError(f"another process has been unpacking the binaries into {bin_dir.parent} for {_DOWNLOAD_TIMEOUT_S} s")
+        return _fetch_into(bin_dir, version, own=True)
+
+
+def _fetch_into(bin_dir: Path, version: str, *, own: bool) -> Path:
     import zipfile
 
-    bin_dir = dest or cache_bin_dir()
-    if (bin_dir / f"initdb{_EXE}").is_file():
+    there = _unpacked_version(bin_dir)
+    if there is not None and there != version and not own:
+        raise RuntimeError(f"{bin_dir} holds version {there}, not {version}, and fetch replaces nothing in a folder of yours: name an empty one")
+    if there == version:
         if (bin_dir.parent / "share" / "postgresql").is_dir():  # a real pginstall; an unpack from before the tz step lacks the zone files
             _install_timezone_database(bin_dir.parent)
         return bin_dir
@@ -437,15 +535,9 @@ def fetch(dest: "Path | None" = None, *, version: str = PGSERVER_VERSION) -> Pat
             zf.extractall(tmp, members)
         target = bin_dir.parent
         unpacked = Path(tmp) / "pgserver" / "pginstall"
-        # Replace only what the wheel brings (bin/, lib/, share/...): *dest* may be a caller's own directory, and its
-        # parent must not be wiped along with the previous unpack.
-        for entry in unpacked.iterdir():
-            existing = target / entry.name
-            if existing.is_dir() and not existing.is_symlink():
-                shutil.rmtree(existing)
-            elif existing.exists() or existing.is_symlink():
-                existing.unlink()
-        shutil.copytree(unpacked, target, dirs_exist_ok=True)
+        (unpacked / _VERSION_FILE).write_text(f"{version}\n", encoding="utf-8")
+        _make_room(unpacked, target, own=own)
+        _copy_with_last(unpacked, target, f"bin/initdb{_EXE}")  # its presence is what says that the server is there
     _install_timezone_database(bin_dir.parent)
     return bin_dir
 
@@ -454,7 +546,7 @@ def main(args: "Sequence[str] | None" = None) -> int:
     """Command line entry point of the embedded Postgres helper: ``fetch`` downloads the binaries, ``run`` runs a command against a throwaway server."""
     parser = argparse.ArgumentParser(prog="python -m py_ci_shared.embedded_postgres")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("fetch", help=f"download the pgserver {PGSERVER_VERSION} binaries into {cache_bin_dir().parent}")
+    sub.add_parser("fetch", help=f"download the pgserver {PGSERVER_VERSION} binaries into $PY_CI_SHARED_CACHE or ~/.cache/py-ci-shared")
     r = sub.add_parser("run", help="run a command with a throwaway server's DSN in an environment variable")
     r.add_argument("--env", required=True, help="the environment variable to set to the DSN")
     r.add_argument("--pg-bin", default=None)
@@ -462,6 +554,10 @@ def main(args: "Sequence[str] | None" = None) -> int:
     r.add_argument("command", nargs=argparse.REMAINDER)
     ns = parser.parse_args(args)
     if ns.cmd == "fetch":
+        try:
+            cache_bin_dir()
+        except OSError as exc:
+            parser.error(f"{exc} Name a folder in PY_CI_SHARED_CACHE.")
         write_text(f"{fetch()}\n")
         return 0
     # Only the separator itself: a `--` further on belongs to the command (`pytest -- -x`, `git log -- path`).

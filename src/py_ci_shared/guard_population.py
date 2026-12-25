@@ -31,11 +31,11 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 import subprocess
 from collections.abc import Iterable
 from pathlib import Path
 
+from ._core.inputs import find_program
 from ._core import SourceReadError, read_source
 
 __all__ = ["assert_guards_examine_something", "find_guards_with_empty_population"]
@@ -172,13 +172,13 @@ def _bash() -> str:
     for. Measured on the windows-latest runner: every guard here was skipped as unrunnable.
     """
     if os.name == "nt":
-        git = shutil.which("git")
+        git = find_program("git")
         if git:
             for parent in list(Path(git).resolve().parents)[:3]:  # list(): Python 3.9 cannot slice .parents
                 candidate = parent / "bin" / "bash.exe"
                 if candidate.is_file():
                     return str(candidate)
-    return shutil.which("bash") or "bash"
+    return find_program("bash") or "bash"
 
 
 def find_guards_with_empty_population(

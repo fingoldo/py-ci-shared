@@ -39,13 +39,14 @@ from __future__ import annotations
 
 import ast
 from ._core.unparse import unparse_stable
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, child_nodes, scan_python
+from ._core import Baseline, Finding, ImportAliases, child_nodes, nodes_of, scan_python
 from ._core import walk as shared_walk
+from ._core.shared_helpers import ASSIGNMENTS, assigned, assigned_names
 
 __all__ = ["RULE", "EmitSite", "assert_emitted_vocabulary_literals", "find_emitted_vocabulary_literals"]
 
@@ -98,10 +99,9 @@ class _File:
         self.classes: dict[str, dict[str, ast.expr]] = {}
         self.functions: dict[str, ast.FunctionDef] = {}
         for stmt in tree.body:
-            for name, value in _bindings(stmt):
-                self.constants[name] = value
+            self.constants.update(assigned_names(stmt))
             if isinstance(stmt, ast.ClassDef):
-                self.classes[stmt.name] = {name: value for inner in stmt.body for name, value in _bindings(inner)}
+                self.classes[stmt.name] = {name: value for inner in stmt.body for name, value in assigned_names(inner)}
             if isinstance(stmt, ast.FunctionDef):
                 self.functions[stmt.name] = stmt
 
@@ -114,12 +114,9 @@ class _File:
         return None
 
 
-def _bindings(stmt: ast.stmt) -> Iterable[tuple[str, ast.expr]]:
-    """``NAME = value`` and ``NAME: T = value`` at one statement."""
-    if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
-        yield stmt.targets[0].id, stmt.value
-    elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
-        yield stmt.target.id, stmt.value
+def _names_in(target: ast.expr) -> list[str]:
+    """The names an assignment target binds, by position; ``""`` stands for a part that is no plain name."""
+    return [part.id if isinstance(part, ast.Name) else "" for part in (target.elts if isinstance(target, ast.Tuple) else [target])]
 
 
 class _Resolver:
@@ -180,31 +177,27 @@ class _Resolver:
         """The values a local is bound to in *fn*; ``False`` when *fn* never binds it (so look further out)."""
         found: set[str] = set()
         bound = False
-        for node in shared_walk(fn):
-            if not isinstance(node, ast.Assign) or len(node.targets) != 1:
-                continue
-            target = node.targets[0]
-            got: Optional[set[str]]
-            if isinstance(target, ast.Name) and target.id == name:
-                got = self.values(node.value, f, node, depth + 1)
-            elif isinstance(target, ast.Tuple):
-                names = [t.id if isinstance(t, ast.Name) else "" for t in target.elts]
-                if name not in names:
+        for node in nodes_of(fn, *ASSIGNMENTS):
+            for target, value in assigned(node):
+                if name not in _names_in(target):
                     continue
-                index = names.index(name)
-                if isinstance(node.value, ast.Tuple) and index < len(node.value.elts):
-                    got = self.values(node.value.elts[index], f, node, depth + 1)
-                elif isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name):
-                    got = self._returned(node.value.func.id, index, f, depth + 1)
-                else:
-                    got = None
-            else:
-                continue
-            bound = True
-            if got is None:
-                return None
-            found |= got
+                got = self._from_target(name, target, value, f, node, depth + 1)
+                bound = True
+                if got is None:
+                    return None
+                found |= got
         return found if bound else False
+
+    def _from_target(self, name: str, target: ast.expr, value: ast.expr, f: _File, site: ast.AST, depth: int) -> Optional[set[str]]:
+        """The values *name* takes when *value* is assigned to *target*, the name itself or a tuple that holds it."""
+        if isinstance(target, ast.Name):
+            return self.values(value, f, site, depth)
+        index = _names_in(target).index(name)
+        if isinstance(value, ast.Tuple) and index < len(value.elts):
+            return self.values(value.elts[index], f, site, depth)
+        if isinstance(value, ast.Call) and isinstance(value.func, ast.Name):
+            return self._returned(value.func.id, index, f, depth)
+        return None
 
     def _returned(self, function: str, index: int, f: _File, depth: int) -> Optional[set[str]]:
         """Element *index* of every tuple a same-module *function* returns."""

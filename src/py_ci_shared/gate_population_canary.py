@@ -49,6 +49,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+from ._core.ast_try import TRY_NODES
 from ._core import SourceError, parse_file
 from ._core.node_index import walk as _fast_walk
 
@@ -79,9 +80,6 @@ OFFENDING_FUNCTION = "_build_offending_set"
 MIN_REASON_LENGTH = 20
 
 
-_TRY_TYPES: tuple[type, ...] = (ast.Try,) + ((getattr(ast, "TryStar"),) if hasattr(ast, "TryStar") else ())
-
-
 def _module_level_names(path: Path) -> set[str]:
     """Every name a module binds at module level: functions, classes, assignments and imports, including those under a
     module-level ``if``/``try``/``with`` (``try: from _shared import _candidate_files``).
@@ -106,7 +104,7 @@ def _module_level_names(path: Path) -> set[str]:
         elif isinstance(node, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)):
             stack.extend(node.body)
             stack.extend(getattr(node, "orelse", []))
-        elif isinstance(node, _TRY_TYPES):
+        elif isinstance(node, TRY_NODES):
             stack.extend(getattr(node, "body", []))
             for handler in getattr(node, "handlers", []):
                 stack.extend(handler.body)

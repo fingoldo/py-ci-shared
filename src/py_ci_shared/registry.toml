@@ -133,7 +133,7 @@ name = "bump_pin"
 kind = "cli"
 since = "1.23.17"
 cli = true
-summary = "Dry-run-by-default rewrite of one consumer checkout's py-ci-shared pin lines (workflow uses, ref inputs, pre-commit rev, requirements URLs) to a single ref"
+summary = "Dry-run-by-default move of one consumer checkout's py-ci-shared pins (workflow uses, ref inputs, checkout refs, pre-commit rev, clone commands, requirements and pyproject sources) to a single ref; exits 1 when a pin is left behind"
 
 [[gate]]
 name = "cache_key_sensitivity"
@@ -497,7 +497,7 @@ summary = "A CUDA launch grid is not capped by a literal tuned on one card (min(
 name = "cuda_hw_tuned_literals"
 kind = "gate"
 entries = ["assert_cuda_hw_tuned_literals"]
-since = "1.23.27"
+since = "1.23.28"
 summary = "GPU code reads the card it runs on: no shared-memory byte literals (48 * 1024), non-opt-in MaxSharedMemoryPerBlock reads, assumed device values (.get(\"MultiProcessorCount\", 16), sms = 8) or literals scaling an SM count or L2 size"
 
 [[gate]]
@@ -790,6 +790,13 @@ since = "1.22.7"
 summary = "Every value a backend can put in a closed-vocabulary field is in the vocabulary it publishes, and every published member is something the code can emit"
 
 [[gate]]
+name = "entry_points_read_argv"
+kind = "gate"
+entries = ["assert_entry_points_read_argv"]
+since = "1.23.28"
+summary = "A command that takes an ``argv`` parameter and is started without one reads ``sys.argv``, so its options work in a shell too"
+
+[[gate]]
 name = "entry_points_resolvable"
 kind = "gate"
 entries = ["assert_all_entry_points_resolvable"]
@@ -806,9 +813,9 @@ summary = "Every value a `.env.example` documents can actually be loaded by the 
 [[gate]]
 name = "env_flag_parsing"
 kind = "gate"
-entries = ["assert_env_flags_use_one_parser"]
+entries = ["assert_env_flags_use_one_parser", "assert_env_numbers_answer_a_typo"]
 since = "1.17.0"
-summary = "Boolean environment flags read by hand, each with its own idea of what \"on\" means"
+summary = "Switches and numbers from the environment, each read by hand with its own idea of what a typo means"
 
 [[gate]]
 name = "env_write_restore"
@@ -1101,7 +1108,7 @@ name = "install_safe_hook"
 kind = "cli"
 since = "1.1.0"
 cli = true
-summary = "Point the generated git hook(s) at ``safe_precommit`` instead of raw ``pre_commit``, so plain ``git commit`` / ``git merge`` transparently survive"
+summary = "Point the generated git hook(s) at ``safe_precommit`` instead of raw ``pre_commit``, so a plain ``git commit``, ``git merge`` or ``git push`` survives another session's changes"
 
 [[gate]]
 name = "instance_clear_leaves_module_cache"
@@ -1584,7 +1591,7 @@ name = "pytest_run"
 kind = "cli"
 since = "1.23.8"
 cli = true
-summary = "Runs pytest with the mandatory developer flags (unbuffered, -s, --durations=200, no coverage, one process) and writes the whole output to a file"
+summary = "Runs pytest with the mandatory developer flags (unbuffered, -s, --durations=200, no coverage) and writes the whole output to a file"
 
 [[gate]]
 name = "randomly_seed_guard"
@@ -1697,6 +1704,13 @@ since = "1.5.0"
 summary = "Every save-failure marker a writer emits is one the success decision recognises"
 
 [[gate]]
+name = "scan_without_floor"
+kind = "gate"
+entries = ["assert_scan_without_floor"]
+since = "1.23.28"
+summary = "A test that walks a folder for offenders passes when the folder is gone: it needs a floor, and the folder has to exist"
+
+[[gate]]
 name = "schema_snapshot_parity"
 kind = "gate"
 entries = ["assert_schema_matches_snapshot"]
@@ -1758,6 +1772,13 @@ kind = "gate"
 entries = ["assert_sibling_floor_skew"]
 since = "1.20.0"
 summary = "A first-party sibling floor in ``pyproject.toml`` above the revision the CI workflows install"
+
+[[gate]]
+name = "signal_zero_probe"
+kind = "gate"
+entries = ["assert_signal_zero_probe"]
+since = "1.23.28"
+summary = "``os.kill(pid, 0)`` asks whether a process is alive on POSIX and sends a Ctrl+C on Windows"
 
 [[gate]]
 name = "single_shot_timing_assertion"
@@ -1921,6 +1942,13 @@ since = "1.17.0"
 summary = "Exception handlers that swallow a broad or I/O failure and carry on with the state the failure left behind"
 
 [[gate]]
+name = "sync_and_push"
+kind = "cli"
+since = "1.23.18"
+cli = true
+summary = "Merge what other sessions pushed into the checked-out commit and push it, repeating while the remote moves; stops at a conflict or a failed hook"
+
+[[gate]]
 name = "systemexit_in_library"
 kind = "gate"
 entries = ["assert_no_systemexit_in_library"]
@@ -2022,7 +2050,7 @@ name = "uncalled_functions"
 kind = "gate"
 entries = ["assert_no_new_uncalled_function"]
 since = "1.4.0"
-summary = "A function that production code never calls"
+summary = "A function (with `constants=True` also a constant or a class) that production code never uses"
 
 [[gate]]
 name = "unescaped_url_part"
@@ -2193,9 +2221,16 @@ cli = true
 summary = "Which worktrees, branches and leftover directories can go, and which still hold work"
 
 [[gate]]
+name = "wrap_prepush_hooks"
+kind = "gate"
+entries = ["assert_pre_push_hooks_under_lock"]
+since = "1.23.18"
+cli = true
+summary = "A repository's heavy pre-push hooks (pytest, mypy, tox) start behind the host gate lock; the command line puts them there"
+
+[[gate]]
 name = "wrapper_protocol_parity"
 kind = "gate"
 entries = ["assert_wrapper_protocol_parity"]
 since = "1.21.0"
 summary = "A wrapper that copies some of a protocol's attributes from its inner callable must copy all of them"
-

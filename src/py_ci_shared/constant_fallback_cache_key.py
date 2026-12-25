@@ -47,6 +47,11 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, child_nodes, scan_python
+from ._core.markers import has_marker, own_lines
+from ._core.shared_helpers import ASSIGNMENTS, assigned_names
+from ._core.source import spelled_out
+from ._core.shared_helpers import callee_name
+from ._core.shared_helpers import module_constants
 
 __all__ = ["RULE", "assert_constant_fallback_cache_key", "find_constant_fallback_cache_key"]
 
@@ -72,25 +77,6 @@ def _is_literal(node: Optional[ast.AST], constants: dict[str, ast.AST], depth: i
     return False
 
 
-def _module_constants(tree: ast.Module) -> dict[str, ast.AST]:
-    out: dict[str, ast.AST] = {}
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    out[target.id] = node.value
-    return out
-
-
-def _decorator_text(node: ast.expr) -> str:
-    target = node.func if isinstance(node, ast.Call) else node
-    return target.attr if isinstance(target, ast.Attribute) else target.id if isinstance(target, ast.Name) else ""
-
-
-def _suppressed(lines: list[str], ranges: list[tuple[int, int]]) -> bool:
-    return any(SUPPRESSION in lines[i] for lo, hi in ranges for i in range(max(lo - 1, 0), min(hi, len(lines))))
-
-
 def _own(scope: ast.AST) -> list[ast.AST]:
     out: list[ast.AST] = []
     stack = list(child_nodes(scope))
@@ -107,7 +93,7 @@ _Func = Union[ast.FunctionDef, ast.AsyncFunctionDef]
 
 def _is_key_function(func: _Func) -> bool:
     """Does the name or a decorator of *func* mark it as a digest / cache-key builder?"""
-    return bool(_NAME.search(func.name)) or any(_DECORATOR.search(_decorator_text(d)) for d in func.decorator_list)
+    return bool(_NAME.search(func.name)) or any(_DECORATOR.search(callee_name(d) or "") for d in func.decorator_list)
 
 
 def _none_is_documented(func: _Func) -> bool:
@@ -120,15 +106,7 @@ def _fallback_text(inner: ast.AST, constants: dict[str, ast.AST], returned: set[
     """The source of the literal a handler statement returns (or assigns to a returned name); empty when it is not one."""
     if isinstance(inner, ast.Return) and _is_literal(inner.value, constants):
         return unparse_stable(inner.value) if inner.value is not None else "None"
-    if (
-        isinstance(inner, ast.Assign)
-        and len(inner.targets) == 1
-        and isinstance(inner.targets[0], ast.Name)
-        and inner.targets[0].id in returned
-        and _is_literal(inner.value, constants)
-    ):
-        return unparse_stable(inner.value)
-    return ""
+    return next((unparse_stable(value) for name, value in assigned_names(inner) if name in returned and _is_literal(value, constants)), "")
 
 
 def _handler_findings(
@@ -138,17 +116,12 @@ def _handler_findings(
     constants, returned, none_documented = ctx
     out: list[Finding] = []
     for inner in _own(handler):
-        if not isinstance(inner, (ast.Return, ast.Assign)):
+        if not isinstance(inner, (ast.Return, *ASSIGNMENTS)):
             continue
         shown = _fallback_text(inner, constants, returned)
         if not shown or (shown == "None" and none_documented) or shown in ("True", "False"):  # a key is never a bool: a predicate, not a builder
             continue
-        ranges = [
-            (inner.lineno, inner.end_lineno or inner.lineno),
-            (handler.lineno, handler.lineno),
-            (func.lineno, max(func.body[0].lineno - 1, func.lineno)),
-        ]
-        if not _suppressed(lines, ranges):
+        if not any(has_marker(lines, SUPPRESSION, *own_lines(node)) for node in (inner, handler, func)):
             out.append(Finding(rel, inner.lineno, RULE, f"{qualname}: except handler returns the constant {shown}, so every failing input shares one key"))
     return out
 
@@ -187,7 +160,7 @@ def _visit_functions(node: ast.AST, prefix: str, constants: dict[str, ast.AST], 
 
 def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, lines: Optional[list[str]] = None) -> list[Finding]:  # noqa: ARG001 - matcher table: every matcher takes (node, aliases)
     """The findings in one parsed file. ``lines`` are its source lines, for the suppression comment."""
-    return _visit_functions(tree, "", _module_constants(tree), rel, lines or [])
+    return _visit_functions(tree, "", module_constants(tree), rel, lines or [])
 
 
 def find_constant_fallback_cache_key(
@@ -211,9 +184,10 @@ def find_constant_fallback_cache_key(
     for parsed in scan:
         if any(fragment in parsed.rel for fragment in skipped):
             continue
-        if "except" not in parsed.source or not (_NAME.search(parsed.source) or _DECORATOR.search(parsed.source)):
+        text = spelled_out(parsed.source)
+        if "except" not in text or not (_NAME.search(text) or _DECORATOR.search(text)):
             continue  # a finding is an except handler in a function whose NAME (or decorator) matches these unanchored patterns, so the text matches them too
-        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.source.splitlines()))
+        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.lines))
     return sorted(out, key=lambda f: (f.path, f.line))
 
 

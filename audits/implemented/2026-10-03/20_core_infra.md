@@ -3,7 +3,7 @@
 Read-only audit of `e53587c` (master). Scope: `src/py_ci_shared/_core/**`, `cli.py`, `pytest_plugin.py`,
 `registry.py`/`registry.toml`, `_consumers.py`, `version_consistency.py`, `version_tag_currency.py`,
 `audit_round_format.py`, `worktree_hygiene.py`, `_scaffold.py`, git/subprocess helpers. Earlier rounds
-(`audits/implemented/2026-09-24`, `audits/2026-09-04`) were read and are not re-reported.
+(`audits/implemented/2026-09-24`, `audits/implemented/2026-09-04`) were read and are not re-reported.
 
 Every finding was reproduced on Windows 11 (Python 3.14.3 global env; 3.9.25, 3.11.15, 3.13.14 through
 `uv run --no-project --with tomli --with pyyaml --with pytest`). Reproducer scripts live in the session scratchpad

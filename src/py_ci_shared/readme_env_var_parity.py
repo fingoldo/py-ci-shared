@@ -35,8 +35,10 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Optional
 
-from ._core import Baseline, ImportAliases, ScanResult, refresh_requested, register_refresh_options, scan_python
+from ._core import Baseline, ImportAliases, ScanResult, refresh_requested, scan_python
 from ._core.node_index import walk as _fast_walk
+from ._core.source import spelled_out
+from ._core.refresh import refresh_option_registrar
 
 __all__ = [
     "DEFAULT_HEADING",
@@ -206,7 +208,8 @@ def _reads_in(scan: ScanResult, reader_funcs: Iterable[str] = ()):
     readers = frozenset(reader_funcs)
     spelled = ("environ", "getenv", *readers)  # a read is os.environ[...], os.getenv(...) (any alias spells one of them) or a call of a project reader
     for parsed in scan:
-        if not any(word in parsed.source for word in spelled):
+        text = spelled_out(parsed.source)
+        if not any(word in text for word in spelled):
             continue
         name_literals = _module_level_name_literals(parsed.tree)
         loop_var_literals = _loop_var_literal_bindings(parsed.tree, name_literals)
@@ -391,7 +394,4 @@ def assert_no_new_undocumented_env_vars(
     outcome.raise_for_pytest()
 
 
-def register_refresh_option(parser: Any) -> None:
-    """Register ``--refresh-readme-env-var-baseline`` (and the generic ``--py-ci-refresh``) as boolean
-    flags. Call from a consuming repo's own ``pytest_addoption``."""
-    register_refresh_options(parser, [REFRESH_FLAG], help_suffix="README env-var baseline JSON")
+register_refresh_option = refresh_option_registrar(REFRESH_FLAG, "README env-var baseline JSON")

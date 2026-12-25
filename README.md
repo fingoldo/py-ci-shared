@@ -4,14 +4,14 @@
 [![Config drift check](https://github.com/fingoldo/py-ci-shared/actions/workflows/config-drift-check.yml/badge.svg)](https://github.com/fingoldo/py-ci-shared/actions/workflows/config-drift-check.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Supported Python: 3.9 to 3.13 and 3.15 (the blocking self-ci legs; the package's classifiers list the same versions). 3.14 runs in CI as a preview leg that cannot fail a release until it has run green once.
+Supported Python: 3.9 to 3.15 (the blocking self-ci legs; the package's classifiers list the same versions).
 
 Shared CI/lint tooling for fingoldo Python projects (`mlframe`, `pyutilz`, and future repos). Single source of truth for the CI/lint conventions that used to be independently duplicated (and drift) across each project's `.github/workflows/`, `scripts/`, and `pyproject.toml`.
 
 Two things live here, each solving a different half of the duplication:
 
 1. **Reusable GitHub Actions workflows** (`.github/workflows/*.yml`, invoked via `workflow_call`) for the pieces of CI that are identical in *behavior* across repos: the blocking ruff gate, the filtered Black check, the mypy strict-mode-beachhead pattern, the mypy-full advisory pass, the blocking lint bundle (`lint-blocking.yml`: codespell, yamllint, bandit, actionlint, zizmor, vulture, interrogate, deptry), the advisory bundle (`lint-advisory.yml`: full ruff, mccabe complexity, pip-audit of the calling project, import-linter, pydoclint, semgrep), and the MkDocs docs build/deploy.
-2. **An installable package** (`py_ci_shared`, installed with `pip install "py-ci-shared @ git+https://github.com/fingoldo/py-ci-shared.git@v1.23.27"`) for the pieces that are identical in *code*: over a hundred gates (listed in the [Gate catalogue](#gate-catalogue)), the command-line tools such as `black_filtered_apply` and the warn-only pre-commit wrappers, a pytest plugin that runs the gates a repo enables in `[tool.py_ci_shared]`, and the `py-ci-shared` command.
+2. **An installable package** (`py_ci_shared`, installed with `pip install "py-ci-shared @ git+https://github.com/fingoldo/py-ci-shared.git@v1.23.28"`) for the pieces that are identical in *code*: over a hundred gates (listed in the [Gate catalogue](#gate-catalogue)), the command-line tools such as `black_filtered_apply` and the warn-only pre-commit wrappers, a pytest plugin that runs the gates a repo enables in `[tool.py_ci_shared]`, and the `py-ci-shared` command.
 
 Plus `configs/ruff-base.toml`: the shared `[tool.ruff.lint] select`/`ignore` superset, pulled into each consuming repo's own `pyproject.toml` via ruff's native `extend` mechanism (a real config-merge, not copy-paste) — see below.
 
@@ -108,7 +108,8 @@ To hack on this repo itself, install a local clone in editable mode instead, so 
 ```bash
 git clone https://github.com/fingoldo/py-ci-shared.git
 cd py-ci-shared
-pip install -e ".[dev]"
+python -m pip install -e ".[dev]"
+python -m pip install -e packages/host_gate_lock    # the pre-push hooks start it
 ```
 
 Quote the argument: unquoted `[dev]` is glob syntax in most shells (and `pip install -e .[dev]` fails outright in zsh). On Windows, call the interpreter explicitly (`python.exe -m pip install -e ".[dev]"`) so the install lands in the environment you expect. The console scripts (`py-ci-shared`, `safe-precommit`, `py-ci-install-safe-hook`, `py-ci-setup-env`) are on `PATH` right after this, and `python -m py_ci_shared.setup_env` will point `PY_CI_SHARED_DIR` at the clone.
@@ -142,7 +143,7 @@ def pytest_configure(config):
 glossum, pyutilz and mlframe each carry an older copy of this fix in their `conftest.py` (a wrapper around
 `thinc.api.fix_random_seed`); they work, and can be replaced by the call above.
 
-`format_warn.py` is already fully generic. `bandit_warn.py` and `vulture_warn.py` take `--src-path src/mlframe` (required; the `PY_CI_SHARED_SRC_PATH` environment variable is the fallback), and `vulture_warn.py` also takes `--whitelist scripts/vulture_whitelist.py` (optional; `PY_CI_SHARED_VULTURE_WHITELIST` is its fallback). Pass them as the hook's `args:` in `.pre-commit-config.yaml`: pre-commit has no per-hook `env:` key, so the environment variables only help when the caller's shell exports them. `vulture_warn` does nothing at import and exits 2 on a bad command line.
+`format_warn.py` is already fully generic. `bandit_warn.py` and `vulture_warn.py` take `--src-path src/mlframe` (required; the `PY_CI_SHARED_SRC_PATH` environment variable is the fallback), and `vulture_warn.py` also takes `--whitelist scripts/vulture_whitelist.py` (optional; `PY_CI_SHARED_VULTURE_WHITELIST` is its fallback). Pass them as the hook's `args:` in `.pre-commit-config.yaml`: pre-commit has no per-hook `env:` key, so the environment variables only help when the caller's shell exports them. Each of the three, and `advisory_warn`, exits 0 whatever it finds and 2 on a command line it cannot use, such as a misspelled `--src-path`: it would scan nothing, and pre-commit does not show the output of a hook that exits 0.
 
 ## Gate catalogue
 
@@ -175,7 +176,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`baseline_trend`](src/py_ci_shared/baseline_trend.py) | cli | 1.3.6 | `main` | How each baselined rule's count has moved over time, read out of git history |
 | [`black_filtered_apply`](src/py_ci_shared/black_filtered_apply.py) | cli | 1.0.0 | `main` | Apply Black's reformatting to a file, EXCEPT for opcodes matching excluded classes |
 | [`blind_decorator`](src/py_ci_shared/blind_decorator.py) | gate | 1.23.28 | `assert_blind_decorator` | a public decorator that treats coroutines, generators and partials like plain functions |
-| [`bump_pin`](src/py_ci_shared/bump_pin.py) | cli | 1.23.17 | `main` | Dry-run-by-default rewrite of one consumer checkout's py-ci-shared pin lines (workflow uses, ref inputs, pre-commit rev, requirements URLs) to a single ref |
+| [`bump_pin`](src/py_ci_shared/bump_pin.py) | cli | 1.23.17 | `main` | Dry-run-by-default move of one consumer checkout's py-ci-shared pins (workflow uses, ref inputs, checkout refs, pre-commit rev, clone commands, requirements and pyproject sources) to a single ref; exits 1 when a pin is left behind |
 | [`cache_key_sensitivity`](src/py_ci_shared/cache_key_sensitivity.py) | gate | 1.23.8 | `assert_key_sensitive` | Every input that changes a memoised result must change its cache key, and nothing else may |
 | [`caller_frame_mutation`](src/py_ci_shared/caller_frame_mutation.py) | gate | 1.23.8 | `assert_caller_frame_mutation` | Advisory (warns by default): a function that mutates a DataFrame parameter in place (X[col]=..., X.columns=..., inplace=True) without copying it |
 | [`cancellation_prone_moments`](src/py_ci_shared/cancellation_prone_moments.py) | gate | 1.22.3 | `assert_cancellation_prone_moments` | Variance, skewness and kurtosis built from raw power sums cancel catastrophically on large-offset data |
@@ -226,7 +227,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`cuda_device_idioms`](src/py_ci_shared/cuda_device_idioms.py) | gate | 1.23.17 | `assert_cuda_device_idioms` | Three CUDA device idioms, each one line with a documented replacement and a regression to catch when it is written: literal device ids, small-integer cupy power, direct axis-0 device sorts |
 | [`cuda_fallback_logged`](src/py_ci_shared/cuda_fallback_logged.py) | gate | 1.23.17 | `assert_cuda_fallback_logged` | A CUDA handler that catches a device failure and silently finishes on the CPU hides a slowdown: say so with a log, a throttled warning, or re-raise |
 | [`cuda_grid_caps`](src/py_ci_shared/cuda_grid_caps.py) | gate | 1.23.17 | `assert_cuda_grid_caps` | A CUDA launch grid is not capped by a literal tuned on one card (min(64, ...), a *_BLOCKS constant of 16..512 used in a grid) instead of following SM count x resident blocks x waves |
-| [`cuda_hw_tuned_literals`](src/py_ci_shared/cuda_hw_tuned_literals.py) | gate | 1.23.27 | `assert_cuda_hw_tuned_literals` | GPU code reads the card it runs on: no shared-memory byte literals (48 * 1024), non-opt-in MaxSharedMemoryPerBlock reads, assumed device values (.get("MultiProcessorCount", 16), sms = 8) or literals scaling an SM count or L2 size |
+| [`cuda_hw_tuned_literals`](src/py_ci_shared/cuda_hw_tuned_literals.py) | gate | 1.23.28 | `assert_cuda_hw_tuned_literals` | GPU code reads the card it runs on: no shared-memory byte literals (48 * 1024), non-opt-in MaxSharedMemoryPerBlock reads, assumed device values (.get("MultiProcessorCount", 16), sms = 8) or literals scaling an SM count or L2 size |
 | [`cuda_kernel_factories`](src/py_ci_shared/cuda_kernel_factories.py) | gate | 1.23.10 | `assert_cuda_kernel_factories` | A kernel factory kernel(cp, real) that the register-pressure registry does not list is a kernel whose spills nobody checks on a device |
 | [`cuda_kernel_fp_types`](src/py_ci_shared/cuda_kernel_fp_types.py) | gate | 1.23.17 | `assert_cuda_kernel_fp_types` | A type-generic CUDA kernel source ({REAL}/{ACC}) contains no bare double or float, and no unsuffixed FP64 literal on a REAL value (advisory) |
 | [`cuda_kernel_integer_width`](src/py_ci_shared/cuda_kernel_integer_width.py) | gate | 1.22.3 | `assert_cuda_kernel_integer_width` | CUDA kernel source strings use 64-bit integer types: no platform-width long, no int-typed products of two sizes |
@@ -269,9 +270,10 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`effect_assertion_parity`](src/py_ci_shared/effect_assertion_parity.py) | gate | 1.4.0 | `assert_effects_are_asserted` | A side effect the code performs must be one some test actually inspects |
 | [`embedded_postgres`](src/py_ci_shared/embedded_postgres.py) | cli | 1.17.0 | `main` | Run a command against a throwaway local Postgres, and find the main checkout's ``.env`` from a worktree |
 | [`emitted_vocabulary_literals`](src/py_ci_shared/emitted_vocabulary_literals.py) | gate | 1.22.7 | `assert_emitted_vocabulary_literals` | Every value a backend can put in a closed-vocabulary field is in the vocabulary it publishes, and every published member is something the code can emit |
+| [`entry_points_read_argv`](src/py_ci_shared/entry_points_read_argv.py) | gate | 1.23.28 | `assert_entry_points_read_argv` | A command that takes an ``argv`` parameter and is started without one reads ``sys.argv``, so its options work in a shell too |
 | [`entry_points_resolvable`](src/py_ci_shared/entry_points_resolvable.py) | gate | 1.3.1 | `assert_all_entry_points_resolvable` | Every ``[project.scripts]``/``[project.entry-points.*]`` entry in pyproject.toml actually resolves (module imports, attribute exists) |
 | [`env_example_round_trip`](src/py_ci_shared/env_example_round_trip.py) | gate | 1.17.0 | `assert_env_example_loads` | Every value a `.env.example` documents can actually be loaded by the settings class |
-| [`env_flag_parsing`](src/py_ci_shared/env_flag_parsing.py) | gate | 1.17.0 | `assert_env_flags_use_one_parser` | Boolean environment flags read by hand, each with its own idea of what "on" means |
+| [`env_flag_parsing`](src/py_ci_shared/env_flag_parsing.py) | gate | 1.17.0 | `assert_env_flags_use_one_parser` (+1) | Switches and numbers from the environment, each read by hand with its own idea of what a typo means |
 | [`env_write_restore`](src/py_ci_shared/env_write_restore.py) | gate | 1.22.3 | `assert_env_write_restore` | A test restores every os.environ write it makes |
 | [`epsilon_padded_denominators`](src/py_ci_shared/epsilon_padded_denominators.py) | gate | 1.4.0 | `assert_no_epsilon_padded_power_denominators` | An additive epsilon must not guard a denominator whose magnitude falls off geometrically |
 | [`estimator_invariants`](src/py_ci_shared/estimator_invariants.py) | gate | 1.23.8 | `assert_column_order_invariant` (+2) | Column-order, n_jobs and frame-type invariance assertions for estimators |
@@ -313,7 +315,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`import_time_global_side_effects`](src/py_ci_shared/import_time_global_side_effects.py) | gate | 1.22.13 | `assert_import_time_global_side_effects` | Module-level statements that change process-global state on import (logging.disable, root-logger surgery, blanket warnings filters, sys.stdout assignment, chdir, setlocale, signal) (opt-in) |
 | [`index_coverage`](src/py_ci_shared/index_coverage.py) | library | 1.4.0 |  | Is an expected index already served by a live one under a different name? |
 | [`inert_patch_targets`](src/py_ci_shared/inert_patch_targets.py) | library | 1.4.0 |  | Find test fixtures that RESET a module attribute the module does not have |
-| [`install_safe_hook`](src/py_ci_shared/install_safe_hook.py) | cli | 1.1.0 | `main` | Point the generated git hook(s) at ``safe_precommit`` instead of raw ``pre_commit``, so plain ``git commit`` / ``git merge`` transparently survive |
+| [`install_safe_hook`](src/py_ci_shared/install_safe_hook.py) | cli | 1.1.0 | `main` | Point the generated git hook(s) at ``safe_precommit`` instead of raw ``pre_commit``, so a plain ``git commit``, ``git merge`` or ``git push`` survives another session's changes |
 | [`instance_clear_leaves_module_cache`](src/py_ci_shared/instance_clear_leaves_module_cache.py) | gate | 1.23.10 | `assert_instance_clear_leaves_module_cache` | A clear/reset/release method touches only self state while sibling methods use a module-level cache container |
 | [`ktc_sweep_tolerances`](src/py_ci_shared/ktc_sweep_tolerances.py) | gate | 1.23.17 | `assert_ktc_sweep_tolerances` | A kernel-tuning equivalence sweep must not carry a tolerance far looser than its own claim |
 | [`kwarg_forwarding`](src/py_ci_shared/kwarg_forwarding.py) | library | 1.17.0 |  | Optional arguments a wrapper, a caller or a same-class delegate drops on the way to the function it reaches |
@@ -382,7 +384,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`pytest_defaults_declared`](src/py_ci_shared/pytest_defaults_declared.py) | gate | 1.23.17 | `assert_pytest_defaults_declared` | A consumer pytest addopts must carry the mandatory flags, so a bare pytest run gets them too |
 | [`pytest_known_gap`](src/py_ci_shared/pytest_known_gap.py) | library | 1.22.3 |  | ``known_gap(reason, gap_closed)`` records an open external limit as an expected failure that turns red the day the measurement shows it closed |
 | [`pytest_markers`](src/py_ci_shared/pytest_markers.py) | gate | 1.7.0 | `assert_markers_registered` | Every pytest marker a test suite uses is registered |
-| [`pytest_run`](src/py_ci_shared/pytest_run.py) | cli | 1.23.8 | `main` | Runs pytest with the mandatory developer flags (unbuffered, -s, --durations=200, no coverage, one process) and writes the whole output to a file |
+| [`pytest_run`](src/py_ci_shared/pytest_run.py) | cli | 1.23.8 | `main` | Runs pytest with the mandatory developer flags (unbuffered, -s, --durations=200, no coverage) and writes the whole output to a file |
 | [`randomly_seed_guard`](src/py_ci_shared/randomly_seed_guard.py) | library | 1.17.0 |  | Runtime helper: bounds pytest-randomly's per-test seed to 32 bits before third-party reseeders see it |
 | [`raw_write_row_count`](src/py_ci_shared/raw_write_row_count.py) | gate | 1.23.10 | `assert_raw_write_row_count` | Raw UPDATE or DELETE statements that run without a row-count check (report only; a shrink-only baseline) |
 | [`readme_env_var_parity`](src/py_ci_shared/readme_env_var_parity.py) | gate | 1.3.0 | `assert_readme_documents_every_env_var` (+1) | Every environment variable production code reads via ``os.environ.get(...)``/``os.getenv(...)``/``os.environ[...]`` is documented in the project's |
@@ -399,6 +401,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`runtime_registry_mutation`](src/py_ci_shared/runtime_registry_mutation.py) | gate | 1.17.0 | `assert_writes_have_replay` | Runtime writes to a module-level registry |
 | [`safe_precommit`](src/py_ci_shared/safe_precommit.py) | cli | 1.1.0 | `main` | Drop-in ``pre-commit`` replacement that survives concurrent-session stash-restore races |
 | [`save_failure_markers`](src/py_ci_shared/save_failure_markers.py) | gate | 1.5.0 | `assert_markers_are_fatal` | Every save-failure marker a writer emits is one the success decision recognises |
+| [`scan_without_floor`](src/py_ci_shared/scan_without_floor.py) | gate | 1.23.28 | `assert_scan_without_floor` | A test that walks a folder for offenders passes when the folder is gone: it needs a floor, and the folder has to exist |
 | [`schema_snapshot_parity`](src/py_ci_shared/schema_snapshot_parity.py) | gate | 1.21.1 | `assert_schema_matches_snapshot` | A schema.sql that promises to provision a database from scratch provisions the columns, types and tables a committed production snapshot has |
 | [`script_entry_points`](src/py_ci_shared/script_entry_points.py) | gate | 1.22.0 | `assert_script_entry_points` | Flat top-level scripts: an entry point imported by bare name registers itself in sys.modules, and no script puts the cwd on sys.path |
 | [`secret_assertion_operands`](src/py_ci_shared/secret_assertion_operands.py) | gate | 1.21.0 | `assert_no_secret_assertion_operands` | An assert, assert message or ``self.assert*`` whose printed operand is an environment value or a DSN |
@@ -408,6 +411,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`setup_env`](src/py_ci_shared/setup_env.py) | cli | 1.3.0 | `main` | Persist ``PY_CI_SHARED_DIR`` at the OS or user level so the shared ruff config resolves in a shell, in CI and in a GUI-launched editor |
 | [`shared_mutable_placeholder`](src/py_ci_shared/shared_mutable_placeholder.py) | gate | 1.22.12 | `assert_no_shared_mutable_placeholders` | A mutable placeholder built once in an enclosing scope and returned by reference, so every caller shares it |
 | [`sibling_floor_skew`](src/py_ci_shared/sibling_floor_skew.py) | gate | 1.20.0 | `assert_sibling_floor_skew` | A first-party sibling floor in ``pyproject.toml`` above the revision the CI workflows install |
+| [`signal_zero_probe`](src/py_ci_shared/signal_zero_probe.py) | gate | 1.23.28 | `assert_signal_zero_probe` | ``os.kill(pid, 0)`` asks whether a process is alive on POSIX and sends a Ctrl+C on Windows |
 | [`single_shot_timing_assertion`](src/py_ci_shared/single_shot_timing_assertion.py) | gate | 1.22.3 | `assert_single_shot_timing_assertion` | A test must not assert on a wall-clock ratio or ceiling derived from one measurement per side |
 | [`skip_as_pass`](src/py_ci_shared/skip_as_pass.py) | gate | 1.22.8 | `assert_no_new_skip_as_pass` | A tool/scripts/.githooks script that prints SKIPPED and exits 0 reports a pass (opt-in ratchet) |
 | [`source_text_ban`](src/py_ci_shared/source_text_ban.py) | library | 1.4.0 |  | Find tests that assert on a module's SOURCE TEXT instead of running it |
@@ -431,6 +435,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`stub_signature_parity`](src/py_ci_shared/stub_signature_parity.py) | gate | 1.21.0 | `assert_stub_signature_parity` | A monkeypatched stub must accept every parameter of the callable it replaces |
 | [`survivorship_scoring`](src/py_ci_shared/survivorship_scoring.py) | gate | 1.17.0 | `assert_no_survivorship_scoring` | A metric scored only on the rows where the prediction happened to be finite |
 | [`swallowed_exceptions`](src/py_ci_shared/swallowed_exceptions.py) | gate | 1.17.0 | `assert_no_swallowed_exceptions` | Exception handlers that swallow a broad or I/O failure and carry on with the state the failure left behind |
+| [`sync_and_push`](src/py_ci_shared/sync_and_push.py) | cli | 1.23.18 | `main` | Merge what other sessions pushed into the checked-out commit and push it, repeating while the remote moves; stops at a conflict or a failed hook |
 | [`systemexit_in_library`](src/py_ci_shared/systemexit_in_library.py) | gate | 1.23.8 | `assert_no_systemexit_in_library` | ``sys.exit()`` or ``raise SystemExit`` inside a library function that background threads and importers can reach |
 | [`target_leak_canary`](src/py_ci_shared/target_leak_canary.py) | gate | 1.23.8 | `assert_no_train_target_leak` (+1) | A feature builder that fits on the training rows must not return features that correlate with a pure-noise target on those same rows |
 | [`teeth_sweep`](src/py_ci_shared/teeth_sweep.py) | cli | 1.4.0 | `main` | Does anything actually FAIL if an audit fix is undone? Mutate, run the suite, restore |
@@ -445,7 +450,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`tracked_secret_shapes`](src/py_ci_shared/tracked_secret_shapes.py) | gate | 1.21.1 | `assert_no_tracked_secret_shapes` | Tracked files holding a string of a secret shape the consumer configured |
 | [`tracker_summary_parity`](src/py_ci_shared/tracker_summary_parity.py) | gate | 1.17.0 | `assert_tracker_summaries_agree` | A tracker's summary tables and headings agree with the rows they summarise |
 | [`truncating_discretisation`](src/py_ci_shared/truncating_discretisation.py) | gate | 1.23.8 | `assert_truncating_discretisation` | An ``astype(int)`` guarded only by a distinct-value count, which turns a fractional target into a handful of integer classes |
-| [`uncalled_functions`](src/py_ci_shared/uncalled_functions.py) | gate | 1.4.0 | `assert_no_new_uncalled_function` | A function that production code never calls |
+| [`uncalled_functions`](src/py_ci_shared/uncalled_functions.py) | gate | 1.4.0 | `assert_no_new_uncalled_function` | A function (with `constants=True` also a constant or a class) that production code never uses |
 | [`unescaped_url_part`](src/py_ci_shared/unescaped_url_part.py) | gate | 1.23.28 | `assert_unescaped_url_part` | a value spliced into a URL, a connection string or a glob pattern without escaping |
 | [`unexecuted_function_bodies`](src/py_ci_shared/unexecuted_function_bodies.py) | gate | 1.21.1 | `assert_unexecuted_function_bodies` | A function whose body never runs under the unit coverage run |
 | [`unicode_line_split`](src/py_ci_shared/unicode_line_split.py) | gate | 1.23.28 | `assert_unicode_line_split` | splitlines()/aiter_lines() on JSON records or on source indexed by ast line numbers |
@@ -470,6 +475,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`workflow_installs_pinned`](src/py_ci_shared/workflow_installs_pinned.py) | gate | 1.23.17 | `assert_workflow_installs_pinned` | A CI step that clones or pip-installs a first-party repo from git must pin a commit |
 | [`workflow_runner_labels`](src/py_ci_shared/workflow_runner_labels.py) | gate | 1.20.0 | `assert_workflow_runner_labels_pinned` | Workflows use no moving ``*-latest`` runner label, and pinned actions have a github-actions update channel; ``--fix`` rewrites both |
 | [`worktree_hygiene`](src/py_ci_shared/worktree_hygiene.py) | cli | 1.17.0 | `main` | Which worktrees, branches and leftover directories can go, and which still hold work |
+| [`wrap_prepush_hooks`](src/py_ci_shared/wrap_prepush_hooks.py) | gate | 1.23.18 | `assert_pre_push_hooks_under_lock` | A repository's heavy pre-push hooks (pytest, mypy, tox) start behind the host gate lock; the command line puts them there |
 | [`wrapper_protocol_parity`](src/py_ci_shared/wrapper_protocol_parity.py) | gate | 1.21.0 | `assert_wrapper_protocol_parity` | A wrapper that copies some of a protocol's attributes from its inner callable must copy all of them |
 
 <!-- gate-catalogue:end -->
@@ -499,6 +505,10 @@ this table exists.
 [tool.py_ci_shared]
 enable = ["naive_utcnow"]            # gates run with their defaults
 budget = "warn"                      # past a gate's runtime budget: "warn" (default), "fail" or "off"
+skip = "ok"                          # a gate that skips because it has nothing to judge: "ok" (default) or "fail"
+
+[tool.py_ci_shared.secret_shapes]    # name = regex: what `tracked_secret_shapes` looks for; no other gate reads it
+seedbox = "seedtok_[0-9a-f]{32}"
 
 [tool.py_ci_shared.gates.function_length]    # a table enables the gate; its keys are the entry function's kwargs
 files = ["src/**/*.py"]
@@ -513,10 +523,11 @@ audits_dir = "audits"
 
 - Reserved keys: `module` (default: the table name), `entry` (default: the module's first `assert_*`),
   `budget_s`, `enabled = false`. Every other key is passed as a keyword argument.
-- Paths are relative to the repo root. A string under `root`, `repo_root`, `path`, `tracker` or any key ending
-  in `_dir`, `_path` or `_root` becomes a path; a list under `files`, `roots`, `md_files`, `scan_roots`,
-  `package_roots`, `test_files`, `paths` becomes a list of paths with globs expanded (`**` is recursive). A
-  `repo_root`/`root`/`repo`/`project_root` parameter you leave out is set to the repo root.
+- Paths are relative to the repo root. The signature of the gate says what is one: a string for a parameter that
+  takes a `Path` becomes a path, and a list becomes a list of paths with globs expanded (`**` is recursive). Text for a
+  parameter that takes only `str` stays as you wrote it, for example the pathspecs of `append_only_log_shrink`
+  (`paths = ["logs/*.jsonl"]`), which git reads. A `repo_root`/`root`/`repo`/`project_root` parameter you leave out is
+  set to the repo root.
 - An unknown key fails with the entry function's signature, rather than being ignored. So does a malformed shape:
   `enable` must be a list of names, `entry`/`module` strings, `budget_s` a positive number, and one gate may not be
   enabled twice (`naive-utcnow` and `naive_utcnow` are the same gate). A glob that matches no file is an error too.
@@ -538,6 +549,34 @@ With the table in place:
 - `py-ci-shared run-all` runs the same gates without pytest's collection, for a pre-commit hook or a CI step.
 - Each gate is timed. Past its budget the pytest item warns (`PytestWarning`) and `run-all` prints a `BUDGET`
   line; with `budget = "fail"` both fail.
+
+## Environment variables
+
+A switch is on for `1`, `true`, `yes` or `on`. A value that is no switch word or no number is reported with its variable and then ignored.
+
+| Variable | What it does |
+|---|---|
+| `PY_CI_SHARED_REFRESH` | The baselines to rewrite in this run: names separated by commas, or `all`. |
+| `PY_CI_SHARED_REFRESH_ALLOW_GROW` | Switch: a refresh may add entries. Without it, it only removes what is gone. |
+| `PY_CI_SHARED_NO_CACHE` | Switch: run every gate, also one that passed on the same files before. |
+| `PY_CI_SHARED_TRACEBACK` | Switch: print the whole traceback of a gate that crashed. |
+| `GIT_PREFIX` | Set by git for a hook or an alias: the folder it was called from. `safe_precommit` reads the file names it is given from there. |
+| `PY_CI_SHARED_GIT_TIMEOUT_S` | Seconds that one git command may take (120). Here a value that is no number is an error. |
+| `PY_CI_SHARED_MAX_SCANNED_BYTES` | The largest source file that is read, in bytes (16777216). A larger one is reported as unread. |
+| `PY_CI_SHARED_PARSE_CACHE_MB` | Memory for parsed files, in MiB: half of the machine's memory up to 8192; `0` is no limit. |
+| `PY_CI_SHARED_AUDIT_MAX_WORKERS` | The most worker processes of the code audit; `1` runs it in one process. Default: what fits in the free memory. |
+| `PY_CI_SHARED_AUDIT_POOL_MIN_BYTES` | The code audit starts worker processes from this many bytes of source on (65536). |
+| `PY_CI_SHARED_SYMBOL_CACHE_DIR` | Where the names defined in a repository are kept between runs (`~/.cache/py-ci-shared`). |
+| `PY_CI_SHARED_WORKERS` / `PY_CI_SHARED_WORKER_GIB` | The pytest-xdist workers that the plugin starts (`0`: none), or the memory it counts for each (1.5). |
+| `PY_CI_WORKERS` | The number that `worker_budget` prints instead of measuring the machine. |
+| `PY_CI_SHARED_SRC_PATH` / `PY_CI_SHARED_VULTURE_WHITELIST` | Defaults for `--src-path` and `--whitelist` of the warn-only hooks. |
+| `PY_CI_SHARED_DIR` | A checkout of this repository: ruff's `extend` reads its configs, `sync_and_push` installs `host-gate-lock` from it. `py-ci-setup-env` sets it. |
+| `PY_CI_SHARED_CACHE` / `PG_BIN` | Where `embedded_postgres` unpacks the server (`~/.cache/py-ci-shared`), or a folder that already holds `initdb`. |
+| `BLACK_CMD` / `EXTRA_EXCLUDED_DIRS` | The black that `black_filtered_apply` starts, and folder names it leaves out, separated by commas. |
+| `CLANG_TIDY` / `CUDA_PATH` / `CUDA_HOME` | Where the CUDA tools find clang-tidy and the toolkit. |
+| `CONSUMER_READ_TOKEN` | The token with which the scheduled jobs of this repository read private consumers. |
+| `AUTOPSIA_GATE_LOCK_DIR` / `AUTOPSIA_GATE_LOCK_WAIT_S` / `AUTOPSIA_GATE_LOCK_STALE_S` | `host_gate_lock`: the folder of its queue, the longest wait, and the age from which an entry without a living owner counts as left behind. |
+| `AUTOPSIA_GATE_LOCK_TICKET` / `PY_CI_SHARED_CLI` / `PY_CI_SHARED_STALE_SWEEP_OUT` / `_PY_CI_SAFE_PRECOMMIT_AT_WORK` | Set by the package for the processes it starts. Do not set them yourself. |
 
 ## Command line
 
@@ -596,13 +635,25 @@ module of another package is unaffected.
 `py-ci-shared tool pytest_run OUTFILE <paths and pytest options>` runs pytest with the flags a developer machine needs and writes everything to `OUTFILE`; read the file after the run. Set by hand, each of them
 has cost a run: `PYTHONUNBUFFERED=1` and `-s` (pytest captures stdout and prints the tracebacks only when the session ends, so a run killed by a timeout leaves nothing to read), `--durations=200`,
 no `-q` (it buffers the progress), no `| tail` / `| grep` on a live run (a pipe holds every line until the process exits), `--no-cov` (the coverage teardown dies with `PermissionError` on a locked
-`.coverage` file on Windows), `-n 0` (xdist workers exhaust the RAM of a small machine) and `-p no:cacheprovider`. `--no-cov` and `-n 0` are added only when the plugin is installed, an option of your own
-(`-n 3`, `--durations=20`, `-x`) replaces its default, and `-q` is refused. The command prints the exit code, pytest's summary line and the file's path; the file ends with `exit=<code>`.
+`.coverage` file on Windows) and `-p no:cacheprovider`. `--no-cov` is added only when the plugin is installed, an option of your own (`-n 3`, `--durations=20`, `-x`) replaces its default, and `-q` is refused.
+There is no `-n` among them: the `py_ci_shared` pytest plugin picks the number of workers by the free RAM, and `-n 0` runs in one process. OUTFILE cannot be left out: a test, an option or a directory in its place is
+refused. The command prints the exit code, pytest's summary line and the file's path; the file ends with `exit=<code>`.
 
 ```bash
 py-ci-shared tool pytest_run /tmp/run.txt tests/test_a.py tests/test_b.py -k name
 python -m py_ci_shared.pytest_run /tmp/run.txt tests/test_a.py        # the same
 ```
+
+## Accepting a finding in place: `# <name>-ok: <reason>`
+
+Most gates have an opt-out comment, named in the gate's docstring and in the text of its failure. One rule (`_core.markers`) reads all of them:
+
+- The marker opens a comment, and a colon and a reason follow: `# thread-ok: the worker ends with the queue`. Without a reason it accepts nothing.
+- It stands on a line of the reported code or in the comment lines directly above it. Several can share a line: `# noqa: S108  # tmp-path-ok: one user`.
+- What only mentions the marker does not count: prose (`# TODO: not thread-ok yet`), a string, and the comment behind the previous statement.
+- Inside a CUDA kernel the comment is `// <name>-ok: <reason>`, in YAML and shell `# <name>-ok: <reason>`.
+
+A few gates also take the marker without a reason; their docstrings show it that way.
 
 ## Baselines, refresh and what now fails
 
@@ -675,7 +726,9 @@ Other behaviour changes in 1.17.0:
 - `uncalled_functions` never writes a missing baseline: register its refresh flag or set
   `PY_CI_SHARED_REFRESH=uncalled-functions`.
 - `uncalled_functions` with `private_only=True` (or `private_only = true` in its `[tool.py_ci_shared.gates.*]` table) judges only underscore-named
-  functions, for a library whose public functions are called only by consumers; give that gate its own baseline.
+  functions, for a library whose public functions are called only by consumers; give that gate its own baseline. `constants=True` judges module-level
+  constants and classes as well. `defined_in=[...]` judges only the definitions in these files and still reads all of `files` for uses: for an
+  internal package, whose public names have no caller outside the repository either.
 - `worktree_hygiene` exits 2 on a bad ref and never marks staged or ignored work `REMOVABLE`, nor a file it cannot read (a browser profile held open by a running browser): that is unsaved work, not a crash.
 - New keyword arguments: `pydantic_field_bounds` `allow_inconclusive=`, `meta_private_imports`
   `recursive=`, `find_truthiness_tests(repo_root=)`, and `module_reload_safety.assert_no_reloads_in_code`
@@ -688,16 +741,17 @@ Other behaviour changes in 1.17.0:
 
 Workflows: `uses: fingoldo/py-ci-shared/.github/workflows/<name>.yml@v1`, or a full SHA with the exact tag
 as a comment (`@<sha>  # v1.17.0`) when you need a frozen pipeline. A bump moves every pin line together: the workflow
-`uses:` lines, each `py-ci-shared-ref:` input, the pre-commit `rev:` and the requirements or pyproject URLs. Run
-`py-ci-shared tool bump_pin <ref> <checkout>` to see the diff, and add `--write` to apply it to that one checkout. Do not mix the two in one repo, and never
-write `# v1` next to a SHA: the comment then lies as soon as `v1` moves. `ruff-blocking.yml`,
+`uses:` lines, each `py-ci-shared-ref:` input, the `ref:` of a checkout step, a `git clone --branch`, the pre-commit `rev:`, and the requirements,
+constraints and pyproject sources. Run `py-ci-shared tool bump_pin <ref> <checkout>` to see the diff, and add `--write` to apply it to that one
+checkout; for a commit, `--release vX.Y.Z` puts the release into the comment beside it. It exits 1 and names every pin it could not move, and it
+says when a `uv.lock` has to be refreshed. Do not mix the two in one repo, and never write `# v1` next to a SHA: the comment then lies as soon as `v1` moves. `ruff-blocking.yml`,
 `lint-advisory.yml` and `black-filtered.yml` take this repo's configs, `RUFF_VERSION`/`BLACK_VERSION` and package
-from the `py-ci-shared-ref` input, whose default is the release the workflow file belongs to (`v1.23.27` in the
+from the `py-ci-shared-ref` input, whose default is the release the workflow file belongs to (`v1.23.28` in the
 file at that release). A caller on `@v1` or on a release tag therefore gets that release's configs. A caller pinned
 to a SHA between releases gets the previous release's configs unless it also passes `py-ci-shared-ref: <the same
 SHA>`. A ref that cannot be fetched fails the job after three attempts; there is no fallback to `master`.
 
-Package: `pip install "py-ci-shared @ git+https://github.com/fingoldo/py-ci-shared.git@v1.23.27"`. The
+Package: `pip install "py-ci-shared @ git+https://github.com/fingoldo/py-ci-shared.git@v1.23.28"`. The
 version in `pyproject.toml` and `py_ci_shared.__version__` is the release it becomes when tagged.
 
 Releasing: bump `version` in `pyproject.toml` and `__version__` in `src/py_ci_shared/__init__.py`
@@ -717,12 +771,13 @@ consumers are unaffected either way. Details in CLAUDE.md, "Rolling back a relea
 
 ## Code-audit baseline meta-test (`code_audit_meta`)
 
-Shared harness for the "run `pyutilz.dev.code_audit.run_all()` against this repo's own source,
-gate on a committed baseline JSON" pattern used by every consumer (glossum_backend_scripts,
-llm_bench, realtime_applications, production_scrapers, pyutilz itself, mlframe, algopacksimple).
-`pyutilz` and `pytest` are imported lazily inside the functions, not at module level,
-so this stays consistent with the rest of the package being otherwise dependency-free — every
-real caller already depends on `pyutilz` directly (it's what's being scanned).
+The code audit is a set of scanners for recurring defects in Python code, over a hundred of them.
+`python -m py_ci_shared.code_audit --list-checks` prints each with one line on what it reports, and
+`python -m py_ci_shared.code_audit src [--check NAME] [--min-severity P1] [--format json]` runs them by hand.
+
+This gate runs them against a repo's own source and compares the findings with a committed baseline JSON, a pattern
+used by every consumer (glossum_backend_scripts, llm_bench, realtime_applications, production_scrapers, pyutilz,
+mlframe, algopacksimple).
 
 In a consuming repo's `tests/test_meta/test_code_audit_baseline.py` (or an equivalent root-level
 file for flat-layout repos):
@@ -740,6 +795,9 @@ def test_no_new_code_audit_findings():
         exclude_dirs=frozenset({"tests", "docs", "legacy"}),  # repo-specific, merged with the built-in cache/vcs defaults
     )
 ```
+
+Files that git ignores are not read, so a scratch file changes nothing. `min_files` (default 1) is the
+number of Python files the audit must read; with fewer it fails, also when you refresh the baseline.
 
 And in the same directory's `conftest.py` (or the repo's root conftest.py if there's only one),
 register the refresh flag so pytest accepts `--refresh-code-audit-baseline`:
@@ -777,9 +835,11 @@ same as `code_audit_meta`'s flag above.
 
 ## Git-dependency pin check (`git_dependency_pins`)
 
-Fails if any `pyproject.toml` git-URL dependency (`name @ git+https://host/path@ref`) isn't pinned
-to a full 40-hex-character commit SHA — a branch name, tag, or short SHA all mean a fresh install
-can silently resolve to a different commit than the one actually developed/tested against. No
+Fails if any git-URL dependency (`name @ git+https://host/path@ref`) of a `pyproject.toml` or a
+requirements file isn't pinned to a full 40-hex-character commit SHA — a branch name, tag, or short
+SHA all mean a fresh install can silently resolve to a different commit than the one actually
+developed/tested against. In a `pyproject.toml` that covers every array of requirements and the
+source tables of uv, poetry and pixi, in a requirements file every spelling of `-e` and `-r`. No
 baseline/refresh mechanism: for a **third-party** git dependency the SHA pin is the only defence,
 so there's no legitimate grandfathered case.
 
@@ -807,6 +867,13 @@ hand-copying a 40-hex string into every satellite:
 Only exempt a URL that a lockfile actually covers, and only for first-party upstreams; the
 allowlist defaults to empty, so third-party deps keep the strict behaviour.
 
+**One commit in every file** (`assert_pins_agree`): fails unless every pin of one dependency in the
+given files names the same commit. It reads git URLs, the `rev` of a source table, the locks of uv,
+poetry and pdm and `pylock.toml`, and in workflows `<name>-ref:`, variables such as `<NAME>_REF`,
+`git -C <name> checkout`, and the `ref:` beside `repository: <owner>/<name>`. A commit in a comment
+counts too, so a note that names an old one has to go. `uses: <owner>/<name>/...@<sha>` is no pin of
+the package.
+
 ## CI continue-on-error gate check (`ci_workflow_gate`)
 
 Fails if a CI workflow file has a `continue-on-error: true` step/job that isn't on an explicit,
@@ -830,15 +897,18 @@ def test_ci_continue_on_error_steps_are_reviewed():
 ## CI installs what conftest imports (`ci_install_covers_conftest`)
 
 Fails when a workflow job runs pytest without installing a third-party package that a `conftest.py` it loads imports at
-collection: at module level or inside a session hook such as `pytest_addoption`, outside a `try/except ImportError` and
-`if TYPE_CHECKING`. Such a job dies with `ModuleNotFoundError` before any test runs (pyutilz's `numba-coverage.yml`
-installed `-e ".[...,dev]"` without the `-r requirements-dev.txt` that carries the py-ci-shared pin, and was red for five
-days). Static: it reads `.github/workflows/*.yml`, local composite actions, py-ci-shared's `install-pyutilz` action and
-local shell scripts; `pip`/`uv pip install` names, `-r` files, `--group`, `-e .[extras]` (expanded from `pyproject.toml`),
-`name @ git+...`; `uv sync`/`uv export`/`uv run` count every package in `uv.lock`. `if sys.version_info` guards in the
-conftest and `; python_version` markers on installs are evaluated against the job's `setup-python` versions (matrix
-included). Findings are `ci-install-missing`, `ci-install-unmapped` (no distribution known for an import: add an alias)
-and `ci-install-unevaluated` (something is missing and an install form could not be read: acknowledge it per job).
+collection: at module level or inside a session hook such as `pytest_addoption`. Such a job dies with
+`ModuleNotFoundError` before any test runs (pyutilz's `numba-coverage.yml` installed `-e ".[...,dev]"` without the
+`-r requirements-dev.txt` that carries the py-ci-shared pin, and was red for five days). Static: it reads
+`.github/workflows/*.yml` as the shell runs them (variables, functions, `cd`, `bash -c`), once for each combination of the
+matrix, with local composite actions, py-ci-shared's `install-pyutilz` action and local shell scripts; `pip`/`uv pip
+install` names, `-r` files, `--group`, `-e .[extras]` (expanded from `pyproject.toml`), `name @ git+...`; `uv sync`/`uv
+export`/`uv run` count every package in `uv.lock`. Which conftests a command loads follows pytest: its arguments,
+`testpaths`, `--ignore`, `norecursedirs`, `collect_ignore`. An import behind a guard (`try/except ImportError` that goes on,
+`find_spec`, an availability flag, `TYPE_CHECKING`, a test of the Python version or the platform) is needed only where the
+guard lets it run, and an install with a marker counts only where the marker holds. Findings are `ci-install-missing`,
+`ci-install-unmapped` (no distribution known for an import: add an alias) and `ci-install-unevaluated` (something is missing
+and an install form could not be read: acknowledge it per job).
 
 ```python
 from pathlib import Path
@@ -851,6 +921,12 @@ def test_ci_jobs_install_what_conftest_imports():
         acknowledge={"gpu.yml::gpu-tests": "CUDA extra chosen at run time; installs py-ci-shared via the image"},
     )
 ```
+
+`ci_install_covers_entry_imports` asks the same of everything else that a job starts: `python -m module`, a script, `python -c`,
+a console script, and the test files of a pytest command. It follows the module-level imports through the repository and reports a
+package that `pyproject.toml` declares (in an extra, as a rule) and the job never installed. What it cannot judge is named with the
+reason in the note of the green gate; `scan_ci_entries(root)` returns the list, and `acknowledge=` leaves out a job whose image
+holds the packages.
 
 ## CI test-dir reachability check (`ci_test_dir_reachability`)
 
@@ -1073,31 +1149,68 @@ def test_user_prompt_version_bumped_when_prompt_builder_changes():
 
 ## Surviving concurrent-session commits (`safe_precommit`)
 
-`pre-commit` stashes a repo's unstaged tracked-file changes to a patch file before running hooks
-(so hooks see only staged content), then tries to restore that patch afterward. When multiple git
-sessions share one working copy (parallel agents, multiple terminals), another session's commit
-can advance `HEAD` while ours is stashed; the restore-patch was computed against the OLD `HEAD`
-blob and no longer matches the new one, so `git apply` fails even after pre-commit's own
-checkout-and-retry, and the uncaught error aborts the ENTIRE commit — even though every real hook
-(mypy, tests, lint...) already ran and passed. The files actually being committed are unaffected;
-only some OTHER unstaged edit (not part of this commit) couldn't be silently restored.
+Before its hooks run, `pre-commit` takes a repo's unstaged changes out of the working tree (so hooks see
+only staged content), and puts them back afterwards: a patch file, `git checkout -- .`, the hooks, `git apply`.
+When several git sessions share one working copy (parallel agents, multiple terminals), that loses work:
 
-`py_ci_shared.safe_precommit` is a drop-in `pre-commit` replacement that patches this one failure
-mode to a warning (the un-restorable patch is preserved on disk, never silently dropped) instead
-of aborting. One-time per clone, after `pre-commit install`:
+- Another session saves a file while the hooks run. If the patch then does not apply, `pre-commit` runs
+  `git checkout -- .` and tries again, which drops every such edit, also in files the patch never touches.
+- Another session saves a file in the moment in which it is taken out or put back, and git writes over it.
+- Another session commits or stages a file that has unstaged changes. The patch does not apply at all, every
+  unstaged change stays out of the working tree, and a `git push` whose hooks passed fails.
+- The run is killed, by the timeout of a tool for example, or a program holds one of the files open (Windows).
+- Two runs overlap: one sees the files as the other one left them, and a `git commit -a` made meanwhile lacks the changes.
+
+`py_ci_shared.safe_precommit` is a drop-in `pre-commit` replacement that keeps all of it:
+
+- Changed files are moved to `.git/safe-precommit-unrestored/` and back, never written over, so a save at any moment
+  counts. A file nobody touched is the same file afterwards. In a file that was changed meanwhile both changes are kept.
+  Where they overlap, the unstaged version is put back, and the other one stays in that directory and is named in a warning.
+- A change that fits nothing any more is kept in that directory too, and a banner prints the command that brings it back:
+  `python -m py_ci_shared.safe_precommit --restore <patch>`. It merges the change into what is there by then, writes
+  conflict markers where both changed the same lines, and leaves the index alone.
+- After a killed run, every following run prints that banner until the changes are back or the patch is deleted. Ctrl+C
+  waits until they are back.
+- A run whose changes are out keeps a second one in the same checkout waiting, for 60 seconds at most, and the second one
+  names the files. Only plain `pre-commit` does not know about it.
+
+The commit or push then goes on as its hooks decided. A commit fails, and says why, in two cases:
+
+- A change could not be put back because HEAD or the index moved. After another session's commit git refuses yours anyway
+  (`cannot lock ref 'HEAD'`), so run it again; after another session's `git add` it would contain a file that no hook checked.
+- `git commit -a` read the working tree while another run had changes out of it, so it would lack them. Commit again when
+  that run is done.
+
+As long as nothing conflicts, git adds to your commit whatever another session stages during the hooks, with or without
+this wrapper; sessions that need to be safe from that need a worktree each.
+
+One-time per clone, after `pre-commit install`:
 
 ```bash
 python -m py_ci_shared.install_safe_hook
 ```
 
-This rewrites the generated `.git/hooks/pre-commit` to invoke `python -m
-py_ci_shared.safe_precommit hook-impl ...` instead of `python -mpre_commit hook-impl ...`, so plain
-`git commit` gets the patched behavior automatically — no wrapper command to remember, and it
+This rewrites the hooks that `pre-commit` generated under `.git/hooks` (`pre-commit`, `pre-push` and every other
+stage) to invoke `python -m py_ci_shared.safe_precommit hook-impl ...` instead of `python -mpre_commit hook-impl ...`,
+so plain `git commit` and `git push` get the patched behavior automatically, with no wrapper command to remember, and it
 works on any machine as soon as `pip install -e ".[dev]"` (or however the consuming repo installs
 this package) makes `py_ci_shared` importable in that Python. Idempotent; safe to re-run any time,
-including after `pre-commit install` regenerates the hook file (which resets this override).
+including after `pre-commit install` regenerates the hook files (which resets this override).
 
 Re-running `python -m py_ci_shared.install_safe_hook` after each `pre-commit install` (or `pre-commit autoupdate`) is the only maintenance this needs.
+
+## Tools for a shared developer machine
+
+For a machine on which several sessions work and push at the same time. `safe_precommit` (above) protects unstaged changes; these three keep the
+heavy hooks and the pushes apart:
+
+- `host_gate_lock` runs one heavy command at a time on the machine, in the order of arrival, and waits until enough memory is free:
+  `python -m host_gate_lock --label mypy -- python -m mypy src`. It is a package of its own, so that reinstalling this one never breaks a hook; its
+  [README](packages/host_gate_lock/README.md) has the install command. Its options follow its own version number.
+- `python -m py_ci_shared.wrap_prepush_hooks CHECKOUT [--write]` puts the heavy pre-push hooks of a repository behind that lock. Without `--write` it
+  prints the change. `assert_pre_push_hooks_under_lock(REPO_ROOT / ".pre-commit-config.yaml")` in a meta-test keeps a new hook from being forgotten.
+- `python -m py_ci_shared.sync_and_push [--branch NAME]` fetches, merges and pushes, and does so again when somebody else was faster. It never forces,
+  resets or stashes, and stops at a conflict (exit 3) or a failed hook (exit 4).
 
 ## Checks derived from the 2026-09-02 Flutter audit round
 
@@ -1231,7 +1344,7 @@ def test_no_unread_constructor_parameters():
 
 `allowlist` maps a parameter name to the reason it is accepted unread; stale and empty-reason entries fail.
 
-## Boolean env flags parsed by hand (`env_flag_parsing`)
+## Env flags and numbers parsed by hand (`env_flag_parsing`)
 
 `not os.environ.get(NAME)` turns the flag on for `NAME=0`; `lower() in {"1","true","yes"}` ignores `on`; `== "1"` ignores everything else. One package carried all three, so an operator who wrote `FLAG=0` got the opposite of what they asked for from one switch and the right answer from the next. `find_hand_parsed_env_flags(files, repo_root, prefixes)` reports every read of a prefixed variable used as a boolean - a truth test, `not`, a comparison with a string literal, or membership in a literal collection - so they can move to one shared `env_flag(name, default)`. Value reads (numbers, paths, backend names) never appear in those contexts and are not reported.
 
@@ -1243,6 +1356,8 @@ def test_env_flags_go_through_env_flag():
 ```
 
 `allowed` maps a variable to the reason it is read directly (a presence test for a numeric override, say); stale and empty-reason entries fail.
+
+Numbers have a check of their own, `assert_env_numbers_answer_a_typo` with the same arguments (`find_env_numbers_without_answer` lists them). `int(os.environ["PORT"])` ends in a `ValueError` that names no variable; `except ValueError: return 4` and `int(raw) if raw.isdigit() else 4` take the default without a word, so a worker limit written as `one` limits nothing. An exception, a log line above debug or a printed line in that branch is an answer.
 
 ## getattr fallbacks that contradict the config (`config_getattr_default_parity`)
 
@@ -1424,17 +1539,17 @@ the enclosing repository and answers about that instead, reporting the directory
 `configs/consumers.toml` lists every consumer (owner/repo, branch, private, corpus). Three scheduled workflows read it:
 
 - `consumer-pins.yml` (daily): shallow-clones each consumer and runs `adoption_matrix --resolve-in . --allow-behind 2`,
-  failing on disagreeing or moving pins, pins more than 2 releases behind the latest tag ("N releases behind vX.Y.Z";
+  failing on disagreeing or moving pins, pins more than 2 releases behind the latest published release ("N releases behind vX.Y.Z";
   1 or 2 behind shows in the matrix but is tolerated) and silent skips. The matrix is in the job summary
   and the `adoption-matrix` artifact. Private repos need the `CONSUMER_READ_TOKEN` secret (a fine-grained token with
-  contents: read on them); without it they are skipped with a warning.
+  contents: read on them); without it the job fails, unless it is started by hand with `allow-skipped-private`.
 - `ci-health.yml` (daily): `python -m py_ci_shared.ci_health` reads each consumer's GitHub Actions runs on its CI
   branch (plus scheduled runs) and reports, per workflow, how many days it has been continuously red: since the first
   failure after its last success, cancelled and skipped runs not counting. A workflow red for more than
   `--max-red-days` (default 2) fails the job. A run whose jobs never started because the account's payment failed or
   its spending limit was hit is reported as `billing`, separately, and does not fail it. Public repos are read with
   the run's `GITHUB_TOKEN`; private ones need `CONSUMER_READ_TOKEN` to also grant actions: read, else they are
-  skipped with a warning. The table is in the job summary and the `ci-health` artifact.
+  a red row and the job fails. The table is in the job summary and the `ci-health` artifact.
 - `corpus-drift.yml` (nightly): `python -m py_ci_shared.corpus_drift` runs every corpus-bindable `find_*` over the
   `corpus = true` repos and compares the counts with the last successful run's snapshot artifact. It fails when a
   count grows by more than 20% and more than 5, drops to zero, or a finder starts to raise; run it by hand with

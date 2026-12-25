@@ -48,6 +48,7 @@ from typing import Optional, Union
 from ._core import Finding, ImportAliases, ParsedFile, ScanResult, scan_python
 from ._core import walk as shared_walk
 from ._core.gate_contract import check_scan
+from ._core.shared_helpers import is_main_guard, name_bindings
 
 logger = logging.getLogger(__name__)
 
@@ -76,18 +77,8 @@ _CWD_CALLS = frozenset({"getcwd", "getcwdb", "cwd"})
 # ---------------------------------------------------------------------------------------------------------------------------------------
 
 
-def _is_main_test(test: ast.expr) -> bool:
-    """``__name__ == "__main__"`` in either operand order."""
-    if not (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq)):
-        return False
-    operands = [test.left, *test.comparators]
-    has_name = any(isinstance(o, ast.Name) and o.id == "__name__" for o in operands)
-    has_main = any(isinstance(o, ast.Constant) and o.value == "__main__" for o in operands)
-    return has_name and has_main
-
-
 def _main_blocks(tree: ast.Module) -> list[ast.If]:
-    return [n for n in tree.body if isinstance(n, ast.If) and _is_main_test(n.test)]
+    return [n for n in tree.body if isinstance(n, ast.If) and is_main_guard(n)]
 
 
 def _registers_itself(block: ast.If, name: str) -> bool:
@@ -125,12 +116,10 @@ def _names_where(tree: ast.AST, tainted: Callable[[ast.expr, set[str]], bool]) -
     changed = True
     while changed:
         changed = False
-        for node in shared_walk(tree):
-            if isinstance(node, ast.Assign) and tainted(node.value, names):
-                for target in node.targets:
-                    if isinstance(target, ast.Name) and target.id not in names:
-                        names.add(target.id)
-                        changed = True
+        for name, value in name_bindings(tree):
+            if name not in names and tainted(value, names):
+                names.add(name)
+                changed = True
     return names
 
 

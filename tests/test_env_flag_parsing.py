@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import pytest
 
-from py_ci_shared.env_flag_parsing import assert_env_flags_use_one_parser, find_hand_parsed_env_flags
+from py_ci_shared.env_flag_parsing import (
+    assert_env_flags_use_one_parser,
+    assert_env_numbers_answer_a_typo,
+    find_env_numbers_without_answer,
+    find_hand_parsed_env_flags,
+)
 
 
 def _write(tmp_path, name, source):
@@ -210,3 +215,117 @@ def test_a_flag_whose_name_is_held_in_an_attribute_is_judged_when_compared_with_
     path.write_text(source, encoding="utf-8")
     found = find_hand_parsed_env_flags([path], tmp_path, ["MY_"])
     assert [(r.var, r.function) for r in found] == [("<self.name>", "offline")]
+
+
+def test_a_name_is_followed_in_the_function_that_binds_it(tmp_path):
+    """Two functions with a local `v` each: the name used to count as reassigned, and neither read was reported."""
+    one = 'def {0}():\n    v = os.environ.get("MY_{1}")\n    return v == "1"\n\n\n'
+    assert [var for _, var, _ in _reads(tmp_path, "import os\n\n\n" + one.format("f", "F") + one.format("g", "G"))] == ["MY_F", "MY_G"]
+    assert _reads(tmp_path, 'import os\n\n\ndef f(v):\n    return v == "1"\n\n\ndef g():\n    v = os.environ.get("MY_G")\n    return v\n') == []
+
+
+@pytest.mark.parametrize(
+    "body, flags",
+    [
+        ("x = given or os.environ.get('MY_X')\n", []),
+        ("x = os.environ.get('MY_X') or given\n", ["MY_X"]),
+        ("x = given and os.environ.get('MY_X')\n", []),
+        ("if given or os.environ.get('MY_X'):\n    pass\n", ["MY_X"]),
+        ("if given and (other or os.environ.get('MY_X')):\n    pass\n", ["MY_X"]),
+        ("x = not (given or os.environ.get('MY_X'))\n", ["MY_X"]),
+        ("x = bool(given or os.environ.get('MY_X'))\n", ["MY_X"]),
+        ("if os.environ.get('MY_X') or os.environ.get('MY_Y'):\n    pass\n", ["MY_X", "MY_Y"]),
+        ("from pathlib import Path\nx = Path(os.environ.get('MY_X') or Path.home() / 'x')\n", []),
+    ],
+)
+def test_the_last_operand_is_tested_only_where_the_whole_is(tmp_path, body: str, flags: list):
+    """`options.whitelist or os.environ.get("X_WHITELIST")` hands the text on; nothing asks whether it is empty."""
+    assert sorted(var for _, var, _ in _reads(tmp_path, "import os\n" + body)) == flags
+
+
+_BOTH_ANSWERED_BELOW = """
+    try:
+        n = int(raw)
+    except ValueError:
+        n = -1
+    if n > 0:
+        return n
+    logger.warning('MY_N=%r is no count', raw)
+    return 4"""
+
+
+def _numbers(tmp_path, body, prefixes=("MY_",)):
+    f = _write(tmp_path, "m.py", f"import logging\nimport os\nimport re\nfrom contextlib import suppress\n\nlogger = logging.getLogger(__name__)\n\n\n{body}\n")
+    return [(r.var, r.function, r.shape) for r in find_env_numbers_without_answer([f], tmp_path, prefixes)]
+
+
+_CRASH = "int() ends in a ValueError that does not name the variable"
+_HANDLER = "the handler takes another value without a word"
+_TEST = "the test of the text drops a typo without a word"
+_RAW = "def f():\n    raw = os.environ.get('MY_N', '').strip()\n"
+
+
+@pytest.mark.parametrize(
+    "body, what",
+    [
+        ("N = int(os.environ.get('MY_N', '4'))", _CRASH),
+        ("N = int(os.environ['MY_N'])", _CRASH),
+        ("N = int(os.getenv('MY_N') or 4)", _CRASH),
+        ("N = float(os.environ.get('MY_N', '4'))", _CRASH.replace("int", "float")),
+        ("NAME = 'MY_N'\nN = int(os.environ.get(key=NAME, default='4'))", _CRASH),
+        (_RAW + "    return int(raw) if raw else 4", _CRASH),
+        # an answer to another question: the variable is missing
+        (_RAW + "    if not raw:\n        raise SystemExit('MY_N is not set')\n    return int(raw)", _CRASH),
+        (_RAW + "    try:\n        return int(raw)\n    except KeyError:\n        return 4", _CRASH),
+        (_RAW + "    try:\n        pass\n    finally:\n        return int(raw)", _CRASH),
+        (_RAW + "    try:\n        return int(raw)\n    except ValueError:\n        return 4", _HANDLER),
+        (_RAW + "    try:\n        return int(raw)\n    except (TypeError, ValueError):\n        logger.debug('no number')\n        return 4", _HANDLER),
+        ("ERRORS = (TypeError, ValueError)\n\n\n" + _RAW + "    try:\n        return int(raw)\n    except ERRORS:\n        return 4", _HANDLER),
+        (_RAW + "    with suppress(ValueError):\n        return int(raw)\n    return 4", "suppress() drops the value without a word"),
+        (_RAW + "    return int(raw) if raw.isdigit() else 4", _TEST),
+        (_RAW + "    return 4 if not raw.isdigit() else int(raw)", _TEST),
+        (_RAW + "    if raw.isdigit():\n        return int(raw)\n    return 4", _TEST),
+        (_RAW + "    if raw.isdigit() and int(raw) > 0:\n        return int(raw)\n    return 4", _TEST),
+        (_RAW + "    if not raw or not raw.isdigit():\n        return 4\n    logger.warning('%s workers', raw)\n    return int(raw)", _TEST),
+        (_RAW + "    n = 4\n    if re.fullmatch(r'[0-9]+', raw):\n        n = int(raw)\n    logger.warning('%s workers', n)\n    return n", _TEST),
+        (_RAW + "    if raw not in ('1', '2'):\n        return 4\n    return int(raw)", _TEST),
+    ],
+)
+def test_a_number_that_gives_a_typo_no_answer_is_reported(tmp_path, body: str, what: str):
+    """`WORKERS=one` limited nothing, and `PORT=80a` ended in a traceback without the name PORT."""
+    assert [(var, shape) for var, _, shape in _numbers(tmp_path, body)][:1] == [("MY_N", what)]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        _RAW + "    try:\n        return int(raw)\n    except ValueError:\n        logger.warning('MY_N=%r is no number', raw)\n        return 4",
+        _RAW + "    try:\n        return int(raw)\n    except ValueError as exc:\n        raise SystemExit(f'MY_N: {exc}') from None",
+        _RAW + "    try:\n        return int(raw)\n    except ValueError:\n        problem = f'MY_N={raw!r}'\n        return problem",
+        _RAW + "    try:\n        return int(raw)\n    except Exception:\n        _say_so(raw)\n        return 4",
+        _RAW + "    if not raw.isdigit():\n        raise SystemExit('MY_N is no number')\n    return int(raw)",
+        _RAW + "    if raw.isdigit():\n        return int(raw)\n    logger.warning('MY_N is no number')\n    return 4",
+        _RAW + "    if raw.isdigit():\n        n = int(raw)\n    else:\n        print('MY_N is no number')\n        n = 4\n    return n",
+        _RAW + "    assert raw.isdigit(), 'MY_N is no number'\n    return int(raw)",
+        # the handler makes the value unusable, and the range check below it answers both
+        _RAW + _BOTH_ANSWERED_BELOW,
+        _RAW + "    if raw not in ('1', '2'):\n        raise ValueError(raw)\n    return int(raw)",
+        "N = int(os.environ.get('OTHER_N', '4'))",
+        "def f(row):\n    return int(row.get('MY_N', '4'))",
+        "def f(raw):\n    return int(raw)",
+    ],
+)
+def test_a_number_that_answers_a_typo_is_left_alone(tmp_path, body: str):
+    assert _numbers(tmp_path, body) == []
+
+
+def test_the_assert_for_numbers_names_the_place_and_honours_the_allowlist(tmp_path):
+    p = _write(tmp_path, "m.py", "import os\n\n\ndef port():\n    return int(os.environ['P_PORT'])\n")
+    with pytest.raises(AssertionError, match=r"m\.py:5 P_PORT \(int\(\) ends in a ValueError"):
+        assert_env_numbers_answer_a_typo([p], tmp_path, ("P_",))
+    assert_env_numbers_answer_a_typo([p], tmp_path, ("P_",), allowed={"P_PORT": "written by the launcher, never by hand"})
+    with pytest.raises(AssertionError, match="answer a typo now"):
+        assert_env_numbers_answer_a_typo([p], tmp_path, ("P_",), allowed={"P_PORT": "written by the launcher", "P_GONE": "read once"})
+    broken = _write(tmp_path, "b.py", "def (:\n")
+    with pytest.raises(AssertionError, match="could not be read or parsed"):
+        assert_env_numbers_answer_a_typo([p, broken], tmp_path, ("X_",))

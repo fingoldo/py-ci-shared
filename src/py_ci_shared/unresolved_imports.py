@@ -12,8 +12,8 @@ Two shapes, both seen in production repos:
 
 Resolution is static: the target module is parsed, never imported, so a scan costs no side effects and works
 on modules whose imports are expensive or hardware-dependent. That also means a name created dynamically --
-by `exec`, by a registry, by a module-level `globals()[...] = ...` facade, or re-exported through a
-`__getattr__` -- is invisible to the parse and must not be reported. Such modules are detected and skipped,
+by `exec`, by a registry, by a module-level `globals()[...] = ...` facade, by a write to `sys.modules[__name__]`, or
+re-exported through a `__getattr__` -- is invisible to the parse and must not be reported. Such modules are detected and skipped,
 with the skip recorded so a reader can tell "checked and clean" from "not checked".
 """
 
@@ -22,14 +22,16 @@ from __future__ import annotations
 import ast
 from ._core.ast_try import TRY_NODES
 from ._core.unparse import unparse_stable
-import functools
 from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Optional, cast
 
-from ._core import DEFAULT_EXCLUDE, SourceError, child_nodes, iter_files, nodes_of, parse_source, tree_memo
+from ._core import DEFAULT_EXCLUDE, ImportAliases, SourceError, child_nodes, iter_files, nodes_of, parse_source, tree_memo
 from ._core.node_index import walk as _fast_walk
+from ._core.shared_helpers import argument, stored_targets, value_behind
 from ._core.source import resolve_cached
+from ._core.vocabulary import IMPORT_ERRORS
+from ._core.shared_helpers import identifiers_in
 
 __all__ = [
     "ModuleIndex",
@@ -37,8 +39,10 @@ __all__ = [
     "find_unresolved_from_imports",
 ]
 
-_IMPORT_ERRORS = frozenset({"ImportError", "ModuleNotFoundError"})
+_IMPORT_ERRORS = IMPORT_ERRORS
 _BROAD_ERRORS = frozenset({"Exception", "BaseException"})
+#: Calls that assert a failure of what stands in their ``with`` block or in the function they are given.
+_ASSERTS_FAILURE = frozenset({"raises", "assertRaises", "assertRaisesRegex"})
 
 
 def _module_level_nodes(body: "list[ast.stmt]") -> Iterator[ast.AST]:
@@ -65,39 +69,53 @@ def _module_scope_nodes(tree: ast.Module) -> "list[ast.AST]":
 
 
 def _is_dynamic_module(tree: ast.Module) -> bool:
-    """Does the module build names at import time in a way a parse cannot see? A module-level ``def __getattr__``,
-    ``globals()[...] = ...`` / ``globals().update(...)`` / ``vars()[...] = ...`` outside a function, an ``exec`` at import
-    time, or ``setattr(sys.modules[...], ...)``. A class's ``__getattr__`` method is not one."""
-    for statement in tree.body:
-        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)) and statement.name == "__getattr__":
-            return True
+    """Does the module build names at import time in a way a parse cannot see? A module-level ``__getattr__`` (a ``def``, an import, or
+    ``__getattr__, __dir__, __all__ = lazy.attach(...)``), a write into ``globals()``, ``vars()`` or ``locals()`` outside a function, an ``exec`` at import
+    time, or a write to ``sys.modules[__name__]`` or to an attribute of it. A class's ``__getattr__`` method is not one."""
+    if "__getattr__" in _module_names(tree):
+        return True
     for node in _module_scope_nodes(tree):
-        if _is_namespace_subscript_assign(node) or (isinstance(node, ast.Call) and _is_dynamic_call(node)):
+        if _is_dynamic_call(node, tree) if isinstance(node, ast.Call) else any(_is_unseen_name(target, tree) for target in stored_targets(node)):
             return True
     return False
 
 
-def _is_namespace_subscript_assign(node: ast.AST) -> bool:
-    """``globals()[...] = ...`` / ``vars()[...] = ...`` (also augmented)."""
-    if not isinstance(node, (ast.Assign, ast.AugAssign)):
+def _is_unseen_name(target: ast.expr, tree: ast.Module) -> bool:
+    """``globals()[...]``, ``sys.modules[__name__]`` and ``sys.modules[__name__].NAME`` as the target of an assignment."""
+    if isinstance(target, ast.Subscript):
+        return _is_namespace(target.value, tree) or _is_this_module(target, tree)
+    return isinstance(target, ast.Attribute) and _is_this_module(target.value, tree)
+
+
+def _is_namespace(node: ast.expr, tree: ast.Module) -> bool:
+    """The names of this module as a dict: ``globals()``, ``vars()``, ``locals()``, ``vars(m)`` and ``m.__dict__`` of the module itself, or a name for one."""
+    node = value_behind(node, tree)
+    if isinstance(node, ast.Attribute):
+        return node.attr == "__dict__" and _is_this_module(node.value, tree)
+    if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
         return False
-    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-    return any(
-        isinstance(target, ast.Subscript) and isinstance(target.value, ast.Call) and getattr(target.value.func, "id", "") in ("globals", "vars")
-        for target in targets
-    )
+    return node.func.id in ("globals", "vars", "locals") and all(_is_this_module(arg, tree) for arg in node.args)
 
 
-def _is_dynamic_call(node: ast.Call) -> bool:
-    """``exec(...)``, ``globals().update(...)`` / ``vars().update(...)`` or ``setattr(sys.modules[...], ...)``."""
+def _is_this_module(node: ast.expr, tree: ast.Module) -> bool:
+    """``sys.modules[__name__]`` or ``import_module(__name__)``, also behind a name."""
+    node = value_behind(node, tree)
+    if isinstance(node, ast.Subscript):
+        key: "ast.expr | None" = node.slice if getattr(node.value, "attr", getattr(node.value, "id", "")) == "modules" else None
+    else:
+        key = argument(node, 0, "name") if isinstance(node, ast.Call) and ImportAliases.from_tree(tree).is_called(node, "import_module") else None
+    return isinstance(key, ast.Name) and key.id == "__name__"
+
+
+def _is_dynamic_call(node: ast.Call, tree: ast.Module) -> bool:
+    """``exec(...)``, ``globals().update(...)``, ``vars().setdefault(...)``, ``setattr(sys.modules[...], ...)`` and ``setattr`` on a name for this module."""
     func = node.func
     name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
     if name == "exec":
         return True
-    if name == "update" and isinstance(func, ast.Attribute) and isinstance(func.value, ast.Call):
-        if getattr(func.value.func, "id", "") in ("globals", "vars"):
-            return True
-    return bool(name == "setattr" and node.args and "sys.modules" in unparse_stable(node.args[0]))
+    if name in ("update", "setdefault"):
+        return isinstance(func, ast.Attribute) and _is_namespace(func.value, tree)
+    return bool(name == "setattr" and node.args and ("sys.modules" in unparse_stable(node.args[0]) or _is_this_module(node.args[0], tree)))
 
 
 def _star_import_sources(tree: ast.Module, importing: str, *, is_package: bool) -> list[str | None]:
@@ -178,7 +196,7 @@ class ModuleIndex:
             self._dynamic.add(dotted)
         # A COPY: the memoised set is shared by every index that reads this unchanged tree, and the submodule pass in
         # __init__ adds to it, which would leak one index's submodule names into the next.
-        self._names[dotted] = set(tree_memo(tree, "unresolved_imports._bound_names", functools.partial(_bound_names, tree)))
+        self._names[dotted] = set(_module_names(tree))
         stars = _star_import_sources(tree, dotted, is_package=path.name == "__init__.py")
         if stars:
             self._star_sources[dotted] = stars
@@ -318,6 +336,11 @@ def _import_bound_names(node: ast.Import | ast.ImportFrom) -> set[str]:
     return set()
 
 
+def _module_names(tree: ast.Module) -> set[str]:
+    """:func:`_bound_names` of *tree*, collected once per tree. The set is shared, so nobody changes it."""
+    return tree_memo(tree, "unresolved_imports._bound_names", lambda: _bound_names(tree))
+
+
 def _bound_names(tree: ast.Module) -> set[str]:
     """Every top-level name a module binds: module statements, version guards and import fallbacks, ``with``/``for``/
     walrus/``match`` targets and ``type`` aliases at import time, and names a function declares ``global``. Locals of
@@ -434,41 +457,39 @@ def _unresolved(scan_roots: Sequence[Path], index: ModuleIndex, prefixes: "tuple
     return problems, parsed_count
 
 
-def _names_in(node: "ast.AST | None") -> set[str]:
-    """Exception names an ``except`` type or a ``raises``/``suppress`` argument mentions (tuples included)."""
-    if node is None:
-        return set()
-    return {n.id if isinstance(n, ast.Name) else n.attr for n in _fast_walk(node) if isinstance(n, (ast.Name, ast.Attribute))}
-
-
 def _handler_expects_import_failure(handler: ast.ExceptHandler) -> bool:
-    return handler.type is None or bool(_names_in(handler.type) & (_IMPORT_ERRORS | _BROAD_ERRORS))
+    return handler.type is None or bool(identifiers_in(handler.type) & (_IMPORT_ERRORS | _BROAD_ERRORS))
 
 
-def _with_expects_import_failure(node: "ast.With | ast.AsyncWith") -> bool:
+def _expected_errors(call: ast.expr, tree: ast.Module) -> "tuple[bool, set[str]]":
+    """``(asserted, names)`` of the exceptions that ``pytest.raises``, ``assertRaises`` (*asserted*) or ``contextlib.suppress`` is given, under whatever
+    name it was imported. No names for anything else."""
+    name = ImportAliases.from_tree(tree).called(call) if isinstance(call, ast.Call) else None
+    if not isinstance(call, ast.Call) or not (name in _ASSERTS_FAILURE or name == "suppress"):
+        return False, set()
+    if name == "suppress":
+        return False, {error for arg in call.args for error in identifiers_in(arg)}
+    return True, identifiers_in(argument(call, 0, "expected_exception"))
+
+
+def _with_expects_import_failure(node: "ast.With | ast.AsyncWith", tree: ast.Module) -> bool:
     """``with pytest.raises(ImportError)`` (a tuple too) asserts the failure; ``with suppress(ImportError)`` (or a broad
     exception) tolerates it."""
     for item in node.items:
-        call = item.context_expr
-        if not isinstance(call, ast.Call):
-            continue
-        name = call.func.id if isinstance(call.func, ast.Name) else call.func.attr if isinstance(call.func, ast.Attribute) else ""
-        mentioned = set().union(*(_names_in(a) for a in call.args)) if call.args else set()
-        if name == "raises" and mentioned & _IMPORT_ERRORS:
-            return True
-        if name == "suppress" and mentioned & (_IMPORT_ERRORS | _BROAD_ERRORS):
+        asserted, names = _expected_errors(item.context_expr, tree)
+        if names & (_IMPORT_ERRORS if asserted else _IMPORT_ERRORS | _BROAD_ERRORS):
             return True
     return False
 
 
-_GUARD_TYPES: "tuple[type, ...]" = (ast.Try, ast.With, ast.AsyncWith) + ((ast.TryStar,) if hasattr(ast, "TryStar") else ())
+_GUARD_TYPES: "tuple[type, ...]" = (*TRY_NODES, ast.With, ast.AsyncWith)
 
 
-def _guard_bodies(node: ast.AST) -> "list[ast.stmt] | None":
+def _guard_bodies(node: ast.AST, tree: ast.Module) -> "list[ast.stmt] | None":
     if isinstance(node, TRY_NODES):
         if any(_handler_expects_import_failure(h) for h in node.handlers):  # type: ignore[attr-defined]
             return node.body  # type: ignore[attr-defined, no-any-return]
-    elif isinstance(node, (ast.With, ast.AsyncWith)) and _with_expects_import_failure(node):
+    elif isinstance(node, (ast.With, ast.AsyncWith)) and _with_expects_import_failure(node, tree):
         return node.body
     return None
 
@@ -481,7 +502,7 @@ def _guarded_import_ids(tree: ast.Module) -> "set[int]":
     """
     guarded: "set[int]" = set()
     for node in nodes_of(tree, *_GUARD_TYPES):
-        bodies = _guard_bodies(node)
+        bodies = _guard_bodies(node, tree)
         if bodies is not None:
             guarded.update(id(inner) for stmt in bodies for inner in _fast_walk(stmt) if isinstance(inner, ast.ImportFrom))
     return guarded
@@ -499,7 +520,7 @@ def _absence_is_expected(tree: ast.Module, target: ast.ImportFrom) -> bool:
       NOT importable. Reporting that one would be actively wrong: the finding IS the contract.
     """
     for node in _fast_walk(tree):
-        bodies = _guard_bodies(node)
+        bodies = _guard_bodies(node, tree)
         if bodies is not None and any(inner is target for stmt in bodies for inner in _fast_walk(stmt)):
             return True
     return False

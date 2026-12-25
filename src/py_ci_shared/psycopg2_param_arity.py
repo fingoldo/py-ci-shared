@@ -5,16 +5,18 @@ statement edited to gain or lose a placeholder leaves every caller one parameter
 statement is correct, the CALL is wrong. A literal parameter tuple or dict next to a resolvable statement is the case a static check can settle.
 
 WHAT IT CHECKS. For ``<anything>.execute(sql, params)`` (and ``mogrify``; see ``sql_calls``), when ``sql`` resolves to a string -- a literal, a ``+`` chain
-of literals, or a module-level constant bound exactly once to such text -- and ``params`` is a literal tuple, list or dict:
+of literals, or a name bound exactly once to such text, in the function or at module level -- and ``params`` is a literal tuple, list or dict, or a name
+bound exactly once to a literal tuple (a list or a dict behind a name may be filled later, so it is skipped):
 
 * positional ``%s``: the tuple/list length must equal the placeholder count (a ``*splat`` makes the length unknown, so the call is skipped);
 * named ``%(name)s``: every name must be a key of the dict literal (an extra key is harmless to psycopg2 and is not reported); a dict with a ``**`` merge or
   a non-constant key is skipped;
 * a tuple against a named statement, a dict against a positional one, and both styles in one statement are reported.
 
-A statement with no ``%`` placeholder but a ``?``, ``$1`` or ``:name`` one is another driver's (DuckDB, sqlite3) and is skipped. A doubled ``%%`` is a literal percent sign and is not a placeholder. A statement that is an f-string or ``.format`` template is skipped (its text is not
-final), and so is a call with no parameters argument (psycopg2 does not interpolate then). Parameters passed as a name, a call or a comprehension are
-skipped: the gate reports only what it can prove.
+A statement with no ``%`` placeholder but a ``?``, ``$1`` or ``:name`` one is another driver's (DuckDB, sqlite3) and is skipped. A doubled ``%%`` is a
+literal percent sign and is not a placeholder. An f-string with a part known only at run time and a ``.format`` template are skipped (their text is not
+final), and so is a call with no parameters argument (psycopg2 does not interpolate then). Parameters that come from a call or a comprehension are skipped:
+the gate reports only what it can prove.
 
 Usage in a consumer's meta test::
 
@@ -34,7 +36,7 @@ from typing import Optional, Union
 
 from ._core import Baseline, Finding, scan_python
 from ._core import walk as shared_walk
-from ._core.node_index import binop_operands
+from ._core.shared_helpers import argument, text_of, value_behind
 
 __all__ = ["DEFAULT_SQL_CALLS", "RULE", "assert_psycopg2_param_arity", "find_psycopg2_param_arity", "placeholders"]
 
@@ -54,52 +56,6 @@ def placeholders(sql: str) -> tuple[list[str], int]:
     text = sql.replace("%%", _LITERAL_PERCENT)
     named = _NAMED.findall(text)
     return named, len(_POSITIONAL.findall(_NAMED.sub("", text)))
-
-
-def _text(node: ast.expr | None, names: Mapping[str, str]) -> str | None:
-    """The final text of a string expression, or ``None`` when any part of it is not known statically."""
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return node.value
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        # The chain is joined with a loop: a long ``+`` expression must not reach the recursion limit. Any part not known statically makes it None.
-        parts = [_text(operand, names) for operand in binop_operands(node, (ast.Add,))]
-        return None if any(part is None for part in parts) else "".join(part or "" for part in parts)
-    if isinstance(node, ast.Name):
-        return names.get(node.id)
-    return None
-
-
-def _bindings(tree: ast.Module) -> dict[str, list[ast.expr | None]]:
-    """Every module-level binding of each name; ``None`` stands for a binding that is not a plain assignment (``+=``)."""
-    assigned: dict[str, list[ast.expr | None]] = {}
-    for stmt in tree.body:
-        if isinstance(stmt, ast.Assign):
-            for target in stmt.targets:
-                if isinstance(target, ast.Name):
-                    assigned.setdefault(target.id, []).append(stmt.value)
-        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
-            assigned.setdefault(stmt.target.id, []).append(stmt.value)
-        elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
-            assigned.setdefault(stmt.target.id, []).append(None)
-    return assigned
-
-
-def _module_texts(tree: ast.Module) -> dict[str, str]:
-    """Module-level names bound exactly once, to a string expression made of literals and other such names."""
-    assigned = _bindings(tree)
-    names: dict[str, str] = {}
-    for _ in range(len(assigned) + 1):  # a constant built from another needs the other first
-        grew = False
-        for name, values in assigned.items():
-            if name in names or len(values) != 1:
-                continue
-            text = _text(values[0], names)
-            if text is not None:
-                names[name] = text
-                grew = True
-        if not grew:
-            break
-    return names
 
 
 def _sequence_problem(params: ast.Tuple | ast.List, named: list[str], positional: int) -> str | None:
@@ -138,22 +94,25 @@ def _arity_problem(sql: str, params: ast.expr) -> str | None:
     return None
 
 
+def _parameters(node: Optional[ast.expr], tree: ast.Module) -> Optional[ast.expr]:
+    """The parameters expression; for a name, the tuple it stands for. A list or a dict behind a name is not taken: it may be filled after the assignment."""
+    behind = value_behind(node, tree) if node is not None else None
+    return behind if behind is node or isinstance(behind, ast.Tuple) else None
+
+
 def _findings_in(tree: ast.Module, rel: str, sql_calls: Mapping[str, tuple[int, int]]) -> list[Finding]:
     """The findings in one parsed file."""
-    names = _module_texts(tree)
     out: list[Finding] = []
     for node in shared_walk(tree):
         if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in sql_calls):
             continue
         sql_at, params_at = sql_calls[node.func.attr]
-        if len(node.args) <= max(sql_at, params_at) or any(isinstance(a, ast.Starred) for a in node.args):
+        sql_arg, params = argument(node, sql_at, "query", "statement", "sql"), _parameters(argument(node, params_at, "vars", "params", "parameters"), tree)
+        if params is None or any(isinstance(a, ast.Starred) for a in node.args):
             continue
-        sql = _text(node.args[sql_at], names)
-        if sql is None:
-            continue
-        problem = _arity_problem(sql, node.args[params_at])
+        sql = text_of(sql_arg, tree)
+        problem = _arity_problem(sql, params) if sql is not None else None
         if problem:
-            sql_arg = node.args[sql_at]
             label = sql_arg.id if isinstance(sql_arg, ast.Name) else "the statement"
             out.append(Finding(rel, node.lineno, RULE, f"`{node.func.attr}({label}, ...)`: the statement {problem}"))
     return out

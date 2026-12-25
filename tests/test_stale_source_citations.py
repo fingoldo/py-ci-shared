@@ -151,3 +151,18 @@ def _justify_entries(path, seeded_by, branch):
     for key, entry in data["entries"].items():
         entry["note"] = f"{key} is seeded by {seeded_by} to exercise the {branch} of the gate, and is not a defect in repo code."
     path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def test_a_bare_line_number_is_reported_only_when_the_rule_is_named(tmp_path: Path) -> None:
+    (tmp_path / "a.py").write_text(
+        '"""Doc.\n\nThe count is kept at line 612.\n"""\n\n# see line 42 of it\n# at line 1 always, and the quoted "at line 619" is an example\nx = "written at line 77"\n',
+        encoding="utf-8",
+    )
+    assert find_stale_source_citations(tmp_path, use_git=False)[0] == []
+    found, _ = find_stale_source_citations(tmp_path, rules=("bare-line-citation",), use_git=False)
+    assert [(x.line, x.rule) for x in found] == [(3, "bare-line-citation"), (6, "bare-line-citation")]
+
+
+def test_this_package_cites_no_bare_line() -> None:
+    found, _ = find_stale_source_citations(Path(__file__).resolve().parents[1] / "src", rules=("bare-line-citation",))
+    assert [x.render() for x in found] == []

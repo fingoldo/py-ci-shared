@@ -6,6 +6,8 @@ assertion about output checks that the matched text is NOT in it.
 
 from __future__ import annotations
 
+import itertools
+import re
 import os
 import subprocess
 from pathlib import Path
@@ -203,6 +205,18 @@ def test_a_file_that_cannot_be_read_is_an_error_unless_allowed(tmp_path):
     assert report.unreadable == ["gone.txt"] and report.scanned == 1
 
 
+def test_a_named_symlink_is_skipped_like_the_index_route_skips_it(tmp_path):
+    outside = tmp_path / "outside.txt"
+    outside.write_text(f"{FAKE}\n", encoding="utf-8")
+    repo = _repo(tmp_path, {"a.txt": b"x\n"})
+    try:
+        (repo / "link.txt").symlink_to(outside)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"this host cannot create symlinks: {exc}")
+    report = tss.scan_tracked_secret_shapes(repo, shapes=ONE, files=["a.txt", "link.txt"])
+    assert (report.findings, report.unreadable, report.scanned, report.skipped_excluded) == ([], [], 1, 1)
+
+
 def test_cli_files_mode_checks_only_the_named_files_and_exit_codes(tmp_path, capsys):
     repo = _repo(tmp_path, {"pyproject.toml": WIDE_CONFIG, "bad.py": f"{FAKE}\n".encode(), "good.py": b"x = 1\n"})
     assert tss.main(["--root", str(repo), "good.py"]) == 0
@@ -260,20 +274,68 @@ def test_the_gate_still_fails_on_a_malformed_config_and_on_a_real_finding(tmp_pa
         ("abcd|efgh", None),
         ("a{2}bcd", "bcd"),
         (r"\d{3}xyz", "xyz"),
+        (r"prefix\x41suffix", None),  # an escape that spells a character: its digits are no text
+        (r"prefix\u0041suffix", None),
+        (r"prefix\U00000041suffix", None),
+        (r"prefix\101suffix", None),
+        (r"abc\0def", None),
+        (r"abc\ndef", "abc"),
     ],
 )
 def test_required_literal(pattern, literal):
     assert tss.required_literal(pattern) == literal
 
 
-def test_every_text_a_regex_matches_holds_its_required_literal():
-    import re
+@pytest.mark.parametrize("dash", [r"\x2d", r"\u002d", r"\055"])
+def test_a_shape_that_spells_a_character_as_an_escape_finds_the_committed_text(tmp_path, dash):
+    # the prefilter took "2dkey" for text every match holds, so no blob was read and the committed value passed
+    repo = _repo(tmp_path, {"a.py": f'x = "sk-key{"0f" * 10}"\n'.encode()})
+    assert _at(tss.find_tracked_secret_shapes(repo, shapes={"seeded": f"sk{dash}key[0-9a-f]{{20}}"})) == [("a.py", 1)]
 
-    cases = {"sk-or-v1-[0-9a-f]{4,}": "x sk-or-v1-abcd1234 y", "[Bb]earer [A-Za-z0-9]{3,}=*": "Authorization: bearer abc123", r"ab+c{2}d": "zabbbccd", "x*yz[0-9]+k": "yz9k"}
-    for pattern, text in cases.items():
-        assert re.search(pattern, text)
+
+#: ``(a piece of a pattern, a text it matches)``: plain characters, every way to spell one by code, escapes, classes, groups and quantifiers.
+_PIECES = [
+    ("abc", "abc"),
+    ("-", "-"),
+    (r"\x41", "A"),
+    (r"\u0042", "B"),
+    (r"\U00000043", "C"),
+    (r"\104", "D"),
+    (r"\N{DIGIT SEVEN}", "7"),
+    (r"\.", "."),
+    (r"\n", "\n"),
+    (r"\d", "5"),
+    (r"\b", ""),
+    ("[0-9a-f]", "e"),
+    ("[]a]", "]"),
+    ("[^]a]", "q"),
+    (r"[\]x]", "]"),
+    (".", "_"),
+    ("(?:st)", "st"),
+    ("(u|vw)", "vw"),
+    ("y?", ""),
+    ("z*", "zz"),
+    ("k+", "kk"),
+    ("m{2}", "mm"),
+    ("n{0,3}", ""),
+    ("o{,2}", ""),
+    ("p{2,}?", "pp"),
+    ("q{x}", "q{x}"),
+]
+
+
+def test_every_text_a_regex_matches_holds_its_required_literal():
+    # ``re`` is the judge: a literal the prefilter asks git for has to be in every text the pattern matches, or the file is never read.
+    wrong = []
+    for parts in itertools.product(_PIECES, repeat=3):
+        pattern, text = "".join(p for p, _ in parts), "".join(t for _, t in parts)
+        match = re.search(pattern, text)
+        if match is None:  # a word boundary the neighbours do not allow
+            continue
         literal = tss.required_literal(pattern)
-        assert literal is None or literal in text
+        if literal is not None and literal not in match.group():
+            wrong.append((pattern, match.group(), literal))
+    assert wrong == []
 
 
 def test_the_prefilter_reads_only_the_blobs_that_can_match_and_counts_the_rest_like_a_full_read(tmp_path, monkeypatch):
@@ -296,3 +358,11 @@ def test_the_prefilter_reads_only_the_blobs_that_can_match_and_counts_the_rest_l
     assert fast.summary() == full.summary()
     assert (fast.skipped_binary, fast.skipped_large) == (1, 1)
     assert read[0] <= 3 and read[0] < read[-1] / 4  # the NUL holders, then the candidates; the full read took every blob
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-32"])
+def test_a_secret_in_a_wide_encoding_is_reported_and_is_not_counted_as_binary(encoding, tmp_path):
+    repo = _repo(tmp_path, {"out.log": f"x = 1\n{FAKE}\n".encode(encoding)})
+    for files in (None, ["out.log"]):
+        report = tss.scan_tracked_secret_shapes(repo, shapes=ONE, files=files)
+        assert (_at(report.findings), report.skipped_binary, report.scanned) == ([("out.log", 2)], 0, 1)

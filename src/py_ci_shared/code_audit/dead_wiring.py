@@ -1,11 +1,18 @@
-"""(internal) part of pyutilz.dev.code_audit; see package __init__ for docs."""
+"""(internal) part of py_ci_shared.code_audit; see package __init__ for docs."""
 
 from __future__ import annotations
 
 import ast
+import re
 from pathlib import Path
 
 from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+
+#: A constant that names something by a dotted path: ``app.job``, ``app:create_app``.
+_DOTTED = re.compile(r"[\w.]+[.:]\w+")
+
+#: A constant that names something by a dotted path: ``app.job``, ``app:create_app``.
+_DOTTED = re.compile(r"[\w.]+[.:]\w+")
 
 __all__ = ["scan_dead_public_callables"]
 
@@ -39,6 +46,8 @@ def _names_mentioned(node: ast.AST) -> set[str]:
             out.update(a.name for a in child.names)
         elif isinstance(child, ast.Constant) and isinstance(child.value, str):
             out.add(child.value)
+            if _DOTTED.fullmatch(child.value):
+                out.add(re.split(r"[.:]", child.value)[-1])  # ``"app:create_app"``, ``"app.job"``
     return out
 
 

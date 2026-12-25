@@ -3,7 +3,11 @@ agreed; on Windows and macOS, Path.exists() said yes to a wrong-case spelling th
 
 from __future__ import annotations
 
-from py_ci_shared._core import exists_exact_case
+import os
+
+import pytest
+
+from py_ci_shared._core import exists_exact_case, shown_path
 from py_ci_shared.comment_repo_paths import find_comment_repo_path_problems
 from py_ci_shared.phantom_markdown_links import find_phantom_markdown_links
 
@@ -17,6 +21,19 @@ def test_exists_exact_case_compares_the_last_component_and_every_parent(tmp_path
     assert not exists_exact_case(tmp_path / "tool" / "missing.sh", tmp_path)
     assert exists_exact_case(tmp_path / "tool")
     assert not exists_exact_case(tmp_path / "TOOL")
+
+
+def test_a_path_is_shown_relative_to_the_repository_and_text_as_it_is_written(tmp_path):
+    assert shown_path("src/a.py", tmp_path) == "src/a.py"
+    assert shown_path("src/", tmp_path) == "src"
+    assert shown_path(tmp_path / "src" / "a.py", tmp_path) == "src/a.py"
+    assert shown_path(str(tmp_path / "src" / "a.py"), tmp_path) == "src/a.py"
+    assert shown_path(tmp_path, tmp_path / "repo") == tmp_path.as_posix()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="a backslash is a letter of a name elsewhere")
+def test_a_path_with_backslashes_is_shown_with_slashes(tmp_path):
+    assert shown_path("src\\a.py", tmp_path) == "src/a.py"
 
 
 def test_a_wrong_case_markdown_link_is_dead(tmp_path):

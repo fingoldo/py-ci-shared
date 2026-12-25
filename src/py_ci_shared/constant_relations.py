@@ -53,6 +53,7 @@ from typing import Any, Callable, Optional, Union
 
 from ._toml_compat import tomllib
 from ._core.node_index import dotted_name
+from ._core.source import parse_expression
 
 __all__ = [
     "Relation",
@@ -243,7 +244,7 @@ class _Evaluator:
 def evaluate(relation: Relation, *, root: Optional[Path] = None) -> tuple[bool, str]:
     """(holds, rendering) for one relation; the rendering names every side's value and every reference's value."""
     try:
-        tree = ast.parse(relation.check.strip(), mode="eval").body
+        tree = parse_expression(relation.check.strip())
     except SyntaxError as exc:
         raise RelationError(f"`{relation.check}` does not parse: {exc.msg}") from exc
     if not isinstance(tree, ast.Compare) or not all(type(op) in _COMPARE for op in tree.ops):

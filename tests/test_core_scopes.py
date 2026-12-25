@@ -1,4 +1,4 @@
-"""``iter_scopes`` / ``scope_nodes``: each scope's own nodes, collected once per tree, parents before children, freed with the tree."""
+"""``iter_scopes``: each scope's own nodes, collected once per tree, parents before children, freed with the tree."""
 
 from __future__ import annotations
 
@@ -7,9 +7,8 @@ import gc
 import textwrap
 import weakref
 
-import pytest
 
-from py_ci_shared._core.scopes import iter_scopes, scope_nodes
+from py_ci_shared._core.scopes import iter_scopes
 
 SRC = textwrap.dedent("""
     X = []
@@ -78,17 +77,6 @@ def test_computed_once_per_tree_and_freed_with_it():
     del tree, first
     gc.collect()
     assert ref() is None
-
-
-def test_scope_nodes_lookup_and_unknown_opener():
-    """``scope_nodes`` returns the memoised list for the module or a definition, and refuses a node from another tree."""
-    tree = ast.parse(SRC)
-    f = next(n for n in tree.body if isinstance(n, ast.FunctionDef))
-    assert scope_nodes(tree, f) is next(s for s in iter_scopes(tree) if s.node is f).nodes
-    assert scope_nodes(tree, tree) is iter_scopes(tree)[0].nodes
-    other = ast.parse("def h():\n    pass\n").body[0]
-    with pytest.raises(ValueError, match="not a scope of this tree"):
-        scope_nodes(tree, other)
 
 
 def _reference_own_nodes(opener):

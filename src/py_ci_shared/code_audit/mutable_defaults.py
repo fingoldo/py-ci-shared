@@ -1,11 +1,14 @@
-"""(internal) part of pyutilz.dev.code_audit; see package __init__ for docs."""
+"""(internal) part of py_ci_shared.code_audit; see package __init__ for docs."""
 
 from __future__ import annotations
 
 import ast
 from .._core.ast_try import TRY_NODES
+from .._core.aliases import ImportAliases
+from .._core.shared_helpers import ASSIGNMENTS, assigned, stored_targets, target_parts, union_members
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Union
+from collections import Counter
 from collections.abc import Iterator
 
 from ._base import (
@@ -27,7 +30,7 @@ __all__ = ["scan_mutable_defaults", "scan_parameter_aliasing_mutation"]
 # --- Class A: mutable defaults ------------------------------------------
 
 
-_MUTATING_METHODS = frozenset(
+_DEFAULT_MUTATING_METHODS = frozenset(
     {
         "append",
         "extend",
@@ -49,7 +52,6 @@ _MUTATING_METHODS = frozenset(
     }
 )
 
-_MUTABLE_LITERAL_TYPES = (ast.List, ast.Dict, ast.Set)
 _MUTABLE_CALLS = frozenset({"list", "dict", "set"})
 # collections factories that likewise build one shared mutable object at def time, and the numpy/pandas
 # containers five downstream repos' own copies of this check flagged and this one did not: an array or a
@@ -69,7 +71,7 @@ _NUMPY_MODULES = frozenset({"np", "numpy"})
 _NUMPY_CONSTRUCTORS = frozenset({"array", "zeros", "ones", "empty"})
 
 
-def _is_mutable_default(default: ast.AST) -> Optional[str]:
+def _is_mutable_default(default: ast.AST, aliases: ImportAliases) -> Optional[str]:
     """Return a short label if ``default`` is a mutable literal/call,
     else None. ``label`` is one of ``"list"``, ``"dict"``, ``"set"``."""
     if isinstance(default, ast.List):
@@ -83,24 +85,24 @@ def _is_mutable_default(default: ast.AST) -> Optional[str]:
         return {ast.ListComp: "list", ast.DictComp: "dict", ast.SetComp: "set"}[type(default)]
     if isinstance(default, ast.BinOp):
         # ``[0] * 3`` and ``[] + []`` still produce a list at def time; a mutable operand decides the type.
-        return _is_mutable_default(default.left) or _is_mutable_default(default.right)
+        return _is_mutable_default(default.left, aliases) or _is_mutable_default(default.right, aliases)
     if isinstance(default, ast.Call):
         # Arguments do NOT make the call safe: ``dict(a=1)`` builds a fresh mutable object once,
         # at def time, exactly like ``{}`` does.
-        func = default.func
-        name = func.id if isinstance(func, ast.Name) else (func.attr if isinstance(func, ast.Attribute) else None)
+        name = aliases.called(default)
         if name in _MUTABLE_CALLS:
             return name
         if name in _MUTABLE_FACTORIES:
             return _MUTABLE_FACTORIES[name]
-        if _is_numpy_constructor(func):
+        if _is_numpy_constructor(aliases.qualified_name(default)):
             return "ndarray"
     return None
 
 
-def _is_numpy_constructor(func: ast.expr) -> bool:
-    """True for ``np.array``/``np.zeros``/``np.ones``/``np.empty`` (or the ``numpy.`` spelling): each builds one shared array at def time."""
-    return isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id in _NUMPY_MODULES and func.attr in _NUMPY_CONSTRUCTORS
+def _is_numpy_constructor(callee: Optional[str]) -> bool:
+    """True for ``numpy.array``/``numpy.zeros``/``numpy.ones``/``numpy.empty``, however imported: each builds one shared array at def time."""
+    module, _, name = (callee or "").rpartition(".")
+    return module in _NUMPY_MODULES and name in _NUMPY_CONSTRUCTORS
 
 
 def _shadows_param(node: ast.AST, param_name: str) -> bool:
@@ -139,16 +141,14 @@ def _param_is_mutated(func: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda,
         # param.<mutating_method>(...)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
             attr = node.func
-            if isinstance(attr.value, ast.Name) and attr.value.id == param_name and attr.attr in _MUTATING_METHODS:
+            if isinstance(attr.value, ast.Name) and attr.value.id == param_name and attr.attr in _DEFAULT_MUTATING_METHODS:
                 return True
-        # param[k] = v  /  del param[k]
-        if isinstance(node, (ast.Assign, ast.AugAssign, ast.Delete)):
-            targets = node.targets if isinstance(node, (ast.Assign, ast.Delete)) else [node.target]
-            for t in targets:
-                if isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name) and t.value.id == param_name:
-                    return True
-                if isinstance(t, ast.Name) and t.id == param_name and isinstance(node, ast.AugAssign):
-                    return True
+        # param[k] = v  /  param[k] += v  /  del param[k]
+        if isinstance(node, ast.Subscript) and not isinstance(node.ctx, ast.Load) and isinstance(node.value, ast.Name) and node.value.id == param_name:
+            return True
+        # param += v
+        if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name) and node.target.id == param_name:
+            return True
     return False
 
 
@@ -187,37 +187,17 @@ def _param_default_looks_like_immutable_scalar(func: ast.FunctionDef | ast.Async
     return isinstance(default, ast.Constant) and default.value is not None and isinstance(default.value, (int, float, str, bytes, bool, complex))
 
 
-def _is_known_immutable_scalar_annotation(annotation: Optional[ast.expr]) -> bool:
-    """True for a bare ``int``/``float``/``str``/``bytes``/``bool``/``complex``
-    annotation, optionally ``X | None`` -- deliberately narrow (only these
-    simple shapes) rather than attempting to resolve arbitrary ``Optional[...]``/
-    subscripted/string-quoted annotations. ``+=``/``-=`` etc. on any of these
+def _is_known_immutable_scalar_annotation(annotation: Optional[ast.expr], aliases: ImportAliases) -> bool:
+    """True for a bare ``int``/``float``/``str``/``bytes``/``bool``/``complex`` annotation or a union of them, with or without ``None``
+    (``X | None``, ``Optional[X]``, quoted too). ``+=``/``-=`` etc. on any of these
     types always rebinds (creates a new object via ``__add__``/``__sub__``,
     never ``__iadd__``/in-place mutation), so aliasing one is never the
     parameter-mutation-leak shape this scanner targets -- unlike a bare,
     unannotated name (where the type is unknown and the conservative default
-    of flagging AugAssign stays in effect) or a container-typed one.
+    of flagging AugAssign stays in effect) or a container-typed one. ``float | np.ndarray`` is no scalar: an array is changed in place.
     """
-    if annotation is None:
-        return False
-    if isinstance(annotation, ast.Name):
-        return annotation.id in _KNOWN_IMMUTABLE_SCALAR_NAMES
-    if isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
-        return _is_known_immutable_scalar_annotation(annotation.left) or _is_known_immutable_scalar_annotation(annotation.right)
-    # audit-2026-07-22 false-positive fix: `typing.Optional[X]` is a Subscript node, not the
-    # `X | None` BinOp shape -- the SAME immutable-scalar guarantee applies to either spelling
-    # (needed for Python < 3.10 compatibility, where `X | None` isn't valid at runtime without
-    # `from __future__ import annotations`), so both must be recognized for this exemption to
-    # actually cover typing.Optional-style code.
-    if isinstance(annotation, ast.Subscript) and isinstance(annotation.value, ast.Name) and annotation.value.id == "Optional":
-        _slice = annotation.slice
-        # Python < 3.9 wraps Subscript.slice in ast.Index (removed as a distinct node in 3.9,
-        # where Subscript.slice holds the inner expression directly) -- unwrap it so
-        # `Optional[str]` is recognized identically on every supported Python version.
-        if isinstance(_slice, ast.Index):  # type: ignore[attr-defined]  # ast.Index only exists pre-3.9; guarded by isinstance
-            _slice = _slice.value  # type: ignore[attr-defined]  # ast.Index only exists pre-3.9, so the checker sees no .value on 3.9+
-        return _is_known_immutable_scalar_annotation(_slice)
-    return False
+    members = set(union_members(annotation, aliases)) - {"None"} if annotation is not None else set()
+    return bool(members) and members <= _KNOWN_IMMUTABLE_SCALAR_NAMES
 
 
 _SHARED_BUFFER_SUFFIXES = ("_shared", "_buf", "_buffer", "_out", "_output")
@@ -237,7 +217,24 @@ def _looks_like_a_shared_output_buffer(param_name: str) -> bool:
     return param_name in _SHARED_BUFFER_NAMES or param_name.endswith(_SHARED_BUFFER_SUFFIXES)
 
 
-def _branch_paths(func: ast.AST) -> dict[int, tuple[tuple[int, int], ...]]:
+#: The conditionals around a statement, from the outside in, each with the number of the arm: the ``id`` of the node, or for an ``if`` whose
+#: test cannot change between two of them the text of the test.
+_BranchPath = tuple[tuple[Union[int, str], int], ...]
+
+
+def _tested(node: ast.If, bound: "Counter[str]") -> "tuple[Union[int, str], bool]":
+    """What names the condition of *node*, and whether its test says ``not``.
+
+    ``if pipe: X = fit(train)`` / ``else: X = train`` and a later ``if pipe: X[c] = ...`` go the same way, so the second never sees ``train``.
+    That holds for a test of plain names which are bound at most once in the function."""
+    negated = isinstance(node.test, ast.UnaryOp) and isinstance(node.test.op, ast.Not)
+    test = node.test.operand if isinstance(node.test, ast.UnaryOp) and negated else node.test
+    parts = list(walk_nodes(test))
+    changes = any(isinstance(part, (ast.Call, ast.Await, ast.NamedExpr)) or (isinstance(part, ast.Name) and bound[part.id] > 1) for part in parts)
+    return (id(node) if changes else ast.dump(test)), negated and not changes
+
+
+def _branch_paths(func: ast.AST) -> "dict[int, _BranchPath]":
     """``{id(node) -> its branch path}``, a tuple of ``(id(If/Try), arm index)`` for each
     conditional arm the node sits inside.
 
@@ -249,36 +246,48 @@ def _branch_paths(func: ast.AST) -> dict[int, tuple[tuple[int, int], ...]]:
     run_tags.update(tags)`` was reported as a P0 caller-mutation leak, where the two lines are
     mutually exclusive by construction.
     """
-    paths: dict[int, tuple[tuple[int, int], ...]] = {}
+    paths: dict[int, _BranchPath] = {}
+    bound = Counter(node.id for node in walk_nodes(func) if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load))
+    bound.update(node.arg for node in walk_nodes(func) if isinstance(node, ast.arg))
+    in_loops = {
+        part.id
+        for loop in walk_nodes(func)
+        if isinstance(loop, (ast.For, ast.AsyncFor, ast.While))
+        for part in walk_nodes(loop)
+        if isinstance(part, ast.Name) and not isinstance(part.ctx, ast.Load)
+    }
+    bound.update(in_loops)  # one binding in a loop is a new one on every pass
 
-    def visit(node: ast.AST, path: tuple[tuple[int, int], ...]) -> None:
+    def visit(node: ast.AST, path: _BranchPath, looping: bool = False) -> None:
         """Walks the tree, tagging every statement with the branch arms it sits under."""
         paths[id(node)] = path
+        looping = looping or isinstance(node, (ast.For, ast.AsyncFor, ast.While))
         arms: list[list] = []
+        conditional: Union[int, str] = id(node)
         if isinstance(node, ast.If):
-            visit(node.test, path)
-            arms = [node.body, node.orelse]
+            visit(node.test, path, looping)
+            conditional, negated = _tested(node, bound)
+            # A later pass of the loop can take the other arm, when what the condition reads is bound anew on each pass.
+            if not (looping and any(isinstance(part, ast.Name) and part.id in in_loops for part in walk_nodes(node.test))):
+                arms = [node.orelse, node.body] if negated else [node.body, node.orelse]
         elif isinstance(node, TRY_NODES):
             arms = [node.body, *[h.body for h in node.handlers], node.orelse, node.finalbody]
         if arms:
             for index, arm in enumerate(arms):
                 for stmt in arm:
-                    visit(stmt, (*path, (id(node), index)))
+                    visit(stmt, (*path, (conditional, index)), looping)
             return
         for child in child_nodes(node):
-            visit(child, path)
+            visit(child, path, looping)
 
     visit(func, ())
     return paths
 
 
-def _branches_are_exclusive(left: tuple[tuple[int, int], ...], right: tuple[tuple[int, int], ...]) -> bool:
-    """Whether two branch paths sit in different arms of the same conditional."""
-    for a, b in zip(left, right):
-        if a == b:
-            continue
-        return a[0] == b[0]
-    return False
+def _branches_are_exclusive(left: "_BranchPath", right: "_BranchPath") -> bool:
+    """Whether two branch paths sit in different arms of the same conditional, or of two that test the same thing."""
+    arms = dict(left)
+    return any(arms.get(conditional, arm) != arm for conditional, arm in right)
 
 
 def _augassign_target_is_a_scalar_counter(func: ast.AST, local_name: str, node: ast.AugAssign) -> bool:
@@ -310,59 +319,51 @@ def _augassign_target_is_a_scalar_counter(func: ast.AST, local_name: str, node: 
     return False
 
 
-def _track_param_alias(
+def _track_param_aliases(
     node: ast.AST,
     aliases: dict[str, str],
-    alias_paths: dict[str, tuple[tuple[int, int], ...]],
+    alias_paths: "dict[str, _BranchPath]",
     param_names: set[str],
-    node_path: tuple[tuple[int, int], ...],
-) -> bool:
-    """Update the alias maps for a ``local = ...`` statement; True when the node was an assignment and needs no mutation check."""
-    if not (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)):
-        return False
-    local_name = node.targets[0].id
-    if isinstance(node.value, ast.Name) and node.value.id in param_names:
-        aliases[local_name] = node.value.id
-        alias_paths[local_name] = node_path
-        return True
-    if local_name in aliases:
-        del aliases[local_name]  # reassigned to something else -- no longer a bare alias
-        return True
-    return False
+    node_path: "_BranchPath",
+) -> None:
+    """Update the alias maps for every name that ``node`` assigns."""
+    for target, value in assigned(node):
+        for part in target_parts(target):
+            if not isinstance(part, ast.Name):
+                continue
+            if part is target and isinstance(value, ast.Name) and value.id in param_names:
+                aliases[part.id] = value.id
+                alias_paths[part.id] = node_path
+            else:
+                aliases.pop(part.id, None)  # reassigned to something else -- no longer a bare alias
 
 
-def _mutated_alias(
+def _mutated_aliases(
     node: ast.AST,
     aliases: dict[str, str],
     func: ast.FunctionDef | ast.AsyncFunctionDef,
     param_annotations: dict[str, ast.expr | None],
-) -> tuple[str | None, int]:
-    """``(aliased local, line)`` when ``node`` mutates a local that aliases a parameter in place; ``(None, 0)`` otherwise."""
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
-        if node.func.value.id in aliases and node.func.attr in _MUTATING_METHODS:
-            return node.func.value.id, node.lineno
-        return None, 0
-    if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name) and node.target.id in aliases:
-        aliased_param = aliases[node.target.id]
-        if (
-            not _is_known_immutable_scalar_annotation(param_annotations.get(aliased_param))
-            and not _param_default_looks_like_immutable_scalar(func, aliased_param)
-            and not _augassign_target_is_a_scalar_counter(func, node.target.id, node)
-        ):
-            return node.target.id, node.lineno
-        return None, 0
-    if isinstance(node, ast.Assign):
-        target_name = None
-        lineno = 0
-        for t in node.targets:
-            if isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name) and t.value.id in aliases:
-                target_name = t.value.id
-                lineno = node.lineno
-        return target_name, lineno
-    return None, 0
+    imports: ImportAliases,
+) -> list[str]:
+    """The locals that alias a parameter and that ``node`` mutates in place, each once."""
+    if isinstance(node, ast.Call):
+        receiver = node.func.value if isinstance(node.func, ast.Attribute) and node.func.attr in _DEFAULT_MUTATING_METHODS else None
+        return [receiver.id] if isinstance(receiver, ast.Name) and receiver.id in aliases else []
+    if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+        name = node.target.id
+        rebinds = name not in aliases or (
+            _is_known_immutable_scalar_annotation(param_annotations.get(aliases[name]), imports)
+            or _param_default_looks_like_immutable_scalar(func, aliases[name])
+            or _augassign_target_is_a_scalar_counter(func, name, node)
+        )
+        return [] if rebinds else [name]
+    # alias[k] = v  /  alias[k] += v  /  del alias[k]
+    written = [part for target in node.targets for part in target_parts(target)] if isinstance(node, ast.Delete) else stored_targets(node)
+    names = [part.value.id for part in written if isinstance(part, ast.Subscript) and isinstance(part.value, ast.Name)]
+    return [name for name in dict.fromkeys(names) if name in aliases]
 
 
-def _find_param_aliasing_mutation(func: ast.FunctionDef | ast.AsyncFunctionDef) -> list[tuple[str, str, int]]:
+def _find_param_aliasing_mutation(func: ast.FunctionDef | ast.AsyncFunctionDef, imports: ImportAliases) -> list[tuple[str, str, int]]:
     """Find ``local = param`` (bare Name-to-Name rebind, no ``.copy()``/``list()``/``dict()``/
     ``[*...]`` wrapping) followed later in the SAME function by an in-place mutation of ``local``
     (``+=``, ``.append``/``.extend``/``.update``/etc., or subscript-assign) -- the mutation then
@@ -390,18 +391,18 @@ def _find_param_aliasing_mutation(func: ast.FunctionDef | ast.AsyncFunctionDef) 
     param_annotations = _param_annotations(func)
     paths = _branch_paths(func)
     aliases: dict[str, str] = {}  # local_name -> param_name
-    alias_paths: dict[str, tuple[tuple[int, int], ...]] = {}  # local_name -> the branch path the alias was established in
+    alias_paths: dict[str, _BranchPath] = {}  # local_name -> the branch path the alias was established in
     hits: list[tuple[str, str, int]] = []
     nodes = sorted(walk_nodes(func), key=lambda n: getattr(n, "lineno", 0))
     for node in nodes:
         node_path = paths.get(id(node), ())
-        if _track_param_alias(node, aliases, alias_paths, param_names, node_path):
-            continue
+        if isinstance(node, ASSIGNMENTS):
+            _track_param_aliases(node, aliases, alias_paths, param_names, node_path)
         if not aliases:
             continue
-        target_name, lineno = _mutated_alias(node, aliases, func, param_annotations)
-        if target_name is not None and not _branches_are_exclusive(alias_paths.get(target_name, ()), node_path):
-            hits.append((aliases[target_name], target_name, lineno))
+        found = _mutated_aliases(node, aliases, func, param_annotations, imports)
+        mutated = [name for name in found if not _branches_are_exclusive(alias_paths[name], node_path)]
+        hits.extend((aliases[name], name, node.lineno) for name in mutated)  # type: ignore[attr-defined]  # a statement or a call: both have a line
     return hits
 
 
@@ -437,7 +438,7 @@ def scan_parameter_aliasing_mutation(
         for node in walk_tree(tree):
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
-            for param_name, local_name, lineno in _find_param_aliasing_mutation(node):
+            for param_name, local_name, lineno in _find_param_aliasing_mutation(node, ImportAliases.from_tree(tree)):
                 findings.append(
                     Finding(
                         check="parameter_aliasing_mutation",
@@ -486,7 +487,7 @@ def scan_mutable_defaults(
                 paired = []
             paired.extend((k, d) for k, d in zip(args.kwonlyargs, args.kw_defaults) if d is not None)
             for arg_node, default in paired:
-                label = _is_mutable_default(default)
+                label = _is_mutable_default(default, ImportAliases.from_tree(tree))
                 if label is None:
                     continue
                 mutated = _param_is_mutated(node, arg_node.arg)

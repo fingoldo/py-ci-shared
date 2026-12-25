@@ -104,9 +104,44 @@ def test_a_caller_supplied_rule_table_replaces_the_preset(tmp_path):
 
 def test_the_preset_is_the_two_asyncpg_rows():
     assert ASYNCPG == [
-        {"call": "asyncpg.create_pool", "any_of": ("command_timeout",)},
-        {"call": "asyncpg.connect", "any_of": ("timeout",)},
+        {"call": "asyncpg.create_pool", "any_of": ("command_timeout",), "none_is_missing": True},
+        {"call": "asyncpg.connect", "any_of": ("timeout",), "none_is_missing": True},
     ]
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ["import asyncpg", "async def f(dsn):", "    return await asyncpg.connect(dsn, timeout=None)"],
+        ["import asyncpg", "NO_LIMIT = None", "asyncpg.connect('x', timeout=NO_LIMIT)"],
+        ["from asyncpg import connect", "", "connect('x', timeout=None, command_timeout=5)"],
+    ],
+)
+def test_a_timeout_of_none_is_reported_as_no_limit(tmp_path, lines):
+    found = _find(tmp_path, lines)
+    assert [(f.line, f.rule) for f in found] == [(3, RULE)]
+    assert found[0].message.startswith("`asyncpg.connect(...)` passes timeout=None, which sets no limit")
+
+
+@pytest.mark.parametrize("value", ["10", "LIMIT", "limit()", "None if debug else 5"])
+def test_a_value_that_is_not_known_to_be_none_is_accepted(tmp_path, value):
+    lines = ["import asyncpg", "LIMIT = 5", f"asyncpg.create_pool('x', command_timeout={value})"]
+    assert _find(tmp_path, lines) == []
+
+
+def test_none_is_a_value_unless_the_rule_says_it_is_missing(tmp_path):
+    lines = ["import pkg", "pkg.make(1, alpha=None)", "pkg.make(1, alpha=None, beta=2)"]
+    assert _find(tmp_path, lines, rules=[{"call": "pkg.make", "any_of": ["alpha", "beta"]}]) == []
+    strict = [{"call": "pkg.make", "any_of": ["alpha", "beta"], "none_is_missing": True}]
+    assert [f.line for f in _find(tmp_path, lines, rules=strict)] == [2]
+
+
+def test_each_keyword_of_a_call_keeps_the_flag_of_its_own_rule(tmp_path):
+    rules = [{"call": "pkg.make", "any_of": ["alpha"], "none_is_missing": True}, {"call": "pkg.make", "any_of": ["beta"]}]
+    lines = ["import pkg", "pkg.make(alpha=None)", "pkg.make(beta=None)", "pkg.make()"]
+    found = _find(tmp_path, lines, rules=rules)
+    assert [f.line for f in found] == [2, 4]
+    assert "passes none of alpha, beta" in found[1].message
 
 
 def test_an_unrelated_method_of_the_same_name_is_not_reported(tmp_path):

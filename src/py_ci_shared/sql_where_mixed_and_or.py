@@ -1,14 +1,16 @@
-"""A WHERE clause must not mix AND and OR at one parenthesis level.
+"""A WHERE clause must not mix AND and OR at one level of brackets.
 
 ``WHERE lang = :l AND text = :t AND sense IN (1, 2) OR sense IN (3, 4)`` binds as ``(lang AND text AND sense IN ..) OR
 sense IN ..``: the second arm stands alone, so the language and text filters never reach it. The statement reads as
 intended and passes every mock-based test. Bracket one side.
 
 The check reads each string constant (and each f-string, its placeholders as ``X``) that holds ``UPDATE``, ``DELETE``
-or ``SELECT`` together with ``WHERE``. Docstrings are skipped; ``--`` and ``/* */`` comments, quoted literals and
-``$$`` bodies (plpgsql) are blanked; statements are split on ``;``. For each ``WHERE`` the walk tracks parenthesis
-depth and stops at the next clause keyword (``ORDER BY``, ``GROUP BY``, ``LIMIT`` ...) or an unmatched ``)``. ``BETWEEN
-x AND y`` and ``CASE ... END`` do not count. A level holding both AND and OR is a finding.
+or ``SELECT`` together with ``WHERE``. Docstrings are skipped; ``--`` and ``/* */`` comments, quoted literals and names,
+and ``$$`` or ``$tag$`` bodies (plpgsql) are blanked; statements are split on ``;``. A ``WHERE`` clause ends at the next
+clause keyword (``ORDER BY``, ``GROUP BY``, ``LIMIT`` ...) or an unmatched ``)``. Its own level and every bracketed group in
+it are judged one by one: a level that holds both AND and OR is a finding, so ``WHERE (a AND b OR c)`` is one too. ``BETWEEN
+x AND y`` and ``CASE ... END`` do not count, the arguments of a function are separate levels, and a subquery is judged by
+its own ``WHERE``.
 
 Accepted deliberately with ``# sql-precedence-ok: <reason>`` on the string's first line or the line above. A marker with
 no reason is itself a finding.
@@ -25,13 +27,14 @@ from __future__ import annotations
 
 import ast
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Finding, walk
 from ._core.gate_contract import check_scan
-from ._gate_report import line_has_marker, scan_tree, skip_set
+from ._core.markers import marker_hint, marker_reason, own_lines
+from ._gate_report import scan_tree, skip_set
 
 __all__ = ["MARKER", "RULE", "assert_sql_where_mixed_and_or", "find_sql_where_mixed_and_or"]
 
@@ -40,6 +43,14 @@ MARKER = "sql-precedence-ok"
 
 _HINT = re.compile(r"\b(?:UPDATE|DELETE|SELECT)\b", re.IGNORECASE)
 _WHERE = re.compile(r"\bWHERE\b", re.IGNORECASE)
+# One pass from the left: a comment marker inside a literal is text, and an apostrophe inside a comment opens no literal.
+_OPAQUE = re.compile(
+    r"\$(?P<tag>(?:[A-Za-z_]\w*)?)\$.*?\$(?P=tag)\$"
+    r"|(?P<comment>/\*.*?\*/|--[^\n]*)"
+    r"|(?P<literal>\b[Ee]'(?:[^'\\]|\\.|'')*'|'(?:[^']|'')*')"
+    r'|(?P<name>"(?:[^"]|"")*")',
+    re.DOTALL,
+)
 _TOKEN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|[()]|;|\S")
 _STOP_WORDS = frozenset({"LIMIT", "OFFSET", "RETURNING", "HAVING", "UNION", "INTERSECT", "EXCEPT", "WINDOW", "FETCH", "FOR"})
 _STOP_PAIRS = frozenset({("ORDER", "BY"), ("GROUP", "BY"), ("ON", "CONFLICT")})
@@ -57,12 +68,8 @@ class _Tok:
 
 
 def _clean(sql: str) -> str:
-    """*sql* with ``$$`` bodies, block and line comments, and quoted literals blanked; positions are not preserved."""
-    sql = re.sub(r"\$\$.*?\$\$", " ", sql, flags=re.DOTALL)
-    sql = re.sub(r"/\*.*?\*/", " ", sql, flags=re.DOTALL)
-    sql = re.sub(r"--[^\n]*", " ", sql)
-    sql = re.sub(r"'(?:[^']|'')*'", "''", sql)
-    return re.sub(r'"[^"]*"', "x", sql)
+    """*sql* with dollar-quoted bodies and comments blanked, a quoted literal as ``''`` and a quoted name as ``x``; positions are not preserved."""
+    return _OPAQUE.sub(lambda m: {"literal": "''", "name": "x"}.get(m.lastgroup or "", " "), sql)
 
 
 def _statements(text: str) -> list[list[_Tok]]:
@@ -82,72 +89,66 @@ def _is_stop(toks: list[_Tok], j: int) -> bool:
     return (toks[j].upper, nxt) in _STOP_PAIRS or toks[j].upper in _STOP_WORDS
 
 
-def _level_words(toks: list[_Tok], start: int) -> list[str]:
-    """The AND/OR words at the level of the WHERE before token *start*; BETWEEN's AND and CASE bodies do not count."""
-    depth = 0
-    words: list[str] = []
-    between = 0
-    case = 0
+@dataclass
+class _Level:
+    """One level of a WHERE clause, the clause itself or a bracketed group, and the AND/OR words that bind on it."""
+
+    start: int
+    counts: bool = True
+    words: set[str] = field(default_factory=set)
+    between: int = 0
+    case: int = 0
+    mixed: bool = False
+
+    def read(self, word: str) -> None:
+        """Take the next word: BETWEEN's AND and a CASE body do not count, and from SELECT or WHERE on another clause owns the words."""
+        if word in ("SELECT", "WHERE"):
+            self.counts = False
+        elif word == "CASE":
+            self.case += 1
+        elif word == "END":
+            self.case = max(self.case - 1, 0)
+        elif word == "BETWEEN":
+            self.between += 1
+        elif word == "AND" and self.between:
+            self.between -= 1
+        elif word in ("AND", "OR") and self.counts and not self.case:
+            self.words.add(word)
+            self.mixed = self.mixed or len(self.words) == 2
+
+
+def _mixed_levels(toks: list[_Tok], start: int) -> list[tuple[int, int]]:
+    """``(first, last)`` token of every level that mixes AND and OR in the clause of the WHERE at *start*, the clause itself first."""
+    clause = _Level(start)
+    stack = [clause]
+    groups: list[tuple[int, int]] = []
+    last = start
     for j in range(start + 1, len(toks)):
-        t = toks[j]
-        if t.text == "(":
-            depth += 1
-        elif t.text == ")":
-            if depth == 0:
-                break
-            depth -= 1
-        elif depth == 0:
-            if _is_stop(toks, j):
-                break
-            between, case, is_and_or = _track(t.upper, between, case)
-            if is_and_or:
-                words.append(t.upper)
-    return words
-
-
-def _track(word: str, between: int, case: int) -> tuple[int, int, bool]:
-    """Advance the BETWEEN and CASE counters past *word*; True when *word* is a live AND/OR (not a BETWEEN bound or inside CASE)."""
-    if word == "CASE":
-        return between, case + 1, False
-    if word == "END":
-        return between, max(case - 1, 0), False
-    if word == "BETWEEN":
-        return between + 1, case, False
-    if word == "AND" and between:
-        return between - 1, case, False
-    return between, case, word in ("AND", "OR") and not case
-
-
-def _where_levels(toks: list[_Tok]) -> list[tuple[int, list[str]]]:
-    """For each WHERE: ``(index of WHERE, AND/OR words at its own level)``."""
-    return [(i, _level_words(toks, i)) for i, tok in enumerate(toks) if tok.upper == "WHERE"]
-
-
-def _clause(text: str, toks: list[_Tok], start: int) -> str:
-    """The WHERE clause text from token *start* to the last token before the stop, whitespace collapsed."""
-    end = start
-    depth = 0
-    for j in range(start + 1, len(toks)):
-        t = toks[j]
-        if t.text == "(":
-            depth += 1
-        elif t.text == ")":
-            if depth == 0:
-                break
-            depth -= 1
-        elif depth == 0 and _is_stop(toks, j):
+        level, text = stack[-1], toks[j].text
+        if level is clause and (text == ")" or _is_stop(toks, j)):
             break
-        end = j
-    return " ".join(text[toks[start].start : toks[end].end].split())[:200]
+        last = j
+        if text == "(":
+            stack.append(_Level(j, counts=level.counts and not level.case))
+        elif text == ")":
+            groups += [(level.start, j)] * level.mixed
+            stack.pop()
+        elif text == "," and level is not clause:
+            level.words.clear()  # the next argument of a function is a level of its own
+        else:
+            level.read(toks[j].upper)
+    groups += [(level.start, last) for level in stack[1:] if level.mixed]  # the text ends inside a bracket: a piece of a longer statement
+    return [(start, last)] * clause.mixed + sorted(groups)
 
 
 def _mixed_clauses(sql: str) -> list[str]:
+    """The text of every level that mixes AND and OR, whitespace collapsed."""
     text = _clean(sql)
     clauses: list[str] = []
-    for statement in _statements(text):
-        for index, words in _where_levels(statement):
-            if "AND" in words and "OR" in words:
-                clauses.append(_clause(text, statement, index))
+    for toks in _statements(text):
+        for index, tok in enumerate(toks):
+            if tok.upper == "WHERE":
+                clauses += [" ".join(text[toks[i].start : toks[j].end].split())[:200] for i, j in _mixed_levels(toks, index)]
     return clauses
 
 
@@ -171,16 +172,6 @@ def _docstring_ids(tree: ast.Module) -> set[int]:
             if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
                 ids.add(id(first.value))
     return ids
-
-
-def _marker(source: str, line: int) -> Optional[str]:
-    """The reason after ``# sql-precedence-ok:`` on *line* or the one above; "" for no reason; None without a marker."""
-    lines = source.splitlines()
-    for number in (line, line - 1):
-        if line_has_marker(lines, number, MARKER):
-            comment = lines[number - 1].split("#", 1)[1]
-            return comment.split(MARKER, 1)[1].lstrip(" :\t-").strip()
-    return None
 
 
 def find_sql_where_mixed_and_or(
@@ -207,16 +198,15 @@ def find_sql_where_mixed_and_or(
             clauses = _mixed_clauses(text)
             if not clauses:
                 continue
-            reason = _marker(parsed.source, node.lineno)
+            reason = marker_reason(parsed.lines, MARKER, *own_lines(node))
             if reason:
                 continue
-            suffix = "; the # sql-precedence-ok marker needs a reason after it" if reason == "" else ""
             out.extend(
                 Finding(
                     parsed.rel,
                     node.lineno,
                     RULE,
-                    f"WHERE mixes AND and OR at one level: `{clause}`; bracket one side so the arms bind as written{suffix}",
+                    f"WHERE mixes AND and OR at one level: `{clause}`; bracket one side so the arms bind as written{marker_hint(MARKER, reason)}",
                 )
                 for clause in clauses
             )

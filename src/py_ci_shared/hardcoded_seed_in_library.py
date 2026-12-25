@@ -11,7 +11,9 @@ parameter counts for a nested function):
 
 * a call with a ``random_state=<int literal>`` or ``seed=<int literal>`` keyword;
 * ``np.random.default_rng(<int>)``, ``np.random.RandomState(<int>)``, ``np.random.seed(<int>)``, ``random.seed(<int>)``,
-  ``torch.manual_seed(<int>)`` (aliases and ``from numpy.random import default_rng`` included).
+  ``torch.manual_seed(<int>)`` (aliases and ``from numpy.random import default_rng`` included);
+* either of them with a parameter that the function itself has replaced before (``random_state = 42`` as a statement of its own, not
+  under an ``if``, and the only assignment to that name).
 
 A literal that only applies when the caller supplied no seed is not reported: ``if rng is None: rng = default_rng(0)``,
 ``rng or default_rng(0)`` and ``default_rng(0) if seed is None else default_rng(seed)`` all keep the caller's seed.
@@ -39,6 +41,10 @@ from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, child_nodes, nodes_of, scan_python
 from ._core.node_index import block_children, postorder_fold
+from ._core.markers import has_marker, own_lines
+from ._core.source import spelled_out
+from ._core.shared_helpers import assigned, assigned_names, true_when_none
+from ._core.vocabulary import SEED_KEYWORDS
 
 __all__ = ["DEFAULT_EXCLUDE_FRAGMENTS", "RULE", "assert_hardcoded_seed_in_library", "find_hardcoded_seed_in_library"]
 
@@ -48,7 +54,7 @@ DEFAULT_EXCLUDE_FRAGMENTS = ("tests/", "_benchmarks/")
 
 _SEED_PARAM_RE = re.compile(r"(?:^|_)(?:seed|random_state|random_generator|generator|rng|rs)s?(?:$|_)")
 _SEED_WORD = re.compile(r"(?:\b|_)(?:seed|random_state|random_generator|generator|rng|rs)s?(?:\b|_)")  # the parameter regex above, read off the text
-_SEED_KEYWORDS = frozenset({"random_state", "seed", "random_seed", "rng", "rand_state", "seed_value"})
+_SEED_KEYWORDS = SEED_KEYWORDS | {"rng", "rand_state", "seed_value"}
 _SEEDERS = frozenset(
     {
         "numpy.random.default_rng",
@@ -164,17 +170,9 @@ def _module_int_constants(tree: ast.Module) -> "dict[str, int]":
     counts: dict[str, int] = {}
     values: dict[str, ast.expr] = {}
     for stmt in tree.body:
-        targets: list[ast.expr] = []
-        if isinstance(stmt, ast.Assign):
-            targets, value = list(stmt.targets), stmt.value
-        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
-            targets, value = [stmt.target], stmt.value
-        else:
-            continue
-        for target in targets:
-            if isinstance(target, ast.Name):
-                counts[target.id] = counts.get(target.id, 0) + 1
-                values[target.id] = value
+        for name, value in assigned_names(stmt):
+            counts[name] = counts.get(name, 0) + 1
+            values[name] = value
     out: dict[str, int] = {}
     for name, value in values.items():
         if counts[name] == 1:
@@ -184,28 +182,9 @@ def _module_int_constants(tree: ast.Module) -> "dict[str, int]":
     return out
 
 
-def _suppressed(lines: list[str], node: ast.AST) -> bool:
-    lo = getattr(node, "lineno", 0)
-    hi = getattr(node, "end_lineno", None) or lo
-    return any(SUPPRESSION in lines[i] for i in range(max(lo - 1, 0), min(hi, len(lines))))
-
-
 def _own_params(func: Union[ast.FunctionDef, ast.AsyncFunctionDef]) -> set[str]:
     a = func.args
     return {p.arg for p in (*a.posonlyargs, *a.args, *a.kwonlyargs) if _SEED_PARAM_RE.search(p.arg)}
-
-
-def _tests_param(test: ast.AST, params: set[str]) -> Optional[str]:
-    """``"unset"`` when *test* is true for an absent seed (``p is None``, ``not p``), ``"set"`` for the negation, else None."""
-    if isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.left, ast.Name) and test.left.id in params:
-        right = test.comparators[0]
-        if isinstance(right, ast.Constant) and right.value is None:
-            return "unset" if isinstance(test.ops[0], ast.Is) else "set" if isinstance(test.ops[0], ast.IsNot) else None
-    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not) and isinstance(test.operand, ast.Name) and test.operand.id in params:
-        return "unset"
-    if isinstance(test, ast.Name) and test.id in params:
-        return "set"
-    return None
 
 
 def _follows_seed_return(child: ast.AST, parent: ast.AST, params: set[str]) -> bool:
@@ -219,7 +198,7 @@ def _follows_seed_return(child: ast.AST, parent: ast.AST, params: set[str]) -> b
                 for earlier in block[:index]:
                     if (
                         isinstance(earlier, ast.If)
-                        and _tests_param(earlier.test, params) == "set"
+                        and true_when_none(earlier.test, params) is False
                         and earlier.body
                         and isinstance(earlier.body[-1], (ast.Return, ast.Raise, ast.Continue, ast.Break))
                     ):
@@ -236,10 +215,10 @@ def _is_default_for_missing_seed(call: ast.Call, parents: dict[int, ast.AST], pa
         if _follows_seed_return(child, parent, params):
             return True
         if isinstance(parent, (ast.If, ast.IfExp)):
-            state = _tests_param(parent.test, params)
+            unset = true_when_none(parent.test, params)
             in_body = any(child is s for s in (parent.body if isinstance(parent.body, list) else [parent.body]))
             in_else = any(child is s for s in (parent.orelse if isinstance(parent.orelse, list) else [parent.orelse]))
-            if (state == "unset" and in_body) or (state == "set" and in_else):
+            if (unset is True and in_body) or (unset is False and in_else):
                 return True
         if isinstance(parent, ast.BoolOp) and isinstance(parent.op, ast.Or) and parent.values and child is not parent.values[0]:
             first = parent.values[0]
@@ -260,12 +239,21 @@ def _seed_description(call: ast.Call, aliases: ImportAliases, consts: "Optional[
             for key, val in zip(keyword.value.keys, keyword.value.values):
                 if isinstance(key, ast.Constant) and key.value in _SEED_KEYWORDS and _int_value(val, known) is not None:
                     what = f"{key.value}={unparse_stable(val)}"
-    seeds_by_call = aliases.qualified_name(call) in _SEEDERS or (isinstance(call.func, ast.Attribute) and call.func.attr in _SEED_METHODS)
+    seeds_by_call = not _SEEDERS.isdisjoint(aliases.qualified_names(call)) or (isinstance(call.func, ast.Attribute) and call.func.attr in _SEED_METHODS)
     if not what and seeds_by_call and call.args and _int_value(call.args[0], known) is not None:
         what = f"{unparse_stable(call.func)}({unparse_stable(call.args[0])})"
     elif not what and seeds_by_call and call.args and isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, str):
         what = f"{unparse_stable(call.func)}({unparse_stable(call.args[0])})"  # random.Random("abc"): a string seed is a fixed seed
     return what
+
+
+def _rebound(node: ast.AST) -> "list[ast.AST]":
+    """The targets *node* gives a value we do not fold: ``+=``, a loop or ``with`` variable, an unpacked tuple."""
+    if isinstance(node, (ast.AugAssign, ast.For, ast.AsyncFor)):
+        return [node.target]
+    if isinstance(node, (ast.With, ast.AsyncWith)):
+        return [item.optional_vars for item in node.items if item.optional_vars is not None]
+    return [target for target, _ in assigned(node) if not isinstance(target, ast.Name)]
 
 
 def _scan_local_bindings(func: ast.AST) -> "tuple[dict[str, int], dict[str, ast.expr]]":
@@ -277,17 +265,26 @@ def _scan_local_bindings(func: ast.AST) -> "tuple[dict[str, int], dict[str, ast.
         node = stack.pop()
         if isinstance(node, (*_FUNCTIONS, ast.ClassDef, ast.Lambda)):
             continue
-        if isinstance(node, ast.Assign):
-            for t in node.targets:
-                if isinstance(t, ast.Name):
-                    counts[t.id] = counts.get(t.id, 0) + 1
-                    values[t.id] = node.value
-        elif isinstance(node, (ast.AugAssign, ast.AnnAssign, ast.NamedExpr, ast.For, ast.AsyncFor, ast.With)):
-            for sub in nodes_of(node.target if hasattr(node, "target") else node, ast.Name):
-                if isinstance(sub.ctx, ast.Store):
-                    counts[sub.id] = counts.get(sub.id, 0) + 2  # rebound by something we do not fold: never constant
+        for name, value in assigned_names(node):
+            counts[name] = counts.get(name, 0) + 1
+            values[name] = value
+        for sub in (n for target in _rebound(node) for n in nodes_of(target, ast.Name) if isinstance(n.ctx, ast.Store)):
+            counts[sub.id] = counts.get(sub.id, 0) + 2  # rebound by something we do not fold: never constant
         stack.extend(child_nodes(node))
     return counts, values
+
+
+def _replaced_params(func: ast.AST, consts: "dict[str, int]") -> "dict[str, tuple[int, int]]":
+    """``{parameter: (last line of the statement, value)}`` for each parameter that *func* overwrites with an int as a statement of its own, and
+    assigns nowhere else.
+
+    ``if seed is None: seed = 42`` keeps the caller's seed and is none of them."""
+    if not isinstance(func, _FUNCTIONS):
+        return {}
+    counts, _ = _scan_local_bindings(func)
+    params = {a.arg for a in nodes_of(func.args, ast.arg)}
+    folded = [(name, stmt.end_lineno or stmt.lineno, _int_value(value, consts)) for stmt in func.body for name, value in assigned_names(stmt)]
+    return {name: (line, value) for name, line, value in folded if name in params and counts[name] == 1 and value is not None}
 
 
 def _local_int_constants(func: ast.AST, inherited: "Optional[dict[str, int]]") -> "dict[str, int]":
@@ -326,11 +323,16 @@ def _check_seeds(
     """The findings of one function that takes its own seed parameter(s) *params*."""
     out: list[Finding] = []
     consts = _local_int_constants(func, consts)
+    replaced = _replaced_params(func, consts)
     for node, parents in _own_calls(func):
         if _is_default_for_missing_seed(node, parents, set(params)):
             continue
         what = _seed_description(node, aliases, consts)
-        if what and not _suppressed(lines, node):
+        gone = {name: value for name, (line, value) in replaced.items() if line < node.lineno}
+        if not what and gone:
+            what = _seed_description(node, aliases, {**consts, **gone})
+            what += f" (after {', '.join(f'{name} = {value}' for name, value in sorted(gone.items()))})" if what else ""
+        if what and not has_marker(lines, SUPPRESSION, *own_lines(node)):
             out.append(Finding(rel, node.lineno, RULE, f"{qualname}: {what} hard-codes a seed in a function that takes its own {'/'.join(params)}"))
     return out
 
@@ -383,9 +385,9 @@ def find_hardcoded_seed_in_library(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: list[Finding] = []
     for parsed in scan:
-        if any(f"/{fragment}" in f"/{parsed.rel}" for fragment in skipped) or not _SEED_WORD.search(parsed.source):
+        if any(f"/{fragment}" in f"/{parsed.rel}" for fragment in skipped) or not _SEED_WORD.search(spelled_out(parsed.source)):
             continue  # a finding is inside a function with its own seed-like parameter, and that parameter's name is in the text
-        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree, scoped=True), parsed.source.splitlines()))
+        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree, scoped=True), parsed.lines))
     return sorted(out, key=lambda f: (f.path, f.line))
 
 

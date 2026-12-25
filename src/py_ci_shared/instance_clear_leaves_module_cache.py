@@ -26,7 +26,12 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, scan_python, walk
+from ._core import Baseline, Finding, walk
+from ._core.markers import has_marker, own_lines
+from ._core.shared_helpers import assigned_names
+from ._core.vocabulary import CONTAINER_CONSTRUCTORS
+from ._core.scan import by_rule, findings_under
+from ._core import ParsedFile
 
 __all__ = [
     "MARKER",
@@ -43,7 +48,7 @@ MARKER = "cache-scope-ok:"
 _CLEAR_VERBS = ("clear", "reset", "invalidate", "flush", "forget", "purge")
 _RELEASE_VERBS = ("release", "free", "dispose", "drop", "evict")
 _CACHE_TOKENS = frozenset({"cache", "cached", "memo", "memoize", "lru", "store", "pool", "registry", "interned"})
-_CONTAINER_CALLS = frozenset({"dict", "list", "set", "OrderedDict", "defaultdict", "deque", "WeakValueDictionary", "WeakKeyDictionary", "WeakSet", "Counter"})
+_CONTAINER_CALLS = CONTAINER_CONSTRUCTORS | {"WeakValueDictionary", "WeakKeyDictionary", "WeakSet"}
 _HOPS = 2
 
 
@@ -56,16 +61,8 @@ def _is_container(value: ast.AST) -> bool:
 
 
 def _module_caches(tree: ast.Module) -> "set[str]":
-    out: "set[str]" = set()
-    for node in tree.body:
-        targets, value = [], None
-        if isinstance(node, ast.Assign):
-            targets, value = node.targets, node.value
-        elif isinstance(node, ast.AnnAssign) and node.value is not None:
-            targets, value = [node.target], node.value
-        if value is not None and _is_container(value):
-            out |= {t.id for t in targets if isinstance(t, ast.Name) and set(t.id.lower().strip("_").split("_")) & _CACHE_TOKENS}
-    return out
+    pairs = [pair for node in tree.body for pair in assigned_names(node)]
+    return {name for name, value in pairs if _is_container(value) and set(name.lower().strip("_").split("_")) & _CACHE_TOKENS}
 
 
 def _verb_rule(name: str) -> Optional[str]:
@@ -101,11 +98,6 @@ def _reaches(start: ast.AST, methods: "Mapping[str, ast.AST]", functions: "Mappi
     return found
 
 
-def _marked(lines: "list[str]", number: int) -> bool:
-    line = lines[number - 1] if 0 < number <= len(lines) else ""
-    return "#" in line and MARKER in line[line.index("#") :]
-
-
 def _class_findings(cls: ast.ClassDef, rel: str, lines: "list[str]", functions: "Mapping[str, ast.AST]", caches: "set[str]") -> "list[Finding]":
     methods = {n.name: n for n in cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
     used: "set[str]" = set()
@@ -115,7 +107,7 @@ def _class_findings(cls: ast.ClassDef, rel: str, lines: "list[str]", functions: 
     out: "list[Finding]" = []
     for name, node in methods.items():
         rule = _verb_rule(name)
-        if rule is None or not used or "self" not in _names(node) or _marked(lines, node.lineno):
+        if rule is None or not used or "self" not in _names(node) or has_marker(lines, MARKER, *own_lines(node)):
             continue
         if not _reaches(node, methods, functions, caches) & used:
             out.append(
@@ -129,7 +121,8 @@ def _class_findings(cls: ast.ClassDef, rel: str, lines: "list[str]", functions: 
     return out
 
 
-def _findings_in(tree: ast.Module, rel: str, lines: "list[str]") -> "list[Finding]":
+def _findings_in(parsed: ParsedFile) -> "list[Finding]":
+    tree, rel, lines = parsed.tree, parsed.rel, parsed.lines
     caches = _module_caches(tree)
     if not caches:
         return []
@@ -153,12 +146,7 @@ def find_instance_clear_leaves_module_cache(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code
     must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: "list[Finding]" = []
-    for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source.splitlines()))
-    return sorted(out, key=lambda f: (f.path, f.line, f.rule))
+    return findings_under(root, _findings_in, order=by_rule, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
 
 
 def assert_instance_clear_leaves_module_cache(

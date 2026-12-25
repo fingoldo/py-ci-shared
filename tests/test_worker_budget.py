@@ -26,6 +26,19 @@ def test_busy_percent_is_clamped_to_the_physical_range():
     assert wb.worker_count_from(8, 250.0) == 1
 
 
+@pytest.mark.parametrize("wrong", ["half", "0", "nan", "inf", "--share=0.5"])
+def test_a_share_that_is_none_is_a_usage_error(wrong, capsys):
+    with pytest.raises(SystemExit) as info:
+        wb.main([wrong])
+    assert info.value.code == 2 and "usage:" in capsys.readouterr().err
+
+
+def test_the_command_prints_the_count_for_the_share_it_is_given(monkeypatch, capsys):
+    monkeypatch.setattr(wb, "available_workers", lambda share, **_limits: int(share * 8))
+    assert (wb.main([]), wb.main(["0.25"])) == (0, 0)
+    assert capsys.readouterr().out.split() == ["4", "2"]
+
+
 def test_no_cores_reported_still_gives_one_worker():
     assert wb.worker_count_from(0, 0.0) == 1
 

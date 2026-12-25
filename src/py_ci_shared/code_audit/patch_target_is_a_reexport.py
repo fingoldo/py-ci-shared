@@ -1,4 +1,4 @@
-"""(internal) part of pyutilz.dev.code_audit; see package __init__ for docs.
+"""(internal) part of py_ci_shared.code_audit; see package __init__ for docs.
 
 DELIBERATE PAIR, not an accident -- `reexport_patch_target.py` targets the same defect class. THIS
 one is what `run_all()` selects by default; the two differ in exactly one place, their
@@ -16,7 +16,10 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-from ._base import walk_tree, Finding, is_test_file, _DEFAULT_EXCLUDE_DIRS, _dotted_module_path, _iter_py_files, _module_aliases, _line_text, _read_src_lines, _safe_parse, dotted_name
+from .._core.aliases import ImportAliases
+from .._core.node_index import nodes_of
+from .._core.shared_helpers import argument, constant_of
+from ._base import walk_tree, Finding, is_test_file, _DEFAULT_EXCLUDE_DIRS, _dotted_module_path, _iter_py_files, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["scan_patch_target_is_a_reexport"]
 
@@ -59,25 +62,19 @@ def _patch_targets(tree: ast.Module) -> list[tuple[str, int]]:
     `patch.object(...)` is a standard spelling; matching only on the callee's last attribute saw
     it as `object` and never examined it.
     """
-    aliases = _module_aliases(tree)
+    aliases = ImportAliases.from_tree(tree)
     targets: list[tuple[str, int]] = []
-    for node in walk_tree(tree):
-        if not isinstance(node, ast.Call) or not node.args:
-            continue
-        chain = dotted_name(node.func)
-        tail = chain.rsplit(".", 2)[-2:] if "." in chain else [chain]
-        if tail[-1] == "patch":
-            first = node.args[0]
-            if isinstance(first, ast.Constant) and isinstance(first.value, str) and "." in first.value:
-                targets.append((first.value, node.lineno))
-        elif len(tail) == 2 and tail == ["patch", "object"] and len(node.args) >= 2:
-            owner = dotted_name(node.args[0])
-            attr = node.args[1]
-            if not owner or not (isinstance(attr, ast.Constant) and isinstance(attr.value, str)):
-                continue
-            head, _, rest = owner.partition(".")
-            resolved = aliases.get(head, head) + (f".{rest}" if rest else "")
-            targets.append((f"{resolved}.{attr.value}", node.lineno))
+    for node in nodes_of(tree, ast.Call):
+        *_, owner_name, function = ("", *(aliases.qualified_name(node) or "").split("."))
+        first = argument(node, 0, "target")
+        if function == "patch":
+            dotted = constant_of(first, tree)
+            if dotted is not None and isinstance(dotted.value, str) and "." in dotted.value:
+                targets.append((dotted.value, node.lineno))
+        elif (owner_name, function) == ("patch", "object") and first is not None:
+            owner, attr = aliases.qualified_name(first), constant_of(argument(node, 1, "attribute"), tree)
+            if owner and attr is not None and isinstance(attr.value, str):
+                targets.append((f"{owner}.{attr.value}", node.lineno))
     return targets
 
 

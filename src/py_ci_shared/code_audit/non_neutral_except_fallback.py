@@ -1,4 +1,4 @@
-"""(internal) part of pyutilz.dev.code_audit; see package __init__ for docs."""
+"""(internal) part of py_ci_shared.code_audit; see package __init__ for docs."""
 
 from __future__ import annotations
 
@@ -6,7 +6,11 @@ import ast
 from pathlib import Path
 from collections.abc import Iterator
 
+from .._core.aliases import ImportAliases
+from .._core.ast_try import TRY_NODES
+from .._core.shared_helpers import assigned
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt, walk_nodes, child_nodes
+from .._core.shared_helpers import final_name
 
 __all__ = ["DEFAULT_AUDIBLE_FUNCTIONS", "DEFAULT_AUDIBLE_LOG_METHODS", "scan_non_neutral_except_fallback"]
 
@@ -78,33 +82,24 @@ _DETERMINATE_NEGATIVE_EXCEPTIONS: frozenset[str] = frozenset(
 )
 
 
-def _handler_exception_names(handler: ast.ExceptHandler) -> set[str]:
-    """The bare names of the exception classes a handler catches (``orjson.JSONDecodeError`` -> ``JSONDecodeError``)."""
+def _handler_exception_names(handler: ast.ExceptHandler, aliases: ImportAliases) -> set[str]:
+    """The names of the exception classes a handler catches, as their modules spell them (``orjson.JSONDecodeError`` -> ``JSONDecodeError``).
+    ``"?"`` for an expression that names no class."""
     if handler.type is None:
         return set()
-    names: set[str] = set()
-    for node in walk_nodes(handler.type):
-        if isinstance(node, ast.Attribute):
-            names.add(node.attr)
-        elif isinstance(node, ast.Name):
-            names.add(node.id)
-    # `except orjson.JSONDecodeError` walks to both the Attribute and the `orjson` Name; the module
-    # component is not an exception class, so drop any name that is only a prefix of a dotted one.
-    for node in walk_nodes(handler.type):
-        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-            names.discard(node.value.id)
-    return names
+    parts = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+    return {aliases.called(part.value if isinstance(part, ast.Starred) else part) or "?" for part in parts}
 
 
-def _is_import_error_only(handler: ast.ExceptHandler) -> bool:
+def _is_import_error_only(handler: ast.ExceptHandler, aliases: ImportAliases) -> bool:
     """True when the handler catches ImportError / ModuleNotFoundError and nothing broader."""
-    names = _handler_exception_names(handler)
+    names = _handler_exception_names(handler, aliases)
     return bool(names) and names <= {"ImportError", "ModuleNotFoundError"}
 
 
-def _is_determinate_negative_only(handler: ast.ExceptHandler) -> bool:
+def _is_determinate_negative_only(handler: ast.ExceptHandler, aliases: ImportAliases) -> bool:
     """True when every exception the handler catches states a determinate fact about the input."""
-    names = _handler_exception_names(handler)
+    names = _handler_exception_names(handler, aliases)
     return bool(names) and names <= _DETERMINATE_NEGATIVE_EXCEPTIONS
 
 
@@ -148,7 +143,7 @@ def _guards_an_import(try_body: list) -> bool:
     return False
 
 
-def _is_audible(handler: ast.ExceptHandler, log_methods: frozenset[str], functions: frozenset[str]) -> bool:
+def _is_audible(handler: ast.ExceptHandler, log_methods: frozenset[str], functions: frozenset[str], aliases: ImportAliases) -> bool:
     """True when the handler re-raises, or logs at warning level or above."""
     for node in walk_nodes(handler):
         if isinstance(node, ast.Raise):
@@ -158,26 +153,31 @@ def _is_audible(handler: ast.ExceptHandler, log_methods: frozenset[str], functio
         fn = node.func
         if isinstance(fn, ast.Attribute) and fn.attr in log_methods:
             return True
-        if isinstance(fn, ast.Name) and fn.id in functions:
+        if isinstance(fn, ast.Name) and aliases.is_called(fn, functions):
             return True
     return False
 
 
-def _describe_literal(value: ast.AST) -> str | None:
+def _infinity(value: ast.AST, aliases: ImportAliases) -> str | None:
+    """``"inf"`` or ``"-inf"`` when *value* is that number: ``np.inf``, ``math.inf``, ``float("-inf")``."""
+    if isinstance(value, ast.Call):
+        text = value.args[0] if isinstance(value.func, ast.Name) and value.func.id == "float" and len(value.args) == 1 else None
+        spelled = text.value.strip().lower() if isinstance(text, ast.Constant) and isinstance(text.value, str) else ""
+        return {"inf": "inf", "+inf": "inf", "infinity": "inf", "-inf": "-inf", "-infinity": "-inf"}.get(spelled)
+    return "inf" if aliases.is_called(value, {"inf", "Inf", "infty"}) else None
+
+
+def _describe_literal(value: ast.AST, aliases: ImportAliases) -> str | None:
     """Name the substituted literal when it is one worth flagging, else None."""
     if isinstance(value, ast.Constant):
         # `None` reads as "no answer" rather than as a measurement, so it is not a finding.
         if value.value is None:
             return None
         return repr(value.value) if isinstance(value.value, (bool, int, float, str)) else None
-    # `-np.inf` / `np.inf` -- the classic "guarantees the comparison's outcome" substitution.
+    # `-np.inf` / `np.inf` / `float("inf")` -- the classic "guarantees the comparison's outcome" substitution.
     if isinstance(value, ast.UnaryOp) and isinstance(value.op, ast.USub):
-        inner = value.operand
-        if isinstance(inner, ast.Attribute) and inner.attr in {"inf", "Inf", "infty"}:
-            return "-inf"
-    if isinstance(value, ast.Attribute) and value.attr in {"inf", "Inf", "infty"}:
-        return "inf"
-    return None
+        return "-inf" if _infinity(value.operand, aliases) == "inf" else None
+    return _infinity(value, aliases)
 
 
 def _own_nodes(handler: ast.ExceptHandler) -> "Iterator[ast.AST]":
@@ -195,38 +195,17 @@ def _own_nodes(handler: ast.ExceptHandler) -> "Iterator[ast.AST]":
         todo.extend(child_nodes(node))
 
 
-def _target_name(target: ast.AST) -> str:
-    """Best-effort display name for an assignment target."""
-    if isinstance(target, ast.Name):
-        return target.id
-    if isinstance(target, ast.Attribute):
-        return target.attr
-    return "<target>"
-
-
-def _node_substitutions(node: ast.AST) -> list[str]:
+def _node_substitutions(node: ast.AST, aliases: ImportAliases) -> list[str]:
     """Descriptions of every non-neutral literal this single node substitutes (usually zero or one)."""
     if isinstance(node, ast.Return) and node.value is not None:
-        desc = _describe_literal(node.value)
+        desc = _describe_literal(node.value, aliases)
         return [] if desc is None else [f"returns {desc}"]
-    if isinstance(node, ast.AnnAssign) and node.value is not None:
-        # `_max_err: float = 0.0` -- the annotated spelling this project's conventions mandate.
-        desc = _describe_literal(node.value)
-        return [] if desc is None else [f"assigns {_target_name(node.target)} = {desc}"]
-    if isinstance(node, ast.Assign) and node.targets:
-        target = node.targets[0]
-        if isinstance(target, (ast.Tuple, ast.List)) and isinstance(node.value, (ast.Tuple, ast.List)) and len(target.elts) == len(node.value.elts):
-            for elt_target, elt_value in zip(target.elts, node.value.elts):
-                desc = _describe_literal(elt_value)
-                if desc is not None:
-                    return [f"assigns {_target_name(elt_target)} = {desc}"]
-            return []
-        desc = _describe_literal(node.value)
-        return [] if desc is None else [f"assigns {_target_name(target)} = {desc}"]
-    return []
+    # `_max_err: float = 0.0` too: the annotated spelling this project's conventions mandate.
+    described = [(target, _describe_literal(value, aliases)) for target, value in assigned(node)]
+    return [f"assigns {(final_name(target) or '<target>')} = {desc}" for target, desc in described if desc is not None][:1]
 
 
-def _substituted_literal(handler: ast.ExceptHandler) -> str | None:
+def _substituted_literal(handler: ast.ExceptHandler, aliases: ImportAliases) -> str | None:
     """A short description of the non-neutral literal this handler substitutes, or None.
 
     Candidates are ordered by source position so the reported handler line and the quoted value
@@ -236,23 +215,23 @@ def _substituted_literal(handler: ast.ExceptHandler) -> str | None:
     candidates: list[tuple[tuple[int, int], str]] = []
     for node in _own_nodes(handler):
         pos = (getattr(node, "lineno", 0), getattr(node, "col_offset", 0))
-        candidates.extend((pos, desc) for desc in _node_substitutions(node))
+        candidates.extend((pos, desc) for desc in _node_substitutions(node, aliases))
     if not candidates:
         return None
     return min(candidates, key=lambda c: c[0])[1]
 
 
 def _flagged_substitution(
-    handler: ast.ExceptHandler, try_body: list[ast.stmt], audible_log_methods: frozenset[str], audible_functions: frozenset[str]
+    handler: ast.ExceptHandler, try_body: list[ast.stmt], audible_log_methods: frozenset[str], audible_functions: frozenset[str], aliases: ImportAliases
 ) -> str | None:
     """The substituted literal this handler is flagged for, or None when it is excused or substitutes nothing."""
-    if _is_import_error_only(handler) or _is_audible(handler, audible_log_methods, audible_functions):
+    if _is_import_error_only(handler, aliases) or _is_audible(handler, audible_log_methods, audible_functions, aliases):
         return None
     if _guards_an_import(try_body):
         return None
-    if _is_determinate_negative_only(handler) and _is_single_expression_guard(try_body):
+    if _is_determinate_negative_only(handler, aliases) and _is_single_expression_guard(try_body):
         return None
-    return _substituted_literal(handler)
+    return _substituted_literal(handler, aliases)
 
 
 def scan_non_neutral_except_fallback(
@@ -278,11 +257,9 @@ def scan_non_neutral_except_fallback(
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
         # Walk Try nodes (not bare handlers) so each handler is judged together with the body it guards.
-        # ``ast.TryStar`` (3.11+) is fetched by name so this stays importable on Python 3.8.
-        _try_types: tuple = (ast.Try,) if getattr(ast, "TryStar", None) is None else (ast.Try, ast.TryStar)  # type: ignore[attr-defined]
-        for try_node in [n for n in walk_tree(tree) if isinstance(n, _try_types)]:
+        for try_node in [n for n in walk_tree(tree) if isinstance(n, TRY_NODES)]:
             for handler in try_node.handlers:
-                desc = _flagged_substitution(handler, try_node.body, audible_log_methods, audible_functions)
+                desc = _flagged_substitution(handler, try_node.body, audible_log_methods, audible_functions, ImportAliases.from_tree(tree))
                 if desc is None or is_line_exempt(src_lines, handler.lineno, "non_neutral_except_fallback"):
                     continue
                 findings.append(

@@ -35,7 +35,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional, Union
 
-from ._core import Baseline, Finding, child_nodes, scan_python, walk
+from ._core import Baseline, Finding, child_nodes, walk
+from ._core.markers import has_marker
+from ._core.vocabulary import EXIT_BUILTINS
+from ._core.scan import by_rule, findings_under
+from ._core import ParsedFile
 
 __all__ = [
     "MARKER",
@@ -55,7 +59,7 @@ MARKER = "unbound-ok:"
 
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
 _COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
-_EXIT_CALLS = {"exit", "_exit", "abort", "quit", "fail", "skip", "xfail"}  # sys.exit, os._exit, pytest.fail/skip/xfail/exit: none returns
+_EXIT_CALLS = set(EXIT_BUILTINS | {"_exit", "abort", "fail", "skip", "xfail"})  # sys.exit, os._exit, pytest.fail/skip/xfail/exit: none returns
 _MATCH = getattr(ast, "Match", None)
 _BRANCHING = tuple(t for t in (ast.If, ast.Try, getattr(ast, "TryStar", None), _MATCH) if t is not None)
 
@@ -238,7 +242,7 @@ class _Walker:
 
     def _report(self, node: ast.Name, rule: str) -> None:
         key = (node.lineno, node.id)
-        if key in self._seen or self._marked(node.lineno):
+        if key in self._seen or has_marker(self.lines, MARKER, node.lineno):
             return
         self._seen.add(key)
         self.findings.append(
@@ -249,12 +253,6 @@ class _Walker:
                 f"`{node.id}` is bound on only some paths to this read and raises UnboundLocalError on the others: bind it before the branch, or mark `# unbound-ok: <reason>`",
             )
         )
-
-    def _marked(self, number: int) -> bool:
-        if not 0 < number <= len(self.lines):
-            return False
-        line = self.lines[number - 1]
-        return "#" in line and MARKER in line[line.index("#") :]
 
     def block(self, stmts: "list[ast.stmt]", state: _State) -> _State:
         for stmt in stmts:
@@ -482,7 +480,8 @@ def _scope_findings(rel: str, lines: "list[str]", body: "list[ast.stmt]", params
     return walker.findings
 
 
-def _findings_in(tree: ast.Module, rel: str, lines: "list[str]") -> "list[Finding]":
+def _findings_in(parsed: ParsedFile) -> "list[Finding]":
+    tree, rel, lines = parsed.tree, parsed.rel, parsed.lines
     out = _scope_findings(rel, lines, tree.body, set())
     for node in walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -502,12 +501,7 @@ def find_possibly_unbound_local(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read
     the code must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: "list[Finding]" = []
-    for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source.splitlines()))
-    return sorted(out, key=lambda f: (f.path, f.line, f.rule))
+    return findings_under(root, _findings_in, order=by_rule, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
 
 
 def assert_possibly_unbound_local(

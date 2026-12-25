@@ -46,6 +46,8 @@ dev = [
     # it CI's test job had none and every one of them failed. Exact, equal to tool_versions.RUFF_VERSION
     # (tests/test_pinned_tool_versions.py holds the two together).
     "ruff==0.16.10",
+    # The pre-push hooks run `python -m mypy`. Exact, equal to tool_versions.MYPY_VERSION; that version needs Python 3.10.
+    "mypy==2.1.0; python_version >= '3.10'",
     # config_call_site_parity.py's tests build a real pydantic.BaseModel schema fixture (the
     # module itself is duck-typed, no pydantic import at runtime -- only the tests need a
     # concrete model class to exercise it against).
@@ -56,8 +58,8 @@ dev = [
     # env_example_round_trip.py's tests build real pydantic-settings classes, one with the NoDecode
     # annotation the fixed shape needs (added in 2.7). The module itself imports neither pydantic package.
     "pydantic-settings>=2.7",
-    # code_audit_meta.py wraps pyutilz.dev.code_audit.run_all() -- exercising it for real (not
-    # mocked) needs pyutilz itself. Not on PyPI, so git+https like every consuming repo's own CI.
+    # tests/test_meta_test_utils_dead_helpers.py audits the installed package, tests/test_meta_test_utils_roundtrip.py
+    # writes baselines with its jsonlib. Not on PyPI, so git+https like every consuming repo's own CI.
     # Pinned to a full commit SHA (found unpinned by this repo's own git_dependency_pins check,
     # 2026-07-22 -- the original regex required an '@ref' to even attempt a match, so a bare
     # `git+URL` with no ref at all sailed through undetected).
@@ -85,6 +87,11 @@ dev = [
     "vermin>=1.6",
     # sql_verify's fragment matrix parses composed statements with sqlglot; without it its tests skip.
     "sqlglot>=25.0",
+    # The real router judges route_literal_after_catchall (tests/test_route_gate_against_fastapi.py); without it that test skips.
+    "fastapi>=0.100",
+    # The signatures of these two judge the timeout rules (tests/test_timeout_rules_against_the_libraries.py).
+    "asyncpg>=0.29",
+    "httpx>=0.27",
 ]
 # api_floor's checker. Optional: a consumer that does not enable api_floor never needs it.
 api = ["vermin>=1.6"]
@@ -257,6 +264,9 @@ files = ["src/**/*.py", ".github/**/*.yml", "configs/**/*"]
 [tool.py_ci_shared.gates.naive_utcnow]
 root = "src"
 
+[tool.py_ci_shared.gates.drifted_duplicate_functions]
+roots = ["src"]
+
 [tool.py_ci_shared.gates.identity_comparisons]
 files = ["src/**/*.py"]
 
@@ -304,12 +314,32 @@ files = ["src/**/*.py"]
 root = "."
 baseline_path = "tests/baselines/uncalled_functions.json"
 private_only = true
+constants = true
 # Test-only or framework-dispatched private names, one reason each (no production caller; a blanket skip would hide new dead code):
 ignore = [
     "_first_failing_file",  # _mutation_runner helper pinned by tests/test_mutation_output_bounded.py and test_mutation_teeth.py; no production caller
     "_killed_by_crash",  # _mutation_runner helper pinned by the same tests; no production caller
     "_candidate_pairs_all_postings",  # reference implementation kept for the parity test against _candidate_pairs (SUPERSEDED)
     "_offline_suite_without_credentials",  # autouse pytest fixture, invoked by pytest by name (FRAMEWORK_HOOK)
+    "_LITERAL_PERCENT",  # old name of sql_verify.LITERAL_PERCENT, imported by consumers; held by tests/test_promoted_public_names.py
+    "_physical_cpu_count",  # old name of code_audit.registry.physical_cpu_count, same case
+    "_MIN_SCANNERS_PER_WORKER",  # old name of code_audit.registry.MIN_SCANNERS_PER_WORKER, same case
+]
+
+# `_core` is internal: its public names have no caller outside this repository either.
+[tool.py_ci_shared.gates.uncalled_core_names]
+module = "uncalled_functions"
+budget_s = 60
+files = ["src/**/*.py", ".github/scripts/*.py", "scripts/*.py", "packages/**/*.py"]
+root = "."
+defined_in = ["src/py_ci_shared/_core/*.py"]
+constants = true
+baseline_path = "tests/baselines/uncalled_core_names.json"
+ignore = [
+    "contract_gaps",  # the rule that tests/test_gate_entry_contract.py holds every gate to
+    "scans_a_corpus",  # which modules owe that contract; the same test and tests/test_gate_teeth.py ask it
+    "index_size",  # lets tests/test_core_node_index.py show that the index does not keep a tree alive
+    "parse_cache_size",  # lets the tests of the parse cache show that it is emptied
 ]
 
 [tool.py_ci_shared.gates.vacuous_loop_assertions]
@@ -321,6 +351,33 @@ min_files = 100
 [tool.py_ci_shared.gates.fail_open_handlers]
 files = ["src/**/*.py"]
 baseline_path = "tests/baselines/fail_open_handlers.json"
+
+[tool.py_ci_shared.gates.env_flag_parsing]
+files = ["src/**/*.py", ".github/scripts/*.py", "scripts/*.py", "packages/**/*.py"]
+repo_root = "."
+prefixes = ["PY_CI", "AUTOPSIA"]
+
+[tool.py_ci_shared.gates.env_flag_parsing.allowed]
+PY_CI_SHARED_CLI = "written by our own command line for its own process, never by a user"
+PY_CI_SHARED_STALE_SWEEP_OUT = "the name of a file"
+AUTOPSIA_GATE_LOCK_TICKET = "the name of the ticket that is held: any text means that there is one"
+
+[tool.py_ci_shared.gates.env_numbers]
+module = "env_flag_parsing"
+entry = "assert_env_numbers_answer_a_typo"
+files = ["src/**/*.py", ".github/scripts/*.py", "scripts/*.py", "packages/**/*.py"]
+repo_root = "."
+prefixes = ["PY_CI", "AUTOPSIA"]
+
+[tool.py_ci_shared.gates.readme_env_var_parity]
+files = ["src/**/*.py", "packages/**/*.py"]
+readme_path = "README.md"
+reader_funcs = ["env_flag", "env_number"]
+# Variables of the shell, of git, of GitHub's runners and of pre-commit: their own documents describe them.
+third_party_vars = [
+    "CI", "GITHUB_ACTIONS", "GITHUB_STEP_SUMMARY", "GITHUB_TOKEN", "GIT_CONFIG_COUNT", "GIT_INDEX_FILE", "PATH", "PYTHONPATH", "ProgramFiles", "ProgramFiles(x86)",
+    "SKIP",
+]
 
 [tool.py_ci_shared.gates.lock_held_across_io]
 files = ["src/**/*.py", "tests/**/*.py"]
@@ -356,6 +413,10 @@ workflow_path = ".github/workflows/consumer-pins.yml"
 [tool.py_ci_shared.gates.workflow_timeouts_corpus_drift]
 module = "ci_workflow_timeout_gate"
 workflow_path = ".github/workflows/corpus-drift.yml"
+
+[tool.py_ci_shared.gates.workflow_timeouts_dependabot_auto_merge]
+module = "ci_workflow_timeout_gate"
+workflow_path = ".github/workflows/dependabot-auto-merge.yml"
 
 [tool.py_ci_shared.gates.workflow_timeouts_docs]
 module = "ci_workflow_timeout_gate"
@@ -431,6 +492,7 @@ root = "tests"
 
 [tool.py_ci_shared.gates.stub_signature_parity]
 root = "tests"
+min_judged = 100  # the stubs that lead to a function of src; far fewer mean that the gate no longer finds src from the tests
 
 [tool.py_ci_shared.gates.unread_function_params]
 root = "tests"

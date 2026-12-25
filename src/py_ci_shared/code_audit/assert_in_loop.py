@@ -1,8 +1,10 @@
-"""(internal) part of pyutilz.dev.code_audit; see package __init__ for docs."""
+"""(internal) part of py_ci_shared.code_audit; see package __init__ for docs."""
 
 from __future__ import annotations
 
 import ast
+from .._core.ast_try import TRY_NODES
+from .._core.shared_helpers import final_name, head_name
 from .._core.unparse import unparse_stable
 from pathlib import Path
 
@@ -61,6 +63,23 @@ def _enclosing_function(tree: ast.Module, lineno: int) -> str:
     return best
 
 
+def _asserts_that_do_not_stop(body: ast.Module) -> "set[int]":
+    """``id`` of the statements inside a ``subTest`` or inside a ``try`` that catches the assertion: the loop goes on after a failure."""
+    kept: set[int] = set()
+    for node in walk_nodes(body):
+        inside: list[ast.stmt] = []
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            calls = (item.context_expr for item in node.items if isinstance(item.context_expr, ast.Call))
+            if any(final_name(call.func) == "subTest" or head_name(call.func) == "subtests" for call in calls):
+                inside = node.body
+        elif isinstance(node, TRY_NODES):
+            caught = {final_name(one) for handler in node.handlers if handler.type is not None for one in walk_nodes(handler.type) if isinstance(one, ast.expr)}
+            if caught & {"AssertionError", "Exception", "BaseException"} or any(handler.type is None for handler in node.handlers):
+                inside = node.body
+        kept.update(id(inner) for statement in inside for inner in walk_nodes(statement))
+    return kept
+
+
 def scan_assert_in_loop_reports_only_the_first(
     root: Path | str,
     exclude_dirs: frozenset[str] = _DEFAULT_EXCLUDE_DIRS,
@@ -91,10 +110,12 @@ def scan_assert_in_loop_reports_only_the_first(
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
         for node in walk_tree(tree):
-            if not isinstance(node, ast.For) or not _is_data_sweep(node.iter) or _body_accumulates(node.body):
+            if not isinstance(node, (ast.For, ast.AsyncFor)) or not _is_data_sweep(node.iter) or _body_accumulates(node.body):
                 continue
-            for stmt in walk_nodes(ast.Module(body=node.body, type_ignores=[])):
-                if not isinstance(stmt, ast.Assert):
+            body = ast.Module(body=node.body, type_ignores=[])
+            goes_on = _asserts_that_do_not_stop(body)
+            for stmt in walk_nodes(body):
+                if not isinstance(stmt, ast.Assert) or id(stmt) in goes_on:
                     continue
                 # The iterated source and the loop variable go in `detail`, not just the line number: a
                 # consumer keying a baseline on (check, file, detail) - the convention that keeps a

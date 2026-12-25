@@ -33,7 +33,7 @@ from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core.source import comment_tokens
+from ._core.source import comment_tokens, text_lines
 from ._core import (
     DEFAULT_EXCLUDE,
     Finding,
@@ -46,9 +46,11 @@ from ._core import (
     parse_source,
     read_text_if_not_binary,
     relative_posix,
+    shown_path,
 )
 from ._core.node_index import walk as _fast_walk
 from ._gate_run import enforce_findings
+from ._core.vocabulary import HASH_COMMENT_SUFFIXES
 
 __all__ = ["DEFAULT_ROOTS", "REFRESH_FLAG", "RULE", "assert_comment_repo_paths", "find_comment_repo_path_problems"]
 
@@ -56,7 +58,7 @@ RULE = "comment-repo-path"
 GATE = "comment_repo_paths"
 REFRESH_FLAG = "--refresh-comment-repo-paths-baseline"
 DEFAULT_ROOTS: tuple[str, ...] = ("tool", "tools", "scripts", ".githooks", ".github/scripts")
-_HASH_SUFFIXES = frozenset({".sh", ".bash", ".yaml", ".yml", ".toml", ".cfg", ".ini"})
+_HASH_SUFFIXES = HASH_COMMENT_SUFFIXES | {".bash", ".toml", ".cfg", ".ini"}
 _SLASH_SUFFIXES = frozenset({".dart", ".js", ".ts"})
 _PATTERNS = ("*.py", "*.sh", "*.bash", "*.yaml", "*.yml", "*.toml", "*.cfg", "*.ini", "Dockerfile*", "*.dart", "*.js", "*.ts")
 #: Directories a Flutter/Node/Python checkout generates; never a source of claims.
@@ -73,7 +75,7 @@ def _token_re(roots: Sequence[str]) -> "re.Pattern[str]":
 
 
 def _python_comments(source: str, tree: ast.Module) -> list[tuple[int, str]]:
-    lines = source.splitlines()
+    lines = text_lines(source)
     out: dict[int, str] = {}
     for node in _fast_walk(tree):
         if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
@@ -87,7 +89,7 @@ def _python_comments(source: str, tree: ast.Module) -> list[tuple[int, str]]:
 
 def _text_comments(source: str, markers: tuple[str, ...]) -> list[tuple[int, str]]:
     out: list[tuple[int, str]] = []
-    for lineno, line in enumerate(source.splitlines(), start=1):
+    for lineno, line in enumerate(text_lines(source), start=1):
         stripped = line.lstrip()
         if stripped.startswith(markers) and not stripped.startswith("#!"):
             out.append((lineno, stripped))
@@ -125,21 +127,16 @@ def _candidates(repo_root: Path, roots: Sequence[str], use_git: Optional[bool]) 
     return iter_files(repo_root, patterns, exclude=_EXCLUDE, use_git=use_git)
 
 
-def _relative_roots(repo_root: Path, roots: Sequence[Any]) -> list[str]:
+def _relative_roots(repo_root: Path, roots: Sequence[Union[str, Path]]) -> list[str]:
     """The roots as repo-relative strings: a config table's root arrives as a path under the repo root (see ``config.resolve_kwargs``)."""
-    out: list[str] = []
-    for root in roots:
-        if isinstance(root, Path):
-            root = root.relative_to(repo_root).as_posix() if root.is_absolute() else root.as_posix()
-            root = "" if root == "." else root
-        out.append(str(root))
-    return out
+    names = (shown_path(root, repo_root) if isinstance(root, Path) else root for root in roots)
+    return ["" if name == "." else name for name in names]
 
 
-def _scan(repo_root: Path, files: Optional[Iterable[Path]], roots: Sequence[str], use_git: Optional[bool]) -> tuple[list[Finding], ScanResult]:
-    roots = _relative_roots(repo_root, roots)
-    pattern = _token_re(roots)
-    paths = [Path(p) for p in files] if files is not None else _candidates(repo_root, roots, use_git)
+def _scan(repo_root: Path, files: Optional[Iterable[Path]], roots: Sequence[Union[str, Path]], use_git: Optional[bool]) -> tuple[list[Finding], ScanResult]:
+    folders = _relative_roots(repo_root, roots)
+    pattern = _token_re(folders)
+    paths = [Path(p) for p in files] if files is not None else _candidates(repo_root, folders, use_git)
     scan = ScanResult(root=repo_root, min_files=0)
     findings: list[Finding] = []
     for path in paths:
@@ -153,7 +150,7 @@ def _scan(repo_root: Path, files: Optional[Iterable[Path]], roots: Sequence[str]
                 if text is None:  # a binary file (image, archive, profile) carries no comments
                     continue
                 source = text
-                markers = _markers(path, rel, source, roots)
+                markers = _markers(path, rel, source, folders)
                 if markers is None:
                     continue
                 tree = _EMPTY_TREE
@@ -173,7 +170,7 @@ def _scan(repo_root: Path, files: Optional[Iterable[Path]], roots: Sequence[str]
 def find_comment_repo_path_problems(
     repo_root: Union[str, Path],
     files: Optional[Iterable[Path]] = None,
-    roots: Sequence[str] = DEFAULT_ROOTS,
+    roots: Sequence[Union[str, Path]] = DEFAULT_ROOTS,
     *,
     use_git: Optional[bool] = None,
 ) -> list[Finding]:
@@ -189,7 +186,7 @@ def assert_comment_repo_paths(
     repo_root: Union[str, Path],
     *,
     files: Optional[Iterable[Path]] = None,
-    roots: Sequence[str] = DEFAULT_ROOTS,
+    roots: Sequence[Union[str, Path]] = DEFAULT_ROOTS,
     baseline_path: Optional[Union[str, Path]] = None,
     min_files: int = 1,
     allow_unparsed: bool = False,

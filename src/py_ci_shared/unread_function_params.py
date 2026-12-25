@@ -41,8 +41,12 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, child_nodes, scan_python
+from ._core import Baseline, Finding, ImportAliases, child_nodes
 from ._core import walk as shared_walk
+from ._core.markers import has_marker, own_lines
+from ._core.scan import by_line, findings_under
+from ._core import ParsedFile
+from ._core.shared_helpers import callee_name
 
 __all__ = ["NAMED_PARAMS", "RULE", "assert_unread_function_params", "find_unread_function_params"]
 
@@ -52,11 +56,6 @@ NAMED_PARAMS = frozenset({"sample_weight", "sample_weights", "weights", "random_
 
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 _MARKER_DECORATORS = frozenset({"abstractmethod", "abstractproperty", "abstractclassmethod", "abstractstaticmethod", "overload", "override"})
-
-
-def _decorator_name(node: ast.expr) -> str:
-    target = node.func if isinstance(node, ast.Call) else node
-    return target.attr if isinstance(target, ast.Attribute) else target.id if isinstance(target, ast.Name) else ""
 
 
 def _is_stub(body: list[ast.stmt]) -> bool:
@@ -138,15 +137,10 @@ def _is_protocol(node: ast.ClassDef, aliases: ImportAliases) -> bool:
     return any((aliases.qualified_name(b) or "").rsplit(".", 1)[-1] == "Protocol" for b in node.bases)
 
 
-def _suppressed(lines: list[str], func: ast.AST) -> bool:
-    body = getattr(func, "body", [])
-    lo = getattr(func, "lineno", 0)
-    hi = (body[0].lineno - 1) if body else lo
-    return any(SUPPRESSION in lines[i] for i in range(max(lo - 1, 0), min(max(hi, lo), len(lines))))
-
-
-def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, lines: Optional[list[str]] = None) -> list[Finding]:
+def _findings_in(parsed: ParsedFile) -> list[Finding]:
     """The findings in one parsed file. ``lines`` are its source lines, for the suppression comment."""
+    tree, rel, lines = parsed.tree, parsed.rel, parsed.lines
+    aliases = ImportAliases.from_tree(tree)
     lines = lines or []
     out: list[Finding] = []
 
@@ -171,10 +165,10 @@ def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, lines: Opti
             return
         if subclass and _is_noop_override_body(func.body):
             return
-        if any(_decorator_name(d) in _MARKER_DECORATORS for d in func.decorator_list) or _calls_super_method(func, func.name):
+        if any(callee_name(d) in _MARKER_DECORATORS for d in func.decorator_list) or _calls_super_method(func, func.name):
             return
         loaded, dynamic = _reads(func)
-        if dynamic or _suppressed(lines, func):
+        if dynamic or has_marker(lines, SUPPRESSION, *own_lines(func)):
             return
         out.extend(
             Finding(rel, param.lineno, RULE, f"{prefix}{func.name}: parameter '{param.arg}' is accepted but never read")
@@ -200,15 +194,7 @@ def find_unread_function_params(
     when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that cannot be read or parsed (unless
     *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    skipped = tuple(exclude)
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        if any(fragment in parsed.rel for fragment in skipped):
-            continue
-        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.source.splitlines()))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return findings_under(root, _findings_in, order=by_line, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, exclude=exclude)
 
 
 def assert_unread_function_params(

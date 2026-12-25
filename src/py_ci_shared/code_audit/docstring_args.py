@@ -1,4 +1,4 @@
-"""(internal) part of pyutilz.dev.code_audit; see package __init__ for docs."""
+"""(internal) part of py_ci_shared.code_audit; see package __init__ for docs."""
 from __future__ import annotations
 
 import ast
@@ -22,7 +22,6 @@ _ARGS_HEADER_RE = re.compile(r"^\s*Args:\s*$", re.MULTILINE)
 _NEXT_SECTION_RE = re.compile(r"^\s*(Returns|Raises|Yields|Examples|Note|Notes|Attributes):\s*$", re.MULTILINE)
 # Indent is spaces/tabs only (``\s`` would cross a newline and start the match on the previous line, hiding the entry
 # there), and the name is followed directly by ``:`` or `` (type):`` -- ``see :func:`x``` inside a description is prose.
-_ARG_NAME_RE = re.compile(r"^[ \t]{4,8}(\*{0,2}[A-Za-z_][A-Za-z0-9_]*)(?: \(.*?\))?:", re.MULTILINE)
 
 _IGNORED_PARAM_NAMES = frozenset({"self", "cls"})
 
@@ -36,7 +35,20 @@ def _documented_arg_names(docstring: str) -> set[str] | None:
     tail = docstring[m.end() :]
     end_m = _NEXT_SECTION_RE.search(tail)
     body = tail[: end_m.start()] if end_m else tail
-    return {name.lstrip("*") for name in _ARG_NAME_RE.findall(body)}
+    lines = [line for line in body.split("\n") if line.strip()]
+    if not lines:
+        return set()
+    margin = min(len(line) - len(line.lstrip()) for line in lines)
+    names: set[str] = set()
+    for line in lines:
+        head, colon, _ = line[margin:].partition(":")
+        if not colon or head[:1].isspace():
+            continue
+        head = re.sub(r"\(.*?\)", "", head).strip().removeprefix("- ")
+        spelled = [part.strip().strip("`").lstrip("\\*").strip("`") for part in re.split(r"[,/]", head)]
+        if all(part.isidentifier() for part in spelled):
+            names.update(spelled)
+    return names
 
 
 def scan_docstring_args_completeness(

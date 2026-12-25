@@ -18,6 +18,9 @@ from the kernel tuning cache, which measures it on the card at hand.
 Not reported: modules that do not mention CUDA (``cupy`` / ``cuda`` / ``__global__`` / ``numba``), a ``0`` / ``1`` default (it cannot over-subscribe), a literal ``1`` multiplier, and
 names of the opt-in reads themselves.
 
+A key or a fallback behind a name that is bound once is read as the value the name stands for (``.get(KEY, FALLBACK)``); a marker on the line that binds the
+fallback then accepts it for every use.
+
 Suppression: ``# hw-ok: <reason>`` on any line of the statement (for a compound statement, of its header). The reason is the review: "KTC pre-sweep fallback of <kernel>",
 "static shared memory, 48 KB is the hardware cap", "occupancy API fallback". An empty reason does not suppress.
 
@@ -33,12 +36,17 @@ from __future__ import annotations
 
 import ast
 import re
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Iterator, Optional, Union
+from typing import Optional, Union
 
 from ._core import Baseline, Finding, scan_python, walk
+from ._core.ast_try import TRY_NODES
+from ._core.markers import has_marker
 from ._core.unparse import unparse_stable
-from .cuda_launch_geometry import _int_literal
+from ._core.source import spelled_out
+from ._core.shared_helpers import assigned_names, constant_of, text_of, value_behind
+from ._cuda_units import int_literal
 
 __all__ = [
     "MARKER",
@@ -75,12 +83,12 @@ _NOT_HW = re.compile(r"penalty|_reg|norm|loss|lambda|alpha|weight", re.IGNORECAS
 #: A count or size name, not a ratio over one (``_BLOCKS_PER_SM`` is reported by the ratio rule).
 _RATIO_NAME = re.compile(r"PER_?SM|PER_|SHARE|FRACTION|MULT|WAVES", re.IGNORECASE)
 _RATIO_CONST = re.compile(r"PER_SM|WAVES|_SHARE$|^SHARE$|BLOCKS_PER|L2_?FRACTION|SM_MULT", re.IGNORECASE)
-_COMPOUND = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try)
+_COMPOUND = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, *TRY_NODES)
 
 
 def _number(node: ast.AST) -> "Optional[float]":
     """The number a node is made of alone (an integer expression of literals, or a float constant); ``None`` otherwise."""
-    value = _int_literal(node)
+    value = int_literal(node)
     if value is not None:
         return float(value)
     if isinstance(node, ast.Constant) and isinstance(node.value, float):
@@ -89,27 +97,28 @@ def _number(node: ast.AST) -> "Optional[float]":
         inner = _number(node.operand)
         return None if inner is None else -inner
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.LShift):
-        left, right = _int_literal(node.left), _int_literal(node.right)
+        left, right = int_literal(node.left), int_literal(node.right)
         return float(left << right) if left is not None and right is not None and 0 <= right < 64 else None
     return None
 
 
-def _spelled(node: ast.AST) -> "list[str]":
-    """Names, attributes and string keys a node spells (``props["MultiProcessorCount"]`` gives the key)."""
+def _spelled(node: ast.AST, tree: ast.Module) -> "list[str]":
+    """Names, attributes and string keys a node spells (``props["MultiProcessorCount"]`` gives the key, ``props[KEY]`` the name and the key behind it)."""
     out: "list[str]" = []
     for sub in walk(node):
         if isinstance(sub, ast.Name):
             out.append(sub.id)
         elif isinstance(sub, ast.Attribute):
             out.append(sub.attr)
-        elif isinstance(sub, ast.Constant) and isinstance(sub.value, str):
-            out.append(sub.value)
+        literal = constant_of(sub, tree) if isinstance(sub, (ast.Name, ast.Constant)) else None
+        if literal is not None and isinstance(literal.value, str):
+            out.append(literal.value)
     return out
 
 
-def _is_hw(node: ast.AST) -> bool:
+def _is_hw(node: ast.AST, tree: ast.Module) -> bool:
     """Whether the expression reads an SM count or an L2 size (by the names, attributes or keys it spells)."""
-    return any((_SM_NAME.search(s) or _L2_NAME.search(s) or _HW_KEY.search(s)) and not _NOT_HW.search(s) for s in _spelled(node))
+    return any((_SM_NAME.search(s) or _L2_NAME.search(s) or _HW_KEY.search(s)) and not _NOT_HW.search(s) for s in _spelled(node, tree))
 
 
 def _units(tree: ast.Module) -> "Iterator[tuple[int, int, ast.AST]]":
@@ -129,47 +138,27 @@ def _units(tree: ast.Module) -> "Iterator[tuple[int, int, ast.AST]]":
         yield stmt.lineno, getattr(stmt, "end_lineno", None) or stmt.lineno, stmt
 
 
-def _marked(lines: "list[str]", first: int, last: int) -> bool:
-    for number in range(max(first, 1), min(last, len(lines)) + 1):
-        line = lines[number - 1]
-        if "#" not in line:
-            continue
-        tail = line[line.index("#") :]
-        position = tail.find(MARKER)
-        if position >= 0 and tail[position + len(MARKER) :].strip():
-            return True
-    return False
-
-
-def _targets(stmt: ast.AST) -> "list[str]":
-    if isinstance(stmt, ast.Assign):
-        return [t.id for t in stmt.targets if isinstance(t, ast.Name)]
-    if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
-        return [stmt.target.id]
-    return []
-
-
-def _assigned_value(stmt: ast.AST) -> "Optional[ast.AST]":
-    return stmt.value if isinstance(stmt, (ast.Assign, ast.AnnAssign)) else None
-
-
 def _literal_operands(root: ast.AST) -> "set[int]":
     """Ids of the factors of every literal-only product: ``48 * 1024`` inside ``48 * 1024 * 1024`` scales to a 48 MB size, not the 48 KB limit
     (an offset or a share of the limit, ``49152 - 2048`` or ``49152 // 4``, still derives from it)."""
-    return {id(part) for sub in walk(root) if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.Mult) and _int_literal(sub) is not None for part in (sub.left, sub.right)}
+    return {id(part) for sub in walk(root) if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.Mult) and int_literal(sub) is not None for part in (sub.left, sub.right)}
+
+
+def _named_values(root: ast.AST) -> "list[tuple[str, ast.expr, int]]":
+    """``(name, value, line)`` for each plain name the statement *root* assigns; none for an expression, whose ``:=`` is judged with its statement."""
+    return [(name, value, root.lineno) for name, value in assigned_names(root)] if isinstance(root, ast.stmt) else []
 
 
 def _shared_findings(root: ast.AST, rel: str) -> "list[Finding]":
     out: "list[Finding]" = []
-    value = _assigned_value(root)
-    names = [n for n in _targets(root) if _SHARED_NAME.search(n)]
-    folded = _int_literal(value) if value is not None else None
-    if names and folded is not None and _MIN_SHARED_BYTES <= folded <= _MAX_SHARED_BYTES:
-        out.append(Finding(rel, root.lineno, RULE_SHARED, f"{names[0]} = {folded} sizes shared memory (bytes, cells or values) for one card: derive it from MaxSharedMemoryPerBlockOptin"))
-        return out
+    for name, value, line in _named_values(root):
+        folded = int_literal(value) if _SHARED_NAME.search(name) else None
+        if folded is not None and _MIN_SHARED_BYTES <= folded <= _MAX_SHARED_BYTES:
+            message = f"{name} = {folded} sizes shared memory (bytes, cells or values) for one card: derive it from MaxSharedMemoryPerBlockOptin"
+            return [Finding(rel, line, RULE_SHARED, message)]
     inner = _literal_operands(root)
     for sub in walk(root):
-        if isinstance(sub, (ast.BinOp, ast.Constant)) and id(sub) not in inner and _int_literal(sub) == _STATIC_SHARED_LIMIT:
+        if isinstance(sub, (ast.BinOp, ast.Constant)) and id(sub) not in inner and int_literal(sub) == _STATIC_SHARED_LIMIT:
             out.append(Finding(rel, sub.lineno, RULE_SHARED, "49152 is the 48 KB static shared-memory limit: read MaxSharedMemoryPerBlockOptin for dynamic shared memory"))
             break
     return out
@@ -178,15 +167,10 @@ def _shared_findings(root: ast.AST, rel: str) -> "list[Finding]":
 def _non_optin_findings(root: ast.AST, rel: str) -> "list[Finding]":
     for sub in walk(root):
         spelled = sub.attr if isinstance(sub, ast.Attribute) else sub.value if isinstance(sub, ast.Constant) and isinstance(sub.value, str) else None
-        if spelled is not None and spelled.lower() in _NON_OPTIN:
+        if isinstance(sub, ast.expr) and spelled is not None and spelled.lower() in _NON_OPTIN:
             message = f"{spelled} is 48 KB on every card: read MaxSharedMemoryPerBlockOptin (and set max_dynamic_shared_size_bytes) or mark a static-only kernel"
             return [Finding(rel, sub.lineno, RULE_NON_OPTIN, message)]
     return []
-
-
-def _default_is_assumed(default: ast.AST) -> bool:
-    value = _number(default)
-    return value is not None and value not in (0.0, 1.0)
 
 
 def _hw_name(name: str) -> bool:
@@ -194,51 +178,65 @@ def _hw_name(name: str) -> bool:
     return bool((_SM_NAME.search(name) or _L2_NAME.search(name)) and not _NOT_HW.search(name) and not _RATIO_NAME.search(name))
 
 
-def _lookup_default_key(call: ast.Call) -> "Optional[str]":
-    """The device attribute of ``.get("<attr>", <literal>)`` / ``getattr(o, "<attr>", <literal>)`` with an assumed default, else ``None``."""
+def _lookup_fallback(call: ast.Call, tree: ast.Module) -> "tuple[str, Optional[ast.expr]]":
+    """``(device attribute, fallback)`` of ``.get("<attr>", <fallback>)`` / ``getattr(o, "<attr>", <fallback>)``."""
     func = call.func
     if isinstance(func, ast.Attribute) and func.attr == "get" and len(call.args) >= 2:
-        key_node, default = call.args[0], call.args[1]
+        key_node, fallback = call.args[0], call.args[1]
     elif isinstance(func, ast.Name) and func.id == "getattr" and len(call.args) >= 3:
-        key_node, default = call.args[1], call.args[2]
+        key_node, fallback = call.args[1], call.args[2]
     else:
-        return None
-    if isinstance(key_node, ast.Constant) and isinstance(key_node.value, str) and _HW_KEY.search(key_node.value) and _default_is_assumed(default):
-        return key_node.value
-    return None
+        return "", None
+    key = text_of(key_node, tree, unknown="") or ""
+    return (key, fallback) if _HW_KEY.search(key) else ("", None)
 
 
-def _or_default_key(node: ast.BoolOp) -> "Optional[str]":
-    """The device attribute of ``<read of it> or <literal>`` with an assumed literal, else ``None``."""
-    if not isinstance(node.op, ast.Or) or len(node.values) < 2 or not _default_is_assumed(node.values[-1]):
-        return None
-    return next((s for v in node.values[:-1] for s in _spelled(v) if _HW_KEY.search(s)), None)
+def _or_fallback(node: ast.BoolOp, tree: ast.Module) -> "tuple[str, Optional[ast.expr]]":
+    """``(device attribute, fallback)`` of ``<read of it> or <fallback>``."""
+    if not isinstance(node.op, ast.Or) or len(node.values) < 2:
+        return "", None
+    key = next((s for v in node.values[:-1] for s in _spelled(v, tree) if _HW_KEY.search(s)), "")
+    return (key, node.values[-1]) if key else ("", None)
 
 
-def _append_default_key(call: ast.Call) -> "Optional[str]":
-    """The holder of ``<sm count / l2 holder>.append(<literal>)`` (a cached device value seeded with another card's), else ``None``."""
+def _append_fallback(call: ast.Call) -> "tuple[str, Optional[ast.expr]]":
+    """``(holder, number)`` of ``<sm count / l2 holder>.append(<number>)`` (a cached device value seeded with another card's)."""
     if not (isinstance(call.func, ast.Attribute) and call.func.attr == "append" and len(call.args) == 1):
-        return None
+        return "", None
     holder = call.func.value
     name = holder.id if isinstance(holder, ast.Name) else holder.attr if isinstance(holder, ast.Attribute) else ""
-    return name if _hw_name(name) and _default_is_assumed(call.args[0]) else None
+    return (name, call.args[0]) if _hw_name(name) else ("", None)
 
 
-def _assumed_findings(root: ast.AST, rel: str) -> "list[Finding]":
+def _fallback(node: ast.AST, tree: ast.Module) -> "tuple[str, Optional[ast.expr]]":
+    """``(device value, what stands in for it)`` of an expression that has something ready for a card that does not report the value."""
+    if isinstance(node, ast.BoolOp):
+        return _or_fallback(node, tree)
+    if not isinstance(node, ast.Call):
+        return "", None
+    key, fallback = _lookup_fallback(node, tree)
+    return (key, fallback) if fallback is not None else _append_fallback(node)
+
+
+def _is_assumed(fallback: ast.expr, tree: ast.Module, lines: "list[str]") -> bool:
+    """Whether a fallback is another card's number, written in place or behind a name. A name that says what it holds (``_SM_COUNT = 48``) is reported where
+    it is bound, and a marker there accepts the number for every use."""
+    if isinstance(fallback, ast.Name) and _hw_name(fallback.id):
+        return False
+    behind = value_behind(fallback, tree)
+    return _number(behind) not in (None, 0.0, 1.0) and not has_marker(lines, MARKER, behind.lineno)
+
+
+def _assumed_findings(root: ast.AST, rel: str, tree: ast.Module, lines: "list[str]") -> "list[Finding]":
     out: "list[Finding]" = []
-    value = _assigned_value(root)
-    hw_targets = [n for n in _targets(root) if _hw_name(n)]
-    folded = _number(value) if value is not None else None
-    if hw_targets and folded is not None and folded == int(folded) and folded not in (0.0, 1.0):
-        out.append(Finding(rel, root.lineno, RULE_ASSUMED, f"{hw_targets[0]} = {unparse_stable(value)} assumes a card: read the device, or fall back to 0 / 1 and log it"))
+    for name, value, line in _named_values(root):
+        folded = _number(value) if _hw_name(name) else None
+        if folded is not None and folded == int(folded) and folded not in (0.0, 1.0):
+            out.append(Finding(rel, line, RULE_ASSUMED, f"{name} = {unparse_stable(value)} assumes a card: read the device, or fall back to 0 / 1 and log it"))
+            break
     for sub in walk(root):
-        if isinstance(sub, ast.Call):
-            key = _lookup_default_key(sub) or _append_default_key(sub)
-        elif isinstance(sub, ast.BoolOp):
-            key = _or_default_key(sub)
-        else:
-            continue
-        if key is not None:
+        key, fallback = _fallback(sub, tree)
+        if isinstance(sub, ast.expr) and fallback is not None and _is_assumed(fallback, tree, lines):
             out.append(Finding(rel, sub.lineno, RULE_ASSUMED, f"a card that cannot report {key} gets another card's value: fall back to 0 / 1 and log it, or raise"))
     return out
 
@@ -261,17 +259,17 @@ def _unsigned(node: ast.AST) -> ast.AST:
     return node
 
 
-def _ratio_findings(root: ast.AST, rel: str, ratio_consts: "dict[str, float]", used: "set[str]") -> "list[Finding]":
+def _ratio_findings(root: ast.AST, rel: str, tree: ast.Module, ratio_consts: "dict[str, float]", used: "set[str]") -> "list[Finding]":
     out: "list[Finding]" = []
     for sub in walk(root):
         if not isinstance(sub, ast.BinOp) or not isinstance(sub.op, (ast.Mult, ast.Div, ast.FloorDiv)):
             continue
         for side, other in ((sub.left, sub.right), (sub.right, sub.left)):
-            side = _unsigned(side)  # the ceiling idiom ``-(-BLOCKS_PER_SM * sms // n)`` negates the constant
-            if isinstance(side, ast.Name) and side.id in ratio_consts and _is_hw(other):
-                used.add(side.id)
+            factor = _unsigned(side)  # the ceiling idiom ``-(-BLOCKS_PER_SM * sms // n)`` negates the constant
+            if isinstance(factor, ast.Name) and factor.id in ratio_consts and _is_hw(other, tree):
+                used.add(factor.id)
         pair = _ratio_operands(sub)
-        if pair is not None and _is_hw(pair[1]) and not any(isinstance(n, ast.BinOp) and _ratio_operands(n) for n in walk(pair[1]) if n is not pair[1]):
+        if pair is not None and _is_hw(pair[1], tree) and not any(isinstance(n, ast.BinOp) and _ratio_operands(n) for n in walk(pair[1]) if n is not pair[1]):
             message = f"the literal {unparse_stable(pair[0])} scales a device value ({unparse_stable(pair[1])[:60]}): take blocks per SM from the occupancy API, waves and L2 shares from the tuning cache"
             out.append(Finding(rel, sub.lineno, RULE_RATIO, message))
             break
@@ -282,26 +280,24 @@ def _findings_in(tree: ast.Module, rel: str, lines: "list[str]") -> "list[Findin
     ratio_consts: "dict[str, float]" = {}
     const_lines: "dict[str, int]" = {}
     for stmt in tree.body:
-        value = _assigned_value(stmt)
-        if value is None or _number(value) is None:
-            continue
-        for name in _targets(stmt):
-            if _RATIO_CONST.search(name):
-                ratio_consts[name] = float(_number(value) or 0.0)
+        for name, value in assigned_names(stmt):
+            number = _number(value) if _RATIO_CONST.search(name) else None
+            if number is not None:
+                ratio_consts[name] = float(number)
                 const_lines[name] = stmt.lineno
     found: "list[Finding]" = []
     used: "set[str]" = set()
     for first, last, root in _units(tree):
-        if _marked(lines, first, last):
+        if has_marker(lines, MARKER, first, last):
             continue
         # one finding a line, the most specific first: the opt-in read, then the assumed value, the byte literal, the ratio
         found.extend(_non_optin_findings(root, rel))
-        found.extend(_assumed_findings(root, rel))
+        found.extend(_assumed_findings(root, rel, tree, lines))
         found.extend(_shared_findings(root, rel))
-        found.extend(_ratio_findings(root, rel, ratio_consts, used))
+        found.extend(_ratio_findings(root, rel, tree, ratio_consts, used))
     for name in sorted(used):
         line = const_lines[name]
-        if not _marked(lines, line, line):
+        if not has_marker(lines, MARKER, line):
             message = f"the module constant {name} = {ratio_consts[name]:g} scales a device value: take it from the occupancy API or the tuning cache"
             found.append(Finding(rel, line, RULE_RATIO, message))
     unique: "dict[int, Finding]" = {}
@@ -325,10 +321,9 @@ def find_cuda_hw_tuned_literals(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: "list[Finding]" = []
     for parsed in scan:
-        source = parsed.source
-        if not _CUDA_TEXT.search(source):
+        if not _CUDA_TEXT.search(spelled_out(parsed.source)):
             continue
-        out.extend(_findings_in(parsed.tree, parsed.rel, source.splitlines()))
+        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.lines))
     return sorted(out, key=lambda f: (f.path, f.line, f.rule))
 
 

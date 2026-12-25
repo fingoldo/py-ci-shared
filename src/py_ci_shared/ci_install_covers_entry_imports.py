@@ -10,22 +10,34 @@ nightly was red from its first scheduled run to the day someone read the log::
     - run: pip install -e ".[dev]"
     - run: python -m mypkg.nightly --dry-run    # mypkg/features.py: import pywt  (pywavelets: extra `signal` only)
 
-For every job of ``.github/workflows/*.yml`` this reads the install commands in order (``pip install``, ``python -m pip``,
-``uv pip install``, ``-e .[extras]``, ``-r file``, ``uv sync --extra a --extra b`` / ``--all-extras``, ``uv run --extra``,
-local composite actions, ``name @ url``) with the machinery of :mod:`py_ci_shared.ci_install_covers_conftest`, and at each
-entry command (``python -m module``, ``python script.py``, ``coverage run``/``uv run`` of those, and with
-``include_pytest`` ``pytest <test paths>``, each test file being an entry) it follows the module-level imports of the
-entry: first-party modules inside the repo (``import``, ``from . import``, parent packages' ``__init__``), skipping
-``try/except ImportError``, ``TYPE_CHECKING``, availability-flag, ``find_spec`` and function-level imports and any line with
-``# optional-import-ok: <reason>`` (the rules of :mod:`py_ci_shared.optional_imports_guarded`). A third-party import is
-reported when its distribution is declared in ``pyproject.toml`` (a dependency or any extra) but nothing the job installed
-before the command provides it; the finding names the extra that declares it and the import chain from the entry.
+The ``run:`` steps of every job are read in order, as the shell runs them, by the walk that
+:mod:`py_ci_shared.ci_install_covers_conftest` uses: what ``pip``, ``uv pip``, ``uv sync``, ``uv run`` and local actions
+install, once for each combination of the matrix. An entry is every start of Python code: ``python -m module``, ``python
+script.py``, ``python -c "..."`` and code from a heredoc, a console script of ``[project.scripts]``, any of them behind
+``coverage run``, ``uv run``, ``timeout`` and the like, and with ``include_pytest`` a ``pytest`` command, whose arguments and
+configuration file tell which test files and conftests it loads.
 
-Not judged, never silently: an import whose distribution the project does not declare (the conftest gate and
-``optional_imports_guarded`` own that), a job that does not install the project itself, and a job with an install form this
-reader cannot evaluate (``poetry install``, ``-r "$FILE"``, a third-party action that may install packages). ``name_map``
-(``{"cv2": "opencv-python"}``) maps an import name to its distribution like in ``optional_imports_guarded``; ``exclude`` lists
-workflow file names or path fragments to skip.
+At each entry the module-level imports are followed through the modules of the repository, as Python runs them in that job:
+an import behind a guard counts only where the guard lets it run (``try/except ImportError`` that goes on, an availability
+flag of any file, ``find_spec``, ``importorskip``, ``TYPE_CHECKING``, a test of ``sys.version_info`` or ``sys.platform``). A
+handler that ends in ``raise`` or ``sys.exit("pip install ...")`` is no guard here: the job still fails. A line with
+``# optional-import-ok: <reason>`` is left out. A third-party import is reported when its distribution is declared in
+``pyproject.toml`` (a dependency or any extra) but nothing the job installed before the command provides it; the finding
+names the extra that declares it and the import chain from the entry. A folder without an ``__init__.py`` that is called like
+the import of a declared distribution (``docker/`` with the Dockerfile) is not taken for a module.
+
+Not judged, never silently: a job that does not install the project itself, a job with an install form this reader cannot
+evaluate (``poetry install``, ``-r "$FILE"``, a third-party action that may install packages), an entry whose file or name
+only the running job knows, and one that runs in an environment of its own (``uvx``, ``tox``). :func:`scan_ci_entries` returns
+them with their reasons, and a green gate names them in its note, together with the imports that no declared distribution
+provides (the conftest gate and ``optional_imports_guarded`` own those). ``name_map`` (``{"cv2": "opencv-python"}``) maps an
+import name to its distribution like in ``optional_imports_guarded``; ``exclude`` lists workflow file names or path fragments
+to skip; ``acknowledge`` (``{"ci.yml::gpu": "the image holds the CUDA packages"}``) leaves out a job whose packages come from
+somewhere this check cannot see, such as the image of a ``container:``.
+
+Not followed: a function that a module calls while it is loaded, the submodules that ``from package import *`` takes from
+``__all__``, and what an installed package brings along by itself (``pip install scikit-image`` also gives ``pywt``: install
+what is imported by its own name).
 
 The dynamic twin, :func:`assert_entry_imports_without_extras`, is for the test suite of the repo: it starts the entries in a
 subprocess in which the import names of every distribution of the NOT installed extras raise ``ModuleNotFoundError``, so a
@@ -38,348 +50,392 @@ guarded import the static reader misjudged (or a lazy path executed at import) s
 from __future__ import annotations
 
 import concurrent.futures
+import logging
 import os
 import re
 import subprocess
 import sys
-from collections.abc import Iterable, Mapping, Sequence
+from collections import Counter
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any, NamedTuple, Optional, Union
 
-from ._ci_install_parts import Provided, Repo, add_project, add_target, dependency_group, norm
-from ._core.corpus import iter_files_pruned
-from ._core import Baseline, EmptyScanError, Finding, SourceError, UnparsedFilesError, parse_source
-from ._core.source import resolve_cached
-from ._import_graph import (
-    MORE_ALIASES,
-    Declared,
-    ModuleImport,
-    ModuleIndex,
-    chain,
-    distributions,
-    installed_top_levels,
-    module_level_imports,
-    reach,
-    read_declared,
-)
-from .ci_workflow_paths import workflow_files
-from .ci_install_covers_conftest import (
-    _COVERAGE_VALUED,
-    _UV_RUN_VALUED,
-    BUILTIN_ALIASES,
-    _Context,
-    _is_python,
-    _JobWalk,
-    _matrix_values,
-    _program,
-    _pytest_call,
-    _read_yaml,
-    _skip_options,
-    _strip_wrappers,
-    _working_directory,
-)
+from ._ci_install_parts import Repo
+from ._ci_jobs import Job, Started, read_jobs, rows_text
+from ._ci_markers import Version, ever_stdlib
+from ._core import Baseline, EmptyScanError, Finding, UnparsedFilesError
+from ._core.folders import Folders
+from ._core.outcome import add_note
+from ._import_graph import Declared, Loader, ModuleIndex, Needed, Sources, chain, read_declared
+from ._import_guards import Env, ModuleImport
+from ._import_names import BUILTIN_ALIASES, MORE_ALIASES, distributions, imports_of, installed_top_levels
+from ._pytest_config import PytestReader
+from ._shell_words import is_known
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "RULE",
+    "EntryScan",
+    "Skipped",
     "assert_ci_install_covers_entry_imports",
     "assert_entry_imports_without_extras",
     "blocked_import_names",
     "find_ci_install_covers_entry_imports",
+    "scan_ci_entries",
 ]
 
 RULE = "ci-install-missing-entry-import"
-RULE_UNPARSED = "unparsed-file"
-_TEST_FILE = re.compile(r"(test_.*|.*_test)\.py")
-_UV_FLAG_VALUED = _UV_RUN_VALUED | {"--no-install-package", "--only-group", "--no-group", "--default-index", "--index-url"}
-_PYTHON_VALUED = frozenset({"-W", "-X", "-Q", "--check-hash-based-pycs"})
 
 
 # --------------------------------------------------------------------------------------------------------------------
-# the entries of a job
+# what a scan finds
 
 
-@dataclass
-class _Entry:
-    kind: str  # "module" | "script" | "pytest"
-    target: str  # dotted module, script path, or the pytest arguments
-    args: list[str]
-    cwd: Path
+class Skipped(NamedTuple):
+    """An entry that was not judged, and why."""
+
+    job: str  # ``ci.yml::test``
     line: int
-    provided: Provided
     command: str
-
-
-def _flags(args: Sequence[str], valued: Iterable[str]) -> tuple[list[tuple[str, str]], list[str]]:
-    """``(option, value)`` pairs and the positionals of a command line; ``--opt=value`` is split."""
-    options: list[tuple[str, str]] = []
-    positional: list[str] = []
-    takes = frozenset(valued)
-    i = 0
-    while i < len(args):
-        arg = args[i]
-        i += 1
-        if arg.startswith("--") and "=" in arg:
-            name, _, value = arg.partition("=")
-            options.append((name, value))
-        elif arg.startswith("-") and arg != "-":
-            if arg in takes and i < len(args):
-                options.append((arg, args[i]))
-                i += 1
-            else:
-                options.append((arg, ""))
-        else:
-            positional.append(arg)
-            positional.extend(args[i:])
-            break
-    return options, positional
+    why: str
 
 
 @dataclass
-class _EntryWalk(_JobWalk):
-    """A job walk that also records every entry command with what had been installed when it ran."""
+class EntryScan:
+    """The entries of all workflows, held against what their jobs install."""
 
-    entries: list[_Entry] = field(default_factory=list)
+    findings: list[Finding] = field(default_factory=list)
+    judged: list[tuple[str, int, str]] = field(default_factory=list)  # (job, line, command)
+    skipped: list[Skipped] = field(default_factory=list)
+    unmapped: dict[str, str] = field(default_factory=dict)  # import name -> where, for packages that the project declares nowhere
+    unreadable: list[Finding] = field(default_factory=list)
+    workflows: int = 0
 
-    def command(self, argv: list[str], ctx: _Context, cwd: Path, line: int, depth: int) -> None:
-        if argv and _program(argv[0]) == "uv" and argv[1:2] == ["run"]:
-            self.uv_run(argv, cwd, line)
-            return
-        entry = self.entry_of(argv, cwd, line, self.provided)
-        if entry is not None:
-            self.entries.append(entry)
-        super().command(argv, ctx, cwd, line, depth)
+    def skip(self, job: str, line: int, command: str, why: str) -> None:
+        one = Skipped(job, line, command, why)
+        if one not in self.skipped:
+            self.skipped.append(one)
 
-    def uv(self, rest: list[str], cwd: Path) -> None:
-        if rest[:1] == ["sync"]:
-            options, _ = _flags(rest[1:], _UV_FLAG_VALUED)
-            self.sync(self.provided, cwd, options)
-            return
-        super().uv(rest, cwd)
-
-    def project_dir(self, cwd: Path) -> Optional[Path]:
-        for directory in [cwd, *cwd.parents]:
-            data = self.repo.toml(directory / "pyproject.toml") if (directory / "pyproject.toml").is_file() else None
-            if data is not None and isinstance(data.get("project"), dict):
-                return directory
-            if directory.resolve() == self.repo.root.resolve():
-                break
-        return None
-
-    def sync(self, provided: Provided, cwd: Path, options: Sequence[tuple[str, str]]) -> None:
-        """What ``uv sync``/``uv run`` installs: the project, the ``--extra`` extras (every one with ``--all-extras``) and the
-        default ``dev`` group unless ``--no-dev``."""
-        names = {name for name, _ in options}
-        directory = self.project_dir(cwd)
-        if directory is None or not self.repo.inside(directory):
-            provided.unresolved.append("`uv sync` of a project this check cannot find")
-            return
-        data = self.repo.toml(directory / "pyproject.toml") or {}
-        raw_project = data.get("project")
-        project: dict[str, Any] = raw_project if isinstance(raw_project, dict) else {}
-        extras = [value for name, value in options if name == "--extra"]
-        if "--all-extras" in names:
-            extras = [str(e) for e in (project.get("optional-dependencies") or {})]
-            tool = data.get("tool")
-            dynamic = ((tool.get("setuptools") or {}).get("dynamic") or {}) if isinstance(tool, dict) else {}
-            extras += [str(e) for e in (dynamic.get("optional-dependencies") or {})] if isinstance(dynamic, dict) else []
-        add_project(self.repo, directory, extras, provided)
-        groups = [value for name, value in options if name in ("--group", "--only-group")]
-        if "--no-dev" not in names and "--no-default-groups" not in names and "--only-group" not in names and "dev" in (data.get("dependency-groups") or {}):
-            groups.append("dev")
-        for group in dict.fromkeys(groups):
-            dependency_group(self.repo, directory / "pyproject.toml", group, provided)
-
-    def uv_run(self, argv: list[str], cwd: Path, line: int) -> None:
-        options, rest = _flags(argv[2:], _UV_RUN_VALUED)
-        names = {name for name, _ in options}
-        provided = self.provided.copy()
-        if not names & {"--no-sync", "--frozen", "--no-project", "--isolated", "--script"}:
-            self.sync(provided, cwd, options)
-        for name, value in options:
-            if name == "--with":
-                add_target(self.repo, value, cwd, provided)
-        entry = self.entry_of(_strip_wrappers(rest), cwd, line, provided)
-        if entry is not None:
-            entry.command = " ".join(argv[:6])
-            self.entries.append(entry)
-
-    def entry_of(self, argv: list[str], cwd: Path, line: int, provided: Provided) -> Optional[_Entry]:
-        argv = _strip_wrappers(argv)
-        if not argv:
-            return None
-        shown = " ".join(argv[:6])
-        call = _pytest_call(argv)
-        if call is not None:
-            return _Entry("pytest", " ".join(call.args), list(call.args), cwd, line, provided.copy(), shown)
-        target = _python_target(argv)
-        return None if target is None else _Entry(target[0], target[1], target[2], cwd, line, provided.copy(), shown)
-
-
-def _python_target(argv: list[str]) -> Optional[tuple[str, str, list[str]]]:
-    """``(kind, target, arguments)`` of ``python -m module ...`` / ``python script.py ...`` (also through ``coverage run``
-    and a bare ``script.py``); None for anything else, and for a target only known at run time."""
-    program = _program(argv[0])
-    if program == "coverage" and argv[1:2] == ["run"]:
-        argv = ["python", *_skip_options(argv[2:], _COVERAGE_VALUED, stop="-m")]
-    elif argv[0].endswith(".py"):
-        argv = ["python", *argv]
-    elif not _is_python(program):
-        return None
-    rest = argv[1:]
-    while rest and rest[0].startswith("-") and rest[0] != "-m":
-        if rest[0] == "-c":
-            return None
-        rest = rest[2:] if rest[0] in _PYTHON_VALUED else rest[1:]
-    if not rest or "\x00" in rest[0] or (rest[0] == "-m" and (len(rest) < 2 or "\x00" in rest[1])):
-        return None
-    if rest[0] == "-m":
-        return "module", rest[1], rest[2:]
-    return ("script", rest[0], rest[1:]) if rest[0].endswith(".py") else None
-
-
-def _job_entries(repo: Repo, path: Path) -> Optional[list[tuple[str, _Entry]]]:
-    """``(job id, entry)`` for every entry command of one workflow; None when the file cannot be read."""
-    loaded = _read_yaml(repo, path)
-    if loaded is None:
-        return None
-    text, data = loaded
-    if not isinstance(data, dict) or not isinstance(data.get("jobs"), dict):
-        repo.problems.append(Finding(repo.rel(path), 1, RULE_UNPARSED, "unparsable: no `jobs:` mapping"))
-        return None
-    base = _Context(repo.root)
-    base = base.child(base.literal_env(data.get("env")))
-    out: list[tuple[str, _Entry]] = []
-    for job_id, job in data["jobs"].items():
-        if not isinstance(job, dict) or "steps" not in job:
-            continue
-        ctx = _Context(repo.root, dict(base.env), _matrix_values(job))
-        ctx = ctx.child(ctx.literal_env(job.get("env")))
-        walk = _EntryWalk(repo, repo.rel(path), str(job_id), [None], text=text)
-        walk.steps(job["steps"], ctx, _working_directory(job.get("defaults")) or _working_directory(data.get("defaults")))
-        out.extend((str(job_id), entry) for entry in walk.entries)
-    return out
-
-
-# --------------------------------------------------------------------------------------------------------------------
-# what an entry loads
-
-
-def _pytest_files(repo: Repo, entry: _Entry) -> list[Path]:
-    """The test files a ``pytest <paths>`` command collects: each existing path, a directory's ``test_*.py``, minus ``--ignore``."""
-    ignored: list[Path] = []
-    candidates: list[str] = []
-    args = iter(entry.args)
-    for arg in args:
-        if arg == "--ignore":
-            ignored.append((entry.cwd / next(args, "")).resolve())
-        elif arg.startswith("--ignore="):
-            ignored.append((entry.cwd / arg.split("=", 1)[1]).resolve())
-        elif not arg.startswith("-"):
-            candidates.append(arg.split("::")[0])
-    files: list[Path] = []
-    for name in candidates:
-        target = entry.cwd / name
-        if not target.exists() or not repo.inside(target):
-            continue
-        found = [target] if target.is_file() else [p for p in iter_files_pruned(target, (".py",)) if _TEST_FILE.fullmatch(p.name)]
-        files.extend(p for p in found if not any(p.resolve() == i or i in p.resolve().parents for i in ignored))
-    return files
-
-
-def _start_files(index: ModuleIndex, repo: Repo, entry: _Entry, include_pytest: bool) -> list[Path]:
-    if entry.kind == "module":
-        files = index.resolve(entry.target)
-        if files and files[-1].name == "__init__.py" and (files[-1].parent / "__main__.py").is_file():
-            files.append(files[-1].parent / "__main__.py")
-        return files
-    if entry.kind == "script":
-        script = entry.cwd / entry.target
-        return [script] if script.is_file() and repo.inside(script) else []
-    return _pytest_files(repo, entry) if include_pytest else []
+    def summary(self) -> str:
+        """How much was judged, and what was not, by job and reason."""
+        others = {(one.job, one.line, one.command) for one in self.skipped if one.command} - set(self.judged)
+        lines = [f"judged {len(self.judged)} of {len(self.judged) + len(others)} entries"]
+        reasons = Counter((one.job, one.why) for one in self.skipped)
+        lines += [f"not judged in {job}: {count} {'entry' if count == 1 else 'entries'}, {why}" for (job, why), count in reasons.items()]
+        if self.unmapped:
+            lines.append("no declared distribution provides " + ", ".join(f"{name} ({where})" for name, where in sorted(self.unmapped.items())))
+        return "\n".join(lines)
 
 
 @dataclass
 class _Gap:
-    workflow: str
-    job: str
-    line: int
-    entry: _Entry
+    job: Job
+    entry: Started
     dist: str
-    extras: list[str]
+    lacks: str  # what the message says about the distribution
     sites: list[tuple[str, int, str, str]] = field(default_factory=list)  # (file, line, import, chain)
+    rows: set[tuple[Version, Optional[str]]] = field(default_factory=set)
 
-    def finding(self) -> Finding:
+    def finding(self, every_system: Collection[Optional[str]]) -> Finding:
         file, line, module, how = self.sites[0]
         more = len(self.sites) - 1
-        extras = ", ".join(repr(e) for e in self.extras)
+        rows = rows_text([python for python, _ in self.rows], [system for _, system in self.rows], every_system)
         message = (
-            f"job {self.job!r} runs `{self.entry.command}`, which imports {module.split('.')[0]!r} at module level ({file}:{line}"
-            f"{'; ' + how if ' -> ' in how else ''})"
-            + (f", and {more} more import(s) of it" if more > 0 else "")
-            + f", but its install steps never provide {self.dist!r}, which only the {extras} extra declares: ModuleNotFoundError when it starts. "
-            "Install that extra in the job, or make the import lazy or guarded"
+            f"job {self.job.name!r}{rows} runs `{self.entry.command}`, which imports {module!r} at module level ({file}:{line}"
+            f"{'; ' + how if ' -> ' in how else ''})" + (f", and {more} more import(s) of it" if more > 0 else "") + f", but its install steps {self.lacks}"
         )
-        return Finding(self.workflow, self.line, RULE, message, key=f"{RULE}::{self.workflow}::{self.job}::{self.dist}")
+        return Finding(self.job.workflow, self.entry.line, RULE, message, key=f"{RULE}::{self.job.workflow}::{self.job.name}::{self.dist}")
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# one scan
+
+
+class _Packages:
+    """What a job has installed when it starts an entry."""
+
+    def __init__(self, declared: Optional[Declared], name_map: Mapping[str, Any], installed: frozenset[str]) -> None:
+        self.installed = installed
+        self._declared = frozenset(declared.known) if declared is not None else frozenset()
+        self._name_map = name_map
+        self._names: dict[str, list[str]] = {}
+
+    def names(self, module: str) -> list[str]:
+        """The distributions any one of which provides *module*."""
+        if module not in self._names:
+            self._names[module] = distributions(module, self._name_map, self._declared | self.installed)
+        return self._names[module]
+
+    def is_declared(self, module: str) -> bool:
+        return not self._declared.isdisjoint(self.names(module))
+
+    def provides(self, module: str) -> Optional[bool]:
+        """Is *module* there? Nobody can tell for a package that the project does not declare: another one may bring it along."""
+        if not self.installed.isdisjoint(self.names(module)):
+            return True
+        return False if self.is_declared(module) else None
+
+
+@dataclass
+class _Entry:
+    """What a start loads first."""
+
+    index: ModuleIndex
+    files: list[Path] = field(default_factory=list)
+    main: Optional[Path] = None  # the one of *files* that is run
+    conftests: frozenset[Path] = frozenset()
+    plugins: frozenset[Path] = frozenset()
+    imports: tuple[ModuleImport, ...] = ()  # of code that stands in the workflow, or of the package from outside that is started
+    place: Path = Path()  # where that code would lie
 
 
 @dataclass
 class _Run:
-    """What one scan shares between its entries: the project, the findings so far and the per-file import cache."""
+    """What one scan shares between its entries."""
 
     repo: Repo
     declared: Declared
     name_map: Mapping[str, Any]
     include_pytest: bool
+    found: EntryScan = field(default_factory=EntryScan)
     gaps: dict[tuple[str, str, str], _Gap] = field(default_factory=dict)
-    sources: dict[Path, list[ModuleImport]] = field(default_factory=dict)
-    indexes: dict[tuple[Path, ...], ModuleIndex] = field(default_factory=dict)
+    systems: dict[str, set[Optional[str]]] = field(default_factory=dict)  # the systems on which a job runs
+
+    def __post_init__(self) -> None:
+        self._folders = Folders()
+        self._declared_names = _Packages(self.declared, self.name_map, frozenset())
+        self._indexes: dict[tuple[Path, ...], ModuleIndex] = {}
+        self._everywhere = ModuleIndex([], self._declared_names.is_declared, self._folders)  # in which a flag of another file is looked up
+        self._sources = Sources(self._everywhere, lambda path, exc: self.repo.unreadable(path, exc))
+        self._packages: dict[frozenset[str], _Packages] = {}
+        self._loaders: dict[tuple[tuple[Path, ...], Version, Optional[str], frozenset[str]], Loader] = {}
+        self._pytest = PytestReader(self.repo, lambda path: self._sources.reader(path, pytest_file=True))
+
+    # -- environments ---------------------------------------------------------------------------------------------------
 
     def module_index(self, roots: Sequence[Path]) -> ModuleIndex:
-        """One :class:`ModuleIndex` per distinct root list for the whole scan: every entry of every workflow job used to build its own, resolving the roots and re-probing the file system for the same modules."""
-        key = tuple(roots)
-        if key not in self.indexes:
-            self.indexes[key] = ModuleIndex(roots)
-        return self.indexes[key]
+        """One :class:`ModuleIndex` per distinct root list for the whole scan: resolving the roots and probing the file system for the same modules is slow."""
+        key = tuple(dict.fromkeys(roots))
+        if key not in self._indexes:
+            self._indexes[key] = ModuleIndex(key, self._declared_names.is_declared, self._folders)
+            self._everywhere.extend(self._indexes[key].roots)
+        return self._indexes[key]
 
-    def imports_of(self, path: Path) -> list[ModuleImport]:
-        key = resolve_cached(path)
-        if key not in self.sources:
-            try:
-                source, tree = parse_source(key)
-                self.sources[key] = module_level_imports(tree, source.splitlines())
-            except SourceError as exc:
-                self.repo.problems.append(Finding(self.repo.rel(key), (exc.line if exc.line is not None else 1), RULE_UNPARSED, f"{exc.kind}: {exc.message}"))
-                self.sources[key] = []
-        return self.sources[key]
+    def _index(self, started: Started, *first: Path) -> ModuleIndex:
+        """Where an entry finds the modules of the repository: in *first*, on PYTHONPATH, and where the installed project comes from."""
+        return self.module_index([*first, *started.search_path(), *(base for one in (started.cwd, self.repo.root) for base in (one, one / "src"))])
 
-    def missing_distribution(self, module: str, available: frozenset[str]) -> Optional[str]:
-        """The extra-only distribution of *module* that nothing the job installed provides, else None."""
-        candidates = distributions(module, self.declared, self.name_map)
-        if any(c in available or c in self.declared.core for c in candidates):
+    def _installed(self, started: Started) -> _Packages:
+        names = frozenset(started.provided.available(started.python, started.system))
+        if names not in self._packages:
+            self._packages[names] = _Packages(self.declared, self.name_map, names)
+        return self._packages[names]
+
+    def _loader(self, index: ModuleIndex, started: Started) -> Loader:
+        packages = self._installed(started)
+        key = (tuple(index.roots), started.python, started.system, packages.installed)
+        if key not in self._loaders:
+            self._loaders[key] = Loader(self._sources, index, packages.provides, python=started.python, system=started.system)
+        return self._loaders[key]
+
+    # -- entries --------------------------------------------------------------------------------------------------------
+
+    def judge(self, job: Job) -> None:
+        for line, command, why in job.asides:
+            self.found.skip(job.key, line, command, why)
+        for line, command in job.delegated:
+            self.found.skip(job.key, line, command, "what it starts is not read")
+        self.systems[job.key] = {one.system for one in job.starts}
+        for started in job.starts:
+            entry = self._entry(job, started)
+            if entry is not None and (entry.files or entry.imports):
+                why_not = self._why_not(started)
+                if why_not:
+                    self.found.skip(job.key, started.line, started.command, why_not)
+                else:
+                    self._load(job, started, entry)
+
+    def _why_not(self, started: Started) -> str:
+        """Why nothing can be said about what a start finds installed, "" when that is known."""
+        provided = started.provided
+        if provided.unresolved:
+            return f"an install step cannot be read: {provided.unresolved[0]}"
+        if self.declared.project not in self._installed(started).installed | provided.projects:
+            return f"no step before it installs {self.declared.project!r}"
+        return "it is a probe, whose failure the job handles" if started.probe and started.start.kind == "code" else ""
+
+    def _entry(self, job: Job, started: Started) -> Optional[_Entry]:
+        """What *started* loads, None when it loads nothing that can be judged; the reason is noted unless there is nothing to judge."""
+        kind = started.start.kind
+        if kind == "pytest":
+            return self._pytest_entry(job, started) if self.include_pytest else None
+        try:
+            return self._script(started) if kind == "script" else self._code(started) if kind == "code" else self._module(started)
+        except LookupError as exc:
+            self.found.skip(job.key, started.line, started.command, str(exc.args[0]))
             return None
-        return next((c for c in candidates if c in self.declared.every_extra), None)
 
+    def _module(self, started: Started) -> Optional[_Entry]:
+        """``python -m a.b`` and a console script. A package from outside the repository has to be there itself."""
+        target = started.start.target
+        if not is_known(target):
+            raise LookupError("its name is known only to the running job")
+        index = self._index(started, started.cwd)
+        if target == "unittest":
+            return _Entry(index, self._unittest_files(index, started.start.args))
+        top = target.partition(".")[0]
+        home = index.home_of(top)
+        if home is None:
+            return None if ever_stdlib(top) else _Entry(index, imports=(ModuleImport(started.line, target),), place=self.repo.root / "-m")
+        found, end = self._folders.below(home, target)
+        if end is None:
+            raise LookupError(f"there is no module {target!r} in the repository")
+        files = list(found)
+        if started.start.kind == "import":
+            return _Entry(index, files)
+        if not end.name.endswith(".py") and "__main__.py" in self._folders.listed(end).files:
+            files.append(end / "__main__.py")
+        return _Entry(index, files, main=files[-1] if files else None)
 
-def _judge(run: _Run, workflow: str, job: str, entry: _Entry) -> None:
-    repo, declared, provided = run.repo, run.declared, entry.provided
-    if provided.unresolved or declared.project not in provided.dists:
-        return
-    roots = [entry.cwd, entry.cwd / "src", repo.root, repo.root / "src"]
-    starts = _start_files(run.module_index(roots), repo, entry, run.include_pytest)
-    if not starts:
-        return
-    index = run.module_index([*([p.parent for p in starts] if entry.kind == "script" else []), *roots])
-    parents, third = reach(index, starts, run.imports_of)
-    available = frozenset(provided.available(None))
-    missing = {module: run.missing_distribution(module, available) for module in {site.module for site in third}}
-    for site in third:
-        dist = missing[site.module]
+    def _unittest_files(self, index: ModuleIndex, args: Sequence[str]) -> list[Path]:
+        """The files of ``python -m unittest`` over module names and file paths."""
+        names = [re.sub(r"[\\/]", ".", arg.removesuffix(".py")) for arg in args if not arg.startswith("-") and is_known(arg)]
+        files = [path for name in names for path in index.resolve(name)]
+        if not files:
+            raise LookupError("the tests that unittest discovers are not followed")
+        return list(dict.fromkeys(files))
+
+    def _script(self, started: Started) -> _Entry:
+        target = started.start.target
+        if not is_known(target):
+            raise LookupError("its path is known only to the running job")
+        path = Path(os.path.normpath(started.cwd / target))
+        if not self.repo.inside(path):
+            raise LookupError("it lies outside the checkout")
+        if path.is_dir():
+            path = path / "__main__.py"
+        if not path.is_file():
+            raise LookupError("there is no such file in the repository")
+        return _Entry(self._index(started, path.parent, started.cwd), [path], main=path)
+
+    def _code(self, started: Started) -> Optional[_Entry]:
+        """``python -c "..."``, a heredoc, a step with ``shell: python``. A value of the running job can stand anywhere in it, also for a module name."""
+        text = re.sub(r"\x00[^\x00]*\x00", _HOLE, started.start.target)
+        place = started.cwd / "<code>"
+        index = self._index(started, started.cwd)
+        try:
+            reader = self._sources.code(place, text)
+        except (SyntaxError, ValueError):
+            raise LookupError("its code is not read: this interpreter cannot parse it") from None
+        known = (imp for imp in reader.imports if _HOLE not in imp.module and imp.module.partition(".")[0] not in reader.stubs)
+        imports = (imp._replace(line=started.line, names=tuple(name for name in imp.names if name != _HOLE)) for imp in known)
+        return _Entry(index, imports=tuple(imports), place=place)
+
+    def _pytest_entry(self, job: Job, started: Started) -> Optional[_Entry]:
+        """The test files of a pytest command, the conftests on their way and the plugins of the repository."""
+        near = self._loader(self._index(started), started)
+        found = self._pytest.collection(started.cwd, started.start.args, started.variable("PYTEST_ADDOPTS"), Env(started.python, started.system, near.has))
+        for why in found.unread:
+            self.found.skip(job.key, started.line, started.command, why)
+        homes = [self._folders.package_root(conftest) for conftest in found.conftests]
+        index = self._index(started, *found.paths, *homes, started.cwd)
+        plugins = [path for name in found.plugins for path in index.resolve(name)]
+        files = [path for one in [*found.conftests, *found.files] for path in (*self._folders.package_files(one), one)]
+        return _Entry(index, list(dict.fromkeys([*plugins, *files])), conftests=frozenset(found.conftests), plugins=frozenset(plugins))
+
+    # -- imports --------------------------------------------------------------------------------------------------------
+
+    def _load(self, job: Job, started: Started, entry: _Entry) -> None:
+        loader = self._loader(entry.index, started)
+        own, files = loader.steps_of(entry.place, entry.imports, main=True)
+        loading = loader.load([*files, *entry.files], main=entry.main, pytest_files=entry.conftests | entry.plugins)
+        judged = job.key, started.line, started.command
+        if judged not in self.found.judged:
+            self.found.judged.append(judged)
+        for need in own:
+            self._need(job, started, need, job.workflow, "")
+        for need in loading.needs:
+            if need.path not in entry.conftests:  # what a conftest itself imports is judged by the conftest gate
+                self._need(job, started, need, self.repo.rel(need.path), chain(loading.parents, need.path, entry.index))
+
+    def _need(self, job: Job, started: Started, need: Needed, file: str, way: str) -> None:
+        packages = self._installed(started)
+        names = packages.names(need.module)
+        if not packages.installed.isdisjoint(names):
+            return
+        dist = next((name for group in (self.declared.every_extra, self.declared.core) for name in names if name in group), None)
         if dist is None:
-            continue
-        gap = run.gaps.setdefault((workflow, job, dist), _Gap(workflow, job, entry.line, entry, dist, declared.extras_of(dist)))
-        if not any(known[:2] == (repo.rel(site.path), site.line) for known in gap.sites):
-            gap.sites.append((repo.rel(site.path), site.line, site.module, chain(parents, site.path, index)))
+            self.found.unmapped.setdefault(need.module, f"{file}:{need.line}")
+            return
+        key = job.workflow, job.name, dist
+        if key not in self.gaps:
+            self.gaps[key] = _Gap(job, started, dist, self._lacks(dist, started))
+        gap = self.gaps[key]
+        gap.rows.add((started.python, started.system))
+        if not any(known[:2] == (file, need.line) for known in gap.sites):
+            gap.sites.append((file, need.line, need.module, way))
+
+    def _lacks(self, dist: str, started: Started) -> str:
+        """The end of the message: what the install steps leave out, and what to do about it."""
+        provided, fails = started.provided, "ModuleNotFoundError when it starts"
+        if dist in provided.dists or dist in provided.synced:
+            return f"install {dist!r} only where its environment marker holds, which is not there: {fails}. Guard the import, or do not run the entry there"
+        if dist in self.declared.every_extra:
+            extras = ", ".join(repr(name) for name in self.declared.extras_of(dist))
+            return f"never provide {dist!r}, which only the {extras} extra declares: {fails}. Install that extra in the job, or make the import lazy or guarded"
+        reason = f" ({provided.doubts[0]})" if provided.doubts else ""
+        return f"leave out {dist!r}, a dependency of the project{reason}: {fails}. Install it in the job"
+
+
+_HOLE = "_a_value_of_the_running_job_"
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# the gate
+
+
+def scan_ci_entries(
+    root: Union[str, Path],
+    *,
+    name_map: Optional[Mapping[str, Any]] = None,
+    exclude: Iterable[str] = (),
+    include_pytest: bool = True,
+    acknowledge: Optional[Mapping[str, str]] = None,
+) -> EntryScan:
+    """Every entry of every workflow below *root*: the findings, what was judged, and what was not, with the reason.
+
+    *acknowledge* maps ``"<workflow file name>::<job id>"`` to the reason why what that job has installed cannot be seen here; the job is left out.
+    The ``pyproject.toml`` at *root* is required (``UnparsedFilesError`` without it)."""
+    base = Path(root)
+    declared = read_declared(base, base / "pyproject.toml")
+    repo = Repo(base.resolve())
+    run = _Run(repo, declared, dict(name_map or {}), include_pytest)
+    acknowledged = {job: str(why) for job, why in (acknowledge or {}).items() if str(why).strip()}
+    jobs, run.found.workflows = read_jobs(repo, tuple(exclude))
+    for job in jobs:
+        for started in job.starts if job.key in acknowledged else ():
+            run.found.skip(job.key, started.line, started.command, f"acknowledged: {acknowledged[job.key]}")
+        if job.key not in acknowledged:
+            run.judge(job)
+    for name in sorted(set(acknowledged) - {job.key for job in jobs}):
+        run.found.skip(name, 0, "", "acknowledged, but no workflow has such a job")
+    run.found.unreadable = list(dict.fromkeys(repo.problems))
+    findings = (gap.finding(run.systems[gap.job.key]) for gap in run.gaps.values())
+    run.found.findings = sorted(findings, key=lambda f: (f.path, f.line, f.message))
+    return run.found
+
+
+def _checked(scan: EntryScan, root: Union[str, Path], min_files: int, allow_unparsed: bool) -> list[Finding]:
+    """The findings of *scan*, once enough was read."""
+    if scan.unreadable and not allow_unparsed:
+        raise UnparsedFilesError(
+            f"{len(scan.unreadable)} file(s) could not be read or parsed, so they were not checked:\n  " + "\n  ".join(p.render() for p in scan.unreadable)
+        )
+    if scan.workflows < min_files:
+        raise EmptyScanError(f"only {scan.workflows} workflow file(s) read under {Path(root) / '.github' / 'workflows'}; expected at least {min_files}")
+    return scan.findings
 
 
 def find_ci_install_covers_entry_imports(
@@ -388,6 +444,7 @@ def find_ci_install_covers_entry_imports(
     name_map: Optional[Mapping[str, Any]] = None,
     exclude: Iterable[str] = (),
     include_pytest: bool = True,
+    acknowledge: Optional[Mapping[str, str]] = None,
     min_files: int = 1,
     allow_unparsed: bool = False,
 ) -> list[Finding]:
@@ -396,30 +453,8 @@ def find_ci_install_covers_entry_imports(
     ``min_files`` is the floor on workflow files read (``EmptyScanError`` below it); an unreadable workflow, pyproject or
     imported module raises ``UnparsedFilesError`` unless *allow_unparsed*. The ``pyproject.toml`` at *root* is required.
     """
-    base = Path(root)
-    declared = read_declared(base, base / "pyproject.toml")
-    repo = Repo(base.resolve())
-    skipped = tuple(exclude)
-    run = _Run(repo, declared, dict(name_map or {}), include_pytest)
-    read = 0
-    for path in workflow_files(base / ".github" / "workflows"):
-        rel = path.relative_to(base).as_posix()
-        if any(fragment in rel for fragment in skipped):
-            continue
-        entries = _job_entries(repo, path)
-        if entries is None:
-            continue
-        read += 1
-        for job, entry in entries:
-            _judge(run, rel, job, entry)
-    problems = list(repo.problems)
-    if problems and not allow_unparsed:
-        raise UnparsedFilesError(
-            f"{len(problems)} file(s) could not be read or parsed, so they were not checked:\n  " + "\n  ".join(p.render() for p in problems)
-        )
-    if read < min_files:
-        raise EmptyScanError(f"only {read} workflow file(s) read under {base / '.github' / 'workflows'}; expected at least {min_files}")
-    return sorted((gap.finding() for gap in run.gaps.values()), key=lambda f: (f.path, f.line, f.message))
+    scan = scan_ci_entries(root, name_map=name_map, exclude=exclude, include_pytest=include_pytest, acknowledge=acknowledge)
+    return _checked(scan, root, min_files, allow_unparsed)
 
 
 def assert_ci_install_covers_entry_imports(
@@ -428,25 +463,28 @@ def assert_ci_install_covers_entry_imports(
     name_map: Optional[Mapping[str, Any]] = None,
     exclude: Iterable[str] = (),
     include_pytest: bool = True,
+    acknowledge: Optional[Mapping[str, str]] = None,
     baseline_path: Optional[Union[str, Path]] = None,
     refresh: bool = False,
     min_files: int = 1,
     allow_unparsed: bool = False,
 ) -> None:
-    """Fail on a job whose entry imports an extra the job does not install; with *baseline_path*, only on new ones."""
-    found = find_ci_install_covers_entry_imports(
-        root, name_map=name_map, exclude=exclude, include_pytest=include_pytest, min_files=min_files, allow_unparsed=allow_unparsed
-    )
+    """Fail on a job whose entry imports an extra the job does not install; with *baseline_path*, only on new ones.
+
+    A green run says how many entries it judged, and which it did not, in its note and in the log."""
+    scan = scan_ci_entries(root, name_map=name_map, exclude=exclude, include_pytest=include_pytest, acknowledge=acknowledge)
+    found = _checked(scan, root, min_files, allow_unparsed)
     guidance = "install the extra the entry needs in that job, or make the module-level import lazy or guarded"
     if baseline_path is not None:
         baseline = Baseline(baseline_path, gate="ci_install_covers_entry_imports", refresh_command="PY_CI_SHARED_REFRESH=ci_install_covers_entry_imports")
         baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
-        return
-    if found:
+    elif found:
         raise AssertionError(
             f"{len(found)} CI job(s) run an entry that imports a package its install steps do not provide; {guidance}:\n  "
             + "\n  ".join(f.render() for f in found)
         )
+    add_note(scan.summary())
+    logger.info("ci_install_covers_entry_imports: %s", scan.summary())
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -545,13 +583,9 @@ def blocked_import_names(root: Union[str, Path], blocked_extras: Iterable[str], 
     if unknown:
         raise AssertionError(f"{base / 'pyproject.toml'} declares no extra named {unknown}; its extras are {sorted(declared.extras)}")
     dists = sorted(set().union(*(declared.extras[e] for e in wanted)) - declared.core) if wanted else []
-    names: set[str] = set()
-    tables: list[Mapping[str, Any]] = [dict(name_map or {}), BUILTIN_ALIASES, MORE_ALIASES]
+    names = set(installed_top_levels(tuple(dists)))
     for dist in dists:
-        names.add(re.sub(r"[-.]+", "_", dist))
-        for table in tables:
-            names.update(imp for imp, value in table.items() if dist in {norm(v) for v in ([value] if isinstance(value, str) else value)} and "." not in imp)
-    names.update(installed_top_levels(tuple(dists)))
+        names |= imports_of(dist, [dict(name_map or {}), BUILTIN_ALIASES, MORE_ALIASES])
     if not names:
         raise AssertionError(f"extras {wanted} add no distribution beyond the core dependencies, so nothing would be blocked")
     return sorted(names)
@@ -602,12 +636,15 @@ def assert_entry_imports_without_extras(
     ``python -m mypkg.nightly --dry-run``). Raises ``AssertionError`` with the tail of the traceback for each entry that
     does not exit 0. ``python_path`` defaults to the repo root and its ``src``; the interpreter is the running one.
     The entries are independent, so up to *workers* of them run at once (default: the CPU count, at most 4, because each interpreter
-    imports the whole package); the failures are reported in the order of *entries* whatever the schedule.
+    imports the whole package); the failures are reported in the order of *entries* whatever the schedule. An empty list of entries fails.
     """
+    if not entries:
+        raise AssertionError("no entry was given, so nothing would be started without the extras")
     base = Path(root).resolve()
     names = blocked_import_names(base, blocked_extras, name_map)
     paths = [str(p) for p in (python_path if python_path is not None else [base / "src", base])]
     env = {**os.environ, "PYTHONPATH": os.pathsep.join([*paths, os.environ.get("PYTHONPATH", "")]).strip(os.pathsep), "PYTHONIOENCODING": "utf-8"}
+
     def probe(entry: Union[str, Sequence[str]]) -> Optional[str]:
         kind, target, args = ("import", entry, []) if isinstance(entry, str) else ("run", entry[0], list(entry[1:]))
         proc = subprocess.run(

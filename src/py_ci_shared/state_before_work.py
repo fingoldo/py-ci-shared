@@ -33,8 +33,11 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, child_nodes, scan_python, walk
+from ._core import Baseline, Finding, ImportAliases, child_nodes, scan_python, walk
+from ._core.markers import has_marker, own_lines
+from ._core.shared_helpers import assigned
 from ._core.shared_helpers import final_name as _final
+from ._core.shared_helpers import final_name
 
 __all__ = ["RULE", "assert_state_before_work", "find_state_before_work"]
 
@@ -47,16 +50,8 @@ _CLOCKS = frozenset({"time", "monotonic", "perf_counter", "time_ns", "monotonic_
 _NOISE = frozenset({"print", "debug", "info", "warning", "warn", "error", "exception", "log", "isoformat", "strftime", "float", "int", "str", "round"})
 
 
-def _target_name(node: ast.AST) -> Optional[str]:
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        return node.attr
-    return None
-
-
-def _is_clock_value(value: ast.AST) -> bool:
-    return any(isinstance(n, ast.Call) and _final(n.func) in _CLOCKS for n in walk(value))
+def _is_clock_value(value: ast.AST, aliases: ImportAliases) -> bool:
+    return any(isinstance(n, ast.Call) and aliases.is_called(n, _CLOCKS) for n in walk(value))
 
 
 def _calls(stmt: ast.stmt) -> list:
@@ -79,7 +74,7 @@ def _restored(fn: ast.AST, name: str) -> bool:
             for part in [*node.handlers, *[ast.Module(body=node.finalbody, type_ignores=[])]]:
                 for sub in walk(part):
                     targets = sub.targets if isinstance(sub, ast.Assign) else [sub.target] if isinstance(sub, (ast.AugAssign, ast.AnnAssign)) else []
-                    if any(_target_name(t) == name for t in targets):
+                    if any(final_name(t) == name for t in targets):
                         return True
     return False
 
@@ -101,12 +96,13 @@ def _statement_lists(tree: ast.Module) -> Iterable:
             stack.extend(c for c in child_nodes(node) if isinstance(c, ast.stmt) and not isinstance(c, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)))
 
 
-def _classify(cur: ast.stmt, stamp: "re.Pattern[str]", counter: "re.Pattern[str]") -> tuple:
-    if isinstance(cur, ast.Assign) and len(cur.targets) == 1 and _is_clock_value(cur.value):
-        name = _target_name(cur.targets[0])
-        return ("stamp", name) if name and stamp.search(name) else (None, None)
+def _classify(cur: ast.stmt, stamp: "re.Pattern[str]", counter: "re.Pattern[str]", aliases: ImportAliases) -> tuple:
+    for target, value in assigned(cur):
+        name = final_name(target)
+        if name and stamp.search(name) and _is_clock_value(value, aliases):
+            return "stamp", name
     if isinstance(cur, ast.AugAssign) and isinstance(cur.op, ast.Add):
-        name = _target_name(cur.target)
+        name = final_name(cur.target)
         return ("counter", name) if name and counter.search(name) else (None, None)
     return None, None
 
@@ -114,16 +110,17 @@ def _classify(cur: ast.stmt, stamp: "re.Pattern[str]", counter: "re.Pattern[str]
 def _findings_in(parsed_tree: ast.Module, rel: str, lines: list, stamp: "re.Pattern[str]", counter: "re.Pattern[str]", work: frozenset) -> list:
     out: list = []
     seen: set = set()
+    aliases = ImportAliases.from_tree(parsed_tree)
     for fn, block in _statement_lists(parsed_tree):
         for cur, nxt in zip(block, block[1:]):
             if id(cur) in seen:
                 continue
-            kind, name = _classify(cur, stamp, counter)
+            kind, name = _classify(cur, stamp, counter, aliases)
             if kind is None or name is None:
                 continue
             nxt_calls = _calls(nxt)
             if kind == "stamp":
-                risky = [c for c in nxt_calls if _final(c.func) not in _CLOCKS and _final(c.func) not in _NOISE]
+                risky = [c for c in nxt_calls if not aliases.is_called(c, _CLOCKS) and not aliases.is_called(c, _NOISE)]
                 if not risky or _restored(fn, name):
                     continue
                 what = f"{_final(risky[0].func)}(...)"
@@ -132,7 +129,7 @@ def _findings_in(parsed_tree: ast.Module, rel: str, lines: list, stamp: "re.Patt
                 if not risky:
                     continue
                 what = f"{_final(risky[0].func)}(...)"
-            if any(MARKER in lines[n - 1] for n in (cur.lineno, cur.lineno - 1) if 0 < n <= len(lines)):
+            if has_marker(lines, MARKER, *own_lines(cur)):
                 continue
             seen.add(id(cur))
             out.append(
@@ -167,7 +164,7 @@ def find_state_before_work(
     stamp, counter, work = re.compile(stamp_regex), re.compile(counter_regex), frozenset(work_names)
     out: list[Finding] = []
     for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source.splitlines(), stamp, counter, work))
+        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.lines, stamp, counter, work))
     return sorted(out, key=lambda f: (f.path, f.line))
 
 
@@ -193,7 +190,7 @@ def assert_state_before_work(
         allow_unparsed=allow_unparsed,
         use_git=use_git,
     )
-    guidance = "write the stamp or counter after the work succeeded (or restore it in except/finally)"
+    guidance = "write the stamp or counter after the work succeeded (or restore it in except/finally); accept one with `# stamp-first-ok: <reason>`"
     if baseline_path is not None:
         baseline = Baseline(baseline_path, gate="state_before_work", refresh_command="PY_CI_SHARED_REFRESH=state_before_work")
         baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()

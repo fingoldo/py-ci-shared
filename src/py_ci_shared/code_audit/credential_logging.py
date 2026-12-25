@@ -1,4 +1,4 @@
-"""(internal) part of pyutilz.dev.code_audit; see package __init__ for docs."""
+"""(internal) part of py_ci_shared.code_audit; see package __init__ for docs."""
 
 from __future__ import annotations
 
@@ -7,8 +7,10 @@ import re
 from collections.abc import Sequence
 from pathlib import Path
 
+from .._core.shared_helpers import constant_of
 from .._core.unparse import unparse_stable
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes, is_line_exempt
+from .._core.vocabulary import SERIOUS_LOG_METHODS
 
 __all__ = ["scan_credential_shaped_log_args"]
 
@@ -61,7 +63,7 @@ def _is_credential_name(name: str) -> bool:
     return True
 
 
-def _credential_names_in(arg: ast.AST) -> set[str]:
+def _credential_names_in(arg: ast.AST, tree: ast.Module) -> set[str]:
     """Credential-shaped names reachable from one logged argument expression.
 
     Covers a bare Name or attribute, a name inside an f-string or a ``.format``/``%`` operand (any
@@ -83,9 +85,9 @@ def _credential_names_in(arg: ast.AST) -> set[str]:
         elif isinstance(node, ast.Dict):
             keys = list(node.keys)
         for key in keys:
-            text = _str_constant(key)
-            if text is not None and _is_credential_name(text):
-                out.add(text)
+            text = constant_of(key, tree)
+            if text is not None and isinstance(text.value, str) and _is_credential_name(text.value):
+                out.add(text.value)
     return out
 
 
@@ -101,8 +103,8 @@ def _redacting_assignments(tree: ast.AST) -> "list[tuple[int, str]]":
     return [
         (node.lineno, target.id if isinstance(target, ast.Name) else target.attr)
         for node in walk_tree(tree)
-        if isinstance(node, ast.Assign) and _REDACT_HINT_RE.search(unparse_stable(node.value))
-        for target in node.targets
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None and _REDACT_HINT_RE.search(unparse_stable(node.value))
+        for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
         if isinstance(target, (ast.Name, ast.Attribute))
     ]
 
@@ -136,20 +138,20 @@ def _kwargs_dump_calls(tree: ast.AST) -> "set[int]":
     return found
 
 
-def _unredacted_names(call: ast.Call, assignments: "list[tuple[int, str]]") -> set[str]:
+def _unredacted_names(call: ast.Call, assignments: "list[tuple[int, str]]", tree: ast.Module) -> set[str]:
     """The credential names that reach the log in clear: each argument is judged by itself, and a name is cleared by a redacted
     copy bound to it in the few lines above the call."""
     names: set[str] = set()
     for arg in [*call.args, *(keyword.value for keyword in call.keywords)]:
         if _REDACT_HINT_RE.search(unparse_stable(arg)):
             continue
-        names |= _credential_names_in(arg)
+        names |= _credential_names_in(arg, tree)
         if _dumps_kwargs(arg):
             names.add("kwargs")
     return names - {name for line, name in assignments if call.lineno - _REDACT_ASSIGN_WINDOW <= line < call.lineno}
 
 
-_LOG_METHODS = frozenset({"debug", "info", "warning", "warn", "error", "exception", "critical", "log"})
+_LOG_METHODS = SERIOUS_LOG_METHODS | {"debug", "info", "warn", "log"}
 
 
 def _is_logger_receiver(receiver: ast.expr) -> bool:
@@ -205,7 +207,7 @@ def scan_credential_shaped_log_args(
                 continue
             if not _is_logger_receiver(node.func.value):
                 continue
-            credential_names = _unredacted_names(node, assignments) | ({"kwargs"} if id(node) in dumps else set())
+            credential_names = _unredacted_names(node, assignments, tree) | ({"kwargs"} if id(node) in dumps else set())
             if not credential_names or is_line_exempt(src_lines, node.lineno, "credential_shaped_log_arg"):
                 continue
             line_text = _line_text(src_lines, node.lineno)

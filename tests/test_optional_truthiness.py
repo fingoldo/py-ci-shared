@@ -33,6 +33,20 @@ class TestFindTruthinessTests:
         assert len(findings) == 1
         assert "`limit`" in findings[0]
 
+    @pytest.mark.parametrize(
+        ("line", "annotation"),
+        [
+            ("from typing import Optional as _Optional", "_Optional[int]"),
+            ("from typing import Union as U", "U[int, None]"),
+            ("import typing as t", "t.Optional[float]"),
+            ("from decimal import Decimal as D", "D | None"),
+            ("from typing import Optional as Maybe", "'Maybe[int]'"),
+        ],
+    )
+    def test_a_renamed_import_is_the_same_type(self, tmp_path, line, annotation):
+        path = _module(tmp_path, f"{line}\ndef read(limit: {annotation} = None):\n    if limit:\n        return\n")
+        assert len(find_truthiness_tests(path)) == 1
+
     def test_is_not_none_is_accepted(self, tmp_path):
         path = _module(
             tmp_path,
@@ -337,6 +351,28 @@ class TestAttributeTruthiness:
         """mlframe _cb_gpu_monitor.py:391; `total_iterations` is not a budget name and stays out (BOUND_NAMES)."""
         assert _attr(tmp_path, {"m.py": MONITOR}) == [("m.py:10", "self.time_budget_s")]
 
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "self.time_budget_s, self.other = time_budget_s, other",
+            "self.time_budget_s = self.other = time_budget_s",
+            "self.time_budget_s: _Optional[float] = time_budget_s",
+        ],
+    )
+    def test_every_spelling_that_stores_the_budget_is_read(self, tmp_path, body):
+        source = f"""
+            from typing import Optional as _Optional
+
+            class Monitor:
+                def __init__(self, time_budget_s: _Optional[float] = None, other: str = ""):
+                    {body}
+
+                def check(self, elapsed):
+                    if self.time_budget_s and elapsed > self.time_budget_s:
+                        return "stop"
+        """
+        assert _attr(tmp_path, {"m.py": source}) == [("m.py:9", "self.time_budget_s")]
+
     def test_a_custom_name_pattern_widens_it(self, tmp_path):
         found = _attr(tmp_path, {"m.py": MONITOR}, bound_names=r"total|budget")
         assert found == [("m.py:10", "self.time_budget_s"), ("m.py:14", "self.total_iterations")]
@@ -571,13 +607,11 @@ def test_bound_names(name, bound):
     assert bool(BOUND_NAMES.search(name)) is bound
 
 
-def test_an_unparseable_string_annotation_is_logged_at_warning(caplog):
+def test_an_unparseable_string_annotation_is_logged_at_warning(tmp_path, caplog):
     """A union written as text that does not parse is kept as one opaque member, and that must be visible, not debug-only."""
-    import ast
     import logging
 
-    from py_ci_shared.optional_truthiness import _union_members
-
-    with caplog.at_level(logging.WARNING, logger="py_ci_shared.optional_truthiness"):
-        assert _union_members(ast.Constant(value="int |")) == ["int |"]
-    assert any(record.levelno == logging.WARNING for record in caplog.records)
+    path = _module(tmp_path, 'def read(limit: "int |" = None):\n    if limit:\n        return\n')
+    with caplog.at_level(logging.WARNING, logger="py_ci_shared"):
+        assert find_truthiness_tests(path) == []
+    assert any(record.levelno == logging.WARNING and "'int |' does not parse" in record.getMessage() for record in caplog.records)

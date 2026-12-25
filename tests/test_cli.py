@@ -6,7 +6,7 @@ import json
 import os
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Union
+from typing import Optional, Union
 
 import pytest
 
@@ -111,6 +111,33 @@ class TestResolveKwargs:
 
         kwargs = resolve_kwargs(gate, {"md_files": ["README.md"], "tests_dir": "tests", "pattern": "x"}, tmp_path)
         assert kwargs == {"md_files": [tmp_path / "README.md"], "tests_dir": tmp_path / "tests", "pattern": "x"}
+
+    @pytest.mark.parametrize(
+        ("annotation", "given", "expected"),
+        [
+            ("frozenset[str]", ["a", "b"], frozenset({"a", "b"})),
+            ("'frozenset[str] | None'", ["a"], frozenset({"a"})),
+            ("Optional[FrozenSet[str]]", ["a"], frozenset({"a"})),
+            (Optional[frozenset[str]], ["a"], frozenset({"a"})),  # the objects themselves, in a module without `from __future__ import annotations`
+            (frozenset, ["a"], frozenset({"a"})),
+            ("AbstractSet[str]", ["a"], frozenset({"a"})),
+            ("set[str]", ["a"], {"a"}),
+            ("typing.Set[str]", ["a"], {"a"}),
+            ("frozenset[tuple[str | None, str]]", [["messages", "create"]], frozenset({("messages", "create")})),
+            ("Sequence[str] | frozenset[str]", ["a"], ["a"]),
+            ("Collection[str]", ["a"], ["a"]),
+            ("list[set[str]]", ["a"], ["a"]),
+            ("frozenset[str]", "a", "a"),
+        ],
+    )
+    def test_a_list_for_a_parameter_that_takes_a_set_becomes_one(self, tmp_path, annotation, given, expected):
+        def gate(names) -> None:  # type: ignore[no-untyped-def]
+            ...
+
+        gate.__annotations__["names"] = annotation
+        names = resolve_kwargs(gate, {"names": given}, tmp_path)["names"]
+        assert names == expected
+        assert type(names) is type(expected)
 
     def test_an_unknown_key_names_the_signature(self, tmp_path):
         def gate(root: "Path") -> None: ...
@@ -277,6 +304,12 @@ class TestAudit20261003:
         assert "PASS  naive_utcnow" in capsys.readouterr().out
         assert cli.main(["run", "nope", "--repo", str(repo)]) == 2
         assert "enabled: naive_utcnow" in capsys.readouterr().err
+
+
+def test_run_all_with_nothing_enabled_says_how_to_enable_a_gate(tmp_path, capsys):
+    assert cli.main(["run-all", "--repo", str(_repo(tmp_path, "[tool.py_ci_shared]\nenable = []\n"))]) == 2
+    told = capsys.readouterr().err
+    assert 'enable = ["name"]' in told and "[tool.py_ci_shared.gates.<name>]" in told and "`py-ci-shared list`" in told
 
 
 def _takes_files(files: "list[Path]") -> None:

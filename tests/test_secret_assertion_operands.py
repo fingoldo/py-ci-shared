@@ -35,6 +35,12 @@ OFFENDERS = {
     "copied_environment": "import os\ndef test_a():\n    env = dict(os.environ)\n    assert env == {}\n",
     "closure": 'import os\ndef test_a():\n    dsn = os.getenv("SECRET")\n    def check():\n        assert dsn\n    check()\n',
     "loop_over_items": 'import os\ndef test_a():\n    for k, v in os.environ.items():\n        assert v != "x"\n',
+    "environ_renamed": 'from os import environ as env\ndef test_a():\n    assert "K" not in env\n',
+    "getenv_renamed": 'from os import getenv as read\ndef test_a():\n    assert read("API_TOKEN") == "v"\n',
+    "resolver_renamed": "from dashboard.db import dsn_or_none as current\ndef test_a():\n    assert current() is None\n",
+    "annotated_name": 'import os\ndef test_a():\n    dsn: str = os.environ["DSN"]\n    assert dsn == "x"\n',
+    "unpacked_name": 'import os\ndef test_a():\n    dsn, port = os.environ["DSN"], 1\n    assert dsn == "x"\n',
+    "full_width_letter": 'import os\ndef test_a():\n    assert os.\uff45nviron["DSN"] == "x"\n',
 }
 
 SAFE = {
@@ -168,8 +174,8 @@ def _mutant(old: str, new: str) -> types.ModuleType:
 @pytest.mark.parametrize(
     ("old", "new", "case"),
     [
-        ("        if _is_environ(node):\n            return True\n", "        if _is_environ(node):\n            return False\n", "environ_membership"),
-        ("(name is not None and RESOLVER_NAME.fullmatch(name))", "False", "resolver_named_like_one"),
+        ("        if _is_environ(node, self.aliases):\n            return True\n", "        if _is_environ(node, self.aliases):\n            return False\n", "environ_membership"),
+        ("bool(RESOLVER_NAME.fullmatch(name))", "False", "resolver_named_like_one"),
         ("[node.test] + ([node.msg] if node.msg is not None else [])", "[node.test]", "secret_in_the_message"),
         ('node.func.attr.startswith("assert")', "False", "unittest_style"),
     ],
@@ -197,3 +203,18 @@ def test_a_scopes_nodes_come_from_the_shared_scope_index_and_its_bindings_are_co
     nodes = sum(len(scope.nodes) for scope in iter_scopes(ast.parse(source)))
     assert len(calls) <= nodes  # one _bindings call per own node of every scope, however many rounds the fixed point takes
     assert not hasattr(gate, "own_nodes")
+
+
+LITERALS = {
+    "a compared password": ('assert os.environ["DSN"] == "postgresql://user:hunter2@host/db"', 'os.environ["DSN"]', "hunter2"),
+    "a default": ('assert os.getenv("API_TOKEN", "hunter2") == other', "API_TOKEN", "hunter2"),
+    "a message": ('assert os.environ["DSN"], "got hunter2"', "DSN", "hunter2"),
+}
+
+
+@pytest.mark.parametrize(("statement", "kept", "withheld"), LITERALS.values(), ids=LITERALS)
+def test_a_finding_names_the_variable_and_never_quotes_a_literal(statement, kept, withheld):
+    found = gate.offenders_in_source(f"import os\ndef test_a(other):\n    {statement}\n")
+    assert len(found) == 1
+    shown = repr(found).replace("\\", "").replace("'", '"')
+    assert kept.replace("'", '"') in shown and withheld not in shown

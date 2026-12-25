@@ -7,9 +7,10 @@ hand-editing its ``.pre-commit-config.yaml``.
 
 WHAT. For each hook that runs at the ``pre-push`` stage and whose command is heavy (pytest, mypy, ``py_ci_shared.mypy_gate``, tox, nox,
 pyright, ``py-ci-shared run-all``, or a command containing an ``--also`` substring), the ``entry:`` becomes
-``python -m host_gate_lock --label <hook id> --min-headroom-gib N -- <the old entry>``. Comments and every other line are kept
-byte for byte. Hooks already behind the lock, quoted or literal-block entries (their shell meaning would change) and non-heavy hooks are left alone;
-the first two are reported.
+``python -m host_gate_lock --label <hook id> --min-headroom-gib N -- <the old entry>``. Comments, line endings and every other line are kept
+byte for byte. Hooks already behind the lock and non-heavy hooks are left alone. A heavy hook the tool cannot rewrite is reported and left for a hand
+edit: a quoted or literal-block entry (its shell meaning would change), and a hook that also runs at a commit stage, where a wait for the lock would hold
+git's index lock (no ``stages`` at all means every stage).
 
 A repository whose config never mentions ``py_ci_shared`` is skipped as a whole: it is not one of ours, and a wrapped hook on a machine without
 the ``host-gate-lock`` package cannot start, which is a gate that fails closed on every push.
@@ -26,24 +27,27 @@ from __future__ import annotations
 import argparse
 import difflib
 import re
+import shlex
 import sys
-import textwrap
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
+import yaml
+
+from ._core.rewrite import rewrite_file
 from .gate_integrity import _program_tokens, _split
+from .install_safe_hook import OLD_STAGES, hook_types_in_use
 
 __all__ = ["HEAVY_PROGRAMS", "Wrapped", "assert_pre_push_hooks_under_lock", "find_unwrapped", "main", "wrap_text"]
 
 HEAVY_PROGRAMS = frozenset({"pytest", "mypy", "py_ci_shared.mypy_gate", "tox", "nox", "pyright"})
 _LOCK = "python -m host_gate_lock"
 _LINE_LIMIT = 140
-_HOOK_START = re.compile(r"^(?P<indent>\s*)-\s+id:\s*(?P<id>[^\s#]+)")
-_REPO_START = re.compile(r"^\s*-\s+repo:")
-_ENTRY = re.compile(r"^(?P<indent>\s*)entry:\s*(?P<value>.*?)\s*$")
-_STAGES = re.compile(r"^\s*stages:\s*\[(?P<stages>[^\]]*)\]")
+#: Stages that git runs while it holds ``.git/index.lock``: a hook that waits there blocks every other git command in the clone.
+_COMMIT_STAGES = frozenset({"pre-commit", "pre-merge-commit", "prepare-commit-msg", "commit-msg"})
+_INDENTED_LINE = re.compile(r"^([ \t]+)\S", re.MULTILINE)
 
 
 @dataclass
@@ -64,97 +68,136 @@ def _is_heavy(command: str, also: Sequence[str]) -> bool:
     return tokens[0] in HEAVY_PROGRAMS or (tokens[0] == "py-ci-shared" and "run-all" in tokens[1:])
 
 
-def _hook_ranges(lines: list[str]) -> list[tuple[int, int, str]]:
-    """``(first line, end line, hook id)`` of every hook block."""
-    starts = [(i, m.group("id")) for i, line in enumerate(lines) if (m := _HOOK_START.match(line))]
-    repos = [i for i, line in enumerate(lines) if _REPO_START.match(line)]
-    ranges = []
-    for n, (start, hook_id) in enumerate(starts):
-        later = [s for s, _ in starts[n + 1 :]] + [r for r in repos if r > start]
-        ranges.append((start, min(later) if later else len(lines), hook_id))
-    return ranges
+def _pair(node: Optional[yaml.Node], name: str) -> Optional[tuple[yaml.Node, yaml.Node]]:
+    """The key and value nodes of *name* in a mapping node."""
+    if not isinstance(node, yaml.MappingNode):
+        return None
+    return next(((key, value) for key, value in node.value if key.value == name), None)
 
 
-def _stages(lines: list[str], start: int, end: int) -> list[str]:
-    for line in lines[start:end]:
-        found = _STAGES.match(line)
-        if found:
-            return [s.strip() for s in found.group("stages").split(",") if s.strip()]
-    return []
+def _items(node: Optional[yaml.Node], name: str) -> list[yaml.Node]:
+    """The items of the sequence under *name*, whichever way YAML spells it (``[a, b]`` on one line or several, or ``- a`` lines)."""
+    pair = _pair(node, name)
+    return list(pair[1].value) if pair is not None and isinstance(pair[1], yaml.SequenceNode) else []
 
 
-def _entry_span(lines: list[str], start: int, end: int) -> Optional[tuple[int, int, re.Match[str]]]:
-    """The ``entry:`` line of a hook block and the line after its last content line (a block scalar's body follows it)."""
-    for i in range(start, end):
-        found = _ENTRY.match(lines[i])
-        if not found:
-            continue
-        stop = i + 1
-        indent = len(found.group("indent"))
-        while stop < end and (not lines[stop].strip() or len(lines[stop]) - len(lines[stop].lstrip()) > indent):
-            stop += 1
-        while stop > i + 1 and not lines[stop - 1].strip():
-            stop -= 1
-        return i, stop, found
-    return None
+def _stages(node: Optional[yaml.Node], name: str) -> list[str]:
+    return [OLD_STAGES.get(str(item.value), str(item.value)) for item in _items(node, name)]
+
+
+def _hooks(root: Optional[yaml.Node]) -> Iterator[yaml.Node]:
+    for repo in _items(root, "repos"):
+        yield from _items(repo, "hooks")
+
+
+def _why_not_wrapped(stages: list[str]) -> Optional[str]:
+    """Why a heavy hook with these stages must not wait for the lock, or None."""
+    if stages and not _COMMIT_STAGES.intersection(stages):
+        return None
+    where = "it names no stages, so it runs at commit too" if not stages else f"it also runs at {', '.join(s for s in stages if s in _COMMIT_STAGES)}"
+    return f"{where}, where waiting for the lock would hold git's index lock; give it `stages: [pre-push]`"
 
 
 def _wrapper(hook_id: str, min_headroom_gib: float) -> str:
-    return f"{_LOCK} --label {hook_id} --min-headroom-gib {min_headroom_gib:g} --"
+    return f"{_LOCK} --label {shlex.quote(hook_id)} --min-headroom-gib {min_headroom_gib:g} --"
 
 
-def _wrap_plain(indent: str, wrapper: str, command: str) -> list[str]:
-    one_line = f"{indent}entry: {wrapper} {command}"
-    if len(one_line) <= _LINE_LIMIT:
-        return [one_line]
-    body = textwrap.wrap(command, width=_LINE_LIMIT - len(indent) - 2, break_long_words=False, break_on_hyphens=False)
-    return [f"{indent}entry: >-", f"{indent}  {wrapper}", *[f"{indent}  {part}" for part in body]]
+def _one_line(command: str) -> str:
+    """*command* with its line breaks folded, and every other space as it is: two of them inside quotes are part of an argument."""
+    return re.sub(r"[ \t]*\r?\n\s*", " ", command).strip()
 
 
-def _wrap_one(lines: list[str], span: tuple[int, int, re.Match[str]], hook_id: str, gib: float) -> Optional[list[str]]:
-    """The replacement lines for one hook's entry, or None when its form cannot be wrapped safely."""
-    first, stop, found = span
-    indent, value = found.group("indent"), found.group("value")
-    wrapper = _wrapper(hook_id, gib)
-    if value.startswith(">"):
-        body = lines[first + 1 : stop]
-        pad = re.match(r"\s*", body[0]).group(0) if body else indent + "  "  # type: ignore[union-attr]
-        return [lines[first], f"{pad}{wrapper}", *body]
-    if value.startswith(("|", '"', "'", "&", "*", "!")) or not value:
+def _folded(command: str, width: int) -> list[str]:
+    """*command* cut into lines for a folded block. It is cut only at single spaces, since those are what the block puts back."""
+    lines: list[str] = []
+    for word in re.split(r"(?<![ \t]) (?![ \t])", command):
+        if lines and len(lines[-1]) + 1 + len(word) <= width:
+            lines[-1] += f" {word}"
+        else:
+            lines.append(word)
+    return lines
+
+
+def _edit(text: str, key: yaml.Node, entry: yaml.ScalarNode, wrapper: str, flow: bool) -> Optional[tuple[int, int, str]]:
+    """``(start, end, new text)`` in *text* that puts *wrapper* before the entry's command, or None when its form cannot be wrapped safely. *flow* says that the
+    hook is written in braces, where no block can stand."""
+    after_key = text.index(":", key.end_mark.index) + 1
+    if text[after_key:].lstrip(" \t")[:1] in ("&", "*", "!") or entry.style in ("'", '"', "|"):
         return None
-    return _wrap_plain(indent, wrapper, value)
+    line_end = text.find("\n", entry.end_mark.index)
+    line_end = len(text) if line_end < 0 else line_end
+    if entry.style == ">":
+        body = text.index("\n", entry.start_mark.index) + 1
+        newline = "\r\n" if text[body - 2] == "\r" else "\n"
+        pad = _INDENTED_LINE.search(text, body)
+        return (body, body, f"{pad.group(1)}{wrapper}{newline}") if pad else None
+    command = _one_line(text[entry.start_mark.index : entry.end_mark.index])  # a plain entry may go on over several lines, and all of them are the command
+    tail = text[entry.end_mark.index : line_end]  # a trailing comment, and the CR of a CRLF line
+    if flow or key.start_mark.column + len(f"entry: {wrapper} {command}{tail.rstrip()}") <= _LINE_LIMIT:
+        return after_key, line_end, f" {wrapper} {command}{tail}"
+    carriage = "\r" if tail.endswith("\r") else ""
+    pad_text = " " * (key.start_mark.column + 2)
+    parts = _folded(command, _LINE_LIMIT - len(pad_text))
+    lines = [f" >-{tail.rstrip()}", f"{pad_text}{wrapper}", *[f"{pad_text}{part}" for part in parts]]
+    return after_key, line_end, f"{carriage}\n".join(lines) + carriage
 
 
-def _entry_command(lines: list[str], span: tuple[int, int, re.Match[str]]) -> str:
-    first, stop, found = span
-    value = found.group("value")
-    if value.startswith((">", "|")):
-        return " ".join(part.strip() for part in lines[first + 1 : stop])
-    return value.strip().strip("\"'")
+def _hook_data(config: Any) -> list[dict[str, Any]]:
+    """The hooks of a parsed configuration, in the order of :func:`_hooks`."""
+    repos = config.get("repos") if isinstance(config, dict) else None
+    lists = [repo.get("hooks") for repo in repos if isinstance(repo, dict)] if isinstance(repos, list) else []
+    return [hook for hooks in lists if isinstance(hooks, list) for hook in hooks]
+
+
+def _only_wraps(text: str, edit: tuple[int, int, str], number: int, wrapper: str) -> bool:
+    """Whether *edit* puts *wrapper* before the command of the hook with that *number*, and changes nothing else that YAML reads in *text*."""
+    old = yaml.safe_load(text)
+    try:
+        new = yaml.safe_load(text[: edit[0]] + edit[2] + text[edit[1] :])
+    except yaml.YAMLError:  # best-effort: False is the answer
+        return False
+    before, after = _hook_data(old), _hook_data(new)
+    if len(before) != len(after):
+        return False
+    command, wrapped = before[number].get("entry"), after[number].get("entry")
+    after[number]["entry"] = command
+    return new == old and _one_line(str(wrapped)) == f"{wrapper} {_one_line(str(command))}"
 
 
 def wrap_text(text: str, min_headroom_gib: float = 30.0, also: Sequence[str] = ()) -> tuple[str, Wrapped]:
-    """*text* (a ``.pre-commit-config.yaml``) with its heavy pre-push hooks behind the lock, and what was done."""
-    lines = text.split("\n")
+    """*text* (a ``.pre-commit-config.yaml``) with its heavy pre-push hooks behind the lock, and what was done.
+
+    Raises ``yaml.YAMLError`` for a text that is not YAML: such a config has no hooks to judge, which must not read as "nothing to wrap".
+    """
+    root = yaml.compose(text, Loader=yaml.SafeLoader)
+    default = _stages(root, "default_stages")
+    push_hook_installed = "pre-push" in hook_types_in_use(yaml.safe_load(text))
     report = Wrapped(done=[], skipped=[])
-    for start, end, hook_id in reversed(_hook_ranges(lines)):
-        if "pre-push" not in _stages(lines, start, end):
+    edits: list[tuple[int, int, str]] = []
+    for number, hook in enumerate(_hooks(root)):
+        name, entry = _pair(hook, "id"), _pair(hook, "entry")
+        if name is None or entry is None or not isinstance(entry[1], yaml.ScalarNode):
             continue
-        span = _entry_span(lines, start, end)
-        if span is None:
+        hook_id = str(name[1].value)
+        stages = _stages(hook, "stages") or default
+        if "pre-push" not in stages and (stages or not push_hook_installed):
             continue
-        command = _entry_command(lines, span)
+        command = entry[1].value
         if "host_gate_lock" in command or not _is_heavy(command, also):
             continue
-        replacement = _wrap_one(lines, span, hook_id, min_headroom_gib)
-        if replacement is None:
-            report.skipped.append(f"{hook_id}: entry is quoted or a literal block; wrap it by hand")
+        why = _why_not_wrapped(stages)
+        wrapper = _wrapper(hook_id, min_headroom_gib)
+        edit = None if why else _edit(text, *entry, wrapper, bool(getattr(hook, "flow_style", False)))
+        if edit is not None and not _only_wraps(text, edit, number, wrapper):
+            why, edit = "its entry is written in a way that this tool cannot rewrite; wrap it by hand", None
+        if edit is None:
+            report.skipped.append(f"{hook_id}: {why or 'its entry is quoted, a literal block or an alias; wrap it by hand'}")
             continue
-        lines[span[0] : span[1]] = replacement
+        edits.append(edit)
         report.done.append(hook_id)
-    report.done.reverse()
-    report.skipped.reverse()
-    return "\n".join(lines), report
+    for start, end, new in sorted(edits, reverse=True):
+        text = text[:start] + new + text[end:]
+    return text, report
 
 
 def find_unwrapped(text: str, also: Sequence[str] = ()) -> list[str]:
@@ -169,7 +212,7 @@ def assert_pre_push_hooks_under_lock(config_path: Path, also: Sequence[str] = ()
     For a consumer's meta test. Heavy means what :data:`HEAVY_PROGRAMS` and *also* say; fix a failure with
     ``python -m py_ci_shared.wrap_prepush_hooks <checkout> --write``.
     """
-    names = find_unwrapped(config_path.read_bytes().decode("utf-8").replace("\r\n", "\n"), also)
+    names = find_unwrapped(config_path.read_bytes().decode("utf-8"), also)
     if names:
         raise AssertionError(
             f"heavy pre-push hooks outside the host gate lock in {config_path.name}: {names}. Concurrent pre-push runs exhaust the Windows commit limit; "
@@ -193,14 +236,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if "py_ci_shared" not in old:
         sys.stderr.write(f"wrap_prepush_hooks: {path} never mentions py_ci_shared, so its hooks may not be able to import the lock; skipped\n")
         return 2
-    new, report = wrap_text(old.replace("\r\n", "\n"), args.min_headroom_gib, args.also)
-    sys.stdout.writelines(difflib.unified_diff(old.replace("\r\n", "\n").splitlines(keepends=True), new.splitlines(keepends=True), "a/" + path.name, "b/" + path.name))
+    try:
+        new, report = wrap_text(old, args.min_headroom_gib, args.also)
+    except yaml.YAMLError as exc:
+        sys.stderr.write(f"wrap_prepush_hooks: {path} is not valid YAML, nothing was changed: {' '.join(str(exc).split())}\n")
+        return 2
+    before, after = (side.replace("\r\n", "\n").splitlines(keepends=True) for side in (old, new))
+    sys.stdout.writelines(difflib.unified_diff(before, after, "a/" + path.name, "b/" + path.name))
     for note in report.skipped:
         sys.stderr.write(f"wrap_prepush_hooks: {note}\n")
+    if args.write and report.done:
+        try:
+            rewrite_file(path, old.encode("utf-8"), new.encode("utf-8"))
+        except OSError as exc:
+            sys.stderr.write(f"wrap_prepush_hooks: nothing was written: {exc}\n")
+            return 2
     verb = "rewrote" if args.write else "would rewrite (dry run, nothing written)"
     sys.stdout.write(f"wrap_prepush_hooks: {verb} {len(report.done)} hook(s): {', '.join(report.done) or '-'}\n")
-    if args.write and report.done:
-        path.write_bytes(new.encode("utf-8"))
     return 0
 
 

@@ -47,6 +47,7 @@ from pathlib import Path
 from ._core.paths import display_root
 from ._core import DEFAULT_EXCLUDE, SourceError, iter_files, parse_source, read_source, relative_posix
 from ._core.node_index import walk as _fast_walk
+from ._core.source import text_lines
 
 __all__ = ["LayerRule", "assert_layering", "find_layering_violations"]
 
@@ -201,7 +202,7 @@ def _python_targets(path: Path, repo_root: Path, package_roots: "dict[str, str]"
 
 def _text_targets(path: Path, repo_root: Path, package_roots: "dict[str, str]") -> Iterator[tuple[int, str]]:
     text = _strip_comments(read_source(path))
-    for i, line in enumerate(text.splitlines(), start=1):
+    for i, line in enumerate(text_lines(text), start=1):
         raw = None
         for pattern in _IMPORT_RES:
             m = pattern.search(line)

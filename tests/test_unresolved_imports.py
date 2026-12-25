@@ -380,3 +380,33 @@ def test_the_module_scope_nodes_are_collected_once_per_tree(tmp_path, monkeypatc
     assert module._star_import_sources(tree, "pkg.mod", is_package=False) == ["os"]
     assert {"X", "Y", "f", "sys"} <= module._bound_names(tree)
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "consumer",
+    [
+        "from pytest import raises as fails\nwith fails(ImportError):\n    from pkg.absent import thing\n",
+        "import pytest\nwith pytest.raises(expected_exception=ImportError):\n    from pkg.absent import thing\n",
+        "import unittest\nclass T(unittest.TestCase):\n  def test(self):\n    with self.assertRaises(ImportError):\n      from pkg.absent import thing\n",
+        "from contextlib import suppress as ignoring\nwith ignoring(ImportError):\n    from pkg.absent import thing\n",
+    ],
+)
+def test_a_failure_is_expected_in_every_spelling(tmp_path, consumer):
+    root = _pkg(tmp_path, "pkg", {"__init__.py": "", "consumer.py": consumer})
+    assert _scan(root) == []
+    (root / "pkg" / "consumer.py").write_text(consumer.replace("ImportError", "ValueError"), encoding="utf-8")
+    assert len(_scan(root)) == 1
+
+
+@pytest.mark.parametrize(
+    "facade",
+    [
+        "__getattr__, __dir__, __all__ = attach(__name__)\n",
+        "from ._lazy import __getattr__\n",
+        "import sys\nsys.modules[__name__] = make()\n",
+        "globals().setdefault('a', 1)\n",
+    ],
+)
+def test_a_module_that_gets_its_names_at_run_time_is_not_judged(tmp_path, facade):
+    files = {"__init__.py": "", "_lazy.py": "def __getattr__(name): ...\n", "facade.py": facade, "consumer.py": "from pkg.facade import a\n"}
+    assert _scan(_pkg(tmp_path, "pkg", files)) == []

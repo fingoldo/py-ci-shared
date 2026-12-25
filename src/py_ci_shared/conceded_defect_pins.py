@@ -7,7 +7,8 @@ turns the test red, and the fix gets reverted to make it green. Seven such tests
 The phrases are common in honest tests too (a docstring explaining WHY a value is lossy while asserting it is within a
 bound), so this is a report with a count ratchet, not a failure per site. The companion convention: a deliberately pinned
 known defect lives in a test named ``test_known_defect_<id>_...``, which the scan accepts, and whose id an open audit
-finding names.
+finding names. ``# comment-cites-ok: <reason>`` on the ``def`` line, or alone above it, says that the words describe correct
+behaviour.
 
 Usage from a repository's meta tests::
 
@@ -26,6 +27,7 @@ from pathlib import Path
 
 from ._core import UnparsedFilesError, scan_python
 from ._core.node_index import walk as _fast_walk
+from ._core.markers import has_marker, own_lines
 
 __all__ = ["ConcededPin", "CONCESSION_RE", "find_conceded_defect_pins"]
 
@@ -36,7 +38,7 @@ CONCESSION_RE = re.compile(
 _KNOWN_DEFECT_PREFIX = "test_known_defect_"
 #: A reasoned per-test waiver (audit 41-T7): on the ``def`` line or the comment lines directly above it, the concession words
 #: describe correct behaviour. The reason must be non-empty. It clears that one test only.
-_CITES_OK_RE = re.compile(r"#\s*comment-cites-ok:\s*\S")
+_CITES_OK = "comment-cites-ok"
 
 
 class ConcededPin:
@@ -92,13 +94,13 @@ def find_conceded_defect_pins(files: Iterable[Path], repo_root: Path) -> list[Co
         raise UnparsedFilesError("could not read or parse, so conceded pins in them were not counted:\n  " + "\n  ".join(p.render() for p in scan.unparsed))
     for parsed in scan:
         tree, rel = parsed.tree, parsed.rel
-        lines = parsed.source.splitlines()
+        lines = parsed.lines
         for func in (n for n in _fast_walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
             if not func.name.startswith("test_") or func.name.startswith(_KNOWN_DEFECT_PREFIX):
                 continue
-            above = _comment_lines_above(lines, func.lineno)
-            if _CITES_OK_RE.search(lines[func.lineno - 1] + "\n" + above):
+            if has_marker(lines, _CITES_OK, *own_lines(func)):
                 continue
+            above = _comment_lines_above(lines, func.lineno)
             prose = (ast.get_docstring(func) or "") + "\n" + above
             match = CONCESSION_RE.search(prose)
             if match is None:

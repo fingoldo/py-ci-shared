@@ -143,3 +143,14 @@ def test_stray_arguments_are_refused_not_ignored(capsys):
 
     assert setup_env.main(["--force"]) == 2
     assert "takes no arguments" in capsys.readouterr().err
+
+
+def test_the_arguments_of_the_command_line_are_read(monkeypatch, capsys):
+    """``main()`` without a list used to ignore them: ``python -m py_ci_shared.setup_env --help`` changed the user's environment."""
+    written: list[str] = []
+    for name in ("_set_windows", "_set_macos", "_set_linux", "_append_to_shell_profile"):
+        monkeypatch.setattr(setup_env, name, written.append)
+    monkeypatch.setattr(sys, "argv", ["setup_env", "--help"])
+    assert setup_env.main() == 2
+    assert "takes no arguments; got: --help" in capsys.readouterr().err
+    assert written == []

@@ -15,7 +15,6 @@ entry there (the predictable-temp-path class of defect).
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 import os
 import time
@@ -23,7 +22,9 @@ from pathlib import Path
 from typing import Optional
 from collections.abc import Iterable
 
-from .._core.baseline import replace_file
+from .._core.corpus import git_ignored
+from .._core.cache_files import drop_old_entries, read_cache_json, user_cache_dir, write_cache_json
+from .._core.inputs import interpreter_identity
 from .._core.source import read_bytes_cached
 from ._base import Finding
 
@@ -58,8 +59,7 @@ def _load_store() -> None:
     _store, _store_dir, _store_dirty = {}, directory, False
     _used.clear()
     try:
-        with open(directory / _STORE_FILE, "r", encoding="utf-8") as handle:
-            document = json.load(handle)
+        document = read_cache_json(directory / _STORE_FILE)
         if isinstance(document, dict):
             _store = {path: entry for path, entry in document.items() if isinstance(entry, list) and len(entry) == 3}
     except (OSError, ValueError):  # best-effort: a missing or damaged file only costs the hashing it was saving
@@ -73,12 +73,8 @@ def _save_store() -> None:
         return
     if len(_store) > _STORE_MAX_ENTRIES:
         _store = {path: entry for path, entry in _store.items() if path in _used}
-    target = _store_dir / _STORE_FILE
     try:
-        tmp = target.with_suffix(f".{os.getpid()}.tmp")
-        with open(tmp, "w", encoding="utf-8") as handle:
-            json.dump(_store, handle)
-        replace_file(tmp, target)
+        write_cache_json(_store_dir / _STORE_FILE, _store)
         _store_dirty = False
     except OSError as exc:
         logger.warning("code-audit digest memo not written (%s); the next run hashes again", exc)
@@ -109,13 +105,12 @@ def _file_digest(full: "os.PathLike[str] | str", stat: os.stat_result) -> Option
     return digest
 
 
-def _signature(root: Path, exclude_dirs: frozenset[str]) -> str:
-    """One digest over (relative path, content hash) of every regular file under *root* outside *exclude_dirs*, in sorted order.
+def _digests_below(root: Path, exclude_dirs: frozenset[str]) -> list[tuple[str, str]]:
+    """(relative path, content hash) of every regular file under *root* outside *exclude_dirs*.
 
     Walked with ``os.scandir`` and plain strings: a ``DirEntry`` carries the size and modification time the directory listing already returned (no ``stat`` call of its own on Windows), where the
     previous ``os.walk`` plus ``Path(...).stat()`` plus ``relative_to`` per file made three syscalls and three ``Path`` objects for each of them. Symbolic links to directories are listed and not entered, as ``os.walk`` does.
     """
-    _load_store()
     entries: list[tuple[str, str]] = []
     stack: list[tuple[str, str]] = [(os.fspath(root), "")]
     while stack:
@@ -123,7 +118,7 @@ def _signature(root: Path, exclude_dirs: frozenset[str]) -> str:
         try:
             with os.scandir(top) as scan:
                 listing = list(scan)
-        except OSError:  # swallow-ok: as os.walk, a directory that cannot be listed is skipped
+        except OSError:  # swallow-ok: the scan itself raises for a directory that cannot be listed
             continue
         for entry in listing:
             try:
@@ -144,6 +139,17 @@ def _signature(root: Path, exclude_dirs: frozenset[str]) -> str:
             digest = _file_digest(entry.path, stat)
             if digest is not None:
                 entries.append((f"{rel}{entry.name}", digest))
+    return entries
+
+
+def _signature(root: Path, exclude_dirs: frozenset[str], *, of_a_checkout: bool = True) -> str:
+    """One digest over the path and the content of every file that a scan of *root* can read. With *of_a_checkout* also over whether git ignores the file: that
+    can change while everything below *root* stays the same."""
+    _load_store()
+    entries = _digests_below(root, exclude_dirs)
+    if of_a_checkout:
+        ignored = git_ignored(root, [name for name, _ in entries])
+        entries = [(name, f"{digest} ignored" if name in ignored else digest) for name, digest in entries]
     entries.sort()
     return hashlib.sha256(repr(entries).encode("utf-8")).hexdigest()
 
@@ -157,29 +163,25 @@ def cache_key(root: Path, selected: Iterable[str], exclude_dirs: frozenset[str],
     consumers = tuple(sorted(str(c.resolve()) for c in consumer_roots))
     signature = (
         _signature(root, exclude_dirs),
-        _signature(_PACKAGE_DIR, frozenset({"__pycache__"})),
+        _signature(_PACKAGE_DIR, frozenset({"__pycache__"}), of_a_checkout=False),
         tuple((c, _signature(Path(c), exclude_dirs)) for c in consumers),
     )
     _save_store()
-    description = (str(root.resolve()), tuple(sorted(selected)), tuple(sorted(exclude_dirs)), consumers)
+    # What one Python version cannot parse another can, so each interpreter has an entry of its own.
+    description = (str(root.resolve()), tuple(sorted(selected)), tuple(sorted(exclude_dirs)), consumers, interpreter_identity())
     digest = hashlib.sha256(repr(description).encode("utf-8")).hexdigest()
     return digest, signature
 
 
 def _cache_dir() -> Path:
     """The per-user memo directory, created on first use and private to its owner on POSIX."""
-    path = Path.home() / ".cache" / "pyutilz-code-audit"
-    path.mkdir(parents=True, exist_ok=True)
-    if os.name == "posix":
-        os.chmod(path, 0o700)
-    return path
+    return user_cache_dir("pyutilz-code-audit")
 
 
 def load(digest: str, signature: tuple) -> Optional[tuple[list[Finding], dict[str, str]]]:
     """The stored ``(findings, failed)`` for *digest* when its signature still matches, else None."""
     try:
-        with open(_cache_dir() / f"{digest}.json", "r", encoding="utf-8") as handle:
-            document = json.load(handle)
+        document = read_cache_json(_cache_dir() / f"{digest}.json")
         if document["signature"] != _as_json(signature):
             return None
         findings = [Finding(**entry) for entry in document["findings"]]
@@ -197,11 +199,9 @@ def store(digest: str, signature: tuple, findings: list[Finding], failed: dict[s
         "failed": dict(failed),
     }
     try:
-        target = _cache_dir() / f"{digest}.json"
-        tmp = target.with_suffix(".tmp")
-        with open(tmp, "w", encoding="utf-8") as handle:
-            json.dump(document, handle)
-        replace_file(tmp, target)
+        directory = _cache_dir()
+        drop_old_entries(directory)
+        write_cache_json(directory / f"{digest}.json", document)
     except OSError as exc:
         logger.warning("code-audit scan cache not written (%s); the next run scans again", exc)
 

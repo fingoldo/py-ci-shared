@@ -100,3 +100,42 @@ def test_core_load_accepts_matching_or_absent_gate(tmp_path: Path) -> None:
     assert Baseline(path, gate="B").load()[0] == {"k": 1}
     path2 = _write(tmp_path / "c.json", {"entries": {"k": {"count": 1, "note": "r"}}})
     assert Baseline(path2, gate="B").load()[0] == {"k": 1}
+
+
+# 42-U6: the documented refusal of a blank note works; a shape that holds no notes stays valid.
+def test_findings_ratchet_rejects_a_blank_note(tmp_path: Path) -> None:
+    path = _write(tmp_path / "b.json", {"accepted": {"a": "reason", "b": "  "}})
+    with pytest.raises(BaselineError, match="1 entry with an empty note: 'b'"):
+        findings_ratchet(["a", "b"], path)
+
+
+@pytest.mark.parametrize("data", [["a", "b"], {"a": 1, "b": 1}])
+def test_findings_ratchet_accepts_a_baseline_without_notes(tmp_path: Path, data: object) -> None:
+    assert findings_ratchet(["a", "b"], _write(tmp_path / "b.json", data)) == ([], [])
+
+
+# 42-U16: pruning one fixed entry must not demand a reason for every entry that was accepted without one.
+@pytest.mark.parametrize(
+    ("data", "kept"),
+    [
+        (["a", "b"], {"count": 1}),
+        ({"a": 1, "b": 1}, {"count": 1}),
+        ({"entries": {"a": {"count": 1}, "b": {"count": 1}}}, {"count": 1}),
+        ({"entries": {"a": {"count": 1, "note": ""}, "b": {"count": 1, "note": ""}}}, {"count": 1, "note": ""}),
+    ],
+)
+def test_a_shrinking_refresh_keeps_what_an_entry_had(tmp_path: Path, data: object, kept: object) -> None:
+    path = _write(tmp_path / "b.json", data)
+    baseline = Baseline(path, gate="g")
+    assert baseline.enforce(["a", "b"]).ok
+    assert baseline.enforce(["a"], refresh=True).refreshed
+    outcome = baseline.enforce(["a"])
+    assert outcome.ok, outcome.unjustified
+    assert json.loads(path.read_text(encoding="utf-8"))["entries"] == {"a": kept}
+
+
+def test_a_growing_refresh_marks_only_the_new_entry(tmp_path: Path) -> None:
+    path = _write(tmp_path / "b.json", {"entries": {"a": {"count": 1, "note": ""}, "b": {"count": 1, "note": "kept"}}})
+    Baseline(path, gate="g").regenerate(["a", "b", "c"], grow=True)
+    notes = {key: entry["note"] for key, entry in json.loads(path.read_text(encoding="utf-8"))["entries"].items()}
+    assert notes["a"] == "" and notes["b"] == "kept" and is_unjustified(notes["c"])

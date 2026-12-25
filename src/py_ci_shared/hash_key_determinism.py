@@ -36,7 +36,11 @@ from typing import Any, Optional, Union
 
 from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ParsedFile, ScanResult, child_nodes, scan_python
 from ._core.node_index import walk as _fast_walk
+from ._core.markers import has_marker, own_lines
+from ._core.shared_helpers import argument, assigned_names
+from ._core.source import spelled_out
 from ._gate_run import enforce_findings
+from ._core.vocabulary import TEST_DIR_NAMES
 
 __all__ = ["REFRESH_FLAG", "assert_hash_keys_are_deterministic", "find_unsorted_hash_keys"]
 
@@ -52,8 +56,8 @@ _WIRE_SINK_NAMES = frozenset(
 )
 _WIRE_KEYWORDS = frozenset({"data", "content", "body"})
 _MAP_KEY_METHODS = frozenset({"get", "setdefault", "pop", "add", "__contains__"})
-_MARKER = re.compile(r"#\s*unsorted-ok:\s*\S")
-_DEFAULT_EXCLUDE = frozenset({"tests", "test", "testing"})
+_MARKER = "unsorted-ok"
+_DEFAULT_EXCLUDE = TEST_DIR_NAMES | {"testing"}
 _NESTED = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
 _FunctionNode = Union[ast.FunctionDef, ast.AsyncFunctionDef, ast.Module]
 
@@ -130,6 +134,7 @@ class _Scope:
 
 def _sink_reason(dumps: ast.Call, scope: _Scope, aliases: ImportAliases, tainted_names: dict[str, str]) -> Optional[str]:
     node: ast.AST = dumps
+    below = node
     while id(node) in scope.parents:
         parent = scope.parents[id(node)]
         if isinstance(parent, ast.Call) and node is not parent.func and _is_hash_sink(parent, aliases):
@@ -144,20 +149,23 @@ def _sink_reason(dumps: ast.Call, scope: _Scope, aliases: ImportAliases, tainted
             and node is parent.args[0]
         ):
             return f"used as the key of {unparse_stable(parent.func)}(...)"
-        if isinstance(parent, ast.Assign) and len(parent.targets) == 1 and isinstance(parent.targets[0], ast.Name):
-            target = parent.targets[0].id
-            if _KEY_NAME.search(target):
-                return f"assigned to key variable `{target}`"
-            return tainted_names.get(target)
+        for name in _names_of(parent, node, below):
+            if _KEY_NAME.search(name):
+                return f"assigned to key variable `{name}`"
+            if name in tainted_names:
+                return tainted_names[name]
         if isinstance(parent, (ast.stmt,)):
             return None
-        node = parent
+        below, node = node, parent
     return None
 
 
 def _is_wire_call(call: ast.Call) -> bool:
     leaf = call.func.attr if isinstance(call.func, ast.Attribute) else (call.func.id if isinstance(call.func, ast.Name) else "")
-    return leaf in _WIRE_SINK_NAMES or any(kw.arg in _WIRE_KEYWORDS for kw in call.keywords)
+    if leaf in _WIRE_SINK_NAMES:
+        return True
+    # ``sha256(data=...)`` hashes: a hash takes its input under the same name as a request takes its body
+    return not _HASHY_NAME.search(leaf) and any(kw.arg in _WIRE_KEYWORDS for kw in call.keywords)
 
 
 def _wire_names(scope: _Scope) -> frozenset[str]:
@@ -169,17 +177,25 @@ def _wire_names(scope: _Scope) -> frozenset[str]:
     return frozenset(names)
 
 
+def _names_of(statement: ast.AST, node: ast.AST, below: ast.AST) -> "list[str]":
+    """The names that *statement* binds to what the climb came from: of ``key, payload = str(k), json.dumps(v)`` only ``payload`` gets the dump."""
+    pairs = list(assigned_names(statement))
+    own = [name for name, value in pairs if value is node or value is below]
+    return own or ([] if any(isinstance(value, ast.AST) and isinstance(node, (ast.Tuple, ast.List)) for _, value in pairs) else [name for name, _ in pairs])
+
+
 def _is_exact_bytes(dumps: ast.Call, scope: _Scope, wire: frozenset[str]) -> bool:
     node: ast.AST = dumps
+    below = node
     while id(node) in scope.parents:
         parent = scope.parents[id(node)]
         if isinstance(parent, ast.Call) and node is not parent.func and _is_wire_call(parent):
             return True
-        if isinstance(parent, ast.Assign) and len(parent.targets) == 1 and isinstance(parent.targets[0], ast.Name):
-            return parent.targets[0].id in wire
+        if any(name in wire for name in _names_of(parent, node, below)):
+            return True
         if isinstance(parent, ast.stmt):
             return False
-        node = parent
+        below, node = node, parent
     return False
 
 
@@ -201,16 +217,17 @@ def _scope_findings(f: ParsedFile, fn: _FunctionNode, aliases: ImportAliases, li
     where = getattr(fn, "name", "<module>")
     out: list[Finding] = []
     for n in scope.nodes:
-        if not (isinstance(n, ast.Call) and n.args):
+        name = (aliases.qualified_name(n.func) or "") if isinstance(n, ast.Call) else ""
+        if not isinstance(n, ast.Call) or name not in _DUMPS or _sorts_keys(n, name):
             continue
-        name = aliases.qualified_name(n.func) or ""
-        if name not in _DUMPS or _sorts_keys(n, name) or _order_is_the_value(n.args[0]):
+        payload = argument(n, 0, "obj")
+        if payload is None or _order_is_the_value(payload):
             continue
-        if 1 <= n.lineno <= len(lines) and _MARKER.search(lines[n.lineno - 1]):
+        if has_marker(lines, _MARKER, *own_lines(n)):
             continue
         reason = _sink_reason(n, scope, aliases, tainted)
         if reason is not None and not _is_exact_bytes(n, scope, wire):
-            out.append(Finding(f.rel, n.lineno, RULE, f"{where}: `{name}({unparse_stable(n.args[0])[:60]})` without key sorting is {reason}"))
+            out.append(Finding(f.rel, n.lineno, RULE, f"{where}: `{name}({unparse_stable(payload)[:60]})` without key sorting is {reason}"))
     return out
 
 
@@ -225,10 +242,10 @@ def find_unsorted_hash_keys(
     scan = scan_python(root, exclude=DEFAULT_EXCLUDE | frozenset(exclude_parts), use_git=use_git)
     findings: list[Finding] = []
     for f in scan:
-        if "dumps" not in f.source:
+        if "dumps" not in spelled_out(f.source):
             continue  # a finding starts at a json/orjson/simplejson/ujson/rapidjson dumps call, which spells dumps under any import alias
         aliases = ImportAliases.from_tree(f.tree)
-        lines = f.source.splitlines()
+        lines = f.lines
         scopes: list[_FunctionNode] = [f.tree, *(n for n in _fast_walk(f.tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)))]
         for fn in scopes:
             findings.extend(_scope_findings(f, fn, aliases, lines))
@@ -261,5 +278,5 @@ def assert_hash_keys_are_deterministic(
         baseline_path=baseline_path,
         refresh=refresh,
         request=request,
-        guidance="pass sort_keys=True (orjson: option=orjson.OPT_SORT_KEYS) so equal values hash equally",
+        guidance="pass sort_keys=True (orjson: option=orjson.OPT_SORT_KEYS) so equal values hash equally; accept one with `# unsorted-ok: <reason>`",
     )

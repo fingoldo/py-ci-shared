@@ -1,4 +1,4 @@
-"""(internal) part of pyutilz.dev.code_audit; see package __init__ for docs.
+"""(internal) part of py_ci_shared.code_audit; see package __init__ for docs.
 
 A test that asserts on the TEXT of the code under test instead of running it. The rule lives in py-ci-shared
 (``py_ci_shared.source_text_claims``), which judges every spelling of the practice and reports every site this scanner did;

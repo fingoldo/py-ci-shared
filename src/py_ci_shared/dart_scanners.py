@@ -90,7 +90,7 @@ Reader = Callable[[str], str]
 
 from ._core.shared_helpers import line_of_index as _line_of
 from ._dart_source import (  # noqa: F401  # the scanners' shared helpers
-    _balanced_body,
+    balanced_body,
     _enclosing_calls,
     _enclosing_semantics_args,
     _key,
@@ -110,7 +110,7 @@ def _method_bodies(source: str, name_pattern: str) -> list[tuple[int, str]]:
         brace = source.find("{", m.end())
         if brace == -1:
             continue
-        out.append((m.start(), _balanced_body(source, brace)))
+        out.append((m.start(), balanced_body(source, brace)))
     return out
 
 
@@ -144,7 +144,7 @@ def scan_painter_animation(files: Iterable[str], read: Reader) -> dict:
                 brace = body.find("{", loop.end())
                 if brace == -1:
                     continue
-                loop_body = _balanced_body(body, brace)
+                loop_body = balanced_body(body, brace)
                 if _ALLOC_IN_LOOP.search(loop_body):
                     found[_key(found, rel)] = (
                         f"Paint()/Path() allocated inside a loop inside paint() (line " f"{_line_of(clean, start)}) - one allocation per iteration per frame"
@@ -192,7 +192,7 @@ def scan_repaint_isolation(files: Iterable[str], read: Reader) -> dict:
                 f"in the file - everything painted beneath it repaints every frame"
             )
         for ab in _ANIMATED_BUILDER.finditer(clean):
-            body = _balanced_body(clean, clean.find("(", ab.end() - 1), "(", ")")
+            body = balanced_body(clean, clean.find("(", ab.end() - 1), "(", ")")
             if _EXPENSIVE_CHILD.search(body) and "child:" not in body:
                 found[_key(found, rel)] = (
                     f"AnimatedBuilder rebuilding an image with no `child:` slot (line "
@@ -256,7 +256,7 @@ def scan_hardcoded_ui_strings(
         lower = rel.lower()
 
         for em in _ENUM_HEAD.finditer(clean):
-            body = _balanced_body(clean, clean.find("{", em.end() - 1))
+            body = balanced_body(clean, clean.find("{", em.end() - 1))
             # Only the constant list, which ends at the first `;`. A Dart enum may carry methods,
             # and a log message inside one of them is not a display string.
             constants = body.split(";", 1)[0]
@@ -335,17 +335,17 @@ def _definition_body(clean: str, name: str) -> str | None:
     """The body of ``class <name>`` or of a function ``Widget <name>(...)`` in *clean*, or None."""
     m = re.search(r"\bclass\s+" + re.escape(name) + r"\b[^{]*\{", clean)
     if m:
-        return _balanced_body(clean, m.end() - 1)
+        return balanced_body(clean, m.end() - 1)
     m = re.search(r"\bWidget\s+" + re.escape(name) + r"\s*\(", clean)
     if m is None:
         return None
-    after_params = m.end() + len(_balanced_body(clean, m.end() - 1, "(", ")")) + 1
+    after_params = m.end() + len(balanced_body(clean, m.end() - 1, "(", ")")) + 1
     tail = clean[after_params:]
     if tail.lstrip().startswith("=>"):
         end = tail.find(";")
         return tail if end == -1 else tail[:end]
     brace = tail.find("{")
-    return _balanced_body(tail, brace) if brace != -1 else None
+    return balanced_body(tail, brace) if brace != -1 else None
 
 
 def _guarantees_aa_target(body: str) -> bool:
@@ -385,7 +385,7 @@ def _inline_text_exemption(source: str, clean: str, start: int) -> str | None:
         return None
     if len(marker.group(1).strip()) < _INLINE_REASON_MIN_CHARS:
         return "the inline-text marker gives no reason"
-    args = _balanced_body(_mask_strings(clean), clean.find("(", start), "(", ")")
+    args = balanced_body(_mask_strings(clean), clean.find("(", start), "(", ")")
     child = re.search(r"\bchild:", args)
     widgets = {m.group(1) for m in _CALLEE.finditer(args[child.end() :])} if child else set()
     others = sorted(widgets - _TEXT_ONLY_CALLEES)
@@ -408,7 +408,7 @@ def _report_small_target(found: dict[str, str], rel: str, source: str, clean: st
 def _check_spinner_labels(found: dict[str, str], rel: str, clean: str, masked: str) -> None:
     """CircularProgressIndicator with no semanticsLabel of its own or on an enclosing Semantics."""
     for m in _SPINNER.finditer(clean):
-        body = _balanced_body(clean, clean.find("(", m.end() - 1), "(", ")")
+        body = balanced_body(clean, clean.find("(", m.end() - 1), "(", ")")
         # A Semantics(label:) wrapper already names it; adding semanticsLabel as well would
         # announce the same thing twice, which is the defect the tooltip rule below catches.
         # The wrapper is found by bracket nesting, not a character window: a label far above
@@ -426,7 +426,7 @@ def _check_tappables(found: dict[str, str], rel: str, source: str, clean: str, m
     """Tap-target size, announced role and onTap/onDoubleTap rules for every tappable widget in one file."""
     defines_tap_helper = any(name in rel for name in _TAP_TARGET_HELPER_FILES)
     for m in _TAPPABLE.finditer(clean):
-        body = _balanced_body(clean, clean.find("(", m.end() - 1), "(", ")")
+        body = balanced_body(clean, clean.find("(", m.end() - 1), "(", ")")
         if not _ON_TAP.search(body) or defines_tap_helper:
             continue
         window_start = max(0, m.start() - 600)
@@ -463,7 +463,7 @@ def _check_build_helper_context(found: dict[str, str], rel: str, clean: str) -> 
         # The parameter list, not "up to the next brace": a named-parameter group opens with
         # `{` immediately after `(`, so slicing to the first brace cut the very text this rule
         # is about.
-        params = _balanced_body(clean, m.end() - 1, "(", ")")
+        params = balanced_body(clean, m.end() - 1, "(", ")")
         if _NAMED_CONTEXT_PARAM.search(params):
             found[_key(found, rel)] = (
                 f"_build helper takes BuildContext as a NAMED parameter (line "
@@ -852,7 +852,7 @@ def _test_blocks(source: str) -> Iterator[tuple[str, str, int]]:
     masked = _mask_strings(source)
     for match in re.finditer(r"\b(testWidgets|test)\(", masked):
         start = match.end() - 1
-        body = "(" + _balanced_body(masked, start, "(", ")") + ")"
+        body = "(" + balanced_body(masked, start, "(", ")") + ")"
         name_match = re.search(r"['\"](.+?)['\"]", source[start : start + len(body)], re.DOTALL)
         yield (name_match.group(1)[:70] if name_match else "?"), body, _line_of(source, start)
 
@@ -906,7 +906,7 @@ def scan_double_error_reports(
     for rel in files:
         clean = _strip_comments(read(rel))
         for m in _CATCH_HEAD.finditer(clean):
-            body = _balanced_body(clean, m.end() - 1)
+            body = balanced_body(clean, m.end() - 1)
             if logger_call in body and recorder_call in body:
                 found[_key(found, rel)] = (
                     f"one failure reported twice, {logger_call} and {recorder_call} in one catch "

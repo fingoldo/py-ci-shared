@@ -10,8 +10,9 @@ from pathlib import Path
 import pytest
 
 from py_ci_shared._core import DEFAULT_EXCLUDE, CorpusError, iter_files, relative_posix
-from py_ci_shared._core.corpus import clear_listing_cache, iter_files_pruned
-from py_ci_shared._core.git import git_env
+from py_ci_shared._core.corpus import clear_listing_cache, git_ignored, iter_files_pruned
+from py_ci_shared._core.errors import ConfigError
+from py_ci_shared._core.git import TIMEOUT_ENV_VAR, git_env
 
 needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
 
@@ -123,6 +124,23 @@ class TestGit:
         _touch(tmp_path, "scratch/a.py")
         assert _rels(tmp_path / "scratch", iter_files(tmp_path / "scratch")) == ["a.py"]
         assert _rels(tmp_path, iter_files(tmp_path, ("*.py",))) == []  # control: from the repo root it IS ignored
+
+
+@needs_git
+@pytest.mark.parametrize("value", ["60s", "2m", "0"])
+def test_a_mistyped_git_timeout_is_an_error_and_never_the_walk(tmp_path, monkeypatch, value):
+    """The walk reads what git ignores, so a typo in this setting changed the files that every gate judges, without a word."""
+    _git_init(tmp_path)
+    _touch(tmp_path, "a.py", "scratch/old_copy.py")
+    (tmp_path / ".gitignore").write_text("scratch/\n", encoding="utf-8")
+    assert _rels(tmp_path, iter_files(tmp_path)) == ["a.py"]
+    clear_listing_cache()
+    monkeypatch.setenv(TIMEOUT_ENV_VAR, value)
+    with pytest.raises(ConfigError, match=TIMEOUT_ENV_VAR):
+        iter_files(tmp_path)
+    with pytest.raises(ConfigError, match=TIMEOUT_ENV_VAR):
+        git_ignored(tmp_path, ["a.py", "scratch/old_copy.py"])
+    assert _rels(tmp_path, iter_files(tmp_path, use_git=False)) == ["a.py", "scratch/old_copy.py"]
 
 
 def test_relative_posix_never_raises(tmp_path):

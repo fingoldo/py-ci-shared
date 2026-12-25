@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import ast
 import logging
+import os
+from functools import partial
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -269,3 +271,48 @@ CORPUS_SCAN_EXEMPT_REASONS: dict[str, str] = {
     "stale_comment_age": "ages comments through blame, which needs commit history a fixture directory does not have",
 }
 _SRC_DIR = Path(__file__).resolve().parents[1] / "src" / "py_ci_shared"
+
+
+#: A file with these encodings is binary to git, so it has no line endings to check.
+_BINARY_TO_GIT = frozenset({"committed_line_endings"})
+
+
+@pytest.mark.parametrize("encoding", ["utf16", "nul"])
+@pytest.mark.parametrize("gate", sorted(CANARIES))
+def test_a_file_in_another_encoding_never_turns_the_violation_into_a_pass(gate: str, encoding: str, tmp_path: Path) -> None:
+    """The gate still reports the file, or fails on it: it never calls a file clean that it did not read."""
+    if gate in _BINARY_TO_GIT:
+        pytest.skip("a blob with a NUL byte and no byte-order mark is binary, and binary blobs are not judged")
+    if gate == "tracked_secret_shapes":
+        pytest.skip("its canary writes the secret into a UTF-8 placeholder when it runs; test_tracked_secret_shapes.py reads the other encodings")
+    c = CANARIES[gate]
+    base = CANARY_DIR / gate / "violation"
+    for number, original in enumerate(_files(base)):
+        d = _materialize(gate, "violation", tmp_path / str(number))
+        _copy(CANARY_DIR / gate / "clean", d / "beside")  # so that the floor of an empty corpus cannot hide the case
+        rel = Path(original.relative_to(base).as_posix()[: -len(SUFFIX)])
+        data = original.read_bytes()
+        (d / rel).write_bytes(data.decode("utf-8-sig").encode("utf-16") if encoding == "utf16" else b"\x00" + data)
+        failure = _outcome(partial(c.run, d))
+        assert failure is not None, f"{gate} passes over {rel} as {encoding}"
+
+
+@pytest.mark.parametrize("gate", sorted(CANARIES))
+def test_a_folder_that_cannot_be_listed_never_turns_the_violation_into_a_pass(gate: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    if gate in ("committed_line_endings", "tracked_secret_shapes"):
+        pytest.skip("reads the git index, not the folders")
+    if gate == "conceded_defect_pins":
+        pytest.skip("its canary lists the files itself and hands them to a finder")
+    c = CANARIES[gate]
+    d = _materialize(gate, "violation", tmp_path)
+    base = CANARY_DIR / gate / "violation"
+    locked = {os.path.normcase(str(d / original.relative_to(base).parent)) for original in _files(base)}
+    real = os.scandir
+
+    def scandir(path: object = ".") -> object:
+        if os.path.normcase(os.path.abspath(os.fspath(path))) in locked:  # type: ignore[call-overload]
+            raise PermissionError(13, "locked by the test", str(path))
+        return real(path)  # type: ignore[call-overload]
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    assert _outcome(lambda: c.run(d)) is not None, f"{gate} passes when the folder of its violation cannot be listed"

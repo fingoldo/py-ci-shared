@@ -5,6 +5,9 @@ A raw ``UPDATE``/``DELETE`` sent through ``execute`` (or ``exec_driver_sql``, or
 The nearest correct code is the same statement whose result the function reads ``rowcount`` from. Migrations, test code and ``batch_*`` scripts are excluded:
 their bulk statements are intended and run once.
 
+The statement is read where the call names it: ``sql = "UPDATE ..."`` above ``execute(sql)`` is the same statement, at module level too, also inside
+``text(...)``, ``SQL(...)`` or ``dedent(...)``. A name that is bound in more than one place (a statement built in several steps) is not followed.
+
 Usage in a consumer's meta test::
 
     from py_ci_shared.raw_write_row_count import assert_raw_write_row_count
@@ -23,6 +26,7 @@ from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, scan_python
 from ._core.node_index import walk
+from ._core.sql_text import executed_sql
 
 __all__ = ["RULE", "assert_raw_write_row_count", "find_raw_write_row_count"]
 
@@ -35,21 +39,8 @@ _WRITE = re.compile(r"^\s*(UPDATE|DELETE)\b", re.IGNORECASE)
 _EXCLUDED_PARTS = frozenset({"alembic", "migrations", "tests"})
 
 
-def _sql_text(node: ast.expr) -> Optional[str]:
-    """The SQL text of a string, an f-string's literal parts, or the first argument of ``text(...)``; None otherwise."""
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return node.value
-    if isinstance(node, ast.JoinedStr):
-        return "".join(part.value for part in node.values if isinstance(part, ast.Constant) and isinstance(part.value, str))
-    if isinstance(node, ast.Call) and node.args:
-        callee = node.func.id if isinstance(node.func, ast.Name) else getattr(node.func, "attr", None)
-        if callee == "text":
-            return _sql_text(node.args[0])
-    return None
-
-
-def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases) -> list[Finding]:  # noqa: ARG001 - matcher table: every matcher takes (node, aliases)
-    """The findings in one parsed file. ``aliases.qualified_name(node)`` resolves ``np.x`` to ``numpy.x``."""
+def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases) -> list[Finding]:
+    """The findings in one parsed file."""
     if _EXCLUDED_PARTS & set(Path(rel).parts) or Path(rel).name.startswith("batch_"):
         return []
     out: list[Finding] = []
@@ -59,13 +50,9 @@ def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases) -> list[Fin
         if any(isinstance(n, ast.Attribute) and n.attr == "rowcount" for n in walk(scope)):
             continue
         for call in walk(scope):
-            if not isinstance(call, ast.Call) or not call.args:
+            if not isinstance(call, ast.Call) or not aliases.is_called(call, _RUNNERS):
                 continue
-            callee = call.func.id if isinstance(call.func, ast.Name) else getattr(call.func, "attr", None)
-            if callee not in _RUNNERS:
-                continue
-            sql = _sql_text(call.args[0])
-            match = _WRITE.match(sql) if sql is not None else None
+            match = _WRITE.match(executed_sql(call, tree, unknown=""))
             if match and (call.lineno, call.col_offset) not in seen:
                 seen.add((call.lineno, call.col_offset))
                 out.append(Finding(rel, call.lineno, RULE, f"raw {match.group(1).upper()} runs without a row-count check: nothing says whether a row changed"))

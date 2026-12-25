@@ -45,6 +45,7 @@ from typing import Optional, Union
 from ._core import DEFAULT_EXCLUDE, UNJUSTIFIED_MARKER, Baseline, EmptyScanError, Finding, ParsedFile, scan_python
 from ._core import walk as shared_walk
 from ._core.scan import ScanResult
+from ._core.shared_helpers import assigned_names
 from .sql_verifier_coverage import DEFAULT_STATEMENT_STARTS, _module_name, _scan, sql_constants
 
 __all__ = ["RULE", "assert_every_statement_has_an_engine_test", "find_statements_without_engine_test"]
@@ -53,7 +54,7 @@ RULE = "statement-without-engine-test"
 GATE = "statement_real_engine_coverage"
 
 
-def _names_in(node: ast.AST) -> set[str]:
+def _names_and_imports_in(node: ast.AST) -> set[str]:
     """Every identifier *node* reads or imports: names, attributes and the original name of an imported symbol."""
     out: set[str] = set()
     for sub in shared_walk(node):
@@ -77,23 +78,21 @@ def _is_marker(expr: ast.expr, markers: frozenset[str]) -> bool:
 
 def _module_marked(tree: ast.Module, markers: frozenset[str]) -> bool:
     for node in tree.body:
-        if isinstance(node, (ast.Assign, ast.AnnAssign)):
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            if any(isinstance(t, ast.Name) and t.id == "pytestmark" for t in targets) and node.value is not None:
-                values = node.value.elts if isinstance(node.value, (ast.List, ast.Tuple)) else [node.value]
-                if any(_is_marker(v, markers) for v in values):
-                    return True
+        marks = dict(assigned_names(node)).get("pytestmark")
+        values = marks.elts if isinstance(marks, (ast.List, ast.Tuple)) else [marks]
+        if any(value is not None and _is_marker(value, markers) for value in values):
+            return True
     return False
 
 
 def _marked_names(tree: ast.Module, markers: frozenset[str]) -> set[str]:
     """What a marker-tier file references: all of it under a module ``pytestmark``, else the marked defs and classes only."""
     if _module_marked(tree, markers):
-        return _names_in(tree)
+        return _names_and_imports_in(tree)
     out: set[str] = set()
     for node in shared_walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and any(_is_marker(d, markers) for d in node.decorator_list):
-            out |= _names_in(node)
+            out |= _names_and_imports_in(node)
     return out
 
 
@@ -120,7 +119,7 @@ def _engine_names(
         unparsed += scan.unparsed
         tier_files += scan.parsed_count
         for parsed in scan:
-            names |= _names_in(parsed.tree)
+            names |= _names_and_imports_in(parsed.tree)
     if engine_markers:
         scan = scan_python([_resolve(root, e) for e in marker_search_dirs], exclude=DEFAULT_EXCLUDE, use_git=use_git)
         unparsed += scan.unparsed
@@ -158,10 +157,8 @@ def _lines(scan: ScanResult) -> dict[str, tuple[str, int]]:
     for parsed in scan:
         module = _module_name(parsed.rel)
         for node in parsed.tree.body:
-            if isinstance(node, (ast.Assign, ast.AnnAssign)):
-                for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
-                    if isinstance(target, ast.Name):
-                        out.setdefault(f"{module}.{target.id}", (parsed.rel, node.lineno))
+            for name, _ in assigned_names(node):
+                out.setdefault(f"{module}.{name}", (parsed.rel, node.lineno))
     return out
 
 

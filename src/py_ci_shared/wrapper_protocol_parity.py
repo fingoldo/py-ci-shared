@@ -42,6 +42,8 @@ from typing import Optional, Union
 
 from ._core import Baseline, Finding, scan_python
 from ._core import walk as shared_walk
+from ._core.shared_helpers import ASSIGNMENTS, assigned, assigned_names
+from ._core.source import spelled_out
 
 __all__ = [
     "CACHED_LOADER",
@@ -91,26 +93,26 @@ def _decorators(tree: ast.Module) -> dict[str, list[str]]:
     for node in shared_walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             out[node.name] = [_decorator_label(d) for d in node.decorator_list]
-        elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
-            # `loader = ttl_cached("k", 1.0)(_raw)`: the outer call's callee is a call of the decorator
-            callee = node.value.func
-            label = _decorator_label(callee) if isinstance(callee, (ast.Call, ast.Name, ast.Attribute)) else ""
-            for t in node.targets:
-                if isinstance(t, ast.Name) and label:
-                    out.setdefault(t.id, []).append(label)
+        elif isinstance(node, ASSIGNMENTS):
+            for name, value in assigned_names(node):
+                # `loader = ttl_cached("k", 1.0)(_raw)`: the outer call's callee is a call of the decorator
+                callee = value.func if isinstance(value, ast.Call) else None
+                label = _decorator_label(callee) if isinstance(callee, (ast.Call, ast.Name, ast.Attribute)) else ""
+                if label:
+                    out.setdefault(name, []).append(label)
     return out
 
 
-def _assign_facts(node: ast.Assign, set_on: dict[str, set[str]], copies: list[tuple[int, str, str, str]]) -> None:
-    for target in node.targets:
+def _assign_facts(node: Union[ast.Assign, ast.AnnAssign], set_on: dict[str, set[str]], copies: list[tuple[int, str, str, str]]) -> None:
+    for target, value in assigned(node):
         if not isinstance(target, ast.Attribute):
             continue
         owner = _name(target.value)
         if owner is None:
             continue
         set_on.setdefault(owner, set()).add(target.attr)
-        if isinstance(node.value, ast.Attribute) and node.value.attr == target.attr:
-            source = _name(node.value.value)
+        if isinstance(value, ast.Attribute) and value.attr == target.attr:
+            source = _name(value.value)
             if source is not None and source != owner:
                 copies.append((node.lineno, owner, source, target.attr))
 
@@ -121,7 +123,7 @@ def _attribute_facts(tree: ast.Module) -> tuple[dict[str, set[str]], dict[str, s
     read_on: dict[str, set[str]] = {}
     copies: list[tuple[int, str, str, str]] = []  # line, wrapper, inner, attribute
     for node in shared_walk(tree):
-        if isinstance(node, ast.Assign):
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
             _assign_facts(node, set_on, copies)
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "setattr" and len(node.args) >= 2:
             owner, name_node = _name(node.args[0]), node.args[1]
@@ -206,7 +208,8 @@ def find_wrapper_protocol_parity(
     out: list[Finding] = []
     spelled = frozenset().union(*sets) if sets else frozenset()
     for parsed in scan:
-        if not any(attr in parsed.source for attr in spelled):
+        text = spelled_out(parsed.source)
+        if not any(attr in text for attr in spelled):
             continue  # a finding is a copied protocol attribute (`W.cache_clear = I.cache_clear`), so the attribute's name is in the text
         out.extend(_findings_in(parsed.tree, parsed.rel, sets, merged))
     return sorted(out, key=lambda f: (f.path, f.line))

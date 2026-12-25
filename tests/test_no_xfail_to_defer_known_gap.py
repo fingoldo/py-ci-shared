@@ -202,3 +202,13 @@ class TestCorpusContract:
             "known-gap-never-closes branch (a known_gap call with gap_closed=False)",
         )
         assert_no_xfail_to_defer(tests, baseline_path=bl, known_gap_modules=["helpers.gaps"], use_git=False)
+
+
+@pytest.mark.parametrize(
+    "call",
+    ['known_gap("numpy 2.1 argsort is unstable on ties", CLOSED)', 'known_gap("numpy 2.1 argsort is unstable on ties", gap_closed=CLOSED)'],
+    ids=["positional", "keyword"],
+)
+def test_a_verdict_named_once_in_the_file_is_the_literal(tmp_path, call):
+    assert _found(tmp_path, SHIPPED + f"CLOSED = False\ndef test_a():\n    {call}\n") == [(RULE_GAP_NEVER_CLOSES, 4)]
+    assert _found(tmp_path, SHIPPED + f"CLOSED = measured()\ndef test_a():\n    {call}\n") == []

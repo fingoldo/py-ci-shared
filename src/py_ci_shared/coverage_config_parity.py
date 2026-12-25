@@ -212,7 +212,7 @@ class _Step:
     run: str = ""
 
 
-def _line_of(text: str, needle: str) -> int:
+def _line_of_first_row(text: str, needle: str) -> int:
     first = needle.strip().splitlines()[0].strip() if needle.strip() else ""
     index = text.find(first) if first else -1
     return text.count("\n", 0, index) + 1 if index >= 0 else 1
@@ -238,7 +238,7 @@ def _steps(workflow: Path, rel: str) -> list[_Step]:
             env = {**job_env, **dict(step.get("env") or {})}
             name = str(step.get("name") or run.strip().splitlines()[0])
             coe = str(step.get("continue-on-error", job.get("continue-on-error", False))).lower() == "true"
-            out.append(_Step(rel, str(job_id), name, _line_of(text, run), invocations, env, coe, run))
+            out.append(_Step(rel, str(job_id), name, _line_of_first_row(text, run), invocations, env, coe, run))
     return out
 
 

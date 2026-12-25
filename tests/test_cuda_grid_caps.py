@@ -49,6 +49,54 @@ def test_a_name_that_is_the_block_width_or_a_range_step_is_not_a_cap(tmp_path):
     assert _found(tmp_path, body) == []
 
 
+@pytest.mark.parametrize(
+    "body, head, lines",
+    [
+        pytest.param("cap = 64\nkernel((min(cap, n),), (256,), (x, out))", "", [5], id="local"),
+        pytest.param("grid = min(n, _MAX_GRID)\nkernel((grid,), (256,), (x, out))", "_MAX_GRID = 64", [4], id="module constant behind a local"),
+        pytest.param("grid = min(n, _MAX_BLOCKS)\nkernel((grid,), (256,), (x, out))", "_MAX_BLOCKS = 64", [1], id="blocks constant behind a local"),
+        pytest.param("a = min(64, n)\nb = max(1, a)\nkernel((b,), (256,), (x, out))", "", [4], id="two assignments away"),
+        pytest.param("a = min(64, n)\nb = max(1, a)\nc = b + 1\nkernel((c,), (256,), (x, out))", "", [], id="three assignments away"),
+        pytest.param("cap = 64\ncap = f(n)\nkernel((min(cap, n),), (256,), (x, out))", "", [], id="bound twice"),
+        pytest.param("n = f(64)\nkernel((min(n, dev.t),), (256,), (x, out))", "n = 64", [], id="a local hides the constant"),
+        pytest.param("kernel((min(dev, 9),), (256,), (x, out))", "dev = 64", [], id="a parameter hides the constant"),
+        pytest.param("for s in range(0, n, CHUNK):\n    kernel((min(CHUNK, n - s),), (256,), (x, out))", "CHUNK = 64", [], id="range step"),
+        pytest.param("kernel((min(WIDTH, n),), (WIDTH,), (x, out))", "WIDTH = 64", [], id="block width"),
+    ],
+)
+def test_a_name_in_min_is_the_number_it_holds_where_the_launch_stands(tmp_path, body, head, lines):
+    assert [f.line for f in _found(tmp_path, body, head)] == lines
+
+
+@pytest.mark.parametrize("cap, reported", [(15, False), (16, True), (512, True), (513, False), (1024, False)])
+def test_the_window_of_a_tuned_cap(tmp_path, cap, reported):
+    """1024 blocks already fill 128 SMs x 8, and fewer than 16 are no wave of any card; the same edges hold for a number written out and for a constant."""
+    assert len(_found(tmp_path / "written", f"kernel((min({cap}, n),), (256,), (x, out))")) == reported
+    assert len(_found(tmp_path / "constant", "kernel((_STAT_BLOCKS,), (256,), (x, out))", f"_STAT_BLOCKS = {cap}")) == reported
+
+
+def test_a_constant_that_the_grid_multiplies_by_the_sm_count_follows_the_device(tmp_path):
+    aware = "sms = dev.attributes['MultiProcessorCount']\nkernel((min(n, sms * _BLOCKS_PER_SM),), (256,), (x, out))"
+    assert _found(tmp_path / "a", aware, "_BLOCKS_PER_SM = 16") == []
+    fixed = aware + "\nkernel((_BLOCKS_PER_SM,), (256,), (x, out))"
+    assert [f.line for f in _found(tmp_path / "b", fixed, "_BLOCKS_PER_SM = 16")] == [1]
+    assert _found(tmp_path / "c", "log(STAT_BLOCKS)\nSTAT_BLOCKS = f(n)\nkernel((STAT_BLOCKS,), (256,), (x, out))", "STAT_BLOCKS = 64") == []
+
+
+@pytest.mark.parametrize(
+    "count",
+    [
+        "dev.multiProcessorCount",
+        "cfg['sm_count']",
+        "dev.attributes['MultiProcessorCount']",
+        "num_sms",
+        "getDeviceProperties(0)['multiProcessorCount']",
+    ],
+)
+def test_the_sm_count_under_any_of_its_names(tmp_path, count):
+    assert _found(tmp_path, f"kernel((min(64, {count} * 8),), (256,), (x, out))") == []
+
+
 def test_an_sm_aware_grid_and_large_caps_and_floors_are_not_reported(tmp_path):
     body = "\n".join(
         [
@@ -76,6 +124,20 @@ def test_a_marker_needs_a_reason(tmp_path):
     assert len(_found(tmp_path, "kernel((min(64, n),), (256,), (x, out))  # grid-ok:")) == 1
     assert _found(tmp_path / "c", "_STAT_BLOCKS = 64  # grid-ok: partial count is the layout\nkernel((_STAT_BLOCKS,), (256,), (x, out))") == []
     assert _found(tmp_path / "d", "b = min(64, n)  # grid-ok: tile count\nkernel((b,), (256,), (x, out))") == []
+
+
+@pytest.mark.parametrize(
+    "body, head",
+    [
+        pytest.param("b = min(64, n)\nkernel(\n    (b,),\n    (256,),  # grid-ok: tile count of the layout\n    (x, out),\n)", "", id="a line of the launch"),
+        pytest.param("b = max(  # grid-ok: tile count of the layout\n    1,\n    min(64, n),\n)\nkernel((b,), (256,), (x, out))", "", id="first line of it"),
+        pytest.param("b = max(\n    1,\n    min(64, n),  # grid-ok: tile count of the layout\n)\nkernel((b,), (256,), (x, out))", "", id="line of the min"),
+        pytest.param("kernel((min(TILES, n),), (256,), (x, out))", "TILES = 64  # grid-ok: tile count of the layout", id="line of the literal"),
+    ],
+)
+def test_the_marker_counts_on_every_place_the_documentation_names(tmp_path, body, head):
+    assert _found(tmp_path / "marked", body, head) == []
+    assert _found(tmp_path / "bare", *(text.replace("  # grid-ok: tile count of the layout", "") for text in (body, head))) != []
 
 
 def test_a_numba_launch_is_a_launch(tmp_path):

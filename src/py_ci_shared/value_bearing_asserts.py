@@ -29,6 +29,7 @@ from typing import Any, Optional
 
 from ._core import DEFAULT_EXCLUDE, Baseline, Finding, ScanResult, refresh_requested, scan_python
 from ._core.node_index import walk as _fast_walk
+from ._core.vocabulary import TEST_DIR_NAMES
 
 __all__ = [
     "REFRESH_FLAG",
@@ -41,7 +42,7 @@ __all__ = [
 REFRESH_FLAG = "--refresh-value-asserts-baseline"
 RULE = "value-bearing-assert"
 #: Scoping for THIS gate (test/probe/script code may assert values freely), on top of ``_core.DEFAULT_EXCLUDE``.
-_DEFAULT_EXCLUDE = frozenset({"tests", "test", "probes", "scripts", ".venv", "venv", "__pycache__", "build", "dist"})
+_DEFAULT_EXCLUDE = TEST_DIR_NAMES | {"probes", "scripts", ".venv", "venv", "__pycache__", "build", "dist"}
 #: Keys written before 2026-09-24 truncated the expression to this many characters; still honoured when read.
 _LEGACY_KEY_EXPR_LEN = 90
 

@@ -110,7 +110,7 @@ def _empty_stdlib_fallback(node: ast.AST) -> bool:
 def test_no_empty_fallback_for_stdlib_module_names_in_src() -> None:
     """``sys.stdlib_module_names`` exists from 3.10; an empty fallback silently turns every stdlib module into a library on 3.9."""
     offenders = [f"{rel}:{getattr(node, 'lineno', 0)}" for rel, node in _src_nodes() if _empty_stdlib_fallback(node)]
-    assert not offenders, f"use _ci_install_parts.is_stdlib (it has a 3.9 path): {offenders}"
+    assert not offenders, f"use _ci_markers.is_stdlib (it has a 3.9 path): {offenders}"
 
 
 def test_imported_library_ignores_a_lazily_imported_stdlib_module() -> None:

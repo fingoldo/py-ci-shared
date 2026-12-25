@@ -6,8 +6,9 @@ numba, cascading into dozens of failures; ``typing.cast`` is no runtime operatio
 the failing build. mlframe kept this as a local meta-test (``test_no_njit_unsupported_numpy_reduction``,
 ``test_no_cast_in_compiled_functions``); this gate shares it.
 
-What is reported: a call, in the body of a function decorated with ``numba.njit``/``jit``/``vectorize``/
-``guvectorize``/``cfunc`` or ``torch.jit.script``, whose resolved name is in :data:`DEFAULT_UNSUPPORTED`
+What is reported: a call, in the body of a function that ``numba.njit``/``jit``/``vectorize``/``guvectorize``/``cfunc``
+or ``torch.jit.script`` compiles, as its decorator or called with it (also ``fast = njit(...)`` with ``@fast``, and an
+``njit`` that falls back to another module when numba is missing), whose resolved name is in :data:`DEFAULT_UNSUPPORTED`
 (``typing.cast``, ``numpy.median``, ``numpy.nanmedian``, ``warnings.warn``) or that is a method call on a logger
 (``logger``/``log``/``logging``/``_logger`` receivers). Pass *extra* (``{"qualified.name": reason}``) to add repo
 specific entries, or *unsupported* to replace the table (a pinned numba that supports ``np.median`` drops it).
@@ -31,6 +32,8 @@ from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, scan_python
 from ._core import walk as shared_walk
+from ._core.markers import has_marker, own_lines
+from ._numba_compiled import compiled_functions
 
 __all__ = ["DEFAULT_UNSUPPORTED", "RULE", "SUPPRESSION", "assert_njit_unsupported_calls", "find_njit_unsupported_calls"]
 
@@ -43,21 +46,8 @@ DEFAULT_UNSUPPORTED: Mapping[str, str] = {
     "numpy.nanmedian": "np.nanmedian raised TypingError on the CI numba build",
     "warnings.warn": "warnings.warn is unavailable in nopython mode",
 }
-_COMPILERS = frozenset({"njit", "jit", "vectorize", "guvectorize", "cfunc", "stencil"})
 _LOGGER_NAMES = frozenset({"logger", "log", "logging", "_logger", "_log", "LOGGER"})
 _LOGGER_METHODS = frozenset({"debug", "info", "warning", "warn", "error", "exception", "critical", "log"})
-_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
-
-
-def _compiled(func: Union[ast.FunctionDef, ast.AsyncFunctionDef], aliases: ImportAliases) -> bool:
-    for dec in func.decorator_list:
-        target = dec.func if isinstance(dec, ast.Call) else dec
-        if not isinstance(target, (ast.Name, ast.Attribute)):
-            continue
-        name = aliases.qualified_name(target) or ""
-        if (name.startswith("numba.") and name.rsplit(".", 1)[-1] in _COMPILERS) or name == "torch.jit.script":
-            return True
-    return False
 
 
 def _is_logger_call(call: ast.Call) -> bool:
@@ -68,14 +58,15 @@ def _is_logger_call(call: ast.Call) -> bool:
 def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, lines: list[str], table: Mapping[str, str]) -> list[Finding]:
     out: list[Finding] = []
     seen: set[int] = set()
-    for func in (n for n in shared_walk(tree) if isinstance(n, _FUNCTIONS) and _compiled(n, aliases)):
+    for func, _, _ in compiled_functions(tree):
         for call in (n for n in shared_walk(func) if isinstance(n, ast.Call)):
-            name = aliases.qualified_name(call) or ""
+            names = aliases.qualified_names(call)
+            name = next((n for n in reversed(names) if n in table), names[-1] if names else "")
             reason = table.get(name) or ("logging inside a compiled kernel is unavailable" if _is_logger_call(call) else None)
             if reason is None or call.lineno in seen:
                 continue
             seen.add(call.lineno)
-            if 1 <= call.lineno <= len(lines) and SUPPRESSION in lines[call.lineno - 1]:
+            if has_marker(lines, SUPPRESSION, *own_lines(call)):
                 continue
             shown = name or unparse_stable(call.func)
             out.append(Finding(rel, call.lineno, RULE, f"'{shown}' inside compiled '{func.name}': {reason}"))
@@ -101,7 +92,7 @@ def find_njit_unsupported_calls(
     scan.assert_ok(allow_unparsed=allow_unparsed)
     out: list[Finding] = []
     for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.source.splitlines(), table))
+        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.lines, table))
     return sorted(out, key=lambda f: (f.path, f.line))
 
 

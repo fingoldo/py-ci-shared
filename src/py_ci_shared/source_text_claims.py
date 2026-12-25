@@ -56,6 +56,7 @@ from ._core.outcome import refreshed_skip
 from ._core import Baseline, BaselineError, ImportAliases, SourceError, child_nodes, parse_source, read_source, relative_posix
 from ._core.node_index import walk as _fast_walk
 from ._core.call_names import call_name as _call_name
+from ._core.source import spelled_out, text_lines
 
 __all__ = [
     "DEFAULT_READERS",
@@ -82,7 +83,7 @@ _STRUCTURAL = frozenset({"parse", "walk", "iter_child_nodes", "literal_eval", "f
 _LOAD_FUNCTIONS = frozenset({"loads", "load", "safe_load", "safe_load_all"})
 _DATA_FORMAT_MODULES = ("json", "toml", "yaml", "msgpack", "pickle")
 #: Methods of a string (or bytes) that return text derived from it.
-_TEXT_METHODS = frozenset(
+_TEXT_TRANSFORMS = frozenset(
     {
         "strip",
         "lstrip",
@@ -680,10 +681,9 @@ def _file_claim_kind(det: _Detector, test: ast.AST, scope: _Scope, positions: se
     return None
 
 
-def _fails_in_body(node: ast.If) -> bool:
-    return any(
-        isinstance(s, ast.Expr) and isinstance(s.value, ast.Call) and isinstance(s.value.func, ast.Attribute) and s.value.func.attr == "fail" for s in node.body
-    )
+def _fails_in_body(node: ast.If, aliases: ImportAliases) -> bool:
+    """``pytest.fail(...)``, ``self.fail(...)`` or an imported ``fail(...)`` under the condition: the test claims that it does not hold."""
+    return any(isinstance(s, ast.Expr) and isinstance(s.value, ast.Call) and aliases.is_called(s.value, "fail") for s in node.body)
 
 
 def _source_claim_kind(det: _Detector, test: ast.AST, scope: _Scope, matches: set[str]) -> Optional[str]:
@@ -740,19 +740,19 @@ def _is_golden_comparison(test: ast.AST, tainted: set[str]) -> bool:
         if not (isinstance(call, ast.Call) and isinstance(name, ast.Name) and name.id in tainted):
             continue
         func = call.func
-        if isinstance(func, ast.Attribute) and (_uses(func.value, tainted) or func.attr in _CONTENT_METHODS or func.attr in _TEXT_METHODS):
+        if isinstance(func, ast.Attribute) and (_uses(func.value, tainted) or func.attr in _CONTENT_METHODS or func.attr in _TEXT_TRANSFORMS):
             continue
         if not any(isinstance(s, ast.Name) and s.id in tainted for s in _fast_walk(call)):
             return True
     return False
 
 
-def _claim_site(node: ast.AST, function: str) -> Optional[ast.expr]:
+def _claim_site(node: ast.AST, function: str, aliases: ImportAliases) -> Optional[ast.expr]:
     """The expression a claim would test at *node*: an ``assert``'s test, an ``if`` whose body fails, or a function's
     ``return`` value when it is itself a content check (a helper answering an assert elsewhere)."""
     if isinstance(node, ast.Assert):
         return node.test
-    if isinstance(node, ast.If) and _fails_in_body(node):
+    if isinstance(node, ast.If) and _fails_in_body(node, aliases):
         return node.test
     if isinstance(node, ast.Return) and function != "<module>" and node.value is not None and _is_content_check(node.value):
         return node.value
@@ -782,7 +782,7 @@ def _scan_scope(det: _Detector, scope: _Scope, mode: str, claims: dict[int, Sour
         # `node.test` is read through the isinstance itself, not through an `is_check` flag: mypy
         # narrows the former and not the latter, and the flag hid that the branch also accepts an
         # `ast.If` whose body fails.
-        test = _claim_site(node, function)
+        test = _claim_site(node, function, det.aliases)
         if test is None or not isinstance(node, ast.stmt) or node.lineno in claims:
             continue
         kind = _source_claim_kind(det, test, scope, matches) or _file_claim_kind(det, test, scope, positions, searches)
@@ -810,7 +810,8 @@ def find_source_text_claims(
     # Every claim needs a reader, an import of one, or a file read somewhere in the file, so a file naming none of
     # them is skipped unparsed: on mlframe's 3,597 test files that is the difference between a scan measured in
     # minutes and one that fits a pre-commit hook. That skip is sound: such a file cannot hold a claim.
-    if not any(token in text for token in (*reader_names, *_TRIGGER_TOKENS, "inspect", "import dis", "from dis")):
+    spelled = spelled_out(text)
+    if not any(token in spelled for token in (*reader_names, *_TRIGGER_TOKENS, "inspect", "import dis", "from dis")):
         return []
     _, tree = parse_source(path)
     det = _Detector(tree, readers=reader_names, treat_sql_as_source=treat_sql_as_source, follow_helpers=follow_helpers)
@@ -822,7 +823,7 @@ def find_source_text_claims(
     # rule (20 characters at least) is the one the scanners share.
     from .code_audit import is_line_exempt  # local: code_audit imports this module lazily, so a top-level import cycles
 
-    src_lines = text.splitlines()
+    src_lines = text_lines(text)
     return [c for c in sorted(claims.values(), key=lambda c: c.line) if not is_line_exempt(src_lines, c.line, "source_text_assertion")]
 
 

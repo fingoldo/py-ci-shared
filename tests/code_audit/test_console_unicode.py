@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from py_ci_shared.code_audit import (
     scan_console_unicode,
 )
@@ -144,3 +146,25 @@ def test_40_t6_widened_print_forms_are_flagged(tmp_path: Path):
 def test_40_t6_print_to_stderr_needs_stderr_reconfigure(tmp_path: Path):
     body = 'import sys\nsys.stdout.reconfigure(encoding="utf-8")\nprint("done → next", file=sys.stderr)\n'
     assert _flagged_count(tmp_path, body) == 1
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        'logger.info(msg="✓ done")',
+        'logger.log(10, msg="✓ " + name)',
+        'click.echo(message="✓ done")',
+        'print(*["done", "✓"])',
+        'print(*("done", f"✓ {name}"), sep=", ")',
+        'print("a", "b", sep=" → ")',
+    ],
+)
+def test_text_by_keyword_or_from_an_unpacked_list_is_read(tmp_path: Path, call: str):
+    _write(tmp_path, "bad.py", f"import click\n{call}\n")
+    assert [f.line for f in scan_console_unicode(tmp_path)] == [2]
+
+
+@pytest.mark.parametrize("call", ['logger.info("x", extra="✓")', 'print("x", file=open("✓.txt"))', 'click.echo("x", color="✓")', "print(*names)"])
+def test_a_keyword_that_carries_no_text_is_not_read(tmp_path: Path, call: str):
+    _write(tmp_path, "ok.py", f"import click\n{call}\n")
+    assert scan_console_unicode(tmp_path) == []

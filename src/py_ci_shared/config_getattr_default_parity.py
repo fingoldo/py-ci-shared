@@ -21,7 +21,7 @@ Usage from a repository's meta tests::
     def test_getattr_defaults_match_the_config():
         assert_getattr_defaults_match_schema(files=SRC_FILES, repo_root=REPO_ROOT, schema_classes=[MyConfig], allowed={})
 
-Counterpart: ``pyutilz.dev.code_audit.getattr_literal_on_known_dataclass`` judges a plain-dataclass ``getattr`` site
+Counterpart: ``py_ci_shared.code_audit.getattr_literal_on_known_dataclass`` judges a plain-dataclass ``getattr`` site
 directly; this module folds the same undeclared-field case in via ``dataclass_classes``, while keeping its own
 default-value mismatch check pydantic-only.
 """

@@ -1,8 +1,9 @@
-"""(internal) part of pyutilz.dev.code_audit; see package __init__ for docs."""
+"""(internal) part of py_ci_shared.code_audit; see package __init__ for docs."""
 
 from __future__ import annotations
 
 import ast
+from .._core.aliases import ImportAliases
 from .._core.ast_try import TRY_NODES
 from pathlib import Path
 
@@ -13,20 +14,11 @@ __all__ = ["scan_except_skip_masks_call_under_test"]
 # --- except-block that masks a real test failure as a skip ---------------
 
 
-def _except_body_calls_pytest_skip(handler: ast.ExceptHandler) -> bool:
+def _except_body_calls_pytest_skip(handler: ast.ExceptHandler, aliases: ImportAliases) -> bool:
     """True if ``handler``'s body contains a call to ``pytest.skip(...)`` (module-attribute form)
     or a bare ``skip(...)`` (``from pytest import skip``)."""
-    for stmt in handler.body:
-        for n in walk_nodes(stmt):
-            if not isinstance(n, ast.Call):
-                continue
-            func = n.func
-            if isinstance(func, ast.Attribute) and func.attr == "skip":
-                if isinstance(func.value, ast.Name) and func.value.id == "pytest":
-                    return True
-            if isinstance(func, ast.Name) and func.id == "skip":
-                return True
-    return False
+    calls = [n for stmt in handler.body for n in walk_nodes(stmt) if isinstance(n, ast.Call)]
+    return any(aliases.qualified_name(call) in ("pytest.skip", "skip") for call in calls)
 
 
 def _first_party_names(root: Path) -> frozenset[str]:
@@ -87,13 +79,14 @@ def scan_except_skip_masks_call_under_test(
             continue
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
+        aliases = ImportAliases.from_tree(tree)
         for node in walk_tree(tree):
             if not isinstance(node, TRY_NODES):
                 continue
             if _body_is_optional_imports(node.body, first_party):
                 continue
             for handler in node.handlers:
-                if not _except_body_calls_pytest_skip(handler):
+                if not _except_body_calls_pytest_skip(handler, aliases):
                     continue
                 if is_line_exempt(src_lines, node.lineno, "except_skip_masks_call_under_test"):
                     continue

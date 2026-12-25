@@ -5,21 +5,25 @@ pyutilz declares ``requires-python = ">=3.8"`` and its 3.8/3.9 CI legs went red 
 24486a0, 3e8f2bc, ee24e49, 00aef09. Each cost a CI round on the matrix, after the push. Nothing checked API level
 statically.
 
-The gate runs `vermin <https://github.com/netromdk/vermin>`_ with ``--target=<floor>- --violations
---no-parse-comments --backport typing_extensions`` over the parsed files (no ``--eval-annotations``: with it every
-``list[...]`` under ``from __future__ import annotations`` is reported, 465 hits on pyutilz), then drops each hit that
-sits behind a version guard:
+The gate asks `vermin <https://github.com/netromdk/vermin>`_ about each parsed file, in this process, with the options ``--target=<floor>-
+--no-config-file --violations --no-parse-comments --backport typing_extensions`` (no ``--eval-annotations``: with it every ``list[...]`` under
+``from __future__ import annotations`` is reported, 465 hits on pyutilz), then drops each hit that sits behind a version guard:
 
 * inside an ``if``/``elif``/conditional expression/``while`` whose test reads ``sys.version_info`` or calls
   ``hasattr``/``getattr`` (either branch: ``if sys.version_info < (3, 9): fallback else: new_api`` is guarded too),
   or ``TYPE_CHECKING``;
+* behind an exit for an old Python in the same block (``if sys.version_info < (3, 10): return``, ``raise``, ``pytest.skip(...)``), or in the body under
+  ``@pytest.mark.skipif(sys.version_info < (3, 10), ...)``; with ``not hasattr(sys, "x")`` as the test, only ``sys.x`` itself;
 * the right-hand side of an ``and`` whose earlier operand is such a test (``hasattr(ast, "unparse") and ast.unparse(x)``);
 * inside a ``try`` body whose handlers catch ``ImportError``, ``ModuleNotFoundError``, ``AttributeError``,
   ``TypeError`` or ``Exception``.
 
 vermin is an optional dependency (``pip install py-ci-shared[api]``). When it is not importable the gate does NOT pass:
-it reports one ``api-floor-unavailable`` finding saying so. vermin does not know every API (it misses ``ast.Match``),
-so the gate shortens the CI round trip for what it knows; the version matrix stays the backstop.
+it reports one ``api-floor-unavailable`` finding saying so, and a file that vermin fails on is a ``CorpusError`` that names it. A ``vermin.ini`` or
+``setup.cfg`` of the repository is not read: it is made for another use of vermin. vermin recognises a method only on a literal or an inline
+``Path(...)``; for the few methods whose name says enough (``path.write_text(newline=)``, ``name.removeprefix(...)``, see
+``_METHODS``) the gate looks at every receiver itself. vermin does not know every API either (it misses ``ast.Match``), so
+the gate shortens the CI round trip for what it knows; the version matrix stays the backstop.
 
 Usage in a consumer's meta test::
 
@@ -35,19 +39,21 @@ import ast
 import functools
 import hashlib
 import importlib.metadata
-import json
 import logging
-import os
 import re
-import subprocess
 import sys
-from collections.abc import Iterable, Iterator, Sequence
+import threading
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
-from ._core import Baseline, CorpusError, Finding, ParsedFile, nodes_of, read_source, replace_file, scan_python
+from ._core import Baseline, CorpusError, Finding, ImportAliases, ParsedFile, nodes_of, read_source, scan_python
+from ._core.ast_try import TRY_NODES
+from ._core.cache_files import cache_home, drop_old_entries, read_cache_json, user_cache_dir, write_cache_json
 from ._core import walk as shared_walk
-from ._core.source import read_bytes_cached, resolve_cached
+from ._core.shared_helpers import leaves, head_name
+from ._core.source import no_compiler_warnings, read_bytes_cached, resolve_cached
 from ._toml_compat import tomllib
 
 logger = logging.getLogger(__name__)
@@ -60,11 +66,26 @@ RULE_UNAVAILABLE = "api-floor-unavailable"
 PathLike = Union[str, Path]
 _GUARD_EXCEPTIONS = frozenset({"ImportError", "ModuleNotFoundError", "AttributeError", "TypeError", "Exception", "BaseException"})
 _GUARD_CALLS = frozenset({"hasattr", "getattr"})
+#: method -> (the argument that is new and its position, or None for the method itself; the Python that has it; vermin's name for it), for a receiver
+#: vermin cannot type (a variable, a parameter, an attribute).
+_METHODS: "dict[str, tuple[Optional[tuple[str, int]], str, str]]" = {
+    "write_text": (("newline", 3), "3.10", "'pathlib.Path.write_text(newline)'"),
+    "read_text": (("newline", 2), "3.13", "'pathlib.Path.read_text(newline)'"),
+    "removeprefix": (None, "3.9", "'str.removeprefix' member"),
+    "removesuffix": (None, "3.9", "'str.removesuffix' member"),
+    "is_relative_to": (None, "3.9", "'pathlib.PurePath.is_relative_to' member"),
+    "with_stem": (None, "3.9", "'pathlib.PurePath.with_stem' member"),
+    "hardlink_to": (None, "3.10", "'pathlib.Path.hardlink_to' member"),
+}
 # Features vermin names by method alone, which an older type has under the same name: ``x.is_integer()`` is read as
 # ``int.is_integer`` (3.12) though ``float.is_integer`` is in every Python 3 (glossum ``parse_answer.py:107``).
 _AMBIGUOUS_FEATURES = frozenset({"'int.is_integer' member"})
-_CMDLINE_BUDGET = 24000  # characters of file paths per vermin run; Windows caps a command line at 32767
-_VERMIN = "import sys; from vermin.main import main; sys.argv[0] = 'vermin'; sys.exit(main())"
+#: a line of vermin's ``--format parsable``; neither the path (``C:\\a.py``) nor the feature (``class C[T]: ...``) is free of colons
+_TAIL = re.compile(r"(\d+):\d*:[^:]*:([^:]*):(.*)")
+_LINE = re.compile(rf"(.+?):{_TAIL.pattern}")
+_ENTRY_FORMAT = "2"  # of the cache: the entries before it were written also for files that vermin had not answered for
+_DEEP_LIMIT = 20_000  # calls; a sum of 400 terms is a tree 400 levels deep, and vermin needs about three calls for a level
+_DEEP_STACK = 64 * 2**20
 
 
 def target_from_pyproject(pyproject: PathLike) -> str:
@@ -77,11 +98,9 @@ def target_from_pyproject(pyproject: PathLike) -> str:
     return f"{m.group(1)}.{m.group(2)}"
 
 
-def _is_version_test(test: ast.AST) -> bool:
+def _is_version_test(test: ast.AST, aliases: ImportAliases) -> bool:
     for node in shared_walk(test):
-        if isinstance(node, ast.Attribute) and node.attr in ("version_info", "TYPE_CHECKING"):
-            return True
-        if isinstance(node, ast.Name) and node.id == "TYPE_CHECKING":
+        if isinstance(node, (ast.Name, ast.Attribute)) and aliases.is_called(node, {"version_info", "TYPE_CHECKING"}):
             return True
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _GUARD_CALLS:
             return True
@@ -100,59 +119,105 @@ def _handler_names(handler: ast.ExceptHandler) -> set[str]:
     return {t.attr if isinstance(t, ast.Attribute) else t.id if isinstance(t, ast.Name) else "" for t in types}
 
 
-def _guarded_spans(tree: ast.Module) -> Iterator[range]:
-    for node in nodes_of(tree, ast.If, ast.IfExp, ast.While):
-        if _is_version_test(getattr(node, "test")):
-            yield _span(node)
+def _known_when_false(test: ast.AST, aliases: ImportAliases) -> "set[str]":
+    """What the code behind an exit on *test* can rely on: everything (``"*"``) once ``sys.version_info < (3, 10)`` was false, the attribute itself once
+    ``not hasattr(sys, "name")`` was. Nothing for the opposite tests: behind ``if sys.version_info >= (3, 10): return new()`` stands the code for the
+    OLD Python."""
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.Or):
+        return set().union(*(_known_when_false(value, aliases) for value in test.values))
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not) and isinstance(test.operand, ast.Call) and aliases.is_called(test.operand, "hasattr"):
+        return {arg.value for arg in test.operand.args[1:2] if isinstance(arg, ast.Constant) and isinstance(arg.value, str)}
+    if isinstance(test, ast.Compare) and len(test.ops) == 1:
+        older = test.left if isinstance(test.ops[0], (ast.Lt, ast.LtE)) else test.comparators[0] if isinstance(test.ops[0], (ast.Gt, ast.GtE)) else None
+        if older is not None and any(isinstance(n, (ast.Name, ast.Attribute)) and aliases.is_called(n, "version_info") for n in shared_walk(older)):
+            newer = test.comparators[0] if older is test.left else test.left
+            return {"*" + _exit_bound(older, newer, isinstance(test.ops[0], (ast.LtE, ast.GtE)))}
+    return set()
+
+
+def _exit_bound(version: ast.AST, other: ast.AST, or_equal: bool) -> str:
+    """The oldest Python that gets behind ``if version_info < other: exit``, as ``"3.8"``; ``""`` when the source does not tell."""
+    try:
+        bound = ast.literal_eval(other)
+    except (ValueError, TypeError, SyntaxError):  # best-effort: a name or a call on the other side tells no version
+        return ""
+    if isinstance(bound, int) and (isinstance(version, ast.Subscript) or getattr(version, "attr", "") == "major"):
+        return str(bound + or_equal)
+    return ".".join(map(str, bound)) if isinstance(bound, tuple) and all(isinstance(part, int) for part in bound) else ""
+
+
+def _behind_exits(tree: ast.Module, aliases: ImportAliases) -> "Iterator[tuple[ast.AST, list[ast.stmt]]]":
+    """``(test, statements that run only when it is false)``: what follows ``if <test>: return`` in its block, and the body under
+    ``@pytest.mark.skipif(<test>, ...)``."""
+    for holder in shared_walk(tree):
+        for decorator in getattr(holder, "decorator_list", ()):
+            if isinstance(decorator, ast.Call) and decorator.args and aliases.is_called(decorator, {"skipif", "skipIf"}):
+                yield decorator.args[0], getattr(holder, "body")
+        for field in ("body", "orelse", "finalbody"):
+            value = getattr(holder, field, None)
+            block = value if isinstance(value, list) else []
+            for i, stmt in enumerate(block):
+                if isinstance(stmt, ast.If) and leaves(stmt.body, aliases):
+                    yield stmt.test, block[i + 1 :]
+
+
+def _version(text: str) -> "tuple[int, ...]":
+    return tuple(int(part) for part in text.split(",")[-1].strip().split("."))
+
+
+def _after_exit_spans(tree: ast.Module, aliases: ImportAliases, minimum: Optional[str] = None) -> Iterator[range]:
+    """The spans that an exit guards, for a feature of Python *minimum*: an exit for Pythons older than 3.8 says nothing about one of 3.9."""
+    for test, statements in _behind_exits(tree, aliases):
+        known = _known_when_false(test, aliases)
+        bounds = [text[1:] for text in known if text.startswith("*")]
+        if bounds:
+            if minimum is None or any(not bound or _version(minimum) <= _version(bound) for bound in bounds):
+                yield from map(_span, statements)
+        elif known:
+            yield from (_span(node) for stmt in statements for node in nodes_of(stmt, ast.Attribute) if getattr(node, "attr") in known)
+
+
+def _guarded_spans(tree: ast.Module, minimum: Optional[str] = None) -> Iterator[range]:
+    aliases = ImportAliases.from_tree(tree)
+    for branch in nodes_of(tree, ast.If, ast.IfExp, ast.While):
+        if _is_version_test(branch.test, aliases):
+            yield _span(branch)
+    yield from _after_exit_spans(tree, aliases, minimum)
     for node in nodes_of(tree, ast.BoolOp):
         if isinstance(node.op, ast.And):
             for i, value in enumerate(node.values[:-1]):
-                if _is_version_test(value):
+                if _is_version_test(value, aliases):
                     for later in node.values[i + 1 :]:
                         yield _span(later)
     yield from _try_spans(tree)
 
 
 def _try_spans(tree: ast.Module) -> Iterator[range]:
-    try_types: tuple[type, ...] = (ast.Try,) + ((getattr(ast, "TryStar"),) if hasattr(ast, "TryStar") else ())
-    for node in nodes_of(tree, *try_types):
+    for node in nodes_of(tree, *TRY_NODES):
         if any(_handler_names(h) & _GUARD_EXCEPTIONS for h in getattr(node, "handlers")):
             for stmt in getattr(node, "body"):
                 yield _span(stmt)
 
 
-def guarded_lines(tree: ast.Module) -> set[int]:
+def guarded_lines(tree: ast.Module, minimum: Optional[str] = None) -> set[int]:
     """Every line of *tree* that sits behind a version guard (see the module doc)."""
-    return {line for span in _guarded_spans(tree) for line in span}
+    return {line for span in _guarded_spans(tree, minimum) for line in span}
 
 
 def parse_vermin_output(text: str) -> list[tuple[str, int, str, str]]:
     """``(path, line, minimum, feature)`` from vermin's ``--format parsable`` lines; summary lines are skipped."""
     out = []
     for raw in text.splitlines():
-        parts = raw.rsplit(":", 5)
-        if len(parts) != 6 or not parts[0] or not parts[1].isdigit():
+        match = _LINE.fullmatch(raw)
+        if match is None:
             continue
-        path, line, _col, _py2, py3, feature = parts
-        if py3.startswith("!"):
-            continue  # "!3": vermin read a Python 2 builtin (``tensor.long()`` as ``long``); there is no 3.x floor to break
+        path, line, minimum, feature = match.groups()
+        if not minimum or minimum.startswith("!"):
+            continue  # a remark, or "!3": vermin read a Python 2 builtin (``tensor.long()`` as ``long``); there is no 3.x floor to break
         if feature.strip() in _AMBIGUOUS_FEATURES:
             continue
-        out.append((path, int(line), py3, feature.strip()))
+        out.append((path, int(line), minimum, feature.strip()))
     return out
-
-
-def _batches(paths: Sequence[str]) -> Iterator[list[str]]:
-    batch: list[str] = []
-    size = 0
-    for p in paths:
-        if batch and size + len(p) + 1 > _CMDLINE_BUDGET:
-            yield batch
-            batch, size = [], 0
-        batch.append(p)
-        size += len(p) + 1
-    if batch:
-        yield batch
 
 
 def _vermin_available() -> bool:
@@ -165,7 +230,19 @@ def _vermin_available() -> bool:
 
 
 def _vermin_args(target: str) -> list[str]:
-    return ["-t=" + target + "-", "--violations", "--no-parse-comments", "--backport", "typing_extensions", "--format", "parsable"]
+    return ["-t=" + target + "-", "--no-config-file", "--violations", "--no-parse-comments", "--backport", "typing_extensions", "--format", "parsable"]
+
+
+@functools.lru_cache(maxsize=4)
+def _vermin_config(target: str) -> Any:
+    """vermin's settings for this gate; ``CorpusError`` when it does not take them (a *target* that is no version)."""
+    from vermin import Arguments, Config
+
+    config, options = Config(), _vermin_args(target)
+    answer = Arguments([*options, "."]).parse(config)
+    if answer.get("code") or "usage" in answer:
+        raise CorpusError(f"vermin {_vermin_version()} does not take the options {' '.join(options)}")
+    return config
 
 
 def _vermin_version() -> str:
@@ -176,9 +253,9 @@ def _vermin_version() -> str:
 
 
 def _result_key(data: bytes, target: str, version: str) -> str:
-    """What vermin's output for one file depends on: its bytes, the floor, vermin's version and the flags this module passes."""
+    """What vermin's answer for one file depends on: its bytes, the floor, vermin's version and the options this module passes."""
     digest = hashlib.sha256()
-    for part in (target, version, " ".join(_vermin_args(target)), _VERMIN):
+    for part in (_ENTRY_FORMAT, target, version, " ".join(_vermin_args(target))):
         digest.update(part.encode("utf-8"))
         digest.update(b"\0")
     digest.update(data)
@@ -189,119 +266,155 @@ def _result_dir() -> Path:
     """Per-user cache of vermin results, under the home directory (not the shared temp directory: another user must not plant entries).
 
     Created once per home directory and process: a ``mkdir`` per file made 3,600 system calls for nothing."""
-    return _result_dir_of(str(Path.home()))
+    return _result_dir_of(cache_home())
 
 
 @functools.lru_cache(maxsize=4)
-def _result_dir_of(home: str) -> Path:
-    path = Path(home) / ".cache" / "py_ci_shared" / "vermin"
-    path.mkdir(parents=True, exist_ok=True)
-    if os.name == "posix":
-        os.chmod(path, 0o700)
-    return path
+def _result_dir_of(home: Path) -> Path:
+    directory = user_cache_dir("py_ci_shared", "vermin", within=home)
+    drop_old_entries(directory)
+    return directory
 
 
 def _load_result(key: str) -> Optional[list[str]]:
     try:
-        with open(_result_dir() / f"{key}.json", encoding="utf-8") as handle:
-            lines = json.load(handle)
+        lines = read_cache_json(_result_dir() / f"{key}.json")
     except (OSError, ValueError):  # swallow-ok: an unreadable entry is a miss; the file is analysed again  # best-effort: a miss only costs a re-analysis
         return None
     return lines if isinstance(lines, list) and all(isinstance(line, str) for line in lines) else None
 
 
 def _store_result(key: str, lines: list[str]) -> None:
-    """Keep each line without its path: the key is the file's bytes, so another file with the same bytes must get its own path."""
-    tails = [":".join(line.rsplit(":", 5)[1:]) for line in lines]
+    """Keep *lines*, which name no path: the key is the file's bytes, so another file with the same bytes must get its own path."""
     try:
-        target = _result_dir() / f"{key}.json"
-        staged = target.with_suffix(".tmp")
-        with open(staged, "w", encoding="utf-8") as handle:
-            json.dump(tails, handle)
-        replace_file(staged, target)
+        write_cache_json(_result_dir() / f"{key}.json", lines)
     except OSError as exc:
         logger.warning("vermin result cache not written (%s); the next run analyses these files again", exc)
 
 
-def _path_of(line: str) -> str:
-    """The file path of one parsable vermin line (the path may hold ':' on Windows, so split from the right)."""
-    return line.rsplit(":", 5)[0]
+def _vermin_lines(path: str, source: bytes, config: Any) -> list[str]:
+    """vermin's lines for one file, each without the path in front. Whatever goes wrong in vermin, and a line it is not known to print, is an exception: no
+    answer must not be taken for a clean file."""
+    from vermin import visit
+
+    with no_compiler_warnings():  # vermin takes a warning that is an error for a file it cannot parse
+        answer = visit(source, config, path)
+    if not hasattr(answer, "output_text"):
+        raise ValueError("vermin cannot parse it")
+    head, lines = f"{path}:", [line for line in answer.output_text().split("\n") if line]
+    for line in lines:
+        if not line.startswith(head) or not _TAIL.fullmatch(line[len(head) :]):
+            raise ValueError(f"vermin printed {line[:200]!r}")
+    return [line[len(head) :] for line in lines]
 
 
-def _run_vermin_raw(paths: Sequence[str], target: str) -> tuple[dict[str, list[str]], bool]:
-    """vermin's parsable violation lines for each of *paths* (an empty list for a file with none), and whether every
-    output line named one of *paths*. When one did not, the per-file split cannot be trusted, so nothing is cached."""
-    by_path: dict[str, list[str]] = {os.path.normcase(os.path.normpath(p)): [] for p in paths}
-    complete = True
-    for batch in _batches(paths):
-        proc = subprocess.run(
-            [sys.executable, "-c", _VERMIN, *_vermin_args(target), *batch],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            timeout=1800,
-        )
-        if proc.returncode not in (0, 1):  # 1 = violations found
-            raise CorpusError(f"vermin exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()[:500]}")
-        for line in proc.stdout.splitlines():
-            if len(line.rsplit(":", 5)) != 6 or not _path_of(line):
-                continue  # a summary line (":::!2:3.12:" names no file)
-            line_key = os.path.normcase(os.path.normpath(_path_of(line)))
-            if line_key not in by_path:
-                complete = False
-            by_path.setdefault(line_key, []).append(line)
-    return by_path, complete
-
-
-def _file_key(path: str, target: str, version: str) -> Optional[str]:
-    """The cache key of the file at *path*, or None (logged at WARNING) when it cannot be read."""
+def _with_a_deep_stack(work: "Callable[[], list[str]]") -> list[str]:
+    """What *work* returns, run in a thread that has room for ``_DEEP_LIMIT`` calls inside each other."""
+    limit, size = sys.getrecursionlimit(), threading.stack_size(_DEEP_STACK)
     try:
-        return _result_key(read_bytes_cached(path), target, version)
-    except OSError as exc:
-        logger.warning("could not read %s to key the vermin cache (%s); it is analysed without the cache", path, type(exc).__name__)
-        return None
+        sys.setrecursionlimit(max(limit, _DEEP_LIMIT))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(work).result()
+    finally:
+        sys.setrecursionlimit(limit)
+        threading.stack_size(size)
 
 
-def _run_vermin(paths: Sequence[str], target: str) -> list[tuple[str, int, str, str]]:
-    """Hits for *paths*. A file whose bytes, floor and vermin version were seen before is not analysed again."""
+def _lines_of(path: str, target: str, version: str) -> list[str]:
+    """vermin's lines for the file at *path*, from the cache when its bytes were seen before with this floor and this vermin."""
+    source = read_bytes_cached(path)
+    key = _result_key(source, target, version)
+    lines = _load_result(key)
+    if lines is None:
+        config = _vermin_config(target)
+        try:
+            lines = _vermin_lines(path, source, config)
+        except RecursionError:
+            lines = _with_a_deep_stack(lambda: _vermin_lines(path, source, config))
+        _store_result(key, lines)
+    return lines
+
+
+def _answer(path: str, target: str, version: str) -> tuple[list[str], str]:
+    """``(vermin's lines for the file, "")``, or no line and the reason why vermin has no answer."""
+    try:
+        return _lines_of(path, target, version), ""
+    except CorpusError:
+        raise
+    except Exception as exc:  # best-effort: the reason goes to the caller, which stops the run or names the file
+        logger.debug("vermin failed on %s", path, exc_info=True)
+        return [], f"{type(exc).__name__}: {str(exc)[:300]}"
+
+
+def _run_vermin(paths: Sequence[str], target: str, *, allow_unparsed: bool = False) -> list[tuple[str, int, str, str]]:
+    """Hits for *paths*. ``CorpusError`` names the files that vermin has no answer for; with *allow_unparsed* they are left out with a warning."""
     version = _vermin_version()
-    keys: dict[str, str] = {}
-    lines_for: dict[str, list[str]] = {}
-    missing: list[str] = []
+    lines: list[str] = []
+    failed: list[str] = []
     for path in paths:
-        norm = os.path.normcase(os.path.normpath(path))
-        key = _file_key(path, target, version)
-        if key is None:  # unreadable here: vermin gets the path and reports it itself
-            missing.append(path)
+        tails, problem = _answer(path, target, version)
+        lines.extend(f"{path}:{tail}" for tail in tails)
+        if problem:
+            failed.append(f"{path}: {problem}")
+    if failed:
+        message = f"vermin {version} has no answer for {len(failed)} of {len(paths)} file(s), so their API level is not known:\n  " + "\n  ".join(failed[:20])
+        if not allow_unparsed:
+            raise CorpusError(message)
+        logger.warning("%s", message)
+    return parse_vermin_output("\n".join(lines))
+
+
+def _passes(call: ast.Call, argument: "Optional[tuple[str, int]]") -> bool:
+    """*call* passes the new argument, by keyword or by position (always true for a method that is new itself)."""
+    return argument is None or len(call.args) > argument[1] or any(kw.arg == argument[0] for kw in call.keywords)
+
+
+#: Methods that take one argument: a call with more is not theirs.
+_ONE_ARGUMENT = frozenset({"removeprefix", "removesuffix", "with_stem", "hardlink_to"})
+
+
+def _is_another_function(call: ast.Call, func: ast.Attribute, aliases: ImportAliases, own: "dict[str, set[str]]", defined: "set[str]") -> bool:
+    """Whether the call is one of a function or method of the same name: of a module (``compat.removeprefix(name, "x")``) or of a class of this file."""
+    receiver = func.value
+    if func.attr in _ONE_ARGUMENT and len(call.args) > 1:
+        return True
+    if isinstance(receiver, ast.Name) and receiver.id in ("self", "cls"):
+        return func.attr in defined
+    if isinstance(receiver, ast.Call) and isinstance(receiver.func, ast.Name):
+        return func.attr in own.get(receiver.func.id, ())
+    head = head_name(receiver)
+    # A module is spelled in lower case; `ROOT` or `Path` imported from one is a value or a class.
+    return head is not None and aliases.is_imported(head) and (aliases.qualified_name(receiver) or "").rpartition(".")[2].islower()
+
+
+def _method_hits(parsed: ParsedFile, target: str) -> Iterator[tuple[str, int, str, str]]:
+    """The calls of ``_METHODS`` newer than *target*, whatever they are called on (pandas' ``series.str.removeprefix`` is not the one of ``str``)."""
+    floor = tuple(map(int, target.split(".")))
+    aliases = ImportAliases.from_tree(parsed.tree)
+    own = {c.name: {n.name for n in c.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))} for c in nodes_of(parsed.tree, ast.ClassDef)}
+    defined = set().union(*own.values()) if own else set()
+    for call in nodes_of(parsed.tree, ast.Call):
+        func = call.func
+        if not isinstance(func, ast.Attribute) or func.attr not in _METHODS or getattr(func.value, "attr", "") == "str":
             continue
-        keys[norm] = key
-        cached = _load_result(key)
-        if cached is None:
-            missing.append(path)
-        else:
-            lines_for[norm] = [f"{path}:{tail}" for tail in cached]
-    if missing:
-        fresh, complete = _run_vermin_raw(missing, target)
-        for norm, lines in fresh.items():
-            lines_for[norm] = lines
-            if complete and norm in keys:
-                _store_result(keys[norm], lines)
-    return parse_vermin_output("\n".join(line for lines in lines_for.values() for line in lines))
+        if _is_another_function(call, func, aliases, own, defined):
+            continue
+        argument, minimum, feature = _METHODS[func.attr]
+        if tuple(map(int, minimum.split("."))) > floor and _passes(call, argument):
+            yield str(resolve_cached(parsed.path)), call.lineno, minimum, feature
 
 
 def _findings(files: Iterable[ParsedFile], hits: Iterable[tuple[str, int, str, str]], target: str) -> list[Finding]:
     by_path = {str(resolve_cached(f.path)): f for f in files}
-    guards: dict[str, set[int]] = {}
+    guards: "dict[tuple[str, str], set[int]]" = {}
     out = []
     for path, line, minimum, feature in hits:
         parsed = by_path.get(str(resolve_cached(path)))
         if parsed is None:
             continue
-        if parsed.rel not in guards:
-            guards[parsed.rel] = guarded_lines(parsed.tree)
-        if line in guards[parsed.rel]:
+        if (parsed.rel, minimum) not in guards:
+            guards[parsed.rel, minimum] = guarded_lines(parsed.tree, minimum)
+        if line in guards[parsed.rel, minimum]:
             continue
         message = f"{feature} requires Python {minimum}, above the floor {target}; guard it (sys.version_info / hasattr / try-except) or raise the floor"
         out.append(Finding(parsed.rel, line, RULE, message))
@@ -318,7 +431,8 @@ def find_api_floor(
     use_git: Optional[bool] = None,
 ) -> list[Finding]:
     """Unguarded API uses newer than the floor (*target*, else ``requires-python`` of *pyproject*, else of
-    ``<root>/pyproject.toml``). Without vermin: one ``api-floor-unavailable`` finding, never an empty list."""
+    ``<root>/pyproject.toml``). Without vermin: one ``api-floor-unavailable`` finding, never an empty list. *allow_unparsed* leaves out the files that cannot
+    be parsed, and those that vermin fails on."""
     floor = target or target_from_pyproject(Path(pyproject) if pyproject is not None else Path(root) / "pyproject.toml")
     scan = scan_python(root, min_files=min_files, use_git=use_git)
     scan.assert_ok(allow_unparsed=allow_unparsed)
@@ -326,8 +440,16 @@ def find_api_floor(
         message = "vermin is not installed, so no API level was checked: pip install 'py-ci-shared[api]' (or vermin) in this environment"
         return [Finding("<environment>", 1, RULE_UNAVAILABLE, message)]
     files = list(scan)
-    hits = _run_vermin([str(resolve_cached(f.path)) for f in files], floor)
+    hits = _run_vermin([str(resolve_cached(f.path)) for f in files], floor, allow_unparsed=allow_unparsed)
+    seen = {(path, line, _member(feature)) for path, line, _, feature in hits}
+    hits += [hit for parsed in files for hit in _method_hits(parsed, floor) if (hit[0], hit[1], _member(hit[3])) not in seen]
     return sorted(_findings(files, hits, floor), key=lambda f: (f.path, f.line, f.message))
+
+
+def _member(feature: str) -> str:
+    """The method name of a feature such as ``'bytes.removeprefix' member``, or the whole text: vermin and the gate name the receiver differently."""
+    quoted = feature.split("'")
+    return quoted[1].rpartition(".")[2] if len(quoted) > 2 else feature
 
 
 def assert_api_floor(
