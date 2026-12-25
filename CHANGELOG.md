@@ -2,7 +2,7 @@
 
 Milestones only; the commit log has the detail. Versions are the release tags (`vX.Y.Z`).
 
-## Unreleased (next: 1.23.28)
+## 1.23.28
 
 v1.23.27 was tagged but never published (its Release run failed on lint and type errors of the new gate), so this release carries it: the entries under 1.23.27 below ship here.
 

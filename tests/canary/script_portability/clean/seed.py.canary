@@ -1,2 +1,2 @@
 #!/usr/bin/env python
-print(1)
+SEED = 1
