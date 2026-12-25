@@ -11,7 +11,7 @@ Shared CI/lint tooling for fingoldo Python projects (`mlframe`, `pyutilz`, and f
 Two things live here, each solving a different half of the duplication:
 
 1. **Reusable GitHub Actions workflows** (`.github/workflows/*.yml`, invoked via `workflow_call`) for the pieces of CI that are identical in *behavior* across repos: the blocking ruff gate, the filtered Black check, the mypy strict-mode-beachhead pattern, the mypy-full advisory pass, the blocking lint bundle (`lint-blocking.yml`: codespell, yamllint, bandit, actionlint, zizmor, vulture, interrogate, deptry), the advisory bundle (`lint-advisory.yml`: full ruff, mccabe complexity, pip-audit of the calling project, import-linter, pydoclint, semgrep), and the MkDocs docs build/deploy.
-2. **An installable package** (`py_ci_shared`, installed with `pip install "py-ci-shared @ git+https://github.com/fingoldo/py-ci-shared.git@v1.23.29"`) for the pieces that are identical in *code*: over a hundred gates (listed in the [Gate catalogue](#gate-catalogue)), the command-line tools such as `black_filtered_apply` and the warn-only pre-commit wrappers, a pytest plugin that runs the gates a repo enables in `[tool.py_ci_shared]`, and the `py-ci-shared` command.
+2. **An installable package** (`py_ci_shared`, installed with `pip install "py-ci-shared @ git+https://github.com/fingoldo/py-ci-shared.git@v1.23.30"`) for the pieces that are identical in *code*: over a hundred gates (listed in the [Gate catalogue](#gate-catalogue)), the command-line tools such as `black_filtered_apply` and the warn-only pre-commit wrappers, a pytest plugin that runs the gates a repo enables in `[tool.py_ci_shared]`, and the `py-ci-shared` command.
 
 Plus `configs/ruff-base.toml`: the shared `[tool.ruff.lint] select`/`ignore` superset, pulled into each consuming repo's own `pyproject.toml` via ruff's native `extend` mechanism (a real config-merge, not copy-paste) — see below.
 
@@ -177,7 +177,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`baseline_ratchet`](src/py_ci_shared/baseline_ratchet.py) | library | 1.3.6 |  | Shared ratchet for structural checks with a pre-existing backlog |
 | [`baseline_trend`](src/py_ci_shared/baseline_trend.py) | cli | 1.3.6 | `main` | How each baselined rule's count has moved over time, read out of git history |
 | [`black_filtered_apply`](src/py_ci_shared/black_filtered_apply.py) | cli | 1.0.0 | `main` | Apply Black's reformatting to a file, EXCEPT for opcodes matching excluded classes |
-| [`blind_decorator`](src/py_ci_shared/blind_decorator.py) | gate | 1.23.29 | `assert_blind_decorator` | A public decorator whose wrapper takes a coroutine or generator function, or a partial, for a plain function |
+| [`blind_decorator`](src/py_ci_shared/blind_decorator.py) | gate | 1.23.30 | `assert_blind_decorator` | A public decorator whose wrapper takes a coroutine or generator function, or a partial, for a plain function |
 | [`bump_pin`](src/py_ci_shared/bump_pin.py) | cli | 1.23.17 | `main` | Dry-run-by-default move of one consumer checkout's py-ci-shared pins (workflow uses, ref inputs, checkout refs, pre-commit rev, clone commands, requirements and pyproject sources) to a single ref; exits 1 when a pin is left behind |
 | [`cache_key_sensitivity`](src/py_ci_shared/cache_key_sensitivity.py) | gate | 1.23.8 | `assert_key_sensitive` | Every input that changes a memoised result must change its cache key, and nothing else may |
 | [`caller_frame_mutation`](src/py_ci_shared/caller_frame_mutation.py) | gate | 1.23.8 | `assert_caller_frame_mutation` | Advisory (warns by default): a function that mutates a DataFrame parameter in place (X[col]=..., X.columns=..., inplace=True) without copying it |
@@ -187,12 +187,12 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`check_then_act_outside_lock`](src/py_ci_shared/check_then_act_outside_lock.py) | gate | 1.22.12 | `assert_no_check_then_act_outside_lock` | A membership test or get on a shared dict, then a write to it, with no lock held across both |
 | [`checkout_resolution`](src/py_ci_shared/checkout_resolution.py) | gate | 1.7.0 | `assert_modules_resolve_to_checkout` (+1) | The suite examines the code in THIS checkout, not a copy installed somewhere else |
 | [`checkpoint_isolation`](src/py_ci_shared/checkpoint_isolation.py) | gate | 1.4.0 | `assert_outside` | Assert that no test reads or writes the on-disk state a real run of the program uses |
-| [`child_process_limits`](src/py_ci_shared/child_process_limits.py) | gate | 1.23.29 | `assert_child_process_limits` | A child process with no time limit, or with output decoded with the code page of the locale |
+| [`child_process_limits`](src/py_ci_shared/child_process_limits.py) | gate | 1.23.30 | `assert_child_process_limits` | A child process with no time limit, or with output decoded with the code page of the locale |
 | [`ci_default_branch_never_cancelled`](src/py_ci_shared/ci_default_branch_never_cancelled.py) | gate | 1.22.3 | `assert_ci_default_branch_never_cancelled` | A workflow that runs on a push to the default branch must never let a newer push cancel it |
 | [`ci_health`](src/py_ci_shared/ci_health.py) | cli | 1.20.0 | `main` | How long each consumer repo's CI workflows have been red, with billing-blocked runs reported apart from failures |
 | [`ci_install_covers_conftest`](src/py_ci_shared/ci_install_covers_conftest.py) | gate | 1.20.0 | `assert_ci_install_covers_conftest` | Every CI job that runs pytest installs the third-party packages its conftest.py files import at collection |
 | [`ci_install_covers_entry_imports`](src/py_ci_shared/ci_install_covers_entry_imports.py) | gate | 1.22.3 | `assert_ci_install_covers_entry_imports` (+1) | The extras a CI job installs must cover the module-level third-party imports of the python -m or script entry it runs |
-| [`ci_installs_skipped_imports`](src/py_ci_shared/ci_installs_skipped_imports.py) | gate | 1.23.29 | `assert_ci_installs_skipped_imports` | A package the tests skip on is installed by some CI job that runs pytest |
+| [`ci_installs_skipped_imports`](src/py_ci_shared/ci_installs_skipped_imports.py) | gate | 1.23.30 | `assert_ci_installs_skipped_imports` | A package the tests skip on is installed by some CI job that runs pytest |
 | [`ci_pin_version_skew`](src/py_ci_shared/ci_pin_version_skew.py) | gate | 1.22.0 | `assert_installed_matches_ci_pin` | The py-ci-shared version a consumer's workflows pin (the trailing # vX.Y.Z) differs from the installed one the local hooks run |
 | [`ci_test_dir_reachability`](src/py_ci_shared/ci_test_dir_reachability.py) | gate | 1.3.1 | `assert_every_test_subdir_reachable` | Every subdirectory under a consumer repo's ``tests/`` must be reachable by at least one CI job -- or be explicitly whitelisted as intentionally |
 | [`ci_workflow_gate`](src/py_ci_shared/ci_workflow_gate.py) | gate | 1.3.0 | `assert_continue_on_error_is_reviewed` (+1) | Every ``continue-on-error: true`` in a CI workflow file is either genuinely advisory (explicitly allowlisted) or a gate-defeating accident |
@@ -219,7 +219,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`container_builds_are_pinned`](src/py_ci_shared/container_builds_are_pinned.py) | gate | 1.23.28 | `assert_container_builds_are_pinned` | A Dockerfile names what it takes from outside by its content: digests, checksums, commits and lock files |
 | [`content_hash_version_bump_gate`](src/py_ci_shared/content_hash_version_bump_gate.py) | gate | 1.3.1 | `assert_version_bumped_with_content` | Shared harness for the "N files feed a version/cache-key constant that must be bumped by hand whenever those files change" meta-test pattern |
 | [`contract_ledger`](src/py_ci_shared/contract_ledger.py) | gate | 1.23.2 | `assert_fixture_fresh` (+2) | Committed ledgers of what an API may emit (literals, status codes, promise strings, value shapes), a stale-fixture check, full-document equality that names added and removed paths, and a before/after writer probe |
-| [`core_only_import`](src/py_ci_shared/core_only_import.py) | gate | 1.23.29 | `assert_core_only_import` | With no extra installed every module imports or names the extra it needs |
+| [`core_only_import`](src/py_ci_shared/core_only_import.py) | gate | 1.23.30 | `assert_core_only_import` | With no extra installed every module imports or names the extra it needs |
 | [`corpus_drift`](src/py_ci_shared/corpus_drift.py) | cli | 1.18.0 | `main` | Per-gate finding counts over real consumer repos, and the nightly jumps, drops to zero and new errors between them |
 | [`cors_exposed_headers`](src/py_ci_shared/cors_exposed_headers.py) | gate | 1.23.28 | `assert_cors_headers_are_exposed` | A header that a service sets for its browser client is named in ``expose_headers`` of ``CORSMiddleware`` |
 | [`coverage_config_parity`](src/py_ci_shared/coverage_config_parity.py) | gate | 1.17.0 | `assert_coverage_config_parity` | Coverage config that a CI run inherits without meaning to: a whole-suite ``fail_under`` on a narrow run, and njit bodies no run can see |
@@ -253,7 +253,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`cuda_tree_reduction_block`](src/py_ci_shared/cuda_tree_reduction_block.py) | gate | 1.23.17 | `assert_cuda_tree_reduction_block` | A block-size helper whose result feeds a CUDA tree-reduction kernel must return a power of two |
 | [`cuda_warp_intrinsics`](src/py_ci_shared/cuda_warp_intrinsics.py) | gate | 1.23.17 | `assert_cuda_warp_intrinsics` | CUDA kernel strings use no legacy unmasked __shfl* (undefined on sm_70+) and never call a _sync intrinsic with the full warp mask inside a thread-dependent if |
 | [`cuda_wide_load_alignment`](src/py_ci_shared/cuda_wide_load_alignment.py) | gate | 1.23.17 | `assert_cuda_wide_load_alignment` | A CUDA kernel that casts a byte pointer to a wider type must declare a stride, pitch, pad or ld parameter for the alignment |
-| [`cwd_program_lookup`](src/py_ci_shared/cwd_program_lookup.py) | gate | 1.23.29 | `assert_cwd_program_lookup` | ``shutil.which``, which on Windows looks in the current folder before ``PATH`` |
+| [`cwd_program_lookup`](src/py_ci_shared/cwd_program_lookup.py) | gate | 1.23.30 | `assert_cwd_program_lookup` | ``shutil.which``, which on Windows looks in the current folder before ``PATH`` |
 | [`dart_doc_examples`](src/py_ci_shared/dart_doc_examples.py) | gate | 1.23.28 | `assert_dart_doc_examples_compile` | The Dart examples in documents and doc comments still fit the code they show |
 | [`dart_library_reachability`](src/py_ci_shared/dart_library_reachability.py) | gate | 1.23.28 | `assert_library_files_are_reached` | Every file under lib/ is reached from main.dart, or from a public library of a package, through import, export and part |
 | [`dart_scanners`](src/py_ci_shared/dart_scanners.py) | library | 1.3.6 |  | Shared structural scanners over Dart/Flutter source |
@@ -288,7 +288,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`epsilon_padded_denominators`](src/py_ci_shared/epsilon_padded_denominators.py) | gate | 1.4.0 | `assert_no_epsilon_padded_power_denominators` | An additive epsilon must not guard a denominator whose magnitude falls off geometrically |
 | [`estimator_invariants`](src/py_ci_shared/estimator_invariants.py) | gate | 1.23.8 | `assert_column_order_invariant` (+2) | Column-order, n_jobs and frame-type invariance assertions for estimators |
 | [`estimator_mixin_order`](src/py_ci_shared/estimator_mixin_order.py) | gate | 1.23.17 | `assert_estimator_mixin_order` | An sklearn mixin listed after BaseEstimator in a class statement silently breaks is_classifier/is_regressor |
-| [`exact_container_type`](src/py_ci_shared/exact_container_type.py) | gate | 1.23.29 | `assert_exact_container_type` | ``type(x)`` compared with ``list``, ``tuple``, ``dict``, ``set`` is false for a subclass |
+| [`exact_container_type`](src/py_ci_shared/exact_container_type.py) | gate | 1.23.30 | `assert_exact_container_type` | ``type(x)`` compared with ``list``, ``tuple``, ``dict``, ``set`` is false for a subclass |
 | [`external_fact_tables`](src/py_ci_shared/external_fact_tables.py) | gate | 1.20.0 | `assert_external_fact_tables_current` | Declared vendor fact tables (prices, limits) cite a source URL and a check date younger than their limit |
 | [`fail_message_quality`](src/py_ci_shared/fail_message_quality.py) | gate | 1.12.0 | `assert_fail_messages_actionable` | Every ``pytest.fail`` message in a meta-test directory tells the reviewer what to do |
 | [`fail_open_handlers`](src/py_ci_shared/fail_open_handlers.py) | gate | 1.17.0 | `assert_no_new_fail_open_handlers` | Fail-open exception handlers in gate code |
@@ -310,7 +310,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`group_blind_split`](src/py_ci_shared/group_blind_split.py) | gate | 1.23.8 | `assert_group_blind_split` | Flags a function that receives groups but builds a KFold/ShuffleSplit/train_test_split without them |
 | [`guard_population`](src/py_ci_shared/guard_population.py) | gate | 1.3.6 | `assert_guards_examine_something` | A guard script is actually looking at something |
 | [`guard_without_fixture`](src/py_ci_shared/guard_without_fixture.py) | gate | 1.22.8 | `assert_every_guard_named_by_a_test` | A tool/check* guard that no test file names is never run against bad input (opt-in ratchet) |
-| [`handler_misses_documented_error`](src/py_ci_shared/handler_misses_documented_error.py) | gate | 1.23.29 | `assert_handler_misses_documented_error` | A ``try`` with named handlers whose list lacks the documented exception of a call inside |
+| [`handler_misses_documented_error`](src/py_ci_shared/handler_misses_documented_error.py) | gate | 1.23.30 | `assert_handler_misses_documented_error` | A ``try`` with named handlers whose list lacks the documented exception of a call inside |
 | [`hardcoded_seed_in_library`](src/py_ci_shared/hardcoded_seed_in_library.py) | gate | 1.22.3 | `assert_hardcoded_seed_in_library` | A function with its own seed parameter that seeds a callee with an int literal, so the caller's seed never arrives |
 | [`hardcoded_token_ceilings`](src/py_ci_shared/hardcoded_token_ceilings.py) | gate | 1.17.0 | `assert_no_hardcoded_token_ceilings` | LLM output ceilings written as a number someone chose by eye |
 | [`hash_fed_by_array_copy`](src/py_ci_shared/hash_fed_by_array_copy.py) | gate | 1.4.0 | `assert_no_hash_fed_by_array_copy` | An array must not be copied just to be hashed |
@@ -318,7 +318,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`hook_attestation`](src/py_ci_shared/hook_attestation.py) | gate | 1.20.0 | `assert_hook_attestation` | A commit-msg trailer proving the pre-commit hooks ran, and a check of a pushed range for commits without it |
 | [`hook_hygiene`](src/py_ci_shared/hook_hygiene.py) | gate | 1.3.6 | `assert_hooks_are_honest` | A git hook fails loudly, stages nothing of its own, and runs what CI runs |
 | [`hook_script_runs`](src/py_ci_shared/hook_script_runs.py) | gate | 1.23.28 | `assert_release_covers_push` | What a push checks, the release checks too, and nothing twice: read from what the scripts start, not from their text |
-| [`hook_setup_consistency`](src/py_ci_shared/hook_setup_consistency.py) | gate | 1.23.29 | `assert_hook_setup_consistency` | The hook setup, the tools the hooks start and ``MANIFEST.in`` agree with what they describe |
+| [`hook_setup_consistency`](src/py_ci_shared/hook_setup_consistency.py) | gate | 1.23.30 | `assert_hook_setup_consistency` | The hook setup, the tools the hooks start and ``MANIFEST.in`` agree with what they describe |
 | [`hooks_check_what_is_pushed`](src/py_ci_shared/hooks_check_what_is_pushed.py) | gate | 1.23.28 | `assert_hooks_check_what_is_pushed` | A git hook checks the commit that leaves the machine, all of it, and a release cannot be waved through |
 | [`id_keyed_cache_validates_identity`](src/py_ci_shared/id_keyed_cache_validates_identity.py) | gate | 1.22.3 | `assert_id_keyed_cache_validates_identity` | A module-level cache keyed by id(obj) keeps a weakref to obj or re-checks identity on lookup |
 | [`identity_comparisons`](src/py_ci_shared/identity_comparisons.py) | gate | 1.17.0 | `assert_no_identity_comparisons` | A string constant is compared by value, not by identity |
@@ -363,14 +363,14 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`njit_unsupported_calls`](src/py_ci_shared/njit_unsupported_calls.py) | gate | 1.23.8 | `assert_njit_unsupported_calls` | Flags calls inside compiled numba or torch.jit.script bodies that raise TypingError on another build (typing.cast, np.median, logging, warnings.warn) |
 | [`no_source_text_tests`](src/py_ci_shared/no_source_text_tests.py) | gate | 1.22.12 | `assert_no_source_text_tests` | A test that asserts on the text of a SQL statement (a WHERE or SELECT probe) instead of the rows it returns |
 | [`no_xfail_to_defer`](src/py_ci_shared/no_xfail_to_defer.py) | gate | 1.17.0 | `assert_no_xfail_to_defer` | An xfail or skip may mark a limit outside the repository, never park a bug inside it |
-| [`non_finite_float_parse`](src/py_ci_shared/non_finite_float_parse.py) | gate | 1.23.29 | `assert_non_finite_float_parse` | ``float()`` of outside text in a ``try`` for ``ValueError``, which nan and inf do not raise |
+| [`non_finite_float_parse`](src/py_ci_shared/non_finite_float_parse.py) | gate | 1.23.30 | `assert_non_finite_float_parse` | ``float()`` of outside text in a ``try`` for ``ValueError``, which nan and inf do not raise |
 | [`nondiscriminating_shapes`](src/py_ci_shared/nondiscriminating_shapes.py) | library | 1.17.0 |  | Assertion shapes that pass whether or not the property under test holds |
 | [`numba_cuda_kernels`](src/py_ci_shared/numba_cuda_kernels.py) | gate | 1.23.17 | `assert_numba_cuda_kernels` | Kernels written in Python with numba.cuda are checked for the four mistakes that corrupt results silently, which C++-string CUDA gates cannot see |
 | [`numba_seed_range`](src/py_ci_shared/numba_seed_range.py) | gate | 1.17.0 | `assert_numba_seeds_fit_int64` | A full-64-bit seed handed to numba, which types seeds as int64 and rejects half of them |
 | [`numeric_edge_matrix`](src/py_ci_shared/numeric_edge_matrix.py) | gate | 1.23.8 | `assert_edge_contract` (+1) | Adversarial-input matrix (empty, one row, constant, all-NaN, inf, ties, float32 extreme) for metrics and kernels |
 | [`offline_suite_without_credentials`](src/py_ci_shared/offline_suite_without_credentials.py) | library | 1.21.0 |  | Opt-in pytest plugin: tests not marked ``real_database`` run with credential env vars and ``.env`` loading blanked, and a failure names the variable read |
 | [`oof_buffer_zero_init`](src/py_ci_shared/oof_buffer_zero_init.py) | gate | 1.23.8 | `assert_oof_buffer_zero_init` | Flags an OOF buffer initialised with zeros/empty and filled per fold from a splitter that may not validate every row |
-| [`option_effects`](src/py_ci_shared/option_effects.py) | gate | 1.23.29 | `assert_option_effects` | Every optional parameter of a listed function changes the answer, raises or is warned about |
+| [`option_effects`](src/py_ci_shared/option_effects.py) | gate | 1.23.30 | `assert_option_effects` | Every optional parameter of a listed function changes the answer, raises or is warned about |
 | [`optional_collaborator_wired`](src/py_ci_shared/optional_collaborator_wired.py) | gate | 1.23.8 | `assert_optional_collaborator_wired` | A *_memo/*_cache/*_fn parameter with a None default that no production call site ever passes |
 | [`optional_imports_guarded`](src/py_ci_shared/optional_imports_guarded.py) | gate | 1.22.3 | `assert_optional_imports_guarded` | A module-level import of a package that is only an optional extra must sit in try/except ImportError, TYPE_CHECKING or a function |
 | [`optional_truthiness`](src/py_ci_shared/optional_truthiness.py) | gate | 1.4.0 | `assert_optionals_test_for_none` | An optional parameter tested for truth rather than for absence |
@@ -417,7 +417,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`resource_leak_checks`](src/py_ci_shared/resource_leak_checks.py) | library | 1.20.0 |  | Standard-stream, working-directory, sys.path and warning-filter leak checks that resource_leak_guard runs per test |
 | [`resource_leak_guard`](src/py_ci_shared/resource_leak_guard.py) | library | 1.17.0 |  | Opt-in pytest plugin: a test that leaks a child process, a thread, a socket, ``logging.disable`` or an env var errors at teardown |
 | [`resource_release_paths`](src/py_ci_shared/resource_release_paths.py) | gate | 1.4.0 | `assert_released_on_every_path` | A resource a module OWNS is released on the failure path too |
-| [`retried_write`](src/py_ci_shared/retried_write.py) | gate | 1.23.29 | `assert_retried_write` | A retry that sends a write again without saying why that is safe |
+| [`retried_write`](src/py_ci_shared/retried_write.py) | gate | 1.23.30 | `assert_retried_write` | A retry that sends a write again without saying why that is safe |
 | [`rollback_then_continue`](src/py_ci_shared/rollback_then_continue.py) | gate | 1.17.0 | `assert_no_rollback_then_continue` | ``rollback()`` in a loop's ``except`` handler, then on to the next item as if only that item failed |
 | [`route_literal_after_catchall`](src/py_ci_shared/route_literal_after_catchall.py) | gate | 1.23.17 | `assert_route_literal_after_catchall` | A literal route must not come after a same-shape parameter route that shadows it |
 | [`runtime_registry_mutation`](src/py_ci_shared/runtime_registry_mutation.py) | gate | 1.17.0 | `assert_writes_have_replay` | Runtime writes to a module-level registry |
@@ -430,7 +430,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`script_portability`](src/py_ci_shared/script_portability.py) | gate | 1.23.28 | `assert_script_portability` | A tracked script has eol=lf in .gitattributes, and a shell script the mode 100755 in the index |
 | [`secret_assertion_operands`](src/py_ci_shared/secret_assertion_operands.py) | gate | 1.21.0 | `assert_no_secret_assertion_operands` | An assert, assert message or ``self.assert*`` whose printed operand is an environment value or a DSN |
 | [`secret_safe_test_output`](src/py_ci_shared/secret_safe_test_output.py) | library | 1.21.0 |  | Opt-in pytest plugin: credentials redacted from every report, ``os.environ`` restored after collection and ``.env`` fixtures, per-test env leaks by key |
-| [`sensitive_reexports`](src/py_ci_shared/sensitive_reexports.py) | gate | 1.23.29 | `assert_sensitive_reexports` | Flags a sensitive library imported through a sibling module, where the gates that match qualified names cannot see it |
+| [`sensitive_reexports`](src/py_ci_shared/sensitive_reexports.py) | gate | 1.23.30 | `assert_sensitive_reexports` | Flags a sensitive library imported through a sibling module, where the gates that match qualified names cannot see it |
 | [`sentinel_or_fallback`](src/py_ci_shared/sentinel_or_fallback.py) | gate | 1.17.0 | `assert_no_sentinel_or_fallback` | ``value or fallback`` on a setting whose falsy values are meaningful: ``max_tokens=0``, ``timeout=0``, ``seed=0`` |
 | [`setup_env`](src/py_ci_shared/setup_env.py) | cli | 1.3.0 | `main` | Persist ``PY_CI_SHARED_DIR`` at the OS or user level so the shared ruff config resolves in a shell, in CI and in a GUI-launched editor |
 | [`shared_mutable_placeholder`](src/py_ci_shared/shared_mutable_placeholder.py) | gate | 1.22.12 | `assert_no_shared_mutable_placeholders` | A mutable placeholder built once in an enclosing scope and returned by reference, so every caller shares it |
@@ -476,9 +476,9 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`translation_contradictions`](src/py_ci_shared/translation_contradictions.py) | gate | 1.23.28 | `assert_translations_agree` | A translation says the same as its original: a comparison points the same way, and a term of the project keeps its word |
 | [`truncating_discretisation`](src/py_ci_shared/truncating_discretisation.py) | gate | 1.23.8 | `assert_truncating_discretisation` | An ``astype(int)`` guarded only by a distinct-value count, which turns a fractional target into a handful of integer classes |
 | [`uncalled_functions`](src/py_ci_shared/uncalled_functions.py) | gate | 1.4.0 | `assert_no_new_uncalled_function` | A function (with `constants=True` also a constant or a class) that production code never uses |
-| [`unescaped_url_part`](src/py_ci_shared/unescaped_url_part.py) | gate | 1.23.29 | `assert_unescaped_url_part` | A name or a password spliced into a URL, a connection string or a ``glob`` pattern as it is |
+| [`unescaped_url_part`](src/py_ci_shared/unescaped_url_part.py) | gate | 1.23.30 | `assert_unescaped_url_part` | A name or a password spliced into a URL, a connection string or a ``glob`` pattern as it is |
 | [`unexecuted_function_bodies`](src/py_ci_shared/unexecuted_function_bodies.py) | gate | 1.21.1 | `assert_unexecuted_function_bodies` | A function whose body never runs under the unit coverage run |
-| [`unicode_line_split`](src/py_ci_shared/unicode_line_split.py) | gate | 1.23.29 | `assert_unicode_line_split` | Splitlines on JSON records or on source indexed by ast line numbers |
+| [`unicode_line_split`](src/py_ci_shared/unicode_line_split.py) | gate | 1.23.30 | `assert_unicode_line_split` | Splitlines on JSON records or on source indexed by ast line numbers |
 | [`unpruned_tree_walk`](src/py_ci_shared/unpruned_tree_walk.py) | gate | 1.23.17 | `assert_unpruned_tree_walk` | A function that walks a repository root must prune agent worktrees |
 | [`unread_function_params`](src/py_ci_shared/unread_function_params.py) | gate | 1.22.3 | `assert_unread_function_params` | Named function parameters (sample_weight, random_state, seed, n_jobs, verbose, timeout, device) that the body never reads |
 | [`unread_init_params`](src/py_ci_shared/unread_init_params.py) | gate | 1.17.0 | `assert_no_unread_init_params` | Constructor parameters nothing ever reads |
@@ -772,12 +772,12 @@ constraints and pyproject sources. Run `py-ci-shared tool bump_pin <ref> <checko
 checkout; for a commit, `--release vX.Y.Z` puts the release into the comment beside it. It exits 1 and names every pin it could not move, and it
 says when a `uv.lock` has to be refreshed. Do not mix the two in one repo, and never write `# v1` next to a SHA: the comment then lies as soon as `v1` moves. `ruff-blocking.yml`,
 `lint-advisory.yml` and `black-filtered.yml` take this repo's configs, `RUFF_VERSION`/`BLACK_VERSION` and package
-from the `py-ci-shared-ref` input, whose default is the release the workflow file belongs to (`v1.23.29` in the
+from the `py-ci-shared-ref` input, whose default is the release the workflow file belongs to (`v1.23.30` in the
 file at that release). A caller on `@v1` or on a release tag therefore gets that release's configs. A caller pinned
 to a SHA between releases gets the previous release's configs unless it also passes `py-ci-shared-ref: <the same
 SHA>`. A ref that cannot be fetched fails the job after three attempts; there is no fallback to `master`.
 
-Package: `pip install "py-ci-shared @ git+https://github.com/fingoldo/py-ci-shared.git@v1.23.29"`. The
+Package: `pip install "py-ci-shared @ git+https://github.com/fingoldo/py-ci-shared.git@v1.23.30"`. The
 version in `pyproject.toml` and `py_ci_shared.__version__` is the release it becomes when tagged.
 
 Releasing: bump `version` in `pyproject.toml` and `__version__` in `src/py_ci_shared/__init__.py`

@@ -145,7 +145,7 @@ summary = "Apply Black's reformatting to a file, EXCEPT for opcodes matching exc
 name = "blind_decorator"
 kind = "gate"
 entries = ["assert_blind_decorator"]
-since = "1.23.29"
+since = "1.23.30"
 summary = "A public decorator whose wrapper takes a coroutine or generator function, or a partial, for a plain function"
 
 [[gate]]
@@ -218,7 +218,7 @@ summary = "Assert that no test reads or writes the on-disk state a real run of t
 name = "child_process_limits"
 kind = "gate"
 entries = ["assert_child_process_limits"]
-since = "1.23.29"
+since = "1.23.30"
 summary = "A child process with no time limit, or with output decoded with the code page of the locale"
 
 [[gate]]
@@ -254,7 +254,7 @@ summary = "The extras a CI job installs must cover the module-level third-party 
 name = "ci_installs_skipped_imports"
 kind = "gate"
 entries = ["assert_ci_installs_skipped_imports"]
-since = "1.23.29"
+since = "1.23.30"
 summary = "A package the tests skip on is installed by some CI job that runs pytest"
 
 [[gate]]
@@ -455,7 +455,7 @@ summary = "Committed ledgers of what an API may emit (literals, status codes, pr
 name = "core_only_import"
 kind = "gate"
 entries = ["assert_core_only_import"]
-since = "1.23.29"
+since = "1.23.30"
 summary = "With no extra installed every module imports or names the extra it needs"
 
 [[gate]]
@@ -691,7 +691,7 @@ summary = "A CUDA kernel that casts a byte pointer to a wider type must declare 
 name = "cwd_program_lookup"
 kind = "gate"
 entries = ["assert_cwd_program_lookup"]
-since = "1.23.29"
+since = "1.23.30"
 summary = "``shutil.which``, which on Windows looks in the current folder before ``PATH``"
 
 [[gate]]
@@ -940,7 +940,7 @@ summary = "An sklearn mixin listed after BaseEstimator in a class statement sile
 name = "exact_container_type"
 kind = "gate"
 entries = ["assert_exact_container_type"]
-since = "1.23.29"
+since = "1.23.30"
 summary = "``type(x)`` compared with ``list``, ``tuple``, ``dict``, ``set`` is false for a subclass"
 
 [[gate]]
@@ -1098,7 +1098,7 @@ subject = ["check-*", "check_*"]
 name = "handler_misses_documented_error"
 kind = "gate"
 entries = ["assert_handler_misses_documented_error"]
-since = "1.23.29"
+since = "1.23.30"
 summary = "A ``try`` with named handlers whose list lacks the documented exception of a call inside"
 
 [[gate]]
@@ -1154,7 +1154,7 @@ summary = "What a push checks, the release checks too, and nothing twice: read f
 name = "hook_setup_consistency"
 kind = "gate"
 entries = ["assert_hook_setup_consistency"]
-since = "1.23.29"
+since = "1.23.30"
 summary = "The hook setup, the tools the hooks start and ``MANIFEST.in`` agree with what they describe"
 
 [[gate]]
@@ -1478,7 +1478,7 @@ summary = "An xfail or skip may mark a limit outside the repository, never park 
 name = "non_finite_float_parse"
 kind = "gate"
 entries = ["assert_non_finite_float_parse"]
-since = "1.23.29"
+since = "1.23.30"
 summary = "``float()`` of outside text in a ``try`` for ``ValueError``, which nan and inf do not raise"
 
 [[gate]]
@@ -1525,7 +1525,7 @@ summary = "Flags an OOF buffer initialised with zeros/empty and filled per fold 
 name = "option_effects"
 kind = "gate"
 entries = ["assert_option_effects"]
-since = "1.23.29"
+since = "1.23.30"
 summary = "Every optional parameter of a listed function changes the answer, raises or is warned about"
 
 [[gate]]
@@ -1855,7 +1855,7 @@ summary = "A resource a module OWNS is released on the failure path too"
 name = "retried_write"
 kind = "gate"
 entries = ["assert_retried_write"]
-since = "1.23.29"
+since = "1.23.30"
 summary = "A retry that sends a write again without saying why that is safe"
 
 [[gate]]
@@ -1950,7 +1950,7 @@ summary = "Opt-in pytest plugin: credentials redacted from every report, ``os.en
 name = "sensitive_reexports"
 kind = "gate"
 entries = ["assert_sensitive_reexports"]
-since = "1.23.29"
+since = "1.23.30"
 summary = "Flags a sensitive library imported through a sibling module, where the gates that match qualified names cannot see it"
 
 [[gate]]
@@ -2276,7 +2276,7 @@ summary = "A function (with `constants=True` also a constant or a class) that pr
 name = "unescaped_url_part"
 kind = "gate"
 entries = ["assert_unescaped_url_part"]
-since = "1.23.29"
+since = "1.23.30"
 summary = "A name or a password spliced into a URL, a connection string or a ``glob`` pattern as it is"
 
 [[gate]]
@@ -2290,7 +2290,7 @@ summary = "A function whose body never runs under the unit coverage run"
 name = "unicode_line_split"
 kind = "gate"
 entries = ["assert_unicode_line_split"]
-since = "1.23.29"
+since = "1.23.30"
 summary = "Splitlines on JSON records or on source indexed by ast line numbers"
 
 [[gate]]

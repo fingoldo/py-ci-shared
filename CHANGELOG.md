@@ -2,7 +2,7 @@
 
 Milestones only; the commit log has the detail. Versions are the release tags (`vX.Y.Z`).
 
-## Unreleased (next: 1.23.29)
+## 1.23.30
 
 - New gate `sensitive_reexports`: flags a relative import of a name that the target module got by importing a sensitive library, which other gates cannot resolve.
 
@@ -75,6 +75,10 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 - **Behaviour change.** `persisted_negative_probe` follows any string a handler binds around a hardware probe through one more assignment into a write, also by a helper named write, save, store, persist or dump. What to do: store only what the probe returned, or mark `# probe-ok: <reason>`.
 
 - New gate `blind_decorator` (additive): a public decorator whose wrapper treats coroutine and generator functions like plain ones, or reads `f.__name__`. Marker `# sync-only: <reason>`. Nothing to do for existing consumers.
+
+## 1.23.29
+
+- Tag only: its release run failed because the changelog heading was not renamed. Everything meant for it ships in 1.23.30.
 
 ## 1.23.28
 
