@@ -1,0 +1,4 @@
+#!/bin/sh
+WORK="$(mktemp -d)"
+curl -fsS https://seed.test/a.json > "$WORK/seed.json"
+cmp "$WORK/seed.json" test/seed.json

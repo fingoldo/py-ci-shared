@@ -1,0 +1,10 @@
+http {
+  gzip_static on;
+  log_format main "$request";
+  server {
+    access_log /dev/stdout main;
+    location = /index.html { gzip_static off; sub_filter A B; }
+    location ~ "\.[0-9a-f]{8}\.js$" { add_header Cache-Control "public, max-age=31536000, immutable"; }
+    location = /version.json { add_header Cache-Control "no-cache"; }
+  }
+}

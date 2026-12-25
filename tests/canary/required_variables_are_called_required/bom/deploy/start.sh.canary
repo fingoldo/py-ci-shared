@@ -1,0 +1,2 @@
+﻿#!/bin/sh
+: "${SEED_ORIGIN:?is not set}"

@@ -1,0 +1,4 @@
+﻿FROM seed/image:1.2
+RUN curl -fsSL https://seed.test/a.tgz | tar xz
+RUN git clone https://seed.test/a.git
+RUN npm install

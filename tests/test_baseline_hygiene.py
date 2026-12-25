@@ -162,3 +162,10 @@ def test_a_top_level_list_of_keyed_records_is_read_with_its_notes(tmp_path):
     bare.write_text(json.dumps([{"key": "a.py::f"}]), encoding="utf-8")
     problems = find_baseline_problems(bare)
     assert problems and "no human reason" in problems[0]
+
+
+def test_a_note_that_repeats_the_scan_is_no_reason(tmp_path):
+    p = _json_baseline(tmp_path, {"lib/a.dart#0": "catch with an empty body (line 85)", "lib/b.dart#0": _GOOD_NOTE})
+    said = {"lib/a.dart#0": "catch with an empty body (line 91)", "lib/b.dart#0": "catch with an empty body (line 3)"}
+    assert len(find_baseline_problems(p, current_violations=said)) == 1
+    assert find_baseline_problems(p, current_violations=list(said)) == []

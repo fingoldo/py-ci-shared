@@ -1,0 +1,10 @@
+class Answer:
+    a: list[str]
+    b: list[str]
+    c: list[str]
+    d: list[str]
+    seed: list[str]
+
+
+def empty(out: Answer) -> bool:
+    return not (out.a or out.b or out.c or out.d or out.seed)

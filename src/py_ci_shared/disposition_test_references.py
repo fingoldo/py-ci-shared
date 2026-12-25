@@ -12,7 +12,8 @@ the next blank line):
 * ``tests/<path>.py`` -- the file must exist; with ``::Name`` (or ``::Class::name``) each part must be
   defined in that file.
 * a backticked ``TestSomething`` or ``test_something`` -- must be defined in some test file of the
-  project.
+  project. ``test_plan_test`` may also be the Dart test file ``test_plan_test.dart``, and a gate of this
+  package whose name begins with ``test_`` is the gate.
 
 Problem strings carry no line numbers, so a baseline of historical references (renamed since) survives
 edits to the round files.
@@ -29,19 +30,25 @@ from pathlib import Path
 
 from ._core import DEFAULT_EXCLUDE, SourceError, iter_files, parse_file, read_source
 from ._core.node_index import walk as _fast_walk
+from .audit_round_format import closing_word, table_cells, without_fenced_blocks
 
-__all__ = ["assert_disposition_tests_exist", "disposition_paragraphs", "find_missing_test_references"]
+__all__ = ["assert_disposition_tests_exist", "disposition_paragraphs", "find_closed_rows_without_a_test", "find_missing_test_references"]
 
 logger = logging.getLogger(__name__)
 
+_GATE_NAMES = frozenset(p.stem for p in Path(__file__).parent.glob("test_*.py"))
 # A paragraph opener, or a markdown table row with a `Disposition` cell (`| X-1 | Disposition: fixed, `test_y` |`).
 _DISPOSITION_START = re.compile(r"^\s*(?:-\s*)?(?:\*\*Disposition|Disposition:)")
 _TABLE_DISPOSITION = re.compile(r"^\s*\|(?:.*\|)?\s*(?:\*\*)?Disposition\b")
+
+
 # `.py` must end the path (`x.pyi` is not `x.py`); a parametrised id (`::test_x[case]`) keeps its name.
 def _test_path(tests_dir: str) -> "re.Pattern[str]":
     """``<folder>/<file>.py[::A[::b]]``, with any prefix, under ``tests`` or under the folder that the project names instead."""
     folders = "|".join(re.escape(folder) for folder in sorted({"tests", tests_dir.strip("/")}))
     return re.compile(rf"(?<![\w/])((?:[\w.\-]+/)*(?:{folders})/[\w./\-]+?\.py)(?![\w])(?:::(\w+)(?:\[[^\]`\s]*\])?)?(?:::(\w+)(?:\[[^\]`\s]*\])?)?")
+
+
 _TEST_NAME = re.compile(r"`((?:Test[A-Z]\w*)|(?:test_\w+))(?:\[[^\]`]*\])?(?:::(\w+)(?:\[[^\]`]*\])?)?`")
 
 
@@ -173,7 +180,10 @@ def find_missing_test_references(
     """
     siblings = tuple(other_roots)
     test_files = [f for r in (project_root, *siblings) if (r / tests_dir).is_dir() for f in iter_files(r / tests_dir, ("*.py",), exclude=DEFAULT_EXCLUDE)]
-    all_names: set[str] = set()
+    all_names: set[str] = set(_GATE_NAMES)
+    for r in (project_root, *siblings):
+        if (r / tests_dir).is_dir():
+            all_names |= {f.stem for f in iter_files(r / tests_dir, ("test_*_test.dart",), exclude=DEFAULT_EXCLUDE)}
     class_members: dict[str, set[str]] = {}
     problems: set[str] = set()
     for f in test_files:
@@ -191,6 +201,40 @@ def find_missing_test_references(
             problems |= _path_reference_problems(audit.name, para, project_root, tests_dir, siblings)
             problems |= _name_reference_problems(audit.name, para, all_names, tests_dir, class_members)
     return sorted(problems)
+
+
+_ROW_ID = re.compile(r"\b[A-Z][A-Z0-9]*-\d+[a-z]?\b")
+_TEST_FILE = re.compile(r"\b(?:[\w./-]*/)?(test_\w+|\w+_test)\b(?:\.(?:py|dart|ts))?")
+_NO_TEST = re.compile(r"\bno test:\s*\S+(?:\s+\S+){2,}", re.IGNORECASE)
+_FIXED = ("RESOLVED", "FIXED", "DONE")
+
+
+def _row_text(cells: "list[str]") -> str:
+    return " ".join(cells).replace("`", " ").replace("*", " ")
+
+
+def find_closed_rows_without_a_test(audits_dir: Path, test_dirs: Iterable[Path], *, since: str) -> list[str]:
+    """Rows of the trackers of rounds dated *since* or later that are closed as RESOLVED, FIXED or DONE and point at no test.
+
+    A row points at one with the name of a test file that exists under *test_dirs*, with ``no test: <reason>`` of three words or
+    more, or with the id of another row that is closed. Whether that test fails without the repair is a matter of review.
+    """
+    names = {f.stem for d in test_dirs for f in iter_files(d, ("*_test.dart", "test_*.py", "*_test.py", "*.spec.ts"))}
+    problems = []
+    for tracker in sorted([*audits_dir.glob("*/TRACKER*.md"), *audits_dir.glob("implemented/*/TRACKER*.md")]):
+        if tracker.parent.name[:10] < since:
+            continue
+        rows = [table_cells(line) for line in without_fenced_blocks(read_source(tracker)).splitlines() if line.lstrip().startswith("|")]
+        closed = {}
+        for cells in rows:
+            found = next((_ROW_ID.search(c) for c in cells if _ROW_ID.search(c)), None)
+            if found and any(closing_word(c, _FIXED) for c in cells):
+                closed[found.group(0)] = _row_text(cells)
+        for row, text in closed.items():
+            others = (set(_ROW_ID.findall(text)) - {row}) & closed.keys()
+            if not others and not _NO_TEST.search(text) and not {m.group(1) for m in _TEST_FILE.finditer(text)} & names:
+                problems.append(f"{tracker.parent.name}/{tracker.name}: {row} is closed and names no test that exists, and no reason (`no test: ...`)")
+    return problems
 
 
 def assert_disposition_tests_exist(

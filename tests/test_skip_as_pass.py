@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from py_ci_shared.skip_as_pass import assert_no_new_skip_as_pass, find_skip_as_pass
+from py_ci_shared.skip_as_pass import assert_no_new_skip_as_pass, find_failures_answered_with_a_warning, find_skip_as_pass
 
 BAD_SHELL = """#!/bin/sh
 if [ -z "$DOCKER" ]; then
@@ -237,3 +237,41 @@ def test_a_script_without_the_word_is_never_handed_to_the_lexer(tmp_path: Path, 
 
     monkeypatch.setattr(module, "parse_shell", lexer_must_not_run)
     assert find_skip_as_pass(_tree(tmp_path, "tool/build.sh", "#!/bin/sh\necho building\nexit 0\n")) == {}
+
+
+@pytest.mark.parametrize(
+    ("name", "text"),
+    [
+        ("tool/live.sh", 'if timeout 300 flutter test --platform chrome; then\n  echo OK\nelse\n  echo "WARNING: did NOT run" >&2\n  echo more\nfi\n'),
+        ("tool/live.sh", "if ! env -u GIT_DIR A=1 python -m pytest tests; then\n  echo failed\nfi\n"),
+        ("tool/live.sh", 'if sh "tool/check-names.sh"; then :; else printf "%s" bad; fi\n'),
+        ("tool/live.sh", "for d in a b; do\n  if dart analyze $d; then echo ok; else echo bad; fi\ndone\n"),
+        (".githooks/pre-push", "#!/bin/sh\nif python -m ruff --version >/dev/null 2>&1; then\n  python -m ruff check . || exit 1\nelse\n  echo no ruff\nfi\n"),
+        (".github/workflows/a.yml", "jobs:\n  a:\n    steps:\n      - run: |\n          if pytest; then echo ok; else echo bad; fi\n"),
+    ],
+)
+def test_a_failure_that_is_only_printed(tmp_path, name, text):
+    root = _tree(tmp_path, name, text)
+    assert len(find_failures_answered_with_a_warning(root)) == 1
+    with pytest.raises(BaseException, match="answers the failure of a check"):
+        assert_no_new_skip_as_pass(root)
+
+
+@pytest.mark.parametrize(
+    ("name", "text"),
+    [
+        ("tool/live.sh", "if flutter test; then echo OK; else echo bad; exit 1; fi\n"),
+        ("tool/live.sh", "if flutter test; then echo OK; else echo bad; status=1; fi\n"),
+        ("tool/live.sh", "if flutter test; then echo OK; else echo bad; if [ -z $CI ]; then return 1; fi; fi\n"),
+        ("tool/live.sh", "if dart run tool/has_changes.dart; then\n  flutter test || exit 1\nelse\n  echo nothing changed\nfi\n"),
+        ("tool/live.sh", "if printf x | bash tool/pushed-range-touches.sh; then echo a; else echo b; fi\n"),
+        ("tool/live.sh", "if flutter test; then echo a; elif other; then echo b; else echo c; fi\n"),
+        ("tool/live.sh", "if [ -f a ]; then echo a; else echo b; fi\n"),
+        (".githooks/pre-commit", "#!/bin/sh\nif command -v dart; then dart format . || exit 1; else echo no dart; fi\n"),
+        ("tool/a.py", 'text = "if flutter test; then echo; else echo; fi"\n'),
+    ],
+)
+def test_a_failure_that_has_an_effect_or_a_question(tmp_path, name, text):
+    root = _tree(tmp_path, name, text)
+    assert find_failures_answered_with_a_warning(root) == {}
+    assert_no_new_skip_as_pass(root)

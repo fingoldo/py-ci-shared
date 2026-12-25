@@ -126,3 +126,9 @@ def test_an_unparsable_test_file_is_reported(project):
     audit = _audit(project, "**Disposition:** RESOLVED by `TestGuard`.\n")
     problems = find_missing_test_references([audit], project)
     assert len(problems) == 1 and "test_broken.py: cannot be parsed" in problems[0]
+
+
+def test_a_dart_test_file_and_a_gate_of_this_package_are_names_too(project):
+    (project / "tests" / "test_plan_test.dart").write_text("void main() {}\n", encoding="utf-8")
+    audit = _audit(project, "**Disposition**: RESOLVED - `test_plan_test`, `test_partition_reachability`, `test_gone_test`.\n")
+    assert find_missing_test_references([audit], project) == ["01.md: `test_gone_test`: no test of that name in tests/"]

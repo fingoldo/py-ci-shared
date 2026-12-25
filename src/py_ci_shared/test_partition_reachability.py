@@ -36,6 +36,7 @@ Usage::
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
@@ -48,6 +49,7 @@ __all__ = [
     "find_permanent_skips",
     "find_unreachable_tags",
     "find_unreferenced_scripts",
+    "find_unstarted_browser_suites",
     "find_unselected_projects",
 ]
 
@@ -276,6 +278,25 @@ def _unreachable_problems(
     problems.extend(
         f"{skip} - a permanently skipped spec reads as a passing suite." for skip in find_permanent_skips(list(spec_dirs), allow_unparsed=allow_unparsed)
     )
+    return problems
+
+
+def find_unstarted_browser_suites(repo_root: Path, runner_texts: Sequence[Path], *, declared: "Mapping[str, str] | None" = None) -> list[str]:
+    """Every folder with a ``playwright.config.*`` that no runner starts, by ``playwright test`` or by an npm script that contains it.
+
+    *runner_texts* are the hooks, scripts and workflows. *declared* maps a folder to the reason it is started by hand only."""
+    text = "\n".join(_logical_lines(_read(runner_texts)))
+    problems = []
+    for config in iter_files(repo_root, ("playwright.config.*",)):
+        folder = config.parent.relative_to(repo_root).as_posix()
+        package = config.parent / "package.json"
+        scripts = json.loads(read_source(package)).get("scripts", {}) if package.is_file() else {}
+        names = [name for name, command in scripts.items() if _PLAYWRIGHT_TEST_RE.search(str(command))]
+        started = _PLAYWRIGHT_TEST_RE.search(text) or any(
+            re.search(rf"\bnpm\s+(?:run\s+|run-script\s+)?(?:[^\n]*\s)?{re.escape(n)}(?![\w:-])", text) for n in names
+        )
+        if not started and not (declared or {}).get(folder, "").strip():
+            problems.append(f"{folder}: no hook, script or workflow starts its browser suite")
     return problems
 
 
