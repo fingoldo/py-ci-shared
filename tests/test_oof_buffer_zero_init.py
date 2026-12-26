@@ -82,3 +82,60 @@ def test_an_unparsable_file_fails_by_name_unless_allowed(tmp_path):
 def test_an_empty_corpus_fails_the_floor(tmp_path):
     with pytest.raises(EmptyScanError):
         find_oof_buffer_zero_init(tmp_path, use_git=False)
+
+
+_NOT_FOLD_BUFFERS = """import numpy as np
+
+
+def padded(rows, width):
+    out = np.zeros((len(rows), width))
+    for j, r in enumerate(rows):
+        out[j, : r.size] = r
+    return out
+
+
+def counts(array, m):
+    count = np.zeros(m)
+    for a in array:
+        count[a] += 1
+    return count
+
+
+def ranks(legs):
+    out = np.zeros(15)
+    for rank, (j, k) in enumerate(legs):
+        out[(1 << j) - 1 + k] = rank + 1
+    return out
+
+
+def masked(folds, n):
+    for test_idx in folds:
+        train_mask = np.ones(n, dtype=bool)
+        train_mask[test_idx] = False
+
+
+def outer(splitter, X):
+    def process(Xq, cols):
+        out = np.zeros((len(Xq), len(cols)))
+        for c, k in enumerate(cols):
+            out[:, c] = k
+        return out
+
+    res = np.full((len(X), 2), np.nan)
+    for train_idx, val_idx in splitter.split(X):
+        out = process(X[val_idx], [1, 2])
+        res[val_idx] = out
+    return res
+"""
+
+
+def test_padding_counting_masks_and_a_nested_scope_are_not_fold_buffers(tmp_path):
+    (tmp_path / "m.py").write_text(_NOT_FOLD_BUFFERS, encoding="utf-8")
+    assert find_oof_buffer_zero_init(tmp_path, use_git=False) == []
+
+
+def test_pairs_of_a_parameter_are_still_folds(tmp_path):
+    (tmp_path / "m.py").write_text(
+        "import numpy as np\n\n\ndef f(pairs, n):\n    pred = np.zeros(n)\n    for tr, va in pairs:\n        pred[va] = tr.sum()\n    return pred\n", encoding="utf-8"
+    )
+    assert [f.line for f in find_oof_buffer_zero_init(tmp_path, use_git=False)] == [5]

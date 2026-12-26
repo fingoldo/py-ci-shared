@@ -30,8 +30,9 @@ import ast
 import re
 from pathlib import Path
 from typing import Any, Optional, Union
+from collections.abc import Iterator
 
-from ._core import Baseline, Finding, ImportAliases, nodes_of
+from ._core import Baseline, Finding, ImportAliases
 from ._core import walk as shared_walk
 from ._core.source import code_text
 from ._core.call_names import call_name_or_none as _call_name
@@ -54,12 +55,27 @@ _COVERAGE = re.compile(r"isnan|isfinite|coverage|covered|\.fill\(", re.IGNORECAS
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 
+def _own_nodes(func: ast.AST) -> "Iterator[ast.AST]":
+    """The nodes of *func*'s own scope: a nested function has its own names, so its buffers and loops are not this function's."""
+    stack = list(ast.iter_child_nodes(func))[::-1]
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, (*_FUNCTIONS, ast.Lambda, ast.ClassDef)):
+            yield node
+            stack.extend(list(ast.iter_child_nodes(node))[::-1])
+
+
+def _is_mask(call: ast.Call) -> bool:
+    """A boolean array marks rows; it is not a buffer of predictions."""
+    return any(k.arg == "dtype" and getattr(k.value, "id", getattr(k.value, "attr", "")) in {"bool", "bool_"} for k in call.keywords)
+
+
 def _buffers(func: ast.AST, aliases: ImportAliases) -> dict[str, tuple[int, str]]:
     out: dict[str, tuple[int, str]] = {}
-    for node in nodes_of(func, *ASSIGNMENTS):
+    for node in (n for n in _own_nodes(func) if isinstance(n, ASSIGNMENTS)):
         for name, value in assigned_names(node):
             ctor = next((known for known in aliases.called_names(value) if known in _BUFFER_CTORS), None) if isinstance(value, ast.Call) else None
-            if ctor is not None:
+            if ctor is not None and not _is_mask(value):
                 out[name] = (getattr(node, "lineno", 0), ctor)
     return out
 
@@ -91,8 +107,31 @@ def _is_fold_loop(loop: ast.AST, params: set[str]) -> bool:
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "split":
         return True
     if isinstance(node, ast.Name):
-        return node.id in params or bool(_SPLITTERISH.search(node.id))
+        # A parameter that does not look like a splitter is a fold source only when each item unpacks into (train, valid): ``for i, row in enumerate(rows)`` does not.
+        return bool(_SPLITTERISH.search(node.id)) or (node.id in params and _item_pair(loop) is not None)
     return isinstance(node, ast.Attribute) and bool(_SPLITTERISH.search(node.attr))
+
+
+def _item_pair(loop: ast.AST) -> "Optional[ast.Tuple]":
+    """The two names each item of the loop unpacks into, looking through ``enumerate``."""
+    target = getattr(loop, "target", None)
+    if isinstance(target, ast.Tuple) and _call_name(getattr(loop, "iter", None)) == "enumerate" and target.elts:
+        target = target.elts[-1]
+    return target if isinstance(target, ast.Tuple) and len(target.elts) == 2 else None
+
+
+def _train_in_index(loop: ast.AST, name: str) -> bool:
+    """Whether the first name of the pair indexes the write: ``out[(1 << j) - 1 + k]`` over ``(j, k)`` pairs, where no fold writes at its train rows."""
+    pair = _item_pair(loop)
+    if pair is None or not isinstance(pair.elts[0], ast.Name):
+        return False
+    first = pair.elts[0].id
+    for node in shared_walk(loop):
+        for target in stored_targets(node):
+            if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name) and target.value.id == name:
+                if any(isinstance(part, ast.Name) and part.id == first for part in shared_walk(target.slice)):
+                    return True
+    return False
 
 
 def _is_local_full_partition(splitter: ast.expr, local: set[str], aliases: ImportAliases) -> bool:
@@ -135,12 +174,12 @@ def _findings_in(tree: ast.Module, rel: str, source: str, lines: list[str]) -> l
         local = _local_partition_names(func, aliases)
         params = {a.arg for a in (*func.args.posonlyargs, *func.args.args, *func.args.kwonlyargs)}
         covered = bool(_COVERAGE.search(code_text(source, func)))
-        for loop in (n for n in shared_walk(func) if isinstance(n, (ast.For, ast.AsyncFor))):
+        for loop in (n for n in _own_nodes(func) if isinstance(n, (ast.For, ast.AsyncFor))):
             if not _is_fold_loop(loop, params) or _is_local_full_partition(_splitter_of(loop.iter), local, aliases):
                 continue
             for name, (line, ctor) in buffers.items():
                 named = bool(_OOF_NAME.search(name)) and _writes_subscript(loop, name)
-                if line in seen or not (named or _writes_at(loop, name, _validation_index(loop))):
+                if line in seen or _train_in_index(loop, name) or not (named or _writes_at(loop, name, _validation_index(loop))):
                     continue
                 if covered and not ctor.startswith("empty"):
                     continue
