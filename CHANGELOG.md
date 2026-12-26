@@ -4,6 +4,16 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.32)
 
+- **New gate `eager_log_format`**: a logger.debug or logger.info call formats its message before the level is checked. Moved from mlframe.
+
+- **New gate `module_level_logging_disable`**: a test module calls logging.disable at import time and never restores it. Moved from mlframe.
+
+- **New gate `numba_config_env_mutation`**: a test sets NUMBA_DISABLE_CUDA or NUMBA_DISABLE_JIT in its own process, which numba caches for good. Moved from mlframe.
+
+- **New gate `array_copy_for_size`**: An array converted with np.asarray only to read its size is copied for nothing. Moved from mlframe.
+
+- `module_cache_thread_safety` takes `rules`; `global_write_via_reexport_alias` takes `flag_unbound` and `accept_lines` and has a per-file form.
+
 - **New gate `verbose_gated_except`**: a broad `except Exception:` that swallows the error silently or logs it only under `verbose`. Moved from mlframe.
 
 - **New gate `module_dict_locking`**: a module-level dict mutated without a lock, in its own module or from another one. Moved from mlframe.

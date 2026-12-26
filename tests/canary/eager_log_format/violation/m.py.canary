@@ -1,0 +1,2 @@
+def f(value):
+    logger.info(f'value {value}')

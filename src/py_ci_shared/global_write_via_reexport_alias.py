@@ -24,14 +24,17 @@ from __future__ import annotations
 
 import ast
 import re
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Finding, ImportAliases, SourceError, nodes_of, parse_file
 from ._core.gate_contract import check_scan
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile, ScanResult
 from ._core.markers import marker_hint, marker_reason
-from ._gate_report import scan_tree, skip_set
+from ._gate_report import skip_set, tree_check
 
 __all__ = ["MARKER", "RULE", "assert_global_write_via_reexport_alias", "find_global_write_via_reexport_alias"]
 
@@ -54,12 +57,8 @@ def _sibling(target: str, path: Path) -> Optional[Path]:
     return candidate if candidate.is_file() else None
 
 
-def _origin_of_reexport(module_path: Path, name: str) -> Optional[str]:
-    """Where *module_path* imports *name* from (e.g. ``.impl``) when it binds *name* only through an import, else None."""
-    try:
-        tree = parse_file(module_path)
-    except SourceError:  # best-effort: a file of the tree that does not parse is reported by the scan
-        return None
+def _binding_of(tree: ast.Module, name: str) -> "tuple[Optional[str], bool]":
+    """``(origin, bound)`` of *name* at the top of *tree*: the module it is imported from when an import is its only binding, else ``None``; and whether anything binds it."""
     origin: Optional[str] = None
     for node in tree.body:
         if isinstance(node, ast.ImportFrom) and any((a.asname or a.name) == name for a in node.names):
@@ -67,12 +66,26 @@ def _origin_of_reexport(module_path: Path, name: str) -> Optional[str]:
         elif isinstance(node, (ast.Import, ast.ImportFrom)) and any((a.asname or a.name.split(".")[0]) == name for a in node.names):
             origin = origin or "?"
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == name:
-            return None
+            return None, True
         elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             if any(n.id == name and isinstance(n.ctx, ast.Store) for t in targets for n in nodes_of(t, ast.Name)):
-                return None
-    return origin
+                return None, True
+    return origin, origin is not None
+
+
+def _bindings(tree: ast.Module) -> "dict[str, tuple[Optional[str], bool]]":
+    """:func:`_binding_of` for every ALL_CAPS name the top level of *tree* names."""
+    names: "set[str]" = set()
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            names.update(a.asname or a.name.split(".")[0] for a in node.names)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            names.update(n.id for t in targets for n in nodes_of(t, ast.Name))
+    return {name: _binding_of(tree, name) for name in names if _GLOBAL.fullmatch(name)}
 
 
 def _writes(tree: ast.Module) -> Iterator[tuple[ast.Name, str, ast.stmt]]:
@@ -85,6 +98,81 @@ def _writes(tree: ast.Module) -> Iterator[tuple[ast.Name, str, ast.stmt]]:
                 yield written.value, written.attr, node
 
 
+@dataclass
+class _Write:
+    """One write to ``alias.NAME`` of a sibling module, with what its report needs: no node is kept."""
+
+    path: str
+    line: int
+    owner: str
+    name: str
+    module: Path
+    reason: Optional[str]
+
+
+def _writes_of(parsed: ParsedFile, base: Path, accept_lines: "Collection[str]") -> "list[_Write]":
+    written = [write for write in _writes(parsed.tree) if _GLOBAL.fullmatch(write[1])]
+    if not written:
+        return []
+    aliases = ImportAliases.from_tree(parsed.tree, scoped=True)
+    out: "list[_Write]" = []
+    for owner, name, stmt in written:
+        module = _sibling(aliases.qualified_name(owner) or "", base / parsed.rel)
+        reason = marker_reason(parsed.lines, MARKER, stmt.lineno, stmt.end_lineno) if module is not None else None
+        if module is None or reason:
+            continue
+        if any(marker in parsed.lines[stmt.lineno - 1] for marker in accept_lines):
+            continue
+        out.append(_Write(parsed.rel, stmt.lineno, owner.id, name, module, reason))
+    return out
+
+
+def _find_check(
+    root: Union[str, Path],
+    *,
+    skip_dir_names: tuple[str, ...] = (),
+    include_tests: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+    flag_unbound: bool = False,
+    accept_lines: "Collection[str]" = (),
+) -> FileCheck:
+    base = Path(root)
+    summaries: "dict[Path, dict[str, tuple[Optional[str], bool]]]" = {}
+    writes: "list[_Write]" = []
+
+    def visit(parsed: ParsedFile) -> None:
+        summaries[(base / parsed.rel).resolve()] = _bindings(parsed.tree)
+        writes.extend(_writes_of(parsed, base, accept_lines))
+
+    def binding(module: Path, name: str) -> "tuple[Optional[str], bool]":
+        known = summaries.get(module.resolve())
+        if known is None:  # a sibling outside the scanned files
+            try:
+                return _binding_of(parse_file(module), name)
+            except SourceError:  # best-effort: a file of the tree that does not parse is reported by the scan
+                return None, True
+        return known.get(name, (None, False))
+
+    def finish(scan: ScanResult) -> "list[Finding]":
+        check_scan(scan, min_files=min_files, allow_unparsed=allow_unparsed)
+        out: "list[Finding]" = []
+        for write in writes:
+            origin, bound = binding(write.module, write.name)
+            head = f"`{write.owner}.{write.name} = ...` rebinds the facade `{write.module.name}`, "
+            if origin is not None:
+                message = head + f"which imports {write.name} from `{origin}`; that module's global is unchanged. Write through `{origin}`"
+            elif flag_unbound and not bound:
+                message = head + f"which does not define {write.name} at its top level; write through the module that does"
+            else:
+                continue
+            out.append(Finding(write.path, write.line, RULE, message + marker_hint(MARKER, write.reason)))
+        return sorted(out, key=lambda f: (f.path, f.line))
+
+    return tree_check(root, visit, finish, skip=skip_set(skip_dir_names, include_tests=include_tests), use_git=use_git)
+
+
 def find_global_write_via_reexport_alias(
     root: Union[str, Path],
     *,
@@ -93,34 +181,56 @@ def find_global_write_via_reexport_alias(
     min_files: int = 1,
     allow_unparsed: bool = False,
     use_git: Optional[bool] = None,
+    flag_unbound: bool = False,
+    accept_lines: "Collection[str]" = (),
 ) -> list[Finding]:
-    """Every write to a re-exported ALL_CAPS name through a sibling facade under *root*, sorted by path and line."""
-    base = Path(root)
-    scan = scan_tree(root, skip=skip_set(skip_dir_names, include_tests=include_tests), use_git=use_git)
-    check_scan(scan, min_files=min_files, allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        written = [write for write in _writes(parsed.tree) if _GLOBAL.fullmatch(write[1])]
-        aliases = ImportAliases.from_tree(parsed.tree, scoped=True) if written else ImportAliases()
-        for owner, name, stmt in written:
-            module = _sibling(aliases.qualified_name(owner) or "", base / parsed.rel)
-            origin = _origin_of_reexport(module, name) if module is not None else None
-            if module is None or origin is None:
-                continue
-            reason = marker_reason(parsed.lines, MARKER, stmt.lineno, stmt.end_lineno)
-            if reason:
-                continue
-            out.append(
-                Finding(
-                    parsed.rel,
-                    stmt.lineno,
-                    RULE,
-                    f"`{owner.id}.{name} = ...` rebinds the facade `{module.name}`, which imports {name} from `{origin}`; that module's global is unchanged. Write through `{origin}`{marker_hint(MARKER, reason)}",
-                )
-            )
-    return sorted(out, key=lambda f: (f.path, f.line))
+    """Every write to a re-exported ALL_CAPS name through a sibling facade under *root*, sorted by path and line.
+
+    *flag_unbound* also reports a write of a name the sibling does not bind at its top level at all. A line holding one of *accept_lines* (a consumer's own suppression comment) is accepted.
+    """
+    found: "list[Finding]" = run_check(
+        _find_check(
+            root,
+            skip_dir_names=skip_dir_names,
+            include_tests=include_tests,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            use_git=use_git,
+            flag_unbound=flag_unbound,
+            accept_lines=accept_lines,
+        )
+    )
+    return found
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    skip_dir_names: tuple[str, ...] = (),
+    include_tests: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+    flag_unbound: bool = False,
+    accept_lines: "Collection[str]" = (),
+) -> FileCheck:
+    def report(found: "list[Finding]") -> None:
+        if found:
+            raise AssertionError(f"{len(found)} {RULE} finding(s):\n  " + "\n  ".join(f.render() for f in found))
+
+    return _find_check(
+        root,
+        skip_dir_names=skip_dir_names,
+        include_tests=include_tests,
+        min_files=min_files,
+        allow_unparsed=allow_unparsed,
+        use_git=use_git,
+        flag_unbound=flag_unbound,
+        accept_lines=accept_lines,
+    ).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_global_write_via_reexport_alias(
     root: Union[str, Path],
     *,
@@ -129,15 +239,19 @@ def assert_global_write_via_reexport_alias(
     min_files: int = 1,
     allow_unparsed: bool = False,
     use_git: Optional[bool] = None,
+    flag_unbound: bool = False,
+    accept_lines: "Collection[str]" = (),
 ) -> None:
     """Fail on any write to a re-exported global through a facade alias."""
-    found = find_global_write_via_reexport_alias(
-        root,
-        skip_dir_names=skip_dir_names,
-        include_tests=include_tests,
-        min_files=min_files,
-        allow_unparsed=allow_unparsed,
-        use_git=use_git,
+    run_check(
+        _assert_check(
+            root,
+            skip_dir_names=skip_dir_names,
+            include_tests=include_tests,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            use_git=use_git,
+            flag_unbound=flag_unbound,
+            accept_lines=accept_lines,
+        )
     )
-    if found:
-        raise AssertionError(f"{len(found)} {RULE} finding(s):\n  " + "\n  ".join(f.render() for f in found))
