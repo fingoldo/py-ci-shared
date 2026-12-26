@@ -6,6 +6,10 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 - The parse cache holds 512 MiB by default instead of half of the memory up to 8 GiB; `PY_CI_SHARED_PARSE_CACHE_MB` raises it.
 
+- A shared pass parses each file once for all its gates (`FileCheck`: check one file, then sum up).
+
+- New gate `meta_tests_parse_once` and fixture `meta_memory_budget`: a meta-test parses through the shared pass and stays within its memory budget.
+
 ## 1.23.31
 
 - New gate `sensitive_reexports`: flags a relative import of a name that the target module got by importing a sensitive library, which other gates cannot resolve.
