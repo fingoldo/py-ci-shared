@@ -2387,7 +2387,7 @@ summary = "No import of another distribution's private vendored copy (``joblib.e
 [[gate]]
 name = "verbose_gated_except"
 kind = "gate"
-entries = ["assert_verbose_gated_except"]
+entries = ["assert_no_verbose_gated_except"]
 since = "1.23.32"
 summary = "A broad except Exception that swallows the error silently or logs it only under verbose"
 
