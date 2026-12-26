@@ -4,6 +4,7 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.32)
 
+- `nested_numba_parallel_guard`: new `joblib_any_backend`, `fan_out_calls`, `prefer_own_module` and `argument_callees` options; a function first reached through a long call chain is expanded again when a shorter one reaches it.
 - `fit_at_test_module_import` takes `name_calls` and `follow_helpers`, and no longer judges the body of a `__main__` guard.
 
 - `estimator_mixin_order` takes `transitive` for a base that reaches `BaseEstimator` through project classes.

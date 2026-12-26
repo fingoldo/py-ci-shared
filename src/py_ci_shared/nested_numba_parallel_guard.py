@@ -19,6 +19,13 @@ Suppression: ``# parallel-guarded: <reason>`` on the pool line or the ``def`` li
 
 *allow* takes relative paths of modules whose pools cannot race (the consumer keeps the reason beside each).
 
+Options for a consumer whose pools are written differently:
+
+* ``joblib_any_backend``: every ``Parallel(...)`` call counts as a pool, also when the backend is a runtime value (a process backend refusing to nest inside a worker thread falls back to threads);
+* ``fan_out_calls``: names of project wrappers around ``Parallel`` that count the same way;
+* ``prefer_own_module``: a call to a name defined in the caller's own module follows only that definition, not same-named functions elsewhere;
+* ``argument_callees=False``: of the bare names handed to a call, only those given to ``delayed(...)`` are followed, for code where local variable names collide with function names.
+
 Limits: calls are matched by name, so a common method name defined in several modules can add a false path (at most two definitions per name are followed, as in the original check); a kernel called through
 an attribute of an object the scan cannot see is missed. The guard's own implementation, and whether it is held at exactly the right call, are not judged.
 
@@ -94,20 +101,24 @@ def _joblib_threads(call: ast.Call) -> bool:
     )
 
 
-def _pool_rule(call: ast.Call, aliases: ImportAliases) -> Optional[str]:
+def _pool_rule(call: ast.Call, aliases: ImportAliases, any_backend: bool = False, fan_out: "frozenset[str]" = frozenset()) -> Optional[str]:
     if aliases.is_called(call, _EXECUTORS):
         return RULE_EXECUTOR
     if aliases.is_called(call, "Thread"):
         return RULE_THREAD
-    return RULE_JOBLIB if aliases.is_called(call, "Parallel") and _joblib_threads(call) else None
+    if fan_out and aliases.is_called(call, fan_out):
+        return RULE_JOBLIB
+    return RULE_JOBLIB if aliases.is_called(call, "Parallel") and (any_backend or _joblib_threads(call)) else None
 
 
-def _callees(fn: ast.AST, guard: str, aliases: ImportAliases) -> "set[str]":
+def _callees(fn: ast.AST, guard: str, aliases: ImportAliases, argument_callees: bool = True) -> "set[str]":
     """Names called in *fn* outside the guard, plus bare names handed to any call (`pool.map(work, xs)`, `Thread(target=work)`, `delayed(work)`): a pool worker calls them."""
     guarded = _guarded_calls(fn, guard, aliases)
     calls = [c for c in walk(fn) if isinstance(c, ast.Call)]
     out = {name for c in calls if id(c) not in guarded for name in aliases.defined_names(c)}
     for c in calls:
+        if not argument_callees and not aliases.is_called(c, "delayed"):
+            continue
         out |= {name for value in (*c.args, *(k.value for k in c.keywords)) if isinstance(value, ast.Name) for name in aliases.defined_names(value)}
     return out
 
@@ -125,6 +136,10 @@ def _dispatch_tables(tree: ast.AST) -> "dict[str, set[str]]":
 @dataclass
 class _Graph:
     guard: str
+    any_backend: bool = False
+    fan_out: "frozenset[str]" = frozenset()
+    own_module_first: bool = False
+    argument_callees: bool = True
     kernels: "set[str]" = field(default_factory=set)
     calls: "dict[tuple[str, str], set[str]]" = field(default_factory=dict)
     where: "dict[str, list[str]]" = field(default_factory=dict)
@@ -134,7 +149,7 @@ class _Graph:
         self, rel: str, fn: "ast.FunctionDef | ast.AsyncFunctionDef", tables: "dict[str, set[str]]", lines: "list[str]", aliases: ImportAliases
     ) -> None:
         self.where.setdefault(fn.name, []).append(rel)
-        edges = _callees(fn, self.guard, aliases)
+        edges = _callees(fn, self.guard, aliases, self.argument_callees)
         if not _guarded_calls(fn, self.guard, aliases):
             mentioned = {n.id for n in walk(fn) if isinstance(n, ast.Name)}
             for table, members in tables.items():
@@ -144,24 +159,27 @@ class _Graph:
         if _is_kernel(fn, aliases):
             self.kernels.add(fn.name)
         for call in walk(fn):
-            rule = _pool_rule(call, aliases) if isinstance(call, ast.Call) else None
+            rule = _pool_rule(call, aliases, self.any_backend, self.fan_out) if isinstance(call, ast.Call) else None
             if rule is not None and not any(has_marker(lines, MARKER, *own_lines(n)) for n in (call, fn)):
                 self.pools.append((rel, fn.name, call.lineno, rule))  # type: ignore[attr-defined]
 
     def reachable(self, rel: str, name: str, depth: int) -> "dict[str, str]":
         """``{kernel: hop trail}`` of every kernel an unguarded path from this function reaches within *depth* hops."""
         found: "dict[str, str]" = {}
-        seen: "set[tuple[str, str]]" = set()
+        # a node is skipped only when it was already expanded with at least this much depth left: first reached through a long chain, it must be expanded again from a shorter one
+        seen: "dict[tuple[str, str], int]" = {}
         stack: "list[tuple[str, str, int, tuple[str, ...]]]" = [(rel, name, depth, (name,))]
         while stack:
             r, f, left, trail = stack.pop()
-            if (r, f) in seen or left == 0:
+            if left == 0 or seen.get((r, f), 0) >= left:
                 continue
-            seen.add((r, f))
+            seen[(r, f)] = left
             for callee in sorted(self.calls.get((r, f), ())):
                 if callee in self.kernels:
                     found.setdefault(callee, " -> ".join((*trail, callee)))
-                for other in self.where.get(callee, ())[:_FOLLOWED_DEFINITIONS]:
+                modules = self.where.get(callee, [])
+                followed = [r] if self.own_module_first and r in modules else modules[:_FOLLOWED_DEFINITIONS]
+                for other in followed:
                     stack.append((other, callee, left - 1, (*trail, callee)))
         return found
 
@@ -203,8 +221,12 @@ def _find_check(
     allow_unparsed: bool = False,
     use_git: Optional[bool] = None,
     allow: "Collection[str]" = (),
+    joblib_any_backend: bool = False,
+    fan_out_calls: "Collection[str]" = (),
+    prefer_own_module: bool = False,
+    argument_callees: bool = True,
 ) -> FileCheck:
-    graph = _Graph(guard_name)
+    graph = _Graph(guard_name, joblib_any_backend, frozenset(fan_out_calls), prefer_own_module, argument_callees)
     skipped, allowed = frozenset(skip_dirs), frozenset(allow)
 
     def finish(scan: ScanResult) -> "list[Finding]":
@@ -224,6 +246,10 @@ def find_nested_numba_parallel_guard(
     allow_unparsed: bool = False,
     use_git: Optional[bool] = None,
     allow: "Collection[str]" = (),
+    joblib_any_backend: bool = False,
+    fan_out_calls: "Collection[str]" = (),
+    prefer_own_module: bool = False,
+    argument_callees: bool = True,
 ) -> "list[Finding]":
     """Every thread-pool start under *root* with an unguarded path to a ``parallel=True`` kernel, sorted by path and line.
 
@@ -240,6 +266,10 @@ def find_nested_numba_parallel_guard(
             allow_unparsed=allow_unparsed,
             use_git=use_git,
             allow=allow,
+            joblib_any_backend=joblib_any_backend,
+            fan_out_calls=fan_out_calls,
+            prefer_own_module=prefer_own_module,
+            argument_callees=argument_callees,
         )
     )
     return found
@@ -257,6 +287,10 @@ def _assert_check(
     allow_unparsed: bool = False,
     use_git: Optional[bool] = None,
     allow: "Collection[str]" = (),
+    joblib_any_backend: bool = False,
+    fan_out_calls: "Collection[str]" = (),
+    prefer_own_module: bool = False,
+    argument_callees: bool = True,
 ) -> FileCheck:
     def report(found: "list[Finding]") -> None:
         guidance = f"hold `with {guard_name}():` around the kernel call (preferably at the shared dispatcher), or mark the pool `# parallel-guarded: <reason>`"
@@ -276,6 +310,10 @@ def _assert_check(
         allow_unparsed=allow_unparsed,
         use_git=use_git,
         allow=allow,
+        joblib_any_backend=joblib_any_backend,
+        fan_out_calls=fan_out_calls,
+        prefer_own_module=prefer_own_module,
+        argument_callees=argument_callees,
     )
     return check.then(report)
 
@@ -293,6 +331,10 @@ def assert_nested_numba_parallel_guard(
     allow_unparsed: bool = False,
     use_git: Optional[bool] = None,
     allow: "Collection[str]" = (),
+    joblib_any_backend: bool = False,
+    fan_out_calls: "Collection[str]" = (),
+    prefer_own_module: bool = False,
+    argument_callees: bool = True,
 ) -> None:
     """Fail on any unguarded pool-to-kernel path, or with *baseline_path* on any finding the baseline does not accept."""
     run_check(
@@ -307,5 +349,9 @@ def assert_nested_numba_parallel_guard(
             allow_unparsed=allow_unparsed,
             use_git=use_git,
             allow=allow,
+            joblib_any_backend=joblib_any_backend,
+            fan_out_calls=fan_out_calls,
+            prefer_own_module=prefer_own_module,
+            argument_callees=argument_callees,
         )
     )

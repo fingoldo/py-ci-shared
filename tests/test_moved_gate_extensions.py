@@ -55,3 +55,37 @@ def test_allowed_module_pool_is_not_reported(tmp_path: Path) -> None:
     )
     assert len(find_nested_numba_parallel_guard(tmp_path)) == 1
     assert find_nested_numba_parallel_guard(tmp_path, allow=("m.py",)) == []
+
+
+_PRANGE_KERNEL = "from numba import njit\n\n@njit(parallel=True)\ndef kern(x):\n    return x\n"
+
+
+def test_runtime_joblib_backend_and_wrapper_fan_out_count_only_when_asked(tmp_path: Path) -> None:
+    _write(tmp_path, "k.py", _PRANGE_KERNEL)
+    _write(tmp_path, "a.py", "def run(xs, backend):\n    return Parallel(n_jobs=2, backend=backend)(delayed(kern)(x) for x in xs)\n")
+    _write(tmp_path, "b.py", "def run2(xs):\n    return parallel_run(delayed(kern)(x) for x in xs)\n")
+    assert find_nested_numba_parallel_guard(tmp_path) == []
+    found = find_nested_numba_parallel_guard(tmp_path, joblib_any_backend=True, fan_out_calls=("parallel_run",))
+    assert [f.path for f in found] == ["a.py", "b.py"]
+
+
+def test_own_module_definition_is_the_one_followed_when_asked(tmp_path: Path) -> None:
+    _write(tmp_path, "k.py", _PRANGE_KERNEL + "\ndef helper(x):\n    return kern(x)\n")
+    _write(tmp_path, "m.py", "def helper(x):\n    return x\n\ndef run(xs):\n    ThreadPoolExecutor().map(helper, xs)\n")
+    assert [f.path for f in find_nested_numba_parallel_guard(tmp_path)] == ["m.py"]
+    assert find_nested_numba_parallel_guard(tmp_path, prefer_own_module=True) == []
+
+
+def test_argument_names_are_followed_only_through_delayed_when_asked(tmp_path: Path) -> None:
+    _write(tmp_path, "k.py", _PRANGE_KERNEL)
+    _write(tmp_path, "m.py", "def run(xs):\n    ThreadPoolExecutor().submit(print, kern)\n")
+    assert len(find_nested_numba_parallel_guard(tmp_path)) == 1
+    assert find_nested_numba_parallel_guard(tmp_path, argument_callees=False) == []
+
+
+def test_node_first_reached_deep_is_expanded_again_from_a_shorter_chain(tmp_path: Path) -> None:
+    # `run` reaches `shared` through a1 -> a2 (no depth left to get to the kernel) and directly (enough left)
+    chain = "def run():\n    ThreadPoolExecutor()\n    a1()\n    shared()\n\ndef a1():\n    a2()\n\ndef a2():\n    shared()\n\ndef shared():\n    s1()\n\ndef s1():\n    kern(1)\n"
+    _write(tmp_path, "k.py", _PRANGE_KERNEL)
+    _write(tmp_path, "m.py", chain)
+    assert len(find_nested_numba_parallel_guard(tmp_path, max_depth=4)) == 1
