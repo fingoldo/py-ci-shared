@@ -113,6 +113,7 @@ class SharedPass:
         self._pending: "dict[str, Callable[[], Any]]" = {}
         self._done: "dict[str, Outcome]" = {}
         self._names = itertools.count()
+        self._wanted: "Optional[set[str]]" = None
 
     def add(self, call: "Callable[..., _T]", *args: Any, **kwargs: Any) -> "Callable[[], _T]":
         """Register ``call(*args, **kwargs)``; returns a function that gives its result, or raises what it raised."""
@@ -121,8 +122,24 @@ class SharedPass:
 
         def result() -> "_T":
             if name not in self._done:
-                pending, self._pending = self._pending, {}
-                self._done.update(run_in_step(pending))
+                wanted = self._wanted
+                batch = {key: self._pending.pop(key) for key in list(self._pending) if wanted is None or key in wanted or key == name}
+                self._done.update(run_in_step(batch))
             return self._done[name].result()
 
+        result.shared_pass, result.check_name = self, name  # type: ignore[attr-defined]
         return result
+
+    def keep_selected(self, items: "Iterable[Any]") -> None:
+        """Run together only the checks that the selected tests use: call it from ``pytest_collection_modifyitems`` with the items left after selection.
+
+        A test uses a check when its body names the module-level handle that :meth:`add` returned. A check asked for without being selected still runs.
+        """
+        wanted: "set[str]" = set()
+        for item in items:
+            code = getattr(getattr(item, "function", None), "__code__", None)
+            for global_name in getattr(code, "co_names", ()):
+                handle = getattr(item.module, global_name, None)
+                if getattr(handle, "shared_pass", None) is self:
+                    wanted.add(handle.check_name)
+        self._wanted = wanted

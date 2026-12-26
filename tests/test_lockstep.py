@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -98,3 +99,20 @@ def test_the_scanners_of_code_audit_are_handed_their_files_in_step(tmp_path):
 
     lockstep.run_in_step({"a": walk, "b": walk})
     assert log == [f"m{index}.py" for index in range(4) for _ in "ab"]
+
+
+def test_only_the_checks_of_the_selected_tests_run_together(tmp_path):
+    root = _corpus(tmp_path)
+    log: "list[tuple[str, str]]" = []
+    checks = lockstep.SharedPass()
+    wanted = checks.add(_gate(root, "a", log))
+    other = checks.add(_gate(root, "b", log))
+
+    module = SimpleNamespace(wanted=wanted, other=other)
+    # A test reads its handle as a module global, so the function is compiled as one of a module.
+    exec("def by_global():\n    wanted()\n", namespace := {})
+    checks.keep_selected([SimpleNamespace(function=namespace["by_global"], module=module)])
+    assert wanted() == 4
+    assert {gate for _, gate in log} == {"a"}
+    assert other() == 4
+    assert {gate for _, gate in log} == {"a", "b"}
