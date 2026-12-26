@@ -1,0 +1,6 @@
+def f():
+    try:
+        work()
+    except Exception:
+        if verbose:
+            logger.warning("failed")

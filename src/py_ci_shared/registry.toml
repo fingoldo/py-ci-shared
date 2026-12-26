@@ -1357,6 +1357,13 @@ since = "1.17.0"
 summary = "Module-level caches mutated with no lock, and lazy ``from X import`` inside joblib-dispatched workers"
 
 [[gate]]
+name = "module_dict_locking"
+kind = "gate"
+entries = ["assert_module_dict_locking"]
+since = "1.23.32"
+summary = "A module-level dict mutated without a lock, in its own module or from another one"
+
+[[gate]]
 name = "module_reload_safety"
 kind = "gate"
 entries = ["assert_no_reloads_in_code", "assert_no_unpaired_reloads"]
@@ -2376,6 +2383,13 @@ kind = "gate"
 entries = ["assert_no_vendored_internal_imports"]
 since = "1.20.0"
 summary = "No import of another distribution's private vendored copy (``joblib.externals.cloudpickle``) outside a standalone-first fallback"
+
+[[gate]]
+name = "verbose_gated_except"
+kind = "gate"
+entries = ["assert_verbose_gated_except"]
+since = "1.23.32"
+summary = "A broad except Exception that swallows the error silently or logs it only under verbose"
 
 [[gate]]
 name = "verified_then_reopened"
