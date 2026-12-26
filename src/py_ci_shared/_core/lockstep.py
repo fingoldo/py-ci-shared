@@ -116,6 +116,15 @@ def run_in_step(calls: Mapping[str, Callable[[], Any]]) -> dict[str, Outcome]:
     return {name: outcomes[name] for name in calls}
 
 
+def _run_batch(batch: "Mapping[str, Callable[[], Any]]", per_file: "Mapping[str, Callable[[], Any]]") -> "dict[str, Outcome]":
+    """Run the calls that have a per-file form over one walk of their files, and the others in step."""
+    from .perfile import run_checks  # perfile reads scan, which imports this module
+
+    outcomes = run_checks({name: per_file[name] for name in batch if name in per_file})
+    outcomes.update(run_in_step({name: call for name, call in batch.items() if name not in per_file}))
+    return outcomes
+
+
 class SharedPass:
     """Gates registered up front and run together, in step, the first time any of their results is asked for.
 
@@ -131,6 +140,7 @@ class SharedPass:
     def __init__(self) -> None:
         self._pending: "dict[str, Callable[[], Any]]" = {}
         self._done: "dict[str, Outcome]" = {}
+        self._per_file: "dict[str, Callable[[], Any]]" = {}
         self._names = itertools.count()
         self._wanted: "Optional[set[str]]" = None
 
@@ -138,12 +148,15 @@ class SharedPass:
         """Register ``call(*args, **kwargs)``; returns a function that gives its result, or raises what it raised."""
         name = str(next(self._names))
         self._pending[name] = lambda: call(*args, **kwargs)
+        factory = getattr(call, "per_file", None)
+        if factory is not None:
+            self._per_file[name] = lambda: factory(*args, **kwargs)
 
         def result() -> "_T":
             if name not in self._done:
                 wanted = self._wanted
                 batch = {key: self._pending.pop(key) for key in list(self._pending) if wanted is None or key in wanted or key == name}
-                self._done.update(run_in_step(batch))
+                self._done.update(_run_batch(batch, self._per_file))
             return self._done[name].result()
 
         result.shared_pass, result.check_name = self, name  # type: ignore[attr-defined]

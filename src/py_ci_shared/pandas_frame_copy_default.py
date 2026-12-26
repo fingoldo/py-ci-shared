@@ -32,11 +32,13 @@ from __future__ import annotations
 import ast
 import warnings
 from collections import Counter
-from collections.abc import Collection, Iterator
+from collections.abc import Collection, Iterable, Iterator
 from pathlib import Path
 from typing import Callable, Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, nodes_of, scan_python
+from ._core import Baseline, Finding, ImportAliases, nodes_of
+from ._core.perfile import FileCheck, checked_per_file, findings_check, run_check
+from ._core.scan import ParsedFile
 from ._core.markers import has_marker, own_lines
 from ._core.node_index import binop_operands, parent_of
 from ._core.scopes import Scope, function_param_names, iter_scopes
@@ -253,6 +255,20 @@ def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, lines: list
     return out
 
 
+def _find_check(
+    root: Union[str, Path],
+    *,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+    record_names: "Collection[str]" = DEFAULT_RECORD_NAMES,
+) -> FileCheck:
+    def per_file(parsed: ParsedFile) -> "Iterable[Finding]":
+        return _findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.lines, record_names)
+
+    return findings_check(root, per_file, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
+
+
 def find_pandas_frame_copy_default(
     root: Union[str, Path],
     *,
@@ -267,14 +283,37 @@ def find_pandas_frame_copy_default(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that
     cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.lines, record_names))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return run_check(_find_check(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, record_names=record_names))
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    advisory: bool = True,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+    record_names: "Collection[str]" = DEFAULT_RECORD_NAMES,
+) -> FileCheck:
+    def report(found: "list[Finding]") -> None:
+        if advisory:
+            for f in found:
+                warnings.warn(f.render(), PandasFrameCopyWarning, stacklevel=2)
+            return
+        guidance = "pass copy=False (the source must not be written to afterwards), build the frame from a literal, or `# copy-ok: <reason>`"
+        if baseline_path is not None:
+            baseline = Baseline(baseline_path, gate="pandas_frame_copy_default", refresh_command="PY_CI_SHARED_REFRESH=pandas_frame_copy_default")
+            baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
+            return
+        if found:
+            raise AssertionError(f"{len(found)} pandas-frame-copy-default finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+
+    return _find_check(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, record_names=record_names).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_pandas_frame_copy_default(
     root: Union[str, Path],
     *,
@@ -287,15 +326,15 @@ def assert_pandas_frame_copy_default(
     record_names: "Collection[str]" = DEFAULT_RECORD_NAMES,
 ) -> None:
     """Warn on each finding (``advisory=True``, the default); with ``advisory=False`` fail on any finding, or on any finding *baseline_path* does not accept."""
-    found = find_pandas_frame_copy_default(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, record_names=record_names)
-    if advisory:
-        for f in found:
-            warnings.warn(f.render(), PandasFrameCopyWarning, stacklevel=2)
-        return
-    guidance = "pass copy=False (the source must not be written to afterwards), build the frame from a literal, or `# copy-ok: <reason>`"
-    if baseline_path is not None:
-        baseline = Baseline(baseline_path, gate="pandas_frame_copy_default", refresh_command="PY_CI_SHARED_REFRESH=pandas_frame_copy_default")
-        baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
-        return
-    if found:
-        raise AssertionError(f"{len(found)} pandas-frame-copy-default finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+    run_check(
+        _assert_check(
+            root,
+            advisory=advisory,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            use_git=use_git,
+            record_names=record_names,
+        )
+    )

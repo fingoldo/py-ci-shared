@@ -56,7 +56,9 @@ from collections.abc import Collection, Iterable, Iterator
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, child_nodes, scan_python
+from ._core import Baseline, Finding, ImportAliases, child_nodes
+from ._core.perfile import FileCheck, checked_per_file, findings_check, run_check
+from ._core.scan import ParsedFile
 from ._core import nodes_of, walk as shared_walk
 from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import ASSIGNMENTS, assigned_names
@@ -381,6 +383,26 @@ def _findings_in(
     return out
 
 
+def _find_check(
+    root: Union[str, Path],
+    *,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+    exclude: Iterable[str] = (),
+    heavy: bool = False,
+    heavy_funcs: Collection[str] = DEFAULT_HEAVY_FUNCS,
+) -> FileCheck:
+    skipped = tuple(exclude)
+
+    def per_file(parsed: ParsedFile) -> "Iterable[Finding]":
+        if any(fragment in parsed.rel for fragment in skipped):
+            return ()
+        return _findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.lines, heavy, heavy_funcs)
+
+    return findings_check(root, per_file, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
+
+
 def find_loop_invariant_cast(
     root: Union[str, Path],
     *,
@@ -398,17 +420,39 @@ def find_loop_invariant_cast(
     ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that cannot
     be read or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    skipped = tuple(exclude)
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        if any(fragment in parsed.rel for fragment in skipped):
-            continue
-        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.lines, heavy, heavy_funcs))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    check = _find_check(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, exclude=exclude, heavy=heavy, heavy_funcs=heavy_funcs)
+    return run_check(check)
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+    exclude: Iterable[str] = (),
+    heavy: bool = False,
+    heavy_funcs: Collection[str] = DEFAULT_HEAVY_FUNCS,
+) -> FileCheck:
+    def report(found: "list[Finding]") -> None:
+        guidance = (
+            "hoist the cast (or, with heavy=True, the sort/unique/quantile/... call) above the loop and compute it once; "
+            "or `# loop-invariant-ok: <reason>` for a deliberate per-iteration recompute"
+        )
+        if baseline_path is not None:
+            baseline = Baseline(baseline_path, gate="loop_invariant_cast", refresh_command="PY_CI_SHARED_REFRESH=loop_invariant_cast")
+            baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
+            return
+        if found:
+            raise AssertionError(f"{len(found)} loop-invariant-cast finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+
+    check = _find_check(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, exclude=exclude, heavy=heavy, heavy_funcs=heavy_funcs)
+    return check.then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_loop_invariant_cast(
     root: Union[str, Path],
     *,
@@ -422,16 +466,16 @@ def assert_loop_invariant_cast(
     heavy_funcs: Collection[str] = DEFAULT_HEAVY_FUNCS,
 ) -> None:
     """Fail on any finding, or with *baseline_path* on any finding the baseline does not accept."""
-    found = find_loop_invariant_cast(
-        root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, exclude=exclude, heavy=heavy, heavy_funcs=heavy_funcs
+    run_check(
+        _assert_check(
+            root,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            use_git=use_git,
+            exclude=exclude,
+            heavy=heavy,
+            heavy_funcs=heavy_funcs,
+        )
     )
-    guidance = (
-        "hoist the cast (or, with heavy=True, the sort/unique/quantile/... call) above the loop and compute it once; "
-        "or `# loop-invariant-ok: <reason>` for a deliberate per-iteration recompute"
-    )
-    if baseline_path is not None:
-        baseline = Baseline(baseline_path, gate="loop_invariant_cast", refresh_command="PY_CI_SHARED_REFRESH=loop_invariant_cast")
-        baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
-        return
-    if found:
-        raise AssertionError(f"{len(found)} loop-invariant-cast finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))

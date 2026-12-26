@@ -200,29 +200,18 @@ def _collection_paused() -> Iterator[None]:
             gc.enable()
 
 
-def scan_python(
+def corpus_pairs(
     files_or_root: Union[PathLike, Iterable[PathLike]],
     *,
-    min_files: int = 1,
-    root: Optional[PathLike] = None,
-    patterns: Sequence[str] = ("*.py",),
-    exclude: Iterable[str] = DEFAULT_EXCLUDE,
-    include_untracked: bool = True,
-    use_git: Optional[bool] = None,
-    include_stubs: bool = False,
-) -> ScanResult:
-    """Parse every Python file in a corpus. ``include_stubs=True`` also takes ``.pyi``/``.pyw`` and any-case ``.py`` (see :func:`iter_files`).
-
-    *files_or_root* is a directory (enumerated with :func:`iter_files`), or an iterable whose entries are files or
-    directories; each directory entry is enumerated with :func:`iter_files` under the same *patterns* and *exclude*.
-    A missing entry raises :class:`CorpusError`. *root* is what ``rel`` paths are relative to: defaults to the
-    directory (for a directory entry of an iterable, to that entry, so a list of directories reports the same paths
-    as one call per directory); an explicit file with no *root* gets its absolute POSIX path. This function does
-    NOT raise on the floor; call ``result.check_floor()``/``assert_ok()`` (a gate usually wants to report its
-    findings and the floor together).
-    """
-    rel_root: Optional[Path] = Path(root) if root is not None else None
-    pairs: list[tuple[Path, Optional[Path]]] = []
+    rel_root: Optional[Path],
+    patterns: Sequence[str],
+    exclude: Iterable[str],
+    include_untracked: bool,
+    use_git: Optional[bool],
+    include_stubs: bool,
+) -> "tuple[list[tuple[Path, Optional[Path]]], Optional[Path]]":
+    """The files :func:`scan_python` reads, each with the root its relative name is taken from, and the root of the whole corpus."""
+    pairs: "list[tuple[Path, Optional[Path]]]" = []
     if isinstance(files_or_root, (str, os.PathLike)):
         base = Path(files_or_root)
         if rel_root is None:
@@ -251,6 +240,34 @@ def scan_python(
                     seen.add(identity)
                     pairs.append((found_path, found_base))
         pairs.sort(key=lambda pr: pr[0])
+    return pairs, rel_root
+
+
+def scan_python(
+    files_or_root: Union[PathLike, Iterable[PathLike]],
+    *,
+    min_files: int = 1,
+    root: Optional[PathLike] = None,
+    patterns: Sequence[str] = ("*.py",),
+    exclude: Iterable[str] = DEFAULT_EXCLUDE,
+    include_untracked: bool = True,
+    use_git: Optional[bool] = None,
+    include_stubs: bool = False,
+) -> ScanResult:
+    """Parse every Python file in a corpus. ``include_stubs=True`` also takes ``.pyi``/``.pyw`` and any-case ``.py`` (see :func:`iter_files`).
+
+    *files_or_root* is a directory (enumerated with :func:`iter_files`), or an iterable whose entries are files or
+    directories; each directory entry is enumerated with :func:`iter_files` under the same *patterns* and *exclude*.
+    A missing entry raises :class:`CorpusError`. *root* is what ``rel`` paths are relative to: defaults to the
+    directory (for a directory entry of an iterable, to that entry, so a list of directories reports the same paths
+    as one call per directory); an explicit file with no *root* gets its absolute POSIX path. This function does
+    NOT raise on the floor; call ``result.check_floor()``/``assert_ok()`` (a gate usually wants to report its
+    findings and the floor together).
+    """
+    rel_root: Optional[Path] = Path(root) if root is not None else None
+    pairs, rel_root = corpus_pairs(
+        files_or_root, rel_root=rel_root, patterns=patterns, exclude=exclude, include_untracked=include_untracked, use_git=use_git, include_stubs=include_stubs
+    )
     result = ScanResult(root=rel_root, min_files=min_files)
     pairs = [(shared_path(path), base) for path, base in pairs]
     # In step every gate is part way through its corpus at once, so trees held by the results would add up to the whole corpus however small each one is.
