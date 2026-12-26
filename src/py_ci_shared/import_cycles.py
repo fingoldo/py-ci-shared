@@ -32,7 +32,7 @@ import ast
 from ._core.ast_try import TRY_NODES
 import re
 import sys
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Union
@@ -230,6 +230,21 @@ def _graph_of(files: "list[_FileFacts]", src_root: Path, package: str) -> dict[s
             mod.has_getattr = True
         graph[name] = mod
     return graph
+
+
+def import_graph_check(src_root: Path, package: str, finish: Callable[[dict[str, _Module]], Any], *, use_git: bool = False) -> FileCheck:
+    """:func:`build_import_graph` as a per-file check: each file gives up its import facts and *finish* gets the graph, which holds no tree."""
+    facts: "list[_FileFacts]" = []
+
+    def visit(parsed: ParsedFile) -> None:
+        """Keep what the graph needs of one file."""
+        facts.append(_file_facts(parsed))
+
+    def done(_scan: ScanResult) -> Any:
+        """Hand the graph of every file seen to *finish*."""
+        return finish(_graph_of(facts, Path(src_root), package))
+
+    return FileCheck(Path(src_root), visit, done, exclude=DEFAULT_EXCLUDE, use_git=use_git, min_files=0)
 
 
 class _Tarjan:
