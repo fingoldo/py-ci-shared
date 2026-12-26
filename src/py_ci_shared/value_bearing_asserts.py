@@ -27,9 +27,11 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Optional
 
-from ._core import DEFAULT_EXCLUDE, Baseline, Finding, ScanResult, refresh_requested, scan_python
+from ._core import DEFAULT_EXCLUDE, Baseline, Finding, ScanResult, refresh_requested
 from ._core.node_index import walk as _fast_walk
 from ._core.vocabulary import TEST_DIR_NAMES
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile
 
 __all__ = [
     "REFRESH_FLAG",
@@ -69,6 +71,33 @@ def _key(rel: str, expr: str) -> str:
     return f"{rel}::{expr}"
 
 
+def _collect_value_bearing_asserts_check(
+    package_root: Path,
+    *,
+    exclude_parts: Iterable[str] = _DEFAULT_EXCLUDE,
+    allow_isinstance: bool = False,
+    strict: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    findings: list[Finding] = []
+    seen = 0
+
+    def visit(f: ParsedFile) -> None:
+        nonlocal seen
+        for node in _fast_walk(f.tree):
+            if isinstance(node, ast.Assert):
+                seen += 1
+                if not is_narrowing_assert(node.test, allow_isinstance=allow_isinstance, strict=strict):
+                    expr = unparse_stable(node.test)
+                    findings.append(Finding(f.rel, node.lineno, RULE, expr, key=_key(f.rel, expr)))
+
+    def finish(scan: ScanResult) -> "tuple[list[Finding], int, ScanResult]":
+        findings.sort(key=lambda x: (x.path, x.line))
+        return findings, seen, scan
+
+    return FileCheck(package_root, visit, finish, keep_files=True, exclude=DEFAULT_EXCLUDE | frozenset(exclude_parts), use_git=use_git)
+
+
 def collect_value_bearing_asserts(
     package_root: Path,
     *,
@@ -78,18 +107,27 @@ def collect_value_bearing_asserts(
     use_git: Optional[bool] = None,
 ) -> tuple[list[Finding], int, ScanResult]:
     """``(findings, asserts seen, scan)``. One Finding per assert: two identical asserts are two findings."""
-    scan = scan_python(package_root, exclude=DEFAULT_EXCLUDE | frozenset(exclude_parts), use_git=use_git)
-    findings: list[Finding] = []
-    seen = 0
-    for f in scan:
-        for node in _fast_walk(f.tree):
-            if isinstance(node, ast.Assert):
-                seen += 1
-                if not is_narrowing_assert(node.test, allow_isinstance=allow_isinstance, strict=strict):
-                    expr = unparse_stable(node.test)
-                    findings.append(Finding(f.rel, node.lineno, RULE, expr, key=_key(f.rel, expr)))
-    findings.sort(key=lambda x: (x.path, x.line))
-    return findings, seen, scan
+    return run_check(
+        _collect_value_bearing_asserts_check(package_root, exclude_parts=exclude_parts, allow_isinstance=allow_isinstance, strict=strict, use_git=use_git)
+    )
+
+
+def _find_check(
+    package_root: Path,
+    *,
+    exclude_parts: Iterable[str] = _DEFAULT_EXCLUDE,
+    allow_isinstance: bool = False,
+    strict: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def report(result: Any) -> "tuple[list[str], int]":
+        findings, seen, scan = result
+        out = [f"{f.path}:{f.line}  {f.message}" for f in findings] + [f"{p.rel}:{p.line}  <{p.kind}: {p.message}>" for p in scan.unparsed]
+        return out, seen
+
+    return _collect_value_bearing_asserts_check(
+        package_root, exclude_parts=exclude_parts, allow_isinstance=allow_isinstance, strict=strict, use_git=use_git
+    ).then(report)
 
 
 def find_value_bearing_asserts(
@@ -105,11 +143,7 @@ def find_value_bearing_asserts(
     A file that could not be read or parsed is listed as ``rel:line  <unparsable: why>`` instead of being
     skipped: a BOM or a syntax error used to return ``([], 0)`` for that file.
     """
-    findings, seen, scan = collect_value_bearing_asserts(
-        package_root, exclude_parts=exclude_parts, allow_isinstance=allow_isinstance, strict=strict, use_git=use_git
-    )
-    out = [f"{f.path}:{f.line}  {f.message}" for f in findings] + [f"{p.rel}:{p.line}  <{p.kind}: {p.message}>" for p in scan.unparsed]
-    return out, seen
+    return run_check(_find_check(package_root, exclude_parts=exclude_parts, allow_isinstance=allow_isinstance, strict=strict, use_git=use_git))
 
 
 def _with_legacy_keys(findings: list[Finding], baseline: Baseline) -> list[Finding]:
@@ -126,6 +160,61 @@ def _with_legacy_keys(findings: list[Finding], baseline: Baseline) -> list[Findi
     return out
 
 
+def _assert_check(
+    package_root: Path,
+    *,
+    exclude_parts: Iterable[str] = _DEFAULT_EXCLUDE,
+    allow_isinstance: bool = False,
+    min_asserts_seen: int = 1,
+    baseline_path: "Path | None" = None,
+    strict: bool = False,
+    min_files: int = 1,
+    refresh: Optional[bool] = None,
+    request: Optional[Any] = None,
+    use_git: Optional[bool] = None,
+    allow_unparsed: bool = False,
+) -> FileCheck:
+    import pytest
+
+    def report(result: Any) -> "None":
+        findings, seen, scan = result
+        scan.min_files = min_files
+        problems: list[str] = []
+        try:
+            scan.check_floor()
+        except AssertionError as exc:
+            problems.append(str(exc))
+        if seen < min_asserts_seen:
+            problems.append(
+                f"only {seen} assert(s) seen under {display_root(package_root)}; expected at least {min_asserts_seen} -- the walk is not reaching the code"
+            )
+        if scan.unparsed and not allow_unparsed:
+            problems.append(unparsed_listing(scan.unparsed, newline="\n    "))
+        guidance = "these check a VALUE, so `python -O` deletes the check. Use an explicit `raise`"
+        if baseline_path is None:
+            if findings:
+                problems.append(guidance + ":\n    " + "\n    ".join(f"{f.path}:{f.line}  {f.message}" for f in findings))
+            if problems:
+                pytest.fail("\n".join(problems))
+            return
+        if problems:  # never write a baseline from a broken walk
+            pytest.fail("\n".join(problems))
+        do_refresh = refresh if refresh is not None else refresh_requested(REFRESH_FLAG, request)
+        baseline = Baseline(baseline_path, gate="value-asserts", refresh_command=f"pytest {REFRESH_FLAG} (or PY_CI_SHARED_REFRESH=value-asserts)")
+        outcome = baseline.enforce(
+            _with_legacy_keys(findings, baseline),
+            refresh=do_refresh,
+            describe={f.key: f"{f.path}:{f.line}  {f.message}" for f in findings},
+            guidance=guidance,
+        )
+        outcome.raise_for_pytest()
+
+    return _collect_value_bearing_asserts_check(
+        package_root, exclude_parts=exclude_parts, allow_isinstance=allow_isinstance, strict=strict, use_git=use_git
+    ).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_no_value_bearing_asserts(
     package_root: Path,
     *,
@@ -149,36 +238,18 @@ def assert_no_value_bearing_asserts(
     ``refresh=True``, ``REFRESH_FLAG`` via the pytest *request*/command line, or env ``PY_CI_SHARED_REFRESH``
     naming ``value-asserts`` or ``all``. An entry whose note starts with ``NEEDS-JUSTIFICATION`` fails.
     """
-    import pytest
-
-    findings, seen, scan = collect_value_bearing_asserts(
-        package_root, exclude_parts=exclude_parts, allow_isinstance=allow_isinstance, strict=strict, use_git=use_git
+    run_check(
+        _assert_check(
+            package_root,
+            exclude_parts=exclude_parts,
+            allow_isinstance=allow_isinstance,
+            min_asserts_seen=min_asserts_seen,
+            baseline_path=baseline_path,
+            strict=strict,
+            min_files=min_files,
+            refresh=refresh,
+            request=request,
+            use_git=use_git,
+            allow_unparsed=allow_unparsed,
+        )
     )
-    scan.min_files = min_files
-    problems: list[str] = []
-    try:
-        scan.check_floor()
-    except AssertionError as exc:
-        problems.append(str(exc))
-    if seen < min_asserts_seen:
-        problems.append(f"only {seen} assert(s) seen under {display_root(package_root)}; expected at least {min_asserts_seen} -- the walk is not reaching the code")
-    if scan.unparsed and not allow_unparsed:
-        problems.append(unparsed_listing(scan.unparsed, newline="\n    "))
-    guidance = "these check a VALUE, so `python -O` deletes the check. Use an explicit `raise`"
-    if baseline_path is None:
-        if findings:
-            problems.append(guidance + ":\n    " + "\n    ".join(f"{f.path}:{f.line}  {f.message}" for f in findings))
-        if problems:
-            pytest.fail("\n".join(problems))
-        return
-    if problems:  # never write a baseline from a broken walk
-        pytest.fail("\n".join(problems))
-    do_refresh = refresh if refresh is not None else refresh_requested(REFRESH_FLAG, request)
-    baseline = Baseline(baseline_path, gate="value-asserts", refresh_command=f"pytest {REFRESH_FLAG} (or PY_CI_SHARED_REFRESH=value-asserts)")
-    outcome = baseline.enforce(
-        _with_legacy_keys(findings, baseline),
-        refresh=do_refresh,
-        describe={f.key: f"{f.path}:{f.line}  {f.message}" for f in findings},
-        guidance=guidance,
-    )
-    outcome.raise_for_pytest()

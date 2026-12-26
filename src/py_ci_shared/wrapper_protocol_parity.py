@@ -38,12 +38,14 @@ from __future__ import annotations
 import ast
 from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
-from ._core import Baseline, Finding, scan_python
+from ._core import Baseline, Finding
 from ._core import walk as shared_walk
 from ._core.shared_helpers import ASSIGNMENTS, assigned, assigned_names
 from ._core.source import spelled_out
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile, ScanResult
 
 __all__ = [
     "CACHED_LOADER",
@@ -188,6 +190,33 @@ def _findings_in(tree: ast.Module, rel: str, protocols: Iterable[frozenset[str]]
     return out
 
 
+def _find_check(
+    root: Union[str, Path],
+    *,
+    protocols: Iterable[Iterable[str]] = (CACHED_LOADER,),
+    providers: Optional[Mapping[str, Iterable[str]]] = None,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    sets = [frozenset(p) for p in protocols]
+    merged = {**DEFAULT_PROVIDERS, **{k: frozenset(v) for k, v in (providers or {}).items()}}
+    out: list[Finding] = []
+    spelled = frozenset().union(*sets) if sets else frozenset()
+
+    def visit(parsed: ParsedFile) -> None:
+        text = spelled_out(parsed.source)
+        if not any(attr in text for attr in spelled):
+            return  # a finding is a copied protocol attribute (`W.cache_clear = I.cache_clear`), so the attribute's name is in the text
+        out.extend(_findings_in(parsed.tree, parsed.rel, sets, merged))
+
+    def finish(scan: ScanResult) -> "list[Finding]":
+        scan.assert_ok(allow_unparsed=allow_unparsed)
+        return sorted(out, key=lambda f: (f.path, f.line))
+
+    return FileCheck(root, visit, finish, min_files=min_files, use_git=use_git)
+
+
 def find_wrapper_protocol_parity(
     root: Union[str, Path],
     *,
@@ -201,20 +230,33 @@ def find_wrapper_protocol_parity(
 
     *providers* is merged over :data:`DEFAULT_PROVIDERS`. Raises ``EmptyScanError`` when fewer than *min_files*
     files parsed and ``UnparsedFilesError`` for a file that cannot be read or parsed (unless *allow_unparsed*)."""
-    sets = [frozenset(p) for p in protocols]
-    merged = {**DEFAULT_PROVIDERS, **{k: frozenset(v) for k, v in (providers or {}).items()}}
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    spelled = frozenset().union(*sets) if sets else frozenset()
-    for parsed in scan:
-        text = spelled_out(parsed.source)
-        if not any(attr in text for attr in spelled):
-            continue  # a finding is a copied protocol attribute (`W.cache_clear = I.cache_clear`), so the attribute's name is in the text
-        out.extend(_findings_in(parsed.tree, parsed.rel, sets, merged))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return run_check(_find_check(root, protocols=protocols, providers=providers, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git))
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    protocols: Iterable[Iterable[str]] = (CACHED_LOADER,),
+    providers: Optional[Mapping[str, Iterable[str]]] = None,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def report(found: Any) -> "None":
+        guidance = "set the missing attributes on the wrapper (forwarding to the inner callable), or baseline the omission with its reason"
+        if baseline_path is not None:
+            baseline = Baseline(baseline_path, gate="wrapper_protocol_parity", refresh_command="PY_CI_SHARED_REFRESH=wrapper_protocol_parity")
+            baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
+            return
+        if found:
+            raise AssertionError(f"{len(found)} wrapper-protocol-parity finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+
+    return _find_check(root, protocols=protocols, providers=providers, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_wrapper_protocol_parity(
     root: Union[str, Path],
     *,
@@ -228,11 +270,15 @@ def assert_wrapper_protocol_parity(
 ) -> None:
     """Fail on any wrapper missing protocol attributes its inner callable has, or with *baseline_path* on any finding
     the baseline does not accept."""
-    found = find_wrapper_protocol_parity(root, protocols=protocols, providers=providers, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
-    guidance = "set the missing attributes on the wrapper (forwarding to the inner callable), or baseline the omission with its reason"
-    if baseline_path is not None:
-        baseline = Baseline(baseline_path, gate="wrapper_protocol_parity", refresh_command="PY_CI_SHARED_REFRESH=wrapper_protocol_parity")
-        baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
-        return
-    if found:
-        raise AssertionError(f"{len(found)} wrapper-protocol-parity finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+    run_check(
+        _assert_check(
+            root,
+            protocols=protocols,
+            providers=providers,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            use_git=use_git,
+        )
+    )

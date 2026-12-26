@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 from ._core.paths import display_root
+from ._core.perfile import CheckedScan, FileCheck, run_check
 from ._core import (
     DEFAULT_EXCLUDE,
     Baseline,
@@ -39,7 +40,18 @@ from ._core.vocabulary import TEST_DIR_NAMES
 
 PathLike = Union[str, "os.PathLike[str]"]
 
-__all__ = ["TextFile", "TextCorpus", "collect_findings", "scan_tree", "read_text_corpus", "report", "enclosing_functions", "skip_set"]
+__all__ = [
+    "TextFile",
+    "TextCorpus",
+    "collect_findings",
+    "collect_check",
+    "tree_check",
+    "scan_tree",
+    "read_text_corpus",
+    "report",
+    "enclosing_functions",
+    "skip_set",
+]
 
 #: Directory names that hold tests. Gates whose literals are legitimately the SUBJECT of a test skip these by default.
 TEST_AND_TESTING_DIRS: frozenset[str] = TEST_DIR_NAMES | {"testing"}
@@ -62,6 +74,53 @@ def scan_tree(root: PathLike, *, skip: Iterable[str], use_git: Optional[bool] = 
     return scan
 
 
+def tree_check(
+    root: PathLike,
+    visit: "Callable[[ParsedFile], None]",
+    finish: "Callable[[ScanResult], Any]",
+    *,
+    skip: Iterable[str],
+    use_git: Optional[bool] = None,
+    patterns: Sequence[str] = ("*.py",),
+) -> FileCheck:
+    """:func:`scan_tree` as a per-file check: *visit* gets each file it would list and *finish* a scan that counts only those."""
+    skip = frozenset(skip)
+    drop_tests = TEST_AND_TESTING_DIRS <= skip
+    dropped: "list[str]" = []
+
+    def each(parsed: ParsedFile) -> None:
+        if drop_tests and is_test_path(parsed.rel):
+            dropped.append(parsed.rel)
+            return
+        visit(parsed)
+
+    def done(scan: CheckedScan) -> Any:
+        if drop_tests:
+            scan.checked -= len(dropped)
+            scan.unparsed = [p for p in scan.unparsed if not is_test_path(p.rel)]
+        return finish(scan)
+
+    return FileCheck(root, each, done, min_files=0, patterns=patterns, exclude=skip, use_git=use_git)
+
+
+def collect_check(
+    root: PathLike,
+    *,
+    skip_dir_names: Iterable[str],
+    include_tests: bool,
+    use_git: Optional[bool],
+    file_findings: Callable[[ParsedFile], list[Finding]],
+) -> FileCheck:
+    """:func:`collect_findings` as a per-file check: its ``finish`` returns the pair ``collect_findings`` returns."""
+    findings: "list[Finding]" = []
+
+    def finish(scan: ScanResult) -> "tuple[list[Finding], ScanResult]":
+        return sorted(findings, key=lambda f: (f.path, f.line)), scan
+
+    skip = skip_set(skip_dir_names, include_tests=include_tests)
+    return tree_check(root, lambda parsed: findings.extend(file_findings(parsed)), finish, skip=skip, use_git=use_git)
+
+
 def collect_findings(
     root: PathLike,
     *,
@@ -71,9 +130,7 @@ def collect_findings(
     file_findings: Callable[[ParsedFile], list[Finding]],
 ) -> tuple[list[Finding], ScanResult]:
     """Findings of *file_findings* over every file under *root*, sorted by path and line, with the scan they came from."""
-    scan = scan_tree(root, skip=skip_set(skip_dir_names, include_tests=include_tests), use_git=use_git)
-    findings = [f for parsed in scan for f in file_findings(parsed)]
-    return sorted(findings, key=lambda f: (f.path, f.line)), scan
+    return run_check(collect_check(root, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git, file_findings=file_findings))
 
 
 @dataclass(frozen=True)

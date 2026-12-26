@@ -36,7 +36,9 @@ from ._core import Finding, ImportAliases, ParsedFile, child_nodes
 from ._core.node_index import walk as _fast_walk
 from ._core.markers import has_marker, own_lines
 from ._core.source import parse_expression, spelled_out
-from ._gate_report import collect_findings, enclosing_functions, report
+from ._gate_report import enclosing_functions, report
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._gate_report import collect_check
 
 logger = logging.getLogger(__name__)
 
@@ -207,15 +209,53 @@ def _file_findings(parsed: ParsedFile) -> list[Finding]:
     return out
 
 
+def _find_check(root: Union[str, Path], *, skip_dir_names: Iterable[str] = (), include_tests: bool = False, use_git: Optional[bool] = None) -> FileCheck:
+    def verdict(result: Any) -> "list[Finding]":
+        findings, scan = result
+        return findings + scan.unparsed_findings()
+
+    return collect_check(root, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git, file_findings=_file_findings).then(verdict)
+
+
 def find_reiterated_iterable_params(
     root: Union[str, Path], *, skip_dir_names: Iterable[str] = (), include_tests: bool = False, use_git: Optional[bool] = None
 ) -> list[Finding]:
     """Every ``Iterable``-typed parameter consumed twice on one path under *root*, plus one ``unparsed-file`` finding
     per unparsable file."""
-    findings, scan = collect_findings(root, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git, file_findings=_file_findings)
-    return findings + scan.unparsed_findings()
+    return run_check(_find_check(root, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git))
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    skip_dir_names: Iterable[str] = (),
+    include_tests: bool = False,
+    min_files: int = 1,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: Optional[bool] = None,
+    request: Optional[Any] = None,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def verdict(result: Any) -> "None":
+        findings, scan = result
+        report(
+            findings,
+            gate="reiterated-iterable-params",
+            flag=REFRESH_FLAG,
+            guidance="materialise first (`p = list(p)`), or narrow the annotation to Sequence/list/tuple; accept a function with `# reiterable-ok: <reason>`",
+            parsed_count=scan.parsed_count,
+            problems=scan.unparsed,
+            min_files=min_files,
+            root=root,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            request=request,
+        )
+
+    return collect_check(root, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git, file_findings=_file_findings).then(verdict)
+
+
+@checked_per_file(_assert_check)
 def assert_no_reiterated_iterable_params(
     root: Union[str, Path],
     *,
@@ -229,17 +269,15 @@ def assert_no_reiterated_iterable_params(
 ) -> None:
     """Fail on a re-consumed one-shot parameter (new against *baseline_path* when given), on fewer than *min_files*
     parsed files, and on any unparsable file. Refresh with ``--refresh-reiterated-iterables-baseline``."""
-    findings, scan = collect_findings(root, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git, file_findings=_file_findings)
-    report(
-        findings,
-        gate="reiterated-iterable-params",
-        flag=REFRESH_FLAG,
-        guidance="materialise first (`p = list(p)`), or narrow the annotation to Sequence/list/tuple; accept a function with `# reiterable-ok: <reason>`",
-        parsed_count=scan.parsed_count,
-        problems=scan.unparsed,
-        min_files=min_files,
-        root=root,
-        baseline_path=baseline_path,
-        refresh=refresh,
-        request=request,
+    run_check(
+        _assert_check(
+            root,
+            skip_dir_names=skip_dir_names,
+            include_tests=include_tests,
+            min_files=min_files,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            request=request,
+            use_git=use_git,
+        )
     )

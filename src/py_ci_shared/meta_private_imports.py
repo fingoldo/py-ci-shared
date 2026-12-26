@@ -30,8 +30,11 @@ import ast
 from collections.abc import Iterable
 from pathlib import Path
 
-from ._core import DEFAULT_EXCLUDE, ImportAliases, iter_files, scan_python
+from ._core import DEFAULT_EXCLUDE, ImportAliases, iter_files
 from ._core.node_index import walk as _fast_walk
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile, ScanResult
+from typing import Any
 
 __all__ = ["assert_no_private_meta_imports", "imported_names", "private_meta_imports"]
 
@@ -65,16 +68,11 @@ def _is_private_segment(segment: str) -> bool:
     return segment.startswith("_") and not segment.startswith("__")
 
 
-def private_meta_imports(files: Iterable[Path], packages: Iterable[str], *, any_segment: bool = False) -> tuple[int, set[str]]:
-    """``(files parsed, {"<stem>::<dotted name>", ...})`` for private names of *packages* the files import.
-
-    A file that cannot be read or parsed is not skipped: it is returned as ``"<stem>::<unparsed>"`` (and does not
-    count as parsed), because nobody can say what it imports.
-    """
+def _private_meta_imports_check(files: Iterable[Path], packages: Iterable[str], *, any_segment: bool = False) -> FileCheck:
     roots = set(packages)
     found: set[str] = set()
-    scan = scan_python([Path(f) for f in files], min_files=0)
-    for parsed in scan:
+
+    def visit(parsed: ParsedFile) -> None:
         for name in imported_names(parsed.tree):
             parts = name.split(".")
             if parts[0] not in roots:
@@ -82,10 +80,68 @@ def private_meta_imports(files: Iterable[Path], packages: Iterable[str], *, any_
             judged = parts[1:] if any_segment else parts[-1:]
             if any(_is_private_segment(p) for p in judged):
                 found.add(f"{parsed.path.stem}::{name}")
-    found.update(f"{problem.path.stem}::<unparsed>" for problem in scan.unparsed)
-    return scan.parsed_count, found
+
+    def finish(scan: ScanResult) -> "tuple[int, set[str]]":
+        found.update(f"{problem.path.stem}::<unparsed>" for problem in scan.unparsed)
+        return scan.parsed_count, found
+
+    return FileCheck([Path(f) for f in files], visit, finish, min_files=0)
 
 
+def private_meta_imports(files: Iterable[Path], packages: Iterable[str], *, any_segment: bool = False) -> tuple[int, set[str]]:
+    """``(files parsed, {"<stem>::<dotted name>", ...})`` for private names of *packages* the files import.
+
+    A file that cannot be read or parsed is not skipped: it is returned as ``"<stem>::<unparsed>"`` (and does not
+    count as parsed), because nobody can say what it imports.
+    """
+    return run_check(_private_meta_imports_check(files, packages, any_segment=any_segment))
+
+
+def _assert_check(
+    meta_dir: Path,
+    packages: Iterable[str],
+    *,
+    permitted: Iterable[str] = (),
+    exclude: Iterable[str] = (),
+    any_segment: bool = False,
+    min_files: int = 1,
+    recursive: bool = True,
+    allow_unparsed: bool = False,
+) -> FileCheck:
+    import pytest
+
+    skip = set(exclude)
+    candidates = iter_files(meta_dir, ("test_*.py",), exclude=DEFAULT_EXCLUDE) if recursive else sorted(meta_dir.glob("test_*.py"))
+    files = [p for p in candidates if p.name not in skip]
+
+    def report(result: Any) -> "None":
+        parsed, found = result
+        if parsed < min_files:
+            pytest.fail(
+                f"only {parsed} meta-test file(s) parsed under {meta_dir}; expected at least {min_files} -- Check meta_dir, the scan has lost its subject"
+            )
+        unparsed = sorted(f for f in found if f.endswith("::<unparsed>"))
+        found -= set(unparsed)
+        allowed = set(permitted)
+        new = sorted(found - allowed)
+        stale = sorted(allowed - found)
+        problems: list[str] = []
+        if unparsed and not allow_unparsed:
+            problems.append(unparsed_listing(unparsed, consequence="so their imports are unknown"))
+        if new:
+            problems.append(
+                f"{len(new)} meta-test import(s) of a private name. Either test the public contract instead, or add "
+                "'<test stem>::<dotted name>' to the permitted set with the reason:\n  " + "\n  ".join(new)
+            )
+        if stale:
+            problems.append(f"{len(stale)} permitted {entries_word(len(stale))} no longer match any import -- Remove them:\n  " + "\n  ".join(stale))
+        if problems:
+            pytest.fail("\n".join(problems))
+
+    return _private_meta_imports_check(files, packages, any_segment=any_segment).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_no_private_meta_imports(
     meta_dir: Path,
     packages: Iterable[str],
@@ -99,28 +155,15 @@ def assert_no_private_meta_imports(
 ) -> None:
     """Fail on a private import no permitted entry covers, on a permitted entry nothing imports, on an unparsable
     meta-test, or on an empty scan. Meta-tests in subdirectories are included unless ``recursive=False``."""
-    import pytest
-
-    skip = set(exclude)
-    candidates = iter_files(meta_dir, ("test_*.py",), exclude=DEFAULT_EXCLUDE) if recursive else sorted(meta_dir.glob("test_*.py"))
-    files = [p for p in candidates if p.name not in skip]
-    parsed, found = private_meta_imports(files, packages, any_segment=any_segment)
-    if parsed < min_files:
-        pytest.fail(f"only {parsed} meta-test file(s) parsed under {meta_dir}; expected at least {min_files} -- Check meta_dir, the scan has lost its subject")
-    unparsed = sorted(f for f in found if f.endswith("::<unparsed>"))
-    found -= set(unparsed)
-    allowed = set(permitted)
-    new = sorted(found - allowed)
-    stale = sorted(allowed - found)
-    problems: list[str] = []
-    if unparsed and not allow_unparsed:
-        problems.append(unparsed_listing(unparsed, consequence="so their imports are unknown"))
-    if new:
-        problems.append(
-            f"{len(new)} meta-test import(s) of a private name. Either test the public contract instead, or add "
-            "'<test stem>::<dotted name>' to the permitted set with the reason:\n  " + "\n  ".join(new)
+    run_check(
+        _assert_check(
+            meta_dir,
+            packages,
+            permitted=permitted,
+            exclude=exclude,
+            any_segment=any_segment,
+            min_files=min_files,
+            recursive=recursive,
+            allow_unparsed=allow_unparsed,
         )
-    if stale:
-        problems.append(f"{len(stale)} permitted {entries_word(len(stale))} no longer match any import -- Remove them:\n  " + "\n  ".join(stale))
-    if problems:
-        pytest.fail("\n".join(problems))
+    )

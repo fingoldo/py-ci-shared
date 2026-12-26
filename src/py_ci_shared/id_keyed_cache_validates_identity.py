@@ -45,16 +45,18 @@ import ast
 import re
 from collections.abc import Container, Iterable, Iterator
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 from ._core.scopes import own_nodes
-from ._core import Baseline, Finding, ImportAliases, child_nodes, scan_python
+from ._core import Baseline, Finding, ImportAliases, child_nodes
 from ._core.node_index import walk as _fast_walk
 from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import module_statements as _module_statements
 from ._core.source import spelled_out, text_lines
 from ._core.shared_helpers import assigned_names, stored_targets
 from ._core.vocabulary import MAPPING_CONSTRUCTORS
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile, ScanResult
 
 __all__ = ["RULE", "MARKER", "assert_id_keyed_cache_validates_identity", "find_id_keyed_cache_validates_identity"]
 
@@ -262,6 +264,27 @@ def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, source: str
 _ID_CALL = re.compile(r"\bid\s*\(")
 
 
+def _find_check(
+    root: Union[str, Path],
+    *,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    out: list[Finding] = []
+
+    def visit(parsed: ParsedFile) -> None:
+        if _ID_CALL.search(spelled_out(parsed.source)) is None:
+            return  # every key the gate judges holds a call of the builtin id
+        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.source))
+
+    def finish(scan: ScanResult) -> "list[Finding]":
+        scan.assert_ok(allow_unparsed=allow_unparsed)
+        return sorted(out, key=lambda f: (f.path, f.line))
+
+    return FileCheck(root, visit, finish, min_files=min_files, use_git=use_git)
+
+
 def find_id_keyed_cache_validates_identity(
     root: Union[str, Path],
     *,
@@ -274,16 +297,33 @@ def find_id_keyed_cache_validates_identity(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that
     cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        if _ID_CALL.search(spelled_out(parsed.source)) is None:
-            continue  # every key the gate judges holds a call of the builtin id
-        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.source))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return run_check(_find_check(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git))
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def report(found: Any) -> "None":
+        guidance = "store a weakref to the keyed object (weakref.ref/finalize) or compare `entry_obj is obj` on lookup; `# id-key-ok: <reason>` when address reuse is harmless"
+        if baseline_path is not None:
+            baseline = Baseline(
+                baseline_path, gate="id_keyed_cache_validates_identity", refresh_command="PY_CI_SHARED_REFRESH=id_keyed_cache_validates_identity"
+            )
+            baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
+            return
+        if found:
+            raise AssertionError(f"{len(found)} id-keyed-cache-validates-identity finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+
+    return _find_check(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_id_keyed_cache_validates_identity(
     root: Union[str, Path],
     *,
@@ -294,11 +334,4 @@ def assert_id_keyed_cache_validates_identity(
     use_git: Optional[bool] = None,
 ) -> None:
     """Fail on any finding, or with *baseline_path* on any finding the baseline does not accept."""
-    found = find_id_keyed_cache_validates_identity(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
-    guidance = "store a weakref to the keyed object (weakref.ref/finalize) or compare `entry_obj is obj` on lookup; `# id-key-ok: <reason>` when address reuse is harmless"
-    if baseline_path is not None:
-        baseline = Baseline(baseline_path, gate="id_keyed_cache_validates_identity", refresh_command="PY_CI_SHARED_REFRESH=id_keyed_cache_validates_identity")
-        baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
-        return
-    if found:
-        raise AssertionError(f"{len(found)} id-keyed-cache-validates-identity finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+    run_check(_assert_check(root, baseline_path=baseline_path, refresh=refresh, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git))

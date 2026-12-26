@@ -31,13 +31,15 @@ from ._core.ast_try import TRY_NODES
 import re
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, child_nodes, scan_python, walk
+from ._core import Baseline, Finding, ImportAliases, child_nodes, walk
 from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import assigned
 from ._core.shared_helpers import final_name as _final
 from ._core.shared_helpers import final_name
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile, ScanResult
 
 __all__ = ["RULE", "assert_state_before_work", "find_state_before_work"]
 
@@ -144,6 +146,29 @@ def _findings_in(parsed_tree: ast.Module, rel: str, lines: list, stamp: "re.Patt
     return out
 
 
+def _find_check(
+    root: Union[str, Path],
+    *,
+    stamp_regex: str = DEFAULT_STAMP_REGEX,
+    counter_regex: str = DEFAULT_COUNTER_REGEX,
+    work_names: Iterable[str] = DEFAULT_WORK_NAMES,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    stamp, counter, work = re.compile(stamp_regex), re.compile(counter_regex), frozenset(work_names)
+    out: list[Finding] = []
+
+    def visit(parsed: ParsedFile) -> None:
+        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.lines, stamp, counter, work))
+
+    def finish(scan: ScanResult) -> "list[Finding]":
+        scan.assert_ok(allow_unparsed=allow_unparsed)
+        return sorted(out, key=lambda f: (f.path, f.line))
+
+    return FileCheck(root, visit, finish, min_files=min_files, use_git=use_git)
+
+
 def find_state_before_work(
     root: Union[str, Path],
     *,
@@ -159,15 +184,52 @@ def find_state_before_work(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that
     cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    stamp, counter, work = re.compile(stamp_regex), re.compile(counter_regex), frozenset(work_names)
-    out: list[Finding] = []
-    for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.lines, stamp, counter, work))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return run_check(
+        _find_check(
+            root,
+            stamp_regex=stamp_regex,
+            counter_regex=counter_regex,
+            work_names=work_names,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            use_git=use_git,
+        )
+    )
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    stamp_regex: str = DEFAULT_STAMP_REGEX,
+    counter_regex: str = DEFAULT_COUNTER_REGEX,
+    work_names: Iterable[str] = DEFAULT_WORK_NAMES,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def report(found: Any) -> "None":
+        guidance = "write the stamp or counter after the work succeeded (or restore it in except/finally); accept one with `# stamp-first-ok: <reason>`"
+        if baseline_path is not None:
+            baseline = Baseline(baseline_path, gate="state_before_work", refresh_command="PY_CI_SHARED_REFRESH=state_before_work")
+            baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
+            return
+        if found:
+            raise AssertionError(f"{len(found)} state-before-work finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+
+    return _find_check(
+        root,
+        stamp_regex=stamp_regex,
+        counter_regex=counter_regex,
+        work_names=work_names,
+        min_files=min_files,
+        allow_unparsed=allow_unparsed,
+        use_git=use_git,
+    ).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_state_before_work(
     root: Union[str, Path],
     *,
@@ -181,19 +243,16 @@ def assert_state_before_work(
     use_git: Optional[bool] = None,
 ) -> None:
     """Fail on any stamp or counter written before its work, or with *baseline_path* on any the baseline does not accept."""
-    found = find_state_before_work(
-        root,
-        stamp_regex=stamp_regex,
-        counter_regex=counter_regex,
-        work_names=work_names,
-        min_files=min_files,
-        allow_unparsed=allow_unparsed,
-        use_git=use_git,
+    run_check(
+        _assert_check(
+            root,
+            stamp_regex=stamp_regex,
+            counter_regex=counter_regex,
+            work_names=work_names,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            use_git=use_git,
+        )
     )
-    guidance = "write the stamp or counter after the work succeeded (or restore it in except/finally); accept one with `# stamp-first-ok: <reason>`"
-    if baseline_path is not None:
-        baseline = Baseline(baseline_path, gate="state_before_work", refresh_command="PY_CI_SHARED_REFRESH=state_before_work")
-        baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
-        return
-    if found:
-        raise AssertionError(f"{len(found)} state-before-work finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))

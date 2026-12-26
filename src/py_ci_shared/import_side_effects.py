@@ -38,19 +38,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
-from ._core import (
-    DEFAULT_EXCLUDE,
-    BaselineGrowthError,
-    ImportAliases,
-    child_nodes,
-    iter_files,
-    load_json,
-    refresh_requested,
-    scan_python,
-    write_ratchet,
-)
+from ._core import DEFAULT_EXCLUDE, BaselineGrowthError, ImportAliases, child_nodes, iter_files, load_json, refresh_requested, write_ratchet
 from ._core.shared_helpers import assigned, is_main_guard
 from ._core.source import spelled_out
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile, ScanResult
 
 logger = logging.getLogger(__name__)
 
@@ -132,33 +124,106 @@ def import_time_env_mutations(tree: ast.Module) -> list[tuple[int, str]]:
     return sorted(out)
 
 
-def _scan_env(root: Path, pattern: str) -> tuple[int, list[str], list[str]]:
-    """``(files parsed, keys, unparsable "path:line: why")`` under *root*."""
+def _scan_env_check(root: Path, pattern: str) -> FileCheck:
     if not root.is_dir():
         logger.warning("%s is not a directory, nothing examined", root)
-        return 0, [], []
+        return FileCheck([], lambda parsed: None, lambda scan: (0, [], []), min_files=0)
     files = iter_files(root, (pattern,), exclude=DEFAULT_EXCLUDE)  # a folder that cannot be listed raises: it must not read as clean
-    scan = scan_python(files, root=root)
     keys: list[str] = []
-    for parsed in scan:
+
+    def visit(parsed: ParsedFile) -> None:
         spelled = spelled_out(parsed.source)
         if not any(word in spelled for word in _ENV_WORDS):
-            continue  # a write, del or putenv names `environ`, `putenv` or `unsetenv` (under any import alias): a file spelling none of them has none
+            return  # a write, del or putenv names `environ`, `putenv` or `unsetenv` (under any import alias): a file spelling none of them has none
         seen: Counter[str] = Counter()
         for _line, text in import_time_env_mutations(parsed.tree):
             base = f"{parsed.rel}::{text}"
             keys.append(base if seen[base] == 0 else f"{base}#{seen[base]}")
             seen[base] += 1
-    return scan.parsed_count, keys, [u.render() for u in scan.unparsed]
+
+    def finish(scan: ScanResult) -> "tuple[int, list[str], list[str]]":
+        return scan.parsed_count, keys, [u.render() for u in scan.unparsed]
+
+    return FileCheck(files, visit, finish, rel_root=Path(root))
+
+
+def _find_check(root: Path, *, pattern: str = "test_*.py") -> FileCheck:
+    def verdict(result: Any) -> "tuple[int, list[str]]":
+        parsed, keys, _unparsed = result
+        return parsed, keys
+
+    return _scan_env_check(root, pattern).then(verdict)
 
 
 def find_import_time_env_mutations(root: Path, *, pattern: str = "test_*.py") -> tuple[int, list[str]]:
     """``(files parsed, ["<relpath>::<statement>", ...])`` under *root*; repeats in one file are numbered ``#1``, ``#2``.
     Files are decoded BOM-safe; a file that cannot be parsed is not counted (the assert reports it)."""
-    parsed, keys, _unparsed = _scan_env(root, pattern)
-    return parsed, keys
+    return run_check(_find_check(root, pattern=pattern))
 
 
+def _assert_check(
+    root: Path,
+    baseline_path: Path | None = None,
+    *,
+    pattern: str = "test_*.py",
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    refresh_flag: str = ENV_REFRESH_FLAG,
+    refresh: Optional[bool] = None,
+    request: Any = None,
+) -> FileCheck:
+    import pytest
+
+    def verdict(result: Any) -> "None":
+        parsed, keys, unparsed = result
+        if parsed == 0 and not unparsed and min_files > 0:
+            unevaluated_skip(f"no file matching {pattern!r} under {display_root(root)}: no test module can write os.environ at import time")
+        if parsed < min_files:
+            pytest.fail(
+                f"only {parsed} file(s) matching {pattern!r} parsed under {display_root(root)}; expected at least {min_files} -- Check root, the scan has lost its subject"
+            )
+        current = set(keys)
+        do_refresh = refresh if refresh is not None else refresh_requested(refresh_flag, request)
+        if baseline_path is not None and do_refresh:
+            previous = dict.fromkeys(load_json(baseline_path), 1) if baseline_path.is_file() else None
+            try:
+                write_ratchet(
+                    baseline_path,
+                    dict.fromkeys(current, 1),
+                    gate="import-side-effects",
+                    previous=previous,
+                    render=lambda kept: json.dumps(sorted(kept), indent=2) + "\n",
+                    request=request,
+                )
+            except BaselineGrowthError as exc:
+                pytest.fail(str(exc), pytrace=False)
+            refreshed_skip(f"{baseline_path.name} rewritten with {len(current)} {entries_word(len(current))}")
+        if baseline_path is not None and not baseline_path.is_file():
+            pytest.fail(f"baseline {baseline_path} does not exist, so nothing is accepted; create it with {refresh_hint(refresh_flag, 'import_side_effects')}")
+        known: set[str] = set(load_json(baseline_path)) if baseline_path is not None else set()
+        new = sorted(current - known)
+        stale = sorted(known - current)
+        problems: list[str] = []
+        if unparsed and not allow_unparsed:
+            problems.append(unparsed_listing(unparsed, newline="\n  "))
+        if new:
+            problems.append(
+                f"{len(new)} module(s) write os.environ at IMPORT time, which leaks into every later test the same xdist worker "
+                "runs. Use monkeypatch.setenv in the test or a fixture; if a variable must be set before a module-scope import, "
+                "set it in conftest.py or move the import into the test:\n  " + "\n  ".join(new)
+            )
+        if stale:
+            problems.append(
+                f"{len(stale)} baseline {entries_word(len(stale))} no longer reproduced -- Remove them, or refresh with {refresh_flag}:\n  "
+                + "\n  ".join(stale)
+            )
+        if problems:
+            pytest.fail("\n".join(problems))
+
+    return _scan_env_check(root, pattern).then(verdict)
+
+
+@checked_per_file(_assert_check)
 def assert_no_new_import_time_env_mutations(
     root: Path,
     baseline_path: Path | None = None,
@@ -176,49 +241,18 @@ def assert_no_new_import_time_env_mutations(
     Without *baseline_path* every site fails. With it, a refresh rewrites it: *refresh*, *refresh_flag* (pytest option via
     *request*, or argv), or ``PY_CI_SHARED_REFRESH`` -- the env var reaches xdist workers, whose argv never carries it.
     """
-    import pytest
-
-    parsed, keys, unparsed = _scan_env(root, pattern)
-    if parsed == 0 and not unparsed and min_files > 0:
-        unevaluated_skip(f"no file matching {pattern!r} under {display_root(root)}: no test module can write os.environ at import time")
-    if parsed < min_files:
-        pytest.fail(
-            f"only {parsed} file(s) matching {pattern!r} parsed under {display_root(root)}; expected at least {min_files} -- Check root, the scan has lost its subject"
+    run_check(
+        _assert_check(
+            root,
+            baseline_path,
+            pattern=pattern,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            refresh_flag=refresh_flag,
+            refresh=refresh,
+            request=request,
         )
-    current = set(keys)
-    do_refresh = refresh if refresh is not None else refresh_requested(refresh_flag, request)
-    if baseline_path is not None and do_refresh:
-        previous = dict.fromkeys(load_json(baseline_path), 1) if baseline_path.is_file() else None
-        try:
-            write_ratchet(
-                baseline_path,
-                dict.fromkeys(current, 1),
-                gate="import-side-effects",
-                previous=previous,
-                render=lambda kept: json.dumps(sorted(kept), indent=2) + "\n",
-                request=request,
-            )
-        except BaselineGrowthError as exc:
-            pytest.fail(str(exc), pytrace=False)
-        refreshed_skip(f"{baseline_path.name} rewritten with {len(current)} {entries_word(len(current))}")
-    if baseline_path is not None and not baseline_path.is_file():
-        pytest.fail(f"baseline {baseline_path} does not exist, so nothing is accepted; create it with {refresh_hint(refresh_flag, 'import_side_effects')}")
-    known: set[str] = set(load_json(baseline_path)) if baseline_path is not None else set()
-    new = sorted(current - known)
-    stale = sorted(known - current)
-    problems: list[str] = []
-    if unparsed and not allow_unparsed:
-        problems.append(unparsed_listing(unparsed, newline="\n  "))
-    if new:
-        problems.append(
-            f"{len(new)} module(s) write os.environ at IMPORT time, which leaks into every later test the same xdist worker "
-            "runs. Use monkeypatch.setenv in the test or a fixture; if a variable must be set before a module-scope import, "
-            "set it in conftest.py or move the import into the test:\n  " + "\n  ".join(new)
-        )
-    if stale:
-        problems.append(f"{len(stale)} baseline {entries_word(len(stale))} no longer reproduced -- Remove them, or refresh with {refresh_flag}:\n  " + "\n  ".join(stale))
-    if problems:
-        pytest.fail("\n".join(problems))
+    )
 
 
 _RESULT_TAG = "IMPORT_SIDE_EFFECT_PROBE_RESULT:"

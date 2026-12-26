@@ -25,12 +25,14 @@ from __future__ import annotations
 import ast
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
-from ._core import DEFAULT_EXCLUDE, Baseline, Finding, scan_python
+from ._core import DEFAULT_EXCLUDE, Baseline, Finding
 from ._core import walk as shared_walk
 from ._core.shared_helpers import assigned_names, stored_targets
 from ._core.vocabulary import CONTAINER_CONSTRUCTORS, MAPPING_MUTATORS
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile, ScanResult
 
 __all__ = ["RULE", "assert_module_state_test_reset", "find_module_state_test_reset"]
 
@@ -89,12 +91,10 @@ def _mutated_in_functions(tree: ast.Module, names: Iterable[str]) -> set[str]:
     return hit
 
 
-def _names_tests_mention(tests_root: Union[str, Path], *, use_git: Optional[bool]) -> set[str]:
-    """Every attribute name, string constant and imported name in the test files."""
-    scan = scan_python(tests_root, min_files=1, exclude=DEFAULT_EXCLUDE - {"tests", "test"}, use_git=use_git)
-    scan.assert_ok(allow_unparsed=True)
-    seen: set[str] = set()
-    for parsed in scan:
+def _names_tests_mention_check(tests_root: Union[str, Path], seen: set[str], scans: "list[ScanResult]", *, use_git: Optional[bool]) -> FileCheck:
+    """Collects into *seen* every attribute name, string constant and imported name in the test files."""
+
+    def visit(parsed: ParsedFile) -> None:
         for node in shared_walk(parsed.tree):
             if isinstance(node, ast.Attribute):
                 seen.add(node.attr)
@@ -104,7 +104,42 @@ def _names_tests_mention(tests_root: Union[str, Path], *, use_git: Optional[bool
                 seen.add(node.value)
             elif isinstance(node, ast.alias):
                 seen.add(node.name.split(".")[-1])
-    return seen
+
+    return FileCheck(tests_root, visit, scans.append, min_files=1, exclude=DEFAULT_EXCLUDE - {"tests", "test"}, use_git=use_git)
+
+
+def _find_check(
+    root: Union[str, Path],
+    tests_root: Union[str, Path],
+    *,
+    exclude: Iterable[str] = _NOT_PRODUCTION,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    mentioned: set[str] = set()
+    tests_scans: "list[ScanResult]" = []
+    # per file: (rel, container -> line, containers written from a function); which of them a test mentions is known once every test file has been read
+    written: "list[tuple[str, dict[str, int], set[str]]]" = []
+
+    def visit(parsed: ParsedFile) -> None:
+        containers = _module_containers(parsed.tree)
+        if containers:
+            written.append((parsed.rel, containers, _mutated_in_functions(parsed.tree, containers)))
+
+    def finish(scan: ScanResult) -> "list[Finding]":
+        scan.assert_ok(allow_unparsed=allow_unparsed)
+        tests_scans[0].assert_ok(allow_unparsed=True)
+        out = [
+            Finding(rel, containers[name], RULE, f"module-level `{name}` is mutated by a function and no test mentions it, so nothing resets it between tests")
+            for rel, containers, mutated in written
+            for name in sorted(mutated - mentioned)
+        ]
+        return sorted(out, key=lambda f: (f.path, f.line))
+
+    tests = _names_tests_mention_check(tests_root, mentioned, tests_scans, use_git=use_git)
+    exclude = DEFAULT_EXCLUDE | frozenset(exclude)
+    return FileCheck(root, visit, finish, min_files=min_files, exclude=exclude, use_git=use_git, also=(tests,))
 
 
 def find_module_state_test_reset(
@@ -121,27 +156,33 @@ def find_module_state_test_reset(
     *root* is the production tree; directories named in *exclude* are skipped. Raises ``EmptyScanError`` when fewer than *min_files* production files parsed and
     ``UnparsedFilesError`` for a file that cannot be read or parsed (unless *allow_unparsed*). The tests directory must hold at least one parsable file.
     """
-    scan = scan_python(root, min_files=min_files, exclude=DEFAULT_EXCLUDE | frozenset(exclude), use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    mentioned = _names_tests_mention(tests_root, use_git=use_git)
-    out: list[Finding] = []
-    for parsed in scan:
-        containers = _module_containers(parsed.tree)
-        unreset = [name for name in containers if name not in mentioned]
-        if not unreset:
-            continue  # every container is mentioned by a test (or there is none): no function's writes can make a finding, so none is walked
-        out.extend(
-            Finding(
-                parsed.rel,
-                containers[name],
-                RULE,
-                f"module-level `{name}` is mutated by a function and no test mentions it, so nothing resets it between tests",
-            )
-            for name in sorted(_mutated_in_functions(parsed.tree, unreset))
-        )
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return run_check(_find_check(root, tests_root, exclude=exclude, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git))
 
 
+def _assert_check(
+    root: Union[str, Path],
+    tests_root: Union[str, Path],
+    *,
+    exclude: Iterable[str] = _NOT_PRODUCTION,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def report(found: Any) -> "None":
+        guidance = "add a test-side reset (a fixture that clears it, or monkeypatch.setattr(module, NAME, ...)), or baseline it with the reason it is safe"
+        if baseline_path is not None:
+            baseline = Baseline(baseline_path, gate="module_state_test_reset", refresh_command="PY_CI_SHARED_REFRESH=module_state_test_reset")
+            baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
+            return
+        if found:
+            raise AssertionError(f"{len(found)} module-state-no-test-reset finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+
+    return _find_check(root, tests_root, exclude=exclude, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_module_state_test_reset(
     root: Union[str, Path],
     tests_root: Union[str, Path],
@@ -154,11 +195,8 @@ def assert_module_state_test_reset(
     use_git: Optional[bool] = None,
 ) -> None:
     """Fail on any finding, or with *baseline_path* on any finding the baseline does not accept."""
-    found = find_module_state_test_reset(root, tests_root, exclude=exclude, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
-    guidance = "add a test-side reset (a fixture that clears it, or monkeypatch.setattr(module, NAME, ...)), or baseline it with the reason it is safe"
-    if baseline_path is not None:
-        baseline = Baseline(baseline_path, gate="module_state_test_reset", refresh_command="PY_CI_SHARED_REFRESH=module_state_test_reset")
-        baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
-        return
-    if found:
-        raise AssertionError(f"{len(found)} module-state-no-test-reset finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+    run_check(
+        _assert_check(
+            root, tests_root, exclude=exclude, baseline_path=baseline_path, refresh=refresh, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git
+        )
+    )

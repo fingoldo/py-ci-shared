@@ -41,11 +41,13 @@ import ast
 import re
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, scan_python
+from ._core import Baseline, Finding, ImportAliases
 from ._core.source import spelled_out, text_lines
 from ._cuda_units import _KERNEL_CLASSES, KernelUnit, strip_comments, kernel_units, kernel_marked
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile, ScanResult
 
 __all__ = ["RULE_LONG", "RULE_PRODUCT", "MARKER", "assert_cuda_kernel_integer_width", "find_cuda_kernel_integer_width"]
 
@@ -172,7 +174,12 @@ def _wide_product_hits(code: str) -> list[tuple[int, str]]:
         for name, init in _declared(match.group(2), match.group(3)):
             if _INDEX_NAME.search(name) and _int_product(init, names):
                 expr = " ".join(init.split())[:80]
-                out.append((code.count(chr(10), 0, match.start()), f"`{match.group(1)} {name} = {expr}` widens a product computed in 32 bits (both operands are `int`); cast one operand to `long long`"))
+                out.append(
+                    (
+                        code.count(chr(10), 0, match.start()),
+                        f"`{match.group(1)} {name} = {expr}` widens a product computed in 32 bits (both operands are `int`); cast one operand to `long long`",
+                    )
+                )
     return out
 
 
@@ -211,6 +218,28 @@ def _findings_in(parsed_tree: ast.Module, source: str, rel: str, aliases: Import
     return out
 
 
+def _find_check(
+    root: Union[str, Path],
+    *,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    out: list[Finding] = []
+
+    def visit(parsed: ParsedFile) -> None:
+        text = spelled_out(parsed.source)
+        if not any(word in text for word in _KERNEL_WORDS):
+            return  # a unit is an argument of a cupy kernel class or a string holding __global__: one of these words is in the text
+        out.extend(_findings_in(parsed.tree, parsed.source, parsed.rel, ImportAliases.from_tree(parsed.tree)))
+
+    def finish(scan: ScanResult) -> "list[Finding]":
+        scan.assert_ok(allow_unparsed=allow_unparsed)
+        return sorted(out, key=lambda f: (f.path, f.line, f.rule))
+
+    return FileCheck(root, visit, finish, min_files=min_files, use_git=use_git)
+
+
 def find_cuda_kernel_integer_width(
     root: Union[str, Path],
     *,
@@ -223,17 +252,34 @@ def find_cuda_kernel_integer_width(
     Sorted by path and line. Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError``
     for a file that cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        text = spelled_out(parsed.source)
-        if not any(word in text for word in _KERNEL_WORDS):
-            continue  # a unit is an argument of a cupy kernel class or a string holding __global__: one of these words is in the text
-        out.extend(_findings_in(parsed.tree, parsed.source, parsed.rel, ImportAliases.from_tree(parsed.tree)))
-    return sorted(out, key=lambda f: (f.path, f.line, f.rule))
+    return run_check(_find_check(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git))
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    include_advisory: bool = False,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def report(found: Any) -> "None":
+        if not include_advisory:
+            found = [f for f in found if f.rule == RULE_LONG]
+        guidance = "spell 64-bit indices `long long`/`size_t`/`int64_t` and cast one operand of an index product; `// width-ok: <reason>` for a deliberate 32-bit value"
+        if baseline_path is not None:
+            baseline = Baseline(baseline_path, gate="cuda_kernel_integer_width", refresh_command="PY_CI_SHARED_REFRESH=cuda_kernel_integer_width")
+            baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
+            return
+        if found:
+            raise AssertionError(f"{len(found)} CUDA kernel integer-width finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+
+    return _find_check(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_cuda_kernel_integer_width(
     root: Union[str, Path],
     *,
@@ -248,15 +294,14 @@ def assert_cuda_kernel_integer_width(
 
     With *baseline_path*, fail only on findings the baseline does not accept.
     """
-    found = find_cuda_kernel_integer_width(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
-    if not include_advisory:
-        found = [f for f in found if f.rule == RULE_LONG]
-    guidance = (
-        "spell 64-bit indices `long long`/`size_t`/`int64_t` and cast one operand of an index product; `// width-ok: <reason>` for a deliberate 32-bit value"
+    run_check(
+        _assert_check(
+            root,
+            include_advisory=include_advisory,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            use_git=use_git,
+        )
     )
-    if baseline_path is not None:
-        baseline = Baseline(baseline_path, gate="cuda_kernel_integer_width", refresh_command="PY_CI_SHARED_REFRESH=cuda_kernel_integer_width")
-        baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
-        return
-    if found:
-        raise AssertionError(f"{len(found)} CUDA kernel integer-width finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))

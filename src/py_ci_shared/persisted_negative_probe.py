@@ -51,15 +51,17 @@ from __future__ import annotations
 import ast
 import re
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 from ._core.ast_try import TRY_NODES
 from ._core.scopes import own_nodes
-from ._core import Baseline, Finding, ImportAliases, scan_python
+from ._core import Baseline, Finding, ImportAliases
 from ._core.node_index import walk as _fast_walk
 from ._core.source import spelled_out, text_lines
 from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import argument, assigned_names
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile, ScanResult
 
 __all__ = ["RULE", "MARKER", "assert_persisted_negative_probe", "find_persisted_negative_probe"]
 
@@ -249,6 +251,28 @@ def _verdict(handler: ast.ExceptHandler, aliases: ImportAliases, later: list[ast
     return None
 
 
+def _find_check(
+    root: Union[str, Path],
+    *,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    out: list[Finding] = []
+
+    def visit(parsed: ParsedFile) -> None:
+        lowered = spelled_out(parsed.source).lower()
+        if not any(token in lowered for token in _PROBE_WORDS):
+            return  # a finding needs a try body that probes hardware (`_probes_hardware`): a name spelling one of these words, which must then be in the text
+        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.source))
+
+    def finish(scan: ScanResult) -> "list[Finding]":
+        scan.assert_ok(allow_unparsed=allow_unparsed)
+        return sorted(out, key=lambda f: (f.path, f.line))
+
+    return FileCheck(root, visit, finish, min_files=min_files, use_git=use_git)
+
+
 def find_persisted_negative_probe(
     root: Union[str, Path],
     *,
@@ -261,17 +285,31 @@ def find_persisted_negative_probe(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that
     cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        lowered = spelled_out(parsed.source).lower()
-        if not any(token in lowered for token in _PROBE_WORDS):
-            continue  # a finding needs a try body that probes hardware (`_probes_hardware`): a name spelling one of these words, which must then be in the text
-        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.source))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return run_check(_find_check(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git))
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def report(found: Any) -> "None":
+        guidance = "persist only a positive probe result (or a failure with a short expiry and no verdict); `# probe-ok: <reason>` for a deliberate negative"
+        if baseline_path is not None:
+            baseline = Baseline(baseline_path, gate="persisted_negative_probe", refresh_command="PY_CI_SHARED_REFRESH=persisted_negative_probe")
+            baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
+            return
+        if found:
+            raise AssertionError(f"{len(found)} persisted-negative-probe finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+
+    return _find_check(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_persisted_negative_probe(
     root: Union[str, Path],
     *,
@@ -282,11 +320,4 @@ def assert_persisted_negative_probe(
     use_git: Optional[bool] = None,
 ) -> None:
     """Fail on any finding, or with *baseline_path* on any finding the baseline does not accept."""
-    found = find_persisted_negative_probe(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
-    guidance = "persist only a positive probe result (or a failure with a short expiry and no verdict); `# probe-ok: <reason>` for a deliberate negative"
-    if baseline_path is not None:
-        baseline = Baseline(baseline_path, gate="persisted_negative_probe", refresh_command="PY_CI_SHARED_REFRESH=persisted_negative_probe")
-        baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
-        return
-    if found:
-        raise AssertionError(f"{len(found)} persisted-negative-probe finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+    run_check(_assert_check(root, baseline_path=baseline_path, refresh=refresh, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git))

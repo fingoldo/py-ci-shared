@@ -41,7 +41,10 @@ from ._core import Finding, ParsedFile, SourceProblem
 from ._core.node_index import walk as _fast_walk
 from ._core.source import source_lines, text_lines
 from ._core.markers import has_marker, own_lines
-from ._gate_report import TextFile, read_text_corpus, report, scan_tree, skip_set
+from ._gate_report import TextFile, read_text_corpus, report, skip_set
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ScanResult
+from ._gate_report import tree_check
 
 __all__ = ["DEFAULT_CONFIG_PATTERNS", "REFRESH_FLAG", "RULES", "find_machine_specific_paths", "assert_no_machine_specific_paths"]
 
@@ -177,7 +180,9 @@ def _candidate_offsets_of_bytes(text: str) -> "Optional[list[int]]":
     """:func:`_candidate_offsets` of a non-ASCII *text* from its UTF-8 bytes: ``bytes.lower`` folds ASCII letters only, which is all a needle is made of, and costs a quarter of ``str.lower`` on a text of 2-byte characters (``labels_ru.json``: 10 MB). None when the text has a character that folds onto an ASCII letter or cannot be encoded: the caller reads it the long way."""
     try:
         data = text.encode("utf-8")
-    except UnicodeEncodeError:  # best-effort: a lone surrogate (an undecodable byte kept by an error handler) has no UTF-8 spelling; the caller reads the text through the str route, which finds the same candidates
+    except (
+        UnicodeEncodeError
+    ):  # best-effort: a lone surrogate (an undecodable byte kept by an error handler) has no UTF-8 spelling; the caller reads the text through the str route, which finds the same candidates
         return None
     if any(fold in data for fold in _FOLD_BYTES):
         return None
@@ -242,7 +247,7 @@ def _config_findings(tf: TextFile, allow: Sequence[re.Pattern[str]]) -> list[Fin
     return out
 
 
-def _collect(
+def _collect_check(
     root: Union[str, Path],
     *,
     config_patterns: Sequence[str],
@@ -250,19 +255,44 @@ def _collect(
     skip_dir_names: Iterable[str],
     include_tests: bool,
     use_git: Optional[bool],
-) -> tuple[list[Finding], int, list[SourceProblem]]:
+) -> FileCheck:
     skip = skip_set(skip_dir_names, include_tests=include_tests)
     allowed = [re.compile(a) for a in allow]
-    scan = scan_tree(root, skip=skip, use_git=use_git)
-    findings = [f for parsed in scan for f in _python_findings(parsed, allowed)]
-    problems = list(scan.unparsed)
-    count = scan.parsed_count
-    if config_patterns:
-        corpus = read_text_corpus(root, patterns=config_patterns, skip=skip, use_git=use_git)
-        findings += [f for tf in corpus.files for f in _config_findings(tf, allowed)]
-        problems += corpus.unreadable
-        count += len(corpus.files)
-    return sorted(findings, key=lambda f: (f.path, f.line, f.rule)), count, problems
+    findings: list[Finding] = []
+
+    def visit(parsed: ParsedFile) -> None:
+        findings.extend(_python_findings(parsed, allowed))
+
+    def finish(scan: ScanResult) -> "tuple[list[Finding], int, list[SourceProblem]]":
+        nonlocal findings
+        problems = list(scan.unparsed)
+        count = scan.parsed_count
+        if config_patterns:
+            corpus = read_text_corpus(root, patterns=config_patterns, skip=skip, use_git=use_git)
+            findings += [f for tf in corpus.files for f in _config_findings(tf, allowed)]
+            problems += corpus.unreadable
+            count += len(corpus.files)
+        return sorted(findings, key=lambda f: (f.path, f.line, f.rule)), count, problems
+
+    return tree_check(root, visit, finish, skip=skip, use_git=use_git)
+
+
+def _find_check(
+    root: Union[str, Path],
+    *,
+    config_patterns: Sequence[str] = DEFAULT_CONFIG_PATTERNS,
+    allow: Iterable[str] = (),
+    skip_dir_names: Iterable[str] = (),
+    include_tests: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def verdict(result: Any) -> "list[Finding]":
+        findings, _, problems = result
+        return findings + [p.to_finding() for p in problems]
+
+    return _collect_check(root, config_patterns=config_patterns, allow=allow, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git).then(
+        verdict
+    )
 
 
 def find_machine_specific_paths(
@@ -276,12 +306,47 @@ def find_machine_specific_paths(
 ) -> list[Finding]:
     """Every machine-specific path or credentialed DB URL under *root*, plus one ``unparsed-file`` finding per file
     that could not be read or parsed."""
-    findings, _, problems = _collect(
-        root, config_patterns=config_patterns, allow=allow, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git
+    return run_check(
+        _find_check(root, config_patterns=config_patterns, allow=allow, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git)
     )
-    return findings + [p.to_finding() for p in problems]
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    config_patterns: Sequence[str] = DEFAULT_CONFIG_PATTERNS,
+    allow: Iterable[str] = (),
+    skip_dir_names: Iterable[str] = (),
+    include_tests: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: Optional[bool] = None,
+    request: Optional[Any] = None,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def verdict(result: Any) -> "None":
+        findings, count, problems = result
+        report(
+            findings,
+            gate="machine-specific-paths",
+            flag=REFRESH_FLAG,
+            guidance="resolve the location at runtime (env var, settings object, Path.home(), platformdirs) instead of pasting it; accept one with `# machine-path-ok: <reason>`",
+            parsed_count=count,
+            problems=[] if allow_unparsed else problems,
+            min_files=min_files,
+            root=root,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            request=request,
+        )
+
+    return _collect_check(root, config_patterns=config_patterns, allow=allow, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git).then(
+        verdict
+    )
+
+
+@checked_per_file(_assert_check)
 def assert_no_machine_specific_paths(
     root: Union[str, Path],
     *,
@@ -298,19 +363,18 @@ def assert_no_machine_specific_paths(
 ) -> None:
     """Fail on a finding (new against *baseline_path* when given), on fewer than *min_files* files read, and on any
     unreadable or unparsable file. Refresh with ``--refresh-machine-paths-baseline``."""
-    findings, count, problems = _collect(
-        root, config_patterns=config_patterns, allow=allow, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git
-    )
-    report(
-        findings,
-        gate="machine-specific-paths",
-        flag=REFRESH_FLAG,
-        guidance="resolve the location at runtime (env var, settings object, Path.home(), platformdirs) instead of pasting it; accept one with `# machine-path-ok: <reason>`",
-        parsed_count=count,
-        problems=[] if allow_unparsed else problems,
-        min_files=min_files,
-        root=root,
-        baseline_path=baseline_path,
-        refresh=refresh,
-        request=request,
+    run_check(
+        _assert_check(
+            root,
+            config_patterns=config_patterns,
+            allow=allow,
+            skip_dir_names=skip_dir_names,
+            include_tests=include_tests,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            request=request,
+            use_git=use_git,
+        )
     )

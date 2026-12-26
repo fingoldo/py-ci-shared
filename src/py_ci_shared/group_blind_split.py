@@ -29,12 +29,14 @@ from __future__ import annotations
 import ast
 from collections.abc import Collection, Mapping
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, child_nodes, scan_python
+from ._core import Baseline, Finding, ImportAliases, child_nodes
 from ._core import walk as shared_walk
 from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import reads_any_name
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile, ScanResult
 
 __all__ = ["DEFAULT_GROUP_PARAMS", "DEFAULT_SPLITTERS", "RULE", "SUPPRESSION", "assert_group_blind_split", "find_group_blind_split"]
 
@@ -104,6 +106,28 @@ def _findings_in(
     return out
 
 
+def _find_check(
+    root: Union[str, Path],
+    *,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+    group_params: Collection[str] = DEFAULT_GROUP_PARAMS,
+    splitters: Collection[str] = DEFAULT_SPLITTERS,
+    allowed: Optional[Mapping[str, str]] = None,
+) -> FileCheck:
+    out: list[Finding] = []
+
+    def visit(parsed: ParsedFile) -> None:
+        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.lines, group_params, splitters, allowed or {}))
+
+    def finish(scan: ScanResult) -> "list[Finding]":
+        scan.assert_ok(allow_unparsed=allow_unparsed)
+        return sorted(out, key=lambda f: (f.path, f.line))
+
+    return FileCheck(root, visit, finish, min_files=min_files, use_git=use_git)
+
+
 def find_group_blind_split(
     root: Union[str, Path],
     *,
@@ -120,14 +144,40 @@ def find_group_blind_split(
     ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that cannot
     be read or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.lines, group_params, splitters, allowed or {}))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return run_check(
+        _find_check(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, group_params=group_params, splitters=splitters, allowed=allowed)
+    )
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+    group_params: Collection[str] = DEFAULT_GROUP_PARAMS,
+    splitters: Collection[str] = DEFAULT_SPLITTERS,
+    allowed: Optional[Mapping[str, str]] = None,
+) -> FileCheck:
+    def report(found: Any) -> "None":
+        guidance = (
+            "split with GroupKFold/GroupShuffleSplit (or pass groups=), keep the KFold only in the `groups is None` branch, or `# group-blind-ok: <reason>`"
+        )
+        if baseline_path is not None:
+            baseline = Baseline(baseline_path, gate="group_blind_split", refresh_command="PY_CI_SHARED_REFRESH=group_blind_split")
+            baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
+            return
+        if found:
+            raise AssertionError(f"{len(found)} group-blind-split finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+
+    return _find_check(
+        root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, group_params=group_params, splitters=splitters, allowed=allowed
+    ).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_group_blind_split(
     root: Union[str, Path],
     *,
@@ -141,13 +191,16 @@ def assert_group_blind_split(
     allowed: Optional[Mapping[str, str]] = None,
 ) -> None:
     """Fail on any finding, or with *baseline_path* on any finding the baseline does not accept."""
-    found = find_group_blind_split(
-        root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, group_params=group_params, splitters=splitters, allowed=allowed
+    run_check(
+        _assert_check(
+            root,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            use_git=use_git,
+            group_params=group_params,
+            splitters=splitters,
+            allowed=allowed,
+        )
     )
-    guidance = "split with GroupKFold/GroupShuffleSplit (or pass groups=), keep the KFold only in the `groups is None` branch, or `# group-blind-ok: <reason>`"
-    if baseline_path is not None:
-        baseline = Baseline(baseline_path, gate="group_blind_split", refresh_command="PY_CI_SHARED_REFRESH=group_blind_split")
-        baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
-        return
-    if found:
-        raise AssertionError(f"{len(found)} group-blind-split finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))

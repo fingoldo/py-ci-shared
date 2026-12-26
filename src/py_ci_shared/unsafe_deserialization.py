@@ -41,9 +41,9 @@ import logging
 import re
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, child_nodes, qualified_functions, scan_python
+from ._core import Baseline, Finding, ImportAliases, child_nodes, qualified_functions
 from ._core import walk as shared_walk
 from ._core.node_index import tree_memo
 from ._core.markers import has_marker, own_lines
@@ -52,6 +52,8 @@ from ._core.source import spelled_out
 from ._core.shared_helpers import constant_of, value_behind
 from ._core.shared_helpers import module_constants
 from ._core.shared_helpers import reads_any_name
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile, ScanResult
 
 logger = logging.getLogger(__name__)
 
@@ -561,6 +563,30 @@ def _verified_by_enclosing(tree: ast.Module, scope: ast.AST, call: ast.Call) -> 
     return False
 
 
+def _find_check(
+    root: Union[str, Path],
+    *,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+    exclude: Iterable[str] = (),
+) -> FileCheck:
+    skipped = tuple(exclude)
+    out: list[Finding] = []
+
+    def visit(parsed: ParsedFile) -> None:
+        text = spelled_out(parsed.source)
+        if any(fragment in parsed.rel for fragment in skipped) or not any(word in text for word in _SINK_WORDS):
+            return  # every sink spells load, pickle, shelve or yaml/YAML (marshal and joblib loads, read_pickle, jsonpickle, ruamel YAML included)
+        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree, scoped=True), parsed.lines))
+
+    def finish(scan: ScanResult) -> "list[Finding]":
+        scan.assert_ok(allow_unparsed=allow_unparsed)
+        return sorted(out, key=lambda f: (f.path, f.line))
+
+    return FileCheck(root, visit, finish, min_files=min_files, use_git=use_git, include_stubs=True)
+
+
 def find_unsafe_deserialization(
     root: Union[str, Path],
     *,
@@ -575,18 +601,35 @@ def find_unsafe_deserialization(
     when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that cannot be read or parsed (unless
     *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    skipped = tuple(exclude)
-    scan = scan_python(root, min_files=min_files, use_git=use_git, include_stubs=True)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        text = spelled_out(parsed.source)
-        if any(fragment in parsed.rel for fragment in skipped) or not any(word in text for word in _SINK_WORDS):
-            continue  # every sink spells load, pickle, shelve or yaml/YAML (marshal and joblib loads, read_pickle, jsonpickle, ruamel YAML included)
-        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree, scoped=True), parsed.lines))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return run_check(_find_check(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, exclude=exclude))
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+    exclude: Iterable[str] = (),
+) -> FileCheck:
+    def verdict(found: Any) -> "None":
+        guidance = (
+            "allowlist (module, name) pairs in find_class, pass weights_only=True / allow_pickle=False / yaml.safe_load, "
+            "verify a sha256 or hmac before unpickling, or `# deserialize-ok: <reason>`"
+        )
+        if baseline_path is not None:
+            baseline = Baseline(baseline_path, gate="unsafe_deserialization", refresh_command="PY_CI_SHARED_REFRESH=unsafe_deserialization")
+            baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
+            return
+        if found:
+            raise AssertionError(f"{len(found)} unsafe-deserialization finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+
+    return _find_check(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, exclude=exclude).then(verdict)
+
+
+@checked_per_file(_assert_check)
 def assert_unsafe_deserialization(
     root: Union[str, Path],
     *,
@@ -598,14 +641,6 @@ def assert_unsafe_deserialization(
     exclude: Iterable[str] = (),
 ) -> None:
     """Fail on any finding, or with *baseline_path* on any finding the baseline does not accept."""
-    found = find_unsafe_deserialization(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, exclude=exclude)
-    guidance = (
-        "allowlist (module, name) pairs in find_class, pass weights_only=True / allow_pickle=False / yaml.safe_load, "
-        "verify a sha256 or hmac before unpickling, or `# deserialize-ok: <reason>`"
+    run_check(
+        _assert_check(root, baseline_path=baseline_path, refresh=refresh, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, exclude=exclude)
     )
-    if baseline_path is not None:
-        baseline = Baseline(baseline_path, gate="unsafe_deserialization", refresh_command="PY_CI_SHARED_REFRESH=unsafe_deserialization")
-        baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
-        return
-    if found:
-        raise AssertionError(f"{len(found)} unsafe-deserialization finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))

@@ -33,8 +33,10 @@ import ast
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, nodes_of, scan_python
+from ._core import Baseline, Finding, ImportAliases, nodes_of
 from ._core.markers import has_marker, own_lines
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile, ScanResult
 from ._cuda_units import launch_bindings, int_literal, launch_block
 
 __all__ = ["MARKER", "RULE", "assert_cuda_launch_geometry", "find_cuda_launch_geometry"]
@@ -48,52 +50,81 @@ _MIN_LOOSE_BLOCK = (
 )
 
 
-def _fixed_sizes(
-    call: ast.Call,
-    names: ImportAliases,
-    corpus_scopes: "dict[str, dict[str, Optional[int]]]",
-) -> "list[int]":
-    """The block sizes (other than 1) of a launch call: an integer literal, a name that the scope it is read from binds once, to such a literal, or a name
-    imported from
-    another module of the same corpus whose OWN module-level binding is one (one hop; a re-exported alias of an alias is not followed).
-    """
-    sizes = []
-    shape = launch_block(call)
-    assert shape is not None
-    elements, strict = shape
-    for element in elements:
-        value = int_literal(element)
-        if value is None and isinstance(element, ast.Name):
-            bound = names.value_of(element)
-            module, _, attr = (names.qualified_name(element) or "").rpartition(".")
-            value = int_literal(bound) if bound is not None else corpus_scopes.get(module, {}).get(attr)
-        if value is not None and value != 1 and (strict or value >= _MIN_LOOSE_BLOCK):
-            sizes.append(value)
-    return sizes
+#: One block dimension of a launch: its literal value, or the ``(module, name)`` it is imported from, resolved once every file of the corpus is read.
+_Element = Union[int, "tuple[str, str]", None]
+_Launch = tuple[str, int, bool, "list[_Element]"]
 
 
-def _findings_in(
-    tree: ast.Module,
-    rel: str,
-    py_lines: "list[str]",
-    corpus_scopes: "dict[str, dict[str, Optional[int]]]",
-) -> "list[Finding]":
+def _element_value(element: ast.expr, names: ImportAliases) -> "_Element":
+    """An integer literal, a name that the scope it is read from binds once, to such a literal, or the module and name it is imported from."""
+    value = int_literal(element)
+    if value is None and isinstance(element, ast.Name):
+        bound = names.value_of(element)
+        if bound is not None:
+            return int_literal(bound)
+        module, _, attr = (names.qualified_name(element) or "").rpartition(".")
+        return module, attr
+    return value
+
+
+def _launches_in(tree: ast.Module, rel: str, py_lines: "list[str]") -> "list[_Launch]":
+    """``(rel, line, strict, block dimensions)`` of every unmarked kernel launch of a module."""
     names = ImportAliases.from_tree(tree, scoped=True)
-    out: "list[Finding]" = []
+    out: "list[_Launch]" = []
     for call in nodes_of(tree, ast.Call):
-        if launch_block(call) is None:
+        shape = launch_block(call)
+        if shape is None or has_marker(py_lines, MARKER, *own_lines(call)):
             continue
-        sizes = _fixed_sizes(call, names, corpus_scopes)
-        if sizes and not has_marker(py_lines, MARKER, *own_lines(call)):
+        elements, strict = shape
+        out.append((rel, call.lineno, strict, [_element_value(element, names) for element in elements]))
+    return out
+
+
+def _literal_findings(launches: "list[_Launch]", corpus_scopes: "dict[str, dict[str, Optional[int]]]") -> "list[Finding]":
+    """The launches whose block size (other than 1) is a literal, their own or a module-level binding of another module of the corpus
+    (one hop; a re-exported alias of an alias is not followed)."""
+    out: "list[Finding]" = []
+    for rel, line, strict, elements in launches:
+        sizes = []
+        for element in elements:
+            value = corpus_scopes.get(element[0], {}).get(element[1]) if isinstance(element, tuple) else element
+            if value is not None and value != 1 and (strict or value >= _MIN_LOOSE_BLOCK):
+                sizes.append(value)
+        if sizes:
             out.append(
                 Finding(
                     rel,
-                    call.lineno,
+                    line,
                     RULE,
                     f"the block size {tuple(sizes)} of this kernel launch is a literal: derive it from the device (occupancy over the kernel's registers and shared memory and the card's limits) or mark `# launch-ok: <reason>`",
                 )
             )
     return out
+
+
+def _find_check(
+    root: Union[str, Path],
+    *,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    # ``corpus_scopes``: every parsed file's own module-level int-literal bindings, keyed by its dotted module path WITHOUT the package prefix a relative import target lacks too
+    # (``ImportAliases`` records a relative import's target with its leading dots, e.g. "._fe_accuracy_gate_kernel"; the key here is built the same way from the file's own relative path).
+    corpus_scopes: "dict[str, dict[str, Optional[int]]]" = {}
+    launches: "list[_Launch]" = []
+
+    def visit(parsed: ParsedFile) -> None:
+        dotted = "." + parsed.rel[:-3].replace("/", ".").rsplit(".", 1)[-1] if parsed.rel.endswith(".py") else None
+        if dotted:
+            corpus_scopes[dotted] = launch_bindings(parsed.tree.body)
+        launches.extend(_launches_in(parsed.tree, parsed.rel, parsed.lines))
+
+    def finish(scan: ScanResult) -> "list[Finding]":
+        scan.assert_ok(allow_unparsed=allow_unparsed)
+        return sorted(_literal_findings(launches, corpus_scopes), key=lambda f: (f.path, f.line))
+
+    return FileCheck(root, visit, finish, min_files=min_files, use_git=use_git)
 
 
 def find_cuda_launch_geometry(
@@ -108,21 +139,31 @@ def find_cuda_launch_geometry(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read
     the code must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    # ``corpus_scopes``: every parsed file's own module-level int-literal bindings, keyed by its dotted module path WITHOUT the package prefix a relative import target lacks too
-    # (``ImportAliases`` records a relative import's target with its leading dots, e.g. "._fe_accuracy_gate_kernel"; the key here is built the same way from the file's own relative path).
-    corpus_scopes: "dict[str, dict[str, Optional[int]]]" = {}
-    for parsed in scan:
-        dotted = "." + parsed.rel[:-3].replace("/", ".").rsplit(".", 1)[-1] if parsed.rel.endswith(".py") else None
-        if dotted:
-            corpus_scopes[dotted] = launch_bindings(parsed.tree.body)
-    out: "list[Finding]" = []
-    for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.lines, corpus_scopes))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return run_check(_find_check(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git))
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def report(found: "list[Finding]") -> None:
+        guidance = "take the block size from the device (occupancy over num_regs / shared_size_bytes and the card's limits, or a helper that does), or mark the launch `# launch-ok: <reason>`"
+        if baseline_path is not None:
+            baseline = Baseline(baseline_path, gate="cuda_launch_geometry", refresh_command="PY_CI_SHARED_REFRESH=cuda_launch_geometry")
+            baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
+            return
+        if found:
+            raise AssertionError(f"{len(found)} CUDA launch(es) with a literal block size; {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+
+    return _find_check(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_cuda_launch_geometry(
     root: Union[str, Path],
     *,
@@ -133,11 +174,4 @@ def assert_cuda_launch_geometry(
     use_git: Optional[bool] = None,
 ) -> None:
     """Fail on any kernel launch with a literal block size, or with *baseline_path* on any finding the baseline does not accept."""
-    found = find_cuda_launch_geometry(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
-    guidance = "take the block size from the device (occupancy over num_regs / shared_size_bytes and the card's limits, or a helper that does), or mark the launch `# launch-ok: <reason>`"
-    if baseline_path is not None:
-        baseline = Baseline(baseline_path, gate="cuda_launch_geometry", refresh_command="PY_CI_SHARED_REFRESH=cuda_launch_geometry")
-        baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
-        return
-    if found:
-        raise AssertionError(f"{len(found)} CUDA launch(es) with a literal block size; {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+    run_check(_assert_check(root, baseline_path=baseline_path, refresh=refresh, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git))

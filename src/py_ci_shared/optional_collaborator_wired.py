@@ -28,9 +28,11 @@ import re
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import Baseline, Finding, scan_python, walk
+from ._core import Baseline, Finding, walk
 from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import is_test_path as _is_test_path
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile, ScanResult
 
 __all__ = ["RULE", "assert_optional_collaborator_wired", "find_unwired_optional_collaborators"]
 
@@ -66,31 +68,93 @@ def _none_default_params(fn: Any, regex: "re.Pattern[str]", is_method: bool) -> 
     return out
 
 
-def _passes_value(call: ast.Call, param: str, index: Optional[int]) -> bool:
-    """The call supplies a non-None value for *param* (or might: it uses ``*args``/``**kwargs``)."""
+#: What a call passes: ``None`` when it spreads ``*args``/``**kwargs``, else which keywords (the first of each name) and positions are not the literal None.
+_Passed = Optional[tuple[tuple[tuple[str, bool], ...], tuple[bool, ...]]]
+
+
+def _is_not_none(value: ast.expr) -> bool:
+    return not (isinstance(value, ast.Constant) and value.value is None)
+
+
+def _passed_by(call: ast.Call) -> "_Passed":
     if any(isinstance(a, ast.Starred) for a in call.args) or any(kw.arg is None for kw in call.keywords):
+        return None
+    return tuple((str(kw.arg), _is_not_none(kw.value)) for kw in call.keywords), tuple(_is_not_none(a) for a in call.args)
+
+
+def _passes_value(call: "_Passed", param: str, index: Optional[int]) -> bool:
+    """The call supplies a non-None value for *param* (or might: it uses ``*args``/``**kwargs``)."""
+    if call is None:
         return True
-    for kw in call.keywords:
-        if kw.arg == param:
-            return not (isinstance(kw.value, ast.Constant) and kw.value.value is None)
-    if index is not None and 0 <= index < len(call.args):
-        arg = call.args[index]
-        return not (isinstance(arg, ast.Constant) and arg.value is None)
-    return False
+    keywords, positional = call
+    for name, given in keywords:
+        if name == param:
+            return given
+    return index is not None and 0 <= index < len(positional) and positional[index]
 
 
-def _index(files: list) -> tuple:
-    """``(defs, calls)``: functions and call nodes of *files*, each keyed by final name."""
-    defs: dict = {}
-    calls: dict = {}
-    for parsed in files:
-        classes = {id(m) for c in walk(parsed.tree) if isinstance(c, ast.ClassDef) for m in c.body}
-        for node in walk(parsed.tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                defs.setdefault(node.name, []).append((parsed, node, id(node) in classes))
-            elif isinstance(node, ast.Call) and (name := _callee(node.func)) is not None:
-                calls.setdefault(name, []).append(node)
-    return defs, calls
+#: One definition: ``(file, name of the function, line, {parameter: position} of its None-default collaborators, marked as deliberately unwired)``.
+_Definition = tuple[str, str, int, "dict[str, Optional[int]]", bool]
+
+
+def _index(parsed: ParsedFile, regex: "re.Pattern[str]", defs: "dict[str, list[_Definition]]", calls: "dict[str, list[_Passed]]") -> None:
+    """Add the functions and calls of one file to *defs* and *calls*, each keyed by final name."""
+    classes = {id(m) for c in walk(parsed.tree) if isinstance(c, ast.ClassDef) for m in c.body}
+    lines = parsed.lines
+    for node in walk(parsed.tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            params = _none_default_params(node, regex, id(node) in classes)
+            marked = bool(params) and has_marker(lines, MARKER, *own_lines(node))
+            defs.setdefault(node.name, []).append((parsed.rel, node.name, node.lineno, params, marked))
+        elif isinstance(node, ast.Call) and (name := _callee(node.func)) is not None:
+            calls.setdefault(name, []).append(_passed_by(node))
+
+
+def _find_check(
+    root: Union[str, Path],
+    *,
+    param_regex: str = DEFAULT_PARAM_REGEX,
+    include_tests: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    regex = re.compile(param_regex)
+    defs: "dict[str, list[_Definition]]" = {}
+    calls: "dict[str, list[_Passed]]" = {}
+
+    def visit(parsed: ParsedFile) -> None:
+        if include_tests or not _is_test_path(parsed.rel):
+            _index(parsed, regex, defs, calls)
+
+    def finish(scan: ScanResult) -> "list[Finding]":
+        scan.assert_ok(allow_unparsed=allow_unparsed)
+        return _unwired(defs, calls)
+
+    return FileCheck(root, visit, finish, min_files=min_files, use_git=use_git)
+
+
+def _unwired(defs: "dict[str, list[_Definition]]", calls: "dict[str, list[_Passed]]") -> list[Finding]:
+    out: list[Finding] = []
+    for name, entries in defs.items():
+        if len(entries) != 1:
+            continue
+        rel, fn_name, line, params, marked = entries[0]
+        site_calls = calls.get(name, [])
+        if not params or not site_calls or marked:
+            continue
+        for param, index in params.items():
+            if not any(_passes_value(c, param, index) for c in site_calls):
+                out.append(
+                    Finding(
+                        rel,
+                        line,
+                        RULE,
+                        f"{fn_name}: parameter {param}=None is never passed a value by any of its {len(site_calls)} non-test call(s); "
+                        "wire it at the call site or remove it",
+                    )
+                )
+    return sorted(out, key=lambda f: (f.path, f.line, f.message))
 
 
 def find_unwired_optional_collaborators(
@@ -107,36 +171,37 @@ def find_unwired_optional_collaborators(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that
     cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    regex = re.compile(param_regex)
-    files = [p for p in scan if include_tests or not _is_test_path(p.rel)]
-    defs, calls = _index(files)
-    out: list[Finding] = []
-    for name, entries in defs.items():
-        if len(entries) != 1:
-            continue
-        parsed, fn, is_method = entries[0]
-        params = _none_default_params(fn, regex, is_method)
-        site_calls = [c for c in calls.get(name, []) if c is not fn]
-        if not params or not site_calls:
-            continue
-        if has_marker(parsed.lines, MARKER, *own_lines(fn)):
-            continue
-        for param, index in params.items():
-            if not any(_passes_value(c, param, index) for c in site_calls):
-                out.append(
-                    Finding(
-                        parsed.rel,
-                        fn.lineno,
-                        RULE,
-                        f"{name}: parameter {param}=None is never passed a value by any of its {len(site_calls)} non-test call(s); "
-                        "wire it at the call site or remove it",
-                    )
-                )
-    return sorted(out, key=lambda f: (f.path, f.line, f.message))
+    return run_check(
+        _find_check(root, param_regex=param_regex, include_tests=include_tests, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
+    )
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    param_regex: str = DEFAULT_PARAM_REGEX,
+    include_tests: bool = False,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def report(found: "list[Finding]") -> None:
+        guidance = "pass the memo/cache/hook at a production call site, or delete the parameter; accept one with `# unwired-ok: <reason>`"
+        if baseline_path is not None:
+            baseline = Baseline(baseline_path, gate="optional_collaborator_wired", refresh_command="PY_CI_SHARED_REFRESH=optional_collaborator_wired")
+            baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
+            return
+        if found:
+            raise AssertionError(f"{len(found)} optional-collaborator-unwired finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+
+    return _find_check(root, param_regex=param_regex, include_tests=include_tests, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git).then(
+        report
+    )
+
+
+@checked_per_file(_assert_check)
 def assert_optional_collaborator_wired(
     root: Union[str, Path],
     *,
@@ -149,13 +214,15 @@ def assert_optional_collaborator_wired(
     use_git: Optional[bool] = None,
 ) -> None:
     """Fail on any unwired optional collaborator, or with *baseline_path* on any the baseline does not accept."""
-    found = find_unwired_optional_collaborators(
-        root, param_regex=param_regex, include_tests=include_tests, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git
+    run_check(
+        _assert_check(
+            root,
+            param_regex=param_regex,
+            include_tests=include_tests,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            use_git=use_git,
+        )
     )
-    guidance = "pass the memo/cache/hook at a production call site, or delete the parameter; accept one with `# unwired-ok: <reason>`"
-    if baseline_path is not None:
-        baseline = Baseline(baseline_path, gate="optional_collaborator_wired", refresh_command="PY_CI_SHARED_REFRESH=optional_collaborator_wired")
-        baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
-        return
-    if found:
-        raise AssertionError(f"{len(found)} optional-collaborator-unwired finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))

@@ -39,10 +39,12 @@ from ._core.scopes import own_nodes
 from ._core import Finding, ImportAliases, ParsedFile, ScanResult, child_nodes
 from ._core.node_index import walk as _fast_walk
 from ._core.markers import has_marker, own_lines
-from ._gate_report import report, scan_tree, skip_set
+from ._gate_report import report, skip_set
 from ._core.shared_helpers import module_statements as _module_statements
 from ._core.shared_helpers import assigned_names, stored_targets
 from ._core.vocabulary import MAPPING_CONSTRUCTORS
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._gate_report import tree_check
 
 __all__ = ["RULE_CACHE", "RULE_IMPORT", "REFRESH_FLAG", "find_thread_unsafe_module_state", "assert_thread_safe_module_caches"]
 
@@ -229,16 +231,39 @@ def _import_findings(parsed: ParsedFile, aliases: ImportAliases) -> list[Finding
     return out
 
 
-def _collect(
+def _collect_check(
     root: Union[str, Path], *, cache_name_pattern: str, strict: bool, skip_dir_names: Iterable[str], include_tests: bool, use_git: Optional[bool]
-) -> tuple[list[Finding], ScanResult]:
-    scan = scan_tree(root, skip=skip_set(skip_dir_names, include_tests=include_tests), use_git=use_git)
+) -> FileCheck:
     name_re = re.compile(cache_name_pattern, re.IGNORECASE)
     findings: list[Finding] = []
-    for parsed in scan:
+
+    def visit(parsed: ParsedFile) -> None:
+        nonlocal findings
         aliases = ImportAliases.from_tree(parsed.tree)
         findings += _cache_findings(parsed, aliases, name_re, strict) + _import_findings(parsed, aliases)
-    return sorted(findings, key=lambda f: (f.path, f.line, f.rule)), scan
+
+    def finish(scan: ScanResult) -> "tuple[list[Finding], ScanResult]":
+        return sorted(findings, key=lambda f: (f.path, f.line, f.rule)), scan
+
+    return tree_check(root, visit, finish, skip=skip_set(skip_dir_names, include_tests=include_tests), use_git=use_git)
+
+
+def _find_check(
+    root: Union[str, Path],
+    *,
+    cache_name_pattern: str = DEFAULT_CACHE_NAME,
+    strict: bool = False,
+    skip_dir_names: Iterable[str] = (),
+    include_tests: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def verdict(result: Any) -> "list[Finding]":
+        findings, scan = result
+        return findings + scan.unparsed_findings()
+
+    return _collect_check(
+        root, cache_name_pattern=cache_name_pattern, strict=strict, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git
+    ).then(verdict)
 
 
 def find_thread_unsafe_module_state(
@@ -252,12 +277,47 @@ def find_thread_unsafe_module_state(
 ) -> list[Finding]:
     """Every unlocked module cache written from a function and every ``from X import`` inside a ``delayed()`` callee
     under *root*, plus one ``unparsed-file`` finding per file that could not be parsed."""
-    findings, scan = _collect(
-        root, cache_name_pattern=cache_name_pattern, strict=strict, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git
+    return run_check(
+        _find_check(root, cache_name_pattern=cache_name_pattern, strict=strict, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git)
     )
-    return findings + scan.unparsed_findings()
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    cache_name_pattern: str = DEFAULT_CACHE_NAME,
+    strict: bool = False,
+    skip_dir_names: Iterable[str] = (),
+    include_tests: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: Optional[bool] = None,
+    request: Optional[Any] = None,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def verdict(result: Any) -> "None":
+        findings, scan = result
+        report(
+            findings,
+            gate="module-cache-thread-safety",
+            flag=REFRESH_FLAG,
+            guidance="guard the whole get-or-compute-or-evict sequence with a threading.Lock, and hoist `from X import` to module scope; accept an import with `# joblib-import-race-ok: <reason>`",
+            parsed_count=scan.parsed_count,
+            problems=[] if allow_unparsed else scan.unparsed,
+            min_files=min_files,
+            root=root,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            request=request,
+        )
+
+    return _collect_check(
+        root, cache_name_pattern=cache_name_pattern, strict=strict, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git
+    ).then(verdict)
+
+
+@checked_per_file(_assert_check)
 def assert_thread_safe_module_caches(
     root: Union[str, Path],
     *,
@@ -274,19 +334,18 @@ def assert_thread_safe_module_caches(
 ) -> None:
     """Fail on a finding (new against *baseline_path* when given), on fewer than *min_files* parsed files, and on
     any unparsable file. Refresh with ``--refresh-module-cache-baseline``."""
-    findings, scan = _collect(
-        root, cache_name_pattern=cache_name_pattern, strict=strict, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git
-    )
-    report(
-        findings,
-        gate="module-cache-thread-safety",
-        flag=REFRESH_FLAG,
-        guidance="guard the whole get-or-compute-or-evict sequence with a threading.Lock, and hoist `from X import` to module scope; accept an import with `# joblib-import-race-ok: <reason>`",
-        parsed_count=scan.parsed_count,
-        problems=[] if allow_unparsed else scan.unparsed,
-        min_files=min_files,
-        root=root,
-        baseline_path=baseline_path,
-        refresh=refresh,
-        request=request,
+    run_check(
+        _assert_check(
+            root,
+            cache_name_pattern=cache_name_pattern,
+            strict=strict,
+            skip_dir_names=skip_dir_names,
+            include_tests=include_tests,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            request=request,
+            use_git=use_git,
+        )
     )

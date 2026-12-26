@@ -44,7 +44,9 @@ from ._core import Finding, ParsedFile, ScanResult
 from ._core.node_index import postorder_fold
 from ._core.node_index import walk as _fast_walk
 from ._core.markers import has_marker, own_lines
-from ._gate_report import enclosing_functions, report, scan_tree, skip_set
+from ._gate_report import enclosing_functions, report, skip_set
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._gate_report import tree_check
 
 __all__ = ["DEFAULT_NAMES", "RULE", "REFRESH_FLAG", "find_hardcoded_token_ceilings", "assert_no_hardcoded_token_ceilings"]
 
@@ -283,13 +285,35 @@ def _file_findings(parsed: ParsedFile, names: frozenset[str], allow_below: int) 
     return out
 
 
-def _collect(
+def _collect_check(
     root: Union[str, Path], *, names: Iterable[str], allow_below: int, skip_dir_names: Iterable[str], include_tests: bool, use_git: Optional[bool]
-) -> tuple[list[Finding], ScanResult]:
-    scan = scan_tree(root, skip=skip_set(skip_dir_names, include_tests=include_tests), use_git=use_git)
+) -> FileCheck:
     wanted = frozenset(_canon(n) for n in names)
-    findings = [f for parsed in scan for f in _file_findings(parsed, wanted, allow_below)]
-    return sorted(findings, key=lambda f: (f.path, f.line)), scan
+    findings: list[Finding] = []
+
+    def visit(parsed: ParsedFile) -> None:
+        findings.extend(_file_findings(parsed, wanted, allow_below))
+
+    def finish(scan: ScanResult) -> "tuple[list[Finding], ScanResult]":
+        return sorted(findings, key=lambda f: (f.path, f.line)), scan
+
+    return tree_check(root, visit, finish, skip=skip_set(skip_dir_names, include_tests=include_tests), use_git=use_git)
+
+
+def _find_check(
+    root: Union[str, Path],
+    *,
+    names: Iterable[str] = DEFAULT_NAMES,
+    allow_below: int = 16,
+    skip_dir_names: Iterable[str] = (),
+    include_tests: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def verdict(result: Any) -> "list[Finding]":
+        findings, scan = result
+        return findings + scan.unparsed_findings()
+
+    return _collect_check(root, names=names, allow_below=allow_below, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git).then(verdict)
 
 
 def find_hardcoded_token_ceilings(
@@ -303,10 +327,44 @@ def find_hardcoded_token_ceilings(
 ) -> list[Finding]:
     """Every literal or literal-fallback output ceiling under *root*, plus one ``unparsed-file`` finding per file
     that could not be parsed."""
-    findings, scan = _collect(root, names=names, allow_below=allow_below, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git)
-    return findings + scan.unparsed_findings()
+    return run_check(_find_check(root, names=names, allow_below=allow_below, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git))
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    names: Iterable[str] = DEFAULT_NAMES,
+    allow_below: int = 16,
+    skip_dir_names: Iterable[str] = (),
+    include_tests: bool = False,
+    min_files: int = 1,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: Optional[bool] = None,
+    request: Optional[Any] = None,
+    use_git: Optional[bool] = None,
+    allow_unparsed: bool = False,
+) -> FileCheck:
+    def verdict(result: Any) -> "None":
+        findings, scan = result
+        report(
+            findings,
+            gate="hardcoded-token-ceilings",
+            flag=REFRESH_FLAG,
+            guidance="derive the ceiling from the provider/model (its advertised max output, fitted to the context window), never a round guess; accept one with `# token-ceiling-ok: <reason>`",
+            parsed_count=scan.parsed_count,
+            problems=scan.unparsed,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            root=root,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            request=request,
+        )
+
+    return _collect_check(root, names=names, allow_below=allow_below, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git).then(verdict)
+
+
+@checked_per_file(_assert_check)
 def assert_no_hardcoded_token_ceilings(
     root: Union[str, Path],
     *,
@@ -323,18 +381,18 @@ def assert_no_hardcoded_token_ceilings(
 ) -> None:
     """Fail on a hardcoded ceiling (new against *baseline_path* when given), on fewer than *min_files* parsed files,
     and on any unparsable file. Refresh with ``--refresh-token-ceilings-baseline``."""
-    findings, scan = _collect(root, names=names, allow_below=allow_below, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git)
-    report(
-        findings,
-        gate="hardcoded-token-ceilings",
-        flag=REFRESH_FLAG,
-        guidance="derive the ceiling from the provider/model (its advertised max output, fitted to the context window), never a round guess; accept one with `# token-ceiling-ok: <reason>`",
-        parsed_count=scan.parsed_count,
-        problems=scan.unparsed,
-        min_files=min_files,
-        allow_unparsed=allow_unparsed,
-        root=root,
-        baseline_path=baseline_path,
-        refresh=refresh,
-        request=request,
+    run_check(
+        _assert_check(
+            root,
+            names=names,
+            allow_below=allow_below,
+            skip_dir_names=skip_dir_names,
+            include_tests=include_tests,
+            min_files=min_files,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            request=request,
+            use_git=use_git,
+            allow_unparsed=allow_unparsed,
+        )
     )

@@ -45,12 +45,13 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ParsedFile, ScanResult, TreeVisitor, child_nodes, scan_python
+from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ParsedFile, ScanResult, TreeVisitor, child_nodes
 from ._core.node_index import tree_memo, walk as _fast_walk
 from ._core.markers import has_marker
 from ._gate_run import enforce_findings
 from ._core.vocabulary import BROAD_EXCEPTIONS, TEST_DIR_NAMES
 from ._core.node_index import ids_leading_to
+from ._core.perfile import FileCheck, checked_per_file, run_check
 
 __all__ = ["REFRESH_FLAG", "assert_no_swallowed_exceptions", "find_swallowed_exceptions", "is_silent_handler"]
 
@@ -356,6 +357,27 @@ class _Visitor(TreeVisitor):
         self.findings.append(Finding(self.f.rel, handler.lineno, RULE, message))
 
 
+def _find_check(
+    root: Union[str, Path, Iterable[Union[str, Path]]],
+    *,
+    exclude_parts: Iterable[str] = _DEFAULT_EXCLUDE,
+    quiet_log_is_silent: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    findings: list[Finding] = []
+
+    def visit(f: ParsedFile) -> None:
+        visitor = _Visitor(f, quiet_log_is_silent)
+        visitor.visit(f.tree)
+        findings.extend(visitor.findings)
+
+    def finish(scan: ScanResult) -> "tuple[list[Finding], ScanResult]":
+        findings.sort(key=lambda x: (x.path, x.line))
+        return findings, scan
+
+    return FileCheck(root, visit, finish, keep_files=True, exclude=DEFAULT_EXCLUDE | frozenset(exclude_parts), use_git=use_git, include_stubs=True)
+
+
 def find_swallowed_exceptions(
     root: Union[str, Path, Iterable[Union[str, Path]]],
     *,
@@ -368,16 +390,41 @@ def find_swallowed_exceptions(
     *quiet_log_is_silent* also reports a handler whose only action is a DEBUG/INFO log call. It is off by default:
     repositories that convert every swallow into a debug line have made that line their record of it.
     """
-    scan = scan_python(root, exclude=DEFAULT_EXCLUDE | frozenset(exclude_parts), use_git=use_git, include_stubs=True)
-    findings: list[Finding] = []
-    for f in scan:
-        visitor = _Visitor(f, quiet_log_is_silent)
-        visitor.visit(f.tree)
-        findings.extend(visitor.findings)
-    findings.sort(key=lambda x: (x.path, x.line))
-    return findings, scan
+    return run_check(_find_check(root, exclude_parts=exclude_parts, quiet_log_is_silent=quiet_log_is_silent, use_git=use_git))
 
 
+def _assert_check(
+    root: Union[str, Path, Iterable[Union[str, Path]]],
+    *,
+    baseline_path: Optional[Union[str, Path]] = None,
+    exclude_parts: Iterable[str] = _DEFAULT_EXCLUDE,
+    quiet_log_is_silent: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    refresh: Optional[bool] = None,
+    request: Optional[Any] = None,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def report(result: Any) -> "None":
+        findings, scan = result
+        if allow_unparsed:
+            scan.unparsed = []
+        enforce_findings(
+            findings,
+            scan,
+            gate=GATE,
+            flag=REFRESH_FLAG,
+            min_files=min_files,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            request=request,
+            guidance="log at WARNING or above, re-raise, or return an explicit sentinel; mark deliberate ones `# swallow-ok: <reason>`",
+        )
+
+    return _find_check(root, exclude_parts=exclude_parts, quiet_log_is_silent=quiet_log_is_silent, use_git=use_git).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_no_swallowed_exceptions(
     root: Union[str, Path, Iterable[Union[str, Path]]],
     *,
@@ -394,17 +441,16 @@ def assert_no_swallowed_exceptions(
 
     A missing baseline fails; refresh with ``REFRESH_FLAG`` or ``PY_CI_SHARED_REFRESH=swallowed-exceptions``.
     """
-    findings, scan = find_swallowed_exceptions(root, exclude_parts=exclude_parts, quiet_log_is_silent=quiet_log_is_silent, use_git=use_git)
-    if allow_unparsed:
-        scan.unparsed = []
-    enforce_findings(
-        findings,
-        scan,
-        gate=GATE,
-        flag=REFRESH_FLAG,
-        min_files=min_files,
-        baseline_path=baseline_path,
-        refresh=refresh,
-        request=request,
-        guidance="log at WARNING or above, re-raise, or return an explicit sentinel; mark deliberate ones `# swallow-ok: <reason>`",
+    run_check(
+        _assert_check(
+            root,
+            baseline_path=baseline_path,
+            exclude_parts=exclude_parts,
+            quiet_log_is_silent=quiet_log_is_silent,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            refresh=refresh,
+            request=request,
+            use_git=use_git,
+        )
     )

@@ -43,7 +43,9 @@ from ._core.node_index import nodes_of, parent_map
 from ._core.markers import has_marker, own_lines
 from ._core.source import spelled_out
 from ._core.shared_helpers import argument, assigned_names, value_behind
-from ._gate_report import collect_findings, enclosing_functions, report
+from ._gate_report import enclosing_functions, report
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._gate_report import collect_check
 
 __all__ = ["RULE", "REFRESH_FLAG", "find_wide_numba_seeds", "assert_numba_seeds_fit_int64"]
 
@@ -267,6 +269,24 @@ def _file_findings(parsed: ParsedFile) -> list[Finding]:
     return _FileCheck(parsed).run()
 
 
+def _find_check(
+    root: Union[str, Path],
+    *,
+    skip_dir_names: Iterable[str] = (),
+    include_tests: bool = False,
+    use_git: Optional[bool] = None,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+) -> FileCheck:
+    def verdict(result: Any) -> "list[Finding]":
+        findings, scan = result
+        scan.min_files = min_files
+        scan.check_floor()
+        return findings if allow_unparsed else findings + scan.unparsed_findings()
+
+    return collect_check(root, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git, file_findings=_file_findings).then(verdict)
+
+
 def find_wide_numba_seeds(
     root: Union[str, Path],
     *,
@@ -280,12 +300,44 @@ def find_wide_numba_seeds(
     finding per unparsable file (none with *allow_unparsed*).
 
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed: a gate that does not reach the code must not pass it."""
-    findings, scan = collect_findings(root, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git, file_findings=_file_findings)
-    scan.min_files = min_files
-    scan.check_floor()
-    return findings if allow_unparsed else findings + scan.unparsed_findings()
+    return run_check(
+        _find_check(root, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git, min_files=min_files, allow_unparsed=allow_unparsed)
+    )
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    skip_dir_names: Iterable[str] = (),
+    include_tests: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: Optional[bool] = None,
+    request: Optional[Any] = None,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def verdict(result: Any) -> "None":
+        findings, scan = result
+        report(
+            findings,
+            gate="numba-seed-range",
+            flag=REFRESH_FLAG,
+            guidance="mask entropy-derived seeds before numba sees them: seed & ((1 << 63) - 1); accept one with `# seed-range-ok: <reason>`",
+            parsed_count=scan.parsed_count,
+            problems=scan.unparsed,
+            min_files=min_files,
+            root=root,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            request=request,
+            allow_unparsed=allow_unparsed,
+        )
+
+    return collect_check(root, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git, file_findings=_file_findings).then(verdict)
+
+
+@checked_per_file(_assert_check)
 def assert_numba_seeds_fit_int64(
     root: Union[str, Path],
     *,
@@ -300,18 +352,16 @@ def assert_numba_seeds_fit_int64(
 ) -> None:
     """Fail on a wide numba seed (new against *baseline_path* when given), on fewer than *min_files* parsed files, and
     on any unparsable file. Refresh with ``--refresh-numba-seed-range-baseline``."""
-    findings, scan = collect_findings(root, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git, file_findings=_file_findings)
-    report(
-        findings,
-        gate="numba-seed-range",
-        flag=REFRESH_FLAG,
-        guidance="mask entropy-derived seeds before numba sees them: seed & ((1 << 63) - 1); accept one with `# seed-range-ok: <reason>`",
-        parsed_count=scan.parsed_count,
-        problems=scan.unparsed,
-        min_files=min_files,
-        root=root,
-        baseline_path=baseline_path,
-        refresh=refresh,
-        request=request,
-        allow_unparsed=allow_unparsed,
+    run_check(
+        _assert_check(
+            root,
+            skip_dir_names=skip_dir_names,
+            include_tests=include_tests,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            request=request,
+            use_git=use_git,
+        )
     )

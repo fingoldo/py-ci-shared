@@ -26,8 +26,11 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Optional
 
-from ._core import DEFAULT_EXCLUDE, ScanResult, SourceProblem, module_of, package_of, relative_posix, resolve_relative, scan_python
+from ._core import DEFAULT_EXCLUDE, ScanResult, SourceProblem, module_of, package_of, relative_posix, resolve_relative
 from ._core.node_index import walk as _fast_walk
+from ._core.perfile import CheckedScan
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile
 
 __all__ = [
     "DEFAULT_EXEMPT_PARTS",
@@ -83,14 +86,6 @@ def _caller_package(py: Path, src_dir: Path, package: str) -> str:
     return package_of(py, src_dir, package)
 
 
-def _scan(src_dir: Path, exempt_parts: Iterable[str], exempt_prefixes: Iterable[str], use_git: Optional[bool]) -> ScanResult:
-    prefixes = tuple(exempt_prefixes)
-    scan = scan_python(src_dir, exclude=DEFAULT_EXCLUDE | frozenset(exempt_parts), use_git=use_git)
-    scan.files = [f for f in scan.files if not f.path.name.startswith(prefixes)]
-    scan.unparsed = [p for p in scan.unparsed if not p.path.name.startswith(prefixes)]
-    return scan
-
-
 def _owner(module: str, plain_modules: "set[str]") -> "str | None":
     """The package *module* is internal to. A private NAME of a plain module (``pkg.mod._helper``, where ``pkg/mod.py``
     is a file) belongs to the package holding that module, ``pkg``, like the module itself: its siblings share it."""
@@ -100,19 +95,69 @@ def _owner(module: str, plain_modules: "set[str]") -> "str | None":
     return owner
 
 
-def _reaches(scan: ScanResult, src_dir: Path, package: str, repo_root: Path) -> set[tuple[str, str]]:
+#: One parsed file: ``(path, the package that imports, every dotted target its imports reach)``.
+_Importer = tuple[Path, str, "list[str]"]
+
+
+def _reaches(files: "list[_Importer]", src_dir: Path, package: str, repo_root: Path) -> set[tuple[str, str]]:
     out: set[tuple[str, str]] = set()
-    plain_modules = {module_of(f.path, src_dir, package) for f in scan if f.path.name != "__init__.py"}
-    for f in scan:
-        caller = _caller_package(f.path, src_dir, package)
-        for module in _imports(f.tree, caller):
+    plain_modules = {module_of(path, src_dir, package) for path, _, _ in files if path.name != "__init__.py"}
+    for path, caller, modules in files:
+        for module in modules:
             if module != package and not module.startswith(package + "."):
                 continue
             owner = _owner(module, plain_modules)
             if owner is None or caller == owner or caller.startswith(owner + "."):
                 continue
-            out.add((relative_posix(f.path, repo_root), module))
+            out.add((relative_posix(path, repo_root), module))
     return out
+
+
+def _reaches_check(
+    src_dir: Path,
+    package: str,
+    repo_root: Path,
+    *,
+    exempt_parts: Iterable[str],
+    exempt_prefixes: Iterable[str],
+    use_git: Optional[bool],
+) -> FileCheck:
+    """The check whose ``finish`` returns ``(the reaches, the scan without the exempt files)``."""
+    prefixes = tuple(exempt_prefixes)
+    files: "list[_Importer]" = []
+    exempt: "list[Path]" = []
+
+    def visit(parsed: ParsedFile) -> None:
+        if parsed.path.name.startswith(prefixes):
+            exempt.append(parsed.path)
+            return
+        caller = _caller_package(parsed.path, src_dir, package)
+        files.append((parsed.path, caller, list(_imports(parsed.tree, caller))))
+
+    def finish(scan: CheckedScan) -> "tuple[set[tuple[str, str]], ScanResult]":
+        scan.checked -= len(exempt)
+        scan.unparsed = [p for p in scan.unparsed if not p.path.name.startswith(prefixes)]
+        return _reaches(files, src_dir, package, repo_root), scan
+
+    return FileCheck(src_dir, visit, finish, exclude=DEFAULT_EXCLUDE | frozenset(exempt_parts), use_git=use_git)
+
+
+def _find_check(
+    src_dir: Path,
+    package: str,
+    repo_root: Path,
+    *,
+    exempt_parts: Iterable[str] = DEFAULT_EXEMPT_PARTS,
+    exempt_prefixes: Iterable[str] = DEFAULT_EXEMPT_PREFIXES,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def report(result: "tuple[set[tuple[str, str]], ScanResult]") -> "set[tuple[str, str]]":
+        found, scan = result
+        found.update((relative_posix(p.path, repo_root), UNPARSED_MARKER) for p in scan.unparsed)
+        return found
+
+    check = _reaches_check(src_dir, package, repo_root, exempt_parts=exempt_parts, exempt_prefixes=exempt_prefixes, use_git=use_git)
+    return check.then(report)
 
 
 def find_private_cross_package_imports(
@@ -129,16 +174,57 @@ def find_private_cross_package_imports(
     A file that cannot be read or parsed appears as ``(importer, "<unparsed>")`` rather than being skipped. An
     importer outside *repo_root* is keyed by its absolute POSIX path. A missing *src_dir* raises ``CorpusError``.
     """
-    scan = _scan(src_dir, exempt_parts, exempt_prefixes, use_git)
-    found = _reaches(scan, src_dir, package, repo_root)
-    found.update((relative_posix(p.path, repo_root), UNPARSED_MARKER) for p in scan.unparsed)
-    return found
+    return run_check(_find_check(src_dir, package, repo_root, exempt_parts=exempt_parts, exempt_prefixes=exempt_prefixes, use_git=use_git))
 
 
 def _render_unparsed(problems: list[SourceProblem], repo_root: Path) -> str:
     return "\n    ".join(f"{relative_posix(p.path, repo_root)}:{p.line}: {p.kind}: {p.message}" for p in problems)
 
 
+def _assert_check(
+    src_dir: Path,
+    package: str,
+    repo_root: Path,
+    *,
+    allowlist: Iterable[tuple[str, str]] = (),
+    exempt_parts: Iterable[str] = DEFAULT_EXEMPT_PARTS,
+    exempt_prefixes: Iterable[str] = DEFAULT_EXEMPT_PREFIXES,
+    min_files: int = 1,
+    use_git: Optional[bool] = None,
+    allow_unparsed: bool = False,
+) -> FileCheck:
+    import pytest
+
+    def report(result: "tuple[set[tuple[str, str]], ScanResult]") -> None:
+        found, scan = result
+        allowed = set(allowlist)
+        scan.min_files = min_files
+        problems = []
+        try:
+            scan.check_floor()
+        except AssertionError as exc:
+            problems.append(str(exc))
+        if scan.unparsed and not allow_unparsed:
+            problems.append(
+                unparsed_listing(_render_unparsed(scan.unparsed, repo_root).splitlines(), newline="\n    ", consequence="so their imports were not checked")
+            )
+        new = sorted(found - allowed)
+        if new:
+            problems.append(
+                "production code imports another package's underscore module; re-export the name from the owning "
+                "package's __init__.py (or import it from its real public home):\n    " + "\n    ".join(f"{p} -> {m}" for p, m in new)
+            )
+        stale = sorted(allowed - found)
+        if stale:
+            problems.append("allowlist entries that no longer occur (delete them):\n    " + "\n    ".join(f"{p} -> {m}" for p, m in stale))
+        if problems:
+            pytest.fail("\n  ".join(problems))
+
+    check = _reaches_check(src_dir, package, repo_root, exempt_parts=exempt_parts, exempt_prefixes=exempt_prefixes, use_git=use_git)
+    return check.then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_no_private_cross_package_imports(
     src_dir: Path,
     package: str,
@@ -153,27 +239,16 @@ def assert_no_private_cross_package_imports(
 ) -> None:
     """Fail on a reach not in *allowlist*, on an allowlist entry that no longer occurs, on an unparsable file,
     and when fewer than *min_files* files parsed."""
-    import pytest
-
-    allowed = set(allowlist)
-    scan = _scan(src_dir, exempt_parts, exempt_prefixes, use_git)
-    scan.min_files = min_files
-    found = _reaches(scan, src_dir, package, repo_root)
-    problems = []
-    try:
-        scan.check_floor()
-    except AssertionError as exc:
-        problems.append(str(exc))
-    if scan.unparsed and not allow_unparsed:
-        problems.append(unparsed_listing(_render_unparsed(scan.unparsed, repo_root).splitlines(), newline="\n    ", consequence="so their imports were not checked"))
-    new = sorted(found - allowed)
-    if new:
-        problems.append(
-            "production code imports another package's underscore module; re-export the name from the owning "
-            "package's __init__.py (or import it from its real public home):\n    " + "\n    ".join(f"{p} -> {m}" for p, m in new)
+    run_check(
+        _assert_check(
+            src_dir,
+            package,
+            repo_root,
+            allowlist=allowlist,
+            exempt_parts=exempt_parts,
+            exempt_prefixes=exempt_prefixes,
+            min_files=min_files,
+            use_git=use_git,
+            allow_unparsed=allow_unparsed,
         )
-    stale = sorted(allowed - found)
-    if stale:
-        problems.append("allowlist entries that no longer occur (delete them):\n    " + "\n    ".join(f"{p} -> {m}" for p, m in stale))
-    if problems:
-        pytest.fail("\n  ".join(problems))
+    )
