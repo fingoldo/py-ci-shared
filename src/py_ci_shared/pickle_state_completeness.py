@@ -288,7 +288,7 @@ def _find_check(
         findings.sort(key=lambda x: (x.path, x.line))
         return findings, scan
 
-    return FileCheck(root, visit, finish, exclude=DEFAULT_EXCLUDE | frozenset(exclude_parts), use_git=use_git)
+    return FileCheck(root, visit, finish, keep_files=True, exclude=DEFAULT_EXCLUDE | frozenset(exclude_parts), use_git=use_git)
 
 
 def find_pickle_state_gaps(
