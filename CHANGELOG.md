@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.32)
 
+- Corpus drift no longer errors on a repo without Dart sources or guard scripts, and does not run the history gate on one-commit clones.
+
 - The parse cache holds 512 MiB by default instead of half of the memory up to 8 GiB; `PY_CI_SHARED_PARSE_CACHE_MB` raises it.
 
 ## 1.23.31

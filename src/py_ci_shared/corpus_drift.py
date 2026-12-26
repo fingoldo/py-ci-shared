@@ -64,7 +64,10 @@ FAILING_KINDS = ("jump", "blind", "errored", "repo-gone")
 
 # Finders whose empty scan (a repo without the file they compare) is a legitimate count of 0. Their ``min_files`` floor is a
 # gate guard (do not enable the gate where nothing exists), so corpus drift lowers it for them; every other finder keeps its floor.
-EMPTY_IS_A_COUNT: frozenset[str] = frozenset({"find_uv_lock_parity", "find_guards_without_fixture"})
+EMPTY_IS_A_COUNT: frozenset[str] = frozenset({"find_uv_lock_parity", "find_guards_without_fixture", "find_guards_never_seen_failing"})
+
+# Finders that read ``<repo>/lib`` and raise without it: a repo with no Dart package is left out, not counted as an error.
+NEEDS_LIB_DIR: frozenset[str] = frozenset({"find_broken_dart_doc_examples"})
 
 # Finders (``module`` for all of its finders, or ``module.find_x``) a repo checkout cannot feed, with the reason.
 NON_CORPUS: dict[str, str] = {
@@ -145,6 +148,7 @@ NON_CORPUS: dict[str, str] = {
 
 # Finders that do run on a checkout, but whose number is no property of it, with the reason. A drift of it would say nothing about the finder.
 NO_SIGNAL: dict[str, str] = {
+    "append_only_log_shrink": "judges the history of the repo, and the corpus checkouts hold one commit, so there it can only raise",
     "ci_pin_version_skew": "compares each pin with the version of this package: a release here moves the count, and consumer-pins watches the lag",
     "cuda_offline_report.find_ptxas": "locates a tool on the machine and returns its path, not findings",
 }
@@ -233,6 +237,8 @@ def runnable_finders() -> list[tuple[str, Callable[..., Any]]]:
 
 def bind(fn: Callable[..., Any], repo: Path) -> Optional[dict[str, Any]]:
     """Keyword arguments for *fn* over *repo*, or None when an input does not exist there (no tests directory)."""
+    if fn.__name__ in NEEDS_LIB_DIR and not (repo / "lib").is_dir():
+        return None
     kwargs: dict[str, Any] = {}
     for name in _required(fn):
         value = BINDINGS[name](repo)
