@@ -32,12 +32,14 @@ import re
 from pathlib import Path, PurePosixPath
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, child_nodes, nodes_of, scan_python, walk
+from ._core import Baseline, Finding, ImportAliases, child_nodes, nodes_of, walk
 from ._core.markers import has_marker, own_lines
 from ._core.scopes import SCOPE_TYPES, iter_scopes
 from ._core.shared_helpers import is_main_guard, is_test_path as _is_test_path
 from ._core.source import spelled_out
 from ._core.vocabulary import EXIT_BUILTINS
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile, ScanResult
 
 __all__ = ["RULE", "assert_no_systemexit_in_library", "find_systemexit_in_library"]
 
@@ -153,6 +155,54 @@ def _params(fn: Union[ast.FunctionDef, ast.AsyncFunctionDef]) -> list:
     return [p.arg for p in [*a.posonlyargs, *a.args, *a.kwonlyargs, *([a.vararg] if a.vararg else []), *([a.kwarg] if a.kwarg else [])]]
 
 
+def _find_check(
+    root: Union[str, Path],
+    *,
+    entry_names: str = DEFAULT_ENTRY_NAMES,
+    opt_in_param_regex: str = DEFAULT_OPT_IN_PARAM,
+    include_tests: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    imported: "dict[str, set[str]]" = {}
+    entry, opt_in = re.compile(entry_names, re.IGNORECASE), re.compile(opt_in_param_regex, re.IGNORECASE)
+    # (file, function, whether its module has a __main__ guard, finding) in report order; an import-time finding has no function
+    candidates: "list[tuple[str, Optional[str], bool, Finding]]" = []
+
+    def visit(parsed: ParsedFile) -> None:
+        for name, rels in _imported_names({parsed.rel: parsed.tree}).items():
+            imported.setdefault(name, set()).update(rels)
+        # Every exit spells exit, quit, abort or SystemExit, under whatever alias it was imported: a file without them has none.
+        if (not include_tests and _is_test_path(parsed.rel)) or not _EXIT_WORDS.search(spelled_out(parsed.source)):
+            return
+        guarded = _has_main_guard(parsed.tree)
+        aliases = ImportAliases.from_tree(parsed.tree, scoped=True)
+        lines = parsed.lines
+        if not guarded and PurePosixPath(parsed.rel).name != "__main__.py":
+            candidates.extend((parsed.rel, None, guarded, found) for found in _import_time_findings(parsed.rel, parsed.tree, aliases, lines))
+        own_of = {id(scope.node): scope.nodes for scope in iter_scopes(parsed.tree) if scope.node is not None}  # the shared per-tree index
+        for fn in walk(parsed.tree):
+            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) or entry.search(fn.name):
+                continue
+            if any(opt_in.search(p) for p in _params(fn)):
+                continue
+            why = "imported by another module" if guarded else "the module has no __main__ guard"
+            for node, kind in _exits_in(own_of[id(fn)], aliases):
+                if has_marker(lines, MARKER, *own_lines(node)):
+                    continue
+                message = f"{fn.name}: {kind} in a library function ({why}); {_mechanism(kind)}. Raise a normal exception and exit in main()"
+                candidates.append((parsed.rel, fn.name, guarded, Finding(parsed.rel, node.lineno, RULE, message)))
+
+    def finish(scan: ScanResult) -> "list[Finding]":
+        scan.assert_ok(allow_unparsed=allow_unparsed)
+        # in a guarded module a function is a library one only when another module imports it
+        out = [found for rel, name, guarded, found in candidates if name is None or not guarded or imported.get(name, set()) - {rel}]
+        return sorted(out, key=lambda f: (f.path, f.line))
+
+    return FileCheck(root, visit, finish, min_files=min_files, use_git=use_git, include_stubs=True)
+
+
 def find_systemexit_in_library(
     root: Union[str, Path],
     *,
@@ -168,45 +218,52 @@ def find_systemexit_in_library(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that
     cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git, include_stubs=True)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    parsed_files = list(scan)
-    imported = _imported_names({p.rel: p.tree for p in parsed_files})
-    entry, opt_in = re.compile(entry_names, re.IGNORECASE), re.compile(opt_in_param_regex, re.IGNORECASE)
-    out: list[Finding] = []
-    for parsed in parsed_files:
-        # Every exit spells exit, quit, abort or SystemExit, under whatever alias it was imported: a file without them has none.
-        if (not include_tests and _is_test_path(parsed.rel)) or not _EXIT_WORDS.search(spelled_out(parsed.source)):
-            continue
-        guarded = _has_main_guard(parsed.tree)
-        aliases = ImportAliases.from_tree(parsed.tree, scoped=True)
-        lines = parsed.lines
-        if not guarded and PurePosixPath(parsed.rel).name != "__main__.py":
-            out.extend(_import_time_findings(parsed.rel, parsed.tree, aliases, lines))
-        own_of = {id(scope.node): scope.nodes for scope in iter_scopes(parsed.tree) if scope.node is not None}  # the shared per-tree index
-        for fn in walk(parsed.tree):
-            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) or entry.search(fn.name):
-                continue
-            if any(opt_in.search(p) for p in _params(fn)):
-                continue
-            shared = bool(imported.get(fn.name, set()) - {parsed.rel})
-            if guarded and not shared:
-                continue
-            why = "imported by another module" if guarded else "the module has no __main__ guard"
-            for node, kind in _exits_in(own_of[id(fn)], aliases):
-                if has_marker(lines, MARKER, *own_lines(node)):
-                    continue
-                out.append(
-                    Finding(
-                        parsed.rel,
-                        node.lineno,
-                        RULE,
-                        f"{fn.name}: {kind} in a library function ({why}); {_mechanism(kind)}. Raise a normal exception and exit in main()",
-                    )
-                )
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return run_check(
+        _find_check(
+            root,
+            entry_names=entry_names,
+            opt_in_param_regex=opt_in_param_regex,
+            include_tests=include_tests,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            use_git=use_git,
+        )
+    )
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    entry_names: str = DEFAULT_ENTRY_NAMES,
+    opt_in_param_regex: str = DEFAULT_OPT_IN_PARAM,
+    include_tests: bool = False,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def report(found: "list[Finding]") -> None:
+        guidance = "raise a normal exception from the helper and exit only in main() (or mark `# exit-ok: reason`)"
+        if baseline_path is not None:
+            baseline = Baseline(baseline_path, gate="systemexit_in_library", refresh_command="PY_CI_SHARED_REFRESH=systemexit_in_library")
+            baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
+            return
+        if found:
+            raise AssertionError(f"{len(found)} systemexit-in-library finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+
+    return _find_check(
+        root,
+        entry_names=entry_names,
+        opt_in_param_regex=opt_in_param_regex,
+        include_tests=include_tests,
+        min_files=min_files,
+        allow_unparsed=allow_unparsed,
+        use_git=use_git,
+    ).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_no_systemexit_in_library(
     root: Union[str, Path],
     *,
@@ -220,19 +277,16 @@ def assert_no_systemexit_in_library(
     use_git: Optional[bool] = None,
 ) -> None:
     """Fail on any exit inside a library function, or with *baseline_path* on any the baseline does not accept."""
-    found = find_systemexit_in_library(
-        root,
-        entry_names=entry_names,
-        opt_in_param_regex=opt_in_param_regex,
-        include_tests=include_tests,
-        min_files=min_files,
-        allow_unparsed=allow_unparsed,
-        use_git=use_git,
+    run_check(
+        _assert_check(
+            root,
+            entry_names=entry_names,
+            opt_in_param_regex=opt_in_param_regex,
+            include_tests=include_tests,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            use_git=use_git,
+        )
     )
-    guidance = "raise a normal exception from the helper and exit only in main() (or mark `# exit-ok: reason`)"
-    if baseline_path is not None:
-        baseline = Baseline(baseline_path, gate="systemexit_in_library", refresh_command="PY_CI_SHARED_REFRESH=systemexit_in_library")
-        baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
-        return
-    if found:
-        raise AssertionError(f"{len(found)} systemexit-in-library finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))

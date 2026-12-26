@@ -34,9 +34,10 @@ from typing import Any, Optional, TypeVar, Union
 from .corpus import DEFAULT_EXCLUDE
 from .findings import Finding
 from .lockstep import Outcome, _run_one
-from .scan import ParsedFile, PathLike, ScanResult, _parse_one, corpus_pairs, record_files_read, relative_posix
+from .scan import LazyParsedFile, ParsedFile, PathLike, ScanResult, _LastRead, _parse_one, corpus_pairs, record_files_read, relative_posix
 
 _F = TypeVar("_F", bound=Callable[..., Any])
+_Key = tuple[str, int]
 
 
 @dataclass
@@ -53,6 +54,12 @@ class FileCheck:
     include_untracked: bool = True
     use_git: Optional[bool] = None
     include_stubs: bool = False
+    #: ``finish`` hands its scan on (returns it, or gives it to a helper that reads ``files``): the scan then lists the parsed files, which read their trees
+    #: back through the parse cache on access, and is a plain :class:`~py_ci_shared._core.scan.ScanResult`.
+    keep_files: bool = False
+    #: More corpora of the same gate, walked in the same pass. Each one's ``finish`` is called before this check's, so it typically keeps its scan for
+    #: this check's ``finish`` to judge; an error raised by any of them is the gate's.
+    also: "Sequence[FileCheck]" = ()
 
     def then(self, report: "Callable[[Any], Any]") -> "FileCheck":
         """The same check with *report* applied to what ``finish`` returns: an ``assert_*`` gate on top of its ``find_*`` one."""
@@ -107,10 +114,17 @@ def run_check(check: FileCheck) -> Any:
     return run_checks({"": lambda: check})[""].result()
 
 
-def _walk(wanted: "dict[Path, list[tuple[str, str]]]", checks: "dict[str, FileCheck]", scans: "dict[str, CheckedScan]", outcomes: "dict[str, Outcome]") -> None:
-    """Parse each file of *wanted* once and give it to the checks that list it; a check that raises is taken out of *checks*."""
-    for path in sorted(wanted):
-        users = [(name, rel) for name, rel in wanted.pop(path) if name in checks]
+def _walk(
+    wanted: "dict[Path, list[tuple[_Key, str]]]", checks: "dict[_Key, FileCheck]", scans: "dict[_Key, ScanResult]", outcomes: "dict[str, Outcome]"
+) -> None:
+    """Parse each file of *wanted* once and give it to the checks that list it; a check that raises is taken out of *checks*.
+
+    A name is a gate and the number of its corpus: ``0`` for the check itself, ``1`` and on for its ``also``."""
+    last_read: "dict[_Key, _LastRead]" = {}
+    # One check alone walks in the order it listed its files; a shared walk goes by the POSIX spelling, which is how a directory is listed.
+    order = list(wanted) if len(checks) == 1 else sorted(wanted, key=lambda p: p.as_posix())
+    for path in order:
+        users = [(name, rel) for name, rel in wanted.pop(path) if name[0] not in outcomes]
         if not users:
             continue
         item = _parse_one(path, users[0][1])
@@ -119,37 +133,40 @@ def _walk(wanted: "dict[Path, list[tuple[str, str]]]", checks: "dict[str, FileCh
             if not isinstance(item, ParsedFile):
                 scan.unparsed.append(type(item)(item.path, rel, item.line, item.kind, item.message))
                 continue
-            scan.checked += 1
+            if isinstance(scan, CheckedScan):
+                scan.checked += 1
+            else:
+                scan.files.append(LazyParsedFile(item.path, rel, last_read.setdefault(name, _LastRead())))
             parsed = ParsedFile(item.path, rel, item.tree, item.source)
             outcome = _run_one(lambda: checks[name].visit(parsed))  # noqa: B023 -- called at once
             if outcome.error is not None:
-                outcomes[name] = outcome
-                del checks[name]
+                outcomes[name[0]] = outcome
         item = parsed = None  # type: ignore[assignment]  # the tree goes before the next file is parsed
 
 
 def run_checks(factories: "Mapping[str, Callable[[], FileCheck]]") -> "dict[str, Outcome]":
     """Build every check and run them all over one walk of their files, returning each one's :class:`Outcome` under its name."""
     outcomes: "dict[str, Outcome]" = {}
-    checks: "dict[str, FileCheck]" = {}
-    scans: "dict[str, CheckedScan]" = {}
-    wanted: "dict[Path, list[tuple[str, str]]]" = {}
+    checks: "dict[_Key, FileCheck]" = {}
+    scans: "dict[_Key, ScanResult]" = {}
+    wanted: "dict[Path, list[tuple[_Key, str]]]" = {}
 
     def prepare(name: str, factory: "Callable[[], FileCheck]") -> None:
         check = factory()
-        pairs, rel_root = corpus_pairs(
-            check.files_or_root,
-            rel_root=check.rel_root,
-            patterns=check.patterns,
-            exclude=check.exclude,
-            include_untracked=check.include_untracked,
-            use_git=check.use_git,
-            include_stubs=check.include_stubs,
-        )
-        for path, base in pairs:
-            wanted.setdefault(path, []).append((name, relative_posix(path, base)))
-        scans[name] = CheckedScan(root=rel_root, min_files=check.min_files)
-        checks[name] = check
+        for number, part in enumerate((check, *check.also)):
+            pairs, rel_root = corpus_pairs(
+                part.files_or_root,
+                rel_root=part.rel_root,
+                patterns=part.patterns,
+                exclude=part.exclude,
+                include_untracked=part.include_untracked,
+                use_git=part.use_git,
+                include_stubs=part.include_stubs,
+            )
+            for path, base in pairs:
+                wanted.setdefault(path, []).append(((name, number), relative_posix(path, base)))
+            scans[name, number] = (ScanResult if part.keep_files else CheckedScan)(root=rel_root, min_files=part.min_files)
+            checks[name, number] = part
 
     for name, factory in factories.items():
         outcome = _run_one(lambda: prepare(name, factory))  # noqa: B023 -- called at once
@@ -158,7 +175,14 @@ def run_checks(factories: "Mapping[str, Callable[[], FileCheck]]") -> "dict[str,
 
     _walk(wanted, checks, scans, outcomes)
 
-    for name, check in checks.items():
-        record_files_read(scans[name].checked + len(scans[name].unparsed))
-        outcomes[name] = _run_one(lambda: check.finish(scans[name]))  # noqa: B023 -- called at once
+    def finish(name: str) -> Any:
+        numbers = sorted(number for gate, number in checks if gate == name)
+        record_files_read(sum(scans[name, number].parsed_count + len(scans[name, number].unparsed) for number in numbers))
+        for number in numbers[1:]:
+            checks[name, number].finish(scans[name, number])
+        return checks[name, 0].finish(scans[name, 0])
+
+    for name in factories:
+        if name not in outcomes:
+            outcomes[name] = _run_one(lambda: finish(name))  # noqa: B023 -- called at once
     return {name: outcomes[name] for name in factories}

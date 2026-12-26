@@ -54,8 +54,10 @@ from ._core import UNJUSTIFIED_MARKER, Baseline, Finding, ParsedFile, ScanResult
 from ._core import walk as shared_walk
 from ._core.markers import has_marker
 from ._core.shared_helpers import assigned, assigned_names
-from ._gate_report import report, scan_tree, skip_set
+from ._gate_report import report, skip_set
 from ._core.shared_helpers import final_name
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._gate_report import tree_check
 
 __all__ = [
     "DEFAULT_IGNORE",
@@ -392,7 +394,7 @@ def _separate_measurement(lines: list[str], line: int) -> bool:
     return has_marker(lines, LITERAL_SET_MARKER, line)
 
 
-def _collect(
+def _collect_check(
     root: Union[str, Path],
     *,
     ignore: Iterable[float],
@@ -401,31 +403,63 @@ def _collect(
     skip_dir_names: Iterable[str],
     include_tests: bool,
     use_git: Optional[bool],
-) -> tuple[list[Finding], ScanResult]:
-    scan = scan_tree(root, skip=skip_set(skip_dir_names, include_tests=include_tests), use_git=use_git)
+) -> FileCheck:
     ignored = frozenset(ignore)
     wanted = frozenset(rules)
     sets: list[LiteralSite] = []
     constants: list[LiteralSite] = []
     compares: list[LiteralSite] = []
-    for parsed in scan:
+
+    def visit(parsed: ParsedFile) -> None:
+        nonlocal compares, constants, sets
         a, b, c = _file_sites(parsed, ignored)
         lines = parsed.lines
         sets += [site for site in a if not _separate_measurement(lines, site.line)]
         constants += [site for site in b if not _separate_measurement(lines, site.line)]
         compares += [site for site in c if not _separate_measurement(lines, site.line)]
-    findings: list[Finding] = []
-    if RULE_SET in wanted:
-        findings += [_finding(RULE_SET, _fmt(key), listed) for key, listed in _set_groups(sets)]
-    if RULE_CONSTANT in wanted:
-        findings += [
-            _finding(RULE_CONSTANT, f"{value!r} as {'/'.join(sorted({s.name for s in listed}))}", listed)
-            for value, listed in _named_groups(constants, _GENERIC_WORDS, 2)
-        ]
-    if RULE_THRESHOLD in wanted:
-        named = _named_groups(compares, frozenset(_GENERIC_WORDS - set(_UNIT_ALIASES.values())), max(min_threshold_modules, 2))
-        findings += [_finding(RULE_THRESHOLD, f"{value!r} compared against {'/'.join(sorted({s.name for s in listed}))}", listed) for value, listed in named]
-    return sorted(findings, key=lambda f: (f.path, f.line, f.rule)), scan
+
+    def finish(scan: ScanResult) -> "tuple[list[Finding], ScanResult]":
+        findings: list[Finding] = []
+        if RULE_SET in wanted:
+            findings += [_finding(RULE_SET, _fmt(key), listed) for key, listed in _set_groups(sets)]
+        if RULE_CONSTANT in wanted:
+            findings += [
+                _finding(RULE_CONSTANT, f"{value!r} as {'/'.join(sorted({s.name for s in listed}))}", listed)
+                for value, listed in _named_groups(constants, _GENERIC_WORDS, 2)
+            ]
+        if RULE_THRESHOLD in wanted:
+            named = _named_groups(compares, frozenset(_GENERIC_WORDS - set(_UNIT_ALIASES.values())), max(min_threshold_modules, 2))
+            findings += [
+                _finding(RULE_THRESHOLD, f"{value!r} compared against {'/'.join(sorted({s.name for s in listed}))}", listed) for value, listed in named
+            ]
+        return sorted(findings, key=lambda f: (f.path, f.line, f.rule)), scan
+
+    return tree_check(root, visit, finish, skip=skip_set(skip_dir_names, include_tests=include_tests), use_git=use_git)
+
+
+def _find_check(
+    root: Union[str, Path],
+    *,
+    ignore: Iterable[float] = DEFAULT_IGNORE,
+    rules: Iterable[str] = (RULE_SET, RULE_CONSTANT, RULE_THRESHOLD),
+    min_threshold_modules: int = 3,
+    skip_dir_names: Iterable[str] = (),
+    include_tests: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def verdict(result: Any) -> "list[Finding]":
+        findings, scan = result
+        return findings + scan.unparsed_findings()
+
+    return _collect_check(
+        root,
+        ignore=ignore,
+        rules=rules,
+        min_threshold_modules=min_threshold_modules,
+        skip_dir_names=skip_dir_names,
+        include_tests=include_tests,
+        use_git=use_git,
+    ).then(verdict)
 
 
 def find_drifted_duplicate_literals(
@@ -440,7 +474,72 @@ def find_drifted_duplicate_literals(
 ) -> list[Finding]:
     """One finding per group of modules that restate one set of numbers, plus one ``unparsed-file`` finding per file
     that could not be parsed. *root* is one package: groups never span two calls."""
-    findings, scan = _collect(
+    return run_check(
+        _find_check(
+            root,
+            ignore=ignore,
+            rules=rules,
+            min_threshold_modules=min_threshold_modules,
+            skip_dir_names=skip_dir_names,
+            include_tests=include_tests,
+            use_git=use_git,
+        )
+    )
+
+
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    ignore: Iterable[float] = DEFAULT_IGNORE,
+    rules: Iterable[str] = (RULE_SET, RULE_CONSTANT, RULE_THRESHOLD),
+    min_threshold_modules: int = 3,
+    skip_dir_names: Iterable[str] = (),
+    include_tests: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: Optional[bool] = None,
+    request: Optional[Any] = None,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def verdict(result: Any) -> "None":
+        findings, scan = result
+        guidance = "keep one source of truth the other modules import or format in, or accept the group in the baseline with the reason; accept a site with `# literal-set-ok: <reason>`"
+        if baseline_path is None:
+            report(
+                findings,
+                gate=GATE,
+                flag=REFRESH_FLAG,
+                guidance=guidance,
+                parsed_count=scan.parsed_count,
+                problems=scan.unparsed,
+                min_files=min_files,
+                root=root,
+                allow_unparsed=allow_unparsed,
+            )
+            return
+        # The walk first, with no findings: a broken walk must fail before a baseline is read or written.
+        report(
+            [],
+            gate=GATE,
+            flag=REFRESH_FLAG,
+            guidance=guidance,
+            parsed_count=scan.parsed_count,
+            problems=scan.unparsed,
+            min_files=min_files,
+            root=root,
+            allow_unparsed=allow_unparsed,
+        )
+        baseline = Baseline(
+            baseline_path,
+            gate=GATE,
+            refresh_command=f"pytest {REFRESH_FLAG} (or PY_CI_SHARED_REFRESH=duplicate-literals)",
+            new_note=f"{UNJUSTIFIED_MARKER}: why these modules may each write the numbers",
+        )
+        do_refresh = refresh if refresh is not None else refresh_requested(REFRESH_FLAG, request)
+        baseline.enforce(findings, refresh=do_refresh, guidance=guidance, request=request).raise_for_pytest()
+
+    return _collect_check(
         root,
         ignore=ignore,
         rules=rules,
@@ -448,10 +547,10 @@ def find_drifted_duplicate_literals(
         skip_dir_names=skip_dir_names,
         include_tests=include_tests,
         use_git=use_git,
-    )
-    return findings + scan.unparsed_findings()
+    ).then(verdict)
 
 
+@checked_per_file(_assert_check)
 def assert_no_drifted_duplicate_literals(
     root: Union[str, Path],
     *,
@@ -470,46 +569,19 @@ def assert_no_drifted_duplicate_literals(
     """Fail on a restated set of numbers (new against *baseline_path* when given), on an accepted group whose note is
     still ``NEEDS-JUSTIFICATION``, on fewer than *min_files* parsed files, and on an unparsable file unless
     *allow_unparsed*. Refresh with ``--refresh-duplicate-literals-baseline`` or ``PY_CI_SHARED_REFRESH=duplicate-literals``."""
-    findings, scan = _collect(
-        root,
-        ignore=ignore,
-        rules=rules,
-        min_threshold_modules=min_threshold_modules,
-        skip_dir_names=skip_dir_names,
-        include_tests=include_tests,
-        use_git=use_git,
-    )
-    guidance = "keep one source of truth the other modules import or format in, or accept the group in the baseline with the reason; accept a site with `# literal-set-ok: <reason>`"
-    if baseline_path is None:
-        report(
-            findings,
-            gate=GATE,
-            flag=REFRESH_FLAG,
-            guidance=guidance,
-            parsed_count=scan.parsed_count,
-            problems=scan.unparsed,
+    run_check(
+        _assert_check(
+            root,
+            ignore=ignore,
+            rules=rules,
+            min_threshold_modules=min_threshold_modules,
+            skip_dir_names=skip_dir_names,
+            include_tests=include_tests,
             min_files=min_files,
-            root=root,
             allow_unparsed=allow_unparsed,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            request=request,
+            use_git=use_git,
         )
-        return
-    # The walk first, with no findings: a broken walk must fail before a baseline is read or written.
-    report(
-        [],
-        gate=GATE,
-        flag=REFRESH_FLAG,
-        guidance=guidance,
-        parsed_count=scan.parsed_count,
-        problems=scan.unparsed,
-        min_files=min_files,
-        root=root,
-        allow_unparsed=allow_unparsed,
     )
-    baseline = Baseline(
-        baseline_path,
-        gate=GATE,
-        refresh_command=f"pytest {REFRESH_FLAG} (or PY_CI_SHARED_REFRESH=duplicate-literals)",
-        new_note=f"{UNJUSTIFIED_MARKER}: why these modules may each write the numbers",
-    )
-    do_refresh = refresh if refresh is not None else refresh_requested(REFRESH_FLAG, request)
-    baseline.enforce(findings, refresh=do_refresh, guidance=guidance, request=request).raise_for_pytest()

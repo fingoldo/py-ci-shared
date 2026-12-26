@@ -30,13 +30,14 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 from ._core.node_index import walk
-from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ParsedFile, ScanResult, child_nodes, scan_python
+from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ParsedFile, ScanResult, child_nodes
 from ._core.node_index import walk as _fast_walk
 from ._core.markers import has_marker, own_lines
 from ._core.source import spelled_out
 from ._core.shared_helpers import argument, assigned_names
 from ._gate_run import enforce_findings
 from ._core.vocabulary import TEST_DIR_NAMES
+from ._core.perfile import FileCheck, checked_per_file, run_check
 
 __all__ = ["REFRESH_FLAG", "assert_atomic_write_staging", "find_atomic_write_staging"]
 
@@ -253,20 +254,19 @@ def _can_fire(source: str) -> bool:
     return saves_and_renames or rewrites
 
 
-def find_atomic_write_staging(
+def _find_check(
     root: Union[str, Path, Iterable[Union[str, Path]]],
     *,
     exclude_parts: Iterable[str] = _DEFAULT_EXCLUDE,
     rules: Iterable[str] = _ALL_RULES,
     use_git: Optional[bool] = None,
-) -> tuple[list[Finding], ScanResult]:
-    """``(findings, scan)`` over the production files under *root*."""
+) -> FileCheck:
     wanted = set(rules)
-    scan = scan_python(root, exclude=DEFAULT_EXCLUDE | frozenset(exclude_parts), use_git=use_git)
     findings: list[Finding] = []
-    for f in scan:
+
+    def visit(f: ParsedFile) -> None:
         if not _can_fire(spelled_out(f.source)):
-            continue
+            return
         aliases = ImportAliases.from_tree(f.tree)
         lines = f.lines
         for fn in (n for n in _fast_walk(f.tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
@@ -277,10 +277,57 @@ def find_atomic_write_staging(
                 findings.extend(_rewrite_findings(f, fn, nodes, aliases, lines))
             if RULE_ARGUMENT in wanted:
                 findings.extend(_argument_findings(f, fn, nodes, aliases, lines))
-    findings.sort(key=lambda x: (x.path, x.line))
-    return findings, scan
+
+    def finish(scan: ScanResult) -> "tuple[list[Finding], ScanResult]":
+        findings.sort(key=lambda x: (x.path, x.line))
+        return findings, scan
+
+    return FileCheck(root, visit, finish, keep_files=True, exclude=DEFAULT_EXCLUDE | frozenset(exclude_parts), use_git=use_git)
 
 
+def find_atomic_write_staging(
+    root: Union[str, Path, Iterable[Union[str, Path]]],
+    *,
+    exclude_parts: Iterable[str] = _DEFAULT_EXCLUDE,
+    rules: Iterable[str] = _ALL_RULES,
+    use_git: Optional[bool] = None,
+) -> tuple[list[Finding], ScanResult]:
+    """``(findings, scan)`` over the production files under *root*."""
+    return run_check(_find_check(root, exclude_parts=exclude_parts, rules=rules, use_git=use_git))
+
+
+def _assert_check(
+    root: Union[str, Path, Iterable[Union[str, Path]]],
+    *,
+    baseline_path: Optional[Union[str, Path]] = None,
+    exclude_parts: Iterable[str] = _DEFAULT_EXCLUDE,
+    rules: Iterable[str] = _ALL_RULES,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    refresh: Optional[bool] = None,
+    request: Optional[Any] = None,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def report(result: Any) -> "None":
+        findings, scan = result
+        if allow_unparsed:
+            scan.unparsed = []
+        enforce_findings(
+            findings,
+            scan,
+            gate=GATE,
+            flag=REFRESH_FLAG,
+            min_files=min_files,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            request=request,
+            guidance="stage to a sibling whose name keeps the saver's suffix and os.replace it into place; accept an in-place rewrite with `# atomic-ok: <reason>`",
+        )
+
+    return _find_check(root, exclude_parts=exclude_parts, rules=rules, use_git=use_git).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_atomic_write_staging(
     root: Union[str, Path, Iterable[Union[str, Path]]],
     *,
@@ -295,17 +342,16 @@ def assert_atomic_write_staging(
 ) -> None:
     """Fail on a finding not accepted by *baseline_path*. Missing baseline fails; refresh with ``REFRESH_FLAG`` or
     ``PY_CI_SHARED_REFRESH=atomic-write-staging``."""
-    findings, scan = find_atomic_write_staging(root, exclude_parts=exclude_parts, rules=rules, use_git=use_git)
-    if allow_unparsed:
-        scan.unparsed = []
-    enforce_findings(
-        findings,
-        scan,
-        gate=GATE,
-        flag=REFRESH_FLAG,
-        min_files=min_files,
-        baseline_path=baseline_path,
-        refresh=refresh,
-        request=request,
-        guidance="stage to a sibling whose name keeps the saver's suffix and os.replace it into place; accept an in-place rewrite with `# atomic-ok: <reason>`",
+    run_check(
+        _assert_check(
+            root,
+            baseline_path=baseline_path,
+            exclude_parts=exclude_parts,
+            rules=rules,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            refresh=refresh,
+            request=request,
+            use_git=use_git,
+        )
     )

@@ -31,11 +31,13 @@ import ast
 from collections.abc import Collection, Iterable, Mapping
 from fnmatch import fnmatchcase
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, scan_python
+from ._core import Baseline, Finding, ImportAliases
 from ._core import walk as shared_walk
 from ._core.markers import has_marker, own_lines
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile, ScanResult
 
 __all__ = ["DEFAULT_CONSTRUCTORS", "RULE", "SUPPRESSION", "assert_unseeded_rng_fallback", "find_unseeded_rng_fallback"]
 
@@ -96,6 +98,32 @@ def _findings_in(
     return out
 
 
+def _find_check(
+    root: Union[str, Path],
+    *,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+    constructors: Collection[str] = DEFAULT_CONSTRUCTORS,
+    allowed: Optional[Mapping[str, str]] = None,
+    allowed_functions: Collection[str] = (),
+    exclude: Iterable[str] = (),
+) -> FileCheck:
+    skipped = tuple(exclude)
+    out: list[Finding] = []
+
+    def visit(parsed: ParsedFile) -> None:
+        if any(fragment in parsed.rel for fragment in skipped):
+            return
+        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.lines, constructors, allowed or {}, allowed_functions))
+
+    def finish(scan: ScanResult) -> "list[Finding]":
+        scan.assert_ok(allow_unparsed=allow_unparsed)
+        return sorted(out, key=lambda f: (f.path, f.line))
+
+    return FileCheck(root, visit, finish, min_files=min_files, use_git=use_git)
+
+
 def find_unseeded_rng_fallback(
     root: Union[str, Path],
     *,
@@ -112,17 +140,55 @@ def find_unseeded_rng_fallback(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that
     cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    skipped = tuple(exclude)
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        if any(fragment in parsed.rel for fragment in skipped):
-            continue
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.lines, constructors, allowed or {}, allowed_functions))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return run_check(
+        _find_check(
+            root,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            use_git=use_git,
+            constructors=constructors,
+            allowed=allowed,
+            allowed_functions=allowed_functions,
+            exclude=exclude,
+        )
+    )
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+    constructors: Collection[str] = DEFAULT_CONSTRUCTORS,
+    allowed: Optional[Mapping[str, str]] = None,
+    allowed_functions: Collection[str] = (),
+    exclude: Iterable[str] = (),
+) -> FileCheck:
+    def report(found: Any) -> "None":
+        guidance = "derive the generator from the caller's seed or a repo default seed, or `# rng-entropy-ok: <reason>` where entropy is the point"
+        if baseline_path is not None:
+            baseline = Baseline(baseline_path, gate="unseeded_rng_fallback", refresh_command="PY_CI_SHARED_REFRESH=unseeded_rng_fallback")
+            baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
+            return
+        if found:
+            raise AssertionError(f"{len(found)} unseeded-rng-fallback finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+
+    return _find_check(
+        root,
+        min_files=min_files,
+        allow_unparsed=allow_unparsed,
+        use_git=use_git,
+        constructors=constructors,
+        allowed=allowed,
+        allowed_functions=allowed_functions,
+        exclude=exclude,
+    ).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_unseeded_rng_fallback(
     root: Union[str, Path],
     *,
@@ -137,20 +203,17 @@ def assert_unseeded_rng_fallback(
     exclude: Iterable[str] = (),
 ) -> None:
     """Fail on any finding, or with *baseline_path* on any finding the baseline does not accept."""
-    found = find_unseeded_rng_fallback(
-        root,
-        min_files=min_files,
-        allow_unparsed=allow_unparsed,
-        use_git=use_git,
-        constructors=constructors,
-        allowed=allowed,
-        allowed_functions=allowed_functions,
-        exclude=exclude,
+    run_check(
+        _assert_check(
+            root,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            use_git=use_git,
+            constructors=constructors,
+            allowed=allowed,
+            allowed_functions=allowed_functions,
+            exclude=exclude,
+        )
     )
-    guidance = "derive the generator from the caller's seed or a repo default seed, or `# rng-entropy-ok: <reason>` where entropy is the point"
-    if baseline_path is not None:
-        baseline = Baseline(baseline_path, gate="unseeded_rng_fallback", refresh_command="PY_CI_SHARED_REFRESH=unseeded_rng_fallback")
-        baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
-        return
-    if found:
-        raise AssertionError(f"{len(found)} unseeded-rng-fallback finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))

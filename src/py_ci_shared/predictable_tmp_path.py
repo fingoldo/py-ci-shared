@@ -26,9 +26,9 @@ import re
 from collections import Counter
 from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
-from ._core import Baseline, Finding, scan_python
+from ._core import Baseline, Finding
 from ._core import child_nodes, nodes_of
 from ._core import walk as shared_walk
 from ._core.markers import has_marker, own_lines
@@ -36,6 +36,8 @@ from ._core.scopes import Scope, iter_scopes
 from ._core.shared_helpers import name_bindings
 from ._core.source import code_text, spelled_out, text_lines
 from ._core.unparse import unparse_stable
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile, ScanResult
 
 __all__ = ["RULE", "assert_predictable_tmp_path", "find_predictable_tmp_path"]
 
@@ -246,6 +248,28 @@ def _findings_in(tree: ast.Module, rel: str, source: str) -> list[Finding]:
     return out
 
 
+def _find_check(
+    root: Union[str, Path, Iterable[Union[str, Path]]],
+    *,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    out: list[Finding] = []
+
+    def visit(parsed: ParsedFile) -> None:
+        text = spelled_out(parsed.source)
+        if not any(word in text for word in _SOURCE_WORDS) and not _SPLIT_TMP.search(text):
+            return  # a shared-temp source, a /tmp literal and a mktemp call each spell one of these words
+        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source))
+
+    def finish(scan: ScanResult) -> "list[Finding]":
+        scan.assert_ok(allow_unparsed=allow_unparsed)
+        return sorted(out, key=lambda f: (f.path, f.line))
+
+    return FileCheck(root, visit, finish, min_files=min_files, use_git=use_git, include_stubs=True)
+
+
 def find_predictable_tmp_path(
     root: Union[str, Path, Iterable[Union[str, Path]]],
     *,
@@ -258,17 +282,31 @@ def find_predictable_tmp_path(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that
     cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git, include_stubs=True)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        text = spelled_out(parsed.source)
-        if not any(word in text for word in _SOURCE_WORDS) and not _SPLIT_TMP.search(text):
-            continue  # a shared-temp source, a /tmp literal and a mktemp call each spell one of these words
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return run_check(_find_check(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git))
 
 
+def _assert_check(
+    root: Union[str, Path, Iterable[Union[str, Path]]],
+    *,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def report(found: Any) -> "None":
+        guidance = "use a per-user subdirectory (os.getuid(), getpass) or mkdtemp/mkstemp, or mark a deliberate site # tmp-path-ok: <reason>"
+        if baseline_path is not None:
+            baseline = Baseline(baseline_path, gate="predictable_tmp_path", refresh_command="PY_CI_SHARED_REFRESH=predictable_tmp_path")
+            baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
+            return
+        if found:
+            raise AssertionError(f"{len(found)} predictable-tmp-path finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+
+    return _find_check(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_predictable_tmp_path(
     root: Union[str, Path, Iterable[Union[str, Path]]],
     *,
@@ -279,11 +317,4 @@ def assert_predictable_tmp_path(
     use_git: Optional[bool] = None,
 ) -> None:
     """Fail on any finding, or with *baseline_path* on any finding the baseline does not accept."""
-    found = find_predictable_tmp_path(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
-    guidance = "use a per-user subdirectory (os.getuid(), getpass) or mkdtemp/mkstemp, or mark a deliberate site # tmp-path-ok: <reason>"
-    if baseline_path is not None:
-        baseline = Baseline(baseline_path, gate="predictable_tmp_path", refresh_command="PY_CI_SHARED_REFRESH=predictable_tmp_path")
-        baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
-        return
-    if found:
-        raise AssertionError(f"{len(found)} predictable-tmp-path finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+    run_check(_assert_check(root, baseline_path=baseline_path, refresh=refresh, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git))

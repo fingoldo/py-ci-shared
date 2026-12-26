@@ -33,12 +33,14 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, scan_python
+from ._core import Baseline, Finding, ImportAliases
 from ._core.markers import marker_reason
 from ._core.source import spelled_out
 from ._cuda_units import kernel_units
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile, ScanResult
 
 __all__ = ["MARKER", "RULE_INDIRECT", "RULE_STRIDED", "assert_cuda_coalesced_reads", "find_cuda_coalesced_reads", "uncoalesced_kernels"]
 
@@ -54,7 +56,9 @@ _COMMENT_RE = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
 _CAST = r"(?:\(\s*[A-Za-z_][\w ]*\)\s*)?"
 _INT = r"(?:(?:const|unsigned|signed|long|short|int|char|size_t|ptrdiff_t|u?int(?:8|16|32|64)_t)\b\s*)+"
 #: What does not change which element is read: a cast between integer types, in each of its spellings, the suffix of a number, and parentheses around one name.
-_INT_CAST_RE = re.compile(rf"\(\s*{_INT}\)\s*(?=[\w({{])|\bstatic_cast\s*<\s*{_INT}>\s*(?=\()|(?<![\w.])(?:int|unsigned|size_t|u?int(?:32|64)_t)\s*(?=\((?!\s*\*))")
+_INT_CAST_RE = re.compile(
+    rf"\(\s*{_INT}\)\s*(?=[\w({{])|\bstatic_cast\s*<\s*{_INT}>\s*(?=\()|(?<![\w.])(?:int|unsigned|size_t|u?int(?:32|64)_t)\s*(?=\((?!\s*\*))"
+)
 _SUFFIX_RE = re.compile(r"\b(0[xX][0-9a-fA-F]+|\d+)[uUlL]+\b")
 _LONE_RE = re.compile(r"(?<![\w)\]>])\(\s*([\w.]+)\s*\)(?!\s*[\w({])")
 _WRAPPED_RE = re.compile(r"\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)")
@@ -178,7 +182,9 @@ _SHARED_NAME_RE = re.compile(r"(\w+)\s*\[")
 _LOCAL_DECL_RE = re.compile(
     r"(?<=[;{}])\s*(?!return\b|else\b|case\b|goto\b)(?:[A-Za-z_]\w*|\{\w+\})(?:\s+(?:[A-Za-z_]\w*|\{\w+\}))*\s+(\w+\s*\[[^;=]*)(?:=[^;]*)?;"
 )
-_ALIAS_RE = re.compile(r"[\w}]+\s*\*\s*(\w+)\s*=\s*(?:\([^()]*\*\s*\)\s*)?\(?\s*(\w+)\s*(?:\+[^;]*)?;")  # also ``int* t = (int*)smem;`` and ``{ACC}* se = ({ACC}*)(smem + o);``
+_ALIAS_RE = re.compile(
+    r"[\w}]+\s*\*\s*(\w+)\s*=\s*(?:\([^()]*\*\s*\)\s*)?\(?\s*(\w+)\s*(?:\+[^;]*)?;"
+)  # also ``int* t = (int*)smem;`` and ``{ACC}* se = ({ACC}*)(smem + o);``
 
 
 def _without_shared_subscripts(body: str) -> str:
@@ -241,7 +247,9 @@ def _expand_macros(text: str, body: str) -> str:
 def _strided(body: str, derived: "set[str]") -> bool:
     """Whether a global read is indexed by ``<thread var> * <non-constant>``, directly or through a hoisted offset."""
     loop_vars = [var for var, init, _bound in _FOR_RE.findall(body) if "threadIdx.x" in init or any(re.search(rf"\b{re.escape(v)}\b", init) for v in derived)]
-    candidates = list(dict.fromkeys([*loop_vars, *_global_ids(body, derived), "threadIdx.x"]))  # the bare thread index is a row too: ``X[threadIdx.x * n]`` (53-T4)
+    candidates = list(
+        dict.fromkeys([*loop_vars, *_global_ids(body, derived), "threadIdx.x"])
+    )  # the bare thread index is a row too: ``X[threadIdx.x * n]`` (53-T4)
     pointers = _pointer_rows(body)
     for var in candidates:
         v = re.escape(var)
@@ -315,6 +323,46 @@ def uncoalesced_kernels(text: str) -> "list[tuple[str, str]]":
     return [(name, rule) for name, rule, _at in _scan_kernels(text)]
 
 
+def _find_check(
+    root: Union[str, Path],
+    *,
+    exclude: "Iterable[str]" = (),
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    skip = tuple(exclude)
+    out: "list[Finding]" = []
+
+    def visit(parsed: ParsedFile) -> None:
+        if "__global__" not in spelled_out(parsed.source) or any(part in parsed.rel.split("/") for part in skip):
+            return
+        # the kernel strings of the AST, not the raw file text: a comment or a docstring holding a kernel is not a kernel, and the line is the string's own (53-T5)
+        hits = sorted(
+            (unit.line + unit.text.count("\n", 0, at), name, rule)
+            for unit in kernel_units(parsed.tree, ImportAliases.from_tree(parsed.tree))
+            for name, rule, at in _scan_kernels(unit.text)
+        )
+        seen: "dict[str, int]" = {}
+        for line, name, rule in hits:
+            seen[name] = seen.get(name, 0) + 1
+            key = (
+                f"{parsed.rel}::{name}" if seen[name] == 1 else f"{parsed.rel}::{name}#{seen[name]}"
+            )  # a second kernel of the same name needs its own baseline entry
+            why = (
+                "indexes a global array by a thread-derived row times a non-constant stride, so neighbouring threads read elements a row apart: read a column-major copy (or tile the columns)"
+                if rule == RULE_STRIDED
+                else "loops over a run [P[s], P[s + 1]) of a thread-derived s and reads global memory by the loop variable, so neighbouring lanes read runs one run length apart: stage the rows coalesced or give the block the rows"
+            )
+            out.append(Finding(parsed.rel, line, rule, f"the kernel {name} {why}", key=key))
+
+    def finish(scan: ScanResult) -> "list[Finding]":
+        scan.assert_ok(allow_unparsed=allow_unparsed)
+        return sorted(out, key=lambda f: (f.path, f.line))
+
+    return FileCheck(root, visit, finish, min_files=min_files, use_git=use_git)
+
+
 def find_cuda_coalesced_reads(
     root: Union[str, Path],
     *,
@@ -328,32 +376,32 @@ def find_cuda_coalesced_reads(
     *exclude* names path parts (``("_benchmarks",)``) out of scope. Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that cannot be read or parsed (unless
     *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    skip = tuple(exclude)
-    out: "list[Finding]" = []
-    for parsed in scan:
-        if "__global__" not in spelled_out(parsed.source) or any(part in parsed.rel.split("/") for part in skip):
-            continue
-        # the kernel strings of the AST, not the raw file text: a comment or a docstring holding a kernel is not a kernel, and the line is the string's own (53-T5)
-        hits = sorted(
-            (unit.line + unit.text.count("\n", 0, at), name, rule)
-            for unit in kernel_units(parsed.tree, ImportAliases.from_tree(parsed.tree))
-            for name, rule, at in _scan_kernels(unit.text)
-        )
-        seen: "dict[str, int]" = {}
-        for line, name, rule in hits:
-            seen[name] = seen.get(name, 0) + 1
-            key = f"{parsed.rel}::{name}" if seen[name] == 1 else f"{parsed.rel}::{name}#{seen[name]}"  # a second kernel of the same name needs its own baseline entry
-            why = (
-                "indexes a global array by a thread-derived row times a non-constant stride, so neighbouring threads read elements a row apart: read a column-major copy (or tile the columns)"
-                if rule == RULE_STRIDED
-                else "loops over a run [P[s], P[s + 1]) of a thread-derived s and reads global memory by the loop variable, so neighbouring lanes read runs one run length apart: stage the rows coalesced or give the block the rows"
-            )
-            out.append(Finding(parsed.rel, line, rule, f"the kernel {name} {why}", key=key))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return run_check(_find_check(root, exclude=exclude, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git))
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    exclude: "Iterable[str]" = (),
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def report(found: Any) -> "None":
+        guidance = f"read a column-major copy or stage the rows coalesced, or review the kernel with a profile and mark it `// {MARKER} <reason>` (or baseline it with a note)"
+        if baseline_path is not None:
+            baseline = Baseline(baseline_path, gate="cuda_coalesced_reads", refresh_command="PY_CI_SHARED_REFRESH=cuda_coalesced_reads")
+            baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
+            return
+        if found:
+            raise AssertionError(f"{len(found)} kernel(s) with a strided global read; {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+
+    return _find_check(root, exclude=exclude, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_cuda_coalesced_reads(
     root: Union[str, Path],
     *,
@@ -365,11 +413,6 @@ def assert_cuda_coalesced_reads(
     use_git: Optional[bool] = None,
 ) -> None:
     """Fail on any strided global read, or with *baseline_path* on any finding the baseline does not accept (each entry carries a note; a stale entry fails too)."""
-    found = find_cuda_coalesced_reads(root, exclude=exclude, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
-    guidance = f"read a column-major copy or stage the rows coalesced, or review the kernel with a profile and mark it `// {MARKER} <reason>` (or baseline it with a note)"
-    if baseline_path is not None:
-        baseline = Baseline(baseline_path, gate="cuda_coalesced_reads", refresh_command="PY_CI_SHARED_REFRESH=cuda_coalesced_reads")
-        baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
-        return
-    if found:
-        raise AssertionError(f"{len(found)} kernel(s) with a strided global read; {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+    run_check(
+        _assert_check(root, exclude=exclude, baseline_path=baseline_path, refresh=refresh, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
+    )

@@ -44,7 +44,9 @@ from ._core import Finding, ImportAliases, ParsedFile, ScanResult, child_nodes, 
 from ._core.node_index import walk as _fast_walk
 from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import name_bindings, text_of, value_behind
-from ._gate_report import enclosing_functions, report, scan_tree, skip_set
+from ._gate_report import enclosing_functions, report, skip_set
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._gate_report import tree_check
 
 __all__ = [
     "RULE_MINMAX",
@@ -248,20 +250,71 @@ def _file_findings(parsed: ParsedFile) -> list[Finding]:
     return out
 
 
-def _collect(root: Union[str, Path], *, skip_dir_names: Iterable[str], include_tests: bool, use_git: Optional[bool]) -> tuple[list[Finding], ScanResult]:
-    scan = scan_tree(root, skip=skip_set(skip_dir_names, include_tests=include_tests), use_git=use_git)
-    findings = [f for parsed in scan for f in _file_findings(parsed)]
-    return sorted(findings, key=lambda f: (f.path, f.line, f.rule)), scan
+def _collect_check(root: Union[str, Path], *, skip_dir_names: Iterable[str], include_tests: bool, use_git: Optional[bool]) -> FileCheck:
+    findings: list[Finding] = []
+
+    def visit(parsed: ParsedFile) -> None:
+        findings.extend(_file_findings(parsed))
+
+    def finish(scan: ScanResult) -> "tuple[list[Finding], ScanResult]":
+        return sorted(findings, key=lambda f: (f.path, f.line, f.rule)), scan
+
+    return tree_check(root, visit, finish, skip=skip_set(skip_dir_names, include_tests=include_tests), use_git=use_git)
+
+
+def _find_check(root: Union[str, Path], *, skip_dir_names: Iterable[str] = (), include_tests: bool = False, use_git: Optional[bool] = None) -> FileCheck:
+    def verdict(result: Any) -> "list[Finding]":
+        findings, scan = result
+        return findings + scan.unparsed_findings()
+
+    return _collect_check(root, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git).then(verdict)
 
 
 def find_polars_null_equality(
     root: Union[str, Path], *, skip_dir_names: Iterable[str] = (), include_tests: bool = False, use_git: Optional[bool] = None
 ) -> list[Finding]:
     """Every null-sensitive polars comparison under *root*, plus one ``unparsed-file`` finding per unparsable file."""
-    findings, scan = _collect(root, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git)
-    return findings + scan.unparsed_findings()
+    return run_check(_find_check(root, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git))
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    advisory: bool = True,
+    skip_dir_names: Iterable[str] = (),
+    include_tests: bool = False,
+    min_files: int = 1,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: Optional[bool] = None,
+    request: Optional[Any] = None,
+    use_git: Optional[bool] = None,
+    allow_unparsed: bool = False,
+) -> FileCheck:
+    def verdict(result: Any) -> "None":
+        findings, scan = result
+        if advisory:
+            for f in findings:
+                warnings.warn(f.render(), PolarsNullEqualityWarning, stacklevel=2)
+            findings = []
+        report(
+            findings,
+            gate="polars-null-equality",
+            flag=REFRESH_FLAG,
+            guidance="null handling differs between ==/min/max and eq_missing; decide which one the check means; accept one with `# null-eq-ok: <reason>`",
+            parsed_count=scan.parsed_count,
+            problems=scan.unparsed,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            root=root,
+            baseline_path=None if advisory else baseline_path,
+            refresh=refresh,
+            request=request,
+        )
+
+    return _collect_check(root, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git).then(verdict)
+
+
+@checked_per_file(_assert_check)
 def assert_polars_null_equality(
     root: Union[str, Path],
     *,
@@ -277,22 +330,17 @@ def assert_polars_null_equality(
 ) -> None:
     """Warn on each finding (``advisory=True``, the default) or fail on it (new against *baseline_path* when given).
     Fewer than *min_files* parsed files, or any unparsable file, fails either way."""
-    findings, scan = _collect(root, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git)
-    if advisory:
-        for f in findings:
-            warnings.warn(f.render(), PolarsNullEqualityWarning, stacklevel=2)
-        findings = []
-    report(
-        findings,
-        gate="polars-null-equality",
-        flag=REFRESH_FLAG,
-        guidance="null handling differs between ==/min/max and eq_missing; decide which one the check means; accept one with `# null-eq-ok: <reason>`",
-        parsed_count=scan.parsed_count,
-        problems=scan.unparsed,
-        min_files=min_files,
-        allow_unparsed=allow_unparsed,
-        root=root,
-        baseline_path=None if advisory else baseline_path,
-        refresh=refresh,
-        request=request,
+    run_check(
+        _assert_check(
+            root,
+            advisory=advisory,
+            skip_dir_names=skip_dir_names,
+            include_tests=include_tests,
+            min_files=min_files,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            request=request,
+            use_git=use_git,
+            allow_unparsed=allow_unparsed,
+        )
     )

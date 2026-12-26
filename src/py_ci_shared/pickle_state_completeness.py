@@ -36,12 +36,14 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any, Callable, Optional, Union
 
-from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ScanResult, scan_python
+from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ScanResult
 from ._core.node_index import walk as _fast_walk
 from ._core.markers import has_marker
 from ._core.shared_helpers import assigned, assigned_names
 from ._gate_run import enforce_findings
 from ._core.vocabulary import TEST_DIR_NAMES
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile
 
 __all__ = [
     "REFRESH_FLAG",
@@ -266,6 +268,29 @@ def _class_findings(rel: str, cls: ast.ClassDef, aliases: ImportAliases, module_
     return out
 
 
+def _find_check(
+    root: Union[str, Path, Iterable[Union[str, Path]]],
+    *,
+    exclude_parts: Iterable[str] = _DEFAULT_EXCLUDE,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    findings: list[Finding] = []
+
+    def visit(f: ParsedFile) -> None:
+        aliases = ImportAliases.from_tree(f.tree)
+        module_collections = _string_collections(f.tree.body)
+        lines = f.lines
+        for node in _fast_walk(f.tree):
+            if isinstance(node, ast.ClassDef):
+                findings.extend(x for x in _class_findings(f.rel, node, aliases, module_collections) if not has_marker(lines, MARKER, x.line))
+
+    def finish(scan: ScanResult) -> "tuple[list[Finding], ScanResult]":
+        findings.sort(key=lambda x: (x.path, x.line))
+        return findings, scan
+
+    return FileCheck(root, visit, finish, exclude=DEFAULT_EXCLUDE | frozenset(exclude_parts), use_git=use_git)
+
+
 def find_pickle_state_gaps(
     root: Union[str, Path, Iterable[Union[str, Path]]],
     *,
@@ -273,19 +298,40 @@ def find_pickle_state_gaps(
     use_git: Optional[bool] = None,
 ) -> tuple[list[Finding], ScanResult]:
     """``(findings, scan)`` for both static rules over the production files under *root*."""
-    scan = scan_python(root, exclude=DEFAULT_EXCLUDE | frozenset(exclude_parts), use_git=use_git)
-    findings: list[Finding] = []
-    for f in scan:
-        aliases = ImportAliases.from_tree(f.tree)
-        module_collections = _string_collections(f.tree.body)
-        lines = f.lines
-        for node in _fast_walk(f.tree):
-            if isinstance(node, ast.ClassDef):
-                findings.extend(x for x in _class_findings(f.rel, node, aliases, module_collections) if not has_marker(lines, MARKER, x.line))
-    findings.sort(key=lambda x: (x.path, x.line))
-    return findings, scan
+    return run_check(_find_check(root, exclude_parts=exclude_parts, use_git=use_git))
 
 
+def _assert_check(
+    root: Union[str, Path, Iterable[Union[str, Path]]],
+    *,
+    baseline_path: Optional[Union[str, Path]] = None,
+    exclude_parts: Iterable[str] = _DEFAULT_EXCLUDE,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    refresh: Optional[bool] = None,
+    request: Optional[Any] = None,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def report(result: Any) -> "None":
+        findings, scan = result
+        if allow_unparsed:
+            scan.unparsed = []
+        enforce_findings(
+            findings,
+            scan,
+            gate=GATE,
+            flag=REFRESH_FLAG,
+            min_files=min_files,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            request=request,
+            guidance="drop the attribute in __getstate__ (and rebuild it lazily), or add __getstate__/__setstate__; accept an attribute with `# pickle-ok: <reason>`",
+        )
+
+    return _find_check(root, exclude_parts=exclude_parts, use_git=use_git).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_no_pickle_state_gaps(
     root: Union[str, Path, Iterable[Union[str, Path]]],
     *,
@@ -299,17 +345,15 @@ def assert_no_pickle_state_gaps(
 ) -> None:
     """Fail on a static finding not accepted by *baseline_path*. Missing baseline fails; refresh with ``REFRESH_FLAG``
     or ``PY_CI_SHARED_REFRESH=pickle-state``."""
-    findings, scan = find_pickle_state_gaps(root, exclude_parts=exclude_parts, use_git=use_git)
-    if allow_unparsed:
-        scan.unparsed = []
-    enforce_findings(
-        findings,
-        scan,
-        gate=GATE,
-        flag=REFRESH_FLAG,
-        min_files=min_files,
-        baseline_path=baseline_path,
-        refresh=refresh,
-        request=request,
-        guidance="drop the attribute in __getstate__ (and rebuild it lazily), or add __getstate__/__setstate__; accept an attribute with `# pickle-ok: <reason>`",
+    run_check(
+        _assert_check(
+            root,
+            baseline_path=baseline_path,
+            exclude_parts=exclude_parts,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            refresh=refresh,
+            request=request,
+            use_git=use_git,
+        )
     )

@@ -22,12 +22,14 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import DEFAULT_EXCLUDE, Finding, ScanResult, scan_python
+from ._core import DEFAULT_EXCLUDE, Finding, ScanResult
 from ._core.node_index import walk as _fast_walk
 from ._core.markers import has_marker, own_lines
 from ._gate_run import enforce_findings
 from ._text_ratchet import is_test_path
 from ._core.vocabulary import TEST_DIR_NAMES
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile
 
 __all__ = ["DEFAULT_SENTINEL_NAMES", "REFRESH_FLAG", "assert_no_sentinel_or_fallback", "find_sentinel_or_fallback", "sentinel_read"]
 
@@ -83,27 +85,31 @@ def _falsy_constant(node: ast.expr) -> bool:
     return isinstance(node, ast.Constant) and not node.value
 
 
-def find_sentinel_or_fallback(
+def _find_check(
     root: Union[str, Path, Iterable[Union[str, Path]]],
     *,
     names: Iterable[str] = DEFAULT_SENTINEL_NAMES,
     exclude_parts: Iterable[str] = _DEFAULT_EXCLUDE,
     use_git: Optional[bool] = None,
-) -> tuple[list[Finding], ScanResult]:
-    """``(findings, scan)``: one finding per ``or`` operand that reads a declared setting and can be replaced."""
+) -> FileCheck:
     wanted = frozenset(names)
     parts = frozenset(exclude_parts)
     skip_test_modules = bool({"tests", "test"} & parts)  # exclude_parts=() opts tests back in
-    scan = scan_python(root, exclude=DEFAULT_EXCLUDE | parts, use_git=use_git)
     findings: list[Finding] = []
-    for f in scan:
+
+    def visit(f: ParsedFile) -> None:
         if skip_test_modules and is_test_path(f.rel):
-            continue  # a test module at the root is as much a test as one under tests/
+            return  # a test module at the root is as much a test as one under tests/
         lines = f.lines
         for node in _fast_walk(f.tree):
             if isinstance(node, ast.IfExp):
                 read = sentinel_read(node.test, wanted)
-                if read is not None and ast.dump(node.test) == ast.dump(node.body) and not _falsy_constant(node.orelse) and not has_marker(lines, _MARKER, *own_lines(node)):
+                if (
+                    read is not None
+                    and ast.dump(node.test) == ast.dump(node.body)
+                    and not _falsy_constant(node.orelse)
+                    and not has_marker(lines, _MARKER, *own_lines(node))
+                ):
                     findings.append(Finding(f.rel, node.lineno, RULE, f"`{unparse_stable(node)}` replaces a falsy {read} (0 is a value for it)"))
                 continue
             if not (isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or)):
@@ -117,10 +123,57 @@ def find_sentinel_or_fallback(
                     continue
                 message = f"`{unparse_stable(operand)} or {unparse_stable(rest[0])}` replaces a falsy {name} (0 is a value for it)"
                 findings.append(Finding(f.rel, node.lineno, RULE, message))
-    findings.sort(key=lambda x: (x.path, x.line))
-    return findings, scan
+
+    def finish(scan: ScanResult) -> "tuple[list[Finding], ScanResult]":
+        findings.sort(key=lambda x: (x.path, x.line))
+        return findings, scan
+
+    return FileCheck(root, visit, finish, keep_files=True, exclude=DEFAULT_EXCLUDE | parts, use_git=use_git)
 
 
+def find_sentinel_or_fallback(
+    root: Union[str, Path, Iterable[Union[str, Path]]],
+    *,
+    names: Iterable[str] = DEFAULT_SENTINEL_NAMES,
+    exclude_parts: Iterable[str] = _DEFAULT_EXCLUDE,
+    use_git: Optional[bool] = None,
+) -> tuple[list[Finding], ScanResult]:
+    """``(findings, scan)``: one finding per ``or`` operand that reads a declared setting and can be replaced."""
+    return run_check(_find_check(root, names=names, exclude_parts=exclude_parts, use_git=use_git))
+
+
+def _assert_check(
+    root: Union[str, Path, Iterable[Union[str, Path]]],
+    *,
+    names: Iterable[str] = DEFAULT_SENTINEL_NAMES,
+    baseline_path: Optional[Union[str, Path]] = None,
+    exclude_parts: Iterable[str] = _DEFAULT_EXCLUDE,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    refresh: Optional[bool] = None,
+    request: Optional[Any] = None,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def report(result: Any) -> "None":
+        findings, scan = result
+        if allow_unparsed:
+            scan.unparsed = []
+        enforce_findings(
+            findings,
+            scan,
+            gate=GATE,
+            flag=REFRESH_FLAG,
+            min_files=min_files,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            request=request,
+            guidance="test for absence (`x if x is not None else fallback`); mark a deliberate one `# falsy-ok: <reason>`",
+        )
+
+    return _find_check(root, names=names, exclude_parts=exclude_parts, use_git=use_git).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_no_sentinel_or_fallback(
     root: Union[str, Path, Iterable[Union[str, Path]]],
     *,
@@ -135,17 +188,16 @@ def assert_no_sentinel_or_fallback(
 ) -> None:
     """Fail on a finding not accepted by *baseline_path*. Missing baseline fails; refresh with ``REFRESH_FLAG`` or
     ``PY_CI_SHARED_REFRESH=sentinel-or-fallback``."""
-    findings, scan = find_sentinel_or_fallback(root, names=names, exclude_parts=exclude_parts, use_git=use_git)
-    if allow_unparsed:
-        scan.unparsed = []
-    enforce_findings(
-        findings,
-        scan,
-        gate=GATE,
-        flag=REFRESH_FLAG,
-        min_files=min_files,
-        baseline_path=baseline_path,
-        refresh=refresh,
-        request=request,
-        guidance="test for absence (`x if x is not None else fallback`); mark a deliberate one `# falsy-ok: <reason>`",
+    run_check(
+        _assert_check(
+            root,
+            names=names,
+            baseline_path=baseline_path,
+            exclude_parts=exclude_parts,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            refresh=refresh,
+            request=request,
+            use_git=use_git,
+        )
     )

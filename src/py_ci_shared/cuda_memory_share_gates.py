@@ -32,9 +32,9 @@ from typing import Any, Optional, Union
 from ._core import Baseline, Finding, refresh_requested, nodes_of, walk
 from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import assigned_names
-from ._core.scan import by_line, findings_under
 from ._core import ParsedFile
 from ._core.shared_helpers import identifiers_in
+from ._core.perfile import FileCheck, checked_per_file, findings_check, run_check
 
 __all__ = ["DEFAULT_NOTE", "REFRESH_FLAG", "MARKER", "RULE", "assert_cuda_memory_share_gates", "find_cuda_memory_share_gates"]
 
@@ -118,6 +118,16 @@ def _findings_in(parsed: ParsedFile) -> "list[Finding]":
     return list(found.values())
 
 
+def _find_check(
+    root: Union[str, Path],
+    *,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    return findings_check(root, _findings_in, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
+
+
 def find_cuda_memory_share_gates(
     root: Union[str, Path],
     *,
@@ -130,9 +140,38 @@ def find_cuda_memory_share_gates(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code
     must not pass it.
     """
-    return findings_under(root, _findings_in, order=by_line, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
+    return run_check(_find_check(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git))
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: Optional[bool] = None,
+    grow: Optional[bool] = None,
+    request: Any = None,
+    new_note: str = DEFAULT_NOTE,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def report(found: "list[Finding]") -> None:
+        guidance = "compare the bytes the operation needs plus a margin (a tenth and a few MB) with the absolute free room, and list the scratch in the per-item bytes of a block width, or mark `# share-ok: <reason>`"
+        if baseline_path is not None:
+            baseline = Baseline(
+                baseline_path, gate="cuda_memory_share_gates", refresh_command="PY_CI_SHARED_REFRESH=cuda_memory_share_gates", new_note=new_note
+            )
+            baseline.enforce(
+                found, refresh=refresh if refresh is not None else refresh_requested(REFRESH_FLAG, request), guidance=guidance, grow=grow, request=request
+            ).raise_for_pytest()
+            return
+        if found:
+            raise AssertionError(f"{len(found)} memory gate(s) sized as a share of free memory; {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+
+    return _find_check(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_cuda_memory_share_gates(
     root: Union[str, Path],
     *,
@@ -146,13 +185,16 @@ def assert_cuda_memory_share_gates(
     use_git: Optional[bool] = None,
 ) -> None:
     """Fail on any memory gate sized as a share of free memory, or with *baseline_path* on any finding the baseline does not accept."""
-    found = find_cuda_memory_share_gates(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
-    guidance = "compare the bytes the operation needs plus a margin (a tenth and a few MB) with the absolute free room, and list the scratch in the per-item bytes of a block width, or mark `# share-ok: <reason>`"
-    if baseline_path is not None:
-        baseline = Baseline(baseline_path, gate="cuda_memory_share_gates", refresh_command="PY_CI_SHARED_REFRESH=cuda_memory_share_gates", new_note=new_note)
-        baseline.enforce(
-            found, refresh=refresh if refresh is not None else refresh_requested(REFRESH_FLAG, request), guidance=guidance, grow=grow, request=request
-        ).raise_for_pytest()
-        return
-    if found:
-        raise AssertionError(f"{len(found)} memory gate(s) sized as a share of free memory; {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+    run_check(
+        _assert_check(
+            root,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            grow=grow,
+            request=request,
+            new_note=new_note,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            use_git=use_git,
+        )
+    )

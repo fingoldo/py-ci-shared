@@ -32,7 +32,9 @@ from typing import Any, Optional, Union
 from ._core import Finding, ImportAliases, ParsedFile, ScanResult, child_nodes
 from ._core.node_index import walk as _fast_walk
 from ._core.markers import has_marker, own_lines
-from ._gate_report import enclosing_functions, report, scan_tree, skip_set
+from ._gate_report import enclosing_functions, report, skip_set
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._gate_report import tree_check
 
 __all__ = ["RULE", "REFRESH_FLAG", "SLOW_METHODS", "find_plotly_annotation_loops", "assert_no_plotly_annotation_loops"]
 
@@ -110,22 +112,68 @@ def _file_findings(parsed: ParsedFile, limit: int) -> list[Finding]:
     return out
 
 
-def _collect(
-    root: Union[str, Path], *, small_loop: int, skip_dir_names: Iterable[str], include_tests: bool, use_git: Optional[bool]
-) -> tuple[list[Finding], ScanResult]:
-    scan = scan_tree(root, skip=skip_set(skip_dir_names, include_tests=include_tests), use_git=use_git)
-    findings = [f for parsed in scan for f in _file_findings(parsed, small_loop)]
-    return sorted(findings, key=lambda f: (f.path, f.line)), scan
+def _collect_check(root: Union[str, Path], *, small_loop: int, skip_dir_names: Iterable[str], include_tests: bool, use_git: Optional[bool]) -> FileCheck:
+    findings: list[Finding] = []
+
+    def visit(parsed: ParsedFile) -> None:
+        findings.extend(_file_findings(parsed, small_loop))
+
+    def finish(scan: ScanResult) -> "tuple[list[Finding], ScanResult]":
+        return sorted(findings, key=lambda f: (f.path, f.line)), scan
+
+    return tree_check(root, visit, finish, skip=skip_set(skip_dir_names, include_tests=include_tests), use_git=use_git)
+
+
+def _find_check(
+    root: Union[str, Path], *, small_loop: int = 10, skip_dir_names: Iterable[str] = (), include_tests: bool = False, use_git: Optional[bool] = None
+) -> FileCheck:
+    def verdict(result: Any) -> "list[Finding]":
+        findings, scan = result
+        return findings + scan.unparsed_findings()
+
+    return _collect_check(root, small_loop=small_loop, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git).then(verdict)
 
 
 def find_plotly_annotation_loops(
     root: Union[str, Path], *, small_loop: int = 10, skip_dir_names: Iterable[str] = (), include_tests: bool = False, use_git: Optional[bool] = None
 ) -> list[Finding]:
     """Every per-item plotly annotation/shape call under *root*, plus one ``unparsed-file`` finding per unparsable file."""
-    findings, scan = _collect(root, small_loop=small_loop, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git)
-    return findings + scan.unparsed_findings()
+    return run_check(_find_check(root, small_loop=small_loop, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git))
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    small_loop: int = 10,
+    skip_dir_names: Iterable[str] = (),
+    include_tests: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: Optional[bool] = None,
+    request: Optional[Any] = None,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def verdict(result: Any) -> "None":
+        findings, scan = result
+        report(
+            findings,
+            gate="plotly-annotation-loop",
+            flag=REFRESH_FLAG,
+            guidance="build go.layout.Annotation/Shape objects in the loop and assign them once: fig.layout.annotations += tuple(batch); accept one with `# plotly-loop-ok: <reason>`",
+            parsed_count=scan.parsed_count,
+            problems=[] if allow_unparsed else scan.unparsed,
+            min_files=min_files,
+            root=root,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            request=request,
+        )
+
+    return _collect_check(root, small_loop=small_loop, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git).then(verdict)
+
+
+@checked_per_file(_assert_check)
 def assert_no_plotly_annotation_loops(
     root: Union[str, Path],
     *,
@@ -141,17 +189,17 @@ def assert_no_plotly_annotation_loops(
 ) -> None:
     """Fail on a per-item plotly annotation/shape call (new against *baseline_path* when given), on fewer than
     *min_files* parsed files, and on any unparsable file. Refresh with ``--refresh-plotly-annotation-loop-baseline``."""
-    findings, scan = _collect(root, small_loop=small_loop, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git)
-    report(
-        findings,
-        gate="plotly-annotation-loop",
-        flag=REFRESH_FLAG,
-        guidance="build go.layout.Annotation/Shape objects in the loop and assign them once: fig.layout.annotations += tuple(batch); accept one with `# plotly-loop-ok: <reason>`",
-        parsed_count=scan.parsed_count,
-        problems=[] if allow_unparsed else scan.unparsed,
-        min_files=min_files,
-        root=root,
-        baseline_path=baseline_path,
-        refresh=refresh,
-        request=request,
+    run_check(
+        _assert_check(
+            root,
+            small_loop=small_loop,
+            skip_dir_names=skip_dir_names,
+            include_tests=include_tests,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            request=request,
+            use_git=use_git,
+        )
     )

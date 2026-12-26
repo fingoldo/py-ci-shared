@@ -22,9 +22,11 @@ from __future__ import annotations
 import ast
 from collections import Counter
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
-from ._core import Baseline, Finding, scan_python, walk
+from ._core import Baseline, Finding, walk
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile, ScanResult
 
 __all__ = ["RULE", "assert_cli_flag_spelling", "find_cli_flag_spelling_splits"]
 
@@ -33,6 +35,51 @@ RULE = "cli-flag-spelling-split"
 
 def _long_options(call: ast.Call) -> list:
     return [a.value for a in call.args if isinstance(a, ast.Constant) and isinstance(a.value, str) and a.value.startswith("--") and len(a.value) > 2]
+
+
+def _find_check(
+    root: Union[str, Path],
+    *,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    sites: dict = {}
+
+    def visit(parsed: ParsedFile) -> None:
+        for node in walk(parsed.tree):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_argument"):
+                continue
+            options = _long_options(node)
+            by_stem: dict = {}
+            for option in options:
+                by_stem.setdefault(option[2:].replace("-", "_"), set()).add(option)
+            for stem, spellings in by_stem.items():
+                if len(spellings) == 1:
+                    sites.setdefault(stem, []).append((next(iter(spellings)), parsed.rel, node.lineno))
+
+    def finish(scan: ScanResult) -> "list[Finding]":
+        scan.assert_ok(allow_unparsed=allow_unparsed)
+        out: list[Finding] = []
+        for entries in sites.values():
+            counts = Counter(spelling for spelling, _, _ in entries)
+            if len(counts) < 2:
+                continue
+            keep = sorted(counts, key=lambda sp: (-counts[sp], sp))[0]
+            spellings = ", ".join(f"{sp} x{counts[sp]}" for sp in sorted(counts))
+            out.extend(
+                Finding(
+                    rel,
+                    line,
+                    RULE,
+                    f"{spelling} is spelled differently from {keep} elsewhere ({spellings}); register both spellings in one add_argument call or rename",
+                )
+                for spelling, rel, line in entries
+                if spelling != keep
+            )
+        return sorted(out, key=lambda f: (f.path, f.line))
+
+    return FileCheck(root, visit, finish, min_files=min_files, use_git=use_git)
 
 
 def find_cli_flag_spelling_splits(
@@ -47,40 +94,31 @@ def find_cli_flag_spelling_splits(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that
     cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    sites: dict = {}
-    for parsed in scan:
-        for node in walk(parsed.tree):
-            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_argument"):
-                continue
-            options = _long_options(node)
-            by_stem: dict = {}
-            for option in options:
-                by_stem.setdefault(option[2:].replace("-", "_"), set()).add(option)
-            for stem, spellings in by_stem.items():
-                if len(spellings) == 1:
-                    sites.setdefault(stem, []).append((next(iter(spellings)), parsed.rel, node.lineno))
-    out: list[Finding] = []
-    for entries in sites.values():
-        counts = Counter(spelling for spelling, _, _ in entries)
-        if len(counts) < 2:
-            continue
-        keep = sorted(counts, key=lambda sp: (-counts[sp], sp))[0]
-        spellings = ", ".join(f"{sp} x{counts[sp]}" for sp in sorted(counts))
-        out.extend(
-            Finding(
-                rel,
-                line,
-                RULE,
-                f"{spelling} is spelled differently from {keep} elsewhere ({spellings}); register both spellings in one add_argument call or rename",
-            )
-            for spelling, rel, line in entries
-            if spelling != keep
-        )
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return run_check(_find_check(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git))
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def report(found: Any) -> "None":
+        guidance = "list both spellings in one add_argument call (alias) or use one spelling everywhere"
+        if baseline_path is not None:
+            baseline = Baseline(baseline_path, gate="cli_flag_spelling", refresh_command="PY_CI_SHARED_REFRESH=cli_flag_spelling")
+            baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
+            return
+        if found:
+            raise AssertionError(f"{len(found)} cli-flag-spelling-split finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+
+    return _find_check(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_cli_flag_spelling(
     root: Union[str, Path],
     *,
@@ -91,11 +129,4 @@ def assert_cli_flag_spelling(
     use_git: Optional[bool] = None,
 ) -> None:
     """Fail on any split flag spelling, or with *baseline_path* on any the baseline does not accept."""
-    found = find_cli_flag_spelling_splits(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
-    guidance = "list both spellings in one add_argument call (alias) or use one spelling everywhere"
-    if baseline_path is not None:
-        baseline = Baseline(baseline_path, gate="cli_flag_spelling", refresh_command="PY_CI_SHARED_REFRESH=cli_flag_spelling")
-        baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
-        return
-    if found:
-        raise AssertionError(f"{len(found)} cli-flag-spelling-split finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+    run_check(_assert_check(root, baseline_path=baseline_path, refresh=refresh, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git))

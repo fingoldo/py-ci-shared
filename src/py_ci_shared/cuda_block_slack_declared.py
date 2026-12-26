@@ -28,8 +28,8 @@ from typing import Any, Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, refresh_requested, nodes_of
 from ._core.markers import has_marker, own_lines
-from ._core.scan import by_line, findings_under
 from ._core import ParsedFile
+from ._core.perfile import FileCheck, checked_per_file, findings_check, run_check
 
 __all__ = ["DEFAULT_NOTE", "REFRESH_FLAG", "BLOCK_SIZERS", "MARKER", "RULE", "SORTS", "assert_cuda_block_slack_declared", "find_cuda_block_slack_declared"]
 
@@ -59,6 +59,16 @@ def _findings_in(parsed: ParsedFile) -> "list[Finding]":
     return list(found.values())
 
 
+def _find_check(
+    root: Union[str, Path],
+    *,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    return findings_check(root, _findings_in, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
+
+
 def find_cuda_block_slack_declared(
     root: Union[str, Path],
     *,
@@ -71,9 +81,40 @@ def find_cuda_block_slack_declared(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code
     must not pass it.
     """
-    return findings_under(root, _findings_in, order=by_line, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
+    return run_check(_find_check(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git))
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: Optional[bool] = None,
+    grow: Optional[bool] = None,
+    request: Any = None,
+    new_note: str = DEFAULT_NOTE,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def report(found: "list[Finding]") -> None:
+        guidance = "pass `slack=<factor>` for the scratch the device sort holds (or list it in the per-item bytes and mark `# slack-ok: <reason>`)"
+        if baseline_path is not None:
+            baseline = Baseline(
+                baseline_path, gate="cuda_block_slack_declared", refresh_command="PY_CI_SHARED_REFRESH=cuda_block_slack_declared", new_note=new_note
+            )
+            baseline.enforce(
+                found, refresh=refresh if refresh is not None else refresh_requested(REFRESH_FLAG, request), guidance=guidance, grow=grow, request=request
+            ).raise_for_pytest()
+            return
+        if found:
+            raise AssertionError(
+                f"{len(found)} block sizing call(s) in sorting functions declare no slack; {guidance}:\n  " + "\n  ".join(f.render() for f in found)
+            )
+
+    return _find_check(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_cuda_block_slack_declared(
     root: Union[str, Path],
     *,
@@ -87,17 +128,16 @@ def assert_cuda_block_slack_declared(
     use_git: Optional[bool] = None,
 ) -> None:
     """Fail on any block-sizing call without ``slack=`` in a sorting function, or with *baseline_path* on any finding the baseline does not accept."""
-    found = find_cuda_block_slack_declared(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
-    guidance = "pass `slack=<factor>` for the scratch the device sort holds (or list it in the per-item bytes and mark `# slack-ok: <reason>`)"
-    if baseline_path is not None:
-        baseline = Baseline(
-            baseline_path, gate="cuda_block_slack_declared", refresh_command="PY_CI_SHARED_REFRESH=cuda_block_slack_declared", new_note=new_note
+    run_check(
+        _assert_check(
+            root,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            grow=grow,
+            request=request,
+            new_note=new_note,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            use_git=use_git,
         )
-        baseline.enforce(
-            found, refresh=refresh if refresh is not None else refresh_requested(REFRESH_FLAG, request), guidance=guidance, grow=grow, request=request
-        ).raise_for_pytest()
-        return
-    if found:
-        raise AssertionError(
-            f"{len(found)} block sizing call(s) in sorting functions declare no slack; {guidance}:\n  " + "\n  ".join(f.render() for f in found)
-        )
+    )

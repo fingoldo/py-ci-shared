@@ -40,8 +40,10 @@ from ._core.node_index import nodes_of, walk as _fast_walk
 from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import argument, constant_of
 from ._core.source import spelled_out
-from ._gate_report import enclosing_functions, report, scan_tree, skip_set
+from ._gate_report import enclosing_functions, report, skip_set
 from ._core.vocabulary import OPEN_SPELLINGS
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._gate_report import tree_check
 
 __all__ = ["DEFAULT_LF_SUFFIXES", "RULE", "REFRESH_FLAG", "find_crlf_writes", "assert_no_crlf_writes"]
 
@@ -211,7 +213,7 @@ def _file_findings(parsed: ParsedFile, suffixes: Sequence[str], name_pattern: Op
     return out
 
 
-def _collect(
+def _collect_check(
     root: Union[str, Path],
     *,
     lf_suffixes: Sequence[str],
@@ -219,10 +221,34 @@ def _collect(
     skip_dir_names: Iterable[str],
     include_tests: bool,
     use_git: Optional[bool],
-) -> tuple[list[Finding], ScanResult]:
-    scan = scan_tree(root, skip=skip_set(skip_dir_names, include_tests=include_tests), use_git=use_git)
-    findings = [f for parsed in scan for f in _file_findings(parsed, lf_suffixes, name_pattern)]
-    return sorted(findings, key=lambda f: (f.path, f.line)), scan
+) -> FileCheck:
+    findings: list[Finding] = []
+
+    def visit(parsed: ParsedFile) -> None:
+        findings.extend(_file_findings(parsed, lf_suffixes, name_pattern))
+
+    def finish(scan: ScanResult) -> "tuple[list[Finding], ScanResult]":
+        return sorted(findings, key=lambda f: (f.path, f.line)), scan
+
+    return tree_check(root, visit, finish, skip=skip_set(skip_dir_names, include_tests=include_tests), use_git=use_git)
+
+
+def _find_check(
+    root: Union[str, Path],
+    *,
+    lf_suffixes: Sequence[str] = DEFAULT_LF_SUFFIXES,
+    name_pattern: Optional[str] = DEFAULT_NAME_PATTERN,
+    skip_dir_names: Iterable[str] = (),
+    include_tests: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def verdict(result: Any) -> "list[Finding]":
+        findings, scan = result
+        return findings + scan.unparsed_findings()
+
+    return _collect_check(
+        root, lf_suffixes=lf_suffixes, name_pattern=name_pattern, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git
+    ).then(verdict)
 
 
 def find_crlf_writes(
@@ -236,12 +262,47 @@ def find_crlf_writes(
 ) -> list[Finding]:
     """Every text-mode write without ``newline=`` to an LF-required file under *root*, plus one finding per file
     that could not be parsed (rule ``unparsed-file``)."""
-    findings, scan = _collect(
-        root, lf_suffixes=lf_suffixes, name_pattern=name_pattern, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git
+    return run_check(
+        _find_check(root, lf_suffixes=lf_suffixes, name_pattern=name_pattern, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git)
     )
-    return findings + scan.unparsed_findings()
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    lf_suffixes: Sequence[str] = DEFAULT_LF_SUFFIXES,
+    name_pattern: Optional[str] = DEFAULT_NAME_PATTERN,
+    skip_dir_names: Iterable[str] = (),
+    include_tests: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: Optional[bool] = None,
+    request: Optional[Any] = None,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def verdict(result: Any) -> "None":
+        findings, scan = result
+        report(
+            findings,
+            gate="lf-file-writes",
+            flag=REFRESH_FLAG,
+            guidance='write with write_bytes(text.encode("utf-8")), or pass newline="\\n" to open()/write_text(); accept a write with `# lf-ok: <reason>`',
+            parsed_count=scan.parsed_count,
+            problems=[] if allow_unparsed else scan.unparsed,
+            min_files=min_files,
+            root=root,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            request=request,
+        )
+
+    return _collect_check(
+        root, lf_suffixes=lf_suffixes, name_pattern=name_pattern, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git
+    ).then(verdict)
+
+
+@checked_per_file(_assert_check)
 def assert_no_crlf_writes(
     root: Union[str, Path],
     *,
@@ -258,19 +319,18 @@ def assert_no_crlf_writes(
 ) -> None:
     """Fail on a CRLF-producing write to an LF-required file (new against *baseline_path* when given), on fewer than
     *min_files* parsed files, and on any unparsable file. Refresh with ``--refresh-lf-file-writes-baseline``."""
-    findings, scan = _collect(
-        root, lf_suffixes=lf_suffixes, name_pattern=name_pattern, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git
-    )
-    report(
-        findings,
-        gate="lf-file-writes",
-        flag=REFRESH_FLAG,
-        guidance='write with write_bytes(text.encode("utf-8")), or pass newline="\\n" to open()/write_text(); accept a write with `# lf-ok: <reason>`',
-        parsed_count=scan.parsed_count,
-        problems=[] if allow_unparsed else scan.unparsed,
-        min_files=min_files,
-        root=root,
-        baseline_path=baseline_path,
-        refresh=refresh,
-        request=request,
+    run_check(
+        _assert_check(
+            root,
+            lf_suffixes=lf_suffixes,
+            name_pattern=name_pattern,
+            skip_dir_names=skip_dir_names,
+            include_tests=include_tests,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            request=request,
+            use_git=use_git,
+        )
     )

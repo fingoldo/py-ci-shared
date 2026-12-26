@@ -43,8 +43,10 @@ from ._core import Finding, ImportAliases, ParsedFile, ScanResult
 from ._core import walk as shared_walk
 from ._core.node_index import walk as _fast_walk
 from ._core.markers import has_marker, own_lines
-from ._gate_report import report, scan_tree, skip_set
+from ._gate_report import report, skip_set
 from ._core.vocabulary import IMPORT_ERRORS
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._gate_report import tree_check
 
 __all__ = ["MARKER", "REFRESH_FLAG", "RULE", "VENDOR_SEGMENTS", "assert_no_vendored_internal_imports", "find_vendored_internal_imports", "vendored_part"]
 
@@ -156,13 +158,34 @@ def _file_findings(parsed: ParsedFile, first_party: frozenset[str]) -> list[Find
     return out
 
 
-def _collect(
+def _collect_check(
     root: Union[str, Path], *, first_party: Iterable[str], skip_dir_names: Iterable[str], include_tests: bool, use_git: Optional[bool]
-) -> tuple[list[Finding], ScanResult]:
-    scan = scan_tree(root, skip=skip_set(skip_dir_names, include_tests=include_tests), use_git=use_git)
+) -> FileCheck:
     own = _first_party(Path(root), first_party)
-    findings = [f for parsed in scan for f in _file_findings(parsed, own)]
-    return sorted(findings, key=lambda f: (f.path, f.line)), scan
+    findings: list[Finding] = []
+
+    def visit(parsed: ParsedFile) -> None:
+        findings.extend(_file_findings(parsed, own))
+
+    def finish(scan: ScanResult) -> "tuple[list[Finding], ScanResult]":
+        return sorted(findings, key=lambda f: (f.path, f.line)), scan
+
+    return tree_check(root, visit, finish, skip=skip_set(skip_dir_names, include_tests=include_tests), use_git=use_git)
+
+
+def _find_check(
+    root: Union[str, Path],
+    *,
+    first_party: Iterable[str] = (),
+    skip_dir_names: Iterable[str] = (),
+    include_tests: bool = True,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def verdict(result: Any) -> "list[Finding]":
+        findings, scan = result
+        return findings + scan.unparsed_findings()
+
+    return _collect_check(root, first_party=first_party, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git).then(verdict)
 
 
 def find_vendored_internal_imports(
@@ -174,10 +197,43 @@ def find_vendored_internal_imports(
     use_git: Optional[bool] = None,
 ) -> list[Finding]:
     """Every import of a foreign vendored path under *root*, plus one ``unparsed-file`` finding per unparsable file."""
-    findings, scan = _collect(root, first_party=first_party, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git)
-    return findings + scan.unparsed_findings()
+    return run_check(_find_check(root, first_party=first_party, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git))
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    first_party: Iterable[str] = (),
+    skip_dir_names: Iterable[str] = (),
+    include_tests: bool = True,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: Optional[bool] = None,
+    request: Optional[Any] = None,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def verdict(result: Any) -> "None":
+        findings, scan = result
+        report(
+            findings,
+            gate="vendored-internal-imports",
+            flag=REFRESH_FLAG,
+            guidance=f"import the standalone package and declare it, or mark a guarded line `# {MARKER}: <reason>`",
+            parsed_count=scan.parsed_count,
+            problems=scan.unparsed,
+            min_files=min_files,
+            root=root,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            request=request,
+            allow_unparsed=allow_unparsed,
+        )
+
+    return _collect_check(root, first_party=first_party, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git).then(verdict)
+
+
+@checked_per_file(_assert_check)
 def assert_no_vendored_internal_imports(
     root: Union[str, Path],
     *,
@@ -193,18 +249,17 @@ def assert_no_vendored_internal_imports(
 ) -> None:
     """Fail on an import of a foreign vendored path (new against *baseline_path* when given), on fewer than *min_files*
     parsed files, and on an unparsable file unless *allow_unparsed*."""
-    findings, scan = _collect(root, first_party=first_party, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git)
-    report(
-        findings,
-        gate="vendored-internal-imports",
-        flag=REFRESH_FLAG,
-        guidance=f"import the standalone package and declare it, or mark a guarded line `# {MARKER}: <reason>`",
-        parsed_count=scan.parsed_count,
-        problems=scan.unparsed,
-        min_files=min_files,
-        root=root,
-        baseline_path=baseline_path,
-        refresh=refresh,
-        request=request,
-        allow_unparsed=allow_unparsed,
+    run_check(
+        _assert_check(
+            root,
+            first_party=first_party,
+            skip_dir_names=skip_dir_names,
+            include_tests=include_tests,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            request=request,
+            use_git=use_git,
+        )
     )

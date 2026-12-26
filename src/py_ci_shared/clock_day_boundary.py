@@ -30,12 +30,14 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ScanResult, scan_python
+from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ScanResult
 from ._core.node_index import walk as _fast_walk
 from ._core.markers import has_marker, own_lines
 from ._core.source import code_lines, spelled_out
 from ._core.shared_helpers import name_bindings
 from ._gate_run import enforce_findings
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile
 
 __all__ = ["REFRESH_FLAG", "assert_no_clock_day_boundary", "find_clock_day_boundary"]
 
@@ -166,6 +168,30 @@ def _fn_findings(rel: str, fn: _FunctionNode, aliases: ImportAliases, source: st
     return out
 
 
+def _find_check(
+    tests_root: Union[str, Path, Iterable[Union[str, Path]]],
+    *,
+    exclude_parts: Iterable[str] = (),
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    findings: list[Finding] = []
+
+    def visit(f: ParsedFile) -> None:
+        lowered = spelled_out(f.source).lower()
+        if not any(word in lowered for word in _DAY_WORDS):
+            return  # a test is judged only when its name, identifiers or strings spell a day word (`_speaks_of_days`): a file without one has no finding
+        aliases = ImportAliases.from_tree(f.tree)
+        lines = f.lines
+        for fn in (n for n in _fast_walk(f.tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
+            findings.extend(_fn_findings(f.rel, fn, aliases, f.source, lines))
+
+    def finish(scan: ScanResult) -> "tuple[list[Finding], ScanResult]":
+        findings.sort(key=lambda x: (x.path, x.line))
+        return findings, scan
+
+    return FileCheck(tests_root, visit, finish, keep_files=True, exclude=DEFAULT_EXCLUDE | frozenset(exclude_parts), use_git=use_git)
+
+
 def find_clock_day_boundary(
     tests_root: Union[str, Path, Iterable[Union[str, Path]]],
     *,
@@ -173,20 +199,40 @@ def find_clock_day_boundary(
     use_git: Optional[bool] = None,
 ) -> tuple[list[Finding], ScanResult]:
     """``(findings, scan)`` over the test files under *tests_root*."""
-    scan = scan_python(tests_root, exclude=DEFAULT_EXCLUDE | frozenset(exclude_parts), use_git=use_git)
-    findings: list[Finding] = []
-    for f in scan:
-        lowered = spelled_out(f.source).lower()
-        if not any(word in lowered for word in _DAY_WORDS):
-            continue  # a test is judged only when its name, identifiers or strings spell a day word (`_speaks_of_days`): a file without one has no finding
-        aliases = ImportAliases.from_tree(f.tree)
-        lines = f.lines
-        for fn in (n for n in _fast_walk(f.tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
-            findings.extend(_fn_findings(f.rel, fn, aliases, f.source, lines))
-    findings.sort(key=lambda x: (x.path, x.line))
-    return findings, scan
+    return run_check(_find_check(tests_root, exclude_parts=exclude_parts, use_git=use_git))
 
 
+def _assert_check(
+    tests_root: Union[str, Path, Iterable[Union[str, Path]]],
+    *,
+    baseline_path: Optional[Union[str, Path]] = None,
+    exclude_parts: Iterable[str] = (),
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    refresh: Optional[bool] = None,
+    request: Optional[Any] = None,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def report(result: Any) -> "None":
+        findings, scan = result
+        if allow_unparsed:
+            scan.unparsed = []
+        enforce_findings(
+            findings,
+            scan,
+            gate=GATE,
+            flag=REFRESH_FLAG,
+            min_files=min_files,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            request=request,
+            guidance="pin both instants (or freeze the clock) so the test means the same thing at 23:30 UTC; accept a line with `# clock-ok: <reason>`",
+        )
+
+    return _find_check(tests_root, exclude_parts=exclude_parts, use_git=use_git).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_no_clock_day_boundary(
     tests_root: Union[str, Path, Iterable[Union[str, Path]]],
     *,
@@ -200,17 +246,15 @@ def assert_no_clock_day_boundary(
 ) -> None:
     """Fail on a finding not accepted by *baseline_path*. Missing baseline fails; refresh with ``REFRESH_FLAG`` or
     ``PY_CI_SHARED_REFRESH=clock-day-boundary``."""
-    findings, scan = find_clock_day_boundary(tests_root, exclude_parts=exclude_parts, use_git=use_git)
-    if allow_unparsed:
-        scan.unparsed = []
-    enforce_findings(
-        findings,
-        scan,
-        gate=GATE,
-        flag=REFRESH_FLAG,
-        min_files=min_files,
-        baseline_path=baseline_path,
-        refresh=refresh,
-        request=request,
-        guidance="pin both instants (or freeze the clock) so the test means the same thing at 23:30 UTC; accept a line with `# clock-ok: <reason>`",
+    run_check(
+        _assert_check(
+            tests_root,
+            baseline_path=baseline_path,
+            exclude_parts=exclude_parts,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            refresh=refresh,
+            request=request,
+            use_git=use_git,
+        )
     )

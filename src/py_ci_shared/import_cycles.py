@@ -37,11 +37,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import DEFAULT_EXCLUDE, CoreError, Finding, ScanResult, module_of, package_of, resolve_relative, scan_python
+from ._core import DEFAULT_EXCLUDE, CoreError, Finding, ScanResult, module_of, package_of, resolve_relative
 from ._core.node_index import walk as _fast_walk
 from ._gate_run import enforce_findings
 from ._core.shared_helpers import is_main_guard, is_type_checking_test as _is_type_checking
 from ._core.vocabulary import BROAD_EXCEPTIONS, IMPORT_ERRORS
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile
 
 __all__ = ["REFRESH_FLAG", "ImportEvent", "assert_no_import_cycles", "build_import_graph", "find_import_cycles"]
 
@@ -99,7 +101,9 @@ def _catches_import_error(handler: ast.ExceptHandler) -> bool:
     if handler.type is None:
         return True
     types = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
-    return any((isinstance(t, ast.Name) and t.id in _CATCHES_A_FAILED_IMPORT) or (isinstance(t, ast.Attribute) and t.attr in _CATCHES_A_FAILED_IMPORT) for t in types)
+    return any(
+        (isinstance(t, ast.Name) and t.id in _CATCHES_A_FAILED_IMPORT) or (isinstance(t, ast.Attribute) and t.attr in _CATCHES_A_FAILED_IMPORT) for t in types
+    )
 
 
 def _guarded_lines(tree: ast.Module) -> set[int]:
@@ -148,48 +152,82 @@ def _chain(dotted: str) -> list[str]:
     return [".".join(parts[: i + 1]) for i in range(len(parts))]
 
 
-def _events(tree: ast.Module, package: str, known: Mapping[str, Any]) -> list[ImportEvent]:
-    out: list[ImportEvent] = []
-    guarded = _guarded_lines(tree)
-    for stmt in _load_time_statements(tree.body):
+#: One load-time import statement: ``(line, guarded, plain, module, level, names)``; a plain ``import a, b`` holds its modules in *names*.
+_Statement = tuple[int, bool, bool, Optional[str], int, "tuple[str, ...]"]
+
+
+@dataclass
+class _FileFacts:
+    """What the graph needs of one file; which of its imports name a module of the corpus is known once every file has been read."""
+
+    path: Path
+    rel: str
+    first_line: str
+    statements: "list[_Statement]"
+    bindings: "list[tuple[int, str]]"
+    has_getattr: bool
+
+
+def _file_facts(parsed: ParsedFile) -> _FileFacts:
+    guarded = _guarded_lines(parsed.tree)
+    statements: "list[_Statement]" = []
+    bindings: "list[tuple[int, str]]" = []
+    has_getattr = False
+    for stmt in _load_time_statements(parsed.tree.body):
         g = stmt.lineno in guarded
         if isinstance(stmt, ast.Import):
-            for alias in stmt.names:
-                out.extend(ImportEvent(stmt.lineno, m, None, g) for m in _chain(alias.name) if m in known)
+            statements.append((stmt.lineno, g, True, None, 0, tuple(alias.name for alias in stmt.names)))
         elif isinstance(stmt, ast.ImportFrom):
-            base = resolve_relative(stmt.module, stmt.level, package)
-            if base is None:
+            statements.append((stmt.lineno, g, False, stmt.module, stmt.level, tuple(alias.name for alias in stmt.names)))
+        bindings.extend((stmt.lineno, n) for n in _bindings(stmt))
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name == "__getattr__":
+            has_getattr = True
+    return _FileFacts(parsed.path, parsed.rel, next(iter(parsed.lines), ""), statements, bindings, has_getattr)
+
+
+def _events(statements: "list[_Statement]", package: str, known: Mapping[str, Any]) -> list[ImportEvent]:
+    out: list[ImportEvent] = []
+    for line, g, plain, module, level, imported in statements:
+        if plain:
+            for alias in imported:
+                out.extend(ImportEvent(line, m, None, g) for m in _chain(alias) if m in known)
+            continue
+        base = resolve_relative(module, level, package)
+        if base is None:
+            continue
+        out.extend(ImportEvent(line, m, None, g) for m in _chain(base)[:-1] if m in known)
+        if base not in known:
+            continue
+        names: list[str] = []
+        for alias in imported:
+            sub = f"{base}.{alias}"
+            if alias == "*":
                 continue
-            out.extend(ImportEvent(stmt.lineno, m, None, g) for m in _chain(base)[:-1] if m in known)
-            if base not in known:
-                continue
-            names: list[str] = []
-            for alias in stmt.names:
-                sub = f"{base}.{alias.name}"
-                if alias.name == "*":
-                    continue
-                if sub in known:
-                    out.append(ImportEvent(stmt.lineno, sub, None, g))
-                else:
-                    names.append(alias.name)
-            out.append(ImportEvent(stmt.lineno, base, tuple(names), g))
+            if sub in known:
+                out.append(ImportEvent(line, sub, None, g))
+            else:
+                names.append(alias)
+        out.append(ImportEvent(line, base, tuple(names), g))
     return out
 
 
 def build_import_graph(scan: ScanResult, src_root: Path, package: str) -> dict[str, _Module]:
     """``{module: _Module}`` for every parsed file; *package* is the dotted name of *src_root* ('' for a src/ layout)."""
-    known: dict[str, tuple[Any, ...]] = {}
-    for f in scan:
+    return _graph_of([_file_facts(f) for f in scan], src_root, package)
+
+
+def _graph_of(files: "list[_FileFacts]", src_root: Path, package: str) -> dict[str, _Module]:
+    known: dict[str, tuple[_FileFacts, str]] = {}
+    for f in files:
         known[module_of(f.path, src_root, package)] = (f, package_of(f.path, src_root, package))
     graph: dict[str, _Module] = {}
     for name, (f, pkg) in known.items():
         mod = _Module(name, f.rel, f.path.name == "__init__.py")
         mod_pkg = name if mod.is_package else pkg
-        mod.events = _events(f.tree, mod_pkg, known)
-        for stmt in _load_time_statements(f.tree.body):
-            mod.bindings.extend((stmt.lineno, n) for n in _bindings(stmt))
-            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name == "__getattr__":
-                mod.has_getattr = True
+        mod.events = _events(f.statements, mod_pkg, known)
+        mod.bindings.extend(f.bindings)
+        if f.has_getattr:
+            mod.has_getattr = True
         graph[name] = mod
     return graph
 
@@ -320,27 +358,31 @@ def _ancestors_in(name: str, members: set[str]) -> list[str]:
     return [m for m in _chain(name)[:-1] if m in members]
 
 
-def find_import_cycles(
+def _find_check(
     src_root: Union[str, Path],
     *,
     package: Optional[str] = None,
     exclude_parts: Iterable[str] = (),
     use_git: Optional[bool] = None,
-) -> tuple[list[Finding], ScanResult]:
-    """``(findings, scan)`` for the package at *src_root*.
-
-    *package* is the dotted name of *src_root*; it defaults to the directory name when *src_root* holds an
-    ``__init__.py`` and to ``""`` otherwise (a ``src/`` directory holding several top-level packages).
-    """
+) -> FileCheck:
     root = Path(src_root)
     if package is None:
         package = root.name if (root / "__init__.py").is_file() else ""
-    scan = scan_python(root, exclude=DEFAULT_EXCLUDE | frozenset(exclude_parts), use_git=use_git)
-    graph = build_import_graph(scan, root, package)
+    files: "list[_FileFacts]" = []
+
+    def visit(parsed: ParsedFile) -> None:
+        files.append(_file_facts(parsed))
+
+    def finish(scan: ScanResult) -> "tuple[list[Finding], ScanResult]":
+        return _cycle_findings(_graph_of(files, root, package), {f.rel: f.first_line for f in files}), scan
+
+    return FileCheck(root, visit, finish, keep_files=True, exclude=DEFAULT_EXCLUDE | frozenset(exclude_parts), use_git=use_git)
+
+
+def _cycle_findings(graph: "dict[str, _Module]", first_lines: "dict[str, str]") -> list[Finding]:
     edges = {name: {e.target for e in mod.events if e.target != name and not _is_implicit_parent(name, e)} for name, mod in graph.items()}
     everything = set(graph)
     findings: list[Finding] = []
-    first_lines = {f.rel: next(iter(f.lines), "") for f in scan}
     for comp in _sccs(edges):
         if len(comp) < 2:
             continue
@@ -367,9 +409,59 @@ def find_import_cycles(
             )
             findings.append(Finding(rel, line, RULE_ORDER, message, key=f"{RULE_ORDER}::{rel}::{target}::{missing_s}"))
     findings.sort(key=lambda f: (f.rule, f.path, f.line))
-    return findings, scan
+    return findings
 
 
+def find_import_cycles(
+    src_root: Union[str, Path],
+    *,
+    package: Optional[str] = None,
+    exclude_parts: Iterable[str] = (),
+    use_git: Optional[bool] = None,
+) -> tuple[list[Finding], ScanResult]:
+    """``(findings, scan)`` for the package at *src_root*.
+
+    *package* is the dotted name of *src_root*; it defaults to the directory name when *src_root* holds an
+    ``__init__.py`` and to ``""`` otherwise (a ``src/`` directory holding several top-level packages).
+    """
+    return run_check(_find_check(src_root, package=package, exclude_parts=exclude_parts, use_git=use_git))
+
+
+def _assert_check(
+    src_root: Union[str, Path],
+    *,
+    package: Optional[str] = None,
+    exclude_parts: Iterable[str] = (),
+    baseline_path: Optional[Union[str, Path]] = None,
+    min_files: int = 1,
+    refresh: Optional[bool] = None,
+    request: Optional[Any] = None,
+    use_git: Optional[bool] = None,
+    allow_unparsed: bool = False,
+) -> FileCheck:
+    def report(result: "tuple[list[Finding], ScanResult]") -> None:
+        findings, scan = result
+        if allow_unparsed:
+            scan.unparsed = []  # the scan is local to this call; only the parse-failure problem is dropped
+        enforce_findings(
+            findings,
+            scan,
+            gate=GATE,
+            flag=REFRESH_FLAG,
+            min_files=min_files,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            request=request,
+            guidance=(
+                "break the cycle (move the shared names to a leaf module both import) or, for import-order, bind the "
+                "names before the import that closes the cycle"
+            ),
+        )
+
+    return _find_check(src_root, package=package, exclude_parts=exclude_parts, use_git=use_git).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_no_import_cycles(
     src_root: Union[str, Path],
     *,
@@ -388,22 +480,18 @@ def assert_no_import_cycles(
     (``REFRESH_FLAG``, or ``PY_CI_SHARED_REFRESH=import-cycles``). A walk under *min_files* fails; unparsed files fail
     unless *allow_unparsed*, which leaves them out of the check.
     """
-    findings, scan = find_import_cycles(src_root, package=package, exclude_parts=exclude_parts, use_git=use_git)
-    if allow_unparsed:
-        scan.unparsed = []  # the scan is local to this call; only the parse-failure problem is dropped
-    enforce_findings(
-        findings,
-        scan,
-        gate=GATE,
-        flag=REFRESH_FLAG,
-        min_files=min_files,
-        baseline_path=baseline_path,
-        refresh=refresh,
-        request=request,
-        guidance=(
-            "break the cycle (move the shared names to a leaf module both import) or, for import-order, bind the "
-            "names before the import that closes the cycle"
-        ),
+    run_check(
+        _assert_check(
+            src_root,
+            package=package,
+            exclude_parts=exclude_parts,
+            baseline_path=baseline_path,
+            min_files=min_files,
+            refresh=refresh,
+            request=request,
+            use_git=use_git,
+            allow_unparsed=allow_unparsed,
+        )
     )
 
 

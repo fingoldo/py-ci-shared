@@ -29,13 +29,15 @@ import ast
 import re
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
-from ._core import Baseline, Finding, nodes_of, scan_python
+from ._core import Baseline, Finding, nodes_of
 from ._core import walk as shared_walk
 from ._core.markers import has_marker
 from ._core.source import code_text, spelled_out
 from ._core.shared_helpers import ASSIGNMENTS, assigned, assigned_names
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile, ScanResult
 
 __all__ = ["RULES", "SUPPRESSION", "assert_ml_api_contracts", "find_ml_api_contracts"]
 
@@ -140,6 +142,25 @@ def _findings_in(tree: ast.Module, rel: str, source: str, lines: list[str]) -> l
     return [f for f in found if not has_marker(lines, SUPPRESSION, f.line)]
 
 
+def _find_check(
+    root: Union[str, Path],
+    *,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    out: list[Finding] = []
+
+    def visit(parsed: ParsedFile) -> None:
+        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source, parsed.lines))
+
+    def finish(scan: ScanResult) -> "list[Finding]":
+        scan.assert_ok(allow_unparsed=allow_unparsed)
+        return sorted(set(out), key=lambda f: (f.path, f.line, f.rule))
+
+    return FileCheck(root, visit, finish, min_files=min_files, use_git=use_git)
+
+
 def find_ml_api_contracts(
     root: Union[str, Path],
     *,
@@ -152,14 +173,31 @@ def find_ml_api_contracts(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that
     cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source, parsed.lines))
-    return sorted(set(out), key=lambda f: (f.path, f.line, f.rule))
+    return run_check(_find_check(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git))
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def report(found: Any) -> "None":
+        guidance = "use best_iteration + 1 as a count; map argmax through classes_; keep __init__ parameters as given; or `# ml-api-ok: <reason>`"
+        if baseline_path is not None:
+            baseline = Baseline(baseline_path, gate="ml_api_contracts", refresh_command="PY_CI_SHARED_REFRESH=ml_api_contracts")
+            baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
+            return
+        if found:
+            raise AssertionError(f"{len(found)} ml-api-contracts finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+
+    return _find_check(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_ml_api_contracts(
     root: Union[str, Path],
     *,
@@ -170,11 +208,4 @@ def assert_ml_api_contracts(
     use_git: Optional[bool] = None,
 ) -> None:
     """Fail on any finding, or with *baseline_path* on any finding the baseline does not accept."""
-    found = find_ml_api_contracts(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
-    guidance = "use best_iteration + 1 as a count; map argmax through classes_; keep __init__ parameters as given; or `# ml-api-ok: <reason>`"
-    if baseline_path is not None:
-        baseline = Baseline(baseline_path, gate="ml_api_contracts", refresh_command="PY_CI_SHARED_REFRESH=ml_api_contracts")
-        baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
-        return
-    if found:
-        raise AssertionError(f"{len(found)} ml-api-contracts finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+    run_check(_assert_check(root, baseline_path=baseline_path, refresh=refresh, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git))

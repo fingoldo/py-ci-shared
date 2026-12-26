@@ -30,11 +30,13 @@ import ast
 import re
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
-from ._core import Baseline, Finding, child_nodes, scan_python, walk
+from ._core import Baseline, Finding, child_nodes, walk
 from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import final_name as _final
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile, ScanResult
 
 __all__ = ["DEFAULT_SINK_NAMES", "DEFAULT_VERIFY_REGEX", "RULE", "assert_verified_then_reopened", "find_reopened_after_verify"]
 
@@ -132,6 +134,28 @@ def _findings_in(tree: ast.Module, rel: str, verify: "re.Pattern[str]", sinks: f
     return out
 
 
+def _find_check(
+    root: Union[str, Path],
+    *,
+    verify_name_regex: str = DEFAULT_VERIFY_REGEX,
+    sink_names: Iterable[str] = DEFAULT_SINK_NAMES,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    pattern, sinks = re.compile(verify_name_regex, re.IGNORECASE), frozenset(sink_names)
+    out: list[Finding] = []
+
+    def visit(parsed: ParsedFile) -> None:
+        out.extend(_findings_in(parsed.tree, parsed.rel, pattern, sinks, parsed.lines))
+
+    def finish(scan: ScanResult) -> "list[Finding]":
+        scan.assert_ok(allow_unparsed=allow_unparsed)
+        return sorted(out, key=lambda f: (f.path, f.line))
+
+    return FileCheck(root, visit, finish, min_files=min_files, use_git=use_git)
+
+
 def find_reopened_after_verify(
     root: Union[str, Path],
     *,
@@ -146,15 +170,37 @@ def find_reopened_after_verify(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that
     cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    pattern, sinks = re.compile(verify_name_regex, re.IGNORECASE), frozenset(sink_names)
-    out: list[Finding] = []
-    for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, pattern, sinks, parsed.lines))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return run_check(
+        _find_check(root, verify_name_regex=verify_name_regex, sink_names=sink_names, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
+    )
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    verify_name_regex: str = DEFAULT_VERIFY_REGEX,
+    sink_names: Iterable[str] = DEFAULT_SINK_NAMES,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def report(found: Any) -> "None":
+        guidance = "read the bytes once, verify those bytes, and load from them; accept one with `# reopen-ok: <reason>`"
+        if baseline_path is not None:
+            baseline = Baseline(baseline_path, gate="verified_then_reopened", refresh_command="PY_CI_SHARED_REFRESH=verified_then_reopened")
+            baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
+            return
+        if found:
+            raise AssertionError(f"{len(found)} verified-then-reopened finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+
+    return _find_check(
+        root, verify_name_regex=verify_name_regex, sink_names=sink_names, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git
+    ).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_verified_then_reopened(
     root: Union[str, Path],
     *,
@@ -167,13 +213,15 @@ def assert_verified_then_reopened(
     use_git: Optional[bool] = None,
 ) -> None:
     """Fail on any verify-then-reopen, or with *baseline_path* on any the baseline does not accept."""
-    found = find_reopened_after_verify(
-        root, verify_name_regex=verify_name_regex, sink_names=sink_names, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git
+    run_check(
+        _assert_check(
+            root,
+            verify_name_regex=verify_name_regex,
+            sink_names=sink_names,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            use_git=use_git,
+        )
     )
-    guidance = "read the bytes once, verify those bytes, and load from them; accept one with `# reopen-ok: <reason>`"
-    if baseline_path is not None:
-        baseline = Baseline(baseline_path, gate="verified_then_reopened", refresh_command="PY_CI_SHARED_REFRESH=verified_then_reopened")
-        baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
-        return
-    if found:
-        raise AssertionError(f"{len(found)} verified-then-reopened finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))

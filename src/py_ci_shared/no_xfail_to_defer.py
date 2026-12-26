@@ -46,12 +46,14 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ScanResult, child_nodes, scan_python
+from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ScanResult, child_nodes
 from ._core.node_index import walk as _fast_walk
 from ._core.shared_helpers import argument, constant_of, name_bindings, value_behind
 from ._core.source import spelled_out
 from ._gate_run import enforce_findings
 from ._toml_compat import tomllib
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile
 
 __all__ = [
     "EXTERNAL_WORDS",
@@ -286,6 +288,45 @@ def _conditional_marker_calls(tree: ast.Module) -> set[int]:
     return out
 
 
+def _find_check(
+    tests_root: Union[str, Path, Iterable[Union[str, Path]]],
+    *,
+    repo_root: Optional[Union[str, Path]] = None,
+    xfail_strict: Optional[bool] = None,
+    external: Iterable[str] = (),
+    exclude_parts: Iterable[str] = (),
+    known_gap_modules: Iterable[str] = KNOWN_GAP_MODULES,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    gap_modules = frozenset(known_gap_modules)
+    if xfail_strict is None:
+        base = Path(repo_root) if repo_root is not None else (Path(tests_root).parent if isinstance(tests_root, (str, Path)) else Path("."))
+        xfail_strict = read_xfail_strict(base)
+    ext = EXTERNAL_WORDS | frozenset(w.lower() for w in external)
+    findings: list[Finding] = []
+
+    def visit(f: ParsedFile) -> None:
+        text = spelled_out(f.source)
+        if not any(word in text for word in _JUDGED_WORDS):
+            return  # every judged construct (xfail, a skip, a known_gap call) spells one of these, under any import alias
+        aliases = ImportAliases.from_tree(f.tree)
+        parents = {id(c): n for n in _fast_walk(f.tree) for c in child_nodes(n)}
+        conditional = _conditional_marker_calls(f.tree)
+        for node in _fast_walk(f.tree):
+            if isinstance(node, ast.Call) and isinstance(parents.get(id(node)), ast.Attribute):
+                continue  # ``pytest.mark.xfail(...).with_args`` and similar: the outer call is judged
+            results = _node_findings(node, f.tree, aliases, parents, xfail_strict, ext, gap_modules)
+            if id(node) in conditional:
+                results = [r for r in results if r[0] != RULE_UNTRACKED]  # attached only under a runtime condition
+            findings.extend(Finding(f.rel, getattr(node, "lineno", 1), rule, message) for rule, message in results)
+
+    def finish(scan: ScanResult) -> "tuple[list[Finding], ScanResult]":
+        findings.sort(key=lambda x: (x.path, x.line, x.rule))
+        return findings, scan
+
+    return FileCheck(tests_root, visit, finish, keep_files=True, exclude=DEFAULT_EXCLUDE | frozenset(exclude_parts), use_git=use_git)
+
+
 def find_xfail_to_defer(
     tests_root: Union[str, Path, Iterable[Union[str, Path]]],
     *,
@@ -301,29 +342,17 @@ def find_xfail_to_defer(
     *xfail_strict* defaults to the repository's ini (``repo_root`` defaults to the parent of a directory *tests_root*).
     *known_gap_modules* are the dotted names of the consumer's own modules defining ``known_gap`` (see the module docstring).
     """
-    gap_modules = frozenset(known_gap_modules)
-    if xfail_strict is None:
-        base = Path(repo_root) if repo_root is not None else (Path(tests_root).parent if isinstance(tests_root, (str, Path)) else Path("."))
-        xfail_strict = read_xfail_strict(base)
-    ext = EXTERNAL_WORDS | frozenset(w.lower() for w in external)
-    scan = scan_python(tests_root, exclude=DEFAULT_EXCLUDE | frozenset(exclude_parts), use_git=use_git)
-    findings: list[Finding] = []
-    for f in scan:
-        text = spelled_out(f.source)
-        if not any(word in text for word in _JUDGED_WORDS):
-            continue  # every judged construct (xfail, a skip, a known_gap call) spells one of these, under any import alias
-        aliases = ImportAliases.from_tree(f.tree)
-        parents = {id(c): n for n in _fast_walk(f.tree) for c in child_nodes(n)}
-        conditional = _conditional_marker_calls(f.tree)
-        for node in _fast_walk(f.tree):
-            if isinstance(node, ast.Call) and isinstance(parents.get(id(node)), ast.Attribute):
-                continue  # ``pytest.mark.xfail(...).with_args`` and similar: the outer call is judged
-            results = _node_findings(node, f.tree, aliases, parents, xfail_strict, ext, gap_modules)
-            if id(node) in conditional:
-                results = [r for r in results if r[0] != RULE_UNTRACKED]  # attached only under a runtime condition
-            findings.extend(Finding(f.rel, getattr(node, "lineno", 1), rule, message) for rule, message in results)
-    findings.sort(key=lambda x: (x.path, x.line, x.rule))
-    return findings, scan
+    return run_check(
+        _find_check(
+            tests_root,
+            repo_root=repo_root,
+            xfail_strict=xfail_strict,
+            external=external,
+            exclude_parts=exclude_parts,
+            known_gap_modules=known_gap_modules,
+            use_git=use_git,
+        )
+    )
 
 
 def _judge_skip(call: Optional[ast.Call], tree: ast.AST, label: str, external: frozenset[str]) -> list[tuple[str, str]]:
@@ -369,6 +398,49 @@ def _node_findings(
     return []
 
 
+def _assert_check(
+    tests_root: Union[str, Path, Iterable[Union[str, Path]]],
+    *,
+    baseline_path: Optional[Union[str, Path]] = None,
+    repo_root: Optional[Union[str, Path]] = None,
+    xfail_strict: Optional[bool] = None,
+    external: Iterable[str] = (),
+    exclude_parts: Iterable[str] = (),
+    known_gap_modules: Iterable[str] = KNOWN_GAP_MODULES,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    refresh: Optional[bool] = None,
+    request: Optional[Any] = None,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def report(result: Any) -> "None":
+        findings, scan = result
+        if allow_unparsed:
+            scan.unparsed = []
+        enforce_findings(
+            findings,
+            scan,
+            gate=GATE,
+            flag=REFRESH_FLAG,
+            min_files=min_files,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            request=request,
+            guidance="fix the bug instead; an xfail needs strict=True and a reason naming the external limit or a tracked issue",
+        )
+
+    return _find_check(
+        tests_root,
+        repo_root=repo_root,
+        xfail_strict=xfail_strict,
+        external=external,
+        exclude_parts=exclude_parts,
+        known_gap_modules=known_gap_modules,
+        use_git=use_git,
+    ).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_no_xfail_to_defer(
     tests_root: Union[str, Path, Iterable[Union[str, Path]]],
     *,
@@ -386,25 +458,19 @@ def assert_no_xfail_to_defer(
 ) -> None:
     """Fail on a finding not accepted by *baseline_path* (the free-text rule is meant to be ratcheted). Missing
     baseline fails; refresh with ``REFRESH_FLAG`` or ``PY_CI_SHARED_REFRESH=xfail``."""
-    findings, scan = find_xfail_to_defer(
-        tests_root,
-        repo_root=repo_root,
-        xfail_strict=xfail_strict,
-        external=external,
-        exclude_parts=exclude_parts,
-        known_gap_modules=known_gap_modules,
-        use_git=use_git,
-    )
-    if allow_unparsed:
-        scan.unparsed = []
-    enforce_findings(
-        findings,
-        scan,
-        gate=GATE,
-        flag=REFRESH_FLAG,
-        min_files=min_files,
-        baseline_path=baseline_path,
-        refresh=refresh,
-        request=request,
-        guidance="fix the bug instead; an xfail needs strict=True and a reason naming the external limit or a tracked issue",
+    run_check(
+        _assert_check(
+            tests_root,
+            baseline_path=baseline_path,
+            repo_root=repo_root,
+            xfail_strict=xfail_strict,
+            external=external,
+            exclude_parts=exclude_parts,
+            known_gap_modules=known_gap_modules,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            refresh=refresh,
+            request=request,
+            use_git=use_git,
+        )
     )

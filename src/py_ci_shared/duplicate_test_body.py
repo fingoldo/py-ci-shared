@@ -24,9 +24,11 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
-from ._core import Baseline, Finding, scan_python, walk
+from ._core import Baseline, Finding, walk
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile, ScanResult
 
 __all__ = ["RULE", "assert_no_duplicate_test_bodies", "find_duplicate_test_bodies"]
 
@@ -94,6 +96,26 @@ def _findings_in(tree: ast.Module, rel: str, min_dump_chars: int) -> list:
     return out
 
 
+def _find_check(
+    root: Union[str, Path],
+    *,
+    min_dump_chars: int = DEFAULT_MIN_DUMP_CHARS,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    out: list[Finding] = []
+
+    def visit(parsed: ParsedFile) -> None:
+        out.extend(_findings_in(parsed.tree, parsed.rel, min_dump_chars))
+
+    def finish(scan: ScanResult) -> "list[Finding]":
+        scan.assert_ok(allow_unparsed=allow_unparsed)
+        return sorted(out, key=lambda f: (f.path, f.line))
+
+    return FileCheck(root, visit, finish, min_files=min_files, use_git=use_git)
+
+
 def find_duplicate_test_bodies(
     root: Union[str, Path],
     *,
@@ -107,14 +129,32 @@ def find_duplicate_test_bodies(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that
     cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, min_dump_chars))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return run_check(_find_check(root, min_dump_chars=min_dump_chars, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git))
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    min_dump_chars: int = DEFAULT_MIN_DUMP_CHARS,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def report(found: Any) -> "None":
+        guidance = "edit the copy to test the case its name promises, or delete it"
+        if baseline_path is not None:
+            baseline = Baseline(baseline_path, gate="duplicate_test_body", refresh_command="PY_CI_SHARED_REFRESH=duplicate_test_body")
+            baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
+            return
+        if found:
+            raise AssertionError(f"{len(found)} duplicate-test-body finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+
+    return _find_check(root, min_dump_chars=min_dump_chars, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_no_duplicate_test_bodies(
     root: Union[str, Path],
     *,
@@ -126,11 +166,14 @@ def assert_no_duplicate_test_bodies(
     use_git: Optional[bool] = None,
 ) -> None:
     """Fail on any copied test twin, or with *baseline_path* on any the baseline does not accept."""
-    found = find_duplicate_test_bodies(root, min_dump_chars=min_dump_chars, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
-    guidance = "edit the copy to test the case its name promises, or delete it"
-    if baseline_path is not None:
-        baseline = Baseline(baseline_path, gate="duplicate_test_body", refresh_command="PY_CI_SHARED_REFRESH=duplicate_test_body")
-        baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
-        return
-    if found:
-        raise AssertionError(f"{len(found)} duplicate-test-body finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+    run_check(
+        _assert_check(
+            root,
+            min_dump_chars=min_dump_chars,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            use_git=use_git,
+        )
+    )

@@ -19,11 +19,13 @@ import os
 import re
 from collections.abc import Iterable, Iterator
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
-from ._core import ImportAliases, scan_python
+from ._core import ImportAliases
 from ._core.node_index import walk as _fast_walk
 from ._core.shared_helpers import value_behind
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile, ScanResult
 
 logger = logging.getLogger(__name__)
 
@@ -86,20 +88,16 @@ def _common_root(files: list[Path]) -> Optional[Path]:
         return None
 
 
-def fail_message_problems(
+def _fail_message_problems_check(
     files: Iterable[Path], *, pattern: re.Pattern[str] = ACTIONABLE_RE, root: Optional[Path] = None, allow_unparsed: bool = False
-) -> tuple[int, list[str]]:
-    """``(calls audited, ["path:line -> text", ...])`` for static messages the pattern does not accept.
-
-    Paths are relative to *root* (default: the files' common directory). A file that cannot be parsed is itself a
-    problem, never skipped.
-    """
+) -> FileCheck:
     paths = [Path(p) for p in files]
     base = root if root is not None else _common_root(paths)
-    scan = scan_python([p.resolve() for p in paths], root=base.resolve() if base is not None else None)
     audited = 0
-    bad: list[str] = [f"{u.rel}:{u.line} ({u.kind}: {u.message})" for u in (() if allow_unparsed else scan.unparsed)]
-    for parsed in scan:
+    bad: list[str] = []
+
+    def visit(parsed: ParsedFile) -> None:
+        nonlocal audited
         for line, text, dynamic in _fail_calls(parsed.tree):
             audited += 1
             if dynamic:
@@ -108,9 +106,54 @@ def fail_message_problems(
                 bad.append(f"{parsed.rel}:{line} (empty message)")
             elif not pattern.search(text):
                 bad.append(f"{parsed.rel}:{line} -> {text[:80]!r}")
-    return audited, bad
+
+    def finish(scan: ScanResult) -> "tuple[int, list[str]]":
+        unread = [f"{u.rel}:{u.line} ({u.kind}: {u.message})" for u in (() if allow_unparsed else scan.unparsed)]
+        return audited, unread + bad
+
+    return FileCheck(
+        [p.resolve() for p in paths],
+        visit,
+        finish,
+        rel_root=None if base is None else base.resolve(),
+    )
 
 
+def fail_message_problems(
+    files: Iterable[Path], *, pattern: re.Pattern[str] = ACTIONABLE_RE, root: Optional[Path] = None, allow_unparsed: bool = False
+) -> tuple[int, list[str]]:
+    """``(calls audited, ["path:line -> text", ...])`` for static messages the pattern does not accept.
+
+    Paths are relative to *root* (default: the files' common directory). A file that cannot be parsed is itself a
+    problem, never skipped.
+    """
+    return run_check(_fail_message_problems_check(files, pattern=pattern, root=root, allow_unparsed=allow_unparsed))
+
+
+def _assert_check(
+    meta_dir: Path,
+    *,
+    pattern: re.Pattern[str] = ACTIONABLE_RE,
+    exclude: Iterable[str] = (),
+    min_audited: int = 1,
+    allow_unparsed: bool = False,
+) -> FileCheck:
+    import pytest
+
+    skip = set(exclude)
+    files = sorted(p for p in meta_dir.glob("test_*.py") if p.name not in skip)
+
+    def report(result: Any) -> "None":
+        audited, bad = result
+        if audited < min_audited:
+            pytest.fail(f"only {audited} pytest.fail call(s) found under {meta_dir}; Check the collector -- it has stopped finding them")
+        if bad:
+            pytest.fail("pytest.fail message(s) that do not say what to do. Improve each with a fix verb or a <placeholder>:\n  " + "\n  ".join(bad[:30]))
+
+    return _fail_message_problems_check(files, pattern=pattern, root=meta_dir, allow_unparsed=allow_unparsed).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_fail_messages_actionable(
     meta_dir: Path,
     *,
@@ -121,12 +164,4 @@ def assert_fail_messages_actionable(
 ) -> None:
     """Fail on a ``pytest.fail`` message under *meta_dir* with no fix verb and no placeholder, or a file that cannot
     be parsed."""
-    import pytest
-
-    skip = set(exclude)
-    files = sorted(p for p in meta_dir.glob("test_*.py") if p.name not in skip)
-    audited, bad = fail_message_problems(files, pattern=pattern, root=meta_dir, allow_unparsed=allow_unparsed)
-    if audited < min_audited:
-        pytest.fail(f"only {audited} pytest.fail call(s) found under {meta_dir}; Check the collector -- it has stopped finding them")
-    if bad:
-        pytest.fail("pytest.fail message(s) that do not say what to do. Improve each with a fix verb or a <placeholder>:\n  " + "\n  ".join(bad[:30]))
+    run_check(_assert_check(meta_dir, pattern=pattern, exclude=exclude, min_audited=min_audited, allow_unparsed=allow_unparsed))
