@@ -22,7 +22,7 @@ from typing import Any, Callable, Optional, TypeVar, Union
 from .corpus import DEFAULT_EXCLUDE, iter_files, relative_posix
 from .errors import CorpusError, EmptyScanError, SourceError, UnparsedFilesError
 from .findings import UNPARSED_RULE, Finding
-from .lockstep import in_step, paced
+from .lockstep import in_step, paced, shared_path
 from .memory import TREE_BYTES_PER_SOURCE_BYTE, parse_cache_budget_bytes
 from .source import parse_source, read_named_text, resolve_cached, text_lines
 
@@ -252,7 +252,9 @@ def scan_python(
                     pairs.append((found_path, found_base))
         pairs.sort(key=lambda pr: pr[0])
     result = ScanResult(root=rel_root, min_files=min_files)
-    lazy = _corpus_exceeds_parse_budget(path for path, _ in pairs)
+    pairs = [(shared_path(path), base) for path, base in pairs]
+    # In step every gate is part way through its corpus at once, so trees held by the results would add up to the whole corpus however small each one is.
+    lazy = in_step() or _corpus_exceeds_parse_budget(path for path, _ in pairs)
     last_read = _LastRead()
     with _collection_paused():
         for path, rel_base in paced(pairs, lambda pair: pair[0]):

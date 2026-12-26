@@ -134,3 +134,11 @@ def test_a_scan_in_step_leaves_the_garbage_collector_on(tmp_path):
     for outcome in lockstep.run_in_step({"gate": gate, "probe": probe}).values():
         outcome.result()
     assert seen == [True, True, True]
+
+
+def test_the_results_of_a_shared_pass_hold_no_trees_and_share_the_paths(tmp_path):
+    root = _corpus(tmp_path)
+    results = lockstep.run_in_step({name: lambda: scan_python(root, use_git=False) for name in ("a", "b")})
+    first, second = (results[name].result() for name in ("a", "b"))
+    assert [type(parsed).__name__ for parsed in first.files] == ["LazyParsedFile"] * 4
+    assert all(one.path is two.path for one, two in zip(first.files, second.files))

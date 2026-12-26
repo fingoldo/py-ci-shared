@@ -39,6 +39,15 @@ class Outcome:
         return self.value
 
 
+# One Path object per file while a shared pass runs: every gate lists the corpus itself and keeps the list in its result.
+_shared_paths: "dict[str, Any]" = {}
+
+
+def shared_path(path: "_T") -> "_T":
+    """The object every gate of the running pass uses for *path*; *path* itself outside a pass."""
+    return _shared_paths.setdefault(os.fspath(path), path) if in_step() else path  # type: ignore[arg-type]
+
+
 def in_step() -> bool:
     """Whether the caller is a gate of a running :func:`run_in_step`."""
     return greenlet is not None and hasattr(greenlet.getcurrent(), "enter_loop")
@@ -99,8 +108,11 @@ def run_in_step(calls: Mapping[str, Callable[[], Any]]) -> dict[str, Outcome]:
 
     for name, call in calls.items():
         start(name, call)
-    while queue:
-        heapq.heappop(queue)[2].switch()
+    try:
+        while queue:
+            heapq.heappop(queue)[2].switch()
+    finally:
+        _shared_paths.clear()
     return {name: outcomes[name] for name in calls}
 
 
