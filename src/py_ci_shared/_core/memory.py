@@ -20,6 +20,8 @@ logger = logging.getLogger(__name__)
 TREE_BYTES_PER_SOURCE_BYTE = 55
 #: Resident bytes of a bare worker process (interpreter, the audit modules, a few caches) before it parses anything.
 WORKER_BASE_BYTES = 400 * 2**20
+#: Parse cache budget when ``PY_CI_SHARED_PARSE_CACHE_MB`` is not set. A file that does not fit is parsed again, which costs less than the gigabytes a whole corpus holds.
+DEFAULT_PARSE_CACHE_BYTES = 512 * 2**20
 
 
 @functools.lru_cache(maxsize=1)
@@ -49,7 +51,7 @@ def available_memory_bytes() -> Optional[int]:
 def parse_cache_budget_bytes() -> Optional[int]:
     """Bytes the parse cache and the tables derived from it may hold before what was used longest ago goes: ``PY_CI_SHARED_PARSE_CACHE_MB`` when set (``0``
     or negative: no limit),
-    else half of the physical memory capped at 8 GiB, or ``None`` (no limit) when the host memory is unknown. A value that is not a number is reported and
+    else :data:`DEFAULT_PARSE_CACHE_BYTES`, or half of the physical memory on a host where that is less, or ``None`` (no limit) when the host memory is unknown. A value that is not a number is reported and
     ignored."""
     mb = env_number("PY_CI_SHARED_PARSE_CACHE_MB", int, unit="a whole number of megabytes", instead="the default budget is used")
     if mb is not None:
@@ -57,7 +59,7 @@ def parse_cache_budget_bytes() -> Optional[int]:
     total = total_memory_bytes()
     if total is None:
         return None
-    return min(total // 2, 8 * 2**30)
+    return min(total // 2, DEFAULT_PARSE_CACHE_BYTES)
 
 
 def workers_that_fit(corpus_bytes: int, margin_bytes: int = 512 * 2**20) -> Optional[int]:

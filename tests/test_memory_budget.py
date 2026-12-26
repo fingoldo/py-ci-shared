@@ -38,17 +38,17 @@ def _corpus(root: Path, files: int, lines: int) -> list:
     return out
 
 
-def test_the_budget_comes_from_the_variable_or_half_the_memory_capped_at_8_gib(monkeypatch):
-    """``PY_CI_SHARED_PARSE_CACHE_MB`` wins (zero or less means no limit); without it half of the physical memory up to 8 GiB; an unknown memory means no limit."""
+def test_the_budget_comes_from_the_variable_or_is_512_mib_and_never_above_half_the_memory(monkeypatch):
+    """``PY_CI_SHARED_PARSE_CACHE_MB`` wins (zero or less means no limit); without it 512 MiB, or half of the physical memory if that is less; an unknown memory means no limit."""
     monkeypatch.setenv("PY_CI_SHARED_PARSE_CACHE_MB", "64")
     assert memory.parse_cache_budget_bytes() == 64 * 2**20
     monkeypatch.setenv("PY_CI_SHARED_PARSE_CACHE_MB", "0")
     assert memory.parse_cache_budget_bytes() is None
     monkeypatch.setenv("PY_CI_SHARED_PARSE_CACHE_MB", "")
-    monkeypatch.setattr(memory, "total_memory_bytes", lambda: 8 * 2**30)
-    assert memory.parse_cache_budget_bytes() == 4 * 2**30
     monkeypatch.setattr(memory, "total_memory_bytes", lambda: 64 * 2**30)
-    assert memory.parse_cache_budget_bytes() == 8 * 2**30
+    assert memory.parse_cache_budget_bytes() == 512 * 2**20
+    monkeypatch.setattr(memory, "total_memory_bytes", lambda: 2**29)
+    assert memory.parse_cache_budget_bytes() == 2**28
     monkeypatch.setattr(memory, "total_memory_bytes", lambda: None)
     assert memory.parse_cache_budget_bytes() is None
 
@@ -289,7 +289,7 @@ def test_a_malformed_budget_means_the_default_and_is_said_once(monkeypatch, capl
     monkeypatch.setenv("PY_CI_SHARED_PARSE_CACHE_MB", "2GB")
     env_values._say_once.cache_clear()
     with caplog.at_level("WARNING"):
-        assert [memory.parse_cache_budget_bytes() for _ in range(3)] == [4 * 2**30] * 3
+        assert [memory.parse_cache_budget_bytes() for _ in range(3)] == [512 * 2**20] * 3
     assert [r.getMessage() for r in caplog.records if "PY_CI_SHARED_PARSE_CACHE_MB" in r.getMessage()] == [
         "PY_CI_SHARED_PARSE_CACHE_MB='2GB' is not a whole number of megabytes; the default budget is used"
     ]

@@ -2,6 +2,10 @@
 
 Milestones only; the commit log has the detail. Versions are the release tags (`vX.Y.Z`).
 
+## Unreleased (next: 1.23.32)
+
+- The parse cache holds 512 MiB by default instead of half of the memory up to 8 GiB; `PY_CI_SHARED_PARSE_CACHE_MB` raises it.
+
 ## 1.23.31
 
 - New gate `sensitive_reexports`: flags a relative import of a name that the target module got by importing a sensitive library, which other gates cannot resolve.

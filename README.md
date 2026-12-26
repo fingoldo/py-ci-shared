@@ -589,7 +589,7 @@ A switch is on for `1`, `true`, `yes` or `on`. A value that is no switch word or
 | `GIT_PREFIX` | Set by git for a hook or an alias: the folder it was called from. `safe_precommit` reads the file names it is given from there. |
 | `PY_CI_SHARED_GIT_TIMEOUT_S` | Seconds that one git command may take (120). Here a value that is no number is an error. |
 | `PY_CI_SHARED_MAX_SCANNED_BYTES` | The largest source file that is read, in bytes (16777216). A larger one is reported as unread. |
-| `PY_CI_SHARED_PARSE_CACHE_MB` | Memory for parsed files, in MiB: half of the machine's memory up to 8192; `0` is no limit. |
+| `PY_CI_SHARED_PARSE_CACHE_MB` | Memory for parsed files, in MiB: 512, or half of the machine's memory if that is less; `0` is no limit. |
 | `PY_CI_SHARED_AUDIT_MAX_WORKERS` | The most worker processes of the code audit; `1` runs it in one process. Default: what fits in the free memory. |
 | `PY_CI_SHARED_AUDIT_POOL_MIN_BYTES` | The code audit starts worker processes from this many bytes of source on (65536). |
 | `PY_CI_SHARED_SYMBOL_CACHE_DIR` | Where the names defined in a repository are kept between runs (`~/.cache/py-ci-shared`). |

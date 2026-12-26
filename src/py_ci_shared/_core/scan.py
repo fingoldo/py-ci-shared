@@ -272,7 +272,7 @@ def _size_or_zero(path: Path) -> int:
 
 
 def _corpus_exceeds_parse_budget(paths: Iterable[Path]) -> bool:
-    """Whether the trees of ``paths`` would not fit the parse cache budget (``PY_CI_SHARED_PARSE_CACHE_MB``, else half of the host memory), judged by source size."""
+    """Whether the trees of ``paths`` would not fit the parse cache budget (``PY_CI_SHARED_PARSE_CACHE_MB``, else ``memory.DEFAULT_PARSE_CACHE_BYTES``), judged by source size."""
     budget = parse_cache_budget_bytes()
     if budget is None:
         return False
