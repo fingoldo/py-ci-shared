@@ -58,8 +58,9 @@ from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import Baseline, CorpusError, Finding, UnparsedFilesError, scan_python
+from ._core import Baseline, CorpusError, Finding, ParsedFile, ScanResult, UnparsedFilesError
 from ._core.gate_contract import check_scan
+from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.shared_helpers import normalize_distribution_name as norm
 from ._import_graph import Declared, Loader, ModuleIndex, Needed, Sources, read_declared
 from ._import_names import distributions, installed_top_levels
@@ -114,6 +115,57 @@ def _reachable(base: Path, loader: Loader, modules: Sequence[str]) -> frozenset[
     return frozenset(loader.load(starts).parents)
 
 
+def _find_check(
+    root: Union[str, Path],
+    *,
+    packages: Optional[Sequence[Union[str, Path]]] = None,
+    pyproject: Optional[Union[str, Path]] = None,
+    name_map: Optional[Mapping[str, Any]] = None,
+    ignore: Iterable[str] = DEFAULT_IGNORE,
+    extra_namespaces: Optional[Mapping[str, Iterable[str]]] = None,
+    reachable_from: Optional[Sequence[str]] = None,
+    flag_undeclared: bool = True,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    base = Path(root)
+    toml = Path(pyproject) if pyproject is not None else base / "pyproject.toml"
+    declared = read_declared(base, toml)
+    pkgs = _package_dirs(base, packages)
+    if not pkgs:
+        raise CorpusError(f"no package directory found under {base} (looked for src/<pkg> and top-level directories with __init__.py); pass packages=")
+    skipped = tuple(ignore)
+    table = dict(name_map or {})
+    namespaces = {fragment: frozenset(names) for fragment, names in (extra_namespaces or {}).items()}
+    unread: list[str] = []
+    loader, sources = _core_only(base, pkgs, declared, table, unread)
+
+    def visit(parsed: ParsedFile) -> None:
+        path = parsed.path.resolve()
+        loads = sources.settled(path, parsed.source, parsed.tree, loader.env_with)
+        if loads is not None:
+            sources.seed(path, loads)
+
+    def finish(scan: ScanResult) -> list[Finding]:
+        check_scan(scan, min_files=min_files, allow_unparsed=allow_unparsed)
+        reached = _reachable(base, loader, reachable_from) if reachable_from is not None else None
+        findings: list[Finding] = []
+        for parsed in scan.files:
+            path = parsed.path.resolve()
+            if any(fragment in f"/{parsed.rel}" for fragment in skipped) or (reached is not None and path not in reached):
+                continue
+            allowed = frozenset({declared.project.replace("-", "_")}).union(*(names for fragment, names in namespaces.items() if fragment in parsed.rel))
+            needs = [need for need in loader.steps(path)[0] if need.module.partition(".")[0] not in allowed]
+            findings.extend(_module_findings(parsed.rel, needs, declared, table, flag_undeclared))
+        if unread and not allow_unparsed:
+            raise UnparsedFilesError(f"{len(unread)} file(s) that the packages load could not be read:\n  " + "\n  ".join(unread))
+        return sorted(findings, key=lambda f: (f.path, f.line, f.message))
+
+    return FileCheck(pkgs, visit, finish, rel_root=base, min_files=min_files, use_git=use_git, keep_files=True)
+
+
+@checked_per_file(_find_check)
 def find_unguarded_optional_imports(
     root: Union[str, Path],
     *,
@@ -133,34 +185,24 @@ def find_unguarded_optional_imports(
     Raises ``CorpusError`` when no package directory is found, ``EmptyScanError`` below *min_files* parsed modules and
     ``UnparsedFilesError`` for a module (or the pyproject) that cannot be read, unless *allow_unparsed* for the modules.
     """
-    base = Path(root)
-    toml = Path(pyproject) if pyproject is not None else base / "pyproject.toml"
-    declared = read_declared(base, toml)
-    pkgs = _package_dirs(base, packages)
-    if not pkgs:
-        raise CorpusError(f"no package directory found under {base} (looked for src/<pkg> and top-level directories with __init__.py); pass packages=")
-    scan = scan_python(pkgs, root=base, use_git=use_git)
-    check_scan(scan, min_files=min_files, allow_unparsed=allow_unparsed)
-    skipped = tuple(ignore)
-    table = dict(name_map or {})
-    namespaces = {fragment: frozenset(names) for fragment, names in (extra_namespaces or {}).items()}
-    unread: list[str] = []
-    loader = _core_only(base, pkgs, declared, table, unread)
-    reached = _reachable(base, loader, reachable_from) if reachable_from is not None else None
-    findings: list[Finding] = []
-    for parsed in scan:
-        path = parsed.path.resolve()
-        if any(fragment in f"/{parsed.rel}" for fragment in skipped) or (reached is not None and path not in reached):
-            continue
-        allowed = frozenset({declared.project.replace("-", "_")}).union(*(names for fragment, names in namespaces.items() if fragment in parsed.rel))
-        needs = [need for need in loader.steps(path)[0] if need.module.partition(".")[0] not in allowed]
-        findings.extend(_module_findings(parsed.rel, needs, declared, table, flag_undeclared))
-    if unread and not allow_unparsed:
-        raise UnparsedFilesError(f"{len(unread)} file(s) that the packages load could not be read:\n  " + "\n  ".join(unread))
-    return sorted(findings, key=lambda f: (f.path, f.line, f.message))
+    return run_check(
+        _find_check(
+            root,
+            packages=packages,
+            pyproject=pyproject,
+            name_map=name_map,
+            ignore=ignore,
+            extra_namespaces=extra_namespaces,
+            reachable_from=reachable_from,
+            flag_undeclared=flag_undeclared,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            use_git=use_git,
+        )
+    )
 
 
-def _core_only(base: Path, pkgs: Sequence[Path], declared: Declared, table: Mapping[str, Any], unread: list[str]) -> Loader:
+def _core_only(base: Path, pkgs: Sequence[Path], declared: Declared, table: Mapping[str, Any], unread: list[str]) -> tuple[Loader, Sources]:
     """Loads the modules of the project where only its core dependencies are installed, on any Python and system."""
 
     def is_core(module: str) -> bool:
@@ -171,7 +213,7 @@ def _core_only(base: Path, pkgs: Sequence[Path], declared: Declared, table: Mapp
 
     index = ModuleIndex([base, base / "src", *(p.parent for p in pkgs)], is_declared)
     sources = Sources(index, lambda path, exc: unread.append(f"{path}: {exc.kind}: {exc.message}"))
-    return Loader(sources, index, is_core, exact=False)
+    return Loader(sources, index, is_core, exact=False), sources
 
 
 def _module_findings(rel: str, needs: Sequence[Needed], declared: Declared, table: Mapping[str, Any], flag_undeclared: bool) -> list[Finding]:
@@ -197,6 +239,49 @@ def _module_findings(rel: str, needs: Sequence[Needed], declared: Declared, tabl
     return out
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    packages: Optional[Sequence[Union[str, Path]]] = None,
+    pyproject: Optional[Union[str, Path]] = None,
+    name_map: Optional[Mapping[str, Any]] = None,
+    ignore: Iterable[str] = DEFAULT_IGNORE,
+    extra_namespaces: Optional[Mapping[str, Iterable[str]]] = None,
+    reachable_from: Optional[Sequence[str]] = None,
+    flag_undeclared: bool = True,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def report(found: list[Finding]) -> None:
+        guidance = "import it lazily, guard it with try/except ImportError, or mark the line `# optional-import-ok: <reason>`"
+        if baseline_path is not None:
+            baseline = Baseline(baseline_path, gate="optional_imports_guarded", refresh_command="PY_CI_SHARED_REFRESH=optional_imports_guarded")
+            baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
+            return
+        if found:
+            raise AssertionError(
+                f"{len(found)} module-level import(s) of an optional package without a guard; {guidance}:\n  " + "\n  ".join(f.render() for f in found)
+            )
+
+    return _find_check(
+        root,
+        packages=packages,
+        pyproject=pyproject,
+        name_map=name_map,
+        ignore=ignore,
+        extra_namespaces=extra_namespaces,
+        reachable_from=reachable_from,
+        flag_undeclared=flag_undeclared,
+        min_files=min_files,
+        allow_unparsed=allow_unparsed,
+        use_git=use_git,
+    ).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_optional_imports_guarded(
     root: Union[str, Path],
     *,
@@ -214,25 +299,20 @@ def assert_optional_imports_guarded(
     use_git: Optional[bool] = None,
 ) -> None:
     """Fail on any unguarded module-level optional import, or with *baseline_path* on any the baseline does not accept."""
-    found = find_unguarded_optional_imports(
-        root,
-        packages=packages,
-        pyproject=pyproject,
-        name_map=name_map,
-        ignore=ignore,
-        extra_namespaces=extra_namespaces,
-        reachable_from=reachable_from,
-        flag_undeclared=flag_undeclared,
-        min_files=min_files,
-        allow_unparsed=allow_unparsed,
-        use_git=use_git,
-    )
-    guidance = "import it lazily, guard it with try/except ImportError, or mark the line `# optional-import-ok: <reason>`"
-    if baseline_path is not None:
-        baseline = Baseline(baseline_path, gate="optional_imports_guarded", refresh_command="PY_CI_SHARED_REFRESH=optional_imports_guarded")
-        baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
-        return
-    if found:
-        raise AssertionError(
-            f"{len(found)} module-level import(s) of an optional package without a guard; {guidance}:\n  " + "\n  ".join(f.render() for f in found)
+    run_check(
+        _assert_check(
+            root,
+            packages=packages,
+            pyproject=pyproject,
+            name_map=name_map,
+            ignore=ignore,
+            extra_namespaces=extra_namespaces,
+            reachable_from=reachable_from,
+            flag_undeclared=flag_undeclared,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            use_git=use_git,
         )
+    )
