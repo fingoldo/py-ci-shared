@@ -12,6 +12,7 @@ from __future__ import annotations
 import heapq
 import itertools
 import os
+import traceback
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any, Optional, TypeVar
@@ -54,6 +55,7 @@ def _run_one(call: Callable[[], Any]) -> Outcome:
     except (KeyboardInterrupt, SystemExit):
         raise
     except BaseException as exc:  # pytest.fail raises outside Exception; the caller of this gate gets it from Outcome.result
+        traceback.clear_frames(exc.__traceback__)  # the locals of a failed gate hold its trees until its test reports
         return Outcome(error=exc)
 
 
