@@ -51,12 +51,14 @@ from collections import Counter
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Optional, Union
+from typing import Any, Callable, NamedTuple, Optional, Union
 
-from ._core import ImportAliases, SourceError, child_nodes, parse_file, parse_source, relative_posix, walk
+from ._core import ImportAliases, ParsedFile, ScanResult, SourceError, child_nodes, parse_file, relative_posix, walk
 from ._core import walk as shared_walk
 from ._core.call_names import func_name as _call_name
+from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.shared_helpers import assigned, union_members
+from ._core.scan import SourceProblem
 
 __all__ = ["BOUND_NAMES", "assert_optionals_test_for_none", "find_attribute_truthiness_tests", "find_truthiness_tests", "finding_key"]
 
@@ -210,6 +212,59 @@ def _scan_function(fn: _FuncLike, inherited: "frozenset[str]", rel: str, out: "l
         _scan_function(inner, frozenset(optional), rel, out, aliases)
 
 
+def _rel_of(path: Path, repo_root: Optional[Path]) -> str:
+    return relative_posix(path, repo_root) if repo_root is not None else path.name
+
+
+def _truthiness_of(tree: ast.Module, rel: str) -> list[str]:
+    """What :func:`find_truthiness_tests` reports for the file of *tree*."""
+    out: list[str] = []
+    aliases = ImportAliases.from_tree(tree)
+    for node in tree.body:
+        for fn in [node] if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) else _nested(node):
+            _scan_function(fn, frozenset(), rel, out, aliases)
+    return sorted(out)
+
+
+def _unparsed_problem(path: Path, rel: str) -> str:
+    """The finding for a path that the pass could not be given (no such file): what reading it says."""
+    try:
+        parse_file(path)
+    except SourceError as exc:
+        logger.debug("could not parse file, reported as a problem: %s", type(exc).__name__)
+        return f"{rel}:{(exc.line if exc.line is not None else 1)}: {exc.kind}: {exc.message}"
+    raise AssertionError(f"{path} appeared while the check was running")
+
+
+def _files_check(paths: "list[Path]", of_file: "Callable[[ParsedFile], Any]", report: "Callable[[list[Any]], Any]") -> FileCheck:
+    """A check over exactly *paths*: ``report`` gets, for each of them in the order given (repeats too), what *of_file* said, or the
+    :class:`~py_ci_shared._core.source.SourceProblem` of a file that cannot be parsed, or None for one that is no file."""
+    got: "dict[Path, Any]" = {}
+
+    def visit(parsed: ParsedFile) -> None:
+        got[parsed.path.resolve()] = of_file(parsed)
+
+    def finish(scan: ScanResult) -> Any:
+        got.update({problem.path.resolve(): problem for problem in scan.unparsed})
+        return report([got.get(path.resolve()) for path in paths])
+
+    return FileCheck([path for path in paths if path.is_file()], visit, finish, min_files=0)
+
+
+def _findings_of(path: Path, rel: str, got: Any) -> list[str]:
+    if got is None:
+        return [_unparsed_problem(path, rel)]
+    if isinstance(got, SourceProblem):
+        return [f"{rel}:{(got.line if got.line is not None else 1)}: {got.kind}: {got.message}"]
+    return list(got)
+
+
+def _find_check(path: Path, *, repo_root: Optional[Path] = None) -> FileCheck:
+    rel = _rel_of(path, repo_root)
+    return _files_check([path], lambda parsed: _truthiness_of(parsed.tree, rel), lambda got: _findings_of(path, rel, got[0]))
+
+
+@checked_per_file(_find_check)
 def find_truthiness_tests(path: Path, *, repo_root: Optional[Path] = None) -> list[str]:
     """Report ``if param:`` / ``not param`` / ``param and ...`` (in ``if``, ``while``, ``assert``, a conditional
     expression or a comprehension filter) where *param* is an optional number.
@@ -217,18 +272,7 @@ def find_truthiness_tests(path: Path, *, repo_root: Optional[Path] = None) -> li
     Paths are relative to *repo_root* when given (the file name otherwise, as before). A file that cannot be read
     or parsed is reported as ``<path>:<line>: unparsable: ...`` rather than skipped. Identical findings are all kept.
     """
-    rel = relative_posix(path, repo_root) if repo_root is not None else path.name
-    try:
-        tree = parse_file(path)
-    except SourceError as exc:
-        logger.debug("could not parse file, reported as a problem: %s", type(exc).__name__)
-        return [f"{rel}:{(exc.line if exc.line is not None else 1)}: {exc.kind}: {exc.message}"]
-    out: list[str] = []
-    aliases = ImportAliases.from_tree(tree)
-    for node in tree.body:
-        for fn in [node] if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) else _nested(node):
-            _scan_function(fn, frozenset(), rel, out, aliases)
-    return sorted(out)
+    return run_check(_find_check(path, repo_root=repo_root))
 
 
 # --- optionals carried on ``self`` and forwarded one hop (``follow_attributes``) --------------------------------------
@@ -246,26 +290,26 @@ an empty result, and the project often defines it as "disabled" (``x is not None
 reported 9 sites, 3 of them real zero-budget bugs; with this pattern it reports exactly those 3."""
 
 
+@dataclass(eq=False)  # one per class of the corpus
+class _ClassModel:
+    owned: "set[str]" = field(default_factory=set)  # attrs the class assigns or declares
+    verdict: "dict[str, bool]" = field(default_factory=dict)  # attr -> optional number?
+
+
 @dataclass
 class _AttrModel:
-    """What the corpus says about each ``self.<attr>``: per class and across classes."""
+    """What the corpus says about each ``self.<attr>`` across classes, and the functions that a value can be forwarded to."""
 
     typed: "dict[str, list[tuple[str, bool]]]" = field(default_factory=dict)  # attr -> (rel, verdict) per typed definition
-    owned: "dict[int, set[str]]" = field(default_factory=dict)  # id(ClassDef) -> attrs the class assigns or declares
-    verdict: "dict[int, dict[str, bool]]" = field(default_factory=dict)  # id(ClassDef) -> attr -> optional number?
-    funcs: "dict[str, list[tuple[str, _FuncLike]]]" = field(default_factory=dict)  # def name -> (rel, def)
-    trees: "dict[str, ast.Module]" = field(default_factory=dict)  # rel -> its tree
+    funcs: "dict[str, list[_Def]]" = field(default_factory=dict)  # def name -> the module-level functions and methods of that name
 
-    def aliases_of(self, rel: str) -> ImportAliases:
-        return ImportAliases.from_tree(self.trees[rel])  # remembered per tree
-
-    def qualifies(self, attr: str, cls: "Optional[ast.ClassDef]", rel: str, bound: "re.Pattern[str]") -> bool:
+    def qualifies(self, attr: str, cls: "Optional[_ClassModel]", rel: str, bound: "re.Pattern[str]") -> bool:
         """A class that defines *attr* answers for its own methods. A mixin method or a module-level ``def f(self)``
         asks the classes nearest to its file (same directory, then each parent), and only when all of those agree."""
         if not bound.search(attr):
             return False
-        if cls is not None and attr in self.owned.get(id(cls), set()):
-            return self.verdict.get(id(cls), {}).get(attr, False)
+        if cls is not None and attr in cls.owned:
+            return cls.verdict.get(attr, False)
         defs = self.typed.get(attr, [])
         parts = rel.split("/")[:-1]
         for depth in range(len(parts), -1, -1):
@@ -311,14 +355,13 @@ def _init_verdict(
     return None
 
 
-def _model_class(cls: ast.ClassDef, rel: str, model: _AttrModel, aliases: ImportAliases) -> None:
-    owned = model.owned.setdefault(id(cls), set())
-    verdict = model.verdict.setdefault(id(cls), {})
+def _model_class(cls: ast.ClassDef, aliases: ImportAliases, typed_attrs: "list[tuple[str, bool]]") -> _ClassModel:
+    model = _ClassModel()
 
     def typed(attr: str, ok: bool) -> None:
-        owned.add(attr)
-        model.typed.setdefault(attr, []).append((rel, ok))
-        verdict[attr] = verdict.get(attr, False) or ok
+        model.owned.add(attr)
+        typed_attrs.append((attr, ok))
+        model.verdict[attr] = model.verdict.get(attr, False) or ok
 
     for stmt in cls.body:
         if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
@@ -327,42 +370,63 @@ def _model_class(cls: ast.ClassDef, rel: str, model: _AttrModel, aliases: Import
             continue
         params = {a.arg: a.annotation for a in _all_params(stmt)}
         for attr, annotation, value in _self_assignments(stmt, _self_name(stmt, True)):
-            owned.add(attr)
+            model.owned.add(attr)
             ok = _init_verdict(annotation, value, params, aliases) if stmt.name == "__init__" else None
             if ok is not None:
                 typed(attr, ok)
-
-
-def _build_model(trees: "list[tuple[str, ast.Module]]", relevant: "list[tuple[str, ast.Module]]") -> _AttrModel:
-    """Attribute definitions from the *relevant* files (those naming a bound attribute at all); the function index, which
-    forwarding resolves callees in, from every file's module-level functions and class methods."""
-    model = _AttrModel(trees=dict(trees))
-    for rel, tree in relevant:
-        for node in walk(tree):
-            if isinstance(node, ast.ClassDef):
-                _model_class(node, rel, model, model.aliases_of(rel))
-    for rel, tree in trees:
-        for node in tree.body:
-            members = node.body if isinstance(node, ast.ClassDef) else [node]
-            for fn in members:
-                if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    model.funcs.setdefault(fn.name, []).append((rel, fn))
     return model
+
+
+#: The attributes that an expression can be carrying, oldest first: the last one that qualifies, once every class is known, is the one it carries.
+_Carried = tuple[str, ...]
 
 
 @dataclass
 class _Scope:
-    rel: str
     cls: "Optional[ast.ClassDef]"
     selves: "frozenset[str]"
-    carried: "dict[str, str]"  # local name -> the attribute it was bound from
+    carried: "dict[str, _Carried]"  # local name -> what it was bound from
 
 
-def _carried_attr(expr: ast.AST, scope: _Scope, model: _AttrModel, bound: "re.Pattern[str]") -> "Optional[str]":
-    """The attribute *expr* reads when it is an optional number carried on self: ``self.x``, ``getattr(self, "x", ...)``
+class _Follow(NamedTuple):
+    """A call that may hand a carried value on."""
+
+    called: str
+    on_attribute: bool  # ``x.f(...)``
+    keywords: "list[tuple[str, _Carried]]"
+    positional: "list[_Carried]"  # () for a starred argument too
+
+
+@dataclass
+class _Site:
+    """What one function of a class, or of the module, may report."""
+
+    cls: "Optional[_ClassModel]"
+    tests: "list[tuple[int, str, _Carried, bool]]"  # (line, expression, what it carries, it is a local name)
+    calls: "list[_Follow]"
+
+
+class _Def(NamedTuple):
+    """A function that a value can be forwarded into."""
+
+    rel: str
+    positional: "list[str]"
+    optional: "dict[str, bool]"  # parameter -> annotated as an optional number
+    tested: "dict[str, list[int]]"  # parameter -> the lines where it is tested for truth, nested functions included
+
+
+class _FileModel(NamedTuple):
+    rel: str
+    typed: "list[tuple[str, bool]]"
+    defs: "list[tuple[str, _Def]]"
+    sites: "list[_Site]"
+
+
+def _carried_by(expr: ast.AST, scope: _Scope, bound: "re.Pattern[str]") -> _Carried:
+    """The attributes *expr* reads when it is a number carried on self: ``self.x``, ``getattr(self, "x", ...)``
     or a local bound from either."""
     if isinstance(expr, ast.Name):
-        return scope.carried.get(expr.id)
+        return scope.carried.get(expr.id, ())
     attr: Optional[str] = None
     if isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name) and expr.value.id in scope.selves:
         attr = expr.attr
@@ -370,7 +434,7 @@ def _carried_attr(expr: ast.AST, scope: _Scope, model: _AttrModel, bound: "re.Pa
         owner, name = expr.args[0], expr.args[1]
         if isinstance(owner, ast.Name) and owner.id in scope.selves and isinstance(name, ast.Constant) and isinstance(name.value, str):
             attr = name.value
-    return attr if attr is not None and model.qualifies(attr, scope.cls, scope.rel, bound) else None
+    return (attr,) if attr is not None and bound.search(attr) else ()
 
 
 def _truth_tests_of(fn: _FuncLike, match: "Callable[[ast.AST], Optional[str]]") -> "Iterator[tuple[ast.AST, str]]":
@@ -384,108 +448,158 @@ def _truth_tests_of(fn: _FuncLike, match: "Callable[[ast.AST], Optional[str]]") 
                     yield expr, attr
 
 
-def _forwarded(fn: _FuncLike, param: str, inherited: bool = False) -> "Iterator[ast.AST]":
-    """Truth tests of the parameter *param* in *fn* and in the functions nested in it that do not rebind it."""
-    declared = param in {a.arg for a in _all_params(fn)}
-    if declared == inherited:  # a nested def rebinding it, or a callee without it
-        return
-    for expr, _ in _truth_tests_of(fn, lambda e: param if isinstance(e, ast.Name) and e.id == param else None):
-        yield expr
+def _tested_params(fn: _FuncLike) -> "dict[str, list[int]]":
+    """For each name that *fn*, or a function nested in it that does not rebind it, tests for truth: the lines of the tests."""
+    out: "dict[str, list[int]]" = {}
+    for expr, name in _truth_tests_of(fn, lambda e: e.id if isinstance(e, ast.Name) else None):
+        out.setdefault(name, []).append(getattr(expr, "lineno", 1))
     for inner in _nested(fn):
-        yield from _forwarded(inner, param, True)
+        rebound = {a.arg for a in _all_params(inner)}
+        for name, lines in _tested_params(inner).items():
+            if name not in rebound:
+                out.setdefault(name, []).extend(lines)
+    return out
 
 
-def _scan_attr_function(fn: _FuncLike, scope: _Scope, model: _AttrModel, bound: "re.Pattern[str]", out: "set[tuple[str, int, str, str]]") -> None:
+def _collect_sites(fn: _FuncLike, scope: _Scope, model: "Optional[_ClassModel]", aliases: ImportAliases, bound: "re.Pattern[str]", out: "list[_Site]") -> None:
     params = {a.arg for a in _all_params(fn)}
     selves = set(scope.selves) - params
     me = _self_name(fn, scope.cls is not None and any(fn is s for s in scope.cls.body))
     if me is not None:
         selves.add(me)
-    scope = _Scope(scope.rel, scope.cls, frozenset(selves), {k: v for k, v in scope.carried.items() if k not in params})
+    scope = _Scope(scope.cls, frozenset(selves), {k: v for k, v in scope.carried.items() if k not in params})
     nodes = list(_own_nodes(fn))
-    if scope.carried or any(_carried_attr(n, scope, model, bound) for n in nodes if isinstance(n, (ast.Attribute, ast.Call))):
+    if scope.carried or any(_carried_by(n, scope, bound) for n in nodes if isinstance(n, (ast.Attribute, ast.Call))):
         for node in nodes:
             for target, value in assigned(node):
-                attr = _carried_attr(value, scope, model, bound)
-                if attr is not None and isinstance(target, ast.Name):
-                    scope.carried[target.id] = attr
-        for expr, attr in _truth_tests_of(fn, lambda e: _carried_attr(e, scope, model, bound)):
-            why = f"(bound from `self.{attr}`)" if isinstance(expr, ast.Name) else ""
-            out.add((scope.rel, getattr(expr, "lineno", 1), unparse_stable(expr), why))
+                carried = _carried_by(value, scope, bound)
+                if carried and isinstance(target, ast.Name):
+                    scope.carried[target.id] = scope.carried.get(target.id, ()) + carried
+        site = _Site(model, [], [])
+        skipped = _zero_handled(fn)
+        for node in _own_nodes(fn):
+            for tested in _tests_in(node):
+                for expr in _truth_tested(tested):
+                    carried = _carried_by(expr, scope, bound)
+                    if carried and id(expr) not in skipped:
+                        skipped.add(id(expr))
+                        site.tests.append((getattr(expr, "lineno", 1), unparse_stable(expr), carried, isinstance(expr, ast.Name)))
         for node in nodes:
             if isinstance(node, ast.Call) and (node.keywords or node.args):
-                _follow_call(node, scope, model, bound, out)
+                keywords = [(kw.arg, carried) for kw in node.keywords if kw.arg and (carried := _carried_by(kw.value, scope, bound))]
+                positional = [() if isinstance(arg, ast.Starred) else _carried_by(arg, scope, bound) for arg in node.args]
+                if keywords or any(positional):
+                    site.calls.append(_Follow(aliases.called(node) or "", isinstance(node.func, ast.Attribute), keywords, positional))
+        if site.tests or site.calls:
+            out.append(site)
     for inner in _nested(fn):
-        _scan_attr_function(inner, scope, model, bound, out)
-
-
-def _passed(call: ast.Call, callee: _FuncLike) -> "Iterator[tuple[str, ast.expr]]":
-    """``(parameter, argument)`` pairs of *call* into *callee*: keywords, and positionals matched by position (the
-    instance parameter skipped when an attribute call reaches a method or a ``def f(self, ...)``)."""
-    for kw in call.keywords:
-        if kw.arg:
-            yield kw.arg, kw.value
-    positional = [a.arg for a in list(callee.args.posonlyargs) + list(callee.args.args)]
-    if isinstance(call.func, ast.Attribute) and positional and positional[0] in ("self", "cls"):
-        positional = positional[1:]
-    for name, arg in zip(positional, call.args):
-        if not isinstance(arg, ast.Starred):
-            yield name, arg
-
-
-def _follow_call(call: ast.Call, scope: _Scope, model: _AttrModel, bound: "re.Pattern[str]", out: "set[tuple[str, int, str, str]]") -> None:
-    """One hop: ``f(..., name=<carried value>)`` (or the value in ``name``'s position) into the one function of that name,
-    which tests ``name`` for truth."""
-    targets = model.funcs.get(model.aliases_of(scope.rel).called(call) or "", [])
-    if len(targets) != 1:
-        return  # unknown or ambiguous callee: no guess
-    rel, callee = targets[0]
-    annotations = {a.arg: a.annotation for a in _all_params(callee)}
-    for param, value in _passed(call, callee):
-        attr = _carried_attr(value, scope, model, bound)
-        if attr is None or param not in annotations or _optional_of_meaningful_falsy(annotations[param], model.aliases_of(rel)):
-            continue  # an annotated optional parameter is already the per-function check's finding
-        for expr in _forwarded(callee, param):
-            out.add((rel, getattr(expr, "lineno", 1), param, f"(passed `self.{attr}` from {scope.rel})"))
+        _collect_sites(inner, scope, model, aliases, bound, out)
 
 
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
-def _attribute_findings(files: "list[tuple[str, str, ast.Module]]", bound: "re.Pattern[str]") -> "list[tuple[str, int, str, str]]":
-    """*files* are ``(rel, source, tree)``. Only a file whose text names a bound identifier can define or read one, so
-    the others are never walked (on mlframe that is most of them, and the difference between seconds and minutes)."""
-    relevant = [(rel, tree) for rel, source, tree in files if any(bound.search(w) for w in set(_IDENTIFIER.findall(source)))]
-    model = _build_model([(rel, tree) for rel, _, tree in files], relevant)
+def _def_facts(fn: "ast.FunctionDef | ast.AsyncFunctionDef", rel: str, aliases: ImportAliases) -> _Def:
+    return _Def(
+        rel,
+        [a.arg for a in list(fn.args.posonlyargs) + list(fn.args.args)],
+        {a.arg: _optional_of_meaningful_falsy(a.annotation, aliases) for a in _all_params(fn)},
+        _tested_params(fn),
+    )
+
+
+def _file_model(rel: str, source: str, tree: ast.Module, bound: "re.Pattern[str]") -> _FileModel:
+    """What the attribute pass keeps of one file. Only a file whose text names a bound identifier can define or read one, so the others give their functions
+    alone and are never walked (on mlframe that is most of them, and the difference between seconds and minutes)."""
+    aliases = ImportAliases.from_tree(tree)
+    found = _FileModel(rel, [], [], [])
+    for node in tree.body:
+        members = node.body if isinstance(node, ast.ClassDef) else [node]
+        for fn in members:
+            if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                found.defs.append((fn.name, _def_facts(fn, rel, aliases)))
+    if not any(bound.search(w) for w in set(_IDENTIFIER.findall(source))):
+        return found
+    classes = {id(node): _model_class(node, aliases, found.typed) for node in walk(tree) if isinstance(node, ast.ClassDef)}
+    stack: list[tuple[ast.AST, Optional[ast.ClassDef]]] = [(n, None) for n in tree.body]
+    while stack:
+        node, cls = stack.pop()
+        if isinstance(node, ast.ClassDef):
+            stack.extend((n, node) for n in node.body)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            _collect_sites(node, _Scope(cls, frozenset(), {}), None if cls is None else classes[id(cls)], aliases, bound, found.sites)
+    return found
+
+
+def _follow_call(call: _Follow, rel: str, model: _AttrModel, carried: "Callable[[_Carried], Optional[str]]", out: "set[tuple[str, int, str, str]]") -> None:
+    """One hop: ``f(..., name=<carried value>)`` (or the value in ``name``'s position) into the one function of that name,
+    which tests ``name`` for truth."""
+    targets = model.funcs.get(call.called, [])
+    if len(targets) != 1:
+        return  # unknown or ambiguous callee: no guess
+    callee = targets[0]
+    positional = callee.positional
+    if call.on_attribute and positional and positional[0] in ("self", "cls"):
+        positional = positional[1:]
+    for param, value in [*call.keywords, *zip(positional, call.positional)]:
+        attr = carried(value)
+        if attr is None or param not in callee.optional or callee.optional[param]:
+            continue  # an annotated optional parameter is already the per-function check's finding
+        for line in callee.tested.get(param, []):
+            out.add((callee.rel, line, param, f"(passed `self.{attr}` from {rel})"))
+
+
+def _attribute_findings(files: "list[_FileModel]", bound: "re.Pattern[str]") -> "list[tuple[str, int, str, str]]":
+    model = _AttrModel()
+    for file in files:
+        for attr, ok in file.typed:
+            model.typed.setdefault(attr, []).append((file.rel, ok))
+        for name, fn in file.defs:
+            model.funcs.setdefault(name, []).append(fn)
     out: set[tuple[str, int, str, str]] = set()
-    for rel, tree in relevant:
-        stack: list[tuple[ast.AST, Optional[ast.ClassDef]]] = [(n, None) for n in tree.body]
-        while stack:
-            node, cls = stack.pop()
-            if isinstance(node, ast.ClassDef):
-                stack.extend((n, node) for n in node.body)
-            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                _scan_attr_function(node, _Scope(rel, cls, frozenset(), {}), model, bound, out)
+    for file in files:
+        for site in file.sites:
+
+            def carried(candidates: _Carried) -> Optional[str]:
+                return next((attr for attr in reversed(candidates) if model.qualifies(attr, site.cls, file.rel, bound)), None)  # noqa: B023 -- called at once
+
+            for line, text, candidates, is_name in site.tests:
+                attr = carried(candidates)
+                if attr is not None:
+                    out.add((file.rel, line, text, f"(bound from `self.{attr}`)" if is_name else ""))
+            for call in site.calls:
+                _follow_call(call, file.rel, model, carried, out)
     return sorted(out)
 
 
+def _attribute_messages(files: "list[_FileModel]", bound: "re.Pattern[str]") -> list[str]:
+    return sorted(
+        f"{rel}:{line}: `{expr}` {why}{' ' if why else ''}is an optional number tested for TRUTH; 0 is a value a caller can mean, and this "
+        f"reads it as absent. Use `{expr} is not None`."
+        for rel, line, expr, why in _attribute_findings(files, bound)
+    )
+
+
+def _attribute_check(files: Iterable[Path], *, repo_root: Path, bound_names: "Union[str, re.Pattern[str]]" = BOUND_NAMES) -> FileCheck:
+    paths = list(files)
+    pattern = re.compile(bound_names) if isinstance(bound_names, str) else bound_names
+    models: "dict[Path, _FileModel]" = {}
+
+    def visit(parsed: ParsedFile) -> None:
+        models[parsed.path.resolve()] = _file_model(relative_posix(parsed.path, repo_root), parsed.source, parsed.tree, pattern)
+
+    def finish(_scan: ScanResult) -> list[str]:
+        return _attribute_messages([models[key] for key in (path.resolve() for path in paths) if key in models], pattern)
+
+    return FileCheck([path for path in paths if path.is_file()], visit, finish, min_files=0)
+
+
+@checked_per_file(_attribute_check)
 def find_attribute_truthiness_tests(files: Iterable[Path], *, repo_root: Path, bound_names: "Union[str, re.Pattern[str]]" = BOUND_NAMES) -> list[str]:
     """Truth tests of optional numbers carried on ``self`` and forwarded one hop (see the module doc), in the same
     ``path:line: message`` form as :func:`find_truthiness_tests`. Unparsable files are left to that function, which
     reports them; *bound_names* is the attribute-name pattern (default :data:`BOUND_NAMES`)."""
-    parsed: list[tuple[str, str, ast.Module]] = []
-    for path in files:
-        try:
-            source, tree = parse_source(path)
-        except SourceError:
-            continue
-        parsed.append((relative_posix(path, repo_root), source, tree))
-    pattern = re.compile(bound_names) if isinstance(bound_names, str) else bound_names
-    return sorted(
-        f"{rel}:{line}: `{expr}` {why}{' ' if why else ''}is an optional number tested for TRUTH; 0 is a value a caller can mean, and this "
-        f"reads it as absent. Use `{expr} is not None`."
-        for rel, line, expr, why in _attribute_findings(parsed, pattern)
-    )
+    return run_check(_attribute_check(files, repo_root=repo_root, bound_names=bound_names))
 
 
 def finding_key(finding: str) -> str:
@@ -493,6 +607,60 @@ def finding_key(finding: str) -> str:
     return _LINE.sub(lambda m: f"{m.group('path')}: ", finding, count=1)
 
 
+def _assert_check(
+    *,
+    files: Iterable[Path],
+    repo_root: Path,
+    baseline: Iterable[str] = (),
+    min_subjects: int = 1,
+    follow_attributes: bool = True,
+    bound_names: "Union[str, re.Pattern[str]]" = BOUND_NAMES,
+) -> FileCheck:
+    import pytest
+
+    paths = list(files)
+    pattern = re.compile(bound_names) if isinstance(bound_names, str) else bound_names
+
+    def of_file(parsed: ParsedFile) -> "tuple[list[str], Optional[_FileModel]]":
+        model = _file_model(relative_posix(parsed.path, repo_root), parsed.source, parsed.tree, pattern) if follow_attributes else None
+        return _truthiness_of(parsed.tree, _rel_of(parsed.path, repo_root)), model
+
+    def report(got: "list[Any]") -> None:
+        findings: list[str] = []
+        for path, one in zip(paths, got):
+            findings.extend(_findings_of(path, _rel_of(path, repo_root), one[0] if isinstance(one, tuple) else one))
+        if follow_attributes:
+            findings += _attribute_messages([one[1] for one in got if isinstance(one, tuple)], pattern)
+        unparsed = [f for f in findings if ": unparsable: " in f or ": unreadable: " in f]
+        parsed = len(paths) - len({f.split(":", 1)[0] for f in unparsed})
+        if parsed < min_subjects:
+            pytest.fail(f"only {parsed} file(s) scanned -- expected at least {min_subjects}; the scan lost its subject")
+
+        budget = Counter(finding_key(b) for b in baseline)
+        problems: list[str] = []
+        new: list[str] = []
+        for finding in findings:
+            if finding in unparsed:
+                continue
+            key = finding_key(finding)
+            if budget[key] > 0:
+                budget[key] -= 1
+            else:
+                new.append(finding)
+        stale = sorted(budget.elements())
+        if unparsed:
+            problems.append(unparsed_listing(unparsed, newline="\n  "))
+        if new:
+            problems.append(f"{len(new)} optional(s) tested for truth rather than for None:\n  " + "\n  ".join(new))
+        if stale:
+            problems.append(f"{len(stale)} baseline {entries_word(len(stale))} no longer found -- remove them:\n  " + "\n  ".join(stale))
+        if problems:
+            pytest.fail("\n".join(problems))
+
+    return _files_check(paths, of_file, report)
+
+
+@checked_per_file(_assert_check)
 def assert_optionals_test_for_none(
     *,
     files: Iterable[Path],
@@ -510,34 +678,13 @@ def assert_optionals_test_for_none(
     some, without either failing every commit or hiding the backlog. ``follow_attributes`` adds the findings of
     :func:`find_attribute_truthiness_tests` (optionals carried on ``self`` and forwarded one hop).
     """
-    import pytest
-
-    paths = list(files)
-    findings = [p for path in paths for p in find_truthiness_tests(path, repo_root=repo_root)]
-    if follow_attributes:
-        findings += find_attribute_truthiness_tests(paths, repo_root=repo_root, bound_names=bound_names)
-    unparsed = [f for f in findings if ": unparsable: " in f or ": unreadable: " in f]
-    parsed = len(paths) - len({f.split(":", 1)[0] for f in unparsed})
-    if parsed < min_subjects:
-        pytest.fail(f"only {parsed} file(s) scanned -- expected at least {min_subjects}; the scan lost its subject")
-
-    budget = Counter(finding_key(b) for b in baseline)
-    problems: list[str] = []
-    new: list[str] = []
-    for finding in findings:
-        if finding in unparsed:
-            continue
-        key = finding_key(finding)
-        if budget[key] > 0:
-            budget[key] -= 1
-        else:
-            new.append(finding)
-    stale = sorted(budget.elements())
-    if unparsed:
-        problems.append(unparsed_listing(unparsed, newline="\n  "))
-    if new:
-        problems.append(f"{len(new)} optional(s) tested for truth rather than for None:\n  " + "\n  ".join(new))
-    if stale:
-        problems.append(f"{len(stale)} baseline {entries_word(len(stale))} no longer found -- remove them:\n  " + "\n  ".join(stale))
-    if problems:
-        pytest.fail("\n".join(problems))
+    run_check(
+        _assert_check(
+            files=files,
+            repo_root=repo_root,
+            baseline=baseline,
+            min_subjects=min_subjects,
+            follow_attributes=follow_attributes,
+            bound_names=bound_names,
+        )
+    )
