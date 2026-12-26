@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 from ._core.paths import display_root
-from ._core.perfile import CheckedScan, FileCheck, run_check
+from ._core.perfile import FileCheck, run_check
 from ._core import (
     DEFAULT_EXCLUDE,
     Baseline,
@@ -86,21 +86,19 @@ def tree_check(
     """:func:`scan_tree` as a per-file check: *visit* gets each file it would list and *finish* a scan that counts only those."""
     skip = frozenset(skip)
     drop_tests = TEST_AND_TESTING_DIRS <= skip
-    dropped: "list[str]" = []
 
     def each(parsed: ParsedFile) -> None:
         if drop_tests and is_test_path(parsed.rel):
-            dropped.append(parsed.rel)
             return
         visit(parsed)
 
-    def done(scan: CheckedScan) -> Any:
+    def done(scan: ScanResult) -> Any:
         if drop_tests:
-            scan.checked -= len(dropped)
+            scan.files = [f for f in scan.files if not is_test_path(f.rel)]
             scan.unparsed = [p for p in scan.unparsed if not is_test_path(p.rel)]
         return finish(scan)
 
-    return FileCheck(root, each, done, min_files=0, patterns=patterns, exclude=skip, use_git=use_git)
+    return FileCheck(root, each, done, keep_files=True, min_files=0, patterns=patterns, exclude=skip, use_git=use_git)
 
 
 def collect_check(

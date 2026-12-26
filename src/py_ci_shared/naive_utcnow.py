@@ -118,7 +118,7 @@ def _collect_check(root: "str | Path", *, skip_dir_names: Iterable[str] = (), us
         return findings, scan
 
     exclude = DEFAULT_EXCLUDE | frozenset(skip_dir_names)
-    return FileCheck(root, visit, finish, min_files=min_files, exclude=exclude, use_git=use_git, include_stubs=True)
+    return FileCheck(root, visit, finish, keep_files=True, min_files=min_files, exclude=exclude, use_git=use_git, include_stubs=True)
 
 
 def collect_naive_utcnow(root: Path, *, skip_dir_names: Iterable[str] = (), use_git: Optional[bool] = None) -> tuple[list[Finding], ScanResult]:

@@ -28,7 +28,6 @@ from typing import Optional
 
 from ._core import DEFAULT_EXCLUDE, ScanResult, SourceProblem, module_of, package_of, relative_posix, resolve_relative
 from ._core.node_index import walk as _fast_walk
-from ._core.perfile import CheckedScan
 from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.scan import ParsedFile
 
@@ -134,12 +133,13 @@ def _reaches_check(
         caller = _caller_package(parsed.path, src_dir, package)
         files.append((parsed.path, caller, list(_imports(parsed.tree, caller))))
 
-    def finish(scan: CheckedScan) -> "tuple[set[tuple[str, str]], ScanResult]":
-        scan.checked -= len(exempt)
+    def finish(scan: ScanResult) -> "tuple[set[tuple[str, str]], ScanResult]":
+        dropped = set(exempt)
+        scan.files = [f for f in scan.files if f.path not in dropped]
         scan.unparsed = [p for p in scan.unparsed if not p.path.name.startswith(prefixes)]
         return _reaches(files, src_dir, package, repo_root), scan
 
-    return FileCheck(src_dir, visit, finish, exclude=DEFAULT_EXCLUDE | frozenset(exempt_parts), use_git=use_git)
+    return FileCheck(src_dir, visit, finish, keep_files=True, exclude=DEFAULT_EXCLUDE | frozenset(exempt_parts), use_git=use_git)
 
 
 def _find_check(
