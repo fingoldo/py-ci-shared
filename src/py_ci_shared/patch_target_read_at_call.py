@@ -49,13 +49,15 @@ Usage::
 from __future__ import annotations
 
 import ast
+from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, ParsedFile, child_nodes, scan_python
+from ._core import Baseline, Finding, ImportAliases, ParsedFile, ScanResult, child_nodes
 from ._core import walk as shared_walk
+from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.shared_helpers import argument, text_of
 from ._core.shared_helpers import head_name as _head
 from ._core.source import spelled_out
@@ -90,6 +92,8 @@ class _Facts:
     function_attrs: set[str] = field(default_factory=set)  # attribute names read in a function body
     function_qualified: set[str] = field(default_factory=set)  # dotted targets read in a function body (``pkg.mod.NAME``)
     dynamic_namespace: bool = False  # globals()/vars() in a function body: any name may be read
+    called: set[str] = field(default_factory=set)  # bare names called anywhere in the module
+    reads_as_global: set[str] = field(default_factory=set)  # names a function reads and does not bind itself: a local ``import time`` hides the module's name
 
 
 def _module_name(rel: str) -> str:
@@ -147,8 +151,14 @@ def _record_module_scope(facts: _Facts, tree: ast.Module) -> None:
 
 
 def _record_function_reads(facts: _Facts, module: _Module, func: ast.AST) -> None:
+    loaded: set[str] = set()
+    bound: set[str] = set()
     for node in shared_walk(func):
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+        if isinstance(node, ast.Name):
+            if not isinstance(node.ctx, ast.Load):
+                bound.add(node.id)
+                continue
+            loaded.add(node.id)
             facts.function_loads.add(node.id)
             facts.dynamic_namespace = facts.dynamic_namespace or node.id in _DYNAMIC_NAMESPACE_CALLS
         elif isinstance(node, ast.Attribute):
@@ -163,9 +173,12 @@ def _record_function_reads(facts: _Facts, module: _Module, func: ast.AST) -> Non
                 facts.function_attrs.add(attr)  # `getattr(sys.modules.get(pkg), NAME)`: a read through any object
                 if target is not None:
                     facts.function_qualified.add(f"{target}.{attr}")
-        elif isinstance(node, ast.ImportFrom):
-            # A function-local `from X import NAME` reads the module's NAME at call time.
-            facts.function_attrs.update(alias.name for alias in node.names)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            bound.update(a.asname or a.name.split(".", 1)[0] for a in node.names)
+            if isinstance(node, ast.ImportFrom):
+                # A function-local `from X import NAME` reads the module's NAME at call time.
+                facts.function_attrs.update(alias.name for alias in node.names)
+    facts.reads_as_global.update(loaded - bound)
 
 
 def _facts_of(module: _Module) -> _Facts:
@@ -174,33 +187,22 @@ def _facts_of(module: _Module) -> _Facts:
     for node in shared_walk(module.tree):
         if isinstance(node, ast.Global):
             facts.global_names.update(node.names)
-    for func in shared_walk(module.tree):
-        if isinstance(func, _FUNCTIONS):
-            _record_function_reads(facts, module, func)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            facts.called.add(node.func.id)
+        elif isinstance(node, _FUNCTIONS):
+            _record_function_reads(facts, module, node)
     return facts
 
 
-class _LazyFacts(Mapping[str, _Facts]):
-    """``module name -> _Facts``, each built the first time it is asked for: a patch target needs its owner's facts, and the facts of every other module only when
-    the owner leaves the name's fate open (imported there, never read there), which most patches never reach."""
+@dataclass
+class _Reads:
+    """The attribute reads of every first-party module together: what may be read through a module object."""
 
-    def __init__(self, modules: Mapping[str, _Module]) -> None:
-        self._modules = modules
-        self._built: dict[str, _Facts] = {}
-
-    def __getitem__(self, name: str) -> _Facts:
-        if name not in self._built:
-            self._built[name] = _facts_of(self._modules[name])
-        return self._built[name]
-
-    def __iter__(self) -> Iterator[str]:
-        return iter(self._modules)
-
-    def __len__(self) -> int:
-        return len(self._modules)
+    attrs: set[str] = field(default_factory=set)
+    qualified: set[str] = field(default_factory=set)
 
 
-def _is_inert(name: str, owner: _Module, facts: _Facts, all_facts: Mapping[str, _Facts]) -> bool:
+def _is_inert(name: str, owner: str, facts: _Facts, reads: _Reads) -> bool:
     """True when patching ``owner.name`` reaches no code: bound only by import here, and never read through the module object."""
     if facts.star_import or facts.dynamic_namespace:
         return False
@@ -210,36 +212,16 @@ def _is_inert(name: str, owner: _Module, facts: _Facts, all_facts: Mapping[str, 
     if name in facts.global_names or name in facts.function_loads:
         return False
     # An attribute read anywhere in the package may be read through the module object (`_pkg().NAME` in a helper module).
-    if any(name in other.function_attrs for other in all_facts.values()):
-        return False
-    dotted = f"{owner.name}.{name}"
-    return not any(dotted in other.function_qualified for other in all_facts.values())
+    return name not in reads.attrs and f"{owner}.{name}" not in reads.qualified
 
 
-def _reads_as_global(tree: ast.Module, name: str) -> bool:
-    """Whether a function of the module reads *name* and does not bind it itself: a local ``import time`` hides the module's name."""
-    for func in shared_walk(tree):
-        if isinstance(func, _FUNCTIONS):
-            read = bound = False
-            for node in shared_walk(func):
-                if isinstance(node, ast.Name) and node.id == name:
-                    read = read or isinstance(node.ctx, ast.Load)
-                    bound = bound or not isinstance(node.ctx, ast.Load)
-                elif isinstance(node, (ast.Import, ast.ImportFrom)):
-                    bound = bound or name in {a.asname or a.name.split(".", 1)[0] for a in node.names}
-            if read and not bound:
-                return True
-    return False
-
-
-def _is_missing(name: str, owner: _Module, facts: _Facts, modules: Mapping[str, _Module]) -> bool:
+def _is_missing(name: str, owner: str, facts: _Facts, modules: Mapping[str, _Facts]) -> bool:
     """True when the module has no *name* by any way this scan can see."""
     if facts.star_import or facts.dynamic_namespace or name in facts.module_bindings or name in facts.global_names or name.startswith("__"):
         return False
-    if f"{owner.name}.{name}" in modules or "__getattr__" in facts.module_bindings:
+    if f"{owner}.{name}" in modules or "__getattr__" in facts.module_bindings:
         return False
-    called = {node.func.id for node in shared_walk(owner.tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
-    return not called & {"globals", "vars", "setattr"} and not _reads_as_global(owner.tree, name)
+    return not facts.called & {"globals", "vars", "setattr"} and name not in facts.reads_as_global
 
 
 def _is_silenced(call: ast.Call) -> bool:
@@ -248,10 +230,8 @@ def _is_silenced(call: ast.Call) -> bool:
     return any(kw.arg in wanted and isinstance(kw.value, ast.Constant) and kw.value.value is wanted[kw.arg] for kw in call.keywords)
 
 
-def _spelled_elsewhere(tree: ast.Module, name: str, call: ast.Call) -> bool:
-    """Whether the test file has *name* as a text outside the patch: it looks the name up itself."""
-    inside = set(map(id, shared_walk(call)))
-    return any(isinstance(node, ast.Constant) and node.value == name and id(node) not in inside for node in shared_walk(tree))
+def _texts(tree: ast.AST) -> "Counter[str]":
+    return Counter(node.value for node in shared_walk(tree) if isinstance(node, ast.Constant) and isinstance(node.value, str))
 
 
 def _is_monkeypatch(node: ast.AST) -> bool:
@@ -290,34 +270,53 @@ def _patch_target(call: ast.Call, aliases: ImportAliases, tree: ast.Module) -> O
     return _split_dotted(dotted) if dotted is not None else None
 
 
-def _index(package_roots: Iterable[Union[str, Path]], *, allow_unparsed: bool, use_git: Optional[bool]) -> dict[str, _Module]:
-    """Every first-party module under the package roots, by dotted name. Each root must parse at least one file."""
-    modules: dict[str, _Module] = {}
-    for root in package_roots:
-        root_path = Path(root)
-        # A root that is itself a package (holds __init__.py) names its modules under its own name: ``dashboard/data.py`` is
-        # ``dashboard.data``, the name the code imports it by. A plain source root (``src``) names them from its contents.
-        prefix = root_path.name if (root_path / "__init__.py").is_file() else ""
-        scan = scan_python(root_path, min_files=1, use_git=use_git)
+def _root_check(root: Union[str, Path], modules: dict[str, _Facts], *, allow_unparsed: bool, use_git: Optional[bool]) -> FileCheck:
+    """One package root: the facts of each of its modules, added to *modules* under its dotted name (the first root and file to claim a name keeps it)."""
+    root_path = Path(root)
+    # A root that is itself a package (holds __init__.py) names its modules under its own name: ``dashboard/data.py`` is
+    # ``dashboard.data``, the name the code imports it by. A plain source root (``src``) names them from its contents.
+    prefix = root_path.name if (root_path / "__init__.py").is_file() else ""
+    seen: dict[Path, tuple[str, _Facts]] = {}
+
+    def visit(parsed: ParsedFile) -> None:
+        name = ".".join(p for p in (prefix, _module_name(parsed.rel)) if p)
+        if not name:
+            return
+        package = name if _is_package_init(parsed.rel) else name.rpartition(".")[0]
+        seen[parsed.path] = name, _facts_of(_Module(name, parsed.tree, ImportAliases.from_tree(parsed.tree, package=package or None)))
+
+    def finish(scan: ScanResult) -> None:
         scan.assert_ok(allow_unparsed=allow_unparsed)
-        for parsed in scan:
-            name = ".".join(p for p in (prefix, _module_name(parsed.rel)) if p)
-            if not name or name in modules:
-                continue
-            package = name if _is_package_init(parsed.rel) else name.rpartition(".")[0]
-            modules[name] = _Module(name, parsed.tree, ImportAliases.from_tree(parsed.tree, package=package or None))
-    return modules
+        for one in scan.files:
+            if one.path in seen:
+                modules.setdefault(*seen[one.path])
+
+    return FileCheck(root_path, visit, finish, use_git=use_git, keep_files=True)
 
 
-def _findings_in(parsed: ParsedFile, modules: dict[str, _Module], facts: Mapping[str, _Facts]) -> list[Finding]:
+@dataclass(frozen=True)
+class _Patch:
+    """One patch call of a test file that names a module attribute."""
+
+    path: str
+    line: int
+    module: str
+    name: str
+    silenced: bool  # raising=False or create=True
+    spelled_elsewhere: bool  # the test file has the name as a text outside the patch (only looked up for a silenced one)
+    exempt: bool
+
+
+def _patches_in(parsed: ParsedFile) -> list[_Patch]:
     from .code_audit import is_line_exempt
 
     if "patch" not in spelled_out(parsed.source):
         return []  # a patch call is `monkeypatch.setattr` or `unittest.mock.patch[.object]`: each spells "patch", whatever alias it came through
 
-    out: list[Finding] = []
+    out: list[_Patch] = []
     aliases = ImportAliases.from_tree(parsed.tree)
     src_lines = parsed.lines
+    texts: "Optional[Counter[str]]" = None
     for node in shared_walk(parsed.tree):
         if not isinstance(node, ast.Call):
             continue
@@ -325,31 +324,94 @@ def _findings_in(parsed: ParsedFile, modules: dict[str, _Module], facts: Mapping
         if target is None:
             continue
         module_name, name = target
+        silenced = _is_silenced(node)
+        elsewhere = False
+        if silenced:
+            texts = _texts(parsed.tree) if texts is None else texts
+            elsewhere = texts[name] > _texts(node)[name]
+        # a reasoned in-place exemption: the reader resolves the name through an accessor this static scan cannot follow
+        exempt = is_line_exempt(src_lines, node.lineno, MARKER_CHECK)
+        out.append(_Patch(parsed.rel, node.lineno, module_name, name, silenced, elsewhere, exempt))
+    return out
+
+
+def _judge(patches: Iterable[_Patch], modules: Mapping[str, _Facts]) -> list[Finding]:
+    reads = _Reads()
+    for facts in modules.values():
+        reads.attrs |= facts.function_attrs
+        reads.qualified |= facts.function_qualified
+    out: list[Finding] = []
+    for patch in patches:
+        module_name, name = patch.module, patch.name
         owner = modules.get(module_name)
         if owner is None:
             continue
-        missing = _is_silenced(node) and _is_missing(name, owner, facts[module_name], modules) and not _spelled_elsewhere(parsed.tree, name, node)
-        if not missing and not _is_inert(name, owner, facts[module_name], facts):
-            continue
-        if is_line_exempt(src_lines, node.lineno, MARKER_CHECK):  # a reasoned in-place exemption: the reader resolves the name through an accessor this static scan cannot follow
+        missing = patch.silenced and _is_missing(name, module_name, owner, modules) and not patch.spelled_elsewhere
+        if (not missing and not _is_inert(name, module_name, owner, reads)) or patch.exempt:
             continue
         if missing:
             message = f"patch of {module_name}.{name} creates a name that nothing reads: {module_name} has no {name!r}; patch the module where the code now is, and drop raising=False/create=True"
-            out.append(Finding(parsed.rel, node.lineno, RULE, message))
+            out.append(Finding(patch.path, patch.line, RULE, message))
             continue
         out.append(
             Finding(
-                parsed.rel,
-                node.lineno,
+                patch.path,
+                patch.line,
                 RULE,
                 f"patch of {module_name}.{name} changes nothing: {name!r} is only imported into {module_name}, and no function "
                 f"reads it through the module; the code under test keeps its own binding. Patch the name where it is read, or "
                 f"have the code read {module_name}.{name} at call time",
             )
         )
-    return out
+    return sorted(out, key=lambda f: (f.path, f.line))
 
 
+def _find_check(
+    test_paths: Iterable[Union[str, Path]],
+    package_roots: Iterable[Union[str, Path]],
+    *,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    modules: dict[str, _Facts] = {}
+    roots = [_root_check(root, modules, allow_unparsed=allow_unparsed, use_git=use_git) for root in package_roots]
+    patches: dict[Path, list[_Patch]] = {}
+
+    def visit(parsed: ParsedFile) -> None:
+        patches[parsed.path] = _patches_in(parsed)
+
+    def finish(scan: ScanResult) -> list[Finding]:
+        scan.assert_ok(allow_unparsed=allow_unparsed)
+        return _judge((patch for one in scan.files for patch in patches.get(one.path, ())), modules)
+
+    return FileCheck(list(test_paths), visit, finish, min_files=min_files, use_git=use_git, keep_files=True, also=roots)
+
+
+def _assert_check(
+    test_paths: Iterable[Union[str, Path]],
+    package_roots: Iterable[Union[str, Path]],
+    *,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: bool = False,
+    grow: Optional[bool] = None,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def report(found: list[Finding]) -> None:
+        guidance = "patch the name where the code under test reads it, or read it as module.NAME at call time"
+        if baseline_path is not None:
+            baseline = Baseline(baseline_path, gate="patch_target_read_at_call", refresh_command="PY_CI_SHARED_REFRESH=patch_target_read_at_call")
+            baseline.enforce(found, refresh=refresh, grow=grow, guidance=guidance).raise_for_pytest()
+            return
+        if found:
+            raise AssertionError(f"{len(found)} patch-target-read-at-call finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+
+    return _find_check(test_paths, package_roots, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git).then(report)
+
+
+@checked_per_file(_find_check)
 def find_inert_patches(
     test_paths: Iterable[Union[str, Path]],
     package_roots: Iterable[Union[str, Path]],
@@ -365,16 +427,10 @@ def find_inert_patches(
     cannot be read or parsed (unless *allow_unparsed*) in the tests or the packages: a gate that cannot read the code must
     not pass it.
     """
-    modules = _index(package_roots, allow_unparsed=allow_unparsed, use_git=use_git)
-    facts = _LazyFacts(modules)
-    scan = scan_python(list(test_paths), min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        out.extend(_findings_in(parsed, modules, facts))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return run_check(_find_check(test_paths, package_roots, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git))
 
 
+@checked_per_file(_assert_check)
 def assert_patch_target_read_at_call(
     test_paths: Iterable[Union[str, Path]],
     package_roots: Iterable[Union[str, Path]],
@@ -387,11 +443,15 @@ def assert_patch_target_read_at_call(
     use_git: Optional[bool] = None,
 ) -> None:
     """Fail on any inert patch, or with *baseline_path* on any inert patch the baseline does not accept."""
-    found = find_inert_patches(test_paths, package_roots, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
-    guidance = "patch the name where the code under test reads it, or read it as module.NAME at call time"
-    if baseline_path is not None:
-        baseline = Baseline(baseline_path, gate="patch_target_read_at_call", refresh_command="PY_CI_SHARED_REFRESH=patch_target_read_at_call")
-        baseline.enforce(found, refresh=refresh, grow=grow, guidance=guidance).raise_for_pytest()
-        return
-    if found:
-        raise AssertionError(f"{len(found)} patch-target-read-at-call finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+    run_check(
+        _assert_check(
+            test_paths,
+            package_roots,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            grow=grow,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            use_git=use_git,
+        )
+    )

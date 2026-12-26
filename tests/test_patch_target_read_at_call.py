@@ -233,8 +233,8 @@ def test_a_marker_for_another_check_does_not_suppress(tmp_path):
     assert [(f.line, f.rule) for f in found] == [(6, RULE)]
 
 
-def test_facts_are_built_only_for_the_modules_a_patch_needs_and_files_without_patch_are_not_walked(tmp_path, monkeypatch):
-    """The facts of every first-party module (a pass over each, ~50 s on mlframe) are built when first asked for: a read target needs its owner's only, and a file spelling no `patch` is skipped."""
+def test_facts_are_built_once_per_first_party_module_in_the_pass(tmp_path, monkeypatch):
+    """Each module of the package roots gives its facts once, when the shared pass parses it; no module is parsed or analysed again for a patch."""
     from py_ci_shared import patch_target_read_at_call as module
 
     root = tmp_path
@@ -249,5 +249,5 @@ def test_facts_are_built_only_for_the_modules_a_patch_needs_and_files_without_pa
     monkeypatch.setattr(module, "_facts_of", lambda m: built.append(m.name) or real(m))
     found = find_inert_patches([root], [root], use_git=False)
     assert found == []  # the patched name is read through the module by service.py
-    assert "zz_last" not in built  # the any-module search stopped at service.py, so later modules' facts were never built
-    assert "test_service" not in built and built.count("reexport") == 1
+    assert built.count("zz_last") == 1 and built.count("reexport") == 1
+    assert len(built) == len(set(built))
