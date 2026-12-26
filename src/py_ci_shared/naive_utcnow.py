@@ -41,9 +41,11 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Optional
 
-from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ScanResult, scan_python
+from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ScanResult
 from ._core.node_index import walk as _fast_walk
 from ._core.source import spelled_out
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core import ParsedFile
 
 __all__ = ["NAIVE_UTC_METHODS", "RULE", "assert_no_naive_utcnow", "collect_naive_utcnow", "find_naive_utcnow"]
 
@@ -104,19 +106,36 @@ def _offending_nodes(tree: ast.Module) -> list[ast.expr]:
     return sorted(out, key=lambda n: (n.lineno, n.col_offset))
 
 
+def _collect_check(root: "str | Path", *, skip_dir_names: Iterable[str] = (), use_git: Optional[bool] = None, min_files: int = 1) -> FileCheck:
+    """:func:`collect_naive_utcnow` as a per-file check."""
+    findings: "list[Finding]" = []
+
+    def visit(f: ParsedFile) -> None:
+        if any(name in spelled_out(f.source) for name in NAIVE_UTC_METHODS):
+            findings.extend(Finding(f.rel, node.lineno, RULE, unparse_stable(node)) for node in _offending_nodes(f.tree))
+
+    def finish(scan: ScanResult) -> "tuple[list[Finding], ScanResult]":
+        return findings, scan
+
+    exclude = DEFAULT_EXCLUDE | frozenset(skip_dir_names)
+    return FileCheck(root, visit, finish, min_files=min_files, exclude=exclude, use_git=use_git, include_stubs=True)
+
+
 def collect_naive_utcnow(root: Path, *, skip_dir_names: Iterable[str] = (), use_git: Optional[bool] = None) -> tuple[list[Finding], ScanResult]:
     """``(findings, scan)`` for *root*. Unparsed files are in ``scan.unparsed``, not dropped."""
-    scan = scan_python(root, exclude=DEFAULT_EXCLUDE | frozenset(skip_dir_names), use_git=use_git, include_stubs=True)
-    # Both the attribute and the getattr literal spell the method name, so a file without it has no reference to find.
-    findings = [
-        Finding(f.rel, node.lineno, RULE, unparse_stable(node))
-        for f in scan
-        if any(name in spelled_out(f.source) for name in NAIVE_UTC_METHODS)
-        for node in _offending_nodes(f.tree)
-    ]
-    return findings, scan
+    return run_check(_collect_check(root, skip_dir_names=skip_dir_names, use_git=use_git))
 
 
+def _find_check(root: Path, *, skip_dir_names: Iterable[str] = (), use_git: Optional[bool] = None) -> FileCheck:
+    def report(result: "tuple[list[Finding], ScanResult]") -> "list[str]":
+        findings, scan = result
+        out = [f"{f.path}:{f.line}: {f.message}" for f in findings] + [p.render() for p in scan.unparsed]
+        return sorted(out, key=lambda s: (s.split(":", 1)[0], int(s.split(":", 2)[1])))
+
+    return _collect_check(root, skip_dir_names=skip_dir_names, use_git=use_git).then(report)
+
+
+@checked_per_file(_find_check)
 def find_naive_utcnow(root: Path, *, skip_dir_names: Iterable[str] = (), use_git: Optional[bool] = None) -> list[str]:
     """``path:line: source`` for every real ``.utcnow``/``.utcfromtimestamp`` reference under *root*.
 
@@ -125,11 +144,43 @@ def find_naive_utcnow(root: Path, *, skip_dir_names: Iterable[str] = (), use_git
     or syntax newer than the interpreter used to make every AST gate pass that file vacuously. A missing *root*
     raises ``py_ci_shared._core.CorpusError``.
     """
-    findings, scan = collect_naive_utcnow(root, skip_dir_names=skip_dir_names, use_git=use_git)
-    out = [f"{f.path}:{f.line}: {f.message}" for f in findings] + [p.render() for p in scan.unparsed]
-    return sorted(out, key=lambda s: (s.split(":", 1)[0], int(s.split(":", 2)[1])))
+    return run_check(_find_check(root, skip_dir_names=skip_dir_names, use_git=use_git))
 
 
+def _assert_check(
+    root: Path,
+    *,
+    skip_dir_names: Iterable[str] = (),
+    min_files: int = 1,
+    use_git: Optional[bool] = None,
+    allow_unparsed: bool = False,
+) -> FileCheck:
+    import pytest
+
+    def report(result: "tuple[list[Finding], ScanResult]") -> None:
+        findings, scan = result
+        problems: list[str] = []
+        try:
+            scan.check_floor()
+        except AssertionError as exc:
+            problems.append(str(exc))
+        if scan.unparsed and not allow_unparsed:
+            problems.append(unparsed_listing(scan.unparsed, newline="\n  "))
+        if findings:
+            problems.append(
+                f"{len(findings)} use(s) of `datetime.utcnow()`/`utcfromtimestamp()`, which are deprecated (removal is "
+                "scheduled) and return a NAIVE value whose UTC-ness lives in a comment rather than in "
+                "the expression. Use `datetime.now(datetime.UTC)` / `datetime.fromtimestamp(ts, datetime.UTC)`; when the "
+                "output needs a `Z` suffix use `.strftime('%Y-%m-%dT%H:%M:%SZ')`, because an AWARE `isoformat()` already "
+                "emits `+00:00` and appending `Z` produces `...+00:00Z`:\n  " + "\n  ".join(f"{f.path}:{f.line}: {f.message}" for f in findings)
+            )
+        if problems:
+            pytest.fail("\n".join(problems))
+
+    return _collect_check(root, skip_dir_names=skip_dir_names, use_git=use_git, min_files=min_files).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_no_naive_utcnow(
     root: Path,
     *,
@@ -140,24 +191,4 @@ def assert_no_naive_utcnow(
 ) -> None:
     """Fail if any module under *root* references ``.utcnow``/``.utcfromtimestamp``, if any file could not be
     parsed (unless *allow_unparsed*), or if fewer than *min_files* files parsed (a wrong root is a failure, not a clean tree)."""
-    import pytest
-
-    findings, scan = collect_naive_utcnow(root, skip_dir_names=skip_dir_names, use_git=use_git)
-    scan.min_files = min_files
-    problems: list[str] = []
-    try:
-        scan.check_floor()
-    except AssertionError as exc:
-        problems.append(str(exc))
-    if scan.unparsed and not allow_unparsed:
-        problems.append(unparsed_listing(scan.unparsed, newline="\n  "))
-    if findings:
-        problems.append(
-            f"{len(findings)} use(s) of `datetime.utcnow()`/`utcfromtimestamp()`, which are deprecated (removal is "
-            "scheduled) and return a NAIVE value whose UTC-ness lives in a comment rather than in "
-            "the expression. Use `datetime.now(datetime.UTC)` / `datetime.fromtimestamp(ts, datetime.UTC)`; when the "
-            "output needs a `Z` suffix use `.strftime('%Y-%m-%dT%H:%M:%SZ')`, because an AWARE `isoformat()` already "
-            "emits `+00:00` and appending `Z` produces `...+00:00Z`:\n  " + "\n  ".join(f"{f.path}:{f.line}: {f.message}" for f in findings)
-        )
-    if problems:
-        pytest.fail("\n".join(problems))
+    run_check(_assert_check(root, skip_dir_names=skip_dir_names, min_files=min_files, use_git=use_git, allow_unparsed=allow_unparsed))

@@ -34,10 +34,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import Finding, SourceProblem, read_source, relative_posix, scan_python
+from ._core import Finding, SourceProblem, read_source, relative_posix
 from ._gate_report import report
-from .marker_runner_coverage import MarkedTest, Runner, expression_selects, keyword_selects, runners
-from .marker_runner_coverage import _collect as _marked_with_problems
+from .marker_runner_coverage import Runner, expression_selects, keyword_selects, runners
+from .marker_runner_coverage import FileMarks, file_marks_of, marked_in
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile, ScanResult
 
 __all__ = ["RULE", "REFRESH_FLAG", "read_addopts", "find_path_runs_selecting_nothing", "assert_path_runs_select_tests"]
 
@@ -85,35 +87,48 @@ def _test_names(body: Sequence[ast.stmt], prefix: str = "") -> list[str]:
     return out
 
 
-def _marked_in_parsed_files(tests_dir: Path, package_root: Path, marker: str) -> list[MarkedTest]:
-    """``marked_tests`` without its raise: the unparsed files are reported once by :func:`_collect_tests`."""
-    return _marked_with_problems(tests_dir, package_root, marker)[0]
-
-
-def _collect_tests(package_root: Path, tests_dirs: Sequence[str], identifiers: Iterable[str]) -> tuple[list[_Test], list[SourceProblem], int]:
-    """Every test under *tests_dirs* with the markers among *identifiers* it carries (via ``marked_tests``)."""
-    names: dict[tuple[str, str], set[str]] = {}
-    problems: list[SourceProblem] = []
-    parsed = 0
+def _collect_tests_check(package_root: Path, tests_dirs: Sequence[str], identifiers: Iterable[str]) -> FileCheck:
+    """The check whose ``finish`` returns ``(tests with the markers asked about, unparsed files, parsed count)``; each tests directory is a corpus of its own."""
     dirs = [package_root / d for d in tests_dirs if (package_root / d).is_dir()]
-    for tests_dir in dirs:
-        scan = scan_python(tests_dir, min_files=0, patterns=("test_*.py", "*_test.py"))
-        problems += [SourceProblem(p.path, relative_posix(p.path, package_root), p.line, p.kind, p.message) for p in scan.unparsed]
-        parsed += scan.parsed_count
-        for f in scan:
+    names: dict[tuple[str, str], set[str]] = {}
+    parts: "list[tuple[list[FileMarks], list[ScanResult]]]" = []
+
+    def corpus(tests_dir: Path) -> FileCheck:
+        marks: "list[FileMarks]" = []
+        scans: "list[ScanResult]" = []
+        parts.append((marks, scans))
+
+        def visit(f: ParsedFile) -> None:
             rel = relative_posix(f.path, package_root)
             for name in _test_names(f.tree.body):
                 names[(rel, name)] = set()
-    # The parsed files keep their markers when another file is broken: that file is already a problem of its own, and
-    # dropping every marker would report clean files as deselected (audit 2026-10-03 WF-11).
-    for marker in sorted(set(identifiers)):
-        for tests_dir in dirs:
-            for marked in _marked_in_parsed_files(tests_dir, package_root, marker):
-                members = marked.members if marked.members else (marked.name,)
-                for member in members:
-                    if (marked.file, member) in names:
-                        names[(marked.file, member)].add(marker)
-    return [_Test(f, n, frozenset(m)) for (f, n), m in sorted(names.items())], problems, parsed
+            marks.append(file_marks_of(f))
+
+        return FileCheck(tests_dir, visit, scans.append, min_files=0, patterns=("test_*.py", "*_test.py"))
+
+    def finish(_scan: ScanResult) -> "tuple[list[_Test], list[SourceProblem], int]":
+        problems: list[SourceProblem] = []
+        parsed = 0
+        for _marks, scans in parts:
+            problems += [SourceProblem(p.path, relative_posix(p.path, package_root), p.line, p.kind, p.message) for p in scans[0].unparsed]
+            parsed += scans[0].parsed_count
+        # The parsed files keep their markers when another file is broken: that file is already a problem of its own, and
+        # dropping every marker would report clean files as deselected (audit 2026-10-03 WF-11).
+        for marker in sorted(set(identifiers)):
+            for marks, _scans in parts:
+                for marked in marked_in(marks, package_root, marker):
+                    members = marked.members if marked.members else (marked.name,)
+                    for member in members:
+                        if (marked.file, member) in names:
+                            names[(marked.file, member)].add(marker)
+        return [_Test(f, n, frozenset(m)) for (f, n), m in sorted(names.items())], problems, parsed
+
+    corpora = tuple(corpus(tests_dir) for tests_dir in dirs)
+    return FileCheck([], lambda parsed: None, finish, min_files=0, also=corpora)
+
+
+def _collect_tests(package_root: Path, tests_dirs: Sequence[str], identifiers: Iterable[str]) -> tuple[list[_Test], list[SourceProblem], int]:
+    return run_check(_collect_tests_check(package_root, tests_dirs, identifiers))
 
 
 def _reaches(path: str, test: _Test) -> bool:
@@ -181,7 +196,7 @@ def _findings(tests: list[_Test], pairs: list[tuple[Runner, bool]], package_rel:
     return out
 
 
-def _collect(
+def _collect_check(
     package_root: Union[str, Path],
     *,
     repo_root: Optional[Union[str, Path]],
@@ -190,7 +205,7 @@ def _collect(
     workflows: Optional[Iterable[Union[str, Path]]],
     addopts: Optional[str],
     commands: Optional[Mapping[str, tuple[str, str]]],
-) -> tuple[list[Finding], int, list[SourceProblem]]:
+) -> FileCheck:
     from .gate_config_honesty import gate_commands
 
     pkg = Path(package_root)
@@ -210,8 +225,12 @@ def _collect(
     pairs = _runners_for(commands, opts)
     addopts_expr = runners([("addopts", "pytest")], addopts=opts)[0].expression if opts else None
     identifiers = {i for r, _ in pairs for e in (r.expression, r.keyword) if e for i in _IDENT.findall(e)} - {"and", "or", "not"}
-    tests, problems, parsed = _collect_tests(pkg, tests_dirs, identifiers)
-    return sorted(_findings(tests, pairs, package_rel, addopts_expr), key=lambda f: f.message), parsed, problems
+
+    def judge(result: "tuple[list[_Test], list[SourceProblem], int]") -> "tuple[list[Finding], int, list[SourceProblem]]":
+        tests, problems, parsed = result
+        return sorted(_findings(tests, pairs, package_rel, addopts_expr), key=lambda f: f.message), parsed, problems
+
+    return _collect_tests_check(pkg, tests_dirs, identifiers).then(judge)
 
 
 def find_path_runs_selecting_nothing(
@@ -227,12 +246,51 @@ def find_path_runs_selecting_nothing(
     """Every (runner, named path) whose tests are all deselected, plus one ``unparsed-file`` finding per test file
     that could not be parsed. *commands* (``{label: (command, name)}``) replaces the pre-commit/workflow discovery;
     *addopts* replaces reading the package config. In a monorepo pass the *repo_root* holding the hooks and workflows."""
-    findings, _, problems = _collect(
-        package_root, repo_root=repo_root, tests_dirs=tests_dirs, precommit_path=precommit_path, workflows=workflows, addopts=addopts, commands=commands
+    findings, _, problems = run_check(
+        _collect_check(
+            package_root, repo_root=repo_root, tests_dirs=tests_dirs, precommit_path=precommit_path, workflows=workflows, addopts=addopts, commands=commands
+        )
     )
     return findings + [p.to_finding() for p in problems]
 
 
+def _assert_check(
+    package_root: Union[str, Path],
+    *,
+    repo_root: Optional[Union[str, Path]] = None,
+    tests_dirs: Sequence[str] = ("tests",),
+    precommit_path: Optional[Union[str, Path]] = None,
+    workflows: Optional[Iterable[Union[str, Path]]] = None,
+    addopts: Optional[str] = None,
+    commands: Optional[Mapping[str, tuple[str, str]]] = None,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: Optional[bool] = None,
+    request: Optional[Any] = None,
+) -> FileCheck:
+    def verdict(result: "tuple[list[Finding], int, list[SourceProblem]]") -> None:
+        findings, parsed, problems = result
+        report(
+            findings,
+            gate="pytest-addopts-path-runs",
+            flag=REFRESH_FLAG,
+            guidance="a runner that wants a deselected tier must pass its own -m (the last -m wins) as well as the paths",
+            parsed_count=parsed,
+            problems=[] if allow_unparsed else problems,
+            min_files=min_files,
+            root=package_root,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            request=request,
+        )
+
+    return _collect_check(
+        package_root, repo_root=repo_root, tests_dirs=tests_dirs, precommit_path=precommit_path, workflows=workflows, addopts=addopts, commands=commands
+    ).then(verdict)
+
+
+@checked_per_file(_assert_check)
 def assert_path_runs_select_tests(
     package_root: Union[str, Path],
     *,
@@ -250,19 +308,19 @@ def assert_path_runs_select_tests(
 ) -> None:
     """Fail on a path-naming runner that selects none of the tests it names (new against *baseline_path* when given),
     on fewer than *min_files* parsed test files, and on any unparsable test file."""
-    findings, parsed, problems = _collect(
-        package_root, repo_root=repo_root, tests_dirs=tests_dirs, precommit_path=precommit_path, workflows=workflows, addopts=addopts, commands=commands
-    )
-    report(
-        findings,
-        gate="pytest-addopts-path-runs",
-        flag=REFRESH_FLAG,
-        guidance="a runner that wants a deselected tier must pass its own -m (the last -m wins) as well as the paths",
-        parsed_count=parsed,
-        problems=[] if allow_unparsed else problems,
-        min_files=min_files,
-        root=package_root,
-        baseline_path=baseline_path,
-        refresh=refresh,
-        request=request,
+    run_check(
+        _assert_check(
+            package_root,
+            repo_root=repo_root,
+            tests_dirs=tests_dirs,
+            precommit_path=precommit_path,
+            workflows=workflows,
+            addopts=addopts,
+            commands=commands,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            request=request,
+        )
     )

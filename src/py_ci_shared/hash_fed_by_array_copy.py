@@ -40,9 +40,11 @@ from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Optional
 
-from ._core.scan import scan_roots_excluding
 from ._core import ImportAliases, nodes_of, ScanResult, unparsed_listing
 from ._core.shared_helpers import final_name, name_bindings
+from ._core import ParsedFile
+from ._core.perfile import FileCheck, checked_per_file, listed_check, run_check
+from ._core.scan import files_under_roots_excluding
 
 logger = logging.getLogger(__name__)
 
@@ -170,22 +172,59 @@ def _copy_names(tree: ast.Module) -> frozenset[str]:
     return frozenset(n for n in copies if counts[n] == 1)
 
 
-def _findings(scan: ScanResult) -> list[Finding]:
-    findings: list[Finding] = []
-    for parsed in scan:
-        aliases = ImportAliases.from_tree(parsed.tree)
-        calls = sorted(nodes_of(parsed.tree, ast.Call), key=lambda n: (n.lineno, n.col_offset))
-        copies, arrays = _copy_names(parsed.tree), _array_names(parsed.tree)
-        findings.extend(f for f in (_hash_fed_finding(parsed.path, c, aliases, copies, arrays) for c in calls) if f is not None)
-    return findings
+def _file_findings(parsed: ParsedFile) -> list[Finding]:
+    aliases = ImportAliases.from_tree(parsed.tree)
+    calls = sorted(nodes_of(parsed.tree, ast.Call), key=lambda n: (n.lineno, n.col_offset))
+    copies, arrays = _copy_names(parsed.tree), _array_names(parsed.tree)
+    return [f for f in (_hash_fed_finding(parsed.path, c, aliases, copies, arrays) for c in calls) if f is not None]
 
 
+def _find_check(roots: Sequence[Path], exclude: Iterable[str] = ()) -> FileCheck:
+    return listed_check(files_under_roots_excluding(roots, exclude), _file_findings, lambda found, _scan: found)
+
+
+@checked_per_file(_find_check)
 def find_hashes_fed_by_array_copy(roots: Sequence[Path], exclude: Iterable[str] = ()) -> list[Finding]:
     """Scan every ``*.py`` under ``roots`` and return each hash call fed by a fresh array copy. A missing root raises
     ``py_ci_shared._core.CorpusError``; unparsable files are not in this list, and the assert fails on them."""
-    return _findings(scan_roots_excluding(roots, exclude))
+    return run_check(_find_check(roots, exclude))
 
 
+def _assert_check(roots: Sequence[Path], exclude: Iterable[str] = (), allow: Iterable[str] = (), *, min_files: int = 1) -> FileCheck:
+    allowed = {entry.strip() for entry in allow if entry.strip()}
+
+    def report(found: "list[Finding]", scan: ScanResult) -> None:
+        newline = chr(10)
+        problems: list[str] = []
+        try:
+            scan.check_floor()
+        except AssertionError as exc:
+            problems.append(str(exc))
+        if scan.unparsed:
+            problems.append(unparsed_listing(scan.unparsed, newline + "  "))
+        findings = [f for f in found if f"{f.path.as_posix()}:{f.lineno}" not in allowed]
+        if findings:
+            listing = (newline + "  ").join(str(f) for f in findings)
+            problems.append(
+                newline.join(
+                    [
+                        f"{len(findings)} hash(es) fed by a full copy of an array.",
+                        "  `.tobytes()` allocates a second copy of the whole array purely to be hashed. Feed the buffer:",
+                        "      h.update(np.ascontiguousarray(a).view(np.uint8).data)",
+                        "  The digest is identical -- tobytes() serialises in C order, which ascontiguousarray guarantees.",
+                        "  The uint8 view is required, not cosmetic: .data alone raises on datetime64/timedelta64,",
+                        "  which have no buffer-protocol format.",
+                        f"  {listing}",
+                    ]
+                )
+            )
+        if problems:
+            raise AssertionError(newline.join(problems))
+
+    return listed_check(files_under_roots_excluding(roots, exclude), _file_findings, lambda found, scan: report(found, scan), min_files=min_files)
+
+
+@checked_per_file(_assert_check)
 def assert_no_hash_fed_by_array_copy(roots: Sequence[Path], exclude: Iterable[str] = (), allow: Iterable[str] = (), *, min_files: int = 1) -> None:
     """Raise ``AssertionError`` listing every hash fed by an array copy that is not explicitly allowed, every file that
     could not be parsed, and a scan with fewer than *min_files* parsed files.
@@ -194,32 +233,4 @@ def assert_no_hash_fed_by_array_copy(roots: Sequence[Path], exclude: Iterable[st
     identical digest, so a site that needs allowing is usually a site where the value is not going into a
     hash at all, which this check already excludes.
     """
-    allowed = {entry.strip() for entry in allow if entry.strip()}
-    scan = scan_roots_excluding(roots, exclude)
-    scan.min_files = min_files
-    newline = chr(10)
-    problems: list[str] = []
-    try:
-        scan.check_floor()
-    except AssertionError as exc:
-        problems.append(str(exc))
-    if scan.unparsed:
-        problems.append(unparsed_listing(scan.unparsed, newline + "  "))
-    findings = [f for f in _findings(scan) if f"{f.path.as_posix()}:{f.lineno}" not in allowed]
-    if findings:
-        listing = (newline + "  ").join(str(f) for f in findings)
-        problems.append(
-            newline.join(
-                [
-                    f"{len(findings)} hash(es) fed by a full copy of an array.",
-                    "  `.tobytes()` allocates a second copy of the whole array purely to be hashed. Feed the buffer:",
-                    "      h.update(np.ascontiguousarray(a).view(np.uint8).data)",
-                    "  The digest is identical -- tobytes() serialises in C order, which ascontiguousarray guarantees.",
-                    "  The uint8 view is required, not cosmetic: .data alone raises on datetime64/timedelta64,",
-                    "  which have no buffer-protocol format.",
-                    f"  {listing}",
-                ]
-            )
-        )
-    if problems:
-        raise AssertionError(newline.join(problems))
+    run_check(_assert_check(roots, exclude, allow, min_files=min_files))

@@ -33,6 +33,7 @@ Usage in a consumer's meta test::
 from __future__ import annotations
 
 import ast
+import os
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -59,6 +60,7 @@ from ._core.node_index import walk as _fast_walk
 from ._core.outcome import add_note
 from ._gate_run import enforce_findings
 from ._core.vocabulary import HASH_COMMENT_SUFFIXES
+from ._core.perfile import FileCheck, checked_per_file, run_check
 
 __all__ = ["DEFAULT_ROOTS", "REFRESH_FLAG", "RULE", "assert_comment_repo_paths", "find_comment_repo_path_problems"]
 
@@ -170,47 +172,87 @@ def _relative_roots(repo_root: Path, roots: Sequence[Union[str, Path]]) -> list[
     return ["" if name == "." else name for name in names]
 
 
-def _scan(
+def _scan_check(
     repo_root: Path, files: Optional[Iterable[Path]], roots: Sequence[Union[str, Path]], use_git: Optional[bool], siblings: Optional[_Siblings] = None
-) -> tuple[list[Finding], ScanResult]:
+) -> FileCheck:
+    """The check whose ``finish`` returns ``(findings, scan of the files read)``; only the Python files are parsed, the others are read as text at the end."""
     folders = _relative_roots(repo_root, roots)
     siblings = siblings or _Siblings({}, "")
     pattern = _token_re(folders)
     paths = [Path(p) for p in files] if files is not None else _candidates(repo_root, folders, use_git)
-    scan = ScanResult(root=repo_root, min_files=0)
-    findings: list[Finding] = []
-    for path in paths:
-        rel = relative_posix(path, repo_root)
-        try:
-            if path.suffix == ".py":
-                source, tree = parse_source(path)
-                lines = _python_comments(source, tree)
-            else:
-                text = read_text_if_not_binary(path)
-                if text is None:  # a binary file (image, archive, profile) carries no comments
-                    continue
-                source = text
-                markers = _markers(path, rel, source, folders)
-                if markers is None:
-                    continue
-                tree = _EMPTY_TREE
-                lines = _text_comments(source, markers)
-        except SourceError as exc:
-            scan.unparsed.append(SourceProblem(path, rel, (exc.line if exc.line is not None else 1), exc.kind, exc.message))
-            continue
-        scan.files.append(
-            ParsedFile(path, rel, _EMPTY_TREE, "")
-        )  # the gate counts files read; keeping every tree and text alive until the verdict cost 1.4 GB on mlframe
-        for lineno, text in lines:
-            for before, token in _paths_in(text, pattern):
-                message = None if exists_exact_case(repo_root / token, repo_root) else siblings.fault(before, token, f"{rel}:{lineno}")
-                if message is not None:
-                    findings.append(Finding(rel, lineno, RULE, message, key=f"{RULE}::{rel}::{token}"))
-    return sorted(findings, key=lambda f: (f.path, f.line, f.message)), scan
+    comments: "dict[str, list[tuple[int, str]]]" = {}
+
+    def key(path: Path) -> str:
+        return os.path.normcase(os.path.abspath(path))
+
+    def visit(parsed: ParsedFile) -> None:
+        comments[key(parsed.path)] = list(_python_comments(parsed.source, parsed.tree))
+
+    def finish(parsed_scan: ScanResult) -> "tuple[list[Finding], ScanResult]":
+        broken = {key(p.path): p for p in parsed_scan.unparsed}
+        scan = ScanResult(root=repo_root, min_files=0)
+        findings: list[Finding] = []
+        for path in paths:
+            rel = relative_posix(path, repo_root)
+            try:
+                if path.suffix == ".py":
+                    problem = broken.get(key(path))
+                    if problem is not None:
+                        scan.unparsed.append(SourceProblem(path, rel, problem.line, problem.kind, problem.message))
+                        continue
+                    if key(path) not in comments:
+                        parse_source(path)  # not a file, so not in the walk: this raises the reason
+                    lines = comments[key(path)]
+                else:
+                    text = read_text_if_not_binary(path)
+                    if text is None:  # a binary file (image, archive, profile) carries no comments
+                        continue
+                    markers = _markers(path, rel, text, folders)
+                    if markers is None:
+                        continue
+                    lines = _text_comments(text, markers)
+            except SourceError as exc:
+                scan.unparsed.append(SourceProblem(path, rel, (exc.line if exc.line is not None else 1), exc.kind, exc.message))
+                continue
+            scan.files.append(
+                ParsedFile(path, rel, _EMPTY_TREE, "")
+            )  # the gate counts files read; keeping every tree and text alive until the verdict cost 1.4 GB on mlframe
+            for lineno, text in lines:
+                for before, token in _paths_in(text, pattern):
+                    message = None if exists_exact_case(repo_root / token, repo_root) else siblings.fault(before, token, f"{rel}:{lineno}")
+                    if message is not None:
+                        findings.append(Finding(rel, lineno, RULE, message, key=f"{RULE}::{rel}::{token}"))
+        return sorted(findings, key=lambda f: (f.path, f.line, f.message)), scan
+
+    return FileCheck([path for path in paths if path.suffix == ".py" and path.is_file()], visit, finish, min_files=0)
+
+
+def _scan(
+    repo_root: Path, files: Optional[Iterable[Path]], roots: Sequence[Union[str, Path]], use_git: Optional[bool], siblings: Optional[_Siblings] = None
+) -> "tuple[list[Finding], ScanResult]":
+    return run_check(_scan_check(repo_root, files, roots, use_git, siblings))
 
 
 def _named(siblings: Optional[Mapping[str, Union[str, Path]]], ref: str) -> _Siblings:
     return _Siblings({name: Path(path) for name, path in (siblings or {}).items()}, ref)
+
+
+def _find_check(
+    repo_root: Union[str, Path],
+    files: Optional[Iterable[Path]] = None,
+    roots: Sequence[Union[str, Path]] = DEFAULT_ROOTS,
+    *,
+    siblings: Optional[Mapping[str, Union[str, Path]]] = None,
+    sibling_ref: str = "origin/master",
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    root = Path(repo_root)
+
+    def with_unparsed(result: "tuple[list[Finding], ScanResult]") -> "list[Finding]":
+        findings, scan = result
+        return sorted(findings + scan.unparsed_findings(), key=lambda f: (f.path, f.line, f.message))
+
+    return _scan_check(root, files, roots, use_git, _named(siblings, sibling_ref)).then(with_unparsed)
 
 
 def find_comment_repo_path_problems(
@@ -225,11 +267,50 @@ def find_comment_repo_path_problems(
     """Every comment path under *roots* that names nothing under *repo_root*, plus one ``unparsed-file`` finding per file
     that could not be read or parsed. *files* defaults to every commentable file git lists under *repo_root* (a pruned
     walk outside git)."""
-    root = Path(repo_root)
-    findings, scan = _scan(root, files, roots, use_git, _named(siblings, sibling_ref))
-    return sorted(findings + scan.unparsed_findings(), key=lambda f: (f.path, f.line, f.message))
+    return run_check(_find_check(repo_root, files, roots, siblings=siblings, sibling_ref=sibling_ref, use_git=use_git))
 
 
+def _assert_check(
+    repo_root: Union[str, Path],
+    *,
+    files: Optional[Iterable[Path]] = None,
+    roots: Sequence[Union[str, Path]] = DEFAULT_ROOTS,
+    siblings: Optional[Mapping[str, Union[str, Path]]] = None,
+    sibling_ref: str = "origin/master",
+    baseline_path: Optional[Union[str, Path]] = None,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    refresh: Optional[bool] = None,
+    request: Optional[Any] = None,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    named = _named(siblings, sibling_ref)
+
+    def report(result: "tuple[list[Finding], ScanResult]") -> None:
+        findings, scan = result
+        if allow_unparsed:
+            scan.unparsed = []
+        enforce_findings(
+            findings,
+            scan,
+            gate=GATE,
+            flag=REFRESH_FLAG,
+            min_files=min_files,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            request=request,
+            guidance="point the comment at the file's real path, or drop the reference if the file is gone",
+        )
+        if named.unread:
+            add_note(
+                f"{len(named.unread)} path(s) of a sibling repository were not looked up, its checkout or {sibling_ref} is not here: "
+                + "; ".join(named.unread[:5])
+            )
+
+    return _scan_check(Path(repo_root), files, roots, use_git, named).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_comment_repo_paths(
     repo_root: Union[str, Path],
     *,
@@ -246,22 +327,18 @@ def assert_comment_repo_paths(
 ) -> None:
     """Fail on a comment naming a missing tooling path (or, with *baseline_path*, on one the baseline does not accept),
     on fewer than *min_files* files read, and on a file that could not be read or parsed unless *allow_unparsed*."""
-    named = _named(siblings, sibling_ref)
-    findings, scan = _scan(Path(repo_root), files, roots, use_git, named)
-    if allow_unparsed:
-        scan.unparsed = []
-    enforce_findings(
-        findings,
-        scan,
-        gate=GATE,
-        flag=REFRESH_FLAG,
-        min_files=min_files,
-        baseline_path=baseline_path,
-        refresh=refresh,
-        request=request,
-        guidance="point the comment at the file's real path, or drop the reference if the file is gone",
-    )
-    if named.unread:
-        add_note(
-            f"{len(named.unread)} path(s) of a sibling repository were not looked up, its checkout or {sibling_ref} is not here: " + "; ".join(named.unread[:5])
+    run_check(
+        _assert_check(
+            repo_root,
+            files=files,
+            roots=roots,
+            siblings=siblings,
+            sibling_ref=sibling_ref,
+            baseline_path=baseline_path,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            refresh=refresh,
+            request=request,
+            use_git=use_git,
         )
+    )

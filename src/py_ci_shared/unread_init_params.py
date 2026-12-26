@@ -23,9 +23,12 @@ import ast
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
-from ._core import nodes_of, relative_posix, scan_python
+from ._core import nodes_of, relative_posix
 from ._core.node_index import walk as _fast_walk
 from ._core.shared_helpers import assigned
+from ._core.perfile import FileCheck, checked_per_file, listed_check, run_check
+from ._core import ParsedFile, ScanResult
+from dataclasses import dataclass
 
 __all__ = ["UnreadParam", "find_unread_init_params", "assert_no_unread_init_params"]
 
@@ -118,6 +121,46 @@ def _read_attributes(trees: Iterable[ast.Module]) -> set[str]:
     return names
 
 
+@dataclass(frozen=True)
+class _InitFacts:
+    """One file's attribute reads, and the ``__init__`` parameters it stores with the attributes they are stored in."""
+
+    read: "set[str]"
+    stored: "list[tuple[str, str, str, int, set[str]]]"
+
+
+def _init_facts(parsed: ParsedFile, repo_root: Path) -> _InitFacts:
+    rel = relative_posix(parsed.path, repo_root)
+    stored_in: "list[tuple[str, str, str, int, set[str]]]" = []
+    for node in _fast_walk(parsed.tree):
+        if not isinstance(node, ast.ClassDef):
+            continue
+        init = _init_of(node)
+        if init is None:
+            continue
+        for param in _param_names(init):
+            stored = _store_targets(init, param)
+            if stored is not None:
+                stored_in.append((rel, node.name, param, init.lineno, stored))
+    return _InitFacts(_read_attributes((parsed.tree,)), stored_in)
+
+
+def _unread(facts: "list[_InitFacts]") -> "list[UnreadParam]":
+    read: "set[str]" = set().union(*(one.read for one in facts))
+    out = [UnreadParam(rel, cls, param, line) for one in facts for rel, cls, param, line, stored in one.stored if not stored & read]
+    return sorted(out, key=lambda u: (u.path, u.cls, u.param))
+
+
+def _find_check(files: Iterable[Path], repo_root: Path, *, allow_unparsed: bool = False) -> FileCheck:
+    def report(facts: "list[_InitFacts]", scan: ScanResult) -> "list[UnreadParam]":
+        if scan.unparsed and not allow_unparsed:
+            scan.check_unparsed()
+        return _unread(facts)
+
+    return listed_check([Path(p) for p in files], lambda parsed: [_init_facts(parsed, repo_root)], report, min_files=0, rel_root=repo_root)
+
+
+@checked_per_file(_find_check)
 def find_unread_init_params(files: Iterable[Path], repo_root: Path, *, allow_unparsed: bool = False) -> list[UnreadParam]:
     """Every ``__init__`` parameter that is only stored on the instance and read nowhere in the scanned files.
 
@@ -125,26 +168,39 @@ def find_unread_init_params(files: Iterable[Path], repo_root: Path, *, allow_unp
     every parameter it reads would be reported unread. ``allow_unparsed=True`` skips such files instead. Paths outside
     *repo_root* are reported by their absolute POSIX path rather than raising.
     """
-    scan = scan_python([Path(p) for p in files], min_files=0, root=repo_root)
-    if scan.unparsed and not allow_unparsed:
-        scan.check_unparsed()
-    parsed: list[tuple[str, ast.Module]] = [(relative_posix(f.path, repo_root), f.tree) for f in scan]
-    read = _read_attributes(tree for _p, tree in parsed)
-    out: list[UnreadParam] = []
-    for rel, tree in parsed:
-        for node in _fast_walk(tree):
-            if not isinstance(node, ast.ClassDef):
-                continue
-            init = _init_of(node)
-            if init is None:
-                continue
-            for param in _param_names(init):
-                stored = _store_targets(init, param)
-                if stored is not None and not (stored & read):
-                    out.append(UnreadParam(rel, node.name, param, init.lineno))
-    return sorted(out, key=lambda u: (u.path, u.cls, u.param))
+    return run_check(_find_check(files, repo_root, allow_unparsed=allow_unparsed))
 
 
+def _assert_check(
+    files: Iterable[Path], repo_root: Path, allowlist: Mapping[str, str] | None = None, min_files: int = 1, allow_unparsed: bool = False
+) -> FileCheck:
+    def report(facts: "list[_InitFacts]", scan: ScanResult) -> None:
+        if scan.parsed_count < min_files:
+            raise AssertionError(f"scanned only {scan.parsed_count} parsed files (< {min_files}); the scan lost its subject")
+        if not allow_unparsed:
+            scan.check_unparsed()
+        accepted = dict(allowlist or {})
+        empty = sorted(k for k, v in accepted.items() if not str(v).strip())
+        if empty:
+            raise AssertionError(f"allowlisted parameters need a reason: {empty}")
+        unread = _unread(facts)
+        bad = [u for u in unread if u.param not in accepted]
+        stale = sorted(set(accepted) - {u.param for u in unread})
+        msgs = []
+        if bad:
+            msgs.append(
+                "constructor parameters that nothing reads (they still appear in get_params, in a repr and in a grid "
+                "search, so setting them changes nothing and reports nothing): " + "; ".join(map(repr, bad))
+            )
+        if stale:
+            msgs.append(f"allowlisted parameters that are read after all: {stale}")
+        if msgs:
+            raise AssertionError("\n".join(msgs))
+
+    return listed_check([Path(p) for p in files], lambda parsed: [_init_facts(parsed, repo_root)], report, min_files=min_files, rel_root=repo_root)
+
+
+@checked_per_file(_assert_check)
 def assert_no_unread_init_params(
     files: Iterable[Path], repo_root: Path, allowlist: Mapping[str, str] | None = None, min_files: int = 1, allow_unparsed: bool = False
 ) -> None:
@@ -154,26 +210,4 @@ def assert_no_unread_init_params(
     ``get_params`` alone, say); an empty reason is rejected, and an entry with nothing left to excuse must be removed.
     A file that cannot be parsed fails unless *allow_unparsed*.
     """
-    files = list(files)
-    scan = scan_python([Path(p) for p in files], min_files=min_files, root=repo_root)
-    if scan.parsed_count < min_files:
-        raise AssertionError(f"scanned only {scan.parsed_count} parsed files (< {min_files}); the scan lost its subject")
-    if not allow_unparsed:
-        scan.check_unparsed()
-    allowlist = dict(allowlist or {})
-    empty = sorted(k for k, v in allowlist.items() if not str(v).strip())
-    if empty:
-        raise AssertionError(f"allowlisted parameters need a reason: {empty}")
-    unread = find_unread_init_params(files, repo_root, allow_unparsed=allow_unparsed)
-    bad = [u for u in unread if u.param not in allowlist]
-    stale = sorted(set(allowlist) - {u.param for u in unread})
-    msgs = []
-    if bad:
-        msgs.append(
-            "constructor parameters that nothing reads (they still appear in get_params, in a repr and in a grid "
-            "search, so setting them changes nothing and reports nothing): " + "; ".join(map(repr, bad))
-        )
-    if stale:
-        msgs.append(f"allowlisted parameters that are read after all: {stale}")
-    if msgs:
-        raise AssertionError("\n".join(msgs))
+    run_check(_assert_check(files, repo_root, allowlist, min_files, allow_unparsed))

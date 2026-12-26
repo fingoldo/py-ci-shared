@@ -56,15 +56,17 @@ from __future__ import annotations
 import ast
 from ._core.unparse import unparse_stable
 import logging
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Callable
 from pathlib import Path
-from typing import Union
+from typing import Union, Any
 
-from ._core import child_nodes, load_json, nodes_of, relative_posix, scan_python
+from ._core import child_nodes, load_json, nodes_of, relative_posix
 from ._core.source import resolve_cached
 from ._core.node_index import walk as _fast_walk
 from ._core.scopes import iter_scopes
 from ._core.shared_helpers import assigned_names
+from ._core.perfile import FileCheck, checked_per_file, listed_check, run_check
+from ._core import ParsedFile, ScanResult
 
 logger = logging.getLogger(__name__)
 
@@ -335,6 +337,16 @@ def _iterates_a_nonempty_literal(loop, assigned: "dict[str, list[ast.expr]] | No
     return _nonempty_constant(iterable, assigned)
 
 
+def _find_check(
+    files: Iterable[Path],
+    repo_root: Path,
+    *,
+    allow_unparsed: bool = False,
+) -> FileCheck:
+    return _loops_check(files, repo_root, lambda found, _count: found, allow_unparsed=allow_unparsed)
+
+
+@checked_per_file(_find_check)
 def find_floorless_loops(
     files: Iterable[Path],
     repo_root: Path,
@@ -348,17 +360,15 @@ def find_floorless_loops(
     absolute POSIX path for a file outside it. An unreadable or unparsable file raises
     :class:`py_ci_shared._core.UnparsedFilesError` unless ``allow_unparsed=True``.
     """
-    return _floorless_loops(files, repo_root, allow_unparsed=allow_unparsed)[0]
+    return run_check(_find_check(files, repo_root, allow_unparsed=allow_unparsed))
 
 
-def _floorless_loops(files: Iterable[Path], repo_root: Path, *, allow_unparsed: bool = False) -> "tuple[list[FloorlessLoop], int]":
-    """``(loops, parsed file count)`` for :func:`find_floorless_loops`."""
+def _loops_check(files: Iterable[Path], repo_root: Path, finish: "Callable[[list[FloorlessLoop], int], Any]", *, allow_unparsed: bool = False) -> FileCheck:
+    """The check of *files* whose *finish* gets the floorless loops and the number of files parsed."""
     root = resolve_cached(repo_root)
-    scan = scan_python([resolve_cached(p) for p in files], min_files=0, root=root)
-    if scan.unparsed and not allow_unparsed:
-        scan.check_unparsed()
-    out: list[FloorlessLoop] = []
-    for parsed in scan:
+
+    def of_file(parsed: ParsedFile) -> "list[FloorlessLoop]":
+        out: list[FloorlessLoop] = []
         tree = parsed.tree
         rel = relative_posix(parsed.path, root)
         per_file: list[tuple[str, int]] = []
@@ -380,7 +390,14 @@ def _floorless_loops(files: Iterable[Path], repo_root: Path, *, allow_unparsed: 
         for name, lineno in sorted(per_file, key=lambda t: t[1]):
             seen[name] = seen.get(name, 0) + 1
             out.append(FloorlessLoop(rel, name, lineno, seen[name]))
-    return out, scan.parsed_count
+        return out
+
+    def done(out: "list[FloorlessLoop]", scan: ScanResult) -> Any:
+        if scan.unparsed and not allow_unparsed:
+            scan.check_unparsed()
+        return finish(out, scan.parsed_count)
+
+    return listed_check([resolve_cached(p) for p in files], of_file, done, min_files=0, rel_root=root)
 
 
 def _scope_of(key: str) -> str:
@@ -388,6 +405,49 @@ def _scope_of(key: str) -> str:
     return key.rsplit("::", 1)[0]
 
 
+def _assert_check(
+    files: Iterable[Path],
+    repo_root: Path,
+    baseline_path: Path,
+    *,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+) -> FileCheck:
+    accepted: dict[str, str] = load_json(baseline_path) if baseline_path.exists() else {}
+
+    def report(found: "list[FloorlessLoop]", parsed_count: int) -> None:
+        if parsed_count < min_files:
+            raise AssertionError(f"only {parsed_count} test file(s) parsed; expected at least {min_files}. The scan lost its subject.")
+        # Counted per function: a function may keep as many floorless loops as the baseline lists for it. That is what
+        # both key forms can express, and it survives edits that move a loop without adding one.
+        allowed: dict[str, int] = {}
+        for key in accepted:
+            allowed[_scope_of(key)] = allowed.get(_scope_of(key), 0) + 1
+        by_scope: dict[str, list[FloorlessLoop]] = {}
+        for loop in found:
+            by_scope.setdefault(loop.scope, []).append(loop)
+        new = {loop.key: loop for scope, loops in by_scope.items() for loop in loops[allowed.get(scope, 0) :]}
+        if new:
+            lines = "\n  ".join(f"{loop.key} (line {loop.lineno})" for loop in sorted(new.values(), key=lambda loop: loop.key))
+            raise AssertionError(
+                f"{len(new)} loop(s) whose body is only conditional asserts, with nothing outside the "
+                f"loop asserting it iterated at all -- zero matches is a silent pass, not a failure:\n  {lines}\n"
+                "Add `assert <the collection>` (or `assert list(<generator>)`) before the loop, or if the "
+                "loop's own emptiness IS the thing under test, record it in the baseline with a reason."
+            )
+        stale: list[str] = []
+        for scope, n_allowed in allowed.items():
+            n_found = len(by_scope.get(scope, ()))
+            if n_allowed > n_found:
+                stale.extend(sorted(k for k in accepted if _scope_of(k) == scope)[n_found:])
+        stale.sort()
+        if stale:
+            raise AssertionError(f"these baseline entries no longer describe a floorless loop -- remove them: {stale}")
+
+    return _loops_check(files, repo_root, report, allow_unparsed=allow_unparsed)
+
+
+@checked_per_file(_assert_check)
 def assert_no_new_floorless_loop(
     files: Iterable[Path],
     repo_root: Path,
@@ -399,32 +459,4 @@ def assert_no_new_floorless_loop(
     """Fail on a floorless loop not already in *baseline_path*, on a test file that cannot be parsed, and on fewer
     than *min_files* parsed files. Ratchet, not a gate: the baseline records what was already true, and the list can
     only shrink from here."""
-    accepted: dict[str, str] = load_json(baseline_path) if baseline_path.exists() else {}
-    found, parsed_count = _floorless_loops(files, repo_root, allow_unparsed=allow_unparsed)
-    if parsed_count < min_files:
-        raise AssertionError(f"only {parsed_count} test file(s) parsed; expected at least {min_files}. The scan lost its subject.")
-    # Counted per function: a function may keep as many floorless loops as the baseline lists for it. That is what
-    # both key forms can express, and it survives edits that move a loop without adding one.
-    allowed: dict[str, int] = {}
-    for key in accepted:
-        allowed[_scope_of(key)] = allowed.get(_scope_of(key), 0) + 1
-    by_scope: dict[str, list[FloorlessLoop]] = {}
-    for loop in found:
-        by_scope.setdefault(loop.scope, []).append(loop)
-    new = {loop.key: loop for scope, loops in by_scope.items() for loop in loops[allowed.get(scope, 0) :]}
-    if new:
-        lines = "\n  ".join(f"{loop.key} (line {loop.lineno})" for loop in sorted(new.values(), key=lambda loop: loop.key))
-        raise AssertionError(
-            f"{len(new)} loop(s) whose body is only conditional asserts, with nothing outside the "
-            f"loop asserting it iterated at all -- zero matches is a silent pass, not a failure:\n  {lines}\n"
-            "Add `assert <the collection>` (or `assert list(<generator>)`) before the loop, or if the "
-            "loop's own emptiness IS the thing under test, record it in the baseline with a reason."
-        )
-    stale: list[str] = []
-    for scope, n_allowed in allowed.items():
-        n_found = len(by_scope.get(scope, ()))
-        if n_allowed > n_found:
-            stale.extend(sorted(k for k in accepted if _scope_of(k) == scope)[n_found:])
-    stale.sort()
-    if stale:
-        raise AssertionError(f"these baseline entries no longer describe a floorless loop -- remove them: {stale}")
+    run_check(_assert_check(files, repo_root, baseline_path, min_files=min_files, allow_unparsed=allow_unparsed))

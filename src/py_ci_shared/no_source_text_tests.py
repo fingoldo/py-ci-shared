@@ -33,7 +33,9 @@ from typing import Optional, Union
 
 from ._core import Finding, ParsedFile
 from ._core import walk as shared_walk
-from ._core.scan import by_line, findings_under
+from ._core.scan import by_line
+from ._core.perfile import FileCheck, checked_per_file, run_check, under_check
+from typing import Any
 
 __all__ = ["RULE", "assert_no_source_text_tests", "find_source_text_tests"]
 
@@ -93,6 +95,17 @@ def _findings_in(parsed: ParsedFile) -> list[Finding]:
     return out
 
 
+def _find_check(
+    files: Iterable[Union[str, Path]],
+    *,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    return under_check(list(files), _findings_in, order=by_line, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
+
+
+@checked_per_file(_find_check)
 def find_source_text_tests(
     files: Iterable[Union[str, Path]],
     *,
@@ -105,9 +118,27 @@ def find_source_text_tests(
     Raises ``EmptyScanError`` below *min_files* parsed files and ``UnparsedFilesError`` for an unreadable file (unless
     *allow_unparsed*).
     """
-    return findings_under(list(files), _findings_in, order=by_line, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
+    return run_check(_find_check(files, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git))
 
 
+def _assert_check(
+    files: Iterable[Union[str, Path]],
+    *,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def verdict(found: Any) -> "None":
+        if found:
+            raise AssertionError(
+                f"{len(found)} source-text-test finding(s): a test that asserts on query text cannot show what the query returns:\n  "
+                + "\n  ".join(f.render() for f in found)
+            )
+
+    return _find_check(files, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git).then(verdict)
+
+
+@checked_per_file(_assert_check)
 def assert_no_source_text_tests(
     files: Iterable[Union[str, Path]],
     *,
@@ -116,9 +147,4 @@ def assert_no_source_text_tests(
     use_git: Optional[bool] = None,
 ) -> None:
     """Fail on any test that asserts on the text of a SQL statement (see the module docstring)."""
-    found = find_source_text_tests(files, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
-    if found:
-        raise AssertionError(
-            f"{len(found)} source-text-test finding(s): a test that asserts on query text cannot show what the query returns:\n  "
-            + "\n  ".join(f.render() for f in found)
-        )
+    run_check(_assert_check(files, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git))

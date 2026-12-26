@@ -29,6 +29,8 @@ from typing import Union, Any, Optional
 from ._core.outcome import refresh_hint, refreshed_skip
 from ._core import BaselineGrowthError, ScanResult, dump_json, load_json, refresh_requested, scan_python, write_ratchet
 from ._core.scopes import iter_scopes
+from ._core.perfile import FileCheck, checked_per_file, listed_check, run_check
+from ._core import ParsedFile
 
 __all__ = ["REFRESH_FLAG", "assert_functions_do_not_grow", "function_lengths", "length_problems", "write_length_baseline"]
 
@@ -62,6 +64,12 @@ def _lengths(scan: ScanResult) -> dict[str, int]:
     for parsed in scan:
         _measure_tree(parsed.tree, parsed.rel, out)
     return out
+
+
+def _file_lengths(parsed: ParsedFile) -> "list[dict[str, int]]":
+    out: dict[str, int] = {}
+    _measure_tree(parsed.tree, parsed.rel, out)
+    return [out]
 
 
 def function_lengths(files: Iterable[Path], root: Path) -> dict[str, int]:
@@ -100,6 +108,59 @@ def write_length_baseline(path: Path, lengths: dict[str, int], *, limit: int, gr
     write_ratchet(path, over, gate="function-length", previous=previous, render=dump_json, grow=grow, request=request)
 
 
+def _assert_check(
+    files: Iterable[Path],
+    root: Path,
+    baseline_path: Path,
+    *,
+    limit: int = 150,
+    min_functions: int = 50,
+    allow_unparsed: bool = False,
+    refresh: Optional[bool] = None,
+    request: Any = None,
+    grow: Optional[bool] = None,
+) -> FileCheck:
+    import pytest
+
+    def report(measured: "list[dict[str, int]]", scan: ScanResult) -> None:
+        lengths: dict[str, int] = {}
+        for one in measured:
+            lengths.update(one)
+        if len(lengths) < min_functions:
+            pytest.fail(
+                f"only {len(lengths)} function(s) measured; expected at least {min_functions} -- the file walk broke and this would check nothing (lower min_functions in [tool.py_ci_shared.gates.function_length] if the repo is genuinely this small)"
+            )
+        problems: list[str] = [
+            f"{u.rel}:{u.line}: {u.kind}, so its functions were not measured: {u.message}" for u in ([] if allow_unparsed else scan.unparsed)
+        ]
+        if refresh if refresh is not None else refresh_requested(REFRESH_FLAG, request):
+            if problems:
+                pytest.fail("cannot refresh the function-length baseline while files are unparsable:\n  " + "\n  ".join(problems))
+            try:
+                write_length_baseline(baseline_path, lengths, limit=limit, grow=grow, request=request)
+            except BaselineGrowthError as exc:
+                pytest.fail(str(exc), pytrace=False)
+            refreshed_skip(f"function-length baseline written to {baseline_path.name}")
+        if not baseline_path.is_file():
+            pytest.fail(
+                f"function-length baseline {baseline_path.name} does not exist; create it with {refresh_hint(REFRESH_FLAG, 'function_length')} (a clean repo commits {{}})"
+            )
+        baseline = load_json(baseline_path)
+        if not isinstance(baseline, dict) or not all(isinstance(k, str) and isinstance(v, int) for k, v in baseline.items()):
+            pytest.fail(
+                f'{baseline_path.name} is not a {{"path::function": lines}} object (got {type(baseline).__name__}); fix the file by hand, a refresh would drop the malformed entries'
+            )
+        problems += length_problems(lengths, baseline, limit=limit)
+        if problems:
+            pytest.fail(
+                f"{len(problems)} function-length problem(s) ({baseline_path.name}, limit {limit} lines per function, set by `limit` in [tool.py_ci_shared.gates.function_length]):\n  "
+                + "\n  ".join(problems)
+            )
+
+    return listed_check([Path(f) for f in files], _file_lengths, report, min_files=1, rel_root=root)
+
+
+@checked_per_file(_assert_check)
 def assert_functions_do_not_grow(
     files: Iterable[Path],
     root: Path,
@@ -115,35 +176,8 @@ def assert_functions_do_not_grow(
     """Fail on the rules in the module docstring, on any unparsable file, and on a missing baseline (a clean repo
     commits ``{}``). A refresh (*refresh*, ``--refresh-function-length-baseline`` or ``PY_CI_SHARED_REFRESH=
     function-length``) rewrites the baseline and skips; it only drops and lowers entries unless *grow* is allowed."""
-    import pytest
-
-    scan = scan_python([Path(f) for f in files], root=Path(root))
-    lengths = _lengths(scan)
-    if len(lengths) < min_functions:
-        pytest.fail(
-            f"only {len(lengths)} function(s) measured; expected at least {min_functions} -- the file walk broke and this would check nothing (lower min_functions in [tool.py_ci_shared.gates.function_length] if the repo is genuinely this small)"
+    run_check(
+        _assert_check(
+            files, root, baseline_path, limit=limit, min_functions=min_functions, allow_unparsed=allow_unparsed, refresh=refresh, request=request, grow=grow
         )
-    problems: list[str] = [f"{u.rel}:{u.line}: {u.kind}, so its functions were not measured: {u.message}" for u in ([] if allow_unparsed else scan.unparsed)]
-    if refresh if refresh is not None else refresh_requested(REFRESH_FLAG, request):
-        if problems:
-            pytest.fail("cannot refresh the function-length baseline while files are unparsable:\n  " + "\n  ".join(problems))
-        try:
-            write_length_baseline(baseline_path, lengths, limit=limit, grow=grow, request=request)
-        except BaselineGrowthError as exc:
-            pytest.fail(str(exc), pytrace=False)
-        refreshed_skip(f"function-length baseline written to {baseline_path.name}")
-    if not baseline_path.is_file():
-        pytest.fail(
-            f"function-length baseline {baseline_path.name} does not exist; create it with {refresh_hint(REFRESH_FLAG, 'function_length')} (a clean repo commits {{}})"
-        )
-    baseline = load_json(baseline_path)
-    if not isinstance(baseline, dict) or not all(isinstance(k, str) and isinstance(v, int) for k, v in baseline.items()):
-        pytest.fail(
-            f'{baseline_path.name} is not a {{"path::function": lines}} object (got {type(baseline).__name__}); fix the file by hand, a refresh would drop the malformed entries'
-        )
-    problems += length_problems(lengths, baseline, limit=limit)
-    if problems:
-        pytest.fail(
-            f"{len(problems)} function-length problem(s) ({baseline_path.name}, limit {limit} lines per function, set by `limit` in [tool.py_ci_shared.gates.function_length]):\n  "
-            + "\n  ".join(problems)
-        )
+    )

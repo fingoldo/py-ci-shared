@@ -28,6 +28,8 @@ from ._core import ImportAliases, ParsedFile, ScanResult, relative_posix, scan_p
 from ._core.node_index import binop_operands, nodes_of
 from ._core.node_index import walk as _fast_walk
 from ._core.shared_helpers import module_statements
+from ._core.perfile import FileCheck, checked_per_file, listed_check, run_check
+from dataclasses import dataclass
 
 __all__ = ["assert_no_identity_comparisons", "find_identity_comparisons", "string_constant_names"]
 
@@ -148,47 +150,96 @@ def _common_root(paths: list[Path]) -> Optional[Path]:
         return None
 
 
+@dataclass(frozen=True)
+class _Side:
+    """What one side of an identity comparison says, without its node: the kind, its names and what its imports resolve to."""
+
+    kind: str  # "name", "attribute" or "other"
+    name: "str | None" = None
+    qualified: "str | None" = None
+    owner: "str | None" = None  # an attribute: the last name of what it is read from
+    head_qualified: "str | None" = None  # set when the read is rooted at an import: the dotted name of the whole read
+
+
+@dataclass(frozen=True)
+class _Comparison:
+    line: int
+    text: str
+    sides: "tuple[_Side, ...]"
+
+
+@dataclass(frozen=True)
+class _FileFacts:
+    path: Path
+    constants: _ModuleConstants
+    comparisons: "list[_Comparison]"
+
+
+def _side(node: ast.AST, aliases: ImportAliases) -> _Side:
+    kind = "name" if isinstance(node, ast.Name) else "attribute" if isinstance(node, ast.Attribute) else "other"
+    head: ast.AST = node
+    while isinstance(head, ast.Attribute):
+        head = head.value
+    imported = isinstance(head, ast.Name) and aliases.is_imported(head.id)
+    return _Side(
+        kind,
+        _name(node),
+        aliases.qualified_name(node) if kind != "other" else None,
+        _name(node.value) if isinstance(node, ast.Attribute) else None,
+        (aliases.qualified_name(node) or "") if imported else None,
+    )
+
+
+def _file_facts(parsed: ParsedFile) -> _FileFacts:
+    aliases = ImportAliases.from_tree(parsed.tree)
+    comparisons: "list[_Comparison]" = []
+    for node in nodes_of(parsed.tree, ast.Compare):  # the index query: the comparisons, in walk order
+        if not any(isinstance(op, (ast.Is, ast.IsNot)) for op in node.ops):
+            continue
+        sides = (node.left, *node.comparators)
+        if any(isinstance(side, ast.Constant) and (side.value is None or side.value is Ellipsis or isinstance(side.value, bool)) for side in sides):
+            continue
+        comparisons.append(_Comparison(node.lineno, unparse_stable(node)[:100], tuple(_side(side, aliases) for side in sides)))
+    return _FileFacts(parsed.path, _ModuleConstants(parsed.tree), comparisons)
+
+
 class _Index:
     """String constants of every scanned module, reachable by the dotted names the module can be imported as."""
 
-    def __init__(self, parsed: list[ParsedFile], base: Optional[Path]) -> None:
+    def __init__(self, files: "list[_FileFacts]", base: Optional[Path]) -> None:
         self.by_file: dict[Path, _ModuleConstants] = {}
         self.by_module: dict[str, _ModuleConstants] = {}
-        for p in parsed:
-            consts = _ModuleConstants(p.tree)
-            self.by_file[p.path] = consts
-            for name in _module_names(relative_posix(p.path.resolve(), base.resolve()) if base is not None else p.path.name):
-                self.by_module.setdefault(name, consts)
+        for one in files:
+            self.by_file[one.path] = one.constants
+            for name in _module_names(relative_posix(one.path.resolve(), base.resolve()) if base is not None else one.path.name):
+                self.by_module.setdefault(name, one.constants)
         self.all_class_names: set[str] = set().union(*(c.class_names for c in self.by_file.values())) if self.by_file else set()
         self.enum_names: set[str] = set().union(*(c.enum_classes for c in self.by_file.values())) if self.by_file else set()
 
-    def is_string_constant(self, node: ast.AST, here: _ModuleConstants, aliases: ImportAliases) -> bool:
-        if isinstance(node, ast.Name):
-            if node.id in here.module or node.id in here.class_names:
+    def is_string_constant(self, side: _Side, here: _ModuleConstants) -> bool:
+        if side.kind == "name":
+            if side.name in here.module or side.name in here.class_names:
                 return True
-            return self._qualified(aliases.qualified_name(node))
-        if isinstance(node, ast.Attribute):
-            if self._qualified(aliases.qualified_name(node)):
+            return self._qualified(side.qualified)
+        if side.kind == "attribute":
+            if self._qualified(side.qualified):
                 return True
-            if _name(node.value) in self.enum_names:  # `NodeKind.CAUSE`: a member of an Enum class is a singleton
+            if side.owner in self.enum_names:  # `NodeKind.CAUSE`: a member of an Enum class is a singleton
                 return False
             # `self.SQL` / `Cls.SQL` / `obj.SQL`: an attribute read through an instance cannot be resolved statically, so
             # it is matched against the CLASS constants of the scanned modules (not their module-level names).
             # A lower-case class attribute read through an instance is a field and its default, not a constant: ``around.func`` is a node.
-            if not (node.attr.isupper() or _name(node.value) in here.classes):
+            name = side.name or ""
+            if not (name.isupper() or side.owner in here.classes):
                 return False
-            return node.attr in here.class_names or node.attr in self.all_class_names
+            return name in here.class_names or name in self.all_class_names
         return False
 
-    def is_external(self, node: ast.AST, aliases: ImportAliases) -> bool:
+    def is_external(self, side: _Side) -> bool:
         """A dotted read rooted at an import of a module outside the scan (``inspect.Parameter.VAR_KEYWORD``)."""
-        head: ast.AST = node
-        while isinstance(head, ast.Attribute):
-            head = head.value
-        if not (isinstance(head, ast.Name) and aliases.is_imported(head.id)):
+        if side.head_qualified is None:
             return False
-        qualified = aliases.qualified_name(node) or ""
-        parts = qualified.split(".")
+        parts = side.head_qualified.split(".")
         return not any(".".join(parts[:i]) in self.by_module for i in range(1, len(parts) + 1))
 
     def _qualified(self, qualified: Optional[str]) -> bool:
@@ -199,28 +250,30 @@ class _Index:
         return consts is not None and name in consts.module
 
 
-def _find(scan: ScanResult, base: Optional[Path], names: "set[str] | None", root: "Path | None") -> list[str]:
-    index = _Index(scan.files, base)
+def _find(files: "list[_FileFacts]", base: Optional[Path], names: "set[str] | None", root: "Path | None") -> list[str]:
+    index = _Index(files, base)
     problems: list[str] = []
-    for parsed in scan:
-        here = index.by_file[parsed.path]
-        aliases = ImportAliases.from_tree(parsed.tree)
-        for node in nodes_of(parsed.tree, ast.Compare):  # the index query: the comparisons, in walk order
-            if not any(isinstance(op, (ast.Is, ast.IsNot)) for op in node.ops):
-                continue
-            sides = (node.left, *node.comparators)
-            if any(isinstance(side, ast.Constant) and (side.value is None or side.value is Ellipsis or isinstance(side.value, bool)) for side in sides):
-                continue
+    for one in files:
+        here = index.by_file[one.path]
+        for comparison in one.comparisons:
+            sides = comparison.sides
             if names is not None:
-                hit = any(_name(side) in names for side in sides)
+                hit = any(side.name in names for side in sides)
             else:
-                hit = any(index.is_string_constant(side, here, aliases) for side in sides) and not any(index.is_external(side, aliases) for side in sides)
+                hit = any(index.is_string_constant(side, here) for side in sides) and not any(index.is_external(side) for side in sides)
             if hit:
-                rel = relative_posix(parsed.path, root) if root else parsed.path.as_posix()
-                problems.append(f"{rel}:{node.lineno}: `{unparse_stable(node)[:100]}` compares a string constant by identity -- use ==")
+                rel = relative_posix(one.path, root) if root else one.path.as_posix()
+                problems.append(f"{rel}:{comparison.line}: `{comparison.text}` compares a string constant by identity -- use ==")
     return problems
 
 
+def _find_check(files: Iterable[Path], *, root: "Path | None" = None, names: "set[str] | None" = None) -> FileCheck:
+    paths = [Path(p) for p in files]
+    base = root if root is not None else _common_root(paths)
+    return listed_check(paths, lambda parsed: [_file_facts(parsed)], lambda facts, _scan: _find(facts, base, names, root), min_files=1)
+
+
+@checked_per_file(_find_check)
 def find_identity_comparisons(files: Iterable[Path], *, root: "Path | None" = None, names: "set[str] | None" = None) -> list[str]:
     """``path:line: ...`` for each ``is``/``is not`` against a string constant.
 
@@ -230,23 +283,29 @@ def find_identity_comparisons(files: Iterable[Path], *, root: "Path | None" = No
     here, ``MISSING = "missing"`` there) is not a string constant. With *names*, those names count wherever they appear.
     Files that cannot be parsed are not in this list; :func:`assert_no_identity_comparisons` fails on them.
     """
-    paths = [Path(p) for p in files]
-    base = root if root is not None else _common_root(paths)
-    return _find(scan_python(paths), base, names, root)
+    return run_check(_find_check(files, root=root, names=names))
 
 
-def assert_no_identity_comparisons(files: Iterable[Path], *, root: "Path | None" = None, min_files: int = 1, allow_unparsed: bool = False) -> None:
-    """Fail on an identity comparison against a string constant, on a file that cannot be parsed, and when fewer than
-    *min_files* files parsed."""
+def _assert_check(files: Iterable[Path], *, root: "Path | None" = None, min_files: int = 1, allow_unparsed: bool = False) -> FileCheck:
     import pytest
 
     paths = [Path(p) for p in files]
-    scan = scan_python(paths, min_files=min_files)
-    if scan.parsed_count < min_files:
-        pytest.fail(f"only {scan.parsed_count} file(s) scanned; expected at least {min_files} -- this would check nothing")
-    problems = [
-        f"{relative_posix(u.path, root) if root else u.path.as_posix()}:{u.line}: {u.kind}: {u.message}" for u in ([] if allow_unparsed else scan.unparsed)
-    ]
-    problems += _find(scan, root if root is not None else _common_root(paths), None, root)
-    if problems:
-        pytest.fail(f"{len(problems)} identity comparison(s) against a string constant, or unparsable file(s):\n  " + "\n  ".join(problems))
+
+    def report(facts: "list[_FileFacts]", scan: ScanResult) -> None:
+        if scan.parsed_count < min_files:
+            pytest.fail(f"only {scan.parsed_count} file(s) scanned; expected at least {min_files} -- this would check nothing")
+        problems = [
+            f"{relative_posix(u.path, root) if root else u.path.as_posix()}:{u.line}: {u.kind}: {u.message}" for u in ([] if allow_unparsed else scan.unparsed)
+        ]
+        problems += _find(facts, root if root is not None else _common_root(paths), None, root)
+        if problems:
+            pytest.fail(f"{len(problems)} identity comparison(s) against a string constant, or unparsable file(s):\n  " + "\n  ".join(problems))
+
+    return listed_check(paths, lambda parsed: [_file_facts(parsed)], report, min_files=min_files)
+
+
+@checked_per_file(_assert_check)
+def assert_no_identity_comparisons(files: Iterable[Path], *, root: "Path | None" = None, min_files: int = 1, allow_unparsed: bool = False) -> None:
+    """Fail on an identity comparison against a string constant, on a file that cannot be parsed, and when fewer than
+    *min_files* files parsed."""
+    run_check(_assert_check(files, root=root, min_files=min_files, allow_unparsed=allow_unparsed))

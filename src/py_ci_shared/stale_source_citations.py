@@ -42,10 +42,11 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import DEFAULT_EXCLUDE, Finding, ParsedFile, ScanResult, SourceError, iter_files, read_source, relative_posix, scan_python
+from ._core import DEFAULT_EXCLUDE, Finding, ParsedFile, ScanResult, SourceError, iter_files, read_source, relative_posix
 from ._core.node_index import nodes_of, tree_memo
 from ._core.source import comment_tokens, text_lines
 from ._gate_run import enforce_findings
+from ._core.perfile import FileCheck, checked_per_file, run_check
 
 logger = logging.getLogger(__name__)
 
@@ -157,15 +158,30 @@ def _top_package(rel: str) -> str:
     return parts[0] if len(parts) > 1 else ""
 
 
+class _Target:
+    """What the gate keeps of a parsed file: where it is and its text, not its tree."""
+
+    def __init__(self, path: Path, rel: str, source: str) -> None:
+        self.path, self.rel, self.source = path, rel, source
+        self._lines: "Optional[list[str]]" = None
+
+    @property
+    def lines(self) -> list[str]:
+        """The lines of the file, split once."""
+        if self._lines is None:
+            self._lines = text_lines(self.source)
+        return self._lines
+
+
 class _Index:
     """Parsed files by name and by relative path, for resolving a cited path to exactly one file."""
 
-    def __init__(self, scan: ScanResult) -> None:
-        self.by_name: dict[str, list[ParsedFile]] = {}
-        for f in scan:
+    def __init__(self, files: "Iterable[_Target]") -> None:
+        self.by_name: "dict[str, list[_Target]]" = {}
+        for f in files:
             self.by_name.setdefault(f.path.name, []).append(f)
 
-    def resolve(self, cited: str, citing: Optional[ParsedFile] = None) -> Optional[ParsedFile]:
+    def resolve(self, cited: str, citing: "Optional[_Target]" = None) -> "Optional[_Target]":
         """The one corpus file *cited* names. A bare name (``core.py``) must also share its top-level package with the
         citing file: ``core.py:2992`` in a strategy module more likely means a library's ``core.py`` than ours."""
         cited = cited.replace("\\", "/")
@@ -178,47 +194,54 @@ class _Index:
         return target
 
 
-def _source_lines(f: ParsedFile) -> list[str]:
-    """The lines of the file, split once per tree."""
-    return tree_memo(f.tree, "py_ci_shared.stale_source_lines", lambda: f.lines)
-
-
-def _symbol_findings(f: ParsedFile, index: _Index) -> list[Finding]:
-    out: list[Finding] = []
+def _symbol_citations(f: ParsedFile) -> "list[tuple[int, str, str, int]]":
+    """``(line of the string, symbol, path, cited line)`` of every citation that names a symbol."""
+    out: "list[tuple[int, str, str, int]]" = []
     for start, _end, text, _is_code in _texts(f):
         if ".py:" not in text:
             continue  # every citation pattern ends in `.py:<line>`
         for pattern in _CITATIONS:
-            for m in pattern.finditer(text):
-                target = index.resolve(m.group("path"), f)
-                if target is None:
-                    continue
-                line = int(m.group("line"))
-                lines = _source_lines(target)
-                leaf = m.group("sym").rsplit(".", 1)[-1]
-                window = lines[max(0, line - 1 - WINDOW) : line + WINDOW]
-                if line <= len(lines) and any(re.search(r"\b" + re.escape(leaf) + r"\b", ln) for ln in window):
-                    continue
-                where = "past the end of the file" if line > len(lines) else f"not within {WINDOW} lines of it"
-                message = f"cites `{m.group('sym')}` at {m.group('path')}:{line}, but it is {where}; cite the symbol, not the line"
-                out.append(Finding(f.rel, start, RULE_SYMBOL, message, key=f"{RULE_SYMBOL}::{f.rel}::{m.group('sym')}@{m.group('path')}:{line}"))
+            out.extend((start, m.group("sym"), m.group("path"), int(m.group("line"))) for m in pattern.finditer(text))
     return out
 
 
-def _past_end_findings(f: ParsedFile, index: _Index) -> list[Finding]:
+def _symbol_findings(f: _Target, citations: "list[tuple[int, str, str, int]]", index: _Index) -> list[Finding]:
     out: list[Finding] = []
+    for start, sym, path, line in citations:
+        target = index.resolve(path, f)
+        if target is None:
+            continue
+        lines = target.lines
+        leaf = sym.rsplit(".", 1)[-1]
+        window = lines[max(0, line - 1 - WINDOW) : line + WINDOW]
+        if line <= len(lines) and any(re.search(r"\b" + re.escape(leaf) + r"\b", ln) for ln in window):
+            continue
+        where = "past the end of the file" if line > len(lines) else f"not within {WINDOW} lines of it"
+        message = f"cites `{sym}` at {path}:{line}, but it is {where}; cite the symbol, not the line"
+        out.append(Finding(f.rel, start, RULE_SYMBOL, message, key=f"{RULE_SYMBOL}::{f.rel}::{sym}@{path}:{line}"))
+    return out
+
+
+def _line_citations(f: ParsedFile) -> "list[tuple[int, str, str, int]]":
+    """``(line of the string, the whole citation, path, cited line)`` of every citation."""
+    out: "list[tuple[int, str, str, int]]" = []
     for start, _end, text, _is_code in _texts(f):
         if ".py:" not in text:
             continue
-        for m in _ANY_CITATION.finditer(text):
-            cited = m.group("path")
-            target = f if cited.replace("\\", "/").rsplit("/", 1)[-1] == f.path.name and "/" not in cited else index.resolve(cited, f)
-            if target is None:
-                continue
-            n_lines = len(_source_lines(target))
-            if int(m.group("line")) > n_lines:
-                message = f"cites {m.group(0)}, but {target.rel} has {n_lines} lines; cite the symbol, not the line"
-                out.append(Finding(f.rel, start, RULE_PAST_END, message, key=f"{RULE_PAST_END}::{f.rel}::{m.group(0)}"))
+        out.extend((start, m.group(0), m.group("path"), int(m.group("line"))) for m in _ANY_CITATION.finditer(text))
+    return out
+
+
+def _past_end_findings(f: _Target, citations: "list[tuple[int, str, str, int]]", index: _Index) -> list[Finding]:
+    out: list[Finding] = []
+    for start, whole, cited, line in citations:
+        target = f if cited.replace("\\", "/").rsplit("/", 1)[-1] == f.path.name and "/" not in cited else index.resolve(cited, f)
+        if target is None:
+            continue
+        n_lines = len(target.lines)
+        if line > n_lines:
+            message = f"cites {whole}, but {target.rel} has {n_lines} lines; cite the symbol, not the line"
+            out.append(Finding(f.rel, start, RULE_PAST_END, message, key=f"{RULE_PAST_END}::{f.rel}::{whole}"))
     return out
 
 
@@ -268,7 +291,7 @@ def _extra_past_end_findings(rel: str, source: str, index: _Index) -> list[Findi
             target = index.resolve(m.group("path"))
             if target is None:
                 continue
-            n_lines = len(_source_lines(target))
+            n_lines = len(target.lines)
             if int(m.group("line")) > n_lines:
                 message = f"cites {m.group(0)}, but {target.rel} has {n_lines} lines; cite the symbol, not the line"
                 out.append(Finding(rel, lineno, RULE_PAST_END, message, key=f"{RULE_PAST_END}::{rel}::{m.group(0)}"))
@@ -284,7 +307,7 @@ def _extra_symbol_findings(rel: str, source: str, index: _Index) -> list[Finding
                 if target is None:
                     continue
                 cite_line = int(m.group("line"))
-                target_lines = _source_lines(target)
+                target_lines = target.lines
                 leaf = m.group("sym").rsplit(".", 1)[-1]
                 window = target_lines[max(0, cite_line - 1 - WINDOW) : cite_line + WINDOW]
                 if cite_line <= len(target_lines) and any(re.search(r"\b" + re.escape(leaf) + r"\b", ln) for ln in window):
@@ -323,6 +346,44 @@ def _extra_findings(
     return out
 
 
+def _find_check(
+    root: Union[str, Path, Iterable[Union[str, Path]]],
+    *,
+    exclude_parts: Iterable[str] = (),
+    rules: Iterable[str] = (RULE_SELF, RULE_PAST_END, RULE_SYMBOL),
+    use_git: Optional[bool] = None,
+    extra_globs: Iterable[str] = (),
+) -> FileCheck:
+    wanted = set(rules)
+    # per file: (what is kept of it, its self citations, citations by line, citations by symbol, bare-line findings)
+    files: "list[tuple[_Target, list[Finding], list[tuple[int, str, str, int]], list[tuple[int, str, str, int]], list[Finding]]]" = []
+
+    def visit(f: ParsedFile) -> None:
+        files.append(
+            (
+                _Target(f.path, f.rel, f.source),
+                _self_citations(f) if RULE_SELF in wanted else [],
+                _line_citations(f) if RULE_PAST_END in wanted else [],
+                _symbol_citations(f) if RULE_SYMBOL in wanted else [],
+                _bare_line_findings(f) if RULE_BARE_LINE in wanted else [],
+            )
+        )
+
+    def finish(scan: ScanResult) -> "tuple[list[Finding], ScanResult]":
+        index = _Index(target for target, *_ in files)
+        findings: list[Finding] = []
+        for target, self_cited, by_line_number, by_symbol, bare in files:
+            findings.extend(self_cited)
+            findings.extend(_past_end_findings(target, by_line_number, index))
+            findings.extend(_symbol_findings(target, by_symbol, index))
+            findings.extend(bare)
+        findings.extend(_extra_findings(root, exclude_parts, extra_globs, wanted, index))
+        unique = {(x.path, x.line, x.key): x for x in findings}
+        return sorted(unique.values(), key=lambda x: (x.path, x.line, x.rule)), scan
+
+    return FileCheck(root, visit, finish, keep_files=True, exclude=DEFAULT_EXCLUDE | frozenset(exclude_parts), use_git=use_git)
+
+
 def find_stale_source_citations(
     root: Union[str, Path, Iterable[Union[str, Path]]],
     *,
@@ -336,24 +397,42 @@ def find_stale_source_citations(
     *extra_globs* (e.g. ``("*.md", "*.sql", "*.toml", "*.yaml")``) also scans matching non-Python files for a
     ``.py`` citation gone stale; see the module docstring for what that widens and what it still leaves out.
     """
-    wanted = set(rules)
-    scan = scan_python(root, exclude=DEFAULT_EXCLUDE | frozenset(exclude_parts), use_git=use_git)
-    index = _Index(scan)
-    findings: list[Finding] = []
-    for f in scan:
-        if RULE_SELF in wanted:
-            findings.extend(_self_citations(f))
-        if RULE_PAST_END in wanted:
-            findings.extend(_past_end_findings(f, index))
-        if RULE_SYMBOL in wanted:
-            findings.extend(_symbol_findings(f, index))
-        if RULE_BARE_LINE in wanted:
-            findings.extend(_bare_line_findings(f))
-    findings.extend(_extra_findings(root, exclude_parts, extra_globs, wanted, index))
-    unique = {(x.path, x.line, x.key): x for x in findings}
-    return sorted(unique.values(), key=lambda x: (x.path, x.line, x.rule)), scan
+    return run_check(_find_check(root, exclude_parts=exclude_parts, rules=rules, use_git=use_git, extra_globs=extra_globs))
 
 
+def _assert_check(
+    root: Union[str, Path, Iterable[Union[str, Path]]],
+    *,
+    baseline_path: Optional[Union[str, Path]] = None,
+    exclude_parts: Iterable[str] = (),
+    rules: Iterable[str] = (RULE_SELF, RULE_PAST_END, RULE_SYMBOL),
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    refresh: Optional[bool] = None,
+    request: Optional[Any] = None,
+    use_git: Optional[bool] = None,
+    extra_globs: Iterable[str] = (),
+) -> FileCheck:
+    def report(result: "tuple[list[Finding], ScanResult]") -> None:
+        findings, scan = result
+        if allow_unparsed:
+            scan.unparsed = []
+        enforce_findings(
+            findings,
+            scan,
+            gate=GATE,
+            flag=REFRESH_FLAG,
+            min_files=min_files,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            request=request,
+            guidance="cite the symbol (`module.function`) instead of a line number, or delete a self-citation from a log message",
+        )
+
+    return _find_check(root, exclude_parts=exclude_parts, rules=rules, use_git=use_git, extra_globs=extra_globs).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_no_stale_source_citations(
     root: Union[str, Path, Iterable[Union[str, Path]]],
     *,
@@ -369,17 +448,17 @@ def assert_no_stale_source_citations(
 ) -> None:
     """Fail on a stale citation not accepted by *baseline_path*. Missing baseline fails; refresh with ``REFRESH_FLAG``
     or ``PY_CI_SHARED_REFRESH=stale-source-citations``."""
-    findings, scan = find_stale_source_citations(root, exclude_parts=exclude_parts, rules=rules, use_git=use_git, extra_globs=extra_globs)
-    if allow_unparsed:
-        scan.unparsed = []
-    enforce_findings(
-        findings,
-        scan,
-        gate=GATE,
-        flag=REFRESH_FLAG,
-        min_files=min_files,
-        baseline_path=baseline_path,
-        refresh=refresh,
-        request=request,
-        guidance="cite the symbol (`module.function`) instead of a line number, or delete a self-citation from a log message",
+    run_check(
+        _assert_check(
+            root,
+            baseline_path=baseline_path,
+            exclude_parts=exclude_parts,
+            rules=rules,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            refresh=refresh,
+            request=request,
+            use_git=use_git,
+            extra_globs=extra_globs,
+        )
     )

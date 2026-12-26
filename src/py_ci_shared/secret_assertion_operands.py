@@ -32,18 +32,22 @@ import ast
 import copy
 from ._core.unparse import unparse_stable
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from ._core.scopes import iter_scopes
 from ._core.node_index import binop_operands
-from ._core import Finding, ImportAliases, ScanResult, child_nodes, nodes_of, parse_text, scan_python
+from ._core import Finding, ImportAliases, ScanResult, child_nodes, nodes_of, parse_text
 from ._core import walk as shared_walk
 from ._core.gate_contract import check_scan
 from ._core.shared_helpers import assigned
 from ._core.source import spelled_out
 from ._core.call_names import func_name_or_none as _call_name
+from ._core import ParsedFile
+from ._core.corpus import DEFAULT_EXCLUDE
+from ._core.perfile import FileCheck, checked_per_file, listed_check, run_check
+from ._core.scan import corpus_pairs
 
 __all__ = [
     "DEFAULT_RESOLVERS",
@@ -99,8 +103,25 @@ def _is_environ(node: ast.AST, aliases: ImportAliases) -> bool:
 #: MONKEY_MODE, KEYBOARD_LAYOUT). The redaction in secret_safe_test_output keeps the broad SECRET_NAME: over-matching there is the safe side.
 _SECRET_WORDS = frozenset(
     {
-        "KEY", "KEYS", "TOKEN", "TOKENS", "SECRET", "SECRETS", "PASSWORD", "PASSWORDS", "PASSWD", "DSN", "DSNS",
-        "CREDENTIAL", "CREDENTIALS", "AUTH", "AUTHORIZATION", "AUTHENTICATION", "COOKIE", "COOKIES", "PRIVATE",
+        "KEY",
+        "KEYS",
+        "TOKEN",
+        "TOKENS",
+        "SECRET",
+        "SECRETS",
+        "PASSWORD",
+        "PASSWORDS",
+        "PASSWD",
+        "DSN",
+        "DSNS",
+        "CREDENTIAL",
+        "CREDENTIALS",
+        "AUTH",
+        "AUTHORIZATION",
+        "AUTHENTICATION",
+        "COOKIE",
+        "COOKIES",
+        "PRIVATE",
     }
 )
 
@@ -314,7 +335,9 @@ def offenders_in_source(source: str, path: str = "<string>", *, resolvers: Itera
     aliases = ImportAliases.from_tree(tree)
     found: list[tuple[str, int, str]] = []
 
-    own_of = {id(scope.node if scope.node is not None else tree): scope.nodes for scope in iter_scopes(tree)}  # the shared per-tree index: each scope's own nodes, collected once
+    own_of = {
+        id(scope.node if scope.node is not None else tree): scope.nodes for scope in iter_scopes(tree)
+    }  # the shared per-tree index: each scope's own nodes, collected once
 
     def visit(scope: ast.AST, qual: str, inherited: "set[str]") -> None:
         own = own_of[id(scope)]
@@ -354,27 +377,77 @@ def load_allowlist(path: Path) -> "tuple[dict[str, str], list[str]]":
     return entries, problems
 
 
-def _scan(test_files: Iterable[Path], root: Optional[Path]) -> ScanResult:
-    return scan_python([Path(p) for p in test_files], root=root)
+def _listed(
+    test_files: Iterable[Path], root: Optional[Path], resolvers: "frozenset[str]", finish: "Callable[[list[Finding], ScanResult], Any]", min_files: int = 1
+) -> FileCheck:
+    """The check over *test_files* (files or directories) whose *finish* gets the findings in the order the files are listed in."""
+    rel_root = None if root is None else Path(root)
+    files = [
+        path
+        for path, _ in corpus_pairs(
+            [Path(p) for p in test_files],
+            rel_root=rel_root,
+            patterns=("*.py",),
+            exclude=DEFAULT_EXCLUDE,
+            include_untracked=True,
+            use_git=None,
+            include_stubs=False,
+        )[0]
+    ]
+
+    def of_file(parsed: ParsedFile) -> list[Finding]:
+        return [
+            Finding(parsed.rel, line, RULE, f"{qual}: `{expr}`", key=f"{parsed.rel}::{qual}")
+            for qual, line, expr in offenders_in_source(parsed.source, parsed.rel, resolvers=resolvers)
+        ]
+
+    return listed_check(files, of_file, finish, min_files=min_files, rel_root=rel_root)
 
 
-def _findings(scan: ScanResult, resolvers: Iterable[str]) -> list[Finding]:
-    out: list[Finding] = []
-    for parsed in scan:
-        for qual, line, expr in offenders_in_source(parsed.source, parsed.rel, resolvers=resolvers):
-            out.append(Finding(parsed.rel, line, RULE, f"{qual}: `{expr}`", key=f"{parsed.rel}::{qual}"))
-    return out
+def _find_check(
+    test_files: Iterable[Path], *, root: Optional[Path] = None, resolvers: Iterable[str] = DEFAULT_RESOLVERS, allow_unparsed: bool = True
+) -> FileCheck:
+    def finish(found: "list[Finding]", scan: ScanResult) -> "list[Finding]":
+        return found if allow_unparsed else [*scan.unparsed_findings(), *found]
+
+    return _listed(test_files, root, frozenset(resolvers) | DEFAULT_RESOLVERS, finish)
 
 
+@checked_per_file(_find_check)
 def find_secret_assertion_operands(
     test_files: Iterable[Path], *, root: Optional[Path] = None, resolvers: Iterable[str] = DEFAULT_RESOLVERS, allow_unparsed: bool = True
 ) -> list[Finding]:
     """Every assertion in *test_files* (files or directories) that would print an environment value or a DSN."""
-    scan = _scan(test_files, root)
-    found = _findings(scan, frozenset(resolvers) | DEFAULT_RESOLVERS)
-    return found if allow_unparsed else [*scan.unparsed_findings(), *found]
+    return run_check(_find_check(test_files, root=root, resolvers=resolvers, allow_unparsed=allow_unparsed))
 
 
+def _assert_check(
+    test_files: Iterable[Path],
+    *,
+    root: Optional[Path] = None,
+    resolvers: Iterable[str] = (),
+    allowlist_path: Optional[Path] = None,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+) -> FileCheck:
+    def report(found: "list[Finding]", scan: ScanResult) -> None:
+        check_scan(scan, min_files=min_files, allow_unparsed=allow_unparsed)
+        allowed, problems = load_allowlist(Path(allowlist_path)) if allowlist_path is not None else ({}, [])
+        offenders = [f for f in found if f.key not in allowed]
+        live = {f.key for f in found}
+        stale = [f"allowlist entry {key!r} matches no offender any more; delete it" for key in sorted(allowed) if key not in live]
+        lines = [f.render() for f in offenders] + problems + stale
+        if lines:
+            raise AssertionError(
+                f"{len(offenders)} assertion(s) would print an environment value or a DSN when they fail (pytest prints every "
+                "operand, even under a custom message). Fold the value to a bool first: `resolved = dsn is not None` then "
+                "`assert not resolved, 'a DSN was resolved'`:\n  " + "\n  ".join(lines)
+            )
+
+    return _listed(test_files, root, frozenset(resolvers) | DEFAULT_RESOLVERS, report, min_files)
+
+
+@checked_per_file(_assert_check)
 def assert_no_secret_assertion_operands(
     test_files: Iterable[Path],
     *,
@@ -390,17 +463,4 @@ def assert_no_secret_assertion_operands(
     of :data:`DEFAULT_RESOLVERS`. *allowlist_path*: ``relpath::qualname  # reason`` entries (relpath relative to *root*);
     an entry without a reason or matching no offender fails too.
     """
-    scan = _scan(test_files, root)
-    check_scan(scan, min_files=min_files, allow_unparsed=allow_unparsed)
-    found = _findings(scan, frozenset(resolvers) | DEFAULT_RESOLVERS)
-    allowed, problems = load_allowlist(Path(allowlist_path)) if allowlist_path is not None else ({}, [])
-    offenders = [f for f in found if f.key not in allowed]
-    live = {f.key for f in found}
-    stale = [f"allowlist entry {key!r} matches no offender any more; delete it" for key in sorted(allowed) if key not in live]
-    lines = [f.render() for f in offenders] + problems + stale
-    if lines:
-        raise AssertionError(
-            f"{len(offenders)} assertion(s) would print an environment value or a DSN when they fail (pytest prints every "
-            "operand, even under a custom message). Fold the value to a bool first: `resolved = dsn is not None` then "
-            "`assert not resolved, 'a DSN was resolved'`:\n  " + "\n  ".join(lines)
-        )
+    run_check(_assert_check(test_files, root=root, resolvers=resolvers, allowlist_path=allowlist_path, min_files=min_files, allow_unparsed=allow_unparsed))

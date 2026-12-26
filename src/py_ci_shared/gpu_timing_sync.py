@@ -43,11 +43,11 @@ from ._core.scan import unparsed_listing
 
 import ast
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Callable
 from pathlib import Path
-from typing import NamedTuple, Optional
+from typing import NamedTuple, Optional, Any
 
-from ._core import ImportAliases, ScanResult, child_nodes, scan_python
+from ._core import ImportAliases, ScanResult, child_nodes
 from ._core.markers import has_marker
 from ._core.node_index import walk as _fast_walk
 from ._core.scopes import function_param_names as _param_names
@@ -55,6 +55,8 @@ from ._core.source import spelled_out, text_lines
 from ._core.shared_helpers import ASSIGNMENTS, assigned
 from ._cuda_units import is_launch
 from ._core.vocabulary import CUPY_NAMES
+from ._core.perfile import FileCheck, checked_per_file, listed_check, run_check
+from ._core import ParsedFile
 
 __all__ = ["GpuTimingFinding", "SUPPRESSION_MARKER", "assert_no_unsynchronized_gpu_timings", "find_unsynchronized_gpu_timings"]
 
@@ -423,20 +425,31 @@ def _own_stmt_blocks(func: ast.AST) -> Iterator[list[ast.stmt]]:
             stack.extend(child for child in getattr(node, field, None) or () if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)))
 
 
-def _scan(files: Iterable[Path], root: Optional[Path]) -> tuple[list[GpuTimingFinding], ScanResult]:
-    scan = scan_python([Path(p) for p in ([files] if isinstance(files, (str, Path)) else files)], root=root)
-    findings: list[GpuTimingFinding] = []
-    for parsed in scan:
+def _timing_check(
+    files: "Iterable[str | Path] | str | Path", root: Optional[Path], finish: "Callable[[list[GpuTimingFinding], ScanResult], Any]", min_files: int = 1
+) -> FileCheck:
+    """The check of *files* whose *finish* gets the findings, deduplicated and sorted, with the scan."""
+
+    def of_file(parsed: ParsedFile) -> "list[GpuTimingFinding]":
         source, text = parsed.source, spelled_out(parsed.source)
         if not _TIMER_CALL_TEXT_RE.search(text):
-            continue
+            return []
         rel = Path(parsed.rel) if root is not None else parsed.path
         aliases = ImportAliases.from_tree(parsed.tree)
         bound = _bound_names(parsed.tree, aliases)
-        findings.extend(_scan_functions(parsed.tree, bool(_GPU_AWARE_RE.search(text)), text_lines(source), rel, aliases, bound))
-    return sorted(set(findings), key=lambda f: (f.path.as_posix(), f.lineno)), scan
+        return list(_scan_functions(parsed.tree, bool(_GPU_AWARE_RE.search(text)), text_lines(source), rel, aliases, bound))
+
+    def done(found: "list[GpuTimingFinding]", scan: ScanResult) -> Any:
+        return finish(sorted(set(found), key=lambda f: (f.path.as_posix(), f.lineno)), scan)
+
+    return listed_check([Path(p) for p in ([files] if isinstance(files, (str, Path)) else files)], of_file, done, rel_root=root, min_files=min_files)
 
 
+def _find_check(files: Iterable[Path], root: Optional[Path] = None) -> FileCheck:
+    return _timing_check(files, root, lambda found, _scan: found)
+
+
+@checked_per_file(_find_check)
 def find_unsynchronized_gpu_timings(files: Iterable[Path], root: Optional[Path] = None) -> list[GpuTimingFinding]:
     """Every timed region across ``files`` that measures GPU work without synchronizing first.
 
@@ -444,9 +457,37 @@ def find_unsynchronized_gpu_timings(files: Iterable[Path], root: Optional[Path] 
     across checkouts. Files that cannot be parsed are not in this list; :func:`assert_no_unsynchronized_gpu_timings`
     fails on them.
     """
-    return _scan(files, root)[0]
+    return run_check(_find_check(files, root))
 
 
+def _assert_check(
+    files: Iterable[Path], root: Optional[Path] = None, allowlist: frozenset = frozenset(), *, min_files: int = 1, allow_unparsed: bool = False
+) -> FileCheck:
+    import pytest
+
+    def report(found: "list[GpuTimingFinding]", scan: ScanResult) -> None:
+        problems: list[str] = []
+        try:
+            scan.check_floor()
+        except AssertionError as exc:
+            problems.append(str(exc))
+        if scan.unparsed and not allow_unparsed:
+            problems.append(unparsed_listing(scan.unparsed, newline="\n  "))
+        findings = [f for f in found if f.key not in allowlist]
+        if findings:
+            lines = [f"  {f.path.as_posix()}:{f.lineno} in {f.function}() [{f.shape}] -- {f.detail}" for f in findings]
+            problems.append(
+                f"{len(findings)} GPU timing measurement(s) taken without a device synchronize -- the timer stops at kernel LAUNCH, not "
+                f"completion, so the number is a phantom (measured up to ~1900x under-count) and poisons anything that persists it; "
+                f"a measurement of the launch latency says so with `# {SUPPRESSION_MARKER}: <reason>`:\n" + "\n".join(lines)
+            )
+        if problems:
+            pytest.fail("\n".join(problems))
+
+    return _timing_check(files, root, report, min_files)
+
+
+@checked_per_file(_assert_check)
 def assert_no_unsynchronized_gpu_timings(
     files: Iterable[Path], root: Optional[Path] = None, allowlist: frozenset = frozenset(), *, min_files: int = 1, allow_unparsed: bool = False
 ) -> None:
@@ -457,24 +498,4 @@ def assert_no_unsynchronized_gpu_timings(
     prefer the in-source ``gpu-timing-async-intentional`` marker, which keeps the justification next
     to the measurement it excuses instead of in a distant list.
     """
-    import pytest
-
-    found, scan = _scan(files, root)
-    scan.min_files = min_files
-    problems: list[str] = []
-    try:
-        scan.check_floor()
-    except AssertionError as exc:
-        problems.append(str(exc))
-    if scan.unparsed and not allow_unparsed:
-        problems.append(unparsed_listing(scan.unparsed, newline="\n  "))
-    findings = [f for f in found if f.key not in allowlist]
-    if findings:
-        lines = [f"  {f.path.as_posix()}:{f.lineno} in {f.function}() [{f.shape}] -- {f.detail}" for f in findings]
-        problems.append(
-            f"{len(findings)} GPU timing measurement(s) taken without a device synchronize -- the timer stops at kernel LAUNCH, not "
-            f"completion, so the number is a phantom (measured up to ~1900x under-count) and poisons anything that persists it; "
-            f"a measurement of the launch latency says so with `# {SUPPRESSION_MARKER}: <reason>`:\n" + "\n".join(lines)
-        )
-    if problems:
-        pytest.fail("\n".join(problems))
+    run_check(_assert_check(files, root, allowlist, min_files=min_files, allow_unparsed=allow_unparsed))

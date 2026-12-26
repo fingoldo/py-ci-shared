@@ -25,10 +25,12 @@ from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import ScanResult, child_nodes, qualified_functions, scan_python
+from ._core import ScanResult, child_nodes, qualified_functions
 from ._core.node_index import walk as _fast_walk
 from ._core.node_index import dotted_chain
 from ._core.vocabulary import SERIOUS_LOG_METHODS
+from ._core.perfile import FileCheck, checked_per_file, listed_check, run_check
+from ._core import ParsedFile
 
 __all__ = ["DiscardedCopy", "find_discarded_model_copies", "assert_no_discarded_model_copy"]
 
@@ -149,45 +151,58 @@ def _copies(func: Union[_FunctionNode, ast.Module]) -> Iterator[tuple[int, str]]
             yield node.lineno, node.target.id
 
 
-def _find_in_scan(scan: ScanResult) -> list[DiscardedCopy]:
+def _find_in_file(parsed: ParsedFile) -> list[DiscardedCopy]:
     out: list[DiscardedCopy] = []
-    for parsed in scan:
-        out.extend(DiscardedCopy(parsed.rel, "<module>", line, name) for line, name in _copies(parsed.tree) if not _escapes(parsed.tree, name))
-        for qual, func in qualified_functions(parsed.tree):
-            out.extend(DiscardedCopy(parsed.rel, qual, line, name) for line, name in _copies(func) if not _escapes(func, name))
-    return sorted(out, key=lambda d: (d.path, d.lineno))
+    out.extend(DiscardedCopy(parsed.rel, "<module>", line, name) for line, name in _copies(parsed.tree) if not _escapes(parsed.tree, name))
+    for qual, func in qualified_functions(parsed.tree):
+        out.extend(DiscardedCopy(parsed.rel, qual, line, name) for line, name in _copies(func) if not _escapes(func, name))
+    return out
 
 
+def _find_check(files: Iterable[Path], repo_root: Path) -> FileCheck:
+    return listed_check(
+        [Path(p) for p in files], _find_in_file, lambda found, _scan: sorted(found, key=lambda d: (d.path, d.lineno)), min_files=1, rel_root=repo_root
+    )
+
+
+@checked_per_file(_find_check)
 def find_discarded_model_copies(files: Iterable[Path], repo_root: Path) -> list[DiscardedCopy]:
     """Every local ``model_copy(update=...)`` result that is never returned, stored or passed on (logging it does not
     count). A copy is reported once, under the function whose scope it lives in. Unparsable files are not in this list;
     :func:`assert_no_discarded_model_copy` fails on them."""
-    return _find_in_scan(scan_python([Path(p) for p in files], root=Path(repo_root)))
+    return run_check(_find_check(files, repo_root))
 
 
+def _assert_check(files: Iterable[Path], repo_root: Path, allowed: Mapping[str, str], min_files: int = 1, allow_unparsed: bool = False) -> FileCheck:
+    def report(unsorted: "list[DiscardedCopy]", scan: ScanResult) -> None:
+        scan.assert_ok(allow_unparsed=allow_unparsed)
+        found = sorted(unsorted, key=lambda d: (d.path, d.lineno))
+        empty = sorted(k for k, v in allowed.items() if not str(v).strip())
+        if empty:
+            raise AssertionError(f"allowed entries need a reason: {empty}")
+        bare = sorted(k for k in allowed if "::" not in k)
+        if bare:
+            raise AssertionError(f"allowed entries must name 'path::function' so they cover one function in one file, not every same-named one: {bare}")
+        bad = [d for d in found if d.key not in allowed]
+        stale = sorted(set(allowed) - {d.key for d in found})
+        msgs = []
+        if scan.unparsed:
+            msgs.append(unparsed_listing(scan.unparsed, newline="\n  "))
+        if bad:
+            msgs.append("config copies built with model_copy(update=...) that no caller ever receives (the override is lost): " + "; ".join(map(repr, bad)))
+        if stale:
+            msgs.append(f"allowed entries with no discarded copy left: {stale}")
+        if msgs:
+            raise AssertionError("\n".join(msgs))
+
+    return listed_check([Path(p) for p in files], _find_in_file, report, min_files=min_files, rel_root=repo_root)
+
+
+@checked_per_file(_assert_check)
 def assert_no_discarded_model_copy(
     files: Iterable[Path], repo_root: Path, allowed: Mapping[str, str], min_files: int = 1, allow_unparsed: bool = False
 ) -> None:
     """Fail on a discarded ``model_copy(update=...)`` outside ``allowed`` (``"path::function"`` -> reason; ``path`` is
     relative to *repo_root*, ``function`` qualified as in the finding); stale, unreasoned or bare-name entries fail too,
     as do unparsable files and fewer than *min_files* parsed files."""
-    scan = scan_python([Path(p) for p in files], root=Path(repo_root), min_files=min_files)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    empty = sorted(k for k, v in allowed.items() if not str(v).strip())
-    if empty:
-        raise AssertionError(f"allowed entries need a reason: {empty}")
-    bare = sorted(k for k in allowed if "::" not in k)
-    if bare:
-        raise AssertionError(f"allowed entries must name 'path::function' so they cover one function in one file, not every same-named one: {bare}")
-    found = _find_in_scan(scan)
-    bad = [d for d in found if d.key not in allowed]
-    stale = sorted(set(allowed) - {d.key for d in found})
-    msgs = []
-    if scan.unparsed:
-        msgs.append(unparsed_listing(scan.unparsed, newline="\n  "))
-    if bad:
-        msgs.append("config copies built with model_copy(update=...) that no caller ever receives (the override is lost): " + "; ".join(map(repr, bad)))
-    if stale:
-        msgs.append(f"allowed entries with no discarded copy left: {stale}")
-    if msgs:
-        raise AssertionError("\n".join(msgs))
+    run_check(_assert_check(files, repo_root, allowed, min_files, allow_unparsed))

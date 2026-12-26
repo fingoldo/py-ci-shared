@@ -62,18 +62,24 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, ParsedFile, child_nodes, scan_python
+from ._core import Baseline, Finding, ImportAliases, ParsedFile, child_nodes
 from ._core import walk as shared_walk
 from ._core.aliases import resolve_relative
 from ._core.shared_helpers import argument, is_main_guard
 from .import_side_effects import import_time_env_mutations
 from ._core.vocabulary import OUTPUT_STREAMS
 from ._core.shared_helpers import callee_name
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core import ScanResult
+from dataclasses import dataclass
 
 __all__ = ["RULE", "assert_import_time_global_side_effects", "find_import_time_global_side_effects"]
 
 RULE = "import-time-global-side-effects"
-_STREAMS = (*OUTPUT_STREAMS, "stdin",)
+_STREAMS = (
+    *OUTPUT_STREAMS,
+    "stdin",
+)
 _ROOT_CALLS = frozenset({"setLevel", "addHandler", "removeHandler"})
 _HANDLER_MUTATORS = frozenset({"clear", "pop", "remove", "append", "extend", "insert"})
 _ROOT_ATTRS = frozenset({"handlers", "level", "disabled"})
@@ -280,13 +286,23 @@ def _names_of(rel: str, root_name: str) -> list[str]:
     return [".".join(full[i:]) for i in range(len(full)) if full[i:]] if parts else [root_name]
 
 
-def _imported_files(files: list[ParsedFile], importers: list[ParsedFile], root_name: str) -> set[str]:
+@dataclass(frozen=True)
+class _ModuleFacts:
+    """What the verdict needs of one file under the scanned root: its findings and what it imports at module level."""
+
+    rel: str
+    findings: "list[Finding]"
+    masks: "list[Finding]"
+    imports: "list[str]"
+
+
+def _imported_files(files: "list[_ModuleFacts]", importer_names: "list[str]", root_name: str) -> set[str]:
     by_name: dict[str, set[str]] = {}
     for f in files:
         for name in _names_of(f.rel, root_name):
             by_name.setdefault(name, set()).add(f.rel)
     by_rel = {f.rel: f for f in files}
-    pending = [name for p in importers for name in _imported_names(p.tree, _package_of(p.rel), module_level_only=False)]
+    pending = list(importer_names)
     reached: set[str] = set()
     seen: set[str] = set()
     while pending:
@@ -299,12 +315,56 @@ def _imported_files(files: list[ParsedFile], importers: list[ParsedFile], root_n
             for rel in by_name.get(".".join(pieces[:end]), ()):
                 if rel not in reached:
                     reached.add(rel)
-                    package = ".".join(filter(None, [root_name, _package_of(rel)]))
-                    pending.extend(_imported_names(by_rel[rel].tree, package, module_level_only=True))
-                    pending.extend(_imported_names(by_rel[rel].tree, _package_of(rel), module_level_only=True))
+                    pending.extend(by_rel[rel].imports)
     return reached
 
 
+def _find_check(
+    root: Union[str, Path],
+    *,
+    imported_by: Optional[Union[str, Path]] = None,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    root_name = _dotted_root(Path(root).resolve())
+    facts: "list[_ModuleFacts]" = []
+    importer_names: "list[str]" = []
+    importer_scans: "list[ScanResult]" = []
+
+    def visit(parsed: ParsedFile) -> None:
+        imports: "list[str]" = []
+        masks: "list[Finding]" = []
+        if imported_by is not None:
+            package = ".".join(filter(None, [root_name, _package_of(parsed.rel)]))
+            imports.extend(_imported_names(parsed.tree, package, module_level_only=True))
+            imports.extend(_imported_names(parsed.tree, _package_of(parsed.rel), module_level_only=True))
+            masks = list(_device_masks(parsed))
+        facts.append(_ModuleFacts(parsed.rel, list(_scan_file(parsed)), masks, imports))
+
+    def visit_importer(parsed: ParsedFile) -> None:
+        importer_names.extend(_imported_names(parsed.tree, _package_of(parsed.rel), module_level_only=False))
+
+    def finish(scan: ScanResult) -> "list[Finding]":
+        scan.assert_ok(allow_unparsed=allow_unparsed)
+        files = facts
+        if imported_by is not None:
+            importer_scan = importer_scans[0]
+            importer_scan.assert_ok(allow_unparsed=allow_unparsed)  # names an unparsable test file before the floor does
+            importer_scan.min_files = 1
+            importer_scan.check_floor()
+            reached = _imported_files(files, importer_names, root_name)
+            files = [f for f in files if f.rel in reached]
+        out = [finding for f in files for finding in f.findings]
+        if imported_by is not None:
+            out += [finding for f in files for finding in f.masks]
+        return sorted(out, key=lambda f: (f.path, f.line))
+
+    also = () if imported_by is None else (FileCheck(imported_by, visit_importer, importer_scans.append, min_files=0, use_git=use_git),)
+    return FileCheck(root, visit, finish, min_files=min_files, use_git=use_git, also=also)
+
+
+@checked_per_file(_find_check)
 def find_import_time_global_side_effects(
     root: Union[str, Path],
     *,
@@ -318,22 +378,32 @@ def find_import_time_global_side_effects(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed under *root* (or none under *imported_by*) and
     ``UnparsedFilesError`` for a file that cannot be read or parsed (unless *allow_unparsed*).
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    files = list(scan)
-    if imported_by is not None:
-        importer_scan = scan_python(imported_by, min_files=0, use_git=use_git)
-        importer_scan.assert_ok(allow_unparsed=allow_unparsed)  # names an unparsable test file before the floor does
-        importer_scan.min_files = 1
-        importer_scan.check_floor()
-        reached = _imported_files(files, list(importer_scan), _dotted_root(Path(root).resolve()))
-        files = [f for f in files if f.rel in reached]
-    out = [finding for f in files for finding in _scan_file(f)]
-    if imported_by is not None:
-        out += [finding for f in files for finding in _device_masks(f)]
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return run_check(_find_check(root, imported_by=imported_by, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git))
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    imported_by: Optional[Union[str, Path]] = None,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def report(found: "list[Finding]") -> None:
+        guidance = 'move the statement into a function called from the `if __name__ == "__main__":` block; an importing test runs it in every worker'
+        if baseline_path is not None:
+            baseline = Baseline(baseline_path, gate="import_time_global_side_effects", refresh_command="PY_CI_SHARED_REFRESH=import_time_global_side_effects")
+            baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
+            return
+        if found:
+            raise AssertionError(f"{len(found)} import-time-global-side-effects finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+
+    return _find_check(root, imported_by=imported_by, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_import_time_global_side_effects(
     root: Union[str, Path],
     *,
@@ -345,11 +415,8 @@ def assert_import_time_global_side_effects(
     use_git: Optional[bool] = None,
 ) -> None:
     """Fail on any finding, or with *baseline_path* on any finding the shrink-only baseline does not accept."""
-    found = find_import_time_global_side_effects(root, imported_by=imported_by, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
-    guidance = 'move the statement into a function called from the `if __name__ == "__main__":` block; an importing test runs it in every worker'
-    if baseline_path is not None:
-        baseline = Baseline(baseline_path, gate="import_time_global_side_effects", refresh_command="PY_CI_SHARED_REFRESH=import_time_global_side_effects")
-        baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
-        return
-    if found:
-        raise AssertionError(f"{len(found)} import-time-global-side-effects finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+    run_check(
+        _assert_check(
+            root, imported_by=imported_by, baseline_path=baseline_path, refresh=refresh, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git
+        )
+    )

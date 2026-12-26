@@ -44,9 +44,11 @@ from typing import Optional, Union
 from ._core import Baseline, Finding, ImportAliases, child_nodes
 from ._core import walk as shared_walk
 from ._core.markers import has_marker, own_lines
-from ._core.scan import by_line, findings_under
+from ._core.scan import by_line
 from ._core import ParsedFile
 from ._core.shared_helpers import callee_name
+from ._core.perfile import FileCheck, checked_per_file, run_check, under_check
+from typing import Any
 
 __all__ = ["NAMED_PARAMS", "RULE", "assert_unread_function_params", "find_unread_function_params"]
 
@@ -146,7 +148,9 @@ def _findings_in(parsed: ParsedFile) -> list[Finding]:
 
     def visit(node: ast.AST, prefix: str, in_protocol: bool, subclass: bool = False) -> None:
         # An explicit stack in source order, not recursion: a deep expression in a generated module must not reach the recursion limit.
-        pending: list[tuple[ast.AST, str, bool, bool]] = [(child, prefix, in_protocol, subclass) for child in reversed(child_nodes(node)) if isinstance(child, _HOLDERS)]
+        pending: list[tuple[ast.AST, str, bool, bool]] = [
+            (child, prefix, in_protocol, subclass) for child in reversed(child_nodes(node)) if isinstance(child, _HOLDERS)
+        ]
         while pending:
             child, pfx, proto, sub = pending.pop()
             if isinstance(child, ast.ClassDef):
@@ -180,6 +184,18 @@ def _findings_in(parsed: ParsedFile) -> list[Finding]:
     return out
 
 
+def _find_check(
+    root: Union[str, Path],
+    *,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+    exclude: Iterable[str] = (),
+) -> FileCheck:
+    return under_check(root, _findings_in, order=by_line, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, exclude=exclude)
+
+
+@checked_per_file(_find_check)
 def find_unread_function_params(
     root: Union[str, Path],
     *,
@@ -194,9 +210,32 @@ def find_unread_function_params(
     when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that cannot be read or parsed (unless
     *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    return findings_under(root, _findings_in, order=by_line, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, exclude=exclude)
+    return run_check(_find_check(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, exclude=exclude))
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+    exclude: Iterable[str] = (),
+) -> FileCheck:
+    def report(found: Any) -> "None":
+        guidance = "use the parameter, drop it, prefix it with an underscore, mark an override with @override, or `# unused-ok: <reason>` on the def header"
+        if baseline_path is not None:
+            baseline = Baseline(baseline_path, gate="unread_function_params", refresh_command="PY_CI_SHARED_REFRESH=unread_function_params")
+            baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
+            return
+        if found:
+            raise AssertionError(f"{len(found)} unread-function-param finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+
+    return _find_check(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, exclude=exclude).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_unread_function_params(
     root: Union[str, Path],
     *,
@@ -208,11 +247,6 @@ def assert_unread_function_params(
     exclude: Iterable[str] = (),
 ) -> None:
     """Fail on any finding, or with *baseline_path* on any finding the baseline does not accept."""
-    found = find_unread_function_params(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, exclude=exclude)
-    guidance = "use the parameter, drop it, prefix it with an underscore, mark an override with @override, or `# unused-ok: <reason>` on the def header"
-    if baseline_path is not None:
-        baseline = Baseline(baseline_path, gate="unread_function_params", refresh_command="PY_CI_SHARED_REFRESH=unread_function_params")
-        baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
-        return
-    if found:
-        raise AssertionError(f"{len(found)} unread-function-param finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+    run_check(
+        _assert_check(root, baseline_path=baseline_path, refresh=refresh, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, exclude=exclude)
+    )

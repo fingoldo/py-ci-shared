@@ -40,7 +40,9 @@ from ._core.markers import has_marker, own_lines
 from ._core.node_index import nodes_of
 from ._core.scopes import iter_scopes
 from ._core.shared_helpers import assigned_names
-from ._core.scan import by_line, findings_under
+from ._core.scan import by_line
+from ._core.perfile import FileCheck, checked_per_file, run_check, under_check
+from typing import Any
 
 __all__ = ["RULE", "assert_no_shared_mutable_placeholders", "find_shared_mutable_placeholders"]
 
@@ -144,6 +146,17 @@ def _findings_in(parsed: ParsedFile) -> list[Finding]:
     return out
 
 
+def _find_check(
+    files: Iterable[Union[str, Path]],
+    *,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    return under_check(list(files), _findings_in, order=by_line, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
+
+
+@checked_per_file(_find_check)
 def find_shared_mutable_placeholders(
     files: Iterable[Union[str, Path]],
     *,
@@ -156,9 +169,27 @@ def find_shared_mutable_placeholders(
     Raises ``EmptyScanError`` below *min_files* parsed files and ``UnparsedFilesError`` for an unreadable file (unless
     *allow_unparsed*).
     """
-    return findings_under(list(files), _findings_in, order=by_line, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
+    return run_check(_find_check(files, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git))
 
 
+def _assert_check(
+    files: Iterable[Union[str, Path]],
+    *,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def verdict(found: Any) -> "None":
+        if found:
+            raise AssertionError(
+                f"{len(found)} shared-mutable-placeholder finding(s): a shared object returned by reference is mutated by every caller; accept one with `# shared-mutable-placeholder-ok: <reason>`:\n  "
+                + "\n  ".join(f.render() for f in found)
+            )
+
+    return _find_check(files, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git).then(verdict)
+
+
+@checked_per_file(_assert_check)
 def assert_no_shared_mutable_placeholders(
     files: Iterable[Union[str, Path]],
     *,
@@ -167,9 +198,4 @@ def assert_no_shared_mutable_placeholders(
     use_git: Optional[bool] = None,
 ) -> None:
     """Fail on any function that returns an enclosing scope's mutable placeholder by reference (see the module docstring)."""
-    found = find_shared_mutable_placeholders(files, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
-    if found:
-        raise AssertionError(
-            f"{len(found)} shared-mutable-placeholder finding(s): a shared object returned by reference is mutated by every caller; accept one with `# shared-mutable-placeholder-ok: <reason>`:\n  "
-            + "\n  ".join(f.render() for f in found)
-        )
+    run_check(_assert_check(files, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git))

@@ -28,10 +28,13 @@ import re
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
-from ._core import child_nodes, scan_python
+from ._core import child_nodes
 from ._core.node_index import binop_operands
 from ._core.node_index import walk as _fast_walk
 from ._core.vocabulary import SERIOUS_LOG_METHODS
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile
+from ._core.scan import ScanResult
 
 __all__ = ["ADVICE_RE", "PrintedAdvice", "assert_printed_advice_registered", "find_printed_advice"]
 
@@ -94,16 +97,10 @@ def _scopes(tree: ast.Module) -> dict[int, str]:
     return out
 
 
-def find_printed_advice(files: Iterable[Path], repo_root: Path, *, min_files: int = 1, allow_unparsed: bool = False) -> list[PrintedAdvice]:
-    """Every message literal that advises an action, in file order, keyed ``<path>::<scope>#<n>``.
-
-    Raises ``UnparsedFilesError`` for a file that cannot be read or parsed (unless *allow_unparsed*), and
-    ``EmptyScanError`` when fewer than *min_files* files parsed.
-    """
-    result = scan_python(files, root=repo_root, min_files=min_files)
-    result.assert_ok(allow_unparsed=allow_unparsed)
+def _find_check(files: Iterable[Path], repo_root: Path, *, min_files: int = 1, allow_unparsed: bool = False) -> FileCheck:
     out: list[PrintedAdvice] = []
-    for parsed in result.files:
+
+    def visit(parsed: ParsedFile) -> None:
         tree, rel = parsed.tree, parsed.rel
         scopes = _scopes(tree)
         seen: dict[str, int] = {}
@@ -116,7 +113,22 @@ def find_printed_advice(files: Iterable[Path], repo_root: Path, *, min_files: in
             scope = scopes.get(id(call), "<module>")
             seen[scope] = seen.get(scope, 0) + 1
             out.append(PrintedAdvice(rel, scope, call.lineno, m.group(0), f"{rel}::{scope}#{seen[scope]}"))
-    return out
+
+    def finish(result: ScanResult) -> "list[PrintedAdvice]":
+        result.assert_ok(allow_unparsed=allow_unparsed)
+        return out
+
+    return FileCheck(files, visit, finish, min_files=min_files, rel_root=None if (repo_root) is None else Path(repo_root))
+
+
+@checked_per_file(_find_check)
+def find_printed_advice(files: Iterable[Path], repo_root: Path, *, min_files: int = 1, allow_unparsed: bool = False) -> list[PrintedAdvice]:
+    """Every message literal that advises an action, in file order, keyed ``<path>::<scope>#<n>``.
+
+    Raises ``UnparsedFilesError`` for a file that cannot be read or parsed (unless *allow_unparsed*), and
+    ``EmptyScanError`` when fewer than *min_files* files parsed.
+    """
+    return run_check(_find_check(files, repo_root, min_files=min_files, allow_unparsed=allow_unparsed))
 
 
 def assert_printed_advice_registered(

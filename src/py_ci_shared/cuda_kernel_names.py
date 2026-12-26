@@ -27,8 +27,12 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, scan_python
+from ._core import Baseline, Finding
 from ._core.source import spelled_out
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile
+from ._core.scan import ScanResult
+from typing import Any
 
 __all__ = ["RULE", "assert_cuda_kernel_names", "find_cuda_kernel_names"]
 
@@ -55,7 +59,7 @@ def _covered(name: str, have: "set[str]") -> bool:
     return prefix != name and len(prefix) >= _MIN_PREFIX and any(h.startswith(prefix) for h in have)
 
 
-def find_cuda_kernel_names(
+def _find_check(
     root: Union[str, Path],
     *,
     compiled: "Mapping[str, Iterable[str]]",
@@ -63,21 +67,15 @@ def find_cuda_kernel_names(
     min_files: int = 1,
     allow_unparsed: bool = False,
     use_git: Optional[bool] = None,
-) -> "list[Finding]":
-    """Every ``__global__`` kernel name under *root* that no source in *compiled* (file path relative to *root* -> kernel source texts) contains, sorted by path and line.
-
-    *exclude* names path parts (``("_benchmarks",)``) whose files are out of scope. Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that cannot be read or
-    parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
-    """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
+) -> FileCheck:
     skip = tuple(exclude)
     have_by_file = {path: _compiled_names(sources) for path, sources in compiled.items()}
     out: "list[Finding]" = []
-    for parsed in scan:
+
+    def visit(parsed: ParsedFile) -> None:
         text = spelled_out(parsed.source)
         if "__global__" not in text or any(part in parsed.rel.split("/") for part in skip):
-            continue
+            return
         have = have_by_file.get(parsed.rel, set())
         lines = parsed.lines
         for name in sorted(set(_NAME.findall(text)) - {"void"}):
@@ -95,9 +93,56 @@ def find_cuda_kernel_names(
                     f"the kernel {name} is written in this file but no source the offline compile check built for it contains it: extend the extractor or the recipe so it is compiled",
                 )
             )
-    return sorted(out, key=lambda f: (f.path, f.line))
+
+    def finish(scan: ScanResult) -> "list[Finding]":
+        scan.assert_ok(allow_unparsed=allow_unparsed)
+        return sorted(out, key=lambda f: (f.path, f.line))
+
+    return FileCheck(root, visit, finish, min_files=min_files, use_git=use_git)
 
 
+@checked_per_file(_find_check)
+def find_cuda_kernel_names(
+    root: Union[str, Path],
+    *,
+    compiled: "Mapping[str, Iterable[str]]",
+    exclude: "Iterable[str]" = (),
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> "list[Finding]":
+    """Every ``__global__`` kernel name under *root* that no source in *compiled* (file path relative to *root* -> kernel source texts) contains, sorted by path and line.
+
+    *exclude* names path parts (``("_benchmarks",)``) whose files are out of scope. Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that cannot be read or
+    parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
+    """
+    return run_check(_find_check(root, compiled=compiled, exclude=exclude, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git))
+
+
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    compiled: "Mapping[str, Iterable[str]]",
+    exclude: "Iterable[str]" = (),
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def report(found: Any) -> "None":
+        guidance = "make the offline compile check build the kernel (extractor or recipe), or exclude the path with the reason it is out of scope"
+        if baseline_path is not None:
+            baseline = Baseline(baseline_path, gate="cuda_kernel_names", refresh_command="PY_CI_SHARED_REFRESH=cuda_kernel_names")
+            baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
+            return
+        if found:
+            raise AssertionError(f"{len(found)} kernel name(s) never compiled offline; {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+
+    return _find_check(root, compiled=compiled, exclude=exclude, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_cuda_kernel_names(
     root: Union[str, Path],
     *,
@@ -110,11 +155,15 @@ def assert_cuda_kernel_names(
     use_git: Optional[bool] = None,
 ) -> None:
     """Fail on any kernel name no compiled source contains, or with *baseline_path* on any finding the baseline does not accept."""
-    found = find_cuda_kernel_names(root, compiled=compiled, exclude=exclude, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
-    guidance = "make the offline compile check build the kernel (extractor or recipe), or exclude the path with the reason it is out of scope"
-    if baseline_path is not None:
-        baseline = Baseline(baseline_path, gate="cuda_kernel_names", refresh_command="PY_CI_SHARED_REFRESH=cuda_kernel_names")
-        baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
-        return
-    if found:
-        raise AssertionError(f"{len(found)} kernel name(s) never compiled offline; {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+    run_check(
+        _assert_check(
+            root,
+            compiled=compiled,
+            exclude=exclude,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            use_git=use_git,
+        )
+    )

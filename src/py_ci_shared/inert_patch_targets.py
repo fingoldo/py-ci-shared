@@ -55,9 +55,11 @@ from typing import Optional
 
 from ._core.ast_try import TRY_NODES
 from ._core.node_index import names_read
-from ._core import DEFAULT_EXCLUDE, child_nodes, iter_files, nodes_of, relative_posix, scan_python
+from ._core import DEFAULT_EXCLUDE, child_nodes, iter_files, nodes_of, relative_posix
 from ._core.node_index import walk as _fast_walk
 from ._core.source import spelled_out
+from ._core.perfile import FileCheck, checked_per_file, listed_check, run_check
+from ._core import ParsedFile, ScanResult
 
 __all__ = ["Finding", "ModuleFacts", "module_index", "scan"]
 
@@ -228,22 +230,40 @@ def _module_facts(tree: ast.AST) -> "tuple[set[str], set[str], bool]":
     return bound, bound - imported, forwards
 
 
+def _index_check(roots: "list[Path]", *, package_root: Path, unparsed: "Optional[list[str]]" = None) -> FileCheck:
+    """:func:`module_index` as a per-file check: one corpus per root, so a later root's module of the same name wins."""
+    per_root: "list[list[ModuleFacts]]" = [[] for _ in roots]
+    problems: "list[list[str]]" = [[] for _ in roots]
+
+    def part(number: int, root: Path) -> FileCheck:
+        def visit(parsed: ParsedFile) -> None:
+            bound, defined, forwards = _module_facts(parsed.tree)
+            name = _module_name(parsed.path, package_root)
+            per_root[number].append(ModuleFacts(name=name, path=parsed.path, bound=frozenset(bound), defined=frozenset(defined), forwards=forwards))
+
+        def finish(scan: ScanResult) -> None:
+            problems[number] = [u.render() for u in scan.unparsed]
+
+        listed = iter_files(Path(root), ("*.py",), exclude=DEFAULT_EXCLUDE)
+        return FileCheck(listed, visit, finish, rel_root=Path(package_root), min_files=0)
+
+    def done(_scan: ScanResult) -> "dict[str, ModuleFacts]":
+        if unparsed is not None:
+            unparsed.extend(line for lines in problems for line in lines)
+        order = [sorted(facts, key=lambda f: f.path) for facts in per_root]  # the listing order, whatever order the walk took
+        return {f.name: f for facts in order for f in facts}
+
+    return FileCheck([], lambda _parsed: None, done, min_files=0, also=[part(number, root) for number, root in enumerate(roots)])
+
+
+@checked_per_file(_index_check)
 def module_index(roots: "list[Path]", *, package_root: Path, unparsed: "Optional[list[str]]" = None) -> "dict[str, ModuleFacts]":
     """Module-level names for every first-party module under *roots*, keyed by dotted name.
 
     Files are decoded BOM-safe. A module that cannot be parsed has no entry (so tests patching it cannot be checked);
     pass *unparsed* to collect those files as ``path:line: why`` and report them.
     """
-    index: dict[str, ModuleFacts] = {}
-    for root in roots:
-        result = scan_python(iter_files(Path(root), ("*.py",), exclude=DEFAULT_EXCLUDE), root=package_root)
-        if unparsed is not None:
-            unparsed.extend(u.render() for u in result.unparsed)
-        for parsed in result:
-            bound, defined, forwards = _module_facts(parsed.tree)
-            name = _module_name(parsed.path, package_root)
-            index[name] = ModuleFacts(name=name, path=parsed.path, bound=frozenset(bound), defined=frozenset(defined), forwards=forwards)
-    return index
+    return run_check(_index_check(roots, package_root=package_root, unparsed=unparsed))
 
 
 def _plain_import_aliases(node: ast.Import, known: "set[str]", aliases: "dict[str, str]") -> None:
@@ -381,51 +401,65 @@ def _module_assignments(body: "list[ast.stmt]", known: "set[str]", inherited: "d
             yield from _module_assignments(handler.body, known, aliases)
 
 
+def _file_findings(parsed: ParsedFile, index: "dict[str, ModuleFacts]", known: "set[str]") -> "list[Finding]":
+    findings: list[Finding] = []
+    path, tree = parsed.path, parsed.tree
+
+    _FILE_SENTINELS.clear()
+    for node in _fast_walk(tree) if "getattr" in spelled_out(parsed.source) else ():  # the sentinels come from `getattr(obj, "name", default)` only
+        if not (isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)):
+            continue
+        call = node.value
+        if not (isinstance(call.func, ast.Name) and call.func.id == "getattr" and len(call.args) >= 3):
+            continue
+        if not isinstance(call.args[1], ast.Constant):
+            continue
+        bound_to = {t.id for t in node.targets if isinstance(t, ast.Name)}
+        _FILE_SENTINELS.setdefault(str(call.args[1].value), set()).update(bound_to)
+
+    for lineno, dotted, attr in _module_assignments(tree.body, known, {}):
+        facts = index[dotted]
+        if facts.forwards:
+            continue  # its attributes are decided at run time; the source cannot say
+        if attr in facts.bound:
+            continue  # the name exists here, imported or not: setting it is ordinary
+        owner = next((f.name for f in index.values() if attr in f.defined), None)
+        where = f" It is defined in `{owner}`." if owner else " Nothing in the tree defines it."
+        findings.append(
+            Finding(
+                path=path,
+                lineno=lineno,
+                target=f"{dotted}.{attr}",
+                detail=(
+                    f"`{dotted}` has no `{attr}`, so this assignment CREATES one rather than setting "
+                    f"anything the code reads.{where} A save/restore around it leaves a new module "
+                    "attribute behind for the rest of the process, and any assertion about it reads "
+                    "back what this line wrote."
+                ),
+            )
+        )
+    return findings
+
+
+def _scan_check(test_paths: "list[Path]", index: "dict[str, ModuleFacts]") -> FileCheck:
+    known = set(index)
+
+    def report(found: "list[Finding]", scan_result: ScanResult) -> "list[Finding]":
+        findings: list[Finding] = []
+        findings.extend(
+            Finding(path=u.path, lineno=u.line, target="<unparsable>", detail=f"{u.kind}: {u.message} -- nothing in this file was checked")
+            for u in scan_result.unparsed
+        )
+        return findings + found
+
+    tests = [p for p in test_paths if "__pycache__" not in Path(p).parts]
+    return listed_check(tests, lambda parsed: _file_findings(parsed, index, known), report, min_files=1)
+
+
+@checked_per_file(_scan_check)
 def scan(test_paths: "list[Path]", index: "dict[str, ModuleFacts]") -> "list[Finding]":
     """Report `module.NAME = ...` (or `setattr(module, "NAME", ...)`) in tests where the module has no `NAME` to set.
 
     A test file that cannot be parsed is reported as a finding with target ``<unparsable>``: nothing in it was checked.
     """
-    findings: list[Finding] = []
-    known = set(index)
-    result = scan_python([p for p in test_paths if "__pycache__" not in Path(p).parts])
-    findings.extend(
-        Finding(path=u.path, lineno=u.line, target="<unparsable>", detail=f"{u.kind}: {u.message} -- nothing in this file was checked") for u in result.unparsed
-    )
-    for parsed in result:
-        path, tree = parsed.path, parsed.tree
-
-        _FILE_SENTINELS.clear()
-        for node in _fast_walk(tree) if "getattr" in spelled_out(parsed.source) else ():  # the sentinels come from `getattr(obj, "name", default)` only
-            if not (isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)):
-                continue
-            call = node.value
-            if not (isinstance(call.func, ast.Name) and call.func.id == "getattr" and len(call.args) >= 3):
-                continue
-            if not isinstance(call.args[1], ast.Constant):
-                continue
-            bound_to = {t.id for t in node.targets if isinstance(t, ast.Name)}
-            _FILE_SENTINELS.setdefault(str(call.args[1].value), set()).update(bound_to)
-
-        for lineno, dotted, attr in _module_assignments(tree.body, known, {}):
-            facts = index[dotted]
-            if facts.forwards:
-                continue  # its attributes are decided at run time; the source cannot say
-            if attr in facts.bound:
-                continue  # the name exists here, imported or not: setting it is ordinary
-            owner = next((f.name for f in index.values() if attr in f.defined), None)
-            where = f" It is defined in `{owner}`." if owner else " Nothing in the tree defines it."
-            findings.append(
-                Finding(
-                    path=path,
-                    lineno=lineno,
-                    target=f"{dotted}.{attr}",
-                    detail=(
-                        f"`{dotted}` has no `{attr}`, so this assignment CREATES one rather than setting "
-                        f"anything the code reads.{where} A save/restore around it leaves a new module "
-                        "attribute behind for the rest of the process, and any assertion about it reads "
-                        "back what this line wrote."
-                    ),
-                )
-            )
-    return findings
+    return run_check(_scan_check(test_paths, index))
