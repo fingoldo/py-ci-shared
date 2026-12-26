@@ -4,6 +4,12 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.32)
 
+- `fit_at_test_module_import` takes `name_calls` and `follow_helpers`, and no longer judges the body of a `__main__` guard.
+
+- `estimator_mixin_order` takes `transitive` for a base that reaches `BaseEstimator` through project classes.
+
+- `readonly_to_numpy_mutation` follows an uncopied view into a closure; `nested_numba_parallel_guard` takes `allow`; it, `njit_unsupported_calls`, `fit_at_test_module_import` and `estimator_mixin_order` have a per-file form.
+
 - The parse cache holds 512 MiB by default instead of half of the memory up to 8 GiB; `PY_CI_SHARED_PARSE_CACHE_MB` raises it.
 
 ## 1.23.31

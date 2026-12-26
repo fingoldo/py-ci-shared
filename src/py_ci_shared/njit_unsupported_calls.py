@@ -30,9 +30,10 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, scan_python
+from ._core import Baseline, Finding, ImportAliases
 from ._core import walk as shared_walk
 from ._core.markers import has_marker, own_lines
+from ._core.perfile import FileCheck, checked_per_file, findings_check, run_check
 from ._numba_compiled import compiled_functions
 
 __all__ = ["DEFAULT_UNSUPPORTED", "RULE", "SUPPRESSION", "assert_njit_unsupported_calls", "find_njit_unsupported_calls"]
@@ -73,6 +74,25 @@ def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, lines: list
     return out
 
 
+def _find_check(
+    root: Union[str, Path],
+    *,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+    unsupported: Optional[Mapping[str, str]] = None,
+    extra: Optional[Mapping[str, str]] = None,
+) -> FileCheck:
+    table = {**(DEFAULT_UNSUPPORTED if unsupported is None else unsupported), **(extra or {})}
+    return findings_check(
+        root,
+        lambda parsed: _findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.lines, table),
+        min_files=min_files,
+        allow_unparsed=allow_unparsed,
+        use_git=use_git,
+    )
+
+
 def find_njit_unsupported_calls(
     root: Union[str, Path],
     *,
@@ -87,15 +107,36 @@ def find_njit_unsupported_calls(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that
     cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    table = {**(DEFAULT_UNSUPPORTED if unsupported is None else unsupported), **(extra or {})}
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.lines, table))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    check = _find_check(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, unsupported=unsupported, extra=extra)
+    found: list[Finding] = run_check(check)
+    return found
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+    unsupported: Optional[Mapping[str, str]] = None,
+    extra: Optional[Mapping[str, str]] = None,
+) -> FileCheck:
+    def report(found: "list[Finding]") -> None:
+        guidance = "move the call out of the compiled kernel (or replace it with a hand-written loop), or `# njit-ok: <reason>`"
+        if baseline_path is not None:
+            baseline = Baseline(baseline_path, gate="njit_unsupported_calls", refresh_command="PY_CI_SHARED_REFRESH=njit_unsupported_calls")
+            baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
+            return
+        if found:
+            raise AssertionError(f"{len(found)} njit-unsupported-call finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+
+    check = _find_check(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, unsupported=unsupported, extra=extra)
+    return check.then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_njit_unsupported_calls(
     root: Union[str, Path],
     *,
@@ -108,11 +149,15 @@ def assert_njit_unsupported_calls(
     extra: Optional[Mapping[str, str]] = None,
 ) -> None:
     """Fail on any finding, or with *baseline_path* on any finding the baseline does not accept."""
-    found = find_njit_unsupported_calls(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, unsupported=unsupported, extra=extra)
-    guidance = "move the call out of the compiled kernel (or replace it with a hand-written loop), or `# njit-ok: <reason>`"
-    if baseline_path is not None:
-        baseline = Baseline(baseline_path, gate="njit_unsupported_calls", refresh_command="PY_CI_SHARED_REFRESH=njit_unsupported_calls")
-        baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
-        return
-    if found:
-        raise AssertionError(f"{len(found)} njit-unsupported-call finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+    run_check(
+        _assert_check(
+            root,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            use_git=use_git,
+            unsupported=unsupported,
+            extra=extra,
+        )
+    )

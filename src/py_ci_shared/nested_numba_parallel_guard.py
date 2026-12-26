@@ -17,6 +17,8 @@ A kernel is a function decorated with a call named ``njit``/``jit``/``vectorize`
 
 Suppression: ``# parallel-guarded: <reason>`` on the pool line or the ``def`` line of the function that starts it (a one-worker watchdog whose caller blocks on the future cannot race; say so).
 
+*allow* takes relative paths of modules whose pools cannot race (the consumer keeps the reason beside each).
+
 Limits: calls are matched by name, so a common method name defined in several modules can add a false path (at most two definitions per name are followed, as in the original check); a kernel called through
 an attribute of an object the scan cannot see is missed. The guard's own implementation, and whether it is held at exactly the right call, are not judged.
 
@@ -31,12 +33,15 @@ Usage in a consumer's meta test::
 from __future__ import annotations
 
 import ast
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, scan_python, walk
+from ._core import Baseline, Finding, ImportAliases, walk
 from ._core.markers import has_marker, own_lines
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile, ScanResult
 from ._core.shared_helpers import name_bindings
 from ._core.vocabulary import BENCHMARK_AND_LEGACY_DIRS, NUMBA_JIT_NAMES
 
@@ -161,17 +166,52 @@ class _Graph:
         return found
 
 
-def _build(scan: "object", guard: str, skip_dirs: "frozenset[str]") -> _Graph:
-    graph = _Graph(guard)
-    for parsed in scan:  # type: ignore[attr-defined]
-        if skip_dirs & set(parsed.rel.split("/")):
+def _add_module(graph: _Graph, parsed: ParsedFile, skip_dirs: "frozenset[str]") -> None:
+    if skip_dirs & set(parsed.rel.split("/")):
+        return
+    tables = _dispatch_tables(parsed.tree)
+    lines, aliases = parsed.lines, ImportAliases.from_tree(parsed.tree)
+    for node in walk(parsed.tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            graph.add_function(parsed.rel, node, tables, lines, aliases)
+
+
+def _path_findings(graph: _Graph, max_depth: int, allow: "frozenset[str]") -> "list[Finding]":
+    out: "list[Finding]" = []
+    for rel, fname, line, rule in graph.pools:
+        if rel in allow:
             continue
-        tables = _dispatch_tables(parsed.tree)
-        lines, aliases = parsed.lines, ImportAliases.from_tree(parsed.tree)
-        for node in walk(parsed.tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                graph.add_function(parsed.rel, node, tables, lines, aliases)
-    return graph
+        for kernel, trail in sorted(graph.reachable(rel, fname, max_depth).items()):
+            out.append(
+                Finding(
+                    rel,
+                    line,
+                    rule,
+                    f"`{fname}` starts a thread pool and reaches the parallel=True kernel `{kernel}` ({trail}) without `with {graph.guard}():`; two threads in one prange region abort the process on macOS",
+                )
+            )
+    return sorted(out, key=lambda f: (f.path, f.line, f.rule, f.message))
+
+
+def _find_check(
+    root: Union[str, Path],
+    *,
+    guard_name: str = DEFAULT_GUARD,
+    max_depth: int = 6,
+    skip_dirs: "frozenset[str]" = SKIP_DIRS,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+    allow: "Collection[str]" = (),
+) -> FileCheck:
+    graph = _Graph(guard_name)
+    skipped, allowed = frozenset(skip_dirs), frozenset(allow)
+
+    def finish(scan: ScanResult) -> "list[Finding]":
+        scan.assert_ok(allow_unparsed=allow_unparsed)
+        return _path_findings(graph, max_depth, allowed)
+
+    return FileCheck(root, lambda parsed: _add_module(graph, parsed, skipped), finish, min_files=min_files, use_git=use_git)
 
 
 def find_nested_numba_parallel_guard(
@@ -183,29 +223,64 @@ def find_nested_numba_parallel_guard(
     min_files: int = 1,
     allow_unparsed: bool = False,
     use_git: Optional[bool] = None,
+    allow: "Collection[str]" = (),
 ) -> "list[Finding]":
     """Every thread-pool start under *root* with an unguarded path to a ``parallel=True`` kernel, sorted by path and line.
 
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code
     must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    graph = _build(scan, guard_name, frozenset(skip_dirs))
-    out: "list[Finding]" = []
-    for rel, fname, line, rule in graph.pools:
-        for kernel, trail in sorted(graph.reachable(rel, fname, max_depth).items()):
-            out.append(
-                Finding(
-                    rel,
-                    line,
-                    rule,
-                    f"`{fname}` starts a thread pool and reaches the parallel=True kernel `{kernel}` ({trail}) without `with {guard_name}():`; two threads in one prange region abort the process on macOS",
-                )
-            )
-    return sorted(out, key=lambda f: (f.path, f.line, f.rule, f.message))
+    found: "list[Finding]" = run_check(
+        _find_check(
+            root,
+            guard_name=guard_name,
+            max_depth=max_depth,
+            skip_dirs=skip_dirs,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            use_git=use_git,
+            allow=allow,
+        )
+    )
+    return found
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    guard_name: str = DEFAULT_GUARD,
+    max_depth: int = 6,
+    skip_dirs: "frozenset[str]" = SKIP_DIRS,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+    allow: "Collection[str]" = (),
+) -> FileCheck:
+    def report(found: "list[Finding]") -> None:
+        guidance = f"hold `with {guard_name}():` around the kernel call (preferably at the shared dispatcher), or mark the pool `# parallel-guarded: <reason>`"
+        if baseline_path is not None:
+            baseline = Baseline(baseline_path, gate="nested_numba_parallel_guard", refresh_command="PY_CI_SHARED_REFRESH=nested_numba_parallel_guard")
+            baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
+            return
+        if found:
+            raise AssertionError(f"{len(found)} unguarded pool-to-parallel-kernel path(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+
+    check = _find_check(
+        root,
+        guard_name=guard_name,
+        max_depth=max_depth,
+        skip_dirs=skip_dirs,
+        min_files=min_files,
+        allow_unparsed=allow_unparsed,
+        use_git=use_git,
+        allow=allow,
+    )
+    return check.then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_nested_numba_parallel_guard(
     root: Union[str, Path],
     *,
@@ -217,15 +292,20 @@ def assert_nested_numba_parallel_guard(
     min_files: int = 1,
     allow_unparsed: bool = False,
     use_git: Optional[bool] = None,
+    allow: "Collection[str]" = (),
 ) -> None:
     """Fail on any unguarded pool-to-kernel path, or with *baseline_path* on any finding the baseline does not accept."""
-    found = find_nested_numba_parallel_guard(
-        root, guard_name=guard_name, max_depth=max_depth, skip_dirs=skip_dirs, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git
+    run_check(
+        _assert_check(
+            root,
+            guard_name=guard_name,
+            max_depth=max_depth,
+            skip_dirs=skip_dirs,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            use_git=use_git,
+            allow=allow,
+        )
     )
-    guidance = f"hold `with {guard_name}():` around the kernel call (preferably at the shared dispatcher), or mark the pool `# parallel-guarded: <reason>`"
-    if baseline_path is not None:
-        baseline = Baseline(baseline_path, gate="nested_numba_parallel_guard", refresh_command="PY_CI_SHARED_REFRESH=nested_numba_parallel_guard")
-        baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
-        return
-    if found:
-        raise AssertionError(f"{len(found)} unguarded pool-to-parallel-kernel path(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
