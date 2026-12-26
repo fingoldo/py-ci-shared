@@ -52,13 +52,15 @@ from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core.scan import scan_roots_excluding
 from ._core import nodes_of, ScanResult, unparsed_listing
 from ._core.node_index import parent_map, tree_memo, walk
 from ._core.scopes import iter_scopes
 from ._core.source import spelled_out
 from ._core.vocabulary import OUTPUT_STREAMS
 from ._core.shared_helpers import dotted_key
+from ._core.perfile import FileCheck, checked_per_file, listed_check, run_check
+from ._core import ParsedFile
+from ._core.scan import files_under_roots_excluding
 
 __all__ = [
     "Finding",
@@ -264,7 +266,8 @@ def _installed_keys(tree: ast.Module, sys_names: frozenset[str], saved: frozense
 def _closes_without_a_count(own: list[ast.AST], installed: frozenset[str]) -> bool:
     """True if the function closes a stream that it installed and counts no depth down (``-=``)."""
     closes = any(
-        isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "close" and dotted_key(node.func.value) in installed for node in own
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "close" and dotted_key(node.func.value) in installed
+        for node in own
     )
     closes = closes or any(isinstance(node, ast.withitem) and node.optional_vars is not None and dotted_key(node.optional_vars) in installed for node in own)
     return closes and not any(isinstance(node, ast.AugAssign) and isinstance(node.op, ast.Sub) for node in own)
@@ -301,16 +304,18 @@ def _module_findings(path: Path, tree: ast.Module) -> list[Finding]:
     return sorted(findings, key=lambda f: (f.lineno, f.what))
 
 
-def _findings(scan: ScanResult) -> list[Finding]:
-    findings: list[Finding] = []
-    for parsed in scan:
-        text = spelled_out(parsed.source)
-        if not any(stream in text for stream in _STREAMS):
-            continue  # a swap, a `setattr` and a `redirect_*` call each spell `stdout` or `stderr`
-        findings.extend(_module_findings(parsed.path, parsed.tree))
-    return findings
+def _file_findings(parsed: ParsedFile) -> list[Finding]:
+    text = spelled_out(parsed.source)
+    if not any(stream in text for stream in _STREAMS):
+        return []  # a swap, a `setattr` and a `redirect_*` call each spell `stdout` or `stderr`
+    return list(_module_findings(parsed.path, parsed.tree))
 
 
+def _find_check(roots: Sequence[Path], exclude: Iterable[str] = ()) -> FileCheck:
+    return listed_check(files_under_roots_excluding(roots, exclude), _file_findings, lambda found, _scan: found)
+
+
+@checked_per_file(_find_check)
 def find_unconditional_stream_restores(roots: Sequence[Path], exclude: Iterable[str] = ()) -> list[Finding]:
     """Scan every ``*.py`` under ``roots`` and return each unsafe standard-stream swap.
 
@@ -318,9 +323,51 @@ def find_unconditional_stream_restores(roots: Sequence[Path], exclude: Iterable[
     ``py_ci_shared._core.CorpusError``; files that cannot be parsed are not in this list, and
     :func:`assert_standard_streams_restored_only_if_still_ours` fails on them.
     """
-    return _findings(scan_roots_excluding(roots, exclude))
+    return run_check(_find_check(roots, exclude))
 
 
+def _assert_check(
+    roots: Sequence[Path],
+    exclude: Iterable[str] = (),
+    allow: Iterable[str] = (),
+    *,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+) -> FileCheck:
+    allowed = {entry.strip() for entry in allow if entry.strip()}
+
+    def report(found: "list[Finding]", scan: ScanResult) -> None:
+        newline = chr(10)
+        problems: list[str] = []
+        try:
+            scan.check_floor()
+        except AssertionError as exc:
+            problems.append(str(exc))
+        if scan.unparsed and not allow_unparsed:
+            problems.append(unparsed_listing(scan.unparsed, newline + "  "))
+        findings = [f for f in found if not {f"{f.path.as_posix()}:{f.lineno}", f"{f.path.as_posix()}::{f.function}"} & allowed]
+        if findings:
+            listing = (newline + "  ").join(str(f) for f in findings)
+            problems.append(
+                newline.join(
+                    [
+                        f"{len(findings)} swap(s) of sys.stdout/sys.stderr that can restore a closed stream.",
+                        "  Restore only while your own stream is still installed, or every later print raises",
+                        "  'I/O operation on closed file':",
+                        "      if sys.stderr is devnull:",
+                        "          sys.stderr = old",
+                        "  A block that closes its stream must share it between overlapping blocks and count the depth.",
+                        f"  {listing}",
+                    ]
+                )
+            )
+        if problems:
+            raise AssertionError(newline.join(problems))
+
+    return listed_check(files_under_roots_excluding(roots, exclude), _file_findings, report, min_files=min_files)
+
+
+@checked_per_file(_assert_check)
 def assert_standard_streams_restored_only_if_still_ours(
     roots: Sequence[Path],
     exclude: Iterable[str] = (),
@@ -335,32 +382,4 @@ def assert_standard_streams_restored_only_if_still_ours(
     form, as the failure prints it). Also fails when fewer than *min_files* files parsed (a typo'd root is not a
     clean tree) and, unless *allow_unparsed*, when any file could not be parsed.
     """
-    allowed = {entry.strip() for entry in allow if entry.strip()}
-    scan = scan_roots_excluding(roots, exclude)
-    scan.min_files = min_files
-    newline = chr(10)
-    problems: list[str] = []
-    try:
-        scan.check_floor()
-    except AssertionError as exc:
-        problems.append(str(exc))
-    if scan.unparsed and not allow_unparsed:
-        problems.append(unparsed_listing(scan.unparsed, newline + "  "))
-    findings = [f for f in _findings(scan) if not {f"{f.path.as_posix()}:{f.lineno}", f"{f.path.as_posix()}::{f.function}"} & allowed]
-    if findings:
-        listing = (newline + "  ").join(str(f) for f in findings)
-        problems.append(
-            newline.join(
-                [
-                    f"{len(findings)} swap(s) of sys.stdout/sys.stderr that can restore a closed stream.",
-                    "  Restore only while your own stream is still installed, or every later print raises",
-                    "  'I/O operation on closed file':",
-                    "      if sys.stderr is devnull:",
-                    "          sys.stderr = old",
-                    "  A block that closes its stream must share it between overlapping blocks and count the depth.",
-                    f"  {listing}",
-                ]
-            )
-        )
-    if problems:
-        raise AssertionError(newline.join(problems))
+    run_check(_assert_check(roots, exclude, allow, min_files=min_files, allow_unparsed=allow_unparsed))

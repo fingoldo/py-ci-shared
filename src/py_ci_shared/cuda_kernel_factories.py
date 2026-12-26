@@ -26,8 +26,12 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, scan_python
+from ._core import Baseline, Finding, ImportAliases
 from ._core.shared_helpers import assigned_names
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile
+from ._core.scan import ScanResult
+from typing import Any
 
 __all__ = ["RULE", "assert_cuda_kernel_factories", "find_cuda_kernel_factories"]
 
@@ -80,6 +84,28 @@ def _findings_in(tree: ast.Module, rel: str, registered: "set[tuple[str, str]]",
     ]
 
 
+def _find_check(
+    root: Union[str, Path],
+    *,
+    registered: Iterable["tuple[str, str]"] = (),
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    known = {(str(m), str(n)) for m, n in registered}
+    out: "list[Finding]" = []
+
+    def visit(parsed: ParsedFile) -> None:
+        out.extend(_findings_in(parsed.tree, parsed.rel, known, ImportAliases.from_tree(parsed.tree)))
+
+    def finish(scan: ScanResult) -> "list[Finding]":
+        scan.assert_ok(allow_unparsed=allow_unparsed)
+        return sorted(out, key=lambda f: (f.path, f.line))
+
+    return FileCheck(root, visit, finish, min_files=min_files, use_git=use_git)
+
+
+@checked_per_file(_find_check)
 def find_cuda_kernel_factories(
     root: Union[str, Path],
     *,
@@ -93,15 +119,34 @@ def find_cuda_kernel_factories(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read
     the code must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    known = {(str(m), str(n)) for m, n in registered}
-    out: "list[Finding]" = []
-    for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, known, ImportAliases.from_tree(parsed.tree)))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return run_check(_find_check(root, registered=registered, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git))
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    registered: Iterable["tuple[str, str]"] = (),
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def report(found: Any) -> "None":
+        guidance = "add the factory to the register-pressure registry (module, function, dtypes), or rename it if it is not a kernel factory"
+        if baseline_path is not None:
+            baseline = Baseline(baseline_path, gate="cuda_kernel_factories", refresh_command="PY_CI_SHARED_REFRESH=cuda_kernel_factories")
+            baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
+            return
+        if found:
+            raise AssertionError(
+                f"{len(found)} unregistered kernel factor{'y' if len(found) == 1 else 'ies'}; {guidance}:\n  " + "\n  ".join(f.render() for f in found)
+            )
+
+    return _find_check(root, registered=registered, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_cuda_kernel_factories(
     root: Union[str, Path],
     *,
@@ -113,13 +158,8 @@ def assert_cuda_kernel_factories(
     use_git: Optional[bool] = None,
 ) -> None:
     """Fail on any kernel factory the registry does not list, or with *baseline_path* on any finding the baseline does not accept."""
-    found = find_cuda_kernel_factories(root, registered=registered, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
-    guidance = "add the factory to the register-pressure registry (module, function, dtypes), or rename it if it is not a kernel factory"
-    if baseline_path is not None:
-        baseline = Baseline(baseline_path, gate="cuda_kernel_factories", refresh_command="PY_CI_SHARED_REFRESH=cuda_kernel_factories")
-        baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
-        return
-    if found:
-        raise AssertionError(
-            f"{len(found)} unregistered kernel factor{'y' if len(found) == 1 else 'ies'}; {guidance}:\n  " + "\n  ".join(f.render() for f in found)
+    run_check(
+        _assert_check(
+            root, registered=registered, baseline_path=baseline_path, refresh=refresh, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git
         )
+    )

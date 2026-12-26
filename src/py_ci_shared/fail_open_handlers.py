@@ -51,12 +51,14 @@ from pathlib import Path
 from typing import Any, Optional, Union, cast
 
 from ._core.outcome import refresh_hint, refreshed_skip
-from ._core import BaselineGrowthError, ScanResult, child_nodes, dump_json, load_json, refresh_requested, scan_python, write_ratchet
+from ._core import BaselineGrowthError, ScanResult, child_nodes, dump_json, load_json, refresh_requested, write_ratchet
 from ._core.node_index import nodes_of, tree_memo, walk as _fast_walk
 from ._core.markers import has_marker, own_lines
 from ._core.scopes import iter_scopes
 from ._core.shared_helpers import reads_any_name
 from ._core.node_index import ids_leading_to
+from ._core.perfile import FileCheck, checked_per_file, listed_check, run_check
+from ._core import ParsedFile
 
 __all__ = ["FailOpenHandler", "find_fail_open_handlers", "assert_no_new_fail_open_handlers", "DEFAULT_GATE_NAME_RE"]
 
@@ -550,23 +552,64 @@ def _scopes(tree: ast.Module) -> Iterator[tuple[str, _Scope]]:
         yield qual, node
 
 
-def _find_in_scan(scan: ScanResult, gate_re: re.Pattern) -> list[FailOpenHandler]:
+def _find_in_file(parsed: ParsedFile, gate_re: re.Pattern) -> list[FailOpenHandler]:
     out: list[FailOpenHandler] = []
-    for parsed in scan:
-        lines = parsed.lines
-        relevant = tree_memo(parsed.tree, "fail_open_handlers.relevant", partial(ids_leading_to, parsed.tree, ast.ExceptHandler, ast.If))
-        try_of: dict[int, ast.Try] = {id(h): n for n in cast("list[ast.Try]", nodes_of(parsed.tree, *TRY_NODES)) for h in n.handlers}  # one table per tree, not a walk of every function's subtree
-        for qual, node in _scopes(parsed.tree):
-            out.extend(_scan_function(node, parsed.rel, lines, gate_re, qual, relevant, try_of))
+    lines = parsed.lines
+    relevant = tree_memo(parsed.tree, "fail_open_handlers.relevant", partial(ids_leading_to, parsed.tree, ast.ExceptHandler, ast.If))
+    try_of: dict[int, ast.Try] = {
+        id(h): n for n in cast("list[ast.Try]", nodes_of(parsed.tree, *TRY_NODES)) for h in n.handlers
+    }  # one table per tree, not a walk of every function's subtree
+    for qual, node in _scopes(parsed.tree):
+        out.extend(_scan_function(node, parsed.rel, lines, gate_re, qual, relevant, try_of))
     return out
 
 
+def _find_check(files: Iterable[Path], repo_root: Path, gate_name_re: str = DEFAULT_GATE_NAME_RE) -> FileCheck:
+    gate_re = re.compile(gate_name_re)
+    return listed_check([Path(p) for p in files], lambda parsed: _find_in_file(parsed, gate_re), lambda found, _scan: found, min_files=1, rel_root=repo_root)
+
+
+@checked_per_file(_find_check)
 def find_fail_open_handlers(files: Iterable[Path], repo_root: Path, gate_name_re: str = DEFAULT_GATE_NAME_RE) -> list[FailOpenHandler]:
     """Every fail-open handler in ``files``, keyed by repo-relative path. Unparsable files are not in this list;
     :func:`assert_no_new_fail_open_handlers` fails on them."""
-    return _find_in_scan(scan_python([Path(p) for p in files], root=Path(repo_root)), re.compile(gate_name_re))
+    return run_check(_find_check(files, repo_root, gate_name_re))
 
 
+def _assert_check(
+    files: Iterable[Path],
+    repo_root: Path,
+    baseline_path: Path,
+    gate_name_re: str = DEFAULT_GATE_NAME_RE,
+    *,
+    min_files: int = 1,
+    refresh: Optional[bool] = None,
+    request: Any = None,
+    grow: Optional[bool] = None,
+    allow_unparsed: bool = False,
+) -> FileCheck:
+    def report(found: "list[FailOpenHandler]", scan: ScanResult) -> None:
+        scan.check_floor()
+        by_scope: dict[str, list[FailOpenHandler]] = {}
+        for h in found:
+            by_scope.setdefault(h.scope, []).append(h)
+        exists = Path(baseline_path).is_file()
+        accepted: dict[str, str] = load_json(baseline_path) if exists else {}
+        if refresh if refresh is not None else refresh_requested(REFRESH_FLAG, request):
+            _refresh_baseline(baseline_path, by_scope, accepted, exists, grow, request)
+        allowed: dict[str, int] = {}
+        for key in accepted:
+            scope = key.split("#", 1)[0]
+            allowed[scope] = allowed.get(scope, 0) + 1
+        problems = _baseline_problems(scan, by_scope, allowed, exists, baseline_path, allow_unparsed=allow_unparsed)
+        if problems:
+            raise AssertionError("\n".join(problems))
+
+    gate_re = re.compile(gate_name_re)
+    return listed_check([Path(p) for p in files], lambda parsed: _find_in_file(parsed, gate_re), report, min_files=min_files, rel_root=repo_root)
+
+
+@checked_per_file(_assert_check)
 def assert_no_new_fail_open_handlers(
     files: Iterable[Path],
     repo_root: Path,
@@ -586,23 +629,11 @@ def assert_no_new_fail_open_handlers(
     files parsed, when a file could not be parsed, and when the baseline is missing; a refresh (*refresh*, ``--refresh-
     fail-open-baseline`` or ``PY_CI_SHARED_REFRESH=fail-open``) rewrites it, keeping existing notes.
     """
-    scan = scan_python([Path(p) for p in files], root=Path(repo_root), min_files=min_files)
-    scan.check_floor()
-    found = _find_in_scan(scan, re.compile(gate_name_re))
-    by_scope: dict[str, list[FailOpenHandler]] = {}
-    for h in found:
-        by_scope.setdefault(h.scope, []).append(h)
-    exists = Path(baseline_path).is_file()
-    accepted: dict[str, str] = load_json(baseline_path) if exists else {}
-    if refresh if refresh is not None else refresh_requested(REFRESH_FLAG, request):
-        _refresh_baseline(baseline_path, by_scope, accepted, exists, grow, request)
-    allowed: dict[str, int] = {}
-    for key in accepted:
-        scope = key.split("#", 1)[0]
-        allowed[scope] = allowed.get(scope, 0) + 1
-    problems = _baseline_problems(scan, by_scope, allowed, exists, baseline_path, allow_unparsed=allow_unparsed)
-    if problems:
-        raise AssertionError("\n".join(problems))
+    run_check(
+        _assert_check(
+            files, repo_root, baseline_path, gate_name_re, min_files=min_files, refresh=refresh, request=request, grow=grow, allow_unparsed=allow_unparsed
+        )
+    )
 
 
 def _refresh_baseline(

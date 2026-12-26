@@ -30,16 +30,17 @@ from __future__ import annotations
 
 import ast
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Union
+from typing import Optional, Union, Any
 
 from ._core.node_index import nodes_of, parent_map, tree_memo
-from ._core import Finding, ParsedFile, child_nodes, scan_python
+from ._core import Finding, ParsedFile, child_nodes, ScanResult
 from ._core.shared_helpers import assigned_names, stored_targets
 from .lock_held_across_io import is_lock_like, module_lock_names
 from ._core.vocabulary import MAPPING_MUTATORS
+from ._core.perfile import FileCheck, checked_per_file, listed_check, run_check
 
 __all__ = ["RULE", "assert_no_check_then_act_outside_lock", "find_check_then_act_outside_lock"]
 
@@ -272,15 +273,42 @@ def _unexempt_and_matched(found: list[tuple[Finding, str]], exempt: Mapping[tupl
     return unexempt, matched
 
 
-def _scan(files: Iterable[Union[str, Path]], min_files: int, allow_unparsed: bool, use_git: Optional[bool]) -> list[tuple[Finding, str]]:
-    scan = scan_python(list(files), min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[tuple[Finding, str]] = []
-    for parsed in scan:
-        out.extend(_findings_in(parsed))
-    return sorted(out, key=lambda pair: (pair[0].path, pair[0].line))
+def _pairs_check(
+    files: Iterable[Union[str, Path]],
+    finish: "Callable[[list[tuple[Finding, str]]], Any]",
+    *,
+    min_files: int,
+    allow_unparsed: bool,
+    use_git: Optional[bool],
+) -> FileCheck:
+    """The check of *files* whose *finish* gets every finding with its function, sorted by path and line."""
+
+    def done(out: "list[tuple[Finding, str]]", scan: ScanResult) -> Any:
+        scan.assert_ok(allow_unparsed=allow_unparsed)
+        return finish(sorted(out, key=lambda pair: (pair[0].path, pair[0].line)))
+
+    return listed_check(list(files), _findings_in, done, min_files=min_files, use_git=use_git)
 
 
+def _find_check(
+    files: Iterable[Union[str, Path]],
+    *,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+    exempt: Optional[Mapping[tuple[str, str], str]] = None,
+) -> FileCheck:
+    exempt = exempt or {}
+    _validate_exempt(exempt)
+
+    def report(pairs: "list[tuple[Finding, str]]") -> "list[Finding]":
+        unexempt, _matched = _unexempt_and_matched(pairs, exempt)
+        return unexempt
+
+    return _pairs_check(files, report, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
+
+
+@checked_per_file(_find_check)
 def find_check_then_act_outside_lock(
     files: Iterable[Union[str, Path]],
     *,
@@ -296,12 +324,35 @@ def find_check_then_act_outside_lock(
     Raises ``EmptyScanError`` below *min_files* parsed files and ``UnparsedFilesError`` for an unreadable file (unless
     *allow_unparsed*).
     """
+    return run_check(_find_check(files, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, exempt=exempt))
+
+
+def _assert_check(
+    files: Iterable[Union[str, Path]],
+    *,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+    exempt: Optional[Mapping[tuple[str, str], str]] = None,
+) -> FileCheck:
     exempt = exempt or {}
     _validate_exempt(exempt)
-    unexempt, _matched = _unexempt_and_matched(_scan(files, min_files, allow_unparsed, use_git), exempt)
-    return unexempt
+
+    def report(pairs: "list[tuple[Finding, str]]") -> None:
+        unexempt, matched = _unexempt_and_matched(pairs, exempt)
+        if unexempt:
+            raise AssertionError(
+                f"{len(unexempt)} check-then-act-outside-lock finding(s): a test and a write on a shared dict need one lock across both:\n"
+                + "\n".join(f.render() for f in unexempt)
+            )
+        stale = sorted(set(exempt) - matched)
+        if stale:
+            raise AssertionError(f"exemptions match no finding, remove them: {stale}")
+
+    return _pairs_check(files, report, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
 
 
+@checked_per_file(_assert_check)
 def assert_no_check_then_act_outside_lock(
     files: Iterable[Union[str, Path]],
     *,
@@ -315,14 +366,4 @@ def assert_no_check_then_act_outside_lock(
     An exemption that matches no finding also fails, so an exempt site that gets fixed (or moves) is removed rather than left
     as a silent allowance.
     """
-    exempt = exempt or {}
-    _validate_exempt(exempt)
-    unexempt, matched = _unexempt_and_matched(_scan(files, min_files, allow_unparsed, use_git), exempt)
-    if unexempt:
-        raise AssertionError(
-            f"{len(unexempt)} check-then-act-outside-lock finding(s): a test and a write on a shared dict need one lock across both:\n"
-            + "\n".join(f.render() for f in unexempt)
-        )
-    stale = sorted(set(exempt) - matched)
-    if stale:
-        raise AssertionError(f"exemptions match no finding, remove them: {stale}")
+    run_check(_assert_check(files, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, exempt=exempt))

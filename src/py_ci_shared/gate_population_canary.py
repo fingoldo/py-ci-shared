@@ -50,8 +50,10 @@ from types import ModuleType
 from typing import Any
 
 from ._core.ast_try import TRY_NODES
-from ._core import SourceError, parse_file
+from ._core import parse_file
 from ._core.node_index import walk as _fast_walk
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile, ScanResult
 
 __all__ = [
     "CANARY",
@@ -80,15 +82,8 @@ OFFENDING_FUNCTION = "_build_offending_set"
 MIN_REASON_LENGTH = 20
 
 
-def _module_level_names(path: Path) -> set[str]:
-    """Every name a module binds at module level: functions, classes, assignments and imports, including those under a
-    module-level ``if``/``try``/``with`` (``try: from _shared import _candidate_files``).
-
-    Read from the source rather than by importing, so the convention check costs one parse per gate and cannot be
-    defeated by a module that fails to import in the checking environment. Raises ``py_ci_shared._core.SourceError``
-    when the file cannot be read or parsed: an unreadable gate is not a gate without a population.
-    """
-    tree = parse_file(path)
+def _names_bound_in(tree: ast.Module) -> set[str]:
+    """Every name *tree* binds at module level, including those under a module-level ``if``/``try``/``with``."""
     names: set[str] = set()
     stack: list[ast.stmt] = list(tree.body)
     while stack:
@@ -113,26 +108,47 @@ def _module_level_names(path: Path) -> set[str]:
     return names
 
 
+def _module_level_names(path: Path) -> set[str]:
+    """Every name a module binds at module level: functions, classes, assignments and imports, including those under a
+    module-level ``if``/``try``/``with`` (``try: from _shared import _candidate_files``).
+
+    Read from the source rather than by importing, so the convention check costs one parse per gate and cannot be
+    defeated by a module that fails to import in the checking environment. Raises ``py_ci_shared._core.SourceError``
+    when the file cannot be read or parsed: an unreadable gate is not a gate without a population.
+    """
+    return _names_bound_in(parse_file(path))
+
+
 def gate_modules(tests_dir: Path) -> list[Path]:
     """The ``test_*.py`` files of *tests_dir*, sorted: the gates a consumer parametrizes over."""
     return sorted(p for p in tests_dir.glob("test_*.py") if p.is_file())
 
 
+def _find_check(tests_dir: Path, exempt: frozenset[str] = frozenset()) -> FileCheck:
+    declared = {CANDIDATE_FUNCTION, CANDIDATE_CONSTANT, EXPECTED_EMPTY}
+    gates = [path for path in gate_modules(tests_dir) if path.name not in exempt]
+    names: "dict[Path, set[str]]" = {}
+
+    def visit(parsed: ParsedFile) -> None:
+        names[parsed.path] = _names_bound_in(parsed.tree)
+
+    def finish(scan: ScanResult) -> "list[str]":
+        unparsed = {problem.path: problem for problem in scan.unparsed}
+        out: list[str] = []
+        for path in gates:
+            problem = unparsed.get(path)
+            if problem is not None:
+                out.append(f"{path.name} ({problem.kind} at line {problem.line}: {problem.message})")
+            elif OFFENDING_FUNCTION in names[path] and not (names[path] & declared):
+                out.append(path.name)
+        return out
+
+    return FileCheck(gates, visit, finish, min_files=0)
+
+
 def find_gates_without_population(tests_dir: Path, exempt: frozenset[str] = frozenset()) -> list[str]:
     """Gate modules that build an offending set without declaring the population they built it from."""
-    declared = {CANDIDATE_FUNCTION, CANDIDATE_CONSTANT, EXPECTED_EMPTY}
-    out: list[str] = []
-    for path in gate_modules(tests_dir):
-        if path.name in exempt:
-            continue
-        try:
-            names = _module_level_names(path)
-        except SourceError as exc:
-            out.append(f"{path.name} ({exc.kind} at line {(exc.line if exc.line is not None else 1)}: {exc.message})")
-            continue
-        if OFFENDING_FUNCTION in names and not (names & declared):
-            out.append(path.name)
-    return out
+    return run_check(_find_check(tests_dir, exempt))
 
 
 def load_gate(path: Path) -> ModuleType:
@@ -201,17 +217,24 @@ def canary_problem(path: Path, canary: str) -> str | None:
     return f"{path.name}: no pattern of {sorted(patterns)} matches its own canary {canary!r}; the gate no longer sees what it was written for"
 
 
-def assert_every_gate_declares_its_population(tests_dir: Path, exempt: frozenset[str] = frozenset()) -> None:
-    """Fail on a gate that builds an offending set without saying which files it built it from."""
+def _assert_check(tests_dir: Path, exempt: frozenset[str] = frozenset()) -> FileCheck:
     import pytest
 
-    missing = find_gates_without_population(tests_dir, exempt)
-    if missing:
-        pytest.fail(
-            f"{len(missing)} gate(s) define {OFFENDING_FUNCTION}() with no {CANDIDATE_FUNCTION}() / "
-            f"{CANDIDATE_CONSTANT} / {EXPECTED_EMPTY}: an empty result from them cannot be told from an empty "
-            f"population:\n  " + "\n  ".join(missing)
-        )
+    def report(missing: "list[str]") -> None:
+        if missing:
+            pytest.fail(
+                f"{len(missing)} gate(s) define {OFFENDING_FUNCTION}() with no {CANDIDATE_FUNCTION}() / "
+                f"{CANDIDATE_CONSTANT} / {EXPECTED_EMPTY}: an empty result from them cannot be told from an empty "
+                f"population:\n  " + "\n  ".join(missing)
+            )
+
+    return _find_check(tests_dir, exempt).then(report)
+
+
+@checked_per_file(_assert_check)
+def assert_every_gate_declares_its_population(tests_dir: Path, exempt: frozenset[str] = frozenset()) -> None:
+    """Fail on a gate that builds an offending set without saying which files it built it from."""
+    run_check(_assert_check(tests_dir, exempt))
 
 
 def assert_population_is_not_empty(path: Path) -> None:

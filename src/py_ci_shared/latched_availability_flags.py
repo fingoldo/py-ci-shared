@@ -31,11 +31,13 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core.ast_try import TRY_NODES
-from ._core.scan import scan_roots_excluding
 from ._core import child_nodes, ImportAliases, qualified_functions, ScanResult, unparsed_listing
 from ._core.node_index import walk as _fast_walk
 from ._core.shared_helpers import assigned
 from ._core.vocabulary import BROAD_EXCEPTIONS
+from ._core import ParsedFile
+from ._core.perfile import FileCheck, checked_per_file, listed_check, run_check
+from ._core.scan import files_under_roots_excluding
 
 __all__ = [
     "Finding",
@@ -165,42 +167,86 @@ def _cached_falsy_returns(path: Path, qualname: str, function: _FunctionNode, ow
     return out
 
 
-def _findings(scan: ScanResult) -> list[Finding]:
+def _file_findings(parsed: ParsedFile) -> list[Finding]:
     findings: list[Finding] = []
-    for parsed in scan:
-        if "except" not in parsed.source:
-            continue  # both findings sit in an ``except`` handler (``except*`` included): a file without the keyword has none
-        tree = parsed.tree
-        aliases = ImportAliases.from_tree(tree)
-        module_names = _module_level_names(tree)
-        for qualname, function in qualified_functions(tree):
-            own = list(_own_scope(function))
-            findings.extend(_cached_falsy_returns(parsed.path, qualname, function, own, aliases))
-            declared_global = {n for node in own if isinstance(node, ast.Global) for n in node.names}
-            if not declared_global:
+    if "except" not in parsed.source:
+        return findings  # both findings sit in an ``except`` handler (``except*`` included): a file without the keyword has none
+    tree = parsed.tree
+    aliases = ImportAliases.from_tree(tree)
+    module_names = _module_level_names(tree)
+    for qualname, function in qualified_functions(tree):
+        own = list(_own_scope(function))
+        findings.extend(_cached_falsy_returns(parsed.path, qualname, function, own, aliases))
+        declared_global = {n for node in own if isinstance(node, ast.Global) for n in node.names}
+        if not declared_global:
+            continue
+        for node in own:
+            if not isinstance(node, TRY_NODES):
                 continue
-            for node in own:
-                if not isinstance(node, TRY_NODES):
+            for handler in getattr(node, "handlers", []):
+                if not _is_broad(handler, aliases):
                     continue
-                for handler in getattr(node, "handlers", []):
-                    if not _is_broad(handler, aliases):
-                        continue
-                    for stmt in _handler_statements(handler):
-                        findings.extend(
-                            Finding(parsed.path, target.lineno, target.id, qualname)
-                            for target in _bool_targets(stmt)
-                            if target.id in declared_global and target.id in module_names and _looks_like_a_flag(target.id)
-                        )
-    return sorted(findings, key=lambda f: (f.path.as_posix(), f.lineno))
+                for stmt in _handler_statements(handler):
+                    findings.extend(
+                        Finding(parsed.path, target.lineno, target.id, qualname)
+                        for target in _bool_targets(stmt)
+                        if target.id in declared_global and target.id in module_names and _looks_like_a_flag(target.id)
+                    )
+    return findings
 
 
+def _find_check(roots: Sequence[Path], exclude: Iterable[str] = ()) -> FileCheck:
+    return listed_check(
+        files_under_roots_excluding(roots, exclude), _file_findings, lambda found, _scan: sorted(found, key=lambda f: (f.path.as_posix(), f.lineno))
+    )
+
+
+@checked_per_file(_find_check)
 def find_latched_availability_flags(roots: Sequence[Path], exclude: Iterable[str] = ()) -> list[Finding]:
     """Return every boolean availability flag pinned to a constant inside a broad ``except`` (``try``/``except*`` alike),
     each reported once, under the function whose own scope holds it. Unparsable files are not in this list; the assert
     fails on them."""
-    return _findings(scan_roots_excluding(roots, exclude))
+    return run_check(_find_check(roots, exclude))
 
 
+def _assert_check(roots: Sequence[Path], exclude: Iterable[str] = (), allow: Iterable[str] = (), *, min_files: int = 1) -> FileCheck:
+    allowed = {entry.strip() for entry in allow if entry.strip()}
+
+    def report(found: "list[Finding]", scan: ScanResult) -> None:
+        newline = chr(10)
+        problems: list[str] = []
+        try:
+            scan.check_floor()
+        except AssertionError as exc:
+            problems.append(str(exc))
+        if scan.unparsed:
+            problems.append(unparsed_listing(scan.unparsed, newline + "  "))
+        findings = [f for f in found if f.flag not in allowed]
+        if findings:
+            listing = (newline + "  ").join(str(f) for f in findings)
+            problems.append(
+                newline.join(
+                    [
+                        f"{len(findings)} availability flag(s) pinned for the process inside a broad `except`.",
+                        "  The first exception of the run becomes the answer for the rest of it, and the exceptions these",
+                        "  probes see are moments, not facts: contention, an allocation failing, a driver reset.",
+                        "  Cache only ImportError; warn on anything else and leave the flag unset so the next call re-probes.",
+                        f"  {listing}",
+                    ]
+                )
+            )
+        if problems:
+            raise AssertionError(newline.join(problems))
+
+    return listed_check(
+        files_under_roots_excluding(roots, exclude),
+        _file_findings,
+        lambda found, scan: report(sorted(found, key=lambda f: (f.path.as_posix(), f.lineno)), scan),
+        min_files=min_files,
+    )
+
+
+@checked_per_file(_assert_check)
 def assert_no_latched_availability_flags(roots: Sequence[Path], exclude: Iterable[str] = (), allow: Iterable[str] = (), *, min_files: int = 1) -> None:
     """Raise ``AssertionError`` listing every latched availability flag that is not explicitly allowed.
 
@@ -208,30 +254,4 @@ def assert_no_latched_availability_flags(roots: Sequence[Path], exclude: Iterabl
     re-arms is doing exactly what it should. What does not belong there is a probe: narrow its handler to
     ``ImportError``, warn on anything else, and leave the cache unset so the next call re-probes.
     """
-    allowed = {entry.strip() for entry in allow if entry.strip()}
-    scan = scan_roots_excluding(roots, exclude)
-    scan.min_files = min_files
-    newline = chr(10)
-    problems: list[str] = []
-    try:
-        scan.check_floor()
-    except AssertionError as exc:
-        problems.append(str(exc))
-    if scan.unparsed:
-        problems.append(unparsed_listing(scan.unparsed, newline + "  "))
-    findings = [f for f in _findings(scan) if f.flag not in allowed]
-    if findings:
-        listing = (newline + "  ").join(str(f) for f in findings)
-        problems.append(
-            newline.join(
-                [
-                    f"{len(findings)} availability flag(s) pinned for the process inside a broad `except`.",
-                    "  The first exception of the run becomes the answer for the rest of it, and the exceptions these",
-                    "  probes see are moments, not facts: contention, an allocation failing, a driver reset.",
-                    "  Cache only ImportError; warn on anything else and leave the flag unset so the next call re-probes.",
-                    f"  {listing}",
-                ]
-            )
-        )
-    if problems:
-        raise AssertionError(newline.join(problems))
+    run_check(_assert_check(roots, exclude, allow, min_files=min_files))

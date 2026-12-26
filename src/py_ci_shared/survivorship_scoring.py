@@ -25,10 +25,12 @@ import ast
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
-from ._core import ImportAliases, ParsedFile, scan_python
+from ._core import ImportAliases, ParsedFile
 from ._core.node_index import walk as _fast_walk
 from ._core.shared_helpers import ASSIGNMENTS, assigned, target_parts
 from ._core.unparse import unparse_stable
+from ._core.perfile import FileCheck, checked_per_file, listed_check, run_check
+from ._core import ScanResult
 
 __all__ = ["SurvivorshipScore", "DEFAULT_METRIC_NAMES", "find_survivorship_scoring", "assert_no_survivorship_scoring"]
 
@@ -168,6 +170,18 @@ def _find(parsed: Iterable[ParsedFile], metric_names: Sequence[str] | frozenset[
     return sorted(out, key=lambda s: (s.path, s.lineno))
 
 
+def _find_check(
+    files: Iterable[Path], repo_root: Path, metric_names: Sequence[str] | frozenset[str] = DEFAULT_METRIC_NAMES, *, allow_unparsed: bool = False
+) -> FileCheck:
+    def report(found: "list[SurvivorshipScore]", scan: ScanResult) -> "list[SurvivorshipScore]":
+        if not allow_unparsed:
+            scan.check_unparsed()
+        return sorted(found, key=lambda s: (s.path, s.lineno))
+
+    return listed_check([Path(p) for p in files], lambda parsed: _find([parsed], metric_names), report, min_files=1, rel_root=repo_root)
+
+
+@checked_per_file(_find_check)
 def find_survivorship_scoring(
     files: Iterable[Path], repo_root: Path, metric_names: Sequence[str] | frozenset[str] = DEFAULT_METRIC_NAMES, *, allow_unparsed: bool = False
 ) -> list[SurvivorshipScore]:
@@ -176,12 +190,47 @@ def find_survivorship_scoring(
     A file outside *repo_root* is keyed by its absolute path. A file that cannot be read or parsed raises
     ``UnparsedFilesError`` (an ``AssertionError``) unless *allow_unparsed*.
     """
-    scan = scan_python([Path(p) for p in files], root=repo_root)
-    if not allow_unparsed:
-        scan.check_unparsed()
-    return _find(scan.files, metric_names)
+    return run_check(_find_check(files, repo_root, metric_names, allow_unparsed=allow_unparsed))
 
 
+def _assert_check(
+    files: Iterable[Path],
+    repo_root: Path,
+    allowed: Mapping[str, str] | None = None,
+    min_files: int = 1,
+    metric_names: Sequence[str] | frozenset[str] = DEFAULT_METRIC_NAMES,
+    allow_unparsed: bool = False,
+) -> FileCheck:
+    def report(unsorted: "list[SurvivorshipScore]", scan: ScanResult) -> None:
+        found = sorted(unsorted, key=lambda s: (s.path, s.lineno))
+        try:
+            scan.check_floor()
+        except AssertionError as exc:
+            raise AssertionError(f"the scan lost its subject: {exc}") from exc
+        if not allow_unparsed:
+            scan.check_unparsed()
+        accepted = dict(allowed or {})
+        empty = sorted(k for k, v in accepted.items() if not str(v).strip())
+        if empty:
+            raise AssertionError(f"allowed sites need a reason: {empty}")
+        keys = {f"{s.path}::{s.function}" for s in found}
+        bad = [s for s in found if f"{s.path}::{s.function}" not in accepted]
+        stale = sorted(set(accepted) - keys)
+        msgs = []
+        if bad:
+            msgs.append(
+                "metrics scored only on the rows where the prediction was finite (the dropped rows are the failures, "
+                "and the deployed predictor fills them instead): " + "; ".join(map(repr, bad))
+            )
+        if stale:
+            msgs.append(f"allowed sites that no longer score survivors: {stale}")
+        if msgs:
+            raise AssertionError("\n".join(msgs))
+
+    return listed_check([Path(p) for p in files], lambda parsed: _find([parsed], metric_names), report, min_files=min_files, rel_root=repo_root)
+
+
+@checked_per_file(_assert_check)
 def assert_no_survivorship_scoring(
     files: Iterable[Path],
     repo_root: Path,
@@ -195,29 +244,4 @@ def assert_no_survivorship_scoring(
     ``allowed`` maps ``path::function`` to the reason that site scores survivors on purpose; an empty reason is rejected,
     and an entry with nothing left to excuse must be removed.
     """
-    scan = scan_python([Path(p) for p in files], root=repo_root)
-    scan.min_files = min_files
-    try:
-        scan.check_floor()
-    except AssertionError as exc:
-        raise AssertionError(f"the scan lost its subject: {exc}") from exc
-    if not allow_unparsed:
-        scan.check_unparsed()
-    allowed = dict(allowed or {})
-    empty = sorted(k for k, v in allowed.items() if not str(v).strip())
-    if empty:
-        raise AssertionError(f"allowed sites need a reason: {empty}")
-    found = _find(scan.files, metric_names)
-    keys = {f"{s.path}::{s.function}" for s in found}
-    bad = [s for s in found if f"{s.path}::{s.function}" not in allowed]
-    stale = sorted(set(allowed) - keys)
-    msgs = []
-    if bad:
-        msgs.append(
-            "metrics scored only on the rows where the prediction was finite (the dropped rows are the failures, "
-            "and the deployed predictor fills them instead): " + "; ".join(map(repr, bad))
-        )
-    if stale:
-        msgs.append(f"allowed sites that no longer score survivors: {stale}")
-    if msgs:
-        raise AssertionError("\n".join(msgs))
+    run_check(_assert_check(files, repo_root, allowed, min_files, metric_names, allow_unparsed))

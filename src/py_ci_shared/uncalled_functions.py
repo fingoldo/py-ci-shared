@@ -63,6 +63,8 @@ from ._core.shared_helpers import assigned_names, exported_by, module_statements
 from ._core.source import parse_expression
 from ._core.shared_helpers import is_private_name
 from ._core.refresh import refresh_option_registrar
+from ._core.perfile import FileCheck, checked_per_file, listed_check, run_check
+from ._core import ParsedFile
 
 logger = logging.getLogger(__name__)
 
@@ -175,7 +177,9 @@ def _body_nodes_by_walk(fn: "Union[_FuncDef, ast.Lambda]") -> list[ast.AST]:
 _BINDING_TYPES = (ast.Global, ast.Nonlocal, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Import, ast.ImportFrom, ast.ExceptHandler)
 #: Node types that can never bind a name here. `ast.Name` is not in it: a Store/Del name binds, a Load name does not, and that is read off the node.
 _NOT_BINDING = frozenset(
-    t for t in vars(ast).values() if isinstance(t, type) and issubclass(t, ast.AST) and not issubclass(t, _BINDING_TYPES) and t is not ast.Name and t is not ast.AST
+    t
+    for t in vars(ast).values()
+    if isinstance(t, type) and issubclass(t, ast.AST) and not issubclass(t, _BINDING_TYPES) and t is not ast.Name and t is not ast.AST
 )
 
 
@@ -348,16 +352,14 @@ class _Uses:
     (``from pkg.shared import helper as _helper``). Such chains are followed to a fixpoint.
     """
 
-    def __init__(self, scan: ScanResult) -> None:
+    def __init__(self, files: "Iterable[_FileFacts]") -> None:
         self._by_file: dict[Path, set[str]] = {}
         self._from_elsewhere: set[str] = set()
         aliases: set[tuple[str, str]] = set()
-        for parsed in scan:
-            seen = _references(parsed.tree)
-            self._by_file[parsed.path] = seen.names
-            aliases |= set(seen.aliases.items())
-            imported = {alias.name for node in nodes_of(parsed.tree, ast.ImportFrom) for alias in node.names}
-            self._from_elsewhere |= seen.attributes | (seen.names if "*" in imported else seen.names & imported)
+        for facts in files:
+            self._by_file[facts.path] = facts.names
+            aliases |= facts.aliases
+            self._from_elsewhere |= facts.elsewhere
         self._follow(aliases)
 
     def _follow(self, aliases: "set[tuple[str, str]]") -> None:
@@ -374,25 +376,108 @@ class _Uses:
         return name in self._from_elsewhere or name in self._by_file[path]
 
 
-def _used_in_text(tree: ast.Module, wanted: "frozenset[str]") -> "frozenset[str]":
-    """The *wanted* names that *tree* uses where :func:`_references` does not look: in the annotation of a result or of ``*args``, and in a string that is
-    an expression (a quoted annotation, ``cast("T", x)``, a table of names). A docstring and an entry of ``__all__`` use nothing."""
+def _quoted_names(tree: ast.Module) -> "tuple[frozenset[str], tuple[tuple[int, str], ...]]":
+    """Where *tree* may use a name that :func:`_references` does not look at: the names in the annotation of a result or of ``*args``, and the strings
+    (line, text) that may be an expression (a quoted annotation, ``cast("T", x)``, a table of names). A docstring and an entry of ``__all__`` use nothing."""
     parts: list[ast.AST] = []
     for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
         annotations = (fn.returns, *(p.annotation for p in (fn.args.vararg, fn.args.kwarg) if p is not None))
         parts += [annotation for annotation in annotations if annotation is not None]
     exported = filter(None, map(exported_by, nodes_of(tree, ast.Assign, ast.AnnAssign, ast.AugAssign)))
     no_use = docstring_ids(tree) | {id(node) for value in exported for node in shared_walk(value)}
-    for text in nodes_of(tree, ast.Constant):
-        if isinstance(text.value, str) and id(text) not in no_use and any(name in text.value for name in wanted):
-            try:
-                parts.append(parse_expression(text.value.strip()))
-            except (SyntaxError, ValueError):  # a message or a statement, not an expression
-                logger.debug("not an expression, so no use of a name: line %d", text.lineno)
+    strings = tuple((text.lineno, text.value) for text in nodes_of(tree, ast.Constant) if isinstance(text.value, str) and id(text) not in no_use)
+    return _names_of_parts(parts), strings
+
+
+def _names_of_parts(parts: "list[ast.AST]") -> "frozenset[str]":
     nodes = [node for part in parts for node in shared_walk(part)]
-    return wanted & {node.id if isinstance(node, ast.Name) else node.attr for node in nodes if isinstance(node, (ast.Name, ast.Attribute))}
+    return frozenset(node.id if isinstance(node, ast.Name) else node.attr for node in nodes if isinstance(node, (ast.Name, ast.Attribute)))
 
 
+def _used_in_text(annotated: "frozenset[str]", strings: "tuple[tuple[int, str], ...]", wanted: "frozenset[str]") -> "frozenset[str]":
+    """The *wanted* names among the annotation names and the strings of one file (see :func:`_quoted_names`)."""
+    parts: list[ast.AST] = []
+    for line, text in strings:
+        if any(name in text for name in wanted):
+            try:
+                parts.append(parse_expression(text.strip()))
+            except (SyntaxError, ValueError):  # a message or a statement, not an expression
+                logger.debug("not an expression, so no use of a name: line %d", line)
+    return wanted & (annotated | _names_of_parts(parts))
+
+
+@dataclass(frozen=True)
+class _FileFacts:
+    """What the verdicts need of one file: the names it uses, what it defines, and (when asked) its re-exports and quoted names."""
+
+    path: Path
+    names: "set[str]"
+    aliases: "set[tuple[str, str]]"
+    elsewhere: "set[str]"
+    definitions: "dict[str, str]"
+    exports: "list[tuple[str, str]]"
+    annotated: "frozenset[str]"
+    strings: "tuple[tuple[int, str], ...]"
+
+
+def _file_facts(parsed: ParsedFile, root: Path, constants: bool, with_exports: bool) -> _FileFacts:
+    seen = _references(parsed.tree)
+    imported = {alias.name for node in nodes_of(parsed.tree, ast.ImportFrom) for alias in node.names}
+    elsewhere = seen.attributes | (seen.names if "*" in imported else seen.names & imported)
+    exports: "list[tuple[str, str]]" = []
+    if with_exports and parsed.path.name == "__init__.py":
+        module = relative_posix(parsed.path, root).removesuffix("/__init__.py").replace("/", ".")
+        exports = list(_facade_exports(parsed.tree, module))
+    annotated, strings = _quoted_names(parsed.tree) if constants else (frozenset(), ())
+    definitions = _definitions(parsed.tree, parsed.path, root, constants)
+    return _FileFacts(parsed.path, seen.names, set(seen.aliases.items()), set(elsewhere), definitions, exports, annotated, strings)
+
+
+def _uncalled(facts: "list[_FileFacts]", judged: "Optional[set[Path]]", private_only: bool, constants: bool) -> "dict[str, str]":
+    uses = _Uses(facts)
+    unused: dict[str, str] = {}
+    for one in facts:
+        if judged is not None and one.path.resolve() not in judged:
+            continue
+        for name, key in one.definitions.items():
+            if (not private_only or is_private_name(name)) and not uses.reach(name, one.path):
+                unused.setdefault(key, name)
+
+    if constants and unused:
+        wanted = frozenset(unused.values())
+        in_text = {name for one in facts for name in _used_in_text(one.annotated, one.strings, wanted)}
+        unused = {key: name for key, name in unused.items() if name not in in_text}
+    return unused
+
+
+def _judged_files(paths: "list[Path]", defined_in: "Optional[Iterable[Path]]") -> "Optional[set[Path]]":
+    judged = None if defined_in is None else {Path(p).resolve() for p in defined_in}
+    if judged is not None and not judged <= {p.resolve() for p in paths}:
+        raise ValueError("defined_in names files that are not among files, so nobody looks at them")
+    return judged
+
+
+def _find_check(
+    files: Iterable[Path],
+    root: Path,
+    *,
+    allow_unparsed: bool = False,
+    private_only: bool = False,
+    constants: bool = False,
+    defined_in: Optional[Iterable[Path]] = None,
+) -> FileCheck:
+    paths = [Path(p) for p in files]
+
+    def report(facts: "list[_FileFacts]", scan: ScanResult) -> "dict[str, str]":
+        judged = _judged_files(paths, defined_in)
+        if scan.unparsed and not allow_unparsed:
+            scan.check_unparsed()
+        return _uncalled(facts, judged, private_only, constants)
+
+    return listed_check(paths, lambda parsed: [_file_facts(parsed, root, constants, False)], report, min_files=0, rel_root=root)
+
+
+@checked_per_file(_find_check)
 def find_uncalled_functions(
     files: Iterable[Path],
     root: Path,
@@ -424,28 +509,7 @@ def find_uncalled_functions(
     enforced. ``defined_in`` limits the definitions that are judged to these files (an internal package, whose public names have no
     caller outside *files* either); the uses still come from all of *files*.
     """
-    paths = [Path(p) for p in files]
-    scan = scan_python(paths, min_files=0, root=root)
-    judged = None if defined_in is None else {Path(p).resolve() for p in defined_in}
-    if judged is not None and not judged <= {p.resolve() for p in paths}:
-        raise ValueError("defined_in names files that are not among files, so nobody looks at them")
-    if scan.unparsed and not allow_unparsed:
-        scan.check_unparsed()
-
-    uses = _Uses(scan)
-    unused: dict[str, str] = {}
-    for parsed in scan:
-        if judged is not None and parsed.path.resolve() not in judged:
-            continue
-        for name, key in _definitions(parsed.tree, parsed.path, root, constants).items():
-            if (not private_only or is_private_name(name)) and not uses.reach(name, parsed.path):
-                unused.setdefault(key, name)
-
-    if constants and unused:
-        wanted = frozenset(unused.values())
-        in_text = {name for parsed in scan for name in _used_in_text(parsed.tree, wanted)}
-        unused = {key: name for key, name in unused.items() if name not in in_text}
-    return unused
+    return run_check(_find_check(files, root, allow_unparsed=allow_unparsed, private_only=private_only, constants=constants, defined_in=defined_in))
 
 
 def _walk_problems(scan: Any, allow_unparsed: bool) -> list[str]:
@@ -463,6 +527,87 @@ def _walk_problems(scan: Any, allow_unparsed: bool) -> list[str]:
     return problems
 
 
+def _reexports(facts: "list[_FileFacts]") -> "dict[str, Exemption]":
+    out: dict[str, Exemption] = {}
+    for one in facts:
+        for name, source in one.exports:
+            out.setdefault(name, Exemption("PUBLIC_API", source))
+    return out
+
+
+def _assert_check(
+    files: Iterable[Path],
+    root: Path,
+    baseline_path: Path,
+    ignore: Iterable[str] = (),
+    *,
+    exempt: Optional[Mapping[str, Exemption]] = None,
+    public_api_from_exports: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    private_only: bool = False,
+    constants: bool = False,
+    defined_in: Optional[Iterable[Path]] = None,
+    refresh: Optional[bool] = None,
+    request: Optional[Any] = None,
+) -> FileCheck:
+    import pytest
+
+    paths = [Path(p) for p in files]
+
+    def report(facts: "list[_FileFacts]", scan: ScanResult) -> None:
+        problems = _walk_problems(scan, allow_unparsed)
+        if problems:  # never write or compare a baseline from a broken walk
+            pytest.fail("\n".join(problems), pytrace=False)
+
+        exemptions: dict[str, Exemption] = dict(_reexports(facts)) if public_api_from_exports else {}
+        exemptions.update(exempt or {})
+        bad = [
+            (
+                f"{name}: category {ex.category!r} is not one of {sorted(CATEGORIES)}"
+                if ex.category not in CATEGORIES
+                else f"{name}: an exemption needs a non-empty reason"
+            )
+            for name, ex in exemptions.items()
+            if ex.category not in CATEGORIES or not ex.reason.strip()
+        ]
+        if bad:
+            pytest.fail("invalid uncalled-function exemption(s):\n  " + "\n  ".join(bad), pytrace=False)
+        ignored = set(ignore) | set(exemptions)
+        judged = _judged_files(paths, defined_in)
+        if scan.unparsed and not allow_unparsed:
+            scan.check_unparsed()
+        found = _uncalled(facts, judged, private_only, constants)
+        current = {k: v for k, v in found.items() if v not in ignored}
+        do_refresh = refresh if refresh is not None else refresh_requested(REFRESH_FLAG, request)
+        baseline = Baseline(baseline_path, gate="uncalled-functions", refresh_command=f"pytest {REFRESH_FLAG} (or PY_CI_SHARED_REFRESH=uncalled-functions)")
+        outcome = baseline.enforce(sorted(current), refresh=do_refresh)
+        if outcome.refreshed:
+            refreshed_skip(f"uncalled-function baseline refreshed at {baseline_path.name} ({len(current)} entry/entries)")
+        if outcome.missing:
+            pytest.fail(outcome.message, pytrace=False)
+        if outcome.new:
+            what = "names are defined and never used" if constants else "functions are defined and never called"
+            pytest.fail(
+                f"these {what} by production code, so whatever they "
+                "enforce is not enforced:\n  " + "\n  ".join(outcome.new) + "\n\nA test calling it is not a production call site, and neither is an `__all__` "
+                "entry or a doctest -- that is how this class of dead control hides. Either wire it in, "
+                "delete it, or add its name to `ignore` with a reason.",
+                pytrace=False,
+            )
+        if outcome.unjustified:
+            pytest.fail(outcome.message, pytrace=False)
+        if outcome.stale:
+            pytest.fail(
+                "these are no longer uncalled and must be dropped from the baseline, or it stops "
+                "meaning anything for them:\n  " + "\n  ".join(outcome.stale),
+                pytrace=False,
+            )
+
+    return listed_check(paths, lambda parsed: [_file_facts(parsed, root, constants, public_api_from_exports)], report, min_files=min_files, rel_root=root)
+
+
+@checked_per_file(_assert_check)
 def assert_no_new_uncalled_function(
     files: Iterable[Path],
     root: Path,
@@ -499,50 +644,20 @@ def assert_no_new_uncalled_function(
     plugin hook. Prefer listing those over lowering the bar, so the entries stay readable as
     decisions rather than as noise.
     """
-    import pytest
-
-    paths = [Path(p) for p in files]
-    scan = scan_python(paths, min_files=min_files, root=root)
-    problems = _walk_problems(scan, allow_unparsed)
-    if problems:  # never write or compare a baseline from a broken walk
-        pytest.fail("\n".join(problems), pytrace=False)
-
-    exemptions: dict[str, Exemption] = dict(reexported_public_api(paths, root)) if public_api_from_exports else {}
-    exemptions.update(exempt or {})
-    bad = [
-        (
-            f"{name}: category {ex.category!r} is not one of {sorted(CATEGORIES)}"
-            if ex.category not in CATEGORIES
-            else f"{name}: an exemption needs a non-empty reason"
+    run_check(
+        _assert_check(
+            files,
+            root,
+            baseline_path,
+            ignore,
+            exempt=exempt,
+            public_api_from_exports=public_api_from_exports,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            private_only=private_only,
+            constants=constants,
+            defined_in=defined_in,
+            refresh=refresh,
+            request=request,
         )
-        for name, ex in exemptions.items()
-        if ex.category not in CATEGORIES or not ex.reason.strip()
-    ]
-    if bad:
-        pytest.fail("invalid uncalled-function exemption(s):\n  " + "\n  ".join(bad), pytrace=False)
-    ignored = set(ignore) | set(exemptions)
-    found = find_uncalled_functions(paths, root, private_only=private_only, constants=constants, defined_in=defined_in)
-    current = {k: v for k, v in found.items() if v not in ignored}
-    do_refresh = refresh if refresh is not None else refresh_requested(REFRESH_FLAG, request)
-    baseline = Baseline(baseline_path, gate="uncalled-functions", refresh_command=f"pytest {REFRESH_FLAG} (or PY_CI_SHARED_REFRESH=uncalled-functions)")
-    outcome = baseline.enforce(sorted(current), refresh=do_refresh)
-    if outcome.refreshed:
-        refreshed_skip(f"uncalled-function baseline refreshed at {baseline_path.name} ({len(current)} entry/entries)")
-    if outcome.missing:
-        pytest.fail(outcome.message, pytrace=False)
-    if outcome.new:
-        what = "names are defined and never used" if constants else "functions are defined and never called"
-        pytest.fail(
-            f"these {what} by production code, so whatever they "
-            "enforce is not enforced:\n  " + "\n  ".join(outcome.new) + "\n\nA test calling it is not a production call site, and neither is an `__all__` "
-            "entry or a doctest -- that is how this class of dead control hides. Either wire it in, "
-            "delete it, or add its name to `ignore` with a reason.",
-            pytrace=False,
-        )
-    if outcome.unjustified:
-        pytest.fail(outcome.message, pytrace=False)
-    if outcome.stale:
-        pytest.fail(
-            "these are no longer uncalled and must be dropped from the baseline, or it stops " "meaning anything for them:\n  " + "\n  ".join(outcome.stale),
-            pytrace=False,
-        )
+    )

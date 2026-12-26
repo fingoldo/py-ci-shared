@@ -40,7 +40,9 @@ from ._core import Finding, ImportAliases, ParsedFile, child_nodes
 from ._core.node_index import nodes_of, parent_map, tree_memo
 from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import ASSIGNMENTS, assigned
-from ._core.scan import by_line, findings_under
+from ._core.scan import by_line
+from ._core.perfile import FileCheck, checked_per_file, run_check, under_check
+from typing import Any
 
 __all__ = ["RULE", "assert_no_lock_held_across_io", "find_lock_held_across_io", "is_lock_like", "module_lock_names"]
 
@@ -71,7 +73,8 @@ def _last_segment(node: ast.AST) -> str:
 def _named_like_a_lock(segment: str) -> bool:
     lowered = segment.lower().lstrip("_")
     return (
-        lowered in {"lock", "rlock", "condition", "mutex", "sem", "semaphore", "locks", "rlocks", "mutexes", "semaphores"}  # the plurals name a family indexed by a key
+        lowered
+        in {"lock", "rlock", "condition", "mutex", "sem", "semaphore", "locks", "rlocks", "mutexes", "semaphores"}  # the plurals name a family indexed by a key
         or segment.lower().endswith(("_lock", "_rlock", "_condition", "_mutex", "_sem", "_semaphore", "_locks", "_rlocks", "_mutexes", "_semaphores"))
         or segment.endswith(("Lock", "RLock", "Condition", "Mutex", "Semaphore"))
     )
@@ -231,6 +234,17 @@ def _findings_in(parsed: ParsedFile) -> list[Finding]:
     return out
 
 
+def _find_check(
+    files: Iterable[Union[str, Path]],
+    *,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    return under_check(list(files), _findings_in, order=by_line, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
+
+
+@checked_per_file(_find_check)
 def find_lock_held_across_io(
     files: Iterable[Union[str, Path]],
     *,
@@ -243,9 +257,27 @@ def find_lock_held_across_io(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed, and ``UnparsedFilesError`` for a file that cannot be read
     or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    return findings_under(list(files), _findings_in, order=by_line, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
+    return run_check(_find_check(files, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git))
 
 
+def _assert_check(
+    files: Iterable[Union[str, Path]],
+    *,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def report(found: Any) -> "None":
+        if found:
+            raise AssertionError(
+                f"{len(found)} lock-held-across-io finding(s): a blocking call under a lock stalls every thread that needs the lock; accept one with `# lock-io-ok: <reason>`:\n  "
+                + "\n  ".join(f.render() for f in found)
+            )
+
+    return _find_check(files, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_no_lock_held_across_io(
     files: Iterable[Union[str, Path]],
     *,
@@ -254,9 +286,4 @@ def assert_no_lock_held_across_io(
     use_git: Optional[bool] = None,
 ) -> None:
     """Fail on any blocking call made while a lock is held (see the module docstring)."""
-    found = find_lock_held_across_io(files, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
-    if found:
-        raise AssertionError(
-            f"{len(found)} lock-held-across-io finding(s): a blocking call under a lock stalls every thread that needs the lock; accept one with `# lock-io-ok: <reason>`:\n  "
-            + "\n  ".join(f.render() for f in found)
-        )
+    run_check(_assert_check(files, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git))

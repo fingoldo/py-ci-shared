@@ -318,8 +318,8 @@ def _parse_one(path: Path, rel: str) -> Union[ParsedFile, SourceProblem]:
     return ParsedFile(path, rel, tree, source)
 
 
-def scan_roots_excluding(roots: Iterable[Path | str], exclude: Iterable[str]) -> ScanResult:
-    """Scan every ``*.py`` under *roots* outside :data:`DEFAULT_EXCLUDE`, dropping paths whose root-relative path contains any *exclude* fragment."""
+def files_under_roots_excluding(roots: Iterable[Path | str], exclude: Iterable[str]) -> list[Path]:
+    """Every ``*.py`` under *roots* outside :data:`DEFAULT_EXCLUDE`, dropping paths whose root-relative path contains any *exclude* fragment."""
     excluded = tuple(exclude)
     files: list[Path] = []
     for root in roots:
@@ -328,7 +328,12 @@ def scan_roots_excluding(roots: Iterable[Path | str], exclude: Iterable[str]) ->
         files.extend(
             p for p in iter_files(base, ("*.py",), exclude=DEFAULT_EXCLUDE) if not any(fragment in p.relative_to(base).as_posix() for fragment in excluded)
         )
-    return scan_python(files)
+    return files
+
+
+def scan_roots_excluding(roots: Iterable[Path | str], exclude: Iterable[str]) -> ScanResult:
+    """Scan every ``*.py`` under *roots* outside :data:`DEFAULT_EXCLUDE`, dropping paths whose root-relative path contains any *exclude* fragment."""
+    return scan_python(files_under_roots_excluding(roots, exclude))
 
 
 def unparsed_listing(unparsed, newline: str = "\n  ", consequence: str = "so they were not checked") -> str:

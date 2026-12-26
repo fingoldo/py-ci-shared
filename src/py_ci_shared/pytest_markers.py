@@ -31,12 +31,15 @@ import ast
 import re
 from collections.abc import Iterable
 from pathlib import Path
+from typing import Union
 
-from ._core import DEFAULT_EXCLUDE, SourceError, UnparsedFilesError, iter_files, parse_source, read_source, relative_posix
+from ._core import DEFAULT_EXCLUDE, SourceError, UnparsedFilesError, iter_files, read_source, relative_posix
 from ._core.node_index import walk as _fast_walk
 from ._core.shared_helpers import assigned_names
 from ._core.source import spelled_out
 from ._toml_compat import tomllib
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile, ScanResult
 
 __all__ = [
     "BUILTIN_MARKERS",
@@ -228,26 +231,48 @@ def _conftests(tests_dir: Path, repo_root: "Path | None") -> list[Path]:
     return sorted({p.resolve(): p for p in found}.values())
 
 
-def conftest_markers(tests_dir: Path, *, repo_root: "Path | None" = None, unresolved: "list[str] | None" = None, allow_unparsed: bool = False) -> set[str]:
-    """Marker names registered through ``config.addinivalue_line("markers", ...)`` in any conftest under *tests_dir*
-    (and *repo_root*'s own ``conftest.py`` when given). Registrations whose value cannot be resolved statically are
-    appended to *unresolved* as ``path:line``. Raises ``UnparsedFilesError`` on an unparsable conftest unless
-    *allow_unparsed* (which skips it)."""
+#: What one conftest.py registers: ``(names, lines of the registrations that cannot be read statically)``, or why the file could not be read.
+_Registrations = Union[str, "tuple[set[str], list[int]]"]
+
+
+def _conftest_check(tests_dir: Path, repo_root: "Path | None") -> FileCheck:
+    """The check whose ``finish`` returns ``[(conftest, what it registers)]``."""
+    conftests = _conftests(tests_dir, repo_root)
+    read: "dict[Path, _Registrations]" = {}
+
+    def visit(parsed: ParsedFile) -> None:
+        read[parsed.path] = conftest_registrations(parsed.tree)
+
+    def finish(scan: ScanResult) -> "list[tuple[Path, _Registrations]]":
+        for p in scan.unparsed:
+            read[p.path] = f"{p.path}:{p.line}: {p.kind}: {p.message}"
+        return [(conftest, read[conftest]) for conftest in conftests]
+
+    return FileCheck(conftests, visit, finish, min_files=0)
+
+
+def _markers_of(read: "list[tuple[Path, _Registrations]]", unresolved: "list[str] | None", allow_unparsed: bool) -> set[str]:
     out: set[str] = set()
     problems: list[str] = []
-    for conftest in _conftests(tests_dir, repo_root):
-        try:
-            _, tree = parse_source(conftest)
-        except SourceError as exc:
-            problems.append(str(exc))
+    for conftest, what in read:
+        if isinstance(what, str):
+            problems.append(what)
             continue
-        names, lines = conftest_registrations(tree)
+        names, lines = what
         out |= names
         if unresolved is not None:
             unresolved.extend(f"{conftest}:{line}" for line in lines)
     if problems and not allow_unparsed:
         raise UnparsedFilesError(unparsed_listing(problems, consequence="so their marker registrations are unknown"))
     return out
+
+
+def conftest_markers(tests_dir: Path, *, repo_root: "Path | None" = None, unresolved: "list[str] | None" = None, allow_unparsed: bool = False) -> set[str]:
+    """Marker names registered through ``config.addinivalue_line("markers", ...)`` in any conftest under *tests_dir*
+    (and *repo_root*'s own ``conftest.py`` when given). Registrations whose value cannot be resolved statically are
+    appended to *unresolved* as ``path:line``. Raises ``UnparsedFilesError`` on an unparsable conftest unless
+    *allow_unparsed* (which skips it)."""
+    return _markers_of(run_check(_conftest_check(tests_dir, repo_root)), unresolved, allow_unparsed)
 
 
 def used_markers(tests_dir: Path, repo_root: Path, *, exclude: Iterable[Path] = (), allow_unparsed: bool = False) -> dict[str, list[str]]:
@@ -270,16 +295,23 @@ def used_markers(tests_dir: Path, repo_root: Path, *, exclude: Iterable[Path] = 
     return seen
 
 
+def _registered(repo_root: Path, read: "list[tuple[Path, _Registrations]]", *, unresolved: "list[str] | None", allow_unparsed: bool) -> set[str]:
+    return pyproject_markers(repo_root / "pyproject.toml") | toml_markers(repo_root) | ini_markers(repo_root) | _markers_of(read, unresolved, allow_unparsed)
+
+
 def registered_markers(repo_root: Path, *, tests_dir: "Path | None" = None, unresolved: "list[str] | None" = None, allow_unparsed: bool = False) -> set[str]:
     """Every marker the repo registers: pyproject (both tables), ``pytest.toml``, the ini files, and the conftests under
     the tests directory plus the root ``conftest.py``."""
     tests = tests_dir or repo_root / "tests"
-    return (
-        pyproject_markers(repo_root / "pyproject.toml")
-        | toml_markers(repo_root)
-        | ini_markers(repo_root)
-        | conftest_markers(tests, repo_root=repo_root, unresolved=unresolved, allow_unparsed=allow_unparsed)
-    )
+    return _registered(repo_root, run_check(_conftest_check(tests, repo_root)), unresolved=unresolved, allow_unparsed=allow_unparsed)
+
+
+def _unregistered(
+    tests: Path, repo_root: Path, registered: set[str], extra_registered: Iterable[str], exclude: Iterable[Path], allow_unparsed: bool
+) -> dict[str, list[str]]:
+    registered = registered | BUILTIN_MARKERS | set(extra_registered)
+    used = used_markers(tests, repo_root, exclude=exclude, allow_unparsed=allow_unparsed)
+    return {name: files for name, files in used.items() if name not in registered}
 
 
 def find_unregistered_markers(
@@ -292,11 +324,54 @@ def find_unregistered_markers(
 ) -> dict[str, list[str]]:
     """Markers used under the tests directory that nothing registers, with the files naming each."""
     tests = tests_dir or repo_root / "tests"
-    registered = registered_markers(repo_root, tests_dir=tests, allow_unparsed=allow_unparsed) | BUILTIN_MARKERS | set(extra_registered)
-    used = used_markers(tests, repo_root, exclude=exclude, allow_unparsed=allow_unparsed)
-    return {name: files for name, files in used.items() if name not in registered}
+    registered = registered_markers(repo_root, tests_dir=tests, allow_unparsed=allow_unparsed)
+    return _unregistered(tests, repo_root, registered, extra_registered, exclude, allow_unparsed)
 
 
+def _assert_check(
+    repo_root: Path,
+    *,
+    tests_dir: "Path | None" = None,
+    extra_registered: Iterable[str] = (),
+    expect_registered: Iterable[str] = (),
+    exclude: Iterable[Path] = (),
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+) -> FileCheck:
+    import pytest
+
+    tests = tests_dir or repo_root / "tests"
+    exclude = list(exclude)
+    skip = {p.resolve() for p in exclude}
+    scanned = len([p for p in iter_files(tests, ("*.py",), exclude=DEFAULT_EXCLUDE) if p.resolve() not in skip])
+    if scanned < min_files:
+        pytest.fail(f"only {scanned} test file(s) found under {tests}; expected at least {min_files}. The scan lost its subject.")
+
+    def report(read: "list[tuple[Path, _Registrations]]") -> None:
+        unresolved: list[str] = []
+        registered = _registered(repo_root, read, unresolved=unresolved, allow_unparsed=allow_unparsed)
+        missing = sorted(set(expect_registered) - registered)
+        if missing:
+            pytest.fail(f"expected registered marker(s) not found by the parser: {missing} -- pyproject or conftest moved, or the parser broke")
+        every = _registered(repo_root, read, unresolved=None, allow_unparsed=allow_unparsed)
+        unregistered = _unregistered(tests, repo_root, every, extra_registered, exclude, allow_unparsed)
+        if unregistered:
+            pytest.fail(
+                "Unregistered pytest markers (an error under --strict-markers, a silent no-op without it):\n"
+                + "\n".join(f"  {name}: {files[:5]}" for name, files in sorted(unregistered.items()))
+                + "\nRegister them in pyproject.toml [tool.pytest.ini_options].markers or a conftest pytest_configure."
+                + (
+                    "\nThese addinivalue_line registrations could not be read statically and may register some of them "
+                    "(use literal strings, or pass the names in extra_registered):\n  " + "\n  ".join(unresolved)
+                    if unresolved
+                    else ""
+                )
+            )
+
+    return _conftest_check(tests, repo_root).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_markers_registered(
     repo_root: Path,
     *,
@@ -314,29 +389,14 @@ def assert_markers_registered(
     (a pyproject schema move, a conftest refactor), the check would otherwise report a clean tree while
     reading nothing -- each local copy guarded that with a smoke test of its own; this is that guard.
     """
-    import pytest
-
-    tests = tests_dir or repo_root / "tests"
-    exclude = list(exclude)
-    skip = {p.resolve() for p in exclude}
-    scanned = len([p for p in iter_files(tests, ("*.py",), exclude=DEFAULT_EXCLUDE) if p.resolve() not in skip])
-    if scanned < min_files:
-        pytest.fail(f"only {scanned} test file(s) found under {tests}; expected at least {min_files}. The scan lost its subject.")
-    unresolved: list[str] = []
-    registered = registered_markers(repo_root, tests_dir=tests, unresolved=unresolved, allow_unparsed=allow_unparsed)
-    missing = sorted(set(expect_registered) - registered)
-    if missing:
-        pytest.fail(f"expected registered marker(s) not found by the parser: {missing} -- pyproject or conftest moved, or the parser broke")
-    unregistered = find_unregistered_markers(repo_root, tests_dir=tests, extra_registered=extra_registered, exclude=exclude, allow_unparsed=allow_unparsed)
-    if unregistered:
-        pytest.fail(
-            "Unregistered pytest markers (an error under --strict-markers, a silent no-op without it):\n"
-            + "\n".join(f"  {name}: {files[:5]}" for name, files in sorted(unregistered.items()))
-            + "\nRegister them in pyproject.toml [tool.pytest.ini_options].markers or a conftest pytest_configure."
-            + (
-                "\nThese addinivalue_line registrations could not be read statically and may register some of them "
-                "(use literal strings, or pass the names in extra_registered):\n  " + "\n  ".join(unresolved)
-                if unresolved
-                else ""
-            )
+    run_check(
+        _assert_check(
+            repo_root,
+            tests_dir=tests_dir,
+            extra_registered=extra_registered,
+            expect_registered=expect_registered,
+            exclude=exclude,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
         )
+    )

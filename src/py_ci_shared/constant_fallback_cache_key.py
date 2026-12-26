@@ -46,12 +46,16 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, child_nodes, scan_python
+from ._core import Baseline, Finding, ImportAliases, child_nodes
 from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import ASSIGNMENTS, assigned_names
 from ._core.source import spelled_out
 from ._core.shared_helpers import callee_name
 from ._core.shared_helpers import module_constants
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile
+from ._core.scan import ScanResult
+from typing import Any
 
 __all__ = ["RULE", "assert_constant_fallback_cache_key", "find_constant_fallback_cache_key"]
 
@@ -163,6 +167,33 @@ def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, lines: Opti
     return _visit_functions(tree, "", module_constants(tree), rel, lines or [])
 
 
+def _find_check(
+    root: Union[str, Path],
+    *,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+    exclude: Iterable[str] = (),
+) -> FileCheck:
+    skipped = tuple(exclude)
+    out: list[Finding] = []
+
+    def visit(parsed: ParsedFile) -> None:
+        if any(fragment in parsed.rel for fragment in skipped):
+            return
+        text = spelled_out(parsed.source)
+        if "except" not in text or not (_NAME.search(text) or _DECORATOR.search(text)):
+            return  # a finding is an except handler in a function whose NAME (or decorator) matches these unanchored patterns, so the text matches them too
+        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.lines))
+
+    def finish(scan: ScanResult) -> "list[Finding]":
+        scan.assert_ok(allow_unparsed=allow_unparsed)
+        return sorted(out, key=lambda f: (f.path, f.line))
+
+    return FileCheck(root, visit, finish, min_files=min_files, use_git=use_git)
+
+
+@checked_per_file(_find_check)
 def find_constant_fallback_cache_key(
     root: Union[str, Path],
     *,
@@ -177,20 +208,32 @@ def find_constant_fallback_cache_key(
     when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that cannot be read or parsed (unless
     *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    skipped = tuple(exclude)
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        if any(fragment in parsed.rel for fragment in skipped):
-            continue
-        text = spelled_out(parsed.source)
-        if "except" not in text or not (_NAME.search(text) or _DECORATOR.search(text)):
-            continue  # a finding is an except handler in a function whose NAME (or decorator) matches these unanchored patterns, so the text matches them too
-        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.lines))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return run_check(_find_check(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, exclude=exclude))
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+    exclude: Iterable[str] = (),
+) -> FileCheck:
+    def report(found: Any) -> "None":
+        guidance = "re-raise, or build a distinct fallback key from the input (repr/pickle digest); `# key-fallback-ok: <reason>` if None means 'do not cache'"
+        if baseline_path is not None:
+            baseline = Baseline(baseline_path, gate="constant_fallback_cache_key", refresh_command="PY_CI_SHARED_REFRESH=constant_fallback_cache_key")
+            baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
+            return
+        if found:
+            raise AssertionError(f"{len(found)} constant-fallback-cache-key finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+
+    return _find_check(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, exclude=exclude).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_constant_fallback_cache_key(
     root: Union[str, Path],
     *,
@@ -202,11 +245,6 @@ def assert_constant_fallback_cache_key(
     exclude: Iterable[str] = (),
 ) -> None:
     """Fail on any finding, or with *baseline_path* on any finding the baseline does not accept."""
-    found = find_constant_fallback_cache_key(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, exclude=exclude)
-    guidance = "re-raise, or build a distinct fallback key from the input (repr/pickle digest); `# key-fallback-ok: <reason>` if None means 'do not cache'"
-    if baseline_path is not None:
-        baseline = Baseline(baseline_path, gate="constant_fallback_cache_key", refresh_command="PY_CI_SHARED_REFRESH=constant_fallback_cache_key")
-        baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
-        return
-    if found:
-        raise AssertionError(f"{len(found)} constant-fallback-cache-key finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+    run_check(
+        _assert_check(root, baseline_path=baseline_path, refresh=refresh, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, exclude=exclude)
+    )

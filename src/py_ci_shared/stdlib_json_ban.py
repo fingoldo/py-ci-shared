@@ -33,7 +33,8 @@ from ._core import Finding, ImportAliases, ParsedFile, ScanResult
 from ._core.node_index import walk as _fast_walk
 from ._core.markers import has_marker
 from ._core.source import spelled_out
-from ._gate_report import report, scan_tree, skip_set
+from ._gate_report import report, skip_set, tree_check
+from ._core.perfile import FileCheck, checked_per_file, run_check
 
 __all__ = ["RULE", "REFRESH_FLAG", "find_stdlib_json_imports", "assert_no_stdlib_json"]
 
@@ -66,19 +67,6 @@ def _allowed(rel: str, allow: Mapping[str, str]) -> Optional[str]:
     return next((pattern for pattern in allow if rel == pattern or fnmatch.fnmatchcase(rel, pattern)), None)
 
 
-def _scan_findings(scan: ScanResult, allow: Mapping[str, str]) -> tuple[list[Finding], set[str]]:
-    findings: list[Finding] = []
-    used: set[str] = set()
-    for parsed in scan:
-        hits = _file_hits(parsed)
-        pattern = _allowed(parsed.rel, allow)
-        if pattern is not None and hits:
-            used.add(pattern)
-            continue
-        findings += [Finding(parsed.rel, line, RULE, f"imports stdlib json: `{text}`") for line, text in hits]
-    return findings, used
-
-
 def _file_hits(parsed: ParsedFile) -> list[tuple[int, str]]:
     if "json" not in spelled_out(parsed.source):
         return []  # an import and an import_module("json") literal both spell the module's name
@@ -86,14 +74,27 @@ def _file_hits(parsed: ParsedFile) -> list[tuple[int, str]]:
     return [(line, text) for line, text in _imports(parsed.tree) if not has_marker(lines, MARKER, line, bare=True)]
 
 
-def _collect(
+def _collect_check(
     root: Union[str, Path], *, allow: Mapping[str, str], skip_dir_names: Iterable[str], include_tests: bool, use_git: Optional[bool]
-) -> tuple[list[Finding], ScanResult, list[str]]:
-    scan = scan_tree(root, skip=skip_set(skip_dir_names, include_tests=include_tests), use_git=use_git)
-    findings, used = _scan_findings(scan, allow)
-    problems = sorted(f"allow entry {p!r} has no reason" for p, reason in allow.items() if not str(reason).strip())
-    problems += sorted(f"allow entry {p!r} no longer matches a file that imports stdlib json; remove it" for p in allow if p not in used)
-    return sorted(findings, key=lambda f: (f.path, f.line)), scan, problems
+) -> FileCheck:
+    """The check whose ``finish`` returns ``(findings, scan, problems of the allow list)``."""
+    findings: list[Finding] = []
+    used: set[str] = set()
+
+    def visit(parsed: ParsedFile) -> None:
+        hits = _file_hits(parsed)
+        pattern = _allowed(parsed.rel, allow)
+        if pattern is not None and hits:
+            used.add(pattern)
+            return
+        findings.extend(Finding(parsed.rel, line, RULE, f"imports stdlib json: `{text}`") for line, text in hits)
+
+    def finish(scan: ScanResult) -> tuple[list[Finding], ScanResult, list[str]]:
+        problems = sorted(f"allow entry {p!r} has no reason" for p, reason in allow.items() if not str(reason).strip())
+        problems += sorted(f"allow entry {p!r} no longer matches a file that imports stdlib json; remove it" for p in allow if p not in used)
+        return sorted(findings, key=lambda f: (f.path, f.line)), scan, problems
+
+    return tree_check(root, visit, finish, skip=skip_set(skip_dir_names, include_tests=include_tests), use_git=use_git)
 
 
 def find_stdlib_json_imports(
@@ -105,10 +106,48 @@ def find_stdlib_json_imports(
     use_git: Optional[bool] = None,
 ) -> list[Finding]:
     """Every stdlib ``json`` import under *root* outside *allow*, plus one ``unparsed-file`` finding per unparsable file."""
-    findings, scan, _ = _collect(root, allow=allow or {}, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git)
+    findings, scan, _ = run_check(_collect_check(root, allow=allow or {}, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git))
     return findings + scan.unparsed_findings()
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    allow: Optional[Mapping[str, str]] = None,
+    skip_dir_names: Iterable[str] = (),
+    include_tests: bool = True,
+    min_files: int = 1,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: Optional[bool] = None,
+    request: Optional[Any] = None,
+    use_git: Optional[bool] = None,
+    allow_unparsed: bool = False,
+) -> FileCheck:
+    import pytest
+
+    def verdict(result: "tuple[list[Finding], ScanResult, list[str]]") -> None:
+        findings, scan, problems = result
+        if problems:
+            pytest.fail("stdlib-json-ban:\n    " + "\n    ".join(problems), pytrace=False)
+        report(
+            findings,
+            gate="stdlib-json-ban",
+            flag=REFRESH_FLAG,
+            guidance="use orjson (or the project's orjson-backed shim) instead of stdlib json; accept an import with `# stdlib-json-ok: <reason>`",
+            parsed_count=scan.parsed_count,
+            problems=scan.unparsed,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+            root=root,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            request=request,
+        )
+
+    return _collect_check(root, allow=allow or {}, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git).then(verdict)
+
+
+@checked_per_file(_assert_check)
 def assert_no_stdlib_json(
     root: Union[str, Path],
     *,
@@ -124,22 +163,17 @@ def assert_no_stdlib_json(
 ) -> None:
     """Fail on a stdlib ``json`` import (new against *baseline_path* when given), on an *allow* entry without a reason
     or matching nothing, on fewer than *min_files* parsed files, and on any unparsable file."""
-    import pytest
-
-    findings, scan, problems = _collect(root, allow=allow or {}, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git)
-    if problems:
-        pytest.fail("stdlib-json-ban:\n    " + "\n    ".join(problems), pytrace=False)
-    report(
-        findings,
-        gate="stdlib-json-ban",
-        flag=REFRESH_FLAG,
-        guidance="use orjson (or the project's orjson-backed shim) instead of stdlib json; accept an import with `# stdlib-json-ok: <reason>`",
-        parsed_count=scan.parsed_count,
-        problems=scan.unparsed,
-        min_files=min_files,
-        allow_unparsed=allow_unparsed,
-        root=root,
-        baseline_path=baseline_path,
-        refresh=refresh,
-        request=request,
+    run_check(
+        _assert_check(
+            root,
+            allow=allow,
+            skip_dir_names=skip_dir_names,
+            include_tests=include_tests,
+            min_files=min_files,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            request=request,
+            use_git=use_git,
+            allow_unparsed=allow_unparsed,
+        )
     )

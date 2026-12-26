@@ -43,8 +43,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-from ._core import DEFAULT_EXCLUDE, ImportAliases, UnparsedFilesError, parse_text, relative_posix, scan_python, tree_memo
+from ._core import DEFAULT_EXCLUDE, ImportAliases, UnparsedFilesError, parse_text, relative_posix, tree_memo
 from ._core.node_index import walk as _fast_walk
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile, ScanResult
 
 __all__ = [
     "MarkedTest",
@@ -220,18 +222,46 @@ def _file_marks(tree: ast.Module) -> "tuple[frozenset[str], list[tuple[str, froz
     return frozenset(module_markers), _tests_in(tree.body, "", frozenset(module_markers), aliases, named)
 
 
-def _collect(tests_dir: Path, repo_root: Path, marker: str) -> "tuple[list[MarkedTest], list[str]]":
-    scan = scan_python(tests_dir, min_files=0, patterns=("test_*.py", "*_test.py"), exclude=DEFAULT_EXCLUDE)
+#: The markers of one test file: ``(path, module markers, [(test name, its markers)])``.
+FileMarks = tuple[Path, "frozenset[str]", "list[tuple[str, frozenset[str]]]"]
+
+
+def file_marks_of(parsed: ParsedFile) -> "FileMarks":
+    """What :func:`marked_in` needs of one parsed test file."""
+    module_markers, tests = tree_memo(parsed.tree, "marker_runner_coverage._file_marks", functools.partial(_file_marks, parsed.tree))
+    return parsed.path, module_markers, tests
+
+
+def marked_in(files: "Iterable[FileMarks]", repo_root: Path, marker: str) -> "list[MarkedTest]":
+    """The tests of *files* that carry *marker*."""
     found: list[MarkedTest] = []
-    for parsed in scan:
-        rel = relative_posix(parsed.path, repo_root)
-        module_markers, tests = tree_memo(parsed.tree, "marker_runner_coverage._file_marks", functools.partial(_file_marks, parsed.tree))
+    for path, module_markers, tests in files:
+        rel = relative_posix(path, repo_root)
         if marker in module_markers:
             found.append(MarkedTest(rel, _WHOLE_FILE, frozenset(module_markers), tuple(name for name, _ in tests)))
             continue
         found.extend(MarkedTest(rel, name, markers) for name, markers in tests if marker in markers)
-    problems = [f"{relative_posix(p.path, repo_root)}::{_UNPARSED}: {p.kind} at line {p.line} ({p.message}), so its markers are unknown" for p in scan.unparsed]
-    return found, problems
+    return found
+
+
+def _collect_check(tests_dir: Path, repo_root: Path, marker: str) -> FileCheck:
+    """The check whose ``finish`` returns ``(tests carrying marker, one problem per test file that could not be read or parsed)``."""
+    files: "list[FileMarks]" = []
+
+    def visit(parsed: ParsedFile) -> None:
+        files.append(file_marks_of(parsed))
+
+    def finish(scan: ScanResult) -> "tuple[list[MarkedTest], list[str]]":
+        problems = [
+            f"{relative_posix(p.path, repo_root)}::{_UNPARSED}: {p.kind} at line {p.line} ({p.message}), so its markers are unknown" for p in scan.unparsed
+        ]
+        return marked_in(files, repo_root, marker), problems
+
+    return FileCheck(tests_dir, visit, finish, min_files=0, patterns=("test_*.py", "*_test.py"), exclude=DEFAULT_EXCLUDE)
+
+
+def _collect(tests_dir: Path, repo_root: Path, marker: str) -> "tuple[list[MarkedTest], list[str]]":
+    return run_check(_collect_check(tests_dir, repo_root, marker))
 
 
 def marked_tests(tests_dir: Path, repo_root: Path, *, marker: str) -> list[MarkedTest]:
@@ -517,22 +547,17 @@ def _selects(runner: Runner, test: MarkedTest, repo_root: "Path | None") -> "tup
     return True, all(keyword_selects(runner.keyword, _names_of(test, m)) for m in members)
 
 
-def find_unselected_marked_tests(
-    tests_dir: Path,
+def _unselected(
+    tests: "list[MarkedTest]",
+    problems: "list[str]",
     repo_root: Path,
     *,
     marker: str,
     commands: "Iterable[tuple[str, str]]",
-    addopts: str = "",
-    allow_unparsed: bool = False,
+    addopts: str,
+    allow_unparsed: bool,
 ) -> list[str]:
-    """``<file>::<test>: <why>`` for every *marker*-carrying test no runner selects.
-
-    Also reported: a test file that cannot be parsed (``<file>::<unparsed>``) and a runner whose ``-m``/``-k``
-    expression pytest would reject (``<label>::<bad expression>``); such a runner selects nothing.
-    """
     every = runners(commands, addopts=addopts)
-    tests, problems = _collect(tests_dir, repo_root, marker)
     if allow_unparsed:
         problems = []  # _collect's only problems are unparsed test files, which the caller has accepted
     usable: list[Runner] = []
@@ -559,6 +584,70 @@ def find_unselected_marked_tests(
     return sorted(problems)
 
 
+def find_unselected_marked_tests(
+    tests_dir: Path,
+    repo_root: Path,
+    *,
+    marker: str,
+    commands: "Iterable[tuple[str, str]]",
+    addopts: str = "",
+    allow_unparsed: bool = False,
+) -> list[str]:
+    """``<file>::<test>: <why>`` for every *marker*-carrying test no runner selects.
+
+    Also reported: a test file that cannot be parsed (``<file>::<unparsed>``) and a runner whose ``-m``/``-k``
+    expression pytest would reject (``<label>::<bad expression>``); such a runner selects nothing.
+    """
+    tests, problems = _collect(tests_dir, repo_root, marker)
+    return _unselected(tests, problems, repo_root, marker=marker, commands=commands, addopts=addopts, allow_unparsed=allow_unparsed)
+
+
+def _assert_check(
+    tests_dir: Path,
+    repo_root: Path,
+    *,
+    marker: str,
+    commands: "Sequence[tuple[str, str]]",
+    addopts: str = "",
+    known: Iterable[str] = (),
+    min_marked: int = 1,
+    allow_unparsed: bool = False,
+) -> FileCheck:
+    import pytest
+
+    assert commands, "no runner commands given -- this would report every marked test as unrun"
+
+    def report(result: "tuple[list[MarkedTest], list[str]]") -> None:
+        tests, problems = result
+        total = len(tests)
+        if total < min_marked:
+            pytest.fail(f"only {total} test(s) carry `{marker}`; expected at least {min_marked} -- this would check nothing")
+        found = set(_unselected(tests, problems, repo_root, marker=marker, commands=commands, addopts=addopts, allow_unparsed=allow_unparsed))
+        keys = {p.split(": ", 1)[0].strip(): p for p in found}
+        accepted = set(known)
+        new, stale = sorted(set(keys) - accepted), sorted(accepted - set(keys))
+        if new or stale:
+            legacy = [k for k in stale if "::" not in k]
+            pytest.fail(
+                (
+                    f"{len(new)} `{marker}` test(s) that no runner selects, so they never run -- name them in a hook or a "
+                    "workflow, or give them the marks the runner asks for:\n  " + "\n  ".join(keys[k] for k in new)
+                    if new
+                    else ""
+                )
+                + (
+                    f"\n{len(stale)} accepted {entries_word(len(stale))} now selected or not a test key -- remove them:\n  " + "\n  ".join(stale)
+                    if stale
+                    else ""
+                )
+                + ("\n(file-level keys are no longer accepted: list each `<file>::<test>` the report prints instead)" if legacy else ""),
+                pytrace=False,
+            )
+
+    return _collect_check(tests_dir, repo_root, marker).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_every_marked_test_is_selected(
     tests_dir: Path,
     repo_root: Path,
@@ -572,26 +661,8 @@ def assert_every_marked_test_is_selected(
 ) -> None:
     """Shrink-only against *known* (``<file>::<test>`` keys, as reported): a new unselected test fails, and so
     does a *known* one now run. A bare-file key no longer excuses every test in that file; it is reported stale."""
-    import pytest
-
-    assert commands, "no runner commands given -- this would report every marked test as unrun"
-    total = len(_collect(tests_dir, repo_root, marker)[0])
-    if total < min_marked:
-        pytest.fail(f"only {total} test(s) carry `{marker}`; expected at least {min_marked} -- this would check nothing")
-    found = set(find_unselected_marked_tests(tests_dir, repo_root, marker=marker, commands=commands, addopts=addopts, allow_unparsed=allow_unparsed))
-    keys = {p.split(": ", 1)[0].strip(): p for p in found}
-    known = set(known)
-    new, stale = sorted(set(keys) - known), sorted(known - set(keys))
-    if new or stale:
-        legacy = [k for k in stale if "::" not in k]
-        pytest.fail(
-            (
-                f"{len(new)} `{marker}` test(s) that no runner selects, so they never run -- name them in a hook or a "
-                "workflow, or give them the marks the runner asks for:\n  " + "\n  ".join(keys[k] for k in new)
-                if new
-                else ""
-            )
-            + (f"\n{len(stale)} accepted {entries_word(len(stale))} now selected or not a test key -- remove them:\n  " + "\n  ".join(stale) if stale else "")
-            + ("\n(file-level keys are no longer accepted: list each `<file>::<test>` the report prints instead)" if legacy else ""),
-            pytrace=False,
+    run_check(
+        _assert_check(
+            tests_dir, repo_root, marker=marker, commands=commands, addopts=addopts, known=known, min_marked=min_marked, allow_unparsed=allow_unparsed
         )
+    )

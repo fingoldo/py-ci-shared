@@ -45,8 +45,10 @@ from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Optional
 
-from ._core.scan import scan_roots_excluding
 from ._core import nodes_of, ScanResult, unparsed_listing
+from ._core import ParsedFile
+from ._core.perfile import FileCheck, checked_per_file, listed_check, run_check
+from ._core.scan import files_under_roots_excluding
 
 logger = logging.getLogger(__name__)
 
@@ -166,16 +168,18 @@ def _is_padded_division(node: ast.AST, consts: "Optional[dict[str, float]]" = No
     return name in _DIVIDE_CALLS and len(node.args) >= 2 and _is_padded_power(node.args[1], consts)  # type: ignore[attr-defined]
 
 
-def _findings(scan: ScanResult) -> list[Finding]:
-    findings: list[Finding] = []
-    for parsed in scan:
-        consts = _small_constants(parsed.tree)
-        hits = [n for n in nodes_of(parsed.tree, ast.BinOp, ast.AugAssign, ast.Call) if _is_padded_division(n, consts)]
-        hits.sort(key=lambda n: (getattr(n, "lineno", 0), getattr(n, "col_offset", 0)))
-        findings.extend(_report(parsed.path, n) for n in hits)
-    return findings
+def _file_findings(parsed: ParsedFile) -> list[Finding]:
+    consts = _small_constants(parsed.tree)
+    hits = [n for n in nodes_of(parsed.tree, ast.BinOp, ast.AugAssign, ast.Call) if _is_padded_division(n, consts)]
+    hits.sort(key=lambda n: (getattr(n, "lineno", 0), getattr(n, "col_offset", 0)))
+    return [_report(parsed.path, n) for n in hits]
 
 
+def _find_check(roots: Sequence[Path], exclude: Iterable[str] = ()) -> FileCheck:
+    return listed_check(files_under_roots_excluding(roots, exclude), _file_findings, lambda found, _scan: found)
+
+
+@checked_per_file(_find_check)
 def find_epsilon_padded_power_denominators(
     roots: Sequence[Path],
     exclude: Iterable[str] = (),
@@ -187,9 +191,42 @@ def find_epsilon_padded_power_denominators(
     shape it was frozen with. A missing root raises ``py_ci_shared._core.CorpusError``; files that cannot be parsed
     are not in this list, and :func:`assert_no_epsilon_padded_power_denominators` fails on them.
     """
-    return _findings(scan_roots_excluding(roots, exclude))
+    return run_check(_find_check(roots, exclude))
 
 
+def _assert_check(roots: Sequence[Path], exclude: Iterable[str] = (), allow: Iterable[str] = (), *, min_files: int = 1) -> FileCheck:
+    allowed = {entry.strip() for entry in allow if entry.strip()}
+
+    def report(found: "list[Finding]", scan: ScanResult) -> None:
+        newline = chr(10)
+        problems: list[str] = []
+        try:
+            scan.check_floor()
+        except AssertionError as exc:
+            problems.append(str(exc))
+        if scan.unparsed:
+            problems.append(unparsed_listing(scan.unparsed, newline + "  "))
+        findings = [f for f in found if f"{f.path.as_posix()}:{f.lineno}" not in allowed]
+        if findings:
+            listing = (newline + "  ").join(str(f) for f in findings)
+            problems.append(
+                newline.join(
+                    [
+                        f"{len(findings)} denominator(s) guarded by an additive epsilon under a power.",
+                        "  A power falls off geometrically, so a fixed pad stops being negligible at ordinary inputs and",
+                        "  starts deciding the result -- silently, since nothing raises. Clamp instead:",
+                        "      np.maximum(denominator, np.finfo(np.float64).tiny)",
+                        f"  {listing}",
+                    ]
+                )
+            )
+        if problems:
+            raise AssertionError(newline.join(problems))
+
+    return listed_check(files_under_roots_excluding(roots, exclude), _file_findings, lambda found, scan: report(found, scan), min_files=min_files)
+
+
+@checked_per_file(_assert_check)
 def assert_no_epsilon_padded_power_denominators(
     roots: Sequence[Path],
     exclude: Iterable[str] = (),
@@ -204,30 +241,4 @@ def assert_no_epsilon_padded_power_denominators(
     need for a judgement call entirely. Also fails when fewer than *min_files* files parsed (a typo'd root is
     not a clean tree) and when any file could not be parsed.
     """
-    allowed = {entry.strip() for entry in allow if entry.strip()}
-    scan = scan_roots_excluding(roots, exclude)
-    scan.min_files = min_files
-    newline = chr(10)
-    problems: list[str] = []
-    try:
-        scan.check_floor()
-    except AssertionError as exc:
-        problems.append(str(exc))
-    if scan.unparsed:
-        problems.append(unparsed_listing(scan.unparsed, newline + "  "))
-    findings = [f for f in _findings(scan) if f"{f.path.as_posix()}:{f.lineno}" not in allowed]
-    if findings:
-        listing = (newline + "  ").join(str(f) for f in findings)
-        problems.append(
-            newline.join(
-                [
-                    f"{len(findings)} denominator(s) guarded by an additive epsilon under a power.",
-                    "  A power falls off geometrically, so a fixed pad stops being negligible at ordinary inputs and",
-                    "  starts deciding the result -- silently, since nothing raises. Clamp instead:",
-                    "      np.maximum(denominator, np.finfo(np.float64).tiny)",
-                    f"  {listing}",
-                ]
-            )
-        )
-    if problems:
-        raise AssertionError(newline.join(problems))
+    run_check(_assert_check(roots, exclude, allow, min_files=min_files))

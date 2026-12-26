@@ -47,7 +47,7 @@ from __future__ import annotations
 
 import ast
 import re
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional, Union
@@ -57,6 +57,8 @@ from ._core import Baseline, BaselineError, ImportAliases, SourceError, child_no
 from ._core.node_index import walk as _fast_walk
 from ._core.call_names import call_name as _call_name
 from ._core.source import spelled_out, text_lines
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core import ParsedFile, ScanResult
 
 __all__ = [
     "DEFAULT_READERS",
@@ -814,6 +816,13 @@ def find_source_text_claims(
     if not any(token in spelled for token in (*reader_names, *_TRIGGER_TOKENS, "inspect", "import dis", "from dis")):
         return []
     _, tree = parse_source(path)
+    return _claims_in(tree, text, mode=mode, reader_names=reader_names, treat_sql_as_source=treat_sql_as_source, follow_helpers=follow_helpers)
+
+
+def _claims_in(
+    tree: ast.Module, text: str, *, mode: str, reader_names: frozenset[str], treat_sql_as_source: bool, follow_helpers: bool
+) -> list[SourceTextClaim]:
+    """The claims of one parsed file whose text passed the trigger-token filter, minus the exempted lines."""
     det = _Detector(tree, readers=reader_names, treat_sql_as_source=treat_sql_as_source, follow_helpers=follow_helpers)
     claims: dict[int, SourceTextClaim] = {}
     for scope in det.scopes():
@@ -827,22 +836,56 @@ def find_source_text_claims(
     return [c for c in sorted(claims.values(), key=lambda c: c.line) if not is_line_exempt(src_lines, c.line, "source_text_assertion")]
 
 
-def _keys(files: Iterable[Path], repo_root: Path, **kwargs: object) -> tuple[dict[str, list[int]], int, list[str]]:
-    """``(key -> claim lines, files checked, problems)``; a file that cannot be read or parsed is a problem."""
-    found: dict[str, list[int]] = {}
-    scanned = 0
-    problems: list[str] = []
-    for path in files:
-        rel = relative_posix(path, repo_root)
-        try:
-            claims = find_source_text_claims(Path(path), **kwargs)  # type: ignore[arg-type]
-        except SourceError as exc:
-            problems.append(f"{rel}:{(exc.line if exc.line is not None else 1)}: {exc.kind}: {exc.message} - not checked")
-            continue
-        scanned += 1
-        for claim in claims:
-            found.setdefault(claim.key(rel), []).append(claim.line)
-    return found, scanned, problems
+_Keys = tuple[dict[str, list[int]], int, list[str]]
+
+
+def _keys_check(
+    files: Iterable[Path],
+    repo_root: Path,
+    finish: "Callable[[_Keys], Any]",
+    *,
+    mode: str = "assertion",
+    readers: Iterable[str] = DEFAULT_READERS,
+    treat_sql_as_source: bool = True,
+    follow_helpers: bool = True,
+) -> FileCheck:
+    """The check of *files* whose *finish* gets ``(key -> claim lines, files checked, problems)``; a file that cannot be read or parsed is a problem."""
+    paths = [Path(p) for p in files]
+    reader_names = frozenset(readers)
+    claimed: "dict[Path, list[SourceTextClaim]]" = {}
+
+    def visit(parsed: ParsedFile) -> None:
+        if mode not in ("assertion", "read"):
+            raise ValueError(f"mode must be 'assertion' or 'read', not {mode!r}")
+        spelled = spelled_out(parsed.source)
+        if not any(token in spelled for token in (*reader_names, *_TRIGGER_TOKENS, "inspect", "import dis", "from dis")):
+            claimed[parsed.path] = []
+            return
+        claimed[parsed.path] = _claims_in(
+            parsed.tree, parsed.source, mode=mode, reader_names=reader_names, treat_sql_as_source=treat_sql_as_source, follow_helpers=follow_helpers
+        )
+
+    def done(_scan: ScanResult) -> Any:
+        found: dict[str, list[int]] = {}
+        scanned = 0
+        problems: list[str] = []
+        for path in paths:
+            rel = relative_posix(path, repo_root)
+            claims = claimed.get(path)
+            if claims is None:  # missing or unparsable: read it the way a single-file scan does, which skips one that names no reader
+                try:
+                    claims = find_source_text_claims(
+                        path, mode=mode, readers=reader_names, treat_sql_as_source=treat_sql_as_source, follow_helpers=follow_helpers
+                    )
+                except SourceError as exc:
+                    problems.append(f"{rel}:{(exc.line if exc.line is not None else 1)}: {exc.kind}: {exc.message} - not checked")
+                    continue
+            scanned += 1
+            for claim in claims:
+                found.setdefault(claim.key(rel), []).append(claim.line)
+        return finish((found, scanned, problems))
+
+    return FileCheck([path for path in paths if path.is_file()], visit, done, min_files=0)
 
 
 def _baseline(baseline_path: Path) -> Baseline:
@@ -901,6 +944,46 @@ def _claim_problems(unreadable: list[str], new: list[str], stale_allow: list[str
     return problems
 
 
+def _assert_check(
+    files: Iterable[Path],
+    repo_root: Path,
+    *,
+    allowlist: Mapping[str, str] | None = None,
+    baseline_path: Path | None = None,
+    min_files: int = 1,
+    request: Optional[Any] = None,
+    **detector_kwargs: object,
+) -> FileCheck:
+    import pytest
+
+    def report(keys: "_Keys") -> None:
+        found, scanned, unreadable = keys
+        if scanned < min_files:
+            pytest.fail(
+                f"only {scanned} file(s) scanned; expected at least {min_files} -- the file list lost its subject" + "".join("\n    " + u for u in unreadable)
+            )
+        allow = dict(allowlist or {})
+        short = [f"allowlist entry has no reason: {rel}" for rel, why in allow.items() if len(why.strip()) < 20]
+        by_file: dict[str, list[str]] = {}
+        for key in found:
+            by_file.setdefault(key.split("::", 1)[0], []).append(key)
+        unallowed = {k: v for k, v in found.items() if k.split("::", 1)[0] not in allow}
+        stale_allow = sorted(rel for rel in allow if rel not in by_file)
+
+        new: list[str] = []
+        stale_base: list[str] = []
+        if baseline_path is not None:
+            new, stale_base = _baseline_diff(baseline_path, unallowed, request)
+        else:
+            new = sorted(f"{k} (line {', '.join(map(str, v))})" for k, v in unallowed.items())
+        problems = _claim_problems(unreadable, new, stale_allow, stale_base, short)
+        if problems:
+            pytest.fail("\n".join(problems))
+
+    return _keys_check(files, repo_root, report, **detector_kwargs)  # type: ignore[arg-type]
+
+
+@checked_per_file(_assert_check)
 def assert_no_new_source_text_claims(
     files: Iterable[Path],
     repo_root: Path,
@@ -919,28 +1002,4 @@ def assert_no_new_source_text_claims(
     ``pytest.main``) rewrites the baseline and skips; a missing baseline fails. A file that cannot be read or parsed
     fails, and *min_files* counts files actually checked.
     """
-    import pytest
-
-    files = list(files)
-    found, scanned, unreadable = _keys(files, repo_root, **detector_kwargs)
-    if scanned < min_files:
-        pytest.fail(
-            f"only {scanned} file(s) scanned; expected at least {min_files} -- the file list lost its subject" + "".join("\n    " + u for u in unreadable)
-        )
-    allow = dict(allowlist or {})
-    short = [f"allowlist entry has no reason: {rel}" for rel, why in allow.items() if len(why.strip()) < 20]
-    by_file: dict[str, list[str]] = {}
-    for key in found:
-        by_file.setdefault(key.split("::", 1)[0], []).append(key)
-    unallowed = {k: v for k, v in found.items() if k.split("::", 1)[0] not in allow}
-    stale_allow = sorted(rel for rel in allow if rel not in by_file)
-
-    new: list[str] = []
-    stale_base: list[str] = []
-    if baseline_path is not None:
-        new, stale_base = _baseline_diff(baseline_path, unallowed, request)
-    else:
-        new = sorted(f"{k} (line {', '.join(map(str, v))})" for k, v in unallowed.items())
-    problems = _claim_problems(unreadable, new, stale_allow, stale_base, short)
-    if problems:
-        pytest.fail("\n".join(problems))
+    run_check(_assert_check(files, repo_root, allowlist=allowlist, baseline_path=baseline_path, min_files=min_files, request=request, **detector_kwargs))

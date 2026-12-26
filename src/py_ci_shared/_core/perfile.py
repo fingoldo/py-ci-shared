@@ -85,6 +85,61 @@ def findings_check(
     return FileCheck(root, lambda parsed: found.extend(per_file(parsed)), finish, min_files=min_files, use_git=use_git)
 
 
+def under_check(
+    target: "Union[PathLike, Iterable[PathLike]]",
+    of_file: "Callable[[ParsedFile], Iterable[Any]]",
+    *,
+    order: "Callable[[Any], Any]",
+    min_files: int,
+    allow_unparsed: bool,
+    use_git: Optional[bool],
+    exclude: "Iterable[str]" = (),
+    unique: bool = False,
+) -> FileCheck:
+    """:func:`~py_ci_shared._core.scan.findings_under` as a per-file check: its ``finish`` returns the list that function returns."""
+    skipped = tuple(exclude)
+    found: "list[Any]" = []
+
+    def visit(parsed: ParsedFile) -> None:
+        if not any(fragment in parsed.rel for fragment in skipped):
+            found.extend(of_file(parsed))
+
+    def finish(scan: ScanResult) -> "list[Any]":
+        scan.assert_ok(allow_unparsed=allow_unparsed)
+        return sorted(set(found) if unique else found, key=order)
+
+    return FileCheck(target, visit, finish, min_files=min_files, use_git=use_git)
+
+
+def listed_check(
+    files: "Iterable[PathLike]",
+    of_file: "Callable[[ParsedFile], Iterable[Any]]",
+    finish: "Callable[[list[Any], ScanResult], Any]",
+    *,
+    min_files: int = 1,
+    rel_root: "Optional[PathLike]" = None,
+    exclude: Iterable[str] = DEFAULT_EXCLUDE,
+    include_stubs: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    """A check whose results keep the order *files* (files or directories) are listed in, in a shared walk too.
+
+    ``finish`` gets everything *of_file* returned, file by file in that order, and the scan."""
+    base = None if rel_root is None else Path(rel_root)
+    entries = [files] if isinstance(files, (str, Path)) else list(files)
+    pairs, _ = corpus_pairs(entries, rel_root=base, patterns=("*.py",), exclude=exclude, include_untracked=True, use_git=use_git, include_stubs=include_stubs)
+    listed = [path for path, _ in pairs]
+    got: "dict[Path, list[Any]]" = {}
+
+    def visit(parsed: ParsedFile) -> None:
+        got[parsed.path] = list(of_file(parsed))
+
+    def done(scan: ScanResult) -> Any:
+        return finish([item for path in listed for item in got.get(path, ())], scan)
+
+    return FileCheck(files, visit, done, rel_root=base, min_files=min_files, exclude=exclude, include_stubs=include_stubs, use_git=use_git)
+
+
 @dataclass
 class CheckedScan(ScanResult):
     """What ``finish`` gets: the unparsed files and the number of parsed ones. It holds no file, so asking for them is an error and not an empty answer."""
@@ -150,6 +205,7 @@ def run_checks(factories: "Mapping[str, Callable[[], FileCheck]]") -> "dict[str,
     checks: "dict[_Key, FileCheck]" = {}
     scans: "dict[_Key, ScanResult]" = {}
     wanted: "dict[Path, list[tuple[_Key, str]]]" = {}
+    listed: "dict[_Key, dict[Path, int]]" = {}
 
     def prepare(name: str, factory: "Callable[[], FileCheck]") -> None:
         check = factory()
@@ -163,7 +219,9 @@ def run_checks(factories: "Mapping[str, Callable[[], FileCheck]]") -> "dict[str,
                 use_git=part.use_git,
                 include_stubs=part.include_stubs,
             )
+            position = listed[name, number] = {}
             for path, base in pairs:
+                position.setdefault(path, len(position))
                 wanted.setdefault(path, []).append(((name, number), relative_posix(path, base)))
             scans[name, number] = (ScanResult if part.keep_files else CheckedScan)(root=rel_root, min_files=part.min_files)
             checks[name, number] = part
@@ -177,6 +235,10 @@ def run_checks(factories: "Mapping[str, Callable[[], FileCheck]]") -> "dict[str,
 
     def finish(name: str) -> Any:
         numbers = sorted(number for gate, number in checks if gate == name)
+        for number in numbers:  # a shared walk goes in path order; each scan reports in the order its corpus was listed
+            position = listed[name, number]
+            scans[name, number].unparsed.sort(key=lambda p: position.get(p.path, 0))
+            scans[name, number].files.sort(key=lambda f: position.get(f.path, 0))
         record_files_read(sum(scans[name, number].parsed_count + len(scans[name, number].unparsed) for number in numbers))
         for number in numbers[1:]:
             checks[name, number].finish(scans[name, number])

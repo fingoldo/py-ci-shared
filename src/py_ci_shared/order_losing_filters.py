@@ -31,10 +31,12 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 from ._core.node_index import names_read
-from ._core import child_nodes, scan_python
+from ._core import child_nodes
 from ._core.node_index import walk as _fast_walk
 from ._core.shared_helpers import assigned, name_bindings
 from ._core.source import spelled_out
+from ._core.perfile import FileCheck, checked_per_file, listed_check, run_check
+from ._core import ParsedFile, ScanResult
 
 __all__ = ["OrderLosingFilter", "assert_no_order_losing_filters", "find_order_losing_filters"]
 
@@ -120,36 +122,66 @@ def _functions(tree: ast.Module):
         pending.extend((grandchild, inner_prefix) for grandchild in reversed(child_nodes(child)))
 
 
+def _file_findings(parsed: ParsedFile) -> "list[OrderLosingFilter]":
+    out: list[OrderLosingFilter] = []
+    text = spelled_out(parsed.source)
+    if not any(word in text for word in _POSITIONAL_WORDS):
+        return out  # a finding needs a positional selection (``.iloc[...]``, ``.take(...)``, ``.gather(...)``), whose attribute name is spelled in the text
+    tree, rel = parsed.tree, parsed.rel
+    seen: set[tuple[str, str]] = set()
+    for scope, func in _functions(tree):
+        positional = _positional_indices(func)
+        masks = {m: idx for m, idx in _index_masks(func).items() if idx & positional}
+        for lineno, mask in _selections(func, masks):
+            if (scope, mask) in seen:
+                continue
+            seen.add((scope, mask))
+            out.append(
+                OrderLosingFilter(rel, scope, lineno, mask, "a mask built from an index that also selects rows positionally keeps frame order, not index order")
+            )
+    return out
+
+
+def _find_check(files: Iterable[Path], repo_root: Path, *, min_files: int = 1, allow_unparsed: bool = False) -> FileCheck:
+    def report(found: "list[OrderLosingFilter]", scan: ScanResult) -> "list[OrderLosingFilter]":
+        scan.assert_ok(allow_unparsed=allow_unparsed)
+        return found
+
+    return listed_check(files, _file_findings, report, min_files=min_files, rel_root=Path(repo_root).resolve())
+
+
+@checked_per_file(_find_check)
 def find_order_losing_filters(files: Iterable[Path], repo_root: Path, *, min_files: int = 1, allow_unparsed: bool = False) -> list[OrderLosingFilter]:
     """Every row selection by a mask built from an index the same function also selects positionally, keyed ``path::function::mask``.
 
     Raises ``UnparsedFilesError`` for a file that cannot be read or parsed (unless *allow_unparsed*), and
     ``EmptyScanError`` when fewer than *min_files* files parsed.
     """
-    result = scan_python(files, root=Path(repo_root).resolve(), min_files=min_files)
-    result.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[OrderLosingFilter] = []
-    for parsed in result.files:
-        text = spelled_out(parsed.source)
-        if not any(word in text for word in _POSITIONAL_WORDS):
-            continue  # a finding needs a positional selection (``.iloc[...]``, ``.take(...)``, ``.gather(...)``), whose attribute name is spelled in the text
-        tree, rel = parsed.tree, parsed.rel
-        seen: set[tuple[str, str]] = set()
-        for scope, func in _functions(tree):
-            positional = _positional_indices(func)
-            masks = {m: idx for m, idx in _index_masks(func).items() if idx & positional}
-            for lineno, mask in _selections(func, masks):
-                if (scope, mask) in seen:
-                    continue
-                seen.add((scope, mask))
-                out.append(
-                    OrderLosingFilter(
-                        rel, scope, lineno, mask, "a mask built from an index that also selects rows positionally keeps frame order, not index order"
-                    )
-                )
-    return out
+    return run_check(_find_check(files, repo_root, min_files=min_files, allow_unparsed=allow_unparsed))
 
 
+def _assert_check(
+    files: Iterable[Path],
+    repo_root: Path,
+    allowed: Mapping[str, str] | None = None,
+    *,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+) -> FileCheck:
+    allowed = allowed or {}
+
+    def report(results: "list[OrderLosingFilter]") -> None:
+        found = {f.key: f for f in results}
+        problems = [repr(found[k]) for k in sorted(set(found) - set(allowed))]
+        problems += [f"stale entry {k}: no such row filter any more" for k in sorted(set(allowed) - set(found))]
+        problems += [f"entry {k} gives no reason" for k in sorted(k for k, v in allowed.items() if k in found and not str(v).strip())]
+        if problems:
+            raise AssertionError("row filters that lose the index order:\n  " + "\n  ".join(problems))
+
+    return _find_check(files, repo_root, min_files=min_files, allow_unparsed=allow_unparsed).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_no_order_losing_filters(
     files: Iterable[Path],
     repo_root: Path,
@@ -159,10 +191,4 @@ def assert_no_order_losing_filters(
     allow_unparsed: bool = False,
 ) -> None:
     """Fail on an order-losing row filter not in *allowed* (key -> reason), or on a stale or reasonless entry."""
-    allowed = allowed or {}
-    found = {f.key: f for f in find_order_losing_filters(files, repo_root, min_files=min_files, allow_unparsed=allow_unparsed)}
-    problems = [repr(found[k]) for k in sorted(set(found) - set(allowed))]
-    problems += [f"stale entry {k}: no such row filter any more" for k in sorted(set(allowed) - set(found))]
-    problems += [f"entry {k} gives no reason" for k in sorted(k for k, v in allowed.items() if k in found and not str(v).strip())]
-    if problems:
-        raise AssertionError("row filters that lose the index order:\n  " + "\n  ".join(problems))
+    run_check(_assert_check(files, repo_root, allowed, min_files=min_files, allow_unparsed=allow_unparsed))

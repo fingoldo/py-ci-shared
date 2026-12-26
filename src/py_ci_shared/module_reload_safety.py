@@ -36,10 +36,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import DEFAULT_EXCLUDE, ImportAliases, child_nodes, relative_posix, scan_python
+from ._core import DEFAULT_EXCLUDE, ImportAliases, child_nodes, relative_posix
 from ._core.node_index import nodes_of, walk as _fast_walk
 from ._core.source import source_segment, spelled_out
 from ._text_ratchet import is_test_path
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile, ScanResult
 
 __all__ = [
     "ReloadSite",
@@ -316,19 +318,18 @@ class _FileContext:
     restores: _Restores
     parents: "dict[ast.AST, ast.AST]"
     visible: set[str]
-    dir_autouse: bool
     module_autouse: bool
     module_uses: set[str]
 
 
-def _file_context(path: Path, root: Path, conftests: "dict[Path, _FixtureScope]", tree: ast.Module, aliases: ImportAliases) -> _FileContext:
+def _file_context(tree: ast.Module, aliases: ImportAliases) -> _FileContext:
     restores = _Restores(tree, aliases)
-    visible, dir_autouse = _dir_fixtures(path, root, conftests)
     module_names, module_autouse = _restoring_fixtures_in(tree.body, restores, aliases)
-    return _FileContext(tree, aliases, restores, _parents(tree), visible | module_names, dir_autouse, module_autouse, _pytestmark_fixtures(tree, aliases))
+    return _FileContext(tree, aliases, restores, _parents(tree), module_names, module_autouse, _pytestmark_fixtures(tree, aliases))
 
 
-def _site_is_paired(node: ast.AST, ctx: _FileContext) -> bool:
+def _unpaired_in_file(node: ast.AST, ctx: _FileContext) -> "Optional[set[str]]":
+    """``None`` when the file itself restores after the reload at *node*; else the fixtures the site requests, one of which a ``conftest.py`` may define."""
     chain = _chain(node, ctx.parents)
     functions = [c for c in chain if isinstance(c, (ast.FunctionDef, ast.AsyncFunctionDef))]
     classes = [c for c in chain if isinstance(c, ast.ClassDef)]
@@ -346,13 +347,62 @@ def _site_is_paired(node: ast.AST, ctx: _FileContext) -> bool:
     snapshots: set[str] = set()
     for func in reversed(functions):
         snapshots |= _snapshots(func, ctx.aliases)
-    return (
-        ctx.dir_autouse
-        or ctx.module_autouse
+    paired = (
+        ctx.module_autouse
         or class_autouse
         or bool(requested & (ctx.visible | class_visible))
         or any(ctx.restores.has_restore(func, snapshots) for func in functions)
     )
+    return None if paired else requested
+
+
+def _find_check(
+    tests_dir: Path,
+    *,
+    stub_only_files: Iterable[str] = (),
+    singleton_modules: Iterable[str] = (),
+    min_files: int = 0,
+    allow_unparsed: bool = False,
+) -> FileCheck:
+    exempt = set(stub_only_files)
+    singletons = tuple(singleton_modules)
+    conftests: "dict[Path, _FixtureScope]" = {}
+    # sites the file does not pair itself, with the fixtures they request: a conftest above, read at any point of the walk, can still pair them
+    pending: "list[tuple[Path, set[str], ReloadSite]]" = []
+
+    def visit(parsed: ParsedFile) -> None:
+        rel = parsed.rel
+        is_conftest = parsed.path.name == "conftest.py"
+        if is_conftest:
+            conftests.update(_conftest_fixtures({parsed.path: (parsed.tree, ImportAliases.from_tree(parsed.tree, scoped=True))}))
+        if rel in exempt:
+            return
+        text = spelled_out(parsed.source)
+        if not _SOURCE_HINTS.search(text):
+            return  # every primitive spells `reload` or `modules`, whatever the alias
+        aliases = ImportAliases.from_tree(parsed.tree, scoped=True)
+        sites = [(node, prim) for node in _fast_walk(parsed.tree) for prim in [reload_primitive(node, aliases)] if prim is not None]
+        if not sites:
+            return
+        ctx = _file_context(parsed.tree, aliases)
+        singleton = any(m in text for m in singletons)
+        for node, prim in sites:
+            requested = _unpaired_in_file(node, ctx)
+            if requested is not None:
+                pending.append((parsed.path, requested, ReloadSite(rel, getattr(node, "lineno", 0), prim, singleton, _statement_text(parsed.source, node))))
+
+    def finish(scan: ScanResult) -> "list[ReloadSite]":
+        if min_files:
+            scan.check_floor()
+        root = tests_dir.resolve()
+        out: list[ReloadSite] = [_unparsed_site(p) for p in (() if allow_unparsed else scan.unparsed) if p.rel not in exempt]
+        for path, requested, site in pending:
+            visible, dir_autouse = _dir_fixtures(path, root, conftests)
+            if not (dir_autouse or requested & visible):
+                out.append(site)
+        return out
+
+    return FileCheck(tests_dir, visit, finish, min_files=min_files, exclude=DEFAULT_EXCLUDE)
 
 
 def find_unpaired_reloads(
@@ -372,32 +422,9 @@ def find_unpaired_reloads(
     those modules. A file that cannot be parsed is returned as a site whose primitive says so. A missing
     *tests_dir* raises :class:`py_ci_shared._core.CorpusError`.
     """
-    exempt = set(stub_only_files)
-    singletons = tuple(singleton_modules)
-    scan = scan_python(tests_dir, min_files=min_files, exclude=DEFAULT_EXCLUDE)
-    if min_files:
-        scan.check_floor()
-    parsed_by_path = {f.path: (f.tree, ImportAliases.from_tree(f.tree, scoped=True)) for f in scan if f.path.name == "conftest.py"}
-    conftests = _conftest_fixtures(parsed_by_path)
-    root = tests_dir.resolve()
-    out: list[ReloadSite] = [_unparsed_site(p) for p in (() if allow_unparsed else scan.unparsed) if p.rel not in exempt]
-    for parsed in scan:
-        rel = parsed.rel
-        if rel in exempt:
-            continue
-        text = spelled_out(parsed.source)
-        if not _SOURCE_HINTS.search(text):
-            continue  # every primitive spells `reload` or `modules`, whatever the alias
-        tree, aliases = parsed_by_path.get(parsed.path) or (parsed.tree, ImportAliases.from_tree(parsed.tree, scoped=True))
-        sites = [(node, prim) for node in _fast_walk(tree) for prim in [reload_primitive(node, aliases)] if prim is not None]
-        if not sites:
-            continue
-        ctx = _file_context(parsed.path, root, conftests, tree, aliases)
-        singleton = any(m in text for m in singletons)
-        for node, prim in sites:
-            if not _site_is_paired(node, ctx):
-                out.append(ReloadSite(rel, getattr(node, "lineno", 0), prim, singleton, _statement_text(parsed.source, node)))
-    return out
+    return run_check(
+        _find_check(tests_dir, stub_only_files=stub_only_files, singleton_modules=singleton_modules, min_files=min_files, allow_unparsed=allow_unparsed)
+    )
 
 
 def _statement_text(source: str, node: ast.AST) -> str:
@@ -415,23 +442,24 @@ def find_reloads_in_code(roots: Iterable[Path], repo_root: Path, *, allowed: Ite
     return _reloads_in_code(roots, repo_root, allowed=allowed)[0]
 
 
-def _reloads_in_code(
-    roots: Iterable[Path], repo_root: Path, *, allowed: Iterable["tuple[str, Union[int, str]]"] = (), allow_unparsed: bool = False
-) -> "tuple[list[ReloadSite], int]":
-    """``(sites, parsed file count)`` for :func:`find_reloads_in_code`."""
+def _reloads_check(roots: Iterable[Path], repo_root: Path, *, allowed: Iterable["tuple[str, Union[int, str]]"] = (), allow_unparsed: bool = False) -> FileCheck:
+    """The check whose ``finish`` returns ``(sites, parsed file count)``; each root is a corpus of its own."""
     ok = {tuple(entry) for entry in allowed}
-    out: list[ReloadSite] = []
-    parsed_count = 0
-    for root in roots:
-        scan = scan_python(Path(root), min_files=0, root=repo_root, exclude=DEFAULT_EXCLUDE)
-        out.extend(s for s in (_unparsed_site(p) for p in (() if allow_unparsed else scan.unparsed)) if (s.path, s.line) not in ok and not is_test_path(s.path))
-        for parsed in scan:
+    parts: "list[tuple[list[ReloadSite], list[str], list[ScanResult]]]" = []
+
+    def corpus(root: Path) -> FileCheck:
+        sites: list[ReloadSite] = []
+        judged: list[str] = []
+        scans: "list[ScanResult]" = []
+        parts.append((sites, judged, scans))
+
+        def visit(parsed: ParsedFile) -> None:
             rel = relative_posix(parsed.path, repo_root)
             if is_test_path(rel):  # a test module reloading its own stubs is judged by find_unpaired_reloads, not as production code
-                continue
-            parsed_count += 1
+                return
+            judged.append(rel)
             if not _SOURCE_HINTS.search(spelled_out(parsed.source)):
-                continue  # every primitive spells `reload` or `modules`, whatever the alias (the test-side scan below already relies on it)
+                return  # every primitive spells `reload` or `modules`, whatever the alias (the test-side scan below already relies on it)
             aliases = ImportAliases.from_tree(parsed.tree, scoped=True)
             for node in nodes_of(parsed.tree, ast.Call, ast.Assign, ast.Delete):  # the only node types a primitive is
                 prim = reload_primitive(node, aliases)
@@ -440,10 +468,62 @@ def _reloads_in_code(
                 line = getattr(node, "lineno", 0)
                 text = _statement_text(parsed.source, node)
                 if (rel, line) not in ok and (rel, text) not in ok:
-                    out.append(ReloadSite(rel, line, prim, text=text))
-    return out, parsed_count
+                    sites.append(ReloadSite(rel, line, prim, text=text))
+
+        return FileCheck(Path(root), visit, scans.append, rel_root=Path(repo_root), min_files=0, exclude=DEFAULT_EXCLUDE)
+
+    def finish(_scan: ScanResult) -> "tuple[list[ReloadSite], int]":
+        out: list[ReloadSite] = []
+        for sites, _judged, scans in parts:
+            unparsed = () if allow_unparsed else scans[0].unparsed
+            out.extend(s for s in (_unparsed_site(p) for p in unparsed) if (s.path, s.line) not in ok and not is_test_path(s.path))
+            out.extend(sites)
+        return out, sum(len(judged) for _sites, judged, _scans in parts)
+
+    corpora = [corpus(root) for root in roots]
+    # the check itself reads nothing: every root is a corpus beside it
+    return FileCheck([], lambda parsed: None, finish, min_files=0, also=tuple(corpora))
 
 
+def _reloads_in_code(
+    roots: Iterable[Path], repo_root: Path, *, allowed: Iterable["tuple[str, Union[int, str]]"] = (), allow_unparsed: bool = False
+) -> "tuple[list[ReloadSite], int]":
+    """``(sites, parsed file count)`` for :func:`find_reloads_in_code`."""
+    return run_check(_reloads_check(roots, repo_root, allowed=allowed, allow_unparsed=allow_unparsed))
+
+
+def _assert_code_check(
+    roots: Iterable[Path],
+    repo_root: Path,
+    *,
+    allowed: Iterable["tuple[str, Union[int, str]]"] = (),
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+) -> FileCheck:
+    import pytest
+
+    entries = [tuple(entry) for entry in allowed]  # a TOML entry arrives as a list, which is not hashable
+    roots = list(roots)
+
+    def report(result: "tuple[list[ReloadSite], int]") -> None:
+        unexcused, parsed_count = result
+        present = {(s.path, s.line) for s in unexcused} | {(s.path, s.text) for s in unexcused}
+        sites = [s for s in unexcused if (s.path, s.line) not in set(entries) and (s.path, s.text) not in set(entries)]
+        stale = [entry for entry in entries if entry not in present]
+        problems: list[str] = []
+        if parsed_count < min_files:
+            problems.append(f"only {parsed_count} file(s) parsed under {[str(r) for r in roots]}; expected at least {min_files}. The scan lost its subject.")
+        if sites:
+            problems.append(f"{len(sites)} module reload/unload site(s) in production code:\n  " + "\n  ".join(f"{s}  {s.text}" for s in sites))
+        if stale:
+            problems.append(f"{len(stale)} allowlist {entries_word(len(stale))} that match no site (remove them):\n  " + "\n  ".join(map(str, stale)))
+        if problems:
+            pytest.fail("\n".join(problems), pytrace=False)
+
+    return _reloads_check(roots, repo_root, allowed=(), allow_unparsed=allow_unparsed).then(report)
+
+
+@checked_per_file(_assert_code_check)
 def assert_no_reloads_in_code(
     roots: Iterable[Path],
     repo_root: Path,
@@ -454,25 +534,37 @@ def assert_no_reloads_in_code(
 ) -> None:
     """Fail on any primitive under *roots* the allowlist does not name, on an allowlist entry that names nothing, and on
     fewer than *min_files* parsed files (a scan that lost its subject)."""
+    run_check(_assert_code_check(roots, repo_root, allowed=allowed, min_files=min_files, allow_unparsed=allow_unparsed))
+
+
+def _assert_check(
+    tests_dir: Path,
+    *,
+    stub_only_files: Iterable[str] = (),
+    singleton_modules: Iterable[str] = (),
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+) -> FileCheck:
     import pytest
 
-    entries = [tuple(entry) for entry in allowed]  # a TOML entry arrives as a list, which is not hashable
-    roots = list(roots)
-    unexcused, parsed_count = _reloads_in_code(roots, repo_root, allowed=(), allow_unparsed=allow_unparsed)
-    present = {(s.path, s.line) for s in unexcused} | {(s.path, s.text) for s in unexcused}
-    sites = [s for s in unexcused if (s.path, s.line) not in set(entries) and (s.path, s.text) not in set(entries)]
-    stale = [entry for entry in entries if entry not in present]
-    problems: list[str] = []
-    if parsed_count < min_files:
-        problems.append(f"only {parsed_count} file(s) parsed under {[str(r) for r in roots]}; expected at least {min_files}. The scan lost its subject.")
-    if sites:
-        problems.append(f"{len(sites)} module reload/unload site(s) in production code:\n  " + "\n  ".join(f"{s}  {s.text}" for s in sites))
+    exempt = list(stub_only_files)
+    stale = [rel for rel in exempt if not (tests_dir / rel).exists()]
     if stale:
-        problems.append(f"{len(stale)} allowlist {entries_word(len(stale))} that match no site (remove them):\n  " + "\n  ".join(map(str, stale)))
-    if problems:
-        pytest.fail("\n".join(problems), pytrace=False)
+        pytest.fail(f"stub-only allowlist entries that no longer exist (an exemption for nothing): {stale}")
+
+    def report(sites: "list[ReloadSite]") -> None:
+        if sites:
+            pytest.fail(
+                f"{len(sites)} reload site(s) with no snapshot/restore in their own function or fixture. Restore in the same "
+                "function (finally / addfinalizer), a requested fixture or an autouse one, or isolate it in a subprocess:\n  "
+                + "\n  ".join(str(s) for s in sites[:30])
+            )
+
+    check = _find_check(tests_dir, stub_only_files=exempt, singleton_modules=singleton_modules, min_files=min_files, allow_unparsed=allow_unparsed)
+    return check.then(report)
 
 
+@checked_per_file(_assert_check)
 def assert_no_unpaired_reloads(
     tests_dir: Path,
     *,
@@ -482,16 +574,6 @@ def assert_no_unpaired_reloads(
     allow_unparsed: bool = False,
 ) -> None:
     """Fail on an unpaired reload site, an unparsable test file, a stale exemption, or fewer than *min_files* parsed files."""
-    import pytest
-
-    exempt = list(stub_only_files)
-    stale = [rel for rel in exempt if not (tests_dir / rel).exists()]
-    if stale:
-        pytest.fail(f"stub-only allowlist entries that no longer exist (an exemption for nothing): {stale}")
-    sites = find_unpaired_reloads(tests_dir, stub_only_files=exempt, singleton_modules=singleton_modules, min_files=min_files, allow_unparsed=allow_unparsed)
-    if sites:
-        pytest.fail(
-            f"{len(sites)} reload site(s) with no snapshot/restore in their own function or fixture. Restore in the same "
-            "function (finally / addfinalizer), a requested fixture or an autouse one, or isolate it in a subprocess:\n  "
-            + "\n  ".join(str(s) for s in sites[:30])
-        )
+    run_check(
+        _assert_check(tests_dir, stub_only_files=stub_only_files, singleton_modules=singleton_modules, min_files=min_files, allow_unparsed=allow_unparsed)
+    )

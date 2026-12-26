@@ -31,7 +31,7 @@ from __future__ import annotations
 import ast
 from ._core.unparse import unparse_stable
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Callable
 from pathlib import Path
 from typing import Any, Optional
 
@@ -39,6 +39,8 @@ from ._core import Baseline, ImportAliases, ScanResult, refresh_requested, scan_
 from ._core.node_index import walk as _fast_walk
 from ._core.source import spelled_out
 from ._core.refresh import refresh_option_registrar
+from ._core.perfile import FileCheck, checked_per_file, listed_check, run_check
+from ._core import ParsedFile
 
 __all__ = [
     "DEFAULT_HEADING",
@@ -203,42 +205,69 @@ def _scan(files: Iterable[Path], min_files: int = 0) -> ScanResult:
     return scan_python([Path(p) for p in files], min_files=min_files)
 
 
-def _reads_in(scan: ScanResult, reader_funcs: Iterable[str] = ()):
-    """``(parsed_file, name, node)`` for every env-var read, file by file in scan order."""
+def _file_reads(parsed: ParsedFile, reader_funcs: "frozenset[str]") -> "list[tuple[str, ast.AST]]":
+    """``(name, node)`` for every env-var read in one file."""
+    spelled = ("environ", "getenv", *reader_funcs)  # a read is os.environ[...], os.getenv(...) (any alias spells one of them) or a call of a project reader
+    text = spelled_out(parsed.source)
+    if not any(word in text for word in spelled):
+        return []
+    name_literals = _module_level_name_literals(parsed.tree)
+    loop_var_literals = _loop_var_literal_bindings(parsed.tree, name_literals)
+    return list(_env_var_reads_in_file(parsed.tree, loop_var_literals, ImportAliases.from_tree(parsed.tree), reader_funcs))
+
+
+def _names_check(files: Iterable[Path], reader_funcs: Iterable[str], finish: "Callable[[set[str], ScanResult], Any]", *, min_files: int = 0) -> FileCheck:
+    """The check of *files* whose *finish* gets the names of the env vars read, with the scan."""
     readers = frozenset(reader_funcs)
-    spelled = ("environ", "getenv", *readers)  # a read is os.environ[...], os.getenv(...) (any alias spells one of them) or a call of a project reader
-    for parsed in scan:
-        text = spelled_out(parsed.source)
-        if not any(word in text for word in spelled):
-            continue
-        name_literals = _module_level_name_literals(parsed.tree)
-        loop_var_literals = _loop_var_literal_bindings(parsed.tree, name_literals)
-        for name, node in _env_var_reads_in_file(parsed.tree, loop_var_literals, ImportAliases.from_tree(parsed.tree), readers):
-            yield parsed, name, node
+    return listed_check(
+        [Path(p) for p in files],
+        lambda parsed: [name for name, _ in _file_reads(parsed, readers)],
+        lambda names, scan: finish(set(names), scan),
+        min_files=min_files,
+    )
 
 
-def _vars_in(scan: ScanResult, reader_funcs: Iterable[str] = ()) -> set[str]:
-    return {name for _, name, _ in _reads_in(scan, reader_funcs)}
+def _reads_check(files: Iterable[Path], *, reader_funcs: Iterable[str] = (), allow_unparsed: bool = False) -> FileCheck:
+    readers = frozenset(reader_funcs)
+
+    def of_file(parsed: ParsedFile) -> "list[tuple[str, Path, int, Optional[str]]]":
+        reads = []
+        for name, node in _file_reads(parsed, readers):
+            default = None
+            if isinstance(node, ast.Call):
+                default = node.args[1] if len(node.args) > 1 else next((kw.value for kw in node.keywords if kw.arg == "default"), None)
+            reads.append((name, Path(parsed.path), node.lineno, unparse_stable(default) if default is not None else None))
+        return reads
+
+    def report(reads: "list[tuple[str, Path, int, Optional[str]]]", scan: ScanResult) -> "dict[str, tuple[Path, int, Optional[str]]]":
+        if not allow_unparsed:
+            scan.check_unparsed()
+        out: dict[str, tuple[Path, int, Optional[str]]] = {}
+        for name, path, line, default in reads:
+            out.setdefault(name, (path, line, default))
+        return out
+
+    return listed_check([Path(p) for p in files], of_file, report, min_files=0)
 
 
+@checked_per_file(_reads_check)
 def find_env_var_reads(files: Iterable[Path], *, reader_funcs: Iterable[str] = (), allow_unparsed: bool = False) -> dict[str, tuple[Path, int, Optional[str]]]:
     """``{name: (path, line, default_source)}`` for the first read of every env var in ``files`` (in the given order),
     for generating an inventory. ``default_source`` is the source text of the call's second positional argument (or
     ``default=`` keyword) when the read is a call that passes one, else None."""
-    scan = _scan(files)
-    if not allow_unparsed:
-        scan.check_unparsed()
-    out: dict[str, tuple[Path, int, Optional[str]]] = {}
-    for parsed, name, node in _reads_in(scan, reader_funcs):
-        if name in out:
-            continue
-        default = None
-        if isinstance(node, ast.Call):
-            default = node.args[1] if len(node.args) > 1 else next((kw.value for kw in node.keywords if kw.arg == "default"), None)
-        out[name] = (Path(parsed.path), node.lineno, unparse_stable(default) if default is not None else None)
-    return out
+    return run_check(_reads_check(files, reader_funcs=reader_funcs, allow_unparsed=allow_unparsed))
 
 
+def _vars_check(files: Iterable[Path], *, allow_unparsed: bool = False, reader_funcs: Iterable[str] = ()) -> FileCheck:
+    def report(names: "set[str]", scan: ScanResult) -> "set[str]":
+        if not allow_unparsed:
+            scan.check_unparsed()
+        return names
+
+    return _names_check(files, reader_funcs, report)
+
+
+@checked_per_file(_vars_check)
 def find_env_vars_read(files: Iterable[Path], *, allow_unparsed: bool = False, reader_funcs: Iterable[str] = ()) -> set[str]:
     """Every env-var name production code reads across ``files``, AST-based. Handles:
 
@@ -268,10 +297,7 @@ def find_env_vars_read(files: Iterable[Path], *, allow_unparsed: bool = False, r
     A file that cannot be read or parsed raises ``UnparsedFilesError`` (an ``AssertionError``) unless
     *allow_unparsed*: its reads are unknown, and an empty contribution would read as "documented".
     """
-    scan = _scan(files)
-    if not allow_unparsed:
-        scan.check_unparsed()
-    return _vars_in(scan, reader_funcs)
+    return run_check(_vars_check(files, allow_unparsed=allow_unparsed, reader_funcs=reader_funcs))
 
 
 def find_readme_documented_vars(readme_path: Path, heading: str = DEFAULT_HEADING) -> set[str]:
@@ -304,25 +330,51 @@ def find_readme_documented_vars(readme_path: Path, heading: str = DEFAULT_HEADIN
     return names
 
 
-def _read_vars_or_fail(files: Iterable[Path], min_files: int, reader_funcs: Iterable[str] = (), allow_unparsed: bool = False) -> set[str]:
+def _read_vars_check(files: Iterable[Path], min_files: int, reader_funcs: Iterable[str], allow_unparsed: bool, then: "Callable[[set[str]], Any]") -> FileCheck:
+    """The check that fails on a lost corpus or (unless *allow_unparsed*) an unparsable file, else hands the names read to *then*."""
     import pytest
 
-    scan = _scan(files, min_files)
-    problems = []
-    try:
-        scan.check_floor()
-    except AssertionError as exc:
-        problems.append(str(exc))
-    if not allow_unparsed:
+    def finish(names: "set[str]", scan: ScanResult) -> Any:
+        problems = []
         try:
-            scan.check_unparsed()
+            scan.check_floor()
         except AssertionError as exc:
             problems.append(str(exc))
-    if problems:
-        pytest.fail("\n".join(problems), pytrace=False)
-    return _vars_in(scan, reader_funcs)
+        if not allow_unparsed:
+            try:
+                scan.check_unparsed()
+            except AssertionError as exc:
+                problems.append(str(exc))
+        if problems:
+            pytest.fail("\n".join(problems), pytrace=False)
+        return then(names)
+
+    return _names_check(files, reader_funcs, finish, min_files=min_files)
 
 
+def _documents_check(
+    files: Iterable[Path],
+    readme_path: Path,
+    heading: str = DEFAULT_HEADING,
+    third_party_vars: frozenset[str] = frozenset(),
+    *,
+    min_files: int = 1,
+    reader_funcs: Iterable[str] = (),
+    allow_unparsed: bool = False,
+) -> FileCheck:
+    import pytest
+
+    def report(names: "set[str]") -> None:
+        read_vars = names - third_party_vars
+        documented = find_readme_documented_vars(readme_path, heading)
+        undocumented = sorted(read_vars - documented)
+        if undocumented:
+            pytest.fail(f"Env var(s) read by production code but missing from {readme_path}'s {heading!r} table:\n  " + "\n  ".join(undocumented))
+
+    return _read_vars_check(files, min_files, reader_funcs, allow_unparsed, report)
+
+
+@checked_per_file(_documents_check)
 def assert_readme_documents_every_env_var(
     files: Iterable[Path],
     readme_path: Path,
@@ -341,15 +393,40 @@ def assert_readme_documents_every_env_var(
     Also fails when a file cannot be parsed or fewer than ``min_files`` parsed. ``reader_funcs`` names the
     project's own env-reading helpers (see ``find_env_vars_read``).
     """
-    import pytest
-
-    read_vars = _read_vars_or_fail(files, min_files, reader_funcs, allow_unparsed) - third_party_vars
-    documented = find_readme_documented_vars(readme_path, heading)
-    undocumented = sorted(read_vars - documented)
-    if undocumented:
-        pytest.fail(f"Env var(s) read by production code but missing from {readme_path}'s {heading!r} table:\n  " + "\n  ".join(undocumented))
+    run_check(_documents_check(files, readme_path, heading, third_party_vars, min_files=min_files, reader_funcs=reader_funcs, allow_unparsed=allow_unparsed))
 
 
+def _undocumented_check(
+    files: Iterable[Path],
+    readme_path: Path,
+    baseline_path: Path,
+    heading: str = DEFAULT_HEADING,
+    third_party_vars: frozenset[str] = frozenset(),
+    *,
+    request: Any = None,
+    min_files: int = 1,
+    reader_funcs: Iterable[str] = (),
+    allow_unparsed: bool = False,
+) -> FileCheck:
+    def report(names: "set[str]") -> None:
+        read_vars = names - third_party_vars
+        try:
+            documented = find_readme_documented_vars(readme_path, heading)
+        except ValueError:
+            documented = set()
+        current_undocumented = sorted(read_vars - documented)
+        baseline = Baseline(baseline_path, gate="readme-env-var", refresh_command=f"pytest {REFRESH_FLAG} (or PY_CI_SHARED_REFRESH=readme-env-var)")
+        outcome = baseline.enforce(
+            current_undocumented,
+            refresh=refresh_requested(REFRESH_FLAG, request),
+            guidance=f"env var(s) read by production code but not documented in {readme_path}'s {heading!r} table",
+        )
+        outcome.raise_for_pytest()
+
+    return _read_vars_check(files, min_files, reader_funcs, allow_unparsed, report)
+
+
+@checked_per_file(_undocumented_check)
 def assert_no_new_undocumented_env_vars(
     files: Iterable[Path],
     readme_path: Path,
@@ -379,19 +456,19 @@ def assert_no_new_undocumented_env_vars(
     separate, deliberate improvement, not something this check demands
     up front).
     """
-    read_vars = _read_vars_or_fail(files, min_files, reader_funcs, allow_unparsed) - third_party_vars
-    try:
-        documented = find_readme_documented_vars(readme_path, heading)
-    except ValueError:
-        documented = set()
-    current_undocumented = sorted(read_vars - documented)
-    baseline = Baseline(baseline_path, gate="readme-env-var", refresh_command=f"pytest {REFRESH_FLAG} (or PY_CI_SHARED_REFRESH=readme-env-var)")
-    outcome = baseline.enforce(
-        current_undocumented,
-        refresh=refresh_requested(REFRESH_FLAG, request),
-        guidance=f"env var(s) read by production code but not documented in {readme_path}'s {heading!r} table",
+    run_check(
+        _undocumented_check(
+            files,
+            readme_path,
+            baseline_path,
+            heading,
+            third_party_vars,
+            request=request,
+            min_files=min_files,
+            reader_funcs=reader_funcs,
+            allow_unparsed=allow_unparsed,
+        )
     )
-    outcome.raise_for_pytest()
 
 
 register_refresh_option = refresh_option_registrar(REFRESH_FLAG, "README env-var baseline JSON")

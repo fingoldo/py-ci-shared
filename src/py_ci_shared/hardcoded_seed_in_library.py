@@ -39,12 +39,16 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, child_nodes, nodes_of, scan_python
+from ._core import Baseline, Finding, ImportAliases, child_nodes, nodes_of
 from ._core.node_index import block_children, postorder_fold
 from ._core.markers import has_marker, own_lines
 from ._core.source import spelled_out
 from ._core.shared_helpers import assigned, assigned_names, true_when_none
 from ._core.vocabulary import SEED_KEYWORDS
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile
+from ._core.scan import ScanResult
+from typing import Any
 
 __all__ = ["DEFAULT_EXCLUDE_FRAGMENTS", "RULE", "assert_hardcoded_seed_in_library", "find_hardcoded_seed_in_library"]
 
@@ -365,6 +369,30 @@ def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, lines: Opti
     return _visit_seed_scopes(tree, "", frozenset(), rel, aliases, lines or [], _module_int_constants(tree))
 
 
+def _find_check(
+    root: Union[str, Path],
+    *,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+    exclude: Iterable[str] = DEFAULT_EXCLUDE_FRAGMENTS,
+) -> FileCheck:
+    skipped = tuple(exclude)
+    out: list[Finding] = []
+
+    def visit(parsed: ParsedFile) -> None:
+        if any(f"/{fragment}" in f"/{parsed.rel}" for fragment in skipped) or not _SEED_WORD.search(spelled_out(parsed.source)):
+            return  # a finding is inside a function with its own seed-like parameter, and that parameter's name is in the text
+        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree, scoped=True), parsed.lines))
+
+    def finish(scan: ScanResult) -> "list[Finding]":
+        scan.assert_ok(allow_unparsed=allow_unparsed)
+        return sorted(out, key=lambda f: (f.path, f.line))
+
+    return FileCheck(root, visit, finish, min_files=min_files, use_git=use_git)
+
+
+@checked_per_file(_find_check)
 def find_hardcoded_seed_in_library(
     root: Union[str, Path],
     *,
@@ -380,17 +408,32 @@ def find_hardcoded_seed_in_library(
     when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that cannot be read or parsed (unless
     *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    skipped = tuple(exclude)
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        if any(f"/{fragment}" in f"/{parsed.rel}" for fragment in skipped) or not _SEED_WORD.search(spelled_out(parsed.source)):
-            continue  # a finding is inside a function with its own seed-like parameter, and that parameter's name is in the text
-        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree, scoped=True), parsed.lines))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return run_check(_find_check(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, exclude=exclude))
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+    exclude: Iterable[str] = DEFAULT_EXCLUDE_FRAGMENTS,
+) -> FileCheck:
+    def report(found: Any) -> "None":
+        guidance = "pass the function's own seed on (random_state=random_state), or `# seed-ok: <reason>` for a deliberately fixed one"
+        if baseline_path is not None:
+            baseline = Baseline(baseline_path, gate="hardcoded_seed_in_library", refresh_command="PY_CI_SHARED_REFRESH=hardcoded_seed_in_library")
+            baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
+            return
+        if found:
+            raise AssertionError(f"{len(found)} hardcoded-seed-in-library finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+
+    return _find_check(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, exclude=exclude).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_hardcoded_seed_in_library(
     root: Union[str, Path],
     *,
@@ -402,11 +445,6 @@ def assert_hardcoded_seed_in_library(
     exclude: Iterable[str] = DEFAULT_EXCLUDE_FRAGMENTS,
 ) -> None:
     """Fail on any finding, or with *baseline_path* on any finding the baseline does not accept."""
-    found = find_hardcoded_seed_in_library(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, exclude=exclude)
-    guidance = "pass the function's own seed on (random_state=random_state), or `# seed-ok: <reason>` for a deliberately fixed one"
-    if baseline_path is not None:
-        baseline = Baseline(baseline_path, gate="hardcoded_seed_in_library", refresh_command="PY_CI_SHARED_REFRESH=hardcoded_seed_in_library")
-        baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
-        return
-    if found:
-        raise AssertionError(f"{len(found)} hardcoded-seed-in-library finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+    run_check(
+        _assert_check(root, baseline_path=baseline_path, refresh=refresh, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, exclude=exclude)
+    )

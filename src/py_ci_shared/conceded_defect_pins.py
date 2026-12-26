@@ -25,9 +25,12 @@ import re
 from collections.abc import Iterable
 from pathlib import Path
 
-from ._core import UnparsedFilesError, scan_python
+from ._core import UnparsedFilesError
 from ._core.node_index import walk as _fast_walk
 from ._core.markers import has_marker, own_lines
+from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scan import ParsedFile
+from ._core.scan import ScanResult
 
 __all__ = ["ConcededPin", "CONCESSION_RE", "find_conceded_defect_pins"]
 
@@ -82,17 +85,10 @@ def _comment_lines_above(source_lines: list[str], lineno: int, span: int = 3) ->
     return "\n".join(out)
 
 
-def find_conceded_defect_pins(files: Iterable[Path], repo_root: Path) -> list[ConcededPin]:
-    """Every test function whose docstring or leading comment concedes a defect and whose body pins a value exactly.
-
-    A file that cannot be read or parsed raises ``_core.UnparsedFilesError`` (an ``AssertionError``) rather than being
-    skipped: a count ratchet over a file it never read would under-count and pass.
-    """
+def _find_check(files: Iterable[Path], repo_root: Path) -> FileCheck:
     out: list[ConcededPin] = []
-    scan = scan_python([Path(p) for p in files], root=Path(repo_root), min_files=0)
-    if scan.unparsed:
-        raise UnparsedFilesError("could not read or parse, so conceded pins in them were not counted:\n  " + "\n  ".join(p.render() for p in scan.unparsed))
-    for parsed in scan:
+
+    def visit(parsed: ParsedFile) -> None:
         tree, rel = parsed.tree, parsed.rel
         lines = parsed.lines
         for func in (n for n in _fast_walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
@@ -107,4 +103,20 @@ def find_conceded_defect_pins(files: Iterable[Path], repo_root: Path) -> list[Co
                 continue
             if any(_is_exact_pin(n) for n in _fast_walk(func)):
                 out.append(ConcededPin(rel, func.name, func.lineno, match.group(0)))
-    return sorted(out, key=lambda c: (c.path, c.lineno))
+
+    def finish(scan: ScanResult) -> "list[ConcededPin]":
+        if scan.unparsed:
+            raise UnparsedFilesError("could not read or parse, so conceded pins in them were not counted:\n  " + "\n  ".join(p.render() for p in scan.unparsed))
+        return sorted(out, key=lambda c: (c.path, c.lineno))
+
+    return FileCheck([Path(p) for p in files], visit, finish, min_files=0, rel_root=Path(repo_root))
+
+
+@checked_per_file(_find_check)
+def find_conceded_defect_pins(files: Iterable[Path], repo_root: Path) -> list[ConcededPin]:
+    """Every test function whose docstring or leading comment concedes a defect and whose body pins a value exactly.
+
+    A file that cannot be read or parsed raises ``_core.UnparsedFilesError`` (an ``AssertionError``) rather than being
+    skipped: a count ratchet over a file it never read would under-count and pass.
+    """
+    return run_check(_find_check(files, repo_root))

@@ -31,12 +31,14 @@ from __future__ import annotations
 import ast
 import dataclasses
 import logging
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
-from ._core import ScanResult, UnparsedFilesError, scan_python
+from ._core import ScanResult, UnparsedFilesError
 from ._core.node_index import walk as _fast_walk
+from ._core.perfile import FileCheck, checked_per_file, listed_check, run_check
+from ._core import ParsedFile
 
 logger = logging.getLogger(__name__)
 
@@ -133,6 +135,23 @@ def dataclass_field_names(dataclass_classes: Sequence[type]) -> frozenset[str]:
     return frozenset(names)
 
 
+def _find_check(
+    files: Iterable[Path],
+    repo_root: Path,
+    schema_classes: Sequence[type["BaseModel"]],
+    receiver_names: frozenset[str] = DEFAULT_RECEIVER_NAMES,
+    receiver_suffixes: Sequence[str] = DEFAULT_RECEIVER_SUFFIXES,
+    dataclass_classes: Sequence[type] = (),
+) -> FileCheck:
+    def report(found: "list[GetattrDefault]", scan: ScanResult) -> "list[GetattrDefault]":
+        if scan.unparsed:
+            raise UnparsedFilesError(_unparsed_message(scan))
+        return found
+
+    return _mismatch_check(files, repo_root, schema_classes, receiver_names, receiver_suffixes, dataclass_classes, report)
+
+
+@checked_per_file(_find_check)
 def find_getattr_default_mismatches(
     files: Iterable[Path],
     repo_root: Path,
@@ -146,39 +165,58 @@ def find_getattr_default_mismatches(
 
     A file that cannot be read or parsed raises ``_core.UnparsedFilesError`` instead of being skipped.
     """
-    scan = _scan(files, repo_root)
-    if scan.unparsed:
-        raise UnparsedFilesError(_unparsed_message(scan))
-    return _mismatches(scan, schema_classes, receiver_names, receiver_suffixes, dataclass_field_names(dataclass_classes))
+    return run_check(_find_check(files, repo_root, schema_classes, receiver_names, receiver_suffixes, dataclass_classes))
 
 
-def _scan(files: Iterable[Path], repo_root: Path) -> ScanResult:
-    return scan_python([Path(p) for p in files], root=Path(repo_root), min_files=0)
+def _mismatch_check(
+    files: Iterable[Path],
+    repo_root: Path,
+    schema_classes: Sequence[type["BaseModel"]],
+    receiver_names: frozenset[str],
+    receiver_suffixes: Sequence[str],
+    dataclass_classes: Sequence[type],
+    finish: "Callable[[list[GetattrDefault], ScanResult], Any]",
+) -> FileCheck:
+    """The check of *files* whose *finish* gets the mismatches, sorted, with the scan."""
+    per_file: "list[Callable[[ParsedFile], list[GetattrDefault]]]" = []
+
+    def of_file(parsed: ParsedFile) -> "list[GetattrDefault]":
+        if not per_file:
+            per_file.append(_judge(schema_classes, receiver_names, receiver_suffixes, dataclass_field_names(dataclass_classes)))
+        return per_file[0](parsed)
+
+    def done(found: "list[GetattrDefault]", scan: ScanResult) -> Any:
+        return finish(sorted(found, key=lambda g: (g.path, g.lineno, g.field)), scan)
+
+    return listed_check([Path(p) for p in files], of_file, done, min_files=0, rel_root=repo_root)
 
 
 def _unparsed_message(scan: ScanResult) -> str:
     return "could not read or parse, so their getattr fallbacks were not checked:\n  " + "\n  ".join(p.render() for p in scan.unparsed)
 
 
-def _mismatches(
-    scan: ScanResult,
+def _judge(
     schema_classes: Sequence[type["BaseModel"]],
     receiver_names: frozenset[str],
     receiver_suffixes: Sequence[str],
     dataclass_fields: frozenset[str] = frozenset(),
-) -> list[GetattrDefault]:
+) -> "Callable[[ParsedFile], list[GetattrDefault]]":
+    """What one file's ``getattr`` fallbacks contradict in *schema_classes*."""
     declared = schema_field_defaults(schema_classes)
     if dataclass_fields:
         # Every pydantic field is declared, required and default_factory ones included, though only fields with a
         # literal default are in ``declared``: without them a real field read as a typo.
         dataclass_fields = dataclass_fields | {name for cls in schema_classes for name in cls.model_fields}
-    out: list[GetattrDefault] = []
-    for parsed in scan:
+
+    def of_file(parsed: ParsedFile) -> "list[GetattrDefault]":
+        out: list[GetattrDefault] = []
         for node, field, default_node in _config_getattrs(parsed.tree, receiver_names, receiver_suffixes):
             found = _judge_default(parsed.rel, node.lineno, field, default_node, declared, dataclass_fields)
             if found is not None:
                 out.append(found)
-    return sorted(out, key=lambda g: (g.path, g.lineno, g.field))
+        return out
+
+    return of_file
 
 
 def _config_getattrs(tree: ast.AST, receiver_names: frozenset[str], receiver_suffixes: Sequence[str]) -> Iterator[tuple[ast.Call, str, ast.expr]]:
@@ -219,6 +257,43 @@ def _judge_default(
     return None
 
 
+def _assert_check(
+    files: Iterable[Path],
+    repo_root: Path,
+    schema_classes: Sequence[type["BaseModel"]],
+    allowed: Mapping[str, str] | None = None,
+    min_files: int = 1,
+    receiver_names: frozenset[str] = DEFAULT_RECEIVER_NAMES,
+    receiver_suffixes: Sequence[str] = DEFAULT_RECEIVER_SUFFIXES,
+    dataclass_classes: Sequence[type] = (),
+    allow_unparsed: bool = False,
+) -> FileCheck:
+    def report(found: "list[GetattrDefault]", scan: ScanResult) -> None:
+        if scan.parsed_count < min_files:
+            raise AssertionError(f"parsed only {scan.parsed_count} files (< {min_files}); the scan lost its subject")
+        accepted = dict(allowed or {})
+        empty = sorted(k for k, v in accepted.items() if not str(v).strip())
+        if empty:
+            raise AssertionError(f"allowed fields need a reason: {empty}")
+        bad = [g for g in found if g.field not in accepted]
+        stale = sorted(set(accepted) - {g.field for g in found})
+        msgs = []
+        if scan.unparsed and not allow_unparsed:
+            msgs.append(_unparsed_message(scan))
+        if bad:
+            msgs.append(
+                "getattr fallbacks that contradict the config's own default (a duck-typed config silently gets the "
+                "other behaviour): " + "; ".join(map(repr, bad))
+            )
+        if stale:
+            msgs.append(f"allowed fields whose sites now agree with the config: {stale}")
+        if msgs:
+            raise AssertionError("\n".join(msgs))
+
+    return _mismatch_check(files, repo_root, schema_classes, receiver_names, receiver_suffixes, dataclass_classes, report)
+
+
+@checked_per_file(_assert_check)
 def assert_getattr_defaults_match_schema(
     files: Iterable[Path],
     repo_root: Path,
@@ -236,25 +311,4 @@ def assert_getattr_defaults_match_schema(
     ``allowed`` maps a field name to the reason its sites may differ (a deliberately stricter fallback for a duck-typed
     caller, say); an empty reason is rejected, and an entry with nothing left to excuse must be removed.
     """
-    scan = _scan(files, repo_root)
-    if scan.parsed_count < min_files:
-        raise AssertionError(f"parsed only {scan.parsed_count} files (< {min_files}); the scan lost its subject")
-    allowed = dict(allowed or {})
-    empty = sorted(k for k, v in allowed.items() if not str(v).strip())
-    if empty:
-        raise AssertionError(f"allowed fields need a reason: {empty}")
-    found = _mismatches(scan, schema_classes, receiver_names, receiver_suffixes, dataclass_field_names(dataclass_classes))
-    bad = [g for g in found if g.field not in allowed]
-    stale = sorted(set(allowed) - {g.field for g in found})
-    msgs = []
-    if scan.unparsed and not allow_unparsed:
-        msgs.append(_unparsed_message(scan))
-    if bad:
-        msgs.append(
-            "getattr fallbacks that contradict the config's own default (a duck-typed config silently gets the "
-            "other behaviour): " + "; ".join(map(repr, bad))
-        )
-    if stale:
-        msgs.append(f"allowed fields whose sites now agree with the config: {stale}")
-    if msgs:
-        raise AssertionError("\n".join(msgs))
+    run_check(_assert_check(files, repo_root, schema_classes, allowed, min_files, receiver_names, receiver_suffixes, dataclass_classes, allow_unparsed))

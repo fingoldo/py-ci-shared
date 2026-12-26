@@ -47,9 +47,11 @@ from ._core import Baseline, Finding, child_nodes, nodes_of
 from ._core import walk as shared_walk
 from ._core.markers import has_marker, own_lines
 from ._core.call_names import call_name as _call_name
-from ._core.scan import by_line, findings_under
+from ._core.scan import by_line
 from ._core import ParsedFile
 from ._core.shared_helpers import dotted_key
+from ._core.perfile import FileCheck, checked_per_file, run_check, under_check
+from typing import Any
 
 __all__ = ["RULE", "assert_cancellation_prone_moments", "find_cancellation_prone_moments"]
 
@@ -282,6 +284,18 @@ def _findings_in(parsed: ParsedFile) -> list[Finding]:
     return out
 
 
+def _find_check(
+    root: Union[str, Path],
+    *,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+    exclude: Iterable[str] = (),
+) -> FileCheck:
+    return under_check(root, _findings_in, order=by_line, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, exclude=exclude)
+
+
+@checked_per_file(_find_check)
 def find_cancellation_prone_moments(
     root: Union[str, Path],
     *,
@@ -296,9 +310,32 @@ def find_cancellation_prone_moments(
     when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that cannot be read or parsed (unless
     *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    return findings_under(root, _findings_in, order=by_line, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, exclude=exclude)
+    return run_check(_find_check(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, exclude=exclude))
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+    exclude: Iterable[str] = (),
+) -> FileCheck:
+    def report(found: Any) -> "None":
+        guidance = "centre first (np.sum((x - x.mean())**2)) or use Welford's update; or `# moment-ok: <reason>` when the data is provably small-offset"
+        if baseline_path is not None:
+            baseline = Baseline(baseline_path, gate="cancellation_prone_moments", refresh_command="PY_CI_SHARED_REFRESH=cancellation_prone_moments")
+            baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
+            return
+        if found:
+            raise AssertionError(f"{len(found)} cancellation-prone-moments finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+
+    return _find_check(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, exclude=exclude).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_cancellation_prone_moments(
     root: Union[str, Path],
     *,
@@ -310,11 +347,6 @@ def assert_cancellation_prone_moments(
     exclude: Iterable[str] = (),
 ) -> None:
     """Fail on any finding, or with *baseline_path* on any finding the baseline does not accept."""
-    found = find_cancellation_prone_moments(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, exclude=exclude)
-    guidance = "centre first (np.sum((x - x.mean())**2)) or use Welford's update; or `# moment-ok: <reason>` when the data is provably small-offset"
-    if baseline_path is not None:
-        baseline = Baseline(baseline_path, gate="cancellation_prone_moments", refresh_command="PY_CI_SHARED_REFRESH=cancellation_prone_moments")
-        baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
-        return
-    if found:
-        raise AssertionError(f"{len(found)} cancellation-prone-moments finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+    run_check(
+        _assert_check(root, baseline_path=baseline_path, refresh=refresh, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git, exclude=exclude)
+    )

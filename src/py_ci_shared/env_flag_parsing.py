@@ -26,6 +26,8 @@ function that shows the variable and its text. Not followed: a value that goes t
 
 from __future__ import annotations
 
+from typing import Any
+
 import ast
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -33,12 +35,14 @@ from pathlib import Path
 
 from ._core.unparse import unparse_stable
 from ._core.ast_try import TRY_NODES
-from ._core import ImportAliases, ScanResult, nodes_of, parent_of, scan_python
+from ._core import ImportAliases, ScanResult, nodes_of, parent_of
 from ._core.node_index import child_nodes
 from ._core.node_index import walk as _fast_walk
 from ._core.scopes import SCOPE_TYPES, own_nodes
 from ._core.shared_helpers import argument, constant_of, final_name, leaves, value_behind
 from ._core.source import spelled_out
+from ._core.perfile import FileCheck, checked_per_file, listed_check, run_check
+from ._core import ParsedFile
 
 __all__ = [
     "EnvFlagRead",
@@ -409,29 +413,47 @@ def _dedup(out: list[EnvFlagRead]) -> list[EnvFlagRead]:
     return [seen[k] for k in sorted(seen)]
 
 
-def _scan(files: Iterable[Path], repo_root: Path) -> ScanResult:
-    return scan_python([Path(f) for f in files], root=Path(repo_root).resolve(), min_files=0)
+def _reads_check(
+    files: Iterable[Path],
+    repo_root: Path,
+    prefixes: Sequence[str],
+    judge: Callable[[ast.Module, Sequence[str]], _Reads],
+    finish: "Callable[[list[EnvFlagRead], ScanResult], Any]",
+) -> FileCheck:
+    """The check of *files* whose *finish* gets the reads *judge* picks, with the scan."""
+
+    def of_file(parsed: ParsedFile) -> "list[EnvFlagRead]":
+        if not any(word in spelled_out(parsed.source) for word in ("environ", "getenv")):
+            return []
+        return list(_reads_in(parsed.tree, parsed.rel, judge(parsed.tree, prefixes)))
+
+    return listed_check([Path(f) for f in files], of_file, lambda reads, scan: finish(_dedup(reads), scan), min_files=0, rel_root=Path(repo_root).resolve())
 
 
-def _found(scan: ScanResult, prefixes: Sequence[str], judge: Callable[[ast.Module, Sequence[str]], _Reads]) -> list[EnvFlagRead]:
-    named = [f for f in scan if any(word in spelled_out(f.source) for word in ("environ", "getenv"))]
-    return _dedup([r for f in named for r in _reads_in(f.tree, f.rel, judge(f.tree, prefixes))])
+def _find_flags_check(files: Iterable[Path], repo_root: Path, prefixes: Sequence[str]) -> FileCheck:
+    return _reads_check(files, repo_root, prefixes, _boolean_contexts, lambda reads, _scan: reads)
 
 
+@checked_per_file(_find_flags_check)
 def find_hand_parsed_env_flags(files: Iterable[Path], repo_root: Path, prefixes: Sequence[str]) -> list[EnvFlagRead]:
     """Every boolean-context read of a ``prefixes`` environment variable that does not go through a shared parser.
 
     Files that cannot be read or parsed yield nothing here; :func:`assert_env_flags_use_one_parser` reports them.
     """
-    return _found(_scan(files, repo_root), prefixes, _boolean_contexts)
+    return run_check(_find_flags_check(files, repo_root, prefixes))
 
 
+def _find_numbers_check(files: Iterable[Path], repo_root: Path, prefixes: Sequence[str]) -> FileCheck:
+    return _reads_check(files, repo_root, prefixes, _unanswered_numbers, lambda reads, _scan: reads)
+
+
+@checked_per_file(_find_numbers_check)
 def find_env_numbers_without_answer(files: Iterable[Path], repo_root: Path, prefixes: Sequence[str]) -> list[EnvFlagRead]:
     """Every ``int(...)`` or ``float(...)`` of a ``prefixes`` environment variable that gives a text without a number no answer; ``shape`` says what it does.
 
     Files that cannot be read or parsed yield nothing here; :func:`assert_env_numbers_answer_a_typo` reports them.
     """
-    return _found(_scan(files, repo_root), prefixes, _unanswered_numbers)
+    return run_check(_find_numbers_check(files, repo_root, prefixes))
 
 
 def _fail_unless_allowed(
@@ -456,6 +478,22 @@ def _fail_unless_allowed(
         raise AssertionError("\n".join(msgs))
 
 
+def _assert_one_parser_check(
+    files: Iterable[Path],
+    repo_root: Path,
+    prefixes: Sequence[str],
+    allowed: Mapping[str, str] | None = None,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+) -> FileCheck:
+    def report(reads: "list[EnvFlagRead]", scan: ScanResult) -> None:
+        what = "boolean env flags parsed by hand (each spelling of 'on' differs; route them through one shared env_flag(name, default)): "
+        _fail_unless_allowed(scan, reads, allowed, min_files, allow_unparsed, what, "allowed env flags that are no longer read by hand")
+
+    return _reads_check(files, repo_root, prefixes, _boolean_contexts, report)
+
+
+@checked_per_file(_assert_one_parser_check)
 def assert_env_flags_use_one_parser(
     files: Iterable[Path],
     repo_root: Path,
@@ -470,12 +508,25 @@ def assert_env_flags_use_one_parser(
     to another tool); an empty reason is rejected, and an entry with nothing left to excuse must be removed.
     ``min_files`` is a floor on the files that PARSED.
     """
-    scan = _scan(files, repo_root)
-    what = "boolean env flags parsed by hand (each spelling of 'on' differs; route them through one shared env_flag(name, default)): "
-    reads = _found(scan, prefixes, _boolean_contexts)
-    _fail_unless_allowed(scan, reads, allowed, min_files, allow_unparsed, what, "allowed env flags that are no longer read by hand")
+    run_check(_assert_one_parser_check(files, repo_root, prefixes, allowed, min_files, allow_unparsed))
 
 
+def _assert_typo_check(
+    files: Iterable[Path],
+    repo_root: Path,
+    prefixes: Sequence[str],
+    allowed: Mapping[str, str] | None = None,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+) -> FileCheck:
+    def report(reads: "list[EnvFlagRead]", scan: ScanResult) -> None:
+        what = "numbers from the environment that give a typo no answer (read them through one helper that names the variable, its value and the number used): "
+        _fail_unless_allowed(scan, reads, allowed, min_files, allow_unparsed, what, "allowed env numbers that answer a typo now, or are no longer read")
+
+    return _reads_check(files, repo_root, prefixes, _unanswered_numbers, report)
+
+
+@checked_per_file(_assert_typo_check)
 def assert_env_numbers_answer_a_typo(
     files: Iterable[Path],
     repo_root: Path,
@@ -488,7 +539,4 @@ def assert_env_numbers_answer_a_typo(
 
     ``allowed``, ``min_files`` and ``allow_unparsed`` as in :func:`assert_env_flags_use_one_parser`.
     """
-    scan = _scan(files, repo_root)
-    what = "numbers from the environment that give a typo no answer (read them through one helper that names the variable, its value and the number used): "
-    reads = _found(scan, prefixes, _unanswered_numbers)
-    _fail_unless_allowed(scan, reads, allowed, min_files, allow_unparsed, what, "allowed env numbers that answer a typo now, or are no longer read")
+    run_check(_assert_typo_check(files, repo_root, prefixes, allowed, min_files, allow_unparsed))
