@@ -23,18 +23,18 @@ from __future__ import annotations
 from ._core.outcome import entries_word
 
 import ast
-import logging
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from pathlib import Path
+from typing import NamedTuple, Optional
 
-from ._core import DEFAULT_EXCLUDE, SourceError, iter_files, parse_file, read_source
+from ._core import DEFAULT_EXCLUDE, ParsedFile, ScanResult, iter_files, read_source
 from ._core.node_index import walk as _fast_walk
+from ._core.perfile import FileCheck, checked_per_file, run_check
 from .audit_round_format import closing_word, table_cells, without_fenced_blocks
 
 __all__ = ["assert_disposition_tests_exist", "disposition_paragraphs", "find_closed_rows_without_a_test", "find_missing_test_references"]
 
-logger = logging.getLogger(__name__)
 
 _GATE_NAMES = frozenset(p.stem for p in Path(__file__).parent.glob("test_*.py"))
 # A paragraph opener, or a markdown table row with a `Disposition` cell (`| X-1 | Disposition: fixed, `test_y` |`).
@@ -60,23 +60,13 @@ class _Defined:
         self.members = members
 
 
-def _definitions(path: Path) -> _Defined:
-    """Raises ``SourceError`` for a file that cannot be read or parsed (it is reported, never read as empty)."""
-    tree = parse_file(path)
+def _definitions(tree: ast.Module) -> _Defined:
     names = {n.name for n in _fast_walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
     members: dict[str, set[str]] = {}
     for node in _fast_walk(tree):
         if isinstance(node, ast.ClassDef):
             members.setdefault(node.name, set()).update(c.name for c in node.body if isinstance(c, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)))
     return _Defined(names, members)
-
-
-def _defined_names(path: Path) -> set[str]:
-    try:
-        return _definitions(path).names
-    except SourceError as exc:
-        logger.debug("could not parse test file for definitions: %s", type(exc).__name__)
-        return set()
 
 
 def disposition_paragraphs(text: str) -> list[str]:
@@ -117,9 +107,8 @@ def _member_problems(where: str, ref: str, first: str, second: str, defined: _De
     return set()
 
 
-def _path_reference_problems(where: str, para: str, project_root: Path, tests_dir: str, other_roots: "tuple[Path, ...]" = ()) -> set[str]:
-    """`tests/<file>.py[::A[::b]]` references in one paragraph whose file or members are missing."""
-    problems: set[str] = set()
+def _referenced(para: str, project_root: Path, tests_dir: str, other_roots: "tuple[Path, ...]") -> "Iterator[tuple[str, Optional[Path], str, str]]":
+    """``(reference as written, the file it means or None when there is none, class or function, member)`` for each path reference of one paragraph."""
     for raw, first, second in _test_path(tests_dir).findall(para):
         rel = raw.rstrip(".")
         # `x.py`, or with this project's own prefix (`pkg/tests/x.py`), or a SIBLING project's
@@ -132,18 +121,23 @@ def _path_reference_problems(where: str, para: str, project_root: Path, tests_di
         else:
             candidates = [project_root / rel, project_root / rel.split("/", 1)[-1]]
         candidates += [r.parent / rel for r in other_roots if rel.startswith(r.name + "/")]
-        path = next((c for c in candidates if c.is_file()), None)
+        yield rel, next((c for c in candidates if c.is_file()), None), first, second
+
+
+def _path_reference_problems(where: str, para: str, project_root: Path, tests_dir: str, other_roots: "tuple[Path, ...]", read: "_Read") -> set[str]:
+    """`tests/<file>.py[::A[::b]]` references in one paragraph whose file or members are missing."""
+    problems: set[str] = set()
+    for rel, path, first, second in _referenced(para, project_root, tests_dir, other_roots):
         if path is None:
             problems.add(f"{where}: `{rel}`: no such test file")
             continue
         if not first:
             continue
-        try:
-            defined = _definitions(path)
-        except SourceError as exc:
-            problems.add(f"{where}: `{rel}`: cannot be parsed, so its tests cannot be confirmed ({exc.message})")
+        key = path.resolve()
+        if key in read.unparsed:
+            problems.add(f"{where}: `{rel}`: cannot be parsed, so its tests cannot be confirmed ({read.unparsed[key]})")
             continue
-        problems |= _member_problems(where, rel, first, second, defined)
+        problems |= _member_problems(where, rel, first, second, read.defined[key])
     return problems
 
 
@@ -163,6 +157,59 @@ def _name_reference_problems(where: str, para: str, all_names: set[str], tests_d
     return problems
 
 
+class _Read(NamedTuple):
+    """What the pass read, by resolved path: the definitions of each file, and why the others could not be parsed."""
+
+    defined: "dict[Path, _Defined]"
+    unparsed: "dict[Path, str]"
+
+
+def _find_check(
+    audit_files: Iterable[Path],
+    project_root: Path,
+    *,
+    tests_dir: str = "tests",
+    other_roots: Iterable[Path] = (),
+    allow_unparsed: bool = False,
+) -> FileCheck:
+    siblings = tuple(other_roots)
+    test_files = [f for r in (project_root, *siblings) if (r / tests_dir).is_dir() for f in iter_files(r / tests_dir, ("*.py",), exclude=DEFAULT_EXCLUDE)]
+    dart_names: set[str] = set()
+    for r in (project_root, *siblings):
+        if (r / tests_dir).is_dir():
+            dart_names |= {f.stem for f in iter_files(r / tests_dir, ("test_*_test.dart",), exclude=DEFAULT_EXCLUDE)}
+    # The paragraphs are text, read before the walk: a file that a reference names, outside the test folders too, is part of this check's corpus.
+    paragraphs = [(audit.name, para) for audit in audit_files for para in disposition_paragraphs(read_source(audit))]
+    cited = [path for _, para in paragraphs for _, path, first, _ in _referenced(para, project_root, tests_dir, siblings) if path is not None and first]
+    definitions: "dict[Path, _Defined]" = {}
+
+    def visit(parsed: ParsedFile) -> None:
+        definitions[parsed.path.resolve()] = _definitions(parsed.tree)
+
+    def finish(scan: ScanResult) -> list[str]:
+        read = _Read(definitions, {problem.path.resolve(): problem.message for problem in scan.unparsed})
+        all_names: set[str] = set(_GATE_NAMES) | dart_names
+        class_members: dict[str, set[str]] = {}
+        problems: set[str] = set()
+        for f in test_files:
+            key = f.resolve()
+            if key in read.unparsed:
+                if not allow_unparsed:
+                    problems.add(f"{f.name}: cannot be parsed, so the tests it defines cannot be confirmed ({read.unparsed[key]})")
+                continue
+            defined = read.defined[key]
+            all_names.update(defined.names)
+            for cls, members in defined.members.items():
+                class_members.setdefault(cls, set()).update(members)
+        for where, para in paragraphs:
+            problems.update(_path_reference_problems(where, para, project_root, tests_dir, siblings, read))
+            problems.update(_name_reference_problems(where, para, all_names, tests_dir, class_members))
+        return sorted(problems)
+
+    return FileCheck([*test_files, *cited], visit, finish, min_files=0)
+
+
+@checked_per_file(_find_check)
 def find_missing_test_references(
     audit_files: Iterable[Path],
     project_root: Path,
@@ -178,29 +225,7 @@ def find_missing_test_references(
     landed in the sibling is tested there. A test file that cannot be parsed is itself a problem: the names
     it would define cannot be confirmed.
     """
-    siblings = tuple(other_roots)
-    test_files = [f for r in (project_root, *siblings) if (r / tests_dir).is_dir() for f in iter_files(r / tests_dir, ("*.py",), exclude=DEFAULT_EXCLUDE)]
-    all_names: set[str] = set(_GATE_NAMES)
-    for r in (project_root, *siblings):
-        if (r / tests_dir).is_dir():
-            all_names |= {f.stem for f in iter_files(r / tests_dir, ("test_*_test.dart",), exclude=DEFAULT_EXCLUDE)}
-    class_members: dict[str, set[str]] = {}
-    problems: set[str] = set()
-    for f in test_files:
-        try:
-            defined = _definitions(f)
-        except SourceError as exc:
-            if not allow_unparsed:
-                problems.add(f"{f.name}: cannot be parsed, so the tests it defines cannot be confirmed ({exc.message})")
-            continue
-        all_names |= defined.names
-        for cls, members in defined.members.items():
-            class_members.setdefault(cls, set()).update(members)
-    for audit in audit_files:
-        for para in disposition_paragraphs(read_source(audit)):
-            problems |= _path_reference_problems(audit.name, para, project_root, tests_dir, siblings)
-            problems |= _name_reference_problems(audit.name, para, all_names, tests_dir, class_members)
-    return sorted(problems)
+    return run_check(_find_check(audit_files, project_root, tests_dir=tests_dir, other_roots=other_roots, allow_unparsed=allow_unparsed))
 
 
 _ROW_ID = re.compile(r"\b[A-Z][A-Z0-9]*-\d+[a-z]?\b")
@@ -237,6 +262,36 @@ def find_closed_rows_without_a_test(audits_dir: Path, test_dirs: Iterable[Path],
     return problems
 
 
+def _assert_check(
+    audit_files: Iterable[Path],
+    project_root: Path,
+    *,
+    known: Iterable[str] = (),
+    min_files: int = 1,
+    tests_dir: str = "tests",
+    other_roots: Iterable[Path] = (),
+    allow_unparsed: bool = False,
+) -> FileCheck:
+    known = list(known)  # consumed on more than one path below; a generator would be empty the second time
+    import pytest
+
+    files = list(audit_files)
+    if len(files) < min_files:
+        pytest.fail(f"only {len(files)} audit file(s) given; expected at least {min_files} -- this would check nothing")
+
+    def report(missing: list[str]) -> None:
+        found = set(missing)
+        new, stale = sorted(found - set(known)), sorted(set(known) - found)
+        if new or stale:
+            pytest.fail(
+                (f"{len(new)} disposition(s) name a test that does not exist:\n  " + "\n  ".join(new) if new else "")
+                + (f"\n{len(stale)} accepted {entries_word(len(stale))} now resolve -- remove them:\n  " + "\n  ".join(stale) if stale else "")
+            )
+
+    return _find_check(files, project_root, tests_dir=tests_dir, other_roots=other_roots, allow_unparsed=allow_unparsed).then(report)
+
+
+@checked_per_file(_assert_check)
 def assert_disposition_tests_exist(
     audit_files: Iterable[Path],
     project_root: Path,
@@ -248,16 +303,14 @@ def assert_disposition_tests_exist(
     allow_unparsed: bool = False,
 ) -> None:
     """Shrink-only: a missing reference not in *known* fails, and so does a *known* one that resolves again."""
-    known = list(known)  # consumed on more than one path below; a generator would be empty the second time
-    import pytest
-
-    files = list(audit_files)
-    if len(files) < min_files:
-        pytest.fail(f"only {len(files)} audit file(s) given; expected at least {min_files} -- this would check nothing")
-    found = set(find_missing_test_references(files, project_root, tests_dir=tests_dir, other_roots=other_roots, allow_unparsed=allow_unparsed))
-    new, stale = sorted(found - set(known)), sorted(set(known) - found)
-    if new or stale:
-        pytest.fail(
-            (f"{len(new)} disposition(s) name a test that does not exist:\n  " + "\n  ".join(new) if new else "")
-            + (f"\n{len(stale)} accepted {entries_word(len(stale))} now resolve -- remove them:\n  " + "\n  ".join(stale) if stale else "")
+    run_check(
+        _assert_check(
+            audit_files,
+            project_root,
+            known=known,
+            min_files=min_files,
+            tests_dir=tests_dir,
+            other_roots=other_roots,
+            allow_unparsed=allow_unparsed,
         )
+    )
