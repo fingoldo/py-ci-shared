@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -116,3 +117,20 @@ def test_only_the_checks_of_the_selected_tests_run_together(tmp_path):
     assert {gate for _, gate in log} == {"a"}
     assert other() == 4
     assert {gate for _, gate in log} == {"a", "b"}
+
+
+def test_a_scan_in_step_leaves_the_garbage_collector_on(tmp_path):
+    for i in range(3):
+        (tmp_path / f"m{i}.py").write_text("x = 1\n", encoding="utf-8")
+    seen = []
+
+    def gate():
+        for _ in scan_python(tmp_path):
+            pass
+
+    def probe():
+        seen.extend(gc.isenabled() for _ in lockstep.paced([tmp_path / f"m{i}.py" for i in range(3)], lambda p: p))
+
+    for outcome in lockstep.run_in_step({"gate": gate, "probe": probe}).values():
+        outcome.result()
+    assert seen == [True, True, True]

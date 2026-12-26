@@ -22,7 +22,7 @@ from typing import Any, Callable, Optional, TypeVar, Union
 from .corpus import DEFAULT_EXCLUDE, iter_files, relative_posix
 from .errors import CorpusError, EmptyScanError, SourceError, UnparsedFilesError
 from .findings import UNPARSED_RULE, Finding
-from .lockstep import paced
+from .lockstep import in_step, paced
 from .memory import TREE_BYTES_PER_SOURCE_BYTE, parse_cache_budget_bytes
 from .source import parse_source, read_named_text, resolve_cached, text_lines
 
@@ -190,8 +190,9 @@ def _collection_paused() -> Iterator[None]:
     An AST is a large acyclic object graph, and every few hundred allocations the collector walks all the trees parsed so far: parsing
     mlframe's 3607 source files takes 12.8 s with it on and 6.9 s with it off (the ``ast.parse`` calls alone, measured). The trees are
     kept anyway, so nothing the pause skips would have been freed."""
-    was_enabled = gc.isenabled()
-    gc.disable()
+    was_enabled = gc.isenabled() and not in_step()  # in step the gates switch inside the pause, which would then last the whole pass
+    if was_enabled:
+        gc.disable()
     try:
         yield
     finally:

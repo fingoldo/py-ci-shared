@@ -39,6 +39,11 @@ class Outcome:
         return self.value
 
 
+def in_step() -> bool:
+    """Whether the caller is a gate of a running :func:`run_in_step`."""
+    return greenlet is not None and hasattr(greenlet.getcurrent(), "enter_loop")
+
+
 def paced(files: "Iterable[_T]", path_of: "Callable[[_T], Any]" = lambda item: item.path) -> Iterator[_T]:  # type: ignore[attr-defined]
     """Yield *files*; inside :func:`run_in_step`, wait before each one until no other gate is waiting for an earlier path."""
     enter = None if greenlet is None else getattr(greenlet.getcurrent(), "enter_loop", None)
