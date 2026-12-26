@@ -1,0 +1,75 @@
+"""``run_in_step`` hands one file to every gate before going on, and each gate still gets its own result."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from py_ci_shared._core import lockstep, scan_python
+
+
+def _corpus(tmp_path: Path) -> Path:
+    for index in range(4):
+        (tmp_path / f"m{index}.py").write_text(f"value = {index}\n", encoding="utf-8")
+    return tmp_path
+
+
+def _gate(root: Path, name: str, log: "list[tuple[str, str]]"):
+    def call() -> int:
+        count = 0
+        for parsed in scan_python(root, use_git=False):
+            log.append((parsed.path.name, name))
+            count += 1
+        return count
+
+    return call
+
+
+def test_every_gate_sees_a_file_before_any_gate_sees_the_next(tmp_path):
+    pytest.importorskip("greenlet")
+    log: "list[tuple[str, str]]" = []
+    root = _corpus(tmp_path)
+    outcomes = lockstep.run_in_step({name: _gate(root, name, log) for name in "abc"})
+    assert [name for name, _ in log] == sorted(name for name, _ in log)
+    assert [outcomes[name].result() for name in "abc"] == [4, 4, 4]
+
+
+def test_a_failing_gate_raises_for_its_own_result_only(tmp_path):
+    root = _corpus(tmp_path)
+
+    def broken() -> None:
+        for _ in scan_python(root, use_git=False):
+            pytest.fail("finding")
+
+    outcomes = lockstep.run_in_step({"broken": broken, "fine": _gate(root, "fine", [])})
+    assert outcomes["fine"].result() == 4
+    with pytest.raises(pytest.fail.Exception, match="finding"):
+        outcomes["broken"].result()
+
+
+def test_without_greenlet_the_gates_run_one_after_another(tmp_path, monkeypatch):
+    monkeypatch.setattr(lockstep, "greenlet", None)
+    log: "list[tuple[str, str]]" = []
+    root = _corpus(tmp_path)
+    outcomes = lockstep.run_in_step({name: _gate(root, name, log) for name in "ab"})
+    assert [gate for _, gate in log] == ["a"] * 4 + ["b"] * 4
+    assert outcomes["b"].result() == 4
+
+
+def test_a_gate_that_starts_its_second_loop_waits_for_the_others(tmp_path):
+    pytest.importorskip("greenlet")
+    log: "list[tuple[str, str]]" = []
+    root = _corpus(tmp_path)
+
+    def twice(name: str):
+        def call() -> None:
+            for loop in ("first", "second"):
+                for parsed in scan_python(root, use_git=False):
+                    log.append((loop, parsed.path.name))
+
+        return call
+
+    lockstep.run_in_step({name: twice(name) for name in "abc"})
+    files = [f"m{index}.py" for index in range(4)]
+    assert log == [(loop, file) for loop in ("first", "second") for file in files for _ in "abc"]

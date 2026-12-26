@@ -22,6 +22,7 @@ from typing import Any, Callable, Optional, TypeVar, Union
 from .corpus import DEFAULT_EXCLUDE, iter_files, relative_posix
 from .errors import CorpusError, EmptyScanError, SourceError, UnparsedFilesError
 from .findings import UNPARSED_RULE, Finding
+from .lockstep import paced
 from .memory import TREE_BYTES_PER_SOURCE_BYTE, parse_cache_budget_bytes
 from .source import parse_source, read_named_text, resolve_cached, text_lines
 
@@ -120,7 +121,7 @@ class ScanResult:
     min_files: int = 1
 
     def __iter__(self) -> Iterator[ParsedFile]:
-        return iter(self.files)
+        return paced(self.files)
 
     @property
     def parsed_count(self) -> int:
@@ -253,7 +254,7 @@ def scan_python(
     lazy = _corpus_exceeds_parse_budget(path for path, _ in pairs)
     last_read = _LastRead()
     with _collection_paused():
-        for path, rel_base in pairs:
+        for path, rel_base in paced(pairs, lambda pair: pair[0]):
             item = _parse_one(path, relative_posix(path, rel_base))
             if isinstance(item, ParsedFile):
                 result.files.append(LazyParsedFile(item.path, item.rel, last_read) if lazy else item)
