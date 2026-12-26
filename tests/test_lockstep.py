@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from py_ci_shared._core import lockstep, scan_python
+from py_ci_shared.code_audit._base import _iter_py_files
 
 
 def _corpus(tmp_path: Path) -> Path:
@@ -73,3 +74,27 @@ def test_a_gate_that_starts_its_second_loop_waits_for_the_others(tmp_path):
     lockstep.run_in_step({name: twice(name) for name in "abc"})
     files = [f"m{index}.py" for index in range(4)]
     assert log == [(loop, file) for loop in ("first", "second") for file in files for _ in "abc"]
+
+
+def test_a_shared_pass_runs_everything_once_on_the_first_result(tmp_path):
+    root = _corpus(tmp_path)
+    log: "list[tuple[str, str]]" = []
+    checks = lockstep.SharedPass()
+    first = checks.add(_gate(root, "a", log))
+    second = checks.add(_gate(root, "b", log))
+    assert log == []
+    assert (second(), first(), second()) == (4, 4, 4)
+    assert len(log) == 8
+
+
+def test_the_scanners_of_code_audit_are_handed_their_files_in_step(tmp_path):
+    pytest.importorskip("greenlet")
+    root = _corpus(tmp_path)
+    log: "list[str]" = []
+
+    def walk() -> None:
+        for path in _iter_py_files(root, frozenset()):
+            log.append(path.name)
+
+    lockstep.run_in_step({"a": walk, "b": walk})
+    assert log == [f"m{index}.py" for index in range(4) for _ in "ab"]

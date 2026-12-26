@@ -12,7 +12,7 @@ from __future__ import annotations
 import heapq
 import itertools
 import os
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any, Optional, TypeVar
 
@@ -38,7 +38,7 @@ class Outcome:
         return self.value
 
 
-def paced(files: Sequence[_T], path_of: "Callable[[_T], Any]" = lambda item: item.path) -> Iterator[_T]:  # type: ignore[attr-defined]
+def paced(files: "Iterable[_T]", path_of: "Callable[[_T], Any]" = lambda item: item.path) -> Iterator[_T]:  # type: ignore[attr-defined]
     """Yield *files*; inside :func:`run_in_step`, wait before each one until no other gate is waiting for an earlier path."""
     enter = None if greenlet is None else getattr(greenlet.getcurrent(), "enter_loop", None)
     wait = None if enter is None else enter()
@@ -95,3 +95,34 @@ def run_in_step(calls: Mapping[str, Callable[[], Any]]) -> dict[str, Outcome]:
     while queue:
         heapq.heappop(queue)[2].switch()
     return {name: outcomes[name] for name in calls}
+
+
+class SharedPass:
+    """Gates registered up front and run together, in step, the first time any of their results is asked for.
+
+    A test module registers its calls when it is imported, and each test takes its own result, so every gate stays a test of its own::
+
+        checks = SharedPass()
+        no_hashes = checks.add(assert_no_array_copy_hash, SRC)
+
+        def test_no_array_copy_hash():
+            no_hashes()
+    """
+
+    def __init__(self) -> None:
+        self._pending: "dict[str, Callable[[], Any]]" = {}
+        self._done: "dict[str, Outcome]" = {}
+        self._names = itertools.count()
+
+    def add(self, call: "Callable[..., _T]", *args: Any, **kwargs: Any) -> "Callable[[], _T]":
+        """Register ``call(*args, **kwargs)``; returns a function that gives its result, or raises what it raised."""
+        name = str(next(self._names))
+        self._pending[name] = lambda: call(*args, **kwargs)
+
+        def result() -> "_T":
+            if name not in self._done:
+                pending, self._pending = self._pending, {}
+                self._done.update(run_in_step(pending))
+            return self._done[name].result()
+
+        return result

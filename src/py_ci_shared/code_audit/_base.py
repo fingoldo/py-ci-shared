@@ -15,6 +15,7 @@ from pathlib import Path
 from collections.abc import Iterable, Iterator
 from typing import Optional
 
+from .._core.lockstep import paced
 from .._core.corpus import git_ignored, refuse_unlistable, relative_posix
 from .._core.errors import CorpusError
 from .._core.markers import marker_texts
@@ -234,6 +235,11 @@ def pinned_files(root: Path, exclude_dirs: frozenset[str], files: "list[Path]") 
 
 
 def _iter_py_files(root: Path, exclude_dirs: frozenset[str]) -> Iterable[Path]:
+    """The files of :func:`_walk_py_files`, handed out in step with the other gates of a shared pass (see ``_core.lockstep``)."""
+    return paced(_walk_py_files(root, exclude_dirs), lambda path: path)
+
+
+def _walk_py_files(root: Path, exclude_dirs: frozenset[str]) -> Iterable[Path]:
     """Yield every ``.py`` file under ``root`` in a stable, sorted-by-path order, skipping
     files whose path BELOW ``root`` has a component matching ``exclude_dirs``. Where the root
     itself lives is never a reason to skip anything - see the comment on the check below.
