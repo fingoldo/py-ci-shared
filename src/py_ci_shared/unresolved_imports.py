@@ -22,11 +22,12 @@ from __future__ import annotations
 import ast
 from ._core.ast_try import TRY_NODES
 from ._core.unparse import unparse_stable
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from pathlib import Path
-from typing import Optional, cast
+from typing import Any, NamedTuple, Optional, cast
 
-from ._core import DEFAULT_EXCLUDE, ImportAliases, SourceError, child_nodes, iter_files, nodes_of, parse_source, tree_memo
+from ._core import DEFAULT_EXCLUDE, ImportAliases, ParsedFile, ScanResult, SourceError, child_nodes, iter_files, nodes_of, parse_source, tree_memo
+from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.node_index import walk as _fast_walk
 from ._core.shared_helpers import argument, stored_targets, value_behind
 from ._core.source import resolve_cached
@@ -147,6 +148,24 @@ def _literal_dunder_all(tree: ast.Module) -> set[str] | None:
     return found
 
 
+class _FileNames(NamedTuple):
+    """What the index keeps of one file."""
+
+    dynamic: bool
+    names: "set[str]"
+    stars: "list[str | None]"
+    literal_all: "set[str] | None"
+
+
+def _file_names(tree: ast.Module, dotted: str, *, is_package: bool) -> _FileNames:
+    return _FileNames(
+        _is_dynamic_module(tree),
+        set(_module_names(tree)),  # a copy: the memoised set is shared by every reader of this unchanged tree
+        _star_import_sources(tree, dotted, is_package=is_package),
+        _literal_dunder_all(tree),
+    )
+
+
 class ModuleIndex:
     """Maps a dotted module name to the set of top-level names it binds, by parsing only."""
 
@@ -165,6 +184,10 @@ class ModuleIndex:
         for root in roots:
             for path in iter_files(Path(root), ("*.py",), exclude=DEFAULT_EXCLUDE):
                 self._index_file(path)
+        self._complete()
+
+    def _complete(self) -> None:
+        """What can be told only once every file is in: the names that star imports bring, and the submodules of each package."""
         self._resolve_star_imports()
 
         # A package's SUBMODULES are importable names too: `from a.b import c` is valid whenever a/b/c.py
@@ -183,26 +206,31 @@ class ModuleIndex:
         dotted = self._dotted(path)
         if dotted is None:
             return
-        if path.name == "__init__.py":
-            self._packages.add(dotted)
         try:
             _, tree = parse_source(path)
         except SourceError as exc:
-            self.unparsed.append((path, f"{(exc.line if exc.line is not None else 1)}: {exc.kind}: {exc.message}"))
-            self._dynamic.add(dotted)
-            self._names.setdefault(dotted, set())
+            self._add_unparsed(path, dotted, f"{(exc.line if exc.line is not None else 1)}: {exc.kind}: {exc.message}")
             return
-        if _is_dynamic_module(tree):
+        self._add(path, dotted, _file_names(tree, dotted, is_package=path.name == "__init__.py"))
+
+    def _add_unparsed(self, path: Path, dotted: str, detail: str) -> None:
+        if path.name == "__init__.py":
+            self._packages.add(dotted)
+        self.unparsed.append((path, detail))
+        self._dynamic.add(dotted)
+        self._names.setdefault(dotted, set())
+
+    def _add(self, path: Path, dotted: str, found: "_FileNames") -> None:
+        if path.name == "__init__.py":
+            self._packages.add(dotted)
+        if found.dynamic:
             self._dynamic.add(dotted)
-        # A COPY: the memoised set is shared by every index that reads this unchanged tree, and the submodule pass in
-        # __init__ adds to it, which would leak one index's submodule names into the next.
-        self._names[dotted] = set(_module_names(tree))
-        stars = _star_import_sources(tree, dotted, is_package=path.name == "__init__.py")
-        if stars:
-            self._star_sources[dotted] = stars
-        literal = _literal_dunder_all(tree)
-        if literal is not None:
-            self._literal_all[dotted] = literal
+        # A COPY: the submodule pass of :meth:`_complete` adds to it.
+        self._names[dotted] = set(found.names)
+        if found.stars:
+            self._star_sources[dotted] = found.stars
+        if found.literal_all is not None:
+            self._literal_all[dotted] = found.literal_all
 
     def _exported_by_star(self, dotted: str) -> set[str] | None:
         """What ``from dotted import *`` binds: the literal ``__all__`` when there is one, else every public name; None while the
@@ -353,7 +381,7 @@ def _bound_names(tree: ast.Module) -> set[str]:
     return out
 
 
-def _resolve_relative(importing: str, node: ast.ImportFrom, *, is_package: bool) -> str | None:
+def _resolve_relative(importing: str, node: "ast.ImportFrom | _Import", *, is_package: bool) -> str | None:
     """The absolute dotted target of a possibly-relative ImportFrom, or None if it escapes the tree.
 
     `level=1` means "the package this module lives in". For a package's own ``__init__`` that IS the
@@ -379,24 +407,34 @@ def _under_prefix(target: str, prefixes: "tuple[str, ...]") -> bool:
     return any(target == p or target.startswith(p.rstrip(".") + ".") for p in prefixes)
 
 
-def _judge_import(
-    path: Path,
-    tree: ast.Module,
-    node: ast.ImportFrom,
-    index: "ModuleIndex",
-    importing: str,
-    prefixes: tuple,
-    guarded: "set[int] | None" = None,
-) -> str | None:
-    """One `from X import Y`, judged. Returns a problem line or None.
+class _Import(NamedTuple):
+    """One ``from X import Y`` of a scanned file."""
 
-    ``guarded`` is this file's ``_guarded_import_ids`` when the caller computed it once for the whole file; without
-    it the guard shape is re-derived here, which walks the tree again per import.
-    """
+    lineno: int
+    level: int
+    module: "str | None"
+    names: "list[str]"
+    guarded: bool  # the surrounding code handles or asserts that it fails
+    at_module_scope: bool
+
+
+def _imports_of(parsed: ParsedFile) -> "list[_Import]":
+    imports = cast("list[ast.ImportFrom]", nodes_of(parsed.tree, ast.ImportFrom))
+    if not imports:
+        return []
+    guarded = _guarded_import_ids(parsed.tree)
+    return [
+        _Import(node.lineno, node.level, node.module, [a.name for a in node.names], id(node) in guarded, _at_module_scope(parsed.tree, node))
+        for node in imports
+    ]
+
+
+def _judge_import(path: Path, node: _Import, index: "ModuleIndex", importing: str, prefixes: "tuple[str, ...]") -> str | None:
+    """One `from X import Y`, judged. Returns a problem line or None."""
     target = _resolve_relative(importing, node, is_package=index.is_package(importing))
     if not target or not _under_prefix(target, prefixes):
         return None
-    if id(node) in guarded if guarded is not None else _absence_is_expected(tree, node):
+    if node.guarded:
         return None
     if not index.knows(target):
         # Inside the package but never parsed: `from pkg.does_not_exist import X` is the defect hunted here.
@@ -404,13 +442,87 @@ def _judge_import(
     if index.is_dynamic(target) or "*" in index.names(target):
         return None
     available = index.names(target)
-    missing = [a.name for a in node.names if a.name != "*" and a.name not in available]
+    missing = [name for name in node.names if name != "*" and name not in available]
     if not missing:
         return None
-    scope = "module scope" if _at_module_scope(tree, node) else "inside a function"
+    scope = "module scope" if node.at_module_scope else "inside a function"
     return f"{path.as_posix()}:{node.lineno}: '{target}' does not define " + ", ".join(f"'{m}'" for m in missing) + f" ({scope})"
 
 
+def _scan_check(
+    scan_roots: Sequence[Path],
+    index: ModuleIndex,
+    prefixes: "tuple[str, ...]",
+    report: "Callable[[list[str], int], Any]",
+    *,
+    allow_unparsed: bool = False,
+) -> FileCheck:
+    """The check over the files under *scan_roots*; ``report`` gets the problems and the parsed file count. *index* is complete by the time it is asked."""
+    listed = [path for root in scan_roots for path in iter_files(Path(root), ("*.py",), exclude=DEFAULT_EXCLUDE)]
+    imports: "dict[Path, list[_Import]]" = {}
+
+    def visit(parsed: ParsedFile) -> None:
+        imports[resolve_cached(parsed.path)] = _imports_of(parsed)
+
+    def finish(scan: ScanResult) -> Any:
+        unparsed = {resolve_cached(problem.path): problem for problem in scan.unparsed}
+        problems: list[str] = []
+        parsed_count = 0
+        seen_unparsed: set[str] = set()
+        for path in listed:
+            importing = index._dotted(path) or ""
+            resolved = resolve_cached(path)
+            if resolved in unparsed:
+                if allow_unparsed:
+                    continue
+                problem = unparsed[resolved]
+                seen_unparsed.add(str(resolved))
+                problems.append(f"{path.as_posix()}:{(problem.line if problem.line is not None else 1)}: {problem.kind}: {problem.message}")
+                continue
+            parsed_count += 1
+            for node in imports[resolved]:
+                found = _judge_import(path, node, index, importing, prefixes)
+                if found:
+                    problems.append(found)
+        for path, detail in index.unparsed:
+            if not allow_unparsed and str(resolve_cached(path)) not in seen_unparsed:
+                problems.append(f"{path.as_posix()}:{detail}")
+        return report(problems, parsed_count)
+
+    return FileCheck(listed, visit, finish, min_files=0)
+
+
+def _find_check(scan_roots: Sequence[Path], index: ModuleIndex, *, resolvable_prefixes: Iterable[str]) -> FileCheck:
+    return _scan_check(scan_roots, index, tuple(resolvable_prefixes), lambda problems, _: problems)
+
+
+def _index_check(index: ModuleIndex, roots: Sequence[Path]) -> FileCheck:
+    """The check that fills *index* with the files under *roots*, as its constructor does."""
+    listed = [(path, index._dotted(path)) for root in roots for path in iter_files(Path(root), ("*.py",), exclude=DEFAULT_EXCLUDE)]
+    found: "dict[Path, _FileNames]" = {}
+
+    def visit(parsed: ParsedFile) -> None:
+        dotted = index._dotted(parsed.path)
+        if dotted is not None:
+            found[resolve_cached(parsed.path)] = _file_names(parsed.tree, dotted, is_package=parsed.path.name == "__init__.py")
+
+    def finish(scan: ScanResult) -> None:
+        unparsed = {resolve_cached(problem.path): problem for problem in scan.unparsed}
+        for path, dotted in listed:
+            if dotted is None:
+                continue
+            resolved = resolve_cached(path)
+            if resolved in unparsed:
+                problem = unparsed[resolved]
+                index._add_unparsed(path, dotted, f"{(problem.line if problem.line is not None else 1)}: {problem.kind}: {problem.message}")
+            else:
+                index._add(path, dotted, found[resolved])
+        index._complete()
+
+    return FileCheck([path for path, dotted in listed if dotted is not None], visit, finish, min_files=0)
+
+
+@checked_per_file(_find_check)
 def find_unresolved_from_imports(
     scan_roots: Sequence[Path],
     index: ModuleIndex,
@@ -424,37 +536,7 @@ def find_unresolved_from_imports(
     index that cannot be read or parsed is reported as ``<path>:<line>: unparsable: ...``: its imports, or its
     names, are unknown.
     """
-    return _unresolved(scan_roots, index, tuple(resolvable_prefixes))[0]
-
-
-def _unresolved(scan_roots: Sequence[Path], index: ModuleIndex, prefixes: "tuple[str, ...]", allow_unparsed: bool = False) -> "tuple[list[str], int]":
-    """``(problems, parsed file count)`` for :func:`find_unresolved_from_imports`."""
-    problems: list[str] = []
-    parsed_count = 0
-    seen_unparsed: set[str] = set()
-    for root in scan_roots:
-        for path in iter_files(Path(root), ("*.py",), exclude=DEFAULT_EXCLUDE):
-            importing = index._dotted(path) or ""
-            try:
-                _, tree = parse_source(path)
-            except SourceError as exc:
-                if allow_unparsed:
-                    continue
-                seen_unparsed.add(str(resolve_cached(path)))
-                problems.append(f"{path.as_posix()}:{(exc.line if exc.line is not None else 1)}: {exc.kind}: {exc.message}")
-                continue
-            parsed_count += 1
-            imports = cast("list[ast.ImportFrom]", nodes_of(tree, ast.ImportFrom))
-            if imports:
-                guarded = _guarded_import_ids(tree)
-                for node in imports:
-                    problem = _judge_import(path, tree, node, index, importing, prefixes, guarded)
-                    if problem:
-                        problems.append(problem)
-    for path, detail in index.unparsed:
-        if not allow_unparsed and str(resolve_cached(path)) not in seen_unparsed:
-            problems.append(f"{path.as_posix()}:{detail}")
-    return problems, parsed_count
+    return run_check(_find_check(scan_roots, index, resolvable_prefixes=resolvable_prefixes))
 
 
 def _handler_expects_import_failure(handler: ast.ExceptHandler) -> bool:
@@ -531,6 +613,37 @@ def _at_module_scope(tree: ast.Module, target: ast.ImportFrom) -> bool:
     return any(node is target for node in tree.body)
 
 
+def _assert_check(
+    scan_roots: Sequence[Path],
+    package_roots: Sequence[Path],
+    *,
+    resolvable_prefixes: Iterable[str],
+    allowlist: Iterable[str] = (),
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+) -> FileCheck:
+    import pytest
+
+    index = ModuleIndex([], package_roots)
+
+    def report(found: list[str], parsed_count: int) -> None:
+        problems = [p for p in found if not any(a in p for a in allowlist)]
+        if parsed_count < min_files:
+            pytest.fail(f"only {parsed_count} file(s) parsed under {[str(r) for r in scan_roots]}; expected at least {min_files}. The scan lost its subject.")
+        if problems:
+            pytest.fail(
+                f"{len(problems)} unresolved `from X import Y`:\n  "
+                + "\n  ".join(problems)
+                + "\n\nA module-scope one is an ImportError at COLLECTION -- with pytest-split every shard collects "
+                "the whole tree, so one missing name fails all of them. One inside a function waits for that branch."
+            )
+
+    check = _scan_check(scan_roots, index, tuple(resolvable_prefixes), report, allow_unparsed=allow_unparsed)
+    check.also = (_index_check(index, package_roots),)
+    return check
+
+
+@checked_per_file(_assert_check)
 def assert_all_from_imports_resolve(
     scan_roots: Sequence[Path],
     package_roots: Sequence[Path],
@@ -546,17 +659,13 @@ def assert_all_from_imports_resolve(
     ``allowlist`` entries are matched as substrings of the reported line, for the rare genuinely-dynamic
     target this module's own heuristics cannot see.
     """
-    import pytest
-
-    index = ModuleIndex(package_roots, package_roots)
-    found, parsed_count = _unresolved(scan_roots, index, tuple(resolvable_prefixes), allow_unparsed=allow_unparsed)
-    problems = [p for p in found if not any(a in p for a in allowlist)]
-    if parsed_count < min_files:
-        pytest.fail(f"only {parsed_count} file(s) parsed under {[str(r) for r in scan_roots]}; expected at least {min_files}. The scan lost its subject.")
-    if problems:
-        pytest.fail(
-            f"{len(problems)} unresolved `from X import Y`:\n  "
-            + "\n  ".join(problems)
-            + "\n\nA module-scope one is an ImportError at COLLECTION -- with pytest-split every shard collects "
-            "the whole tree, so one missing name fails all of them. One inside a function waits for that branch."
+    run_check(
+        _assert_check(
+            scan_roots,
+            package_roots,
+            resolvable_prefixes=resolvable_prefixes,
+            allowlist=allowlist,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
         )
+    )

@@ -55,17 +55,18 @@ from __future__ import annotations
 import ast
 import inspect
 import logging
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple, Optional, Union
 
-from ._core import Baseline, EmptyScanError, Finding, ImportAliases, nodes_of, parent_of, scan_python
+from ._core import Baseline, EmptyScanError, Finding, ImportAliases, ParsedFile, ScanResult, nodes_of, parent_of
+from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.outcome import add_note
 from ._core.shared_helpers import final_name
-from ._core.source import spelled_out
-from ._patch_calls import StandIn, stand_ins
-from ._real_functions import FUNCTIONS, Call, Function, Module, Project
+from ._core.source import resolve_cached, spelled_out
+from ._patch_calls import stand_ins
+from ._real_functions import FUNCTIONS, Call, Function, Project, package_of, project_top
 from ._patch_calls import patched_name
 
 logger = logging.getLogger(__name__)
@@ -171,13 +172,30 @@ def describe(params: Sequence[Param]) -> str:
 # ---- static scan ---------------------------------------------------------------------------------------------------
 
 
+class _Stub(NamedTuple):
+    """What is kept of one stub: enough to hold it against the real function and to name it."""
+
+    label: str
+    params: tuple[Param, ...]
+    takes_any_name: bool
+
+
+class _Site(NamedTuple):
+    """One stand-in of a test file, before the real function is looked up."""
+
+    line: int
+    where: str
+    dotted: Optional[str]  # the name that is replaced, None when the source does not tell
+    stub: _Stub
+
+
 class _Misfit(NamedTuple):
     """A stub that has no place for a parameter of what it replaces."""
 
     path: str
     line: int
     where: str
-    stub: StandIn
+    stub: _Stub
     refused: list[tuple[Function, list[str]]]  # each function that the name can be, with the parameters that the stub cannot accept
 
 
@@ -203,25 +221,31 @@ def _where(call: ast.Call, tree: ast.Module) -> str:
     return node.name if isinstance(node, FUNCTIONS) else "<module>"
 
 
-def _findings_in(tree: ast.Module, rel: str, module: Module, project: Project, patchers: frozenset[str]) -> _Judged:
-    aliases = ImportAliases.from_tree(tree, package=module.package or None, scoped=True)
-    misfits: list[_Misfit] = []
-    judged = unexplained = 0
+def _findings_in(tree: ast.Module, rel: str, package: str, patchers: frozenset[str]) -> list[_Site]:  # noqa: ARG001 -- the file that is walked
+    """The stand-ins of one test file, as far as the file alone tells them."""
+    aliases = ImportAliases.from_tree(tree, package=package or None, scoped=True)
+    sites: list[_Site] = []
     for call in nodes_of(tree, ast.Call):
         for replaced, stub in stand_ins(call, tree) if _is_watched(call, patchers) else ():
-            dotted = patched_name(replaced, aliases)
-            real = project.functions(dotted, module.folder) if dotted is not None else []
-            if dotted is not None and not real:
-                unexplained += project.holds(dotted, module.folder)
-            judged += bool(real)
-            refused = [(function, missing_parameters(params_of_node(function.node), params_of_node(stub))) for function in real]
-            if refused and all(missing for _, missing in refused):
-                misfits.append(_Misfit(rel, call.lineno, _where(call, tree), stub, refused))
+            label = "lambda" if isinstance(stub, ast.Lambda) else stub.name
+            kept = _Stub(label, params_of_node(stub), stub.args.kwarg is not None)
+            sites.append(_Site(call.lineno, _where(call, tree), patched_name(replaced, aliases), kept))
+    return sites
+
+
+def _judge(sites: Iterable[_Site], rel: str, folder: Path, project: Project) -> _Judged:
+    misfits: list[_Misfit] = []
+    judged = unexplained = 0
+    for site in sites:
+        dotted = site.dotted
+        real = project.functions(dotted, folder) if dotted is not None else []
+        if dotted is not None and not real:
+            unexplained += project.holds(dotted, folder)
+        judged += bool(real)
+        refused = [(function, missing_parameters(params_of_node(function.node), site.stub.params)) for function in real]
+        if refused and all(missing for _, missing in refused):
+            misfits.append(_Misfit(rel, site.line, site.where, site.stub, refused))
     return _Judged(misfits, judged, unexplained)
-
-
-def _takes_any_name(stub: StandIn) -> bool:
-    return stub.args.kwarg is not None
 
 
 def _still_missing(function: Function, missing: list[str], calls: Sequence[Call]) -> list[str]:
@@ -233,46 +257,81 @@ def _still_missing(function: Function, missing: list[str], calls: Sequence[Call]
 def _as_finding(misfit: _Misfit, calls: Mapping[tuple[Path, int], list[Call]]) -> Optional[Finding]:
     """The finding for *misfit*, None when one of the functions that the name can be takes the stub after all, as its callers call it."""
     refused = misfit.refused
-    if _takes_any_name(misfit.stub):
+    if misfit.stub.takes_any_name:
         refused = [(real, _still_missing(real, missing, calls.get(real.place, []))) for real, missing in refused]
     if not all(missing for _, missing in refused):
         return None
     real, missing = refused[0]
-    label = "lambda" if isinstance(misfit.stub, ast.Lambda) else misfit.stub.name
     return Finding(
         misfit.path,
         misfit.line,
         RULE,
-        f"{misfit.where}: stub {label}{describe(params_of_node(misfit.stub))} replaces {real.name}{describe(params_of_node(real.node))} "
+        f"{misfit.where}: stub {misfit.stub.label}{describe(misfit.stub.params)} replaces {real.name}{describe(params_of_node(real.node))} "
         f"but cannot accept {', '.join(missing)}",
     )
 
 
-def _scan(
+def _scan_check(
     root: Union[str, Path],
+    report: "Callable[[list[Finding], int, int], Any]",
     *,
     patcher_names: Iterable[str],
     package_roots: Iterable[Union[str, Path]],
     min_files: int,
     allow_unparsed: bool,
     use_git: Optional[bool],
-) -> tuple[list[Finding], int, int]:
-    """The findings, sorted by path and line, and the two counts of :class:`_Judged`."""
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    project = Project(scan, root, package_roots=package_roots, allow_unparsed=allow_unparsed, use_git=use_git)
+) -> FileCheck:
+    """The check over the tests under *root*: ``report`` gets the findings, sorted by path and line, and the two counts of :class:`_Judged`.
+
+    The files under *root* are parsed by the pass. The modules that their names lead to, and the production code that calls those, are not known before the
+    walk: :class:`~py_ci_shared._real_functions.Project` reads them when a name leads there."""
+    resolved = resolve_cached(root)
+    top = project_top(resolved)
+    more = [resolve_cached(folder) for folder in package_roots]
     patchers = frozenset(patcher_names)
-    files: list[_Judged] = []
-    for file in scan:
-        text = spelled_out(file.source)
+    sites: "dict[str, list[_Site]]" = {}
+
+    def path_of(rel: str) -> Path:
+        return resolved.joinpath(*rel.split("/"))
+
+    def visit(parsed: ParsedFile) -> None:
+        text = spelled_out(parsed.source)
         if "setattr" in text or "patch" in text:  # a patch site is `<patcher>.setattr(...)` or a `patch...` call: a file spelling neither has none
-            files.append(_findings_in(file.tree, file.rel, project.scanned(file), project, patchers))
-    misfits = [misfit for judged in files for misfit in judged.misfits]
-    calls = project.calls_of(real for misfit in misfits if _takes_any_name(misfit.stub) for real, _ in misfit.refused)
-    found = [finding for finding in (_as_finding(misfit, calls) for misfit in misfits) if finding is not None]
-    return sorted(found, key=lambda f: (f.path, f.line)), sum(one.judged for one in files), sum(one.unexplained for one in files)
+            sites[parsed.rel] = _findings_in(parsed.tree, parsed.rel, package_of(path_of(parsed.rel), top, more), patchers)
+
+    def finish(scan: ScanResult) -> Any:
+        scan.assert_ok(allow_unparsed=allow_unparsed)
+        project = Project(scan, root, package_roots=more, allow_unparsed=allow_unparsed, use_git=use_git)
+        files = [_judge(sites[file.rel], file.rel, path_of(file.rel).parent, project) for file in scan.files if file.rel in sites]
+        misfits = [misfit for judged in files for misfit in judged.misfits]
+        calls = project.calls_of(real for misfit in misfits if misfit.stub.takes_any_name for real, _ in misfit.refused)
+        found = [finding for finding in (_as_finding(misfit, calls) for misfit in misfits) if finding is not None]
+        return report(sorted(found, key=lambda f: (f.path, f.line)), sum(one.judged for one in files), sum(one.unexplained for one in files))
+
+    return FileCheck(root, visit, finish, min_files=min_files, use_git=use_git, keep_files=True)
 
 
+def _find_check(
+    root: Union[str, Path],
+    *,
+    patcher_names: Iterable[str] = DEFAULT_PATCHER_NAMES,
+    package_roots: Iterable[Union[str, Path]] = (),
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    return _scan_check(
+        root,
+        lambda found, judged, unexplained: found,
+        patcher_names=patcher_names,
+        package_roots=package_roots,
+        min_files=min_files,
+        allow_unparsed=allow_unparsed,
+        use_git=use_git,
+    )
+
+
+@checked_per_file(_find_check)
 def find_stub_signature_parity(
     root: Union[str, Path],
     *,
@@ -288,9 +347,50 @@ def find_stub_signature_parity(
     ``pyproject.toml``, and in *package_roots*, which are more folders that imports start from. Raises ``EmptyScanError`` when fewer than *min_files* files
     parsed and ``UnparsedFilesError`` for a file that cannot be read or parsed (unless *allow_unparsed*), one that a patch leads to included: a gate that
     cannot read the code must not pass it."""
-    return _scan(root, patcher_names=patcher_names, package_roots=package_roots, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)[0]
+    return run_check(
+        _find_check(root, patcher_names=patcher_names, package_roots=package_roots, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
+    )
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    patcher_names: Iterable[str] = DEFAULT_PATCHER_NAMES,
+    package_roots: Iterable[Union[str, Path]] = (),
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: bool = False,
+    min_files: int = 1,
+    min_judged: int = 0,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    def judge(found: list[Finding], judged: int, unexplained: int) -> None:
+        if judged < min_judged:
+            raise EmptyScanError(
+                f"only {judged} stub(s) under {root} could be held against the real function, expected at least {min_judged}: check package_roots, the folders "
+                "that the imports of the tests start from"
+            )
+        guidance = "give the stub the missing parameters (or **kwargs), so a new argument of the real callable reaches the test as a failure"
+        if baseline_path is not None:
+            baseline = Baseline(baseline_path, gate="stub_signature_parity", refresh_command="PY_CI_SHARED_REFRESH=stub_signature_parity")
+            baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
+        elif found:
+            raise AssertionError(f"{len(found)} stub-signature-parity finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+        others = f", {unexplained} more replace something of the project that is no plain def" if unexplained else ""
+        add_note(f"{judged} stub(s) held against the real function{others}")
+
+    return _scan_check(
+        root,
+        judge,
+        patcher_names=patcher_names,
+        package_roots=package_roots,
+        min_files=min_files,
+        allow_unparsed=allow_unparsed,
+        use_git=use_git,
+    )
+
+
+@checked_per_file(_assert_check)
 def assert_stub_signature_parity(
     root: Union[str, Path],
     *,
@@ -308,19 +408,16 @@ def assert_stub_signature_parity(
 
     *min_judged* is how many stubs have to be held against a real function at least: with fewer the gate does not reach the code that the tests
     replace. How many there were is said beside the PASS."""
-    found, judged, unexplained = _scan(
-        root, patcher_names=patcher_names, package_roots=package_roots, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git
-    )
-    if judged < min_judged:
-        raise EmptyScanError(
-            f"only {judged} stub(s) under {root} could be held against the real function, expected at least {min_judged}: check package_roots, the folders "
-            "that the imports of the tests start from"
+    run_check(
+        _assert_check(
+            root,
+            patcher_names=patcher_names,
+            package_roots=package_roots,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            min_files=min_files,
+            min_judged=min_judged,
+            allow_unparsed=allow_unparsed,
+            use_git=use_git,
         )
-    guidance = "give the stub the missing parameters (or **kwargs), so a new argument of the real callable reaches the test as a failure"
-    if baseline_path is not None:
-        baseline = Baseline(baseline_path, gate="stub_signature_parity", refresh_command="PY_CI_SHARED_REFRESH=stub_signature_parity")
-        baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
-    elif found:
-        raise AssertionError(f"{len(found)} stub-signature-parity finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
-    others = f", {unexplained} more replace something of the project that is no plain def" if unexplained else ""
-    add_note(f"{judged} stub(s) held against the real function{others}")
+    )

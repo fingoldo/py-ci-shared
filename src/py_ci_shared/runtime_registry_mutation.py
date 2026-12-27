@@ -26,12 +26,14 @@ Usage from a repository's meta tests::
 from __future__ import annotations
 
 import ast
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
-from ._core import ImportAliases, ParsedFile, child_nodes, scan_python
+from ._core import ImportAliases, ParsedFile, ScanResult, child_nodes
 from ._core.node_index import walk as _fast_walk
+from ._core.perfile import FileCheck, checked_per_file, listed_check, run_check
 from ._core.source import spelled_out
 from ._core.shared_helpers import assigned_names, is_main_guard
 from ._core.vocabulary import MAPPING_CONSTRUCTORS, MAPPING_MUTATORS
@@ -159,7 +161,7 @@ def _statement_helpers(node: ast.AST, aliases: ImportAliases, rel: str) -> list[
     return [h for h in found if h]
 
 
-def _runs_at_import(func: _FunctionNode, rel: str, in_class: bool, helpers: list[_Helper]) -> bool:
+def _runs_at_import(func: "Union[_FunctionNode, _FunctionFacts]", rel: str, in_class: bool, helpers: list[_Helper]) -> bool:
     mine = _module_path(rel)
     for h in helpers:
         if h.name != func.name:
@@ -189,10 +191,12 @@ def _registry_names(node: ast.expr, registries: set[str], local_aliases: Mapping
     return None
 
 
-def _writes_in(func: ast.AST, registries: set[str], local_aliases: Optional[Mapping[str, str]] = None) -> list[tuple[int, str]]:
-    """``(line, registry)`` for every write to one of ``registries`` inside ``func`` (not in nested defs)."""
+def _writes_in(
+    func: ast.AST, registries: set[str], local_aliases: Optional[Mapping[str, str]] = None, name_of: "Callable[..., Any]" = _registry_names
+) -> "list[tuple[int, Any]]":
+    """``(line, name_of(written object))`` for every write inside ``func`` (not in nested defs) whose object *name_of* recognises; by default the registry."""
     aliases = local_aliases or {}
-    hits: list[tuple[int, str]] = []
+    hits: list[tuple[int, Any]] = []
     stack = list(child_nodes(func))
     while stack:
         node = stack.pop()
@@ -200,11 +204,11 @@ def _writes_in(func: ast.AST, registries: set[str], local_aliases: Optional[Mapp
             continue
         stack.extend(child_nodes(node))
         if isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            reg = _registry_names(node.value, registries, aliases)
+            reg = name_of(node.value, registries, aliases)
             if reg:
                 hits.append((node.lineno, reg))
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in _MUTATORS:
-            reg = _registry_names(node.func.value, registries, aliases)
+            reg = name_of(node.func.value, registries, aliases)
             if reg:
                 hits.append((node.lineno, reg))
     return hits
@@ -243,50 +247,147 @@ def _called_names(func: _FunctionNode) -> set[str]:
     return {n.func.id for n in _fast_walk(func) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
 
 
-def _writes(parsed: list[ParsedFile]) -> list[RegistryWrite]:
+def _candidate_name(node: ast.expr, _registries: set[str], local_aliases: Mapping[str, str]) -> "Optional[tuple[Optional[str], Optional[str]]]":
+    """What *node* refers to if the corpus turns out to have a registry by that name: ``(its own name, the name it was imported as)``."""
+    if isinstance(node, ast.Name):
+        direct = node.id if "REGISTRY" in node.id.upper() else None
+        aliased = local_aliases.get(node.id)
+        return (direct, aliased) if direct or aliased else None
+    if isinstance(node, ast.Attribute) and "REGISTRY" in node.attr.upper():
+        return node.attr, None
+    return None
+
+
+class _RegistryLike(set):
+    """The names a registry could have; which of them are registries is known once every file has been read."""
+
+    def __contains__(self, name: object) -> bool:
+        return isinstance(name, str) and "REGISTRY" in name.upper()
+
+
+@dataclass(frozen=True)
+class _FunctionFacts:
+    name: str
+    in_class: bool
+    outer: "tuple[int, ...]"  # indices of the enclosing functions of the same file
+    called: "set[str]"
+    writes: "list[tuple[int, tuple[Optional[str], Optional[str]]]]"  # (line, (own name, imported name))
+
+
+@dataclass(frozen=True)
+class _FileFacts:
+    rel: str
+    registries: "set[str]"
+    helpers: "list[_Helper]"
+    functions: "list[_FunctionFacts]"
+
+
+def _file_facts(parsed: ParsedFile) -> _FileFacts:
+    tree = parsed.tree
+    helpers = _import_time_helpers([(parsed.rel, tree)])  # of every file: an import-time caller need not mention a registry
+    # A write names the registry (or an alias bound by an import that names it): a file that never spells one has neither a registry nor a write.
+    if "REGISTRY" not in spelled_out(parsed.source).upper():
+        return _FileFacts(parsed.rel, set(), helpers, [])
+    aliases = _import_aliases_of(tree, _RegistryLike())
+    functions = list(_functions(tree))
+    position = {id(func): number for number, (func, _, _) in enumerate(functions)}
+    facts = [
+        _FunctionFacts(
+            func.name,
+            in_class,
+            tuple(position[id(o)] for o in outer),
+            _called_names(func),
+            _writes_in(func, set(), aliases, name_of=_candidate_name),
+        )
+        for func, in_class, outer in functions
+    ]
+    return _FileFacts(parsed.rel, _module_registries(tree), helpers, facts)
+
+
+def _writes(files: "list[_FileFacts]") -> list[RegistryWrite]:
     # A registry is usually written through an import (``from .registry import _REGISTRY``), so every module-level
     # ``*REGISTRY*`` dict defined anywhere in the scanned files counts in every file.
-    registries: set[str] = set().union(*(_module_registries(f.tree) for f in parsed)) if parsed else set()
+    registries: set[str] = set().union(*(f.registries for f in files)) if files else set()
     writes: list[RegistryWrite] = []
     if not registries:
         return writes
     helpers_by_name: dict[str, list[_Helper]] = {}
-    for helper in _import_time_helpers((f.rel, f.tree) for f in parsed):
-        helpers_by_name.setdefault(helper.name, []).append(helper)
-    for f in parsed:
-        text = spelled_out(f.source)
-        if not any(registry in text for registry in registries):
-            continue  # a write names the registry (or an alias bound by an import that names it): a file that never spells one has none
-        local_aliases = _import_aliases_of(f.tree, registries)
-        functions = list(_functions(f.tree))
+    for one in files:
+        for helper in one.helpers:
+            helpers_by_name.setdefault(helper.name, []).append(helper)
+    for f in files:
+        functions = f.functions
         # A decorator factory's inner function runs when the (import-time) factory applies it, and so does a function of
         # this module that such code calls (``deco`` calls ``_record``): both are exempt, transitively.
-        exempt: set[int] = {id(func) for func, in_class, _ in functions if _runs_at_import(func, f.rel, in_class, helpers_by_name.get(func.name, []))}
+        exempt = {n for n, func in enumerate(functions) if _runs_at_import(func, f.rel, func.in_class, helpers_by_name.get(func.name, []))}
         changed = True
         while changed:
             changed = False
-            called = set().union(*(_called_names(func) for func, _, _ in functions if id(func) in exempt))
-            for func, in_class, outer in functions:
-                if id(func) not in exempt and (any(id(o) in exempt for o in outer) or (not in_class and func.name in called)):
-                    exempt.add(id(func))
+            called = set().union(*(functions[n].called for n in exempt))
+            for n, func in enumerate(functions):
+                if n not in exempt and (any(o in exempt for o in func.outer) or (not func.in_class and func.name in called)):
+                    exempt.add(n)
                     changed = True
-        for func, _, _ in functions:
-            if id(func) in exempt:
+        for n, func in enumerate(functions):
+            if n in exempt:
                 continue
-            writes += [RegistryWrite(f.rel, func.name, line, reg) for line, reg in _writes_in(func, registries, local_aliases)]
+            for line, (own, imported) in func.writes:
+                registry = own if own in registries else imported if imported in registries else None
+                if registry is not None:
+                    writes.append(RegistryWrite(f.rel, func.name, line, registry))
     return sorted(writes, key=lambda w: (w.path, w.lineno))
 
 
+def _facts_check(files: Iterable[Path], repo_root: Path, report: "Callable[[list[Any], ScanResult], Any]", min_files: int) -> FileCheck:
+    return listed_check([Path(p) for p in files], lambda parsed: [_file_facts(parsed)], report, min_files=min_files, rel_root=repo_root)
+
+
+def _find_check(files: Iterable[Path], repo_root: Path, *, allow_unparsed: bool = False) -> FileCheck:
+    def report(facts: "list[_FileFacts]", scan: ScanResult) -> "list[RegistryWrite]":
+        if not allow_unparsed:
+            scan.check_unparsed()
+        return _writes(facts)
+
+    return _facts_check(files, repo_root, report, 1)
+
+
+def _assert_check(files: Iterable[Path], repo_root: Path, replay_writers: Mapping[str, str], min_files: int = 1, allow_unparsed: bool = False) -> FileCheck:
+    def report(facts: "list[_FileFacts]", scan: ScanResult) -> None:
+        try:
+            scan.check_floor()
+        except AssertionError as exc:
+            raise AssertionError(f"the scan lost its subject: {exc}") from exc
+        if not allow_unparsed:
+            scan.check_unparsed()
+        empty = sorted(k for k, v in replay_writers.items() if not str(v).strip())
+        if empty:
+            raise AssertionError(f"replay writers need a reason: {empty}")
+        writes = _writes(facts)
+        bad = [w for w in writes if w.function not in replay_writers]
+        stale = sorted(set(replay_writers) - {w.function for w in writes})
+        msgs = []
+        if bad:
+            msgs.append(
+                "runtime writes to a module registry with no load-time replay (the entry will be missing in any other "
+                "process that loads an object naming it): " + "; ".join(map(repr, bad))
+            )
+        if stale:
+            msgs.append(f"listed replay writers that no longer write a registry: {stale}")
+        if msgs:
+            raise AssertionError("\n".join(msgs))
+
+    return _facts_check(files, repo_root, report, min_files)
+
+
+@checked_per_file(_find_check)
 def find_runtime_registry_writes(files: Iterable[Path], repo_root: Path, *, allow_unparsed: bool = False) -> list[RegistryWrite]:
     """Every function-scope write to a module-level ``*REGISTRY*`` dict (defined in any scanned file), outside
     import-time helpers and the functions nested in them. A file outside *repo_root* is keyed by its absolute path.
     Raises ``UnparsedFilesError`` (an ``AssertionError``) when a file cannot be parsed, unless *allow_unparsed*."""
-    scan = scan_python([Path(p) for p in files], root=repo_root)
-    if not allow_unparsed:
-        scan.check_unparsed()
-    return _writes(scan.files)
+    return run_check(_find_check(files, repo_root, allow_unparsed=allow_unparsed))
 
 
+@checked_per_file(_assert_check)
 def assert_writes_have_replay(
     files: Iterable[Path], repo_root: Path, replay_writers: Mapping[str, str], min_files: int = 1, allow_unparsed: bool = False
 ) -> None:
@@ -296,27 +397,4 @@ def assert_writes_have_replay(
     rejected, and a listed writer that no longer writes anything must be removed. Fewer than *min_files* PARSED files
     fails; a file that cannot be parsed fails too, unless *allow_unparsed*.
     """
-    scan = scan_python([Path(p) for p in files], root=repo_root)
-    scan.min_files = min_files
-    try:
-        scan.check_floor()
-    except AssertionError as exc:
-        raise AssertionError(f"the scan lost its subject: {exc}") from exc
-    if not allow_unparsed:
-        scan.check_unparsed()
-    empty = sorted(k for k, v in replay_writers.items() if not str(v).strip())
-    if empty:
-        raise AssertionError(f"replay writers need a reason: {empty}")
-    writes = _writes(scan.files)
-    bad = [w for w in writes if w.function not in replay_writers]
-    stale = sorted(set(replay_writers) - {w.function for w in writes})
-    msgs = []
-    if bad:
-        msgs.append(
-            "runtime writes to a module registry with no load-time replay (the entry will be missing in any other "
-            "process that loads an object naming it): " + "; ".join(map(repr, bad))
-        )
-    if stale:
-        msgs.append(f"listed replay writers that no longer write a registry: {stale}")
-    if msgs:
-        raise AssertionError("\n".join(msgs))
+    run_check(_assert_check(files, repo_root, replay_writers, min_files, allow_unparsed))

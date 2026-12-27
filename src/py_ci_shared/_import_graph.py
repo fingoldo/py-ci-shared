@@ -5,6 +5,8 @@ declares (``[project.dependencies]`` and each extra).
 
 from __future__ import annotations
 
+import ast
+import copy
 import functools
 from collections import deque
 from collections.abc import Container, Iterable, Iterator, Mapping
@@ -176,12 +178,30 @@ class Sources:
     """Reads each file of the repository once. A file that cannot be read goes to *unreadable* and loads nothing."""
 
     _KEPT = 64  # whole readers, each of which holds the syntax tree of its file
+    _closed = False  # set on the probe of :meth:`settled`, which must not read a file
 
     def __init__(self, index: ModuleIndex, unreadable: Callable[[Path, SourceError], None]) -> None:
         self._index = index  # in which a flag of another file is looked up
         self._unreadable = unreadable
         self._loads: dict[tuple[Path, bool], Loads] = {}
         self._readers: dict[tuple[Path, bool], Optional[ModuleReader]] = {}
+
+    def seed(self, path: Path, loads: Loads) -> None:
+        """Take what a file loads from somebody who read it already, so that it is not parsed here."""
+        self._loads[path, False] = loads
+
+    def settled(self, path: Path, source: str, tree: ast.Module, env_of: "Callable[[Sources], Env]") -> Optional[Loads]:
+        """What the file of *tree* loads, with each guard decided now for the environment ``env_of(sources)``, so that neither the tree nor the reader has to
+        be kept. None when a guard asks another file of the repository (a flag set there, or whether it loads): that one is not known yet."""
+        probe = Sources(self._index, self._unreadable)
+        probe._closed = True
+        reader = read_module(path, source, tree, probe.foreign)
+        env = env_of(probe)
+        try:
+            imports = tuple(imp if imp.marked else imp._replace(when=_constant(imp.when(env))) for imp in reader.imports)
+        except _AnotherFile:
+            return None
+        return Loads(imports, frozenset(reader.stubs))
 
     def loads(self, path: Path, pytest_file: bool = False) -> Loads:
         key = (path, pytest_file)
@@ -193,6 +213,8 @@ class Sources:
     def reader(self, path: Path, pytest_file: bool = False) -> Optional[ModuleReader]:
         key = (path, pytest_file)
         if key not in self._readers:
+            if self._closed:
+                raise _AnotherFile
             reader = None
             try:
                 source, tree = parse_source(path)
@@ -212,6 +234,14 @@ class Sources:
         """The reader of the module that *path* names, for a flag that is imported from there."""
         file = self._index.module_file(path, level, module)
         return self.reader(file) if file is not None else None
+
+
+class _AnotherFile(Exception):  # noqa: N818 - no error: a guard cannot be decided from one file
+    pass
+
+
+def _constant(level: int) -> "Callable[[Env], int]":
+    return lambda _: level
 
 
 class Needed(NamedTuple):
@@ -254,6 +284,12 @@ class Loader:
         self._env = Env(python, system, self.has, False, exact)
         self._steps: dict[tuple[Path, bool, bool], tuple[list[Needed], list[Path]]] = {}
         self._works: dict[Path, Optional[bool]] = {}
+
+    def env_with(self, sources: Sources) -> Env:
+        """The environment of a file that is not run by itself, in which the files that a question leads to are read through *sources*."""
+        other = copy.copy(self)
+        other._sources, other._steps, other._works = sources, {}, {}
+        return Env(self._env.python, self._env.system, other.has, False, self._env.exact)
 
     def load(self, starts: Iterable[Path], *, main: Optional[Path] = None, pytest_files: Container[Path] = ()) -> Loading:
         """Load *starts* one after the other. *main* is the one of them that is run, *pytest_files* are read as pytest does."""

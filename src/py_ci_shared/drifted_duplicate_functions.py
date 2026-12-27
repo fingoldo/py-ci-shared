@@ -27,13 +27,15 @@ from ._core.outcome import entries_word
 
 import ast
 import difflib
+import pickle
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
-from typing import Union
+from typing import NamedTuple, Union
 
-from ._core.scan import scan_roots_excluding
-from ._core import ScanResult
+from ._core import ParsedFile, ScanResult
+from ._core.perfile import FileCheck, checked_per_file, listed_check, run_check
+from ._core.scan import files_under_roots_excluding
 
 __all__ = [
     "DriftGroup",
@@ -183,25 +185,55 @@ def _under_roots(path: Path, roots: Sequence[Path]) -> Path:
     return Path(path.name)
 
 
-def _groups_from(scan: ScanResult, similarity: float, roots: Sequence[Path] = ()) -> list[DriftGroup]:
-    groups: dict[tuple[str, str], list[tuple[Path, int, _FunctionNode]]] = defaultdict(list)
-    for parsed in scan:
-        for node in _module_level_functions(parsed.tree):
-            groups[(node.name, _signature_key(node))].append((Path(parsed.path), node.lineno, node))
+class _Function(NamedTuple):
+    """One module-level function as kept for the verdict: its body as bytes (or, too deep to pickle, already rendered), rendered only if a namesake exists."""
+
+    name: str
+    signature: str
+    path: Path
+    line: int
+    body: "Union[bytes, str]"
+
+
+def _functions_of(parsed: ParsedFile) -> "Iterator[_Function]":
+    for node in _module_level_functions(parsed.tree):
+        try:
+            body: "Union[bytes, str]" = pickle.dumps(node, pickle.HIGHEST_PROTOCOL)
+        except RecursionError:
+            body = _body_dump(node)
+        yield _Function(node.name, _signature_key(node), Path(parsed.path), node.lineno, body)
+
+
+def _rendered(function: _Function) -> str:
+    return function.body if isinstance(function.body, str) else _body_dump(pickle.loads(function.body))  # bytes this process wrote itself a moment ago
+
+
+def _groups_from(functions: "list[_Function]", similarity: float, roots: Sequence[Path] = ()) -> list[DriftGroup]:
+    groups: dict[tuple[str, str], list[_Function]] = defaultdict(list)
+    for function in functions:
+        groups[(function.name, function.signature)].append(function)
 
     found: list[DriftGroup] = []
     for (name, _signature), members in groups.items():
         if len(members) < 2:
             continue  # nothing to drift from: its body is never rendered (rendering every function of a 3,500-module tree was the cost of this gate)
-        dumps = [_body_dump(node) for _, _, node in members]
+        dumps = [_rendered(member) for member in members]
         if len(set(dumps)) == 1:
             continue
         best = _best_pair_ratio(dumps, similarity)
         if best >= similarity:
-            found.append(DriftGroup(name, [(_under_roots(p, roots), line) for p, line, _ in members], best, len(set(dumps))))  # the display path only for a reported group
+            found.append(
+                DriftGroup(name, [(_under_roots(m.path, roots), m.line) for m in members], best, len(set(dumps)))
+            )  # the display path only for a reported group
     return sorted(found, key=lambda g: (-g.similarity, g.name))
 
 
+def _find_check(roots: Sequence[Path], exclude: Iterable[str] = (), similarity: float = _DEFAULT_SIMILARITY) -> FileCheck:
+    files = files_under_roots_excluding(roots, exclude)
+    return listed_check(files, _functions_of, lambda functions, _scan: _groups_from(functions, similarity, roots))
+
+
+@checked_per_file(_find_check)
 def find_drifted_duplicate_functions(
     roots: Sequence[Path],
     exclude: Iterable[str] = (),
@@ -213,9 +245,54 @@ def find_drifted_duplicate_functions(
     different function, not a copy that drifted. A changed default is drift, not a different signature.
     Files that cannot be parsed are not reported here; :func:`assert_no_drifted_duplicate_functions` fails on them.
     """
-    return _groups_from(scan_roots_excluding(roots, exclude), similarity, roots)
+    return run_check(_find_check(roots, exclude, similarity))
 
 
+def _assert_check(
+    roots: Sequence[Path],
+    exclude: Iterable[str] = (),
+    similarity: float = _DEFAULT_SIMILARITY,
+    allow: Iterable[str] = (),
+    *,
+    min_files: int = 1,
+) -> FileCheck:
+    allowed = {entry.strip() for entry in allow if entry.strip()}
+
+    def report(functions: "list[_Function]", scan: ScanResult) -> None:
+        every = _groups_from(functions, similarity, roots)
+        found = [g for g in every if g.name not in allowed]
+        stale = sorted(allowed - {g.name for g in every})
+        newline = chr(10)
+        problems: list[str] = []
+        try:
+            scan.check_floor()
+        except AssertionError as exc:
+            problems.append(str(exc))
+        if scan.unparsed:
+            problems.append(
+                f"{len(scan.unparsed)} file(s) could not be parsed, so they were not compared:" + "".join(f"{newline}  {p.render()}" for p in scan.unparsed)
+            )
+        if found:
+            listing = newline.join(str(g) for g in found)
+            problems.append(
+                newline.join(
+                    [
+                        f"{len(found)} function(s) exist as near-identical copies that have drifted apart.",
+                        "  Nothing forces copies to stay in step, so a fix reaches whichever ones the author opened.",
+                        "  Consolidate into one implementation the others import, or add the name to `allow` with a reason.",
+                        listing,
+                    ]
+                )
+            )
+        if stale:
+            problems.append(f"{len(stale)} `allow` {entries_word(len(stale))} no longer name a drifted group; remove them: {stale}")
+        if problems:
+            raise AssertionError(newline.join(problems))
+
+    return listed_check(files_under_roots_excluding(roots, exclude), _functions_of, report, min_files=min_files)
+
+
+@checked_per_file(_assert_check)
 def assert_no_drifted_duplicate_functions(
     roots: Sequence[Path],
     exclude: Iterable[str] = (),
@@ -231,35 +308,4 @@ def assert_no_drifted_duplicate_functions(
     entry that no longer names a drifted group fails too, as do unparsable files and a scan with fewer than
     *min_files* parsed files.
     """
-    allowed = {entry.strip() for entry in allow if entry.strip()}
-    scan = scan_roots_excluding(roots, exclude)
-    scan.min_files = min_files
-    every = _groups_from(scan, similarity, roots)
-    found = [g for g in every if g.name not in allowed]
-    stale = sorted(allowed - {g.name for g in every})
-    newline = chr(10)
-    problems: list[str] = []
-    try:
-        scan.check_floor()
-    except AssertionError as exc:
-        problems.append(str(exc))
-    if scan.unparsed:
-        problems.append(
-            f"{len(scan.unparsed)} file(s) could not be parsed, so they were not compared:" + "".join(f"{newline}  {p.render()}" for p in scan.unparsed)
-        )
-    if found:
-        listing = newline.join(str(g) for g in found)
-        problems.append(
-            newline.join(
-                [
-                    f"{len(found)} function(s) exist as near-identical copies that have drifted apart.",
-                    "  Nothing forces copies to stay in step, so a fix reaches whichever ones the author opened.",
-                    "  Consolidate into one implementation the others import, or add the name to `allow` with a reason.",
-                    listing,
-                ]
-            )
-        )
-    if stale:
-        problems.append(f"{len(stale)} `allow` {entries_word(len(stale))} no longer name a drifted group; remove them: {stale}")
-    if problems:
-        raise AssertionError(newline.join(problems))
+    run_check(_assert_check(roots, exclude, similarity, allow, min_files=min_files))

@@ -4,6 +4,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.32)
 
+- `import_cycles.import_graph_check(src_root, package, finish)`: the load-time import graph as a per-file check, so a shared pass parses each module once.
+
 - **New gate `eager_log_format`**: a logger.debug or logger.info call formats its message before the level is checked. Moved from mlframe.
 
 - **New gate `module_level_logging_disable`**: a test module calls logging.disable at import time and never restores it. Moved from mlframe.

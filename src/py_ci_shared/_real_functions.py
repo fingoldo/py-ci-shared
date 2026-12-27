@@ -45,6 +45,12 @@ def project_top(root: Path) -> Path:
     return root.parent if root.name in TEST_DIR_NAMES else root
 
 
+def package_of(path: Path, top: Path, more: "Iterable[Path]") -> str:
+    """What the relative imports of the file at *path* start from: its folder, from the project top or one of the further import folders."""
+    base = next((folder for folder in (top, *more) if folder in path.parents), path.parent)
+    return ".".join(path.parent.relative_to(base).parts)
+
+
 @dataclass(frozen=True)
 class Module:
     """A file of the project: one that the gate scans, or one that a name of the tests leads to."""
@@ -216,8 +222,7 @@ class Project:
     # ---- modules ----------------------------------------------------------------------------------------------------
 
     def _package(self, path: Path) -> str:
-        base = next((folder for folder in (self.top, *self._more) if folder in path.parents), path.parent)
-        return ".".join(path.parent.relative_to(base).parts)
+        return package_of(path, self.top, self._more)
 
     def _module_at(self, path: Path) -> Module:
         if path not in self._modules:
