@@ -1,0 +1,6 @@
+import logging
+
+
+def test_x():
+    logging.disable(logging.CRITICAL)
+    logging.disable(logging.NOTSET)

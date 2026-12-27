@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Iterator
 from pathlib import Path
 
 from .._core.aliases import ImportAliases
 from .._core.node_index import nodes_of
 from .._core.shared_helpers import argument, assigned_names, constant_of
 from .._core.unparse import unparse_stable
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _own_nodes, _line_text, _read_src_lines, _safe_parse
+from ._base import walk_nodes, walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _own_nodes, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["scan_readonly_to_numpy_mutation"]
 
@@ -50,6 +51,27 @@ def _risky_to_numpy_names(func_node: ast.AST, tree: ast.Module) -> set[str]:
     return risky_names
 
 
+def _uncopied_targets(tree: ast.Module, aliases: ImportAliases) -> "Iterator[tuple[ast.Call, ast.expr]]":
+    """Each in-place mutator call of *tree* with the uncopied ``.to_numpy()`` view it writes into."""
+    inherited: "dict[int, set[str]]" = {}  # names a closure reads from the functions around it
+    for func_node in walk_tree(tree):
+        if not isinstance(func_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        rebound = {name for node in _own_nodes(func_node) for name, _value in assigned_names(node)}
+        risky_names = _risky_to_numpy_names(func_node, tree) | (inherited.get(id(func_node), set()) - rebound)
+        for inner in walk_nodes(func_node):
+            if inner is not func_node and isinstance(inner, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                inherited.setdefault(id(inner), set()).update(risky_names)
+        for node in _own_nodes(func_node):
+            if not isinstance(node, ast.Call):
+                continue
+            target = _mutated_argument(node, aliases)
+            if isinstance(target, ast.Name) and target.id in risky_names:
+                yield node, target
+            elif isinstance(target, ast.Call) and _is_to_numpy_call_without_copy(target, tree):
+                yield node, target
+
+
 def scan_readonly_to_numpy_mutation(
     root: Path,
     exclude_dirs: frozenset[str] = _DEFAULT_EXCLUDE_DIRS,
@@ -77,30 +99,17 @@ def scan_readonly_to_numpy_mutation(
             continue  # a finding needs an in-place mutator somewhere in the module
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
-        for func_node in walk_tree(tree):
-            if not isinstance(func_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            risky_names = _risky_to_numpy_names(func_node, tree)
-            for node in _own_nodes(func_node):
-                if not isinstance(node, ast.Call):
-                    continue
-                target = _mutated_argument(node, aliases)
-                if isinstance(target, ast.Name):
-                    uncopied = target.id in risky_names
-                else:
-                    uncopied = isinstance(target, ast.Call) and _is_to_numpy_call_without_copy(target, tree)
-                if target is None or not uncopied:
-                    continue
-                findings.append(Finding(
-                    check="readonly_to_numpy_mutation",
-                    severity="P2",
-                    file=rel,
-                    line=node.lineno,
-                    snippet=_line_text(src_lines, node.lineno),
-                    detail=(
-                        f"`{unparse_stable(target)}` came from an uncopied `.to_numpy()` and is passed to an in-place "
-                        f"numpy mutator; under pandas Copy-on-Write this raises `ValueError: underlying "
-                        f"array is read-only`. Use `.to_numpy(copy=True)`."
-                    ),
-                ))
+        for node, target in _uncopied_targets(tree, aliases):
+            findings.append(Finding(
+                check="readonly_to_numpy_mutation",
+                severity="P2",
+                file=rel,
+                line=node.lineno,
+                snippet=_line_text(src_lines, node.lineno),
+                detail=(
+                    f"`{unparse_stable(target)}` came from an uncopied `.to_numpy()` and is passed to an in-place "
+                    f"numpy mutator; under pandas Copy-on-Write this raises `ValueError: underlying "
+                    f"array is read-only`. Use `.to_numpy(copy=True)`."
+                ),
+            ))
     return findings

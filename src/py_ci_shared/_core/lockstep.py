@@ -125,6 +125,14 @@ def _run_batch(batch: "Mapping[str, Callable[[], Any]]", per_file: "Mapping[str,
     return outcomes
 
 
+_passes = [0]
+
+
+def passes_run() -> int:
+    """How many batches of shared checks this process has run."""
+    return _passes[0]
+
+
 class SharedPass:
     """Gates registered up front and run together, in step, the first time any of their results is asked for.
 
@@ -156,6 +164,7 @@ class SharedPass:
             if name not in self._done:
                 wanted = self._wanted
                 batch = {key: self._pending.pop(key) for key in list(self._pending) if wanted is None or key in wanted or key == name}
+                _passes[0] += 1
                 self._done.update(_run_batch(batch, self._per_file))
             return cast("_T", self._done[name].result())
 

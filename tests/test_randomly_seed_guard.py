@@ -135,3 +135,40 @@ def test_reseeders_are_still_bounded_when_randomly_is_running(monkeypatch: pytes
     pytest_randomly.entrypoint_reseeds[0](2**32 + 7)
 
     assert seen == [7]
+
+
+class _HeavyEntryPoint:
+    """A registered reseeder of a library that is expensive to import."""
+
+    value = "some_heavy_library.util:fix_random_seed"
+
+    def __init__(self) -> None:
+        self.loads = 0
+        self.seen: list[int] = []
+
+    def load(self):
+        self.loads += 1
+        return self.seen.append
+
+
+@pytest.mark.parametrize("in_use", ["some_heavy_library", "torch"])
+def test_a_reseeder_is_loaded_only_once_a_library_it_seeds_is_in_use(monkeypatch: pytest.MonkeyPatch, in_use: str) -> None:
+    """Loading thinc's reseeder put torch and cupy, 1.1 GB, into every test run of a repository that uses neither."""
+    import sys
+
+    entry_point = _HeavyEntryPoint()
+    for name in ("some_heavy_library", *randomly_seed_guard._SEEDED_LIBRARIES):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    monkeypatch.setattr(pytest_randomly, "entrypoint_reseeds", None)
+    monkeypatch.setattr(randomly_seed_guard, "_entry_points_in", lambda group: [entry_point])
+
+    assert randomly_seed_guard.bound_randomly_reseeders()
+    (reseed,) = pytest_randomly.entrypoint_reseeds
+    reseed(1)
+    assert entry_point.loads == 0
+
+    monkeypatch.setitem(sys.modules, in_use, pytest)
+    reseed(2**32 + 3)
+    reseed(4)
+    assert entry_point.loads == 1
+    assert entry_point.seen == [3, 4]

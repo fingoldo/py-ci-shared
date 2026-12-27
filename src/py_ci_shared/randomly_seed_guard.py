@@ -13,6 +13,7 @@ seed the same way pytest-randomly already does for numpy, so ordering and per-te
 from __future__ import annotations
 
 import logging
+import sys
 from collections.abc import Callable
 from importlib.metadata import EntryPoint, entry_points
 from typing import Any
@@ -37,6 +38,28 @@ def _bounded(reseed: Callable[[int], None]) -> Callable[[int], None]:
     return bounded
 
 
+#: Libraries a registered reseeder may seed besides its own package: thinc's one seeds torch, cupy and mxnet.
+_SEEDED_LIBRARIES = ("torch", "cupy", "mxnet", "tensorflow")
+
+
+def _loaded_when_needed(entry_point: EntryPoint) -> Callable[[int], None]:
+    """A reseeder that loads *entry_point* at the first test that has its package or one of :data:`_SEEDED_LIBRARIES` imported.
+
+    Until then there is no generator of theirs to seed, and loading it would import all of them."""
+    libraries = (entry_point.value.partition(":")[0].partition(".")[0], *_SEEDED_LIBRARIES)
+    reseed: "Callable[[int], None] | None" = None
+
+    def lazy(seed: int) -> None:
+        nonlocal reseed
+        if reseed is None:
+            if not any(name in sys.modules for name in libraries):
+                return
+            reseed = entry_point.load()
+        reseed(seed)
+
+    return lazy
+
+
 def _entry_points_in(group: str) -> list[EntryPoint]:
     """Entry points of *group* on every supported Python: ``entry_points(group=...)`` exists only from 3.10, and 3.9
     returns a dict of groups instead."""
@@ -58,8 +81,8 @@ def bound_randomly_reseeders(config: Any = None) -> bool:
     """Wrap pytest-randomly's entry-point reseeders so each receives a seed in ``[0, 2**32)``.
 
     Call from ``pytest_configure`` with the session's *config*. Returns whether anything was wrapped; a no-op when pytest-randomly is not
-    installed or not active in the session (loading the reseeders imports every library that registers one, thinc and torch among them: 13 s
-    on a machine with those installed, for a plugin that never reseeds anything), and idempotent. It fills pytest-randomly's own module-level cache of loaded reseeders, which the
+    installed or not active in the session, and idempotent. A reseeder is loaded only once a library it seeds is in use: loading thinc's one
+    imports torch and cupy, 13 s and 1.1 GB on a machine with those installed. It fills pytest-randomly's own module-level cache of loaded reseeders, which the
     plugin consults before loading them itself, so the wrap holds for the whole session.
     """
     if _randomly_inactive(config):
@@ -73,6 +96,6 @@ def bound_randomly_reseeders(config: Any = None) -> bool:
         return False  # a version without the cache: nothing here knows how to intercept it
     loaded = pytest_randomly.entrypoint_reseeds
     if loaded is None:
-        loaded = [ep.load() for ep in _entry_points_in("pytest_randomly.random_seeder")]
+        loaded = [_loaded_when_needed(ep) for ep in _entry_points_in("pytest_randomly.random_seeder")]
     pytest_randomly.entrypoint_reseeds = [r if getattr(r, _MARKER, False) else _bounded(r) for r in loaded]
     return bool(loaded)

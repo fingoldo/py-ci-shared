@@ -232,15 +232,21 @@ def _import_findings(parsed: ParsedFile, aliases: ImportAliases) -> list[Finding
 
 
 def _collect_check(
-    root: Union[str, Path], *, cache_name_pattern: str, strict: bool, skip_dir_names: Iterable[str], include_tests: bool, use_git: Optional[bool]
+    root: Union[str, Path], *, cache_name_pattern: str, strict: bool, skip_dir_names: Iterable[str], include_tests: bool, use_git: Optional[bool], rules: "Iterable[str]"
 ) -> FileCheck:
+    wanted = frozenset(rules)
+    if wanted - {RULE_CACHE, RULE_IMPORT}:
+        raise ValueError(f"unknown rule(s) {sorted(wanted - {RULE_CACHE, RULE_IMPORT})}; known: {[RULE_CACHE, RULE_IMPORT]}")
     name_re = re.compile(cache_name_pattern, re.IGNORECASE)
     findings: list[Finding] = []
 
     def visit(parsed: ParsedFile) -> None:
         nonlocal findings
         aliases = ImportAliases.from_tree(parsed.tree)
-        findings += _cache_findings(parsed, aliases, name_re, strict) + _import_findings(parsed, aliases)
+        if RULE_CACHE in wanted:
+            findings += _cache_findings(parsed, aliases, name_re, strict)
+        if RULE_IMPORT in wanted:
+            findings += _import_findings(parsed, aliases)
 
     def finish(scan: ScanResult) -> "tuple[list[Finding], ScanResult]":
         return sorted(findings, key=lambda f: (f.path, f.line, f.rule)), scan
@@ -256,13 +262,14 @@ def _find_check(
     skip_dir_names: Iterable[str] = (),
     include_tests: bool = False,
     use_git: Optional[bool] = None,
+    rules: "Iterable[str]" = (RULE_CACHE, RULE_IMPORT),
 ) -> FileCheck:
     def verdict(result: "tuple[list[Finding], ScanResult]") -> "list[Finding]":
         findings, scan = result
         return findings + scan.unparsed_findings()
 
     return _collect_check(
-        root, cache_name_pattern=cache_name_pattern, strict=strict, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git
+        root, cache_name_pattern=cache_name_pattern, strict=strict, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git, rules=rules
     ).then(verdict)
 
 
@@ -274,11 +281,12 @@ def find_thread_unsafe_module_state(
     skip_dir_names: Iterable[str] = (),
     include_tests: bool = False,
     use_git: Optional[bool] = None,
+    rules: "Iterable[str]" = (RULE_CACHE, RULE_IMPORT),
 ) -> list[Finding]:
     """Every unlocked module cache written from a function and every ``from X import`` inside a ``delayed()`` callee
     under *root*, plus one ``unparsed-file`` finding per file that could not be parsed."""
     return run_check(
-        _find_check(root, cache_name_pattern=cache_name_pattern, strict=strict, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git)
+        _find_check(root, cache_name_pattern=cache_name_pattern, strict=strict, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git, rules=rules)
     )
 
 
@@ -295,6 +303,7 @@ def _assert_check(
     refresh: Optional[bool] = None,
     request: Optional[Any] = None,
     use_git: Optional[bool] = None,
+    rules: "Iterable[str]" = (RULE_CACHE, RULE_IMPORT),
 ) -> FileCheck:
     def verdict(result: Any) -> "None":
         findings, scan = result
@@ -313,7 +322,7 @@ def _assert_check(
         )
 
     return _collect_check(
-        root, cache_name_pattern=cache_name_pattern, strict=strict, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git
+        root, cache_name_pattern=cache_name_pattern, strict=strict, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git, rules=rules
     ).then(verdict)
 
 
@@ -331,6 +340,7 @@ def assert_thread_safe_module_caches(
     refresh: Optional[bool] = None,
     request: Optional[Any] = None,
     use_git: Optional[bool] = None,
+    rules: "Iterable[str]" = (RULE_CACHE, RULE_IMPORT),
 ) -> None:
     """Fail on a finding (new against *baseline_path* when given), on fewer than *min_files* parsed files, and on
     any unparsable file. Refresh with ``--refresh-module-cache-baseline``."""
@@ -347,5 +357,6 @@ def assert_thread_safe_module_caches(
             refresh=refresh,
             request=request,
             use_git=use_git,
+            rules=rules,
         )
     )

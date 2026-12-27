@@ -1,0 +1,9 @@
+import threading
+
+_LOCK = threading.Lock()
+_CACHE = {}
+
+
+def put(key, value):
+    with _LOCK:
+        _CACHE[key] = value

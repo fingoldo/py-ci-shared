@@ -1,0 +1,5 @@
+﻿_CACHE = {}
+
+
+def put(key, value):
+    _CACHE[key] = value

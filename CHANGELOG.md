@@ -12,7 +12,36 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 - The code audit no longer reports a loop that blocks on `queue.get()` as a retry loop, an `Args:` section followed by prose as incomplete, or a test that calls a `SharedPass` handle as one without a check.
 
+- `import_cycles.import_graph_check(src_root, package, finish)`: the load-time import graph as a per-file check, so a shared pass parses each module once.
+
+- **New gate `eager_log_format`**: a logger.debug or logger.info call formats its message before the level is checked. Moved from mlframe.
+
+- **New gate `module_level_logging_disable`**: a test module calls logging.disable at import time and never restores it. Moved from mlframe.
+
+- **New gate `numba_config_env_mutation`**: a test sets NUMBA_DISABLE_CUDA or NUMBA_DISABLE_JIT in its own process, which numba caches for good. Moved from mlframe.
+
+- **New gate `array_copy_for_size`**: An array converted with np.asarray only to read its size is copied for nothing. Moved from mlframe.
+
+- `module_cache_thread_safety` takes `rules`; `global_write_via_reexport_alias` takes `flag_unbound` and `accept_lines` and has a per-file form.
+
+- **New gate `verbose_gated_except`**: a broad `except Exception:` that swallows the error silently or logs it only under `verbose`. Moved from mlframe.
+
+- **New gate `module_dict_locking`**: a module-level dict mutated without a lock, in its own module or from another one. Moved from mlframe.
+
+- `nested_numba_parallel_guard`: new `joblib_any_backend`, `fan_out_calls`, `prefer_own_module` and `argument_callees` options; a function first reached through a long call chain is expanded again when a shorter one reaches it.
+- `fit_at_test_module_import` takes `name_calls` and `follow_helpers`, and no longer judges the body of a `__main__` guard.
+
+- `estimator_mixin_order` takes `transitive` for a base that reaches `BaseEstimator` through project classes.
+
+- `readonly_to_numpy_mutation` follows an uncopied view into a closure; `nested_numba_parallel_guard` takes `allow`; it, `njit_unsupported_calls`, `fit_at_test_module_import` and `estimator_mixin_order` have a per-file form.
+
+- pytest-randomly no longer loads torch and cupy (1.1 GB, several seconds) into a test run that uses neither: a library's seeder loads once that library is in use.
+
 - The parse cache holds 512 MiB by default instead of half of the memory up to 8 GiB; `PY_CI_SHARED_PARSE_CACHE_MB` raises it.
+
+- A shared pass parses each file once for all its gates (`FileCheck`: check one file, then sum up).
+
+- New gate `meta_tests_parse_once` and fixture `meta_memory_budget`: a meta-test parses through the shared pass and stays within its memory budget.
 
 ## 1.23.31
 

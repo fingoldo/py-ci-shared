@@ -61,6 +61,13 @@ applies_to = ["python", "flutter"]
 subject = ["*.arb"]
 
 [[gate]]
+name = "array_copy_for_size"
+kind = "gate"
+entries = ["assert_no_array_copy_for_size"]
+since = "1.23.32"
+summary = "An array converted with np.asarray only to read its size is copied for nothing"
+
+[[gate]]
 name = "atomic_write_staging"
 kind = "gate"
 entries = ["assert_atomic_write_staging"]
@@ -852,6 +859,13 @@ since = "1.23.8"
 summary = "Two test functions in one file with identical bodies, decorators and signature"
 
 [[gate]]
+name = "eager_log_format"
+kind = "gate"
+entries = ["assert_no_eager_log_format"]
+since = "1.23.32"
+summary = "A logger.debug or logger.info call formats its message before the level is checked"
+
+[[gate]]
 name = "edge_function_hygiene"
 kind = "gate"
 entries = ["assert_edge_functions_are_sound"]
@@ -1357,6 +1371,20 @@ since = "1.17.0"
 summary = "Module-level caches mutated with no lock, and lazy ``from X import`` inside joblib-dispatched workers"
 
 [[gate]]
+name = "module_dict_locking"
+kind = "gate"
+entries = ["assert_module_dict_locking"]
+since = "1.23.32"
+summary = "A module-level dict mutated without a lock, in its own module or from another one"
+
+[[gate]]
+name = "module_level_logging_disable"
+kind = "gate"
+entries = ["assert_no_module_level_logging_disable"]
+since = "1.23.32"
+summary = "A test module calls logging.disable at import time and never restores it"
+
+[[gate]]
 name = "module_reload_safety"
 kind = "gate"
 entries = ["assert_no_reloads_in_code", "assert_no_unpaired_reloads"]
@@ -1486,6 +1514,13 @@ name = "nondiscriminating_shapes"
 kind = "library"
 since = "1.17.0"
 summary = "Assertion shapes that pass whether or not the property under test holds"
+
+[[gate]]
+name = "numba_config_env_mutation"
+kind = "gate"
+entries = ["assert_no_numba_config_env_mutation"]
+since = "1.23.32"
+summary = "A test sets NUMBA_DISABLE_CUDA or NUMBA_DISABLE_JIT in its own process, which numba caches for good"
 
 [[gate]]
 name = "numba_cuda_kernels"
@@ -2376,6 +2411,13 @@ kind = "gate"
 entries = ["assert_no_vendored_internal_imports"]
 since = "1.20.0"
 summary = "No import of another distribution's private vendored copy (``joblib.externals.cloudpickle``) outside a standalone-first fallback"
+
+[[gate]]
+name = "verbose_gated_except"
+kind = "gate"
+entries = ["assert_no_verbose_gated_except"]
+since = "1.23.32"
+summary = "A broad except Exception that swallows the error silently or logs it only under verbose"
 
 [[gate]]
 name = "verified_then_reopened"
