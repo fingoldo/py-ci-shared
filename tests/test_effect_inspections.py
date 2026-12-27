@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from _effect_parity_forms import assert_one_walk_judges_the_same
 from py_ci_shared.effect_assertion_parity import assert_effects_are_asserted, build_import_map, find_unasserted_effects
 
 _METHOD = "def save(conn, ok=True):\n    if ok:\n        conn.commit()\n"
@@ -16,6 +17,13 @@ _IMPORTS = (
     "from typing import cast\nfrom unittest import TestCase, mock\nfrom unittest.mock import DEFAULT, MagicMock, Mock, call, patch\n"
     "from unittest.mock import patch as p\n\nimport pytest\n\nimport store\n\n\n"
 )
+
+
+@pytest.fixture(autouse=True)
+def _one_walk_judges_the_same(tmp_path):
+    """Whatever repository a test wrote, the gate that reads it in one walk says what the import map and the check say one after the other."""
+    yield
+    assert_one_walk_judges_the_same(tmp_path)
 
 
 def _write(root: Path, files: "dict[str, str]") -> Path:
