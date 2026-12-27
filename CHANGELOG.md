@@ -37,6 +37,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 - pytest-randomly no longer loads torch and cupy (1.1 GB, several seconds) into a test run that uses neither: a library's seeder loads once that library is in use.
 
+- Corpus drift no longer errors on a repo without Dart sources or guard scripts, and does not run the history gate on one-commit clones.
+
 - The parse cache holds 512 MiB by default instead of half of the memory up to 8 GiB; `PY_CI_SHARED_PARSE_CACHE_MB` raises it.
 
 - A shared pass parses each file once for all its gates (`FileCheck`: check one file, then sum up).

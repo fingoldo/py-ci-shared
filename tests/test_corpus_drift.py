@@ -337,3 +337,14 @@ def test_parallel_snapshot_gives_the_serial_counts_and_errors(tmp_path):
     parallel = snapshot([("r", tmp_path)], run=run, workers=2)["repos"]
     assert parallel["r"]["counts"] == serial["r"]["counts"] and parallel["r"]["errors"] == serial["r"]["errors"]
     assert sorted(parallel["r"]["seconds"]) == sorted(serial["r"]["seconds"]) and parallel["r"]["commit"] == serial["r"]["commit"]
+
+
+def test_a_repo_without_dart_guards_or_history_is_no_error(tmp_path):
+    (tmp_path / "module.py").write_text("x = 1\n", encoding="utf-8")
+    wanted = ("find_broken_dart_doc_examples", "find_guards_never_seen_failing", "find_append_only_log_shrinks")
+    run = [(key, fn) for key, fn in corpus_drift.runnable_finders() if fn.__name__ in wanted]
+
+    result = corpus_drift.snapshot([("repo", tmp_path)], run=run)["repos"]["repo"]
+
+    assert result["errors"] == {}
+    assert result["counts"] == {"guard_without_fixture.find_guards_never_seen_failing": 0}
