@@ -104,14 +104,27 @@ _BYTES_MAX_TOTAL = 400_000_000
 MAX_SCANNED_BYTES = 16 * 1024 * 1024
 
 
-@functools.lru_cache(maxsize=8192)  # above the 512-file LRU that thrashed on corpora of 2,000+ files (48-T5); each entry is one file's comments
+#: digest of a text -> its comments, oldest first. The digest and not the text is the key: thousands of remembered texts took five times the memory of their comments.
+_COMMENTS: "dict[bytes, tuple[tuple[int, str], ...]]" = {}
+_COMMENTS_MAX = 8192  # above the 512 files that thrashed on corpora of 2,000+ files (48-T5)
+_COMMENTS_LOCK = threading.Lock()
+
+
 def comment_tokens(source: str) -> tuple[tuple[int, str], ...]:
     """``(line, text)`` of every COMMENT token of *source*, in token order (``text`` keeps its ``#``).
 
     Several gates read the comments of the same file in one process, so the tokenizer runs once per source; a source that does not
     tokenize raises the tokenizer's error, and that error is not cached, so every caller sees it. The lines are numbered as ``ast`` numbers
     them: a lone CR ends one too."""
-    return tuple((tok.start[0], tok.string) for tok in tokenize.generate_tokens(io.StringIO(source, newline=None).readline) if tok.type == tokenize.COMMENT)
+    key = hashlib.blake2b(source.encode("utf-8", "surrogatepass"), digest_size=16).digest()
+    known = _COMMENTS.get(key)
+    if known is None:
+        known = tuple((tok.start[0], tok.string) for tok in tokenize.generate_tokens(io.StringIO(source, newline=None).readline) if tok.type == tokenize.COMMENT)
+        with _COMMENTS_LOCK:
+            while len(_COMMENTS) >= _COMMENTS_MAX:
+                del _COMMENTS[next(iter(_COMMENTS))]
+            _COMMENTS[key] = known
+    return known
 
 
 _SOURCE_LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
