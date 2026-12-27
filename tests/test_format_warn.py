@@ -45,3 +45,14 @@ def test_main_runs_every_tool_on_every_chunk_within_the_command_limit(monkeypatc
     assert all(len(" ".join(c)) < 32767 for c in calls)
     seen = {a for c in calls for a in c if a.endswith(".py") and a.startswith("pkg/")}
     assert seen == set(files)
+
+
+def test_every_command_runs_when_its_tool_is_installed(monkeypatch, capsys):
+    """The filtered-Black check was looked up as a tool named ``--config``, so it was reported missing and never ran."""
+    ran = []
+    monkeypatch.setattr(format_warn.subprocess, "run", lambda cmd, **_kwargs: ran.append(cmd) or subprocess.CompletedProcess(cmd, 0))
+
+    assert format_warn.main(["a.py"]) == 0
+
+    assert ran == format_warn._commands(["a.py"])
+    assert "skipped" not in capsys.readouterr().err

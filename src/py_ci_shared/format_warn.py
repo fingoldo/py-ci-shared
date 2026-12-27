@@ -110,7 +110,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     warned = False
     for chunk in _chunks(files):
         for cmd in _commands(chunk):
-            tool = cmd[3].split(".")[0]
+            tool = cmd[cmd.index("-m") + 1].split(".")[0]
             if not _tool_installed(tool):
                 print(f"[format-warn] skipped {tool}: {tool} is not installed (pip install {tool}); nothing was checked.", file=sys.stderr)
                 continue
