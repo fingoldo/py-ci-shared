@@ -151,6 +151,7 @@ class SharedPass:
         self._per_file: "dict[str, Callable[[], Any]]" = {}
         self._names = itertools.count()
         self._wanted: "Optional[set[str]]" = None
+        self._part: "dict[str, int]" = {}  # check -> the part of the pass that runs it, when pytest-xdist splits the pass over its workers
 
     def add(self, call: "Callable[..., _T]", *args: Any, **kwargs: Any) -> "Callable[[], _T]":
         """Register ``call(*args, **kwargs)``; returns a function that gives its result, or raises what it raised."""
@@ -163,7 +164,12 @@ class SharedPass:
         def result() -> "_T":
             if name not in self._done:
                 wanted = self._wanted
-                batch = {key: self._pending.pop(key) for key in list(self._pending) if wanted is None or key in wanted or key == name}
+                here = self._part.get(name)
+                batch = {
+                    key: self._pending.pop(key)
+                    for key in list(self._pending)
+                    if key == name or ((wanted is None or key in wanted) and self._part.get(key) == here)
+                }
                 _passes[0] += 1
                 self._done.update(_run_batch(batch, self._per_file))
             return cast("_T", self._done[name].result())
@@ -175,12 +181,52 @@ class SharedPass:
         """Run together only the checks that the selected tests use: call it from ``pytest_collection_modifyitems`` with the items left after selection.
 
         A test uses a check when its body names the module-level handle that :meth:`add` returned. A check asked for without being selected still runs.
+
+        Under ``pytest -n N --dist loadgroup`` the pass is cut into N parts, one for each worker: every worker has the whole suite collected, so without that
+        each one that got a test of the pass would run all of the checks. The hook that calls this needs ``@pytest.hookimpl(tryfirst=True)``: xdist reads the
+        groups in the same hook.
         """
-        wanted: "set[str]" = set()
+        uses: "list[tuple[Any, set[str]]]" = []
         for item in items:
+            names: "set[str]" = set()
             code = getattr(getattr(item, "function", None), "__code__", None)
             for global_name in getattr(code, "co_names", ()):
                 handle = getattr(item.module, global_name, None)
                 if handle is not None and getattr(handle, "shared_pass", None) is self:
-                    wanted.add(handle.check_name)
-        self._wanted = wanted
+                    names.add(handle.check_name)
+            if names:
+                uses.append((item, names))
+        self._wanted = {name for _, names in uses for name in names}
+        workers = int(os.environ.get("PYTEST_XDIST_WORKER_COUNT", "1"))
+        if workers > 1 and uses and getattr(uses[0][0].config.option, "loadgroup", False):
+            self._part = _parts([names for _, names in uses], workers)
+            _keep_together([(item, self._part[min(names)]) for item, names in uses])
+
+
+def _parts(together: "list[set[str]]", count: int) -> "dict[str, int]":
+    """The number of a part, below *count*, for every check: about as many checks in each, and the checks of one test (an entry of *together*) in the same one."""
+    clusters: "list[set[str]]" = []
+    for names in together:
+        joined = set(names).union(*(cluster for cluster in clusters if cluster & names))
+        clusters = [cluster for cluster in clusters if not cluster & names] + [joined]
+    parts: "list[set[str]]" = [set() for _ in range(count)]
+    for cluster in sorted(clusters, key=lambda cluster: (-len(cluster), min(cluster))):
+        min(parts, key=len).update(cluster)
+    return {name: number for number, part in enumerate(parts) for name in part}
+
+
+def _keep_together(items: "list[tuple[Any, int]]") -> None:
+    """Give the tests of one part of the pass the same ``xdist_group``. A group that one of them already has is the group of them all: xdist joins the names."""
+    groups: "dict[int, set[str]]" = {}
+    for item, part in items:
+        groups.setdefault(part, set()).update(str(mark.args[0] if mark.args else mark.kwargs.get("name", "default")) for mark in item.iter_markers("xdist_group"))
+    for item, part in items:
+        for group in sorted(groups[part]) or [f"shared-pass-{part}"]:
+            item.add_marker(_xdist_group(group))
+
+
+def _xdist_group(name: str) -> Any:
+    """``pytest.mark.xdist_group(name)``; pytest is imported here because the gates themselves run without it."""
+    import pytest
+
+    return pytest.mark.xdist_group(name)

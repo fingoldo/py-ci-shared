@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional, TypeVar, Union
 
-from .corpus import DEFAULT_EXCLUDE, iter_files, listings_shared, one_path, relative_posix
+from .corpus import DEFAULT_EXCLUDE, is_listed, iter_files, listings_shared, one_path, relative_posix
 from .errors import CorpusError, EmptyScanError, SourceError, UnparsedFilesError
 from .findings import UNPARSED_RULE, Finding
 from .lockstep import in_step, paced, shared_path
@@ -280,9 +280,11 @@ def _list_corpus(
         # Deduped on the RESOLVED path: one file reached as "pkg" and as "/abs/pkg/m.py" is scanned once, under the
         # first spelling (audit 2026-10-03 K-8: twice before, so every finding counted double in a baseline).
         seen: set[Path] = set()
-        for entry in (Path(e) for e in files_or_root):
+        for entry in (e if isinstance(e, Path) else Path(e) for e in files_or_root):
             new_pairs: list[tuple[Path, Optional[Path]]]
-            if entry.is_dir():
+            if is_listed(entry):  # a list of a few thousand files that a gate was handed: each one cost two stats per gate
+                new_pairs = [(entry, rel_root)]
+            elif entry.is_dir():
                 entry_root = rel_root if rel_root is not None else entry
                 found = iter_files(entry, patterns, exclude=exclude, include_untracked=include_untracked, use_git=use_git, include_stubs=include_stubs)
                 new_pairs = [(p, entry_root) for p in found]

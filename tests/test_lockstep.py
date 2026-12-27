@@ -11,6 +11,8 @@ import pytest
 from py_ci_shared._core import lockstep, scan_python
 from py_ci_shared.code_audit._base import _iter_py_files
 
+pytest_plugins = ["pytester"]
+
 
 def _corpus(tmp_path: Path) -> Path:
     for index in range(4):
@@ -139,3 +141,54 @@ def test_the_results_of_a_shared_pass_hold_no_trees_and_share_the_paths(tmp_path
     first, second = (results[name].result() for name in ("a", "b"))
     assert [type(parsed).__name__ for parsed in first.files] == ["LazyParsedFile"] * 4
     assert all(one.path is two.path for one, two in zip(first.files, second.files))
+
+
+_SPLIT_SUITE = """
+import os, pathlib
+import pytest
+from py_ci_shared._core.lockstep import SharedPass
+
+gates = SharedPass()
+
+def check(name):
+    with open(pathlib.Path(__file__).with_name(f"ran-{os.getpid()}.txt"), "a") as out:
+        out.write(f"{name}\\n")
+    return name
+
+handles = {}
+for number in range(8):
+    globals()[f"h{number}"] = gates.add(check, f"c{number}")
+
+def test_two():
+    assert (h0(), h1()) == ("c0", "c1")
+
+def test_one_of_them():
+    assert h1() == "c1"
+
+@pytest.mark.xdist_group("gpu")
+def test_grouped():
+    assert h2() == "c2"
+
+def test_a(): assert h3() == "c3"
+def test_b(): assert h4() == "c4"
+def test_c(): assert h5() == "c5"
+def test_d(): assert h6() == "c6"
+"""
+
+
+def test_xdist_workers_split_the_pass_and_run_each_check_once(pytester):
+    pytest.importorskip("xdist")
+    pytester.makeconftest("import pytest\nfrom test_split import gates\n\n@pytest.hookimpl(tryfirst=True)\ndef pytest_collection_modifyitems(items):\n    gates.keep_selected(items)\n")
+    pytester.makeini("[pytest]\npythonpath = .\n")
+    pytester.makepyfile(test_split=_SPLIT_SUITE)
+    result = pytester.runpytest_subprocess("-n", "2", "--dist", "loadgroup", "-p", "no:randomly", "--no-cov")
+    result.assert_outcomes(passed=7)
+    ran = [path.read_text().split() for path in pytester.path.glob("ran-*.txt")]
+    assert len(ran) == 2
+    assert sorted(name for names in ran for name in names) == [f"c{n}" for n in range(7)]  # c7 belongs to no selected test
+
+
+def test_the_parts_are_even_and_keep_the_checks_of_a_test_together():
+    parts = lockstep._parts([{"a", "b"}, {"b", "c"}, {"d"}, {"e"}, {"f"}], 2)
+    assert parts["a"] == parts["b"] == parts["c"] != parts["d"]
+    assert sorted(parts.values()) == [0, 0, 0, 1, 1, 1]

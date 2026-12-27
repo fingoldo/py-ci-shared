@@ -791,9 +791,12 @@ def test_no_drifted_copies():
 
 ```python
 # tests/test_meta/conftest.py: only the gates of the selected tests take part
+@pytest.hookimpl(tryfirst=True)  # before pytest-xdist reads the groups
 def pytest_collection_modifyitems(items):
     gates.keep_selected(items)
 ```
+
+With `pytest -n 4 --dist loadgroup` the pass is cut into four parts, one for each worker: each worker parses the files once and runs a quarter of the gates.
 
 Register at import, with a module-level name. The arguments, the errors and the results are those of the plain call. A scanner of your own joins the pass
 when it has a per-file form: write a function that returns a `FileCheck(files, visit, finish)` and decorate the scanner with `@checked_per_file(factory)`

@@ -29,12 +29,15 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core.markers import marker_reason
-from ._core import ImportAliases, ParsedFile, ScanResult
+from ._core import DEFAULT_EXCLUDE, ImportAliases, ParsedFile, ScanResult
+from ._core.corpus import iter_files, relative_posix
+from ._core.errors import SourceError
 from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core import walk as shared_walk
 from ._core.source import spelled_out, text_lines
 from ._core.shared_helpers import argument, constant_of
-from ._text_ratchet import DEFAULT_BASELINE_DIR, TEST_DIR_NAMES, enforce_findings, normalize_line, record_finding, require_text_floor, text_scan
+from ._gate_report import read_corpus_text
+from ._text_ratchet import DEFAULT_BASELINE_DIR, TEST_DIR_NAMES, enforce_findings, normalize_line, record_finding, require_text_floor
 
 __all__ = ["WAIT_PATTERNS", "find_wallclock_test_waits", "assert_no_new_wallclock_test_waits"]
 
@@ -79,42 +82,57 @@ def _python_sleep_lines(tree: ast.Module) -> set[int]:
     return lines
 
 
-def _spells_a_wait(rel: str, text: str) -> bool:
-    """Every wait call and every text pattern for Python spells ``sleep`` (or the Dart ``Future.delayed``): a Python file with neither has nothing to flag."""
-    return not rel.endswith(".py") or "sleep" in spelled_out(text) or "Future.delayed" in text
+def _spells_a_wait(source: str) -> bool:
+    """Every wait call and every text pattern spells ``sleep`` or the Dart ``Future.delayed``: a Python file with neither has nothing to flag."""
+    return "sleep" in spelled_out(source) or "Future.delayed" in source
+
+
+def _waiting_lines(source: str, docstrings: "set[int]", real: "Optional[set[int]]") -> "list[tuple[int, str]]":
+    """``(number, line)`` of each wait without a reason: the lines of *real* calls, or, where that is ``None``, the lines that match a pattern."""
+    lines = text_lines(source)
+    return [
+        (number, line)
+        for number, line in enumerate(lines, start=1)
+        if (any(pattern.search(line) for pattern in WAIT_PATTERNS) if real is None else number in real)
+        and not line.lstrip().startswith("#")
+        and number not in docstrings
+        and len(marker_reason(lines, "wallclock-ok", number) or "") < 10
+    ]
 
 
 def _find_check(root: Union[str, Path], *, python_mode: str = "ast", min_files: int = 1) -> FileCheck:
     if python_mode not in ("text", "ast"):
         raise ValueError(f"python_mode must be 'text' or 'ast', not {python_mode!r}")
-    files, unreadable = text_scan(root, ("*.py", "*.dart"))
-    # An unreadable file is in the corpus too: the gate reached it and reports it, so it counts toward the floor.
-    corpus_count = sum(is_wallclock_test_file(f.rel) for f in files) + sum(is_wallclock_test_file(k.rsplit(": ", 1)[0]) for k in unreadable)
-    require_text_floor("wallclock_test_waits", corpus_count, min_files=min_files, root=root)
-    waiting = [f for f in files if is_wallclock_test_file(f.rel) and _spells_a_wait(f.rel, f.text)]
-    # a Python file that does not parse has no entry: it has no docstrings to leave out and is held to the text rule
-    facts: "dict[Path, tuple[set[int], Optional[set[int]]]]" = {}
+    base = Path(root)
+    listed = {path: relative_posix(path, base) for path in iter_files(base, ("*.py", "*.dart"), exclude=DEFAULT_EXCLUDE)}
+    test_files = {path: rel for path, rel in listed.items() if is_wallclock_test_file(rel)}
+    # Counted before any is read: a file that cannot be read is in the corpus too, the gate reached it and reports it.
+    require_text_floor("wallclock_test_waits", len(test_files), min_files=min_files, root=root)
+    waits: "dict[Path, list[tuple[int, str]]]" = {}
 
     def visit(parsed: ParsedFile) -> None:
-        facts[parsed.path] = (_docstring_lines(parsed.tree), _python_sleep_lines(parsed.tree) if python_mode == "ast" else None)
+        if _spells_a_wait(parsed.source):
+            real = _python_sleep_lines(parsed.tree) if python_mode == "ast" else None
+            waits[parsed.path] = _waiting_lines(parsed.source, _docstring_lines(parsed.tree), real)
 
-    def finish(_scan: ScanResult) -> "dict[str, str]":
-        found = {k: v for k, v in unreadable.items() if is_wallclock_test_file(k.rsplit(": ", 1)[0])}
-        for file in waiting:
-            docstrings, real = facts.get(file.path, (set(), None))
-            lines = text_lines(file.text)
-            for number, line in enumerate(lines, start=1):
-                if line.lstrip().startswith("#") or number in docstrings or len(marker_reason(lines, "wallclock-ok", number) or "") >= 10:
-                    continue
-                if real is not None:
-                    waits = number in real
-                else:
-                    waits = any(pattern.search(line) for pattern in WAIT_PATTERNS)
-                if waits:
-                    record_finding(found, f"{file.rel}: {normalize_line(line)}", f"line {number} waits on the wall clock inside a test")
+    def finish(scan: ScanResult) -> "dict[str, str]":
+        found: "dict[str, str]" = {}
+        # Dart, and a Python file that does not parse: no tree tells a wait from a string or a docstring, so the text rule judges it
+        as_text = {path for path, rel in test_files.items() if not rel.endswith(".py")} | {problem.path for problem in scan.unparsed}
+        for path in as_text:
+            try:
+                text = read_corpus_text(path)
+            except SourceError as exc:
+                found[f"{test_files[path]}: unreadable"] = f"cannot be read as text ({exc.message}); the gate cannot judge it"
+                continue
+            if text is not None:  # a binary file is not text
+                waits[path] = _waiting_lines(text, set(), None)
+        for path, rel in test_files.items():
+            for number, line in waits.get(path, ()):
+                record_finding(found, f"{rel}: {normalize_line(line)}", f"line {number} waits on the wall clock inside a test")
         return found
 
-    return FileCheck([f.path for f in waiting if f.rel.endswith(".py")], visit, finish, min_files=0)
+    return FileCheck([path for path, rel in test_files.items() if rel.endswith(".py")], visit, finish, min_files=0)
 
 
 @checked_per_file(_find_check)

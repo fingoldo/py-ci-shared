@@ -353,6 +353,22 @@ def listings_shared() -> Iterator[None]:
         _shared_listings.reset(token)
 
 
+def _regular_file(base: Path, parts: "list[str]") -> Optional[Path]:
+    """The path of the regular file *parts* below *base*, ``None`` for anything else. The disk is asked once in a :func:`listings_shared` block."""
+    shared = _shared_listings.get()
+    seen = None if shared is None else shared[1].get(os.path.join(os.fspath(base), *parts))
+    if seen is not None:
+        return seen
+    path = base.joinpath(*parts)
+    return path if _is_regular_file(path, base) else None
+
+
+def is_listed(path: Path) -> bool:
+    """Whether a listing of the running :func:`listings_shared` block holds *path*, which makes it a regular file: no need to ask the disk again."""
+    shared = _shared_listings.get()
+    return shared is not None and os.fspath(path) in shared[1]
+
+
 def one_path(path: Path) -> Path:
     """The object that stands for *path* in the running :func:`listings_shared` block; *path* itself outside of one."""
     shared = _shared_listings.get()
@@ -413,10 +429,10 @@ def _listed(base: Path, patterns: Sequence[str], skip: "frozenset[str]", *, incl
         hit = skip.intersection(parts)
         if hit and not tracked.exempts(rel, hit):
             continue
-        p = base.joinpath(*parts)
         # A tracked file deleted from the work tree is not part of the corpus. A symlink is not either: git lists it, is_file() follows it,
         # and a link to a file outside the checkout would put that file's text into a gate's findings and make the run machine-dependent.
-        if _is_regular_file(p, base):
+        p = _regular_file(base, parts)
+        if p is not None:
             out.append(("/".join(parts), p))
     # sorted on the listing's own POSIX spelling: ``Path.relative_to`` per file was 62 percent of a warm scan (audit 48-F5)
     return [p for _, p in sorted(out, key=lambda item: item[0])]
@@ -450,7 +466,7 @@ def relative_posix(path: PathLike, root: Optional[PathLike]) -> str:
         quick = _prefix_relative(os.fspath(path), os.fspath(root))
         if isinstance(quick, str):
             return quick
-    p = Path(path)
+    p = path if isinstance(path, Path) else Path(path)
     if root is not None:
         try:
             return p.relative_to(Path(root)).as_posix()

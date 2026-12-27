@@ -869,7 +869,7 @@ def __getattr__(name: str) -> dict[str, Callable[..., list[Finding]]]:
         import warnings
 
         warnings.warn(
-            "code_audit.registry.SCANNERS is deprecated and returns a copy; " "use get_scanners() to read and register_scanner() to write.",
+            "code_audit.registry.SCANNERS is deprecated and returns a copy; use get_scanners() to read and register_scanner() to write.",
             DeprecationWarning,
             stacklevel=2,
         )

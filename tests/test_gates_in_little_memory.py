@@ -17,7 +17,7 @@ import pytest
 from test_gate_teeth import CANARIES, CANARY_DIR, _materialize, _normalized, _outcome
 
 from py_ci_shared._core import clear_parse_cache, memory, scan, source
-from py_ci_shared.code_audit import _batched, _scan_cache, registry
+from py_ci_shared.code_audit import _scan_cache, registry
 
 _WITH_PYTHON = sorted(gate for gate in CANARIES if any((CANARY_DIR / gate / "violation").rglob("*.py.canary")))
 
@@ -39,7 +39,7 @@ def _doubled(gate: str, folder: Path) -> Path:
 
 def _room_for_one_tree(monkeypatch: pytest.MonkeyPatch) -> None:
     clear_parse_cache()
-    for module in (memory, scan, _batched):
+    for module in (memory, scan):
         monkeypatch.setattr(module, "parse_cache_budget_bytes", lambda: 1)
     monkeypatch.setattr(source, "_ALWAYS_KEPT", 1)
 
@@ -55,7 +55,7 @@ def test_a_gate_says_the_same_in_little_memory(gate: str, tmp_path: Path, monkey
 
 @pytest.mark.timeout(900)  # every scanner parses the whole tree again here: about six minutes, over the general limit
 def test_the_code_audit_says_the_same_in_little_memory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The seeded files of all canaries in one tree, judged by every scanner: a slice of one file at a time where the audit works in slices."""
+    """The seeded files of all canaries in one tree, judged by every scanner."""
     monkeypatch.setattr(_scan_cache, "load", lambda *key: None)
     monkeypatch.setattr(_scan_cache, "store", lambda *entry: None)
     for gate in _WITH_PYTHON:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import os
 import sys
+import threading
 import time
 import warnings
 from pathlib import Path
@@ -12,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from py_ci_shared._core import SourceParseError, SourceReadError, clear_parse_cache, parse_file, parse_source, read_source, scan_python
+from py_ci_shared._core import source
 from py_ci_shared._core.source import check_parses, parse_cache_size, parse_expression, parse_text, quiet_parse, read_bytes_cached
 
 
@@ -272,3 +274,27 @@ def test_a_file_that_the_parser_gives_up_on_is_named(tmp_path, monkeypatch, read
     monkeypatch.setattr(ast, "parse", give_up)
     with pytest.raises(SourceParseError, match=r"deep\.py.*nested too deeply"):
         read(path)
+
+
+def test_read_ahead_reads_every_file_once_and_never_further_than_asked(tmp_path, monkeypatch):
+    files = [tmp_path / f"m{n}.py" for n in range(12)]
+    for file in files[1:]:
+        file.write_text("x = 1\n", encoding="utf-8")  # the first one is missing: the reader goes on, the walk is the one to report it
+    read, arrived = [], threading.Semaphore(0)
+
+    def noted(path):
+        read.append(path)
+        arrived.release()
+        return real(path)
+
+    real = source._read_scanned
+    monkeypatch.setattr(source, "_read_scanned", noted)
+    with source.read_ahead(files, ahead=3) as done_with_one:
+        for _ in range(3):
+            assert arrived.acquire(timeout=10)
+        assert not arrived.acquire(timeout=0.1) and read == files[:3]
+        done_with_one()
+        assert arrived.acquire(timeout=10)
+        assert not arrived.acquire(timeout=0.1) and read == files[:4]
+    assert not [thread for thread in threading.enumerate() if thread.name == "py-ci-shared-read-ahead"]
+    assert read == files[:4]

@@ -147,7 +147,7 @@ class TextCorpus:
     unreadable: list[SourceProblem] = field(default_factory=list)
 
 
-def _text_of(path: Path) -> Optional[str]:
+def read_corpus_text(path: Path) -> Optional[str]:
     """The text of *path*, or None for a binary file. A Python file is never binary: one with a NUL byte or in UTF-16 is source the interpreter refuses,
     so it raises, and the gate reports a file it could not judge."""
     if not path.name.lower().endswith(PYTHON_SUFFIXES):
@@ -165,7 +165,7 @@ def read_text_corpus(root: PathLike, *, patterns: Sequence[str], skip: Iterable[
     for path in iter_files(base, patterns, exclude=frozenset(skip), use_git=use_git):
         rel = relative_posix(path, base)
         try:
-            text = _text_of(path)
+            text = read_corpus_text(path)
             if text is not None:  # a binary file (image, archive, profile) is not text: skipped, not reported
                 corpus.files.append(TextFile(path, rel, text))
         except SourceError as exc:

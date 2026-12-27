@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Optional, TypeVar, Union, cast
@@ -36,6 +37,7 @@ from .corpus import DEFAULT_EXCLUDE
 from .findings import Finding
 from .lockstep import Outcome, _run_one, paced
 from .scan import LazyParsedFile, ParsedFile, PathLike, ScanResult, _LastRead, _parse_one, corpora_shared, corpus_pairs, record_files_read, relative_posix
+from .source import read_ahead
 
 _F = TypeVar("_F", bound=Callable[..., Any])
 _Result = TypeVar("_Result")
@@ -191,25 +193,29 @@ def _walk(
     last_read: "dict[_Key, _LastRead]" = {}
     # One check alone walks in the order it listed its files; a shared walk goes by the POSIX spelling, which is how a directory is listed.
     order = list(wanted) if len(checks) == 1 else sorted(wanted, key=lambda p: p.as_posix())
-    for path in paced(order, lambda item: item):  # a check that runs inside a shared pass keeps in step with the others
-        users = [(name, rel) for corpus, rel in wanted.pop(path) for name in corpus.readers if name[0] not in outcomes]
-        if not users:
-            continue
-        item = _parse_one(path, users[0][1])
-        for name, rel in users:
-            scan = scans[name]
-            if not isinstance(item, ParsedFile):
-                scan.unparsed.append(type(item)(item.path, rel, item.line, item.kind, item.message))
+    # A gate by itself is over before a thread pays off; the shared walk of a cold tree would spend minutes waiting for the disk.
+    with read_ahead(order) if len(checks) > 1 else nullcontext(lambda: None) as done_with_one:
+        for path in paced(order, lambda item: item):  # a check that runs inside a shared pass keeps in step with the others
+            users = [(name, rel) for corpus, rel in wanted.pop(path) for name in corpus.readers if name[0] not in outcomes]
+            if not users:
+                done_with_one()
                 continue
-            if isinstance(scan, CheckedScan):
-                scan.checked += 1
-            else:
-                scan.files.append(LazyParsedFile(item.path, rel, last_read.setdefault(name, _LastRead())))
-            parsed = ParsedFile(item.path, rel, item.tree, item.source)
-            outcome = _run_one(lambda: checks[name].visit(parsed))  # noqa: B023 -- called at once
-            if outcome.error is not None:
-                outcomes[name[0]] = outcome
-        item = parsed = None  # type: ignore[assignment]  # the tree goes before the next file is parsed
+            item = _parse_one(path, users[0][1])
+            for name, rel in users:
+                scan = scans[name]
+                if not isinstance(item, ParsedFile):
+                    scan.unparsed.append(type(item)(item.path, rel, item.line, item.kind, item.message))
+                    continue
+                if isinstance(scan, CheckedScan):
+                    scan.checked += 1
+                else:
+                    scan.files.append(LazyParsedFile(item.path, rel, last_read.setdefault(name, _LastRead())))
+                parsed = ParsedFile(item.path, rel, item.tree, item.source)
+                outcome = _run_one(lambda: checks[name].visit(parsed))  # noqa: B023 -- called at once
+                if outcome.error is not None:
+                    outcomes[name[0]] = outcome
+            item = parsed = None  # type: ignore[assignment]  # the tree goes before the next file is parsed
+            done_with_one()
 
 
 def _finish(name: str, checks: "dict[_Key, FileCheck]", scans: "dict[_Key, ScanResult]", listed: "dict[_Key, _Corpus]") -> Any:

@@ -9,6 +9,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 - `drifted_duplicate_functions` compares large groups of namesakes several times faster (386 s to 52 s on 3,500 modules).
 
 - The code audit parses each file once for all its scanners, whatever the size of the repository, and holds a few files at a time. The findings are the same.
+- `SharedPass` under `pytest -n N --dist loadgroup` is cut into N parts, one for each worker. Before, every worker ran all of the gates. Give the hook that calls `keep_selected` `@pytest.hookimpl(tryfirst=True)`.
+- A shared pass reads the next files in a thread while it checks the current one, so a cold disk no longer stops it. `wallclock_test_waits` no longer reads the whole tree before the pass.
 - `greenlet` is now a dependency: it keeps the gates and the audit scanners in step over the files.
 
 - The code audit no longer reports a loop that blocks on `queue.get()` as a retry loop, an `Args:` section followed by prose as incomplete, or a test that calls a `SharedPass` handle as one without a check.

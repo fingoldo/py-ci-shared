@@ -31,7 +31,7 @@ import unicodedata
 import warnings
 import weakref
 from collections import OrderedDict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any, Optional, Union
 
@@ -323,6 +323,34 @@ def _read_scanned(p: Path) -> bytes:
         return read_bytes_cached(p)
     except OSError as exc:
         raise SourceReadError(p, f"cannot read: {exc.strerror or exc}") from exc
+
+
+@contextlib.contextmanager
+def read_ahead(paths: "Sequence[Path]", ahead: int = 64) -> "Iterator[Callable[[], object]]":
+    """Read *paths* in a thread, at most *ahead* files before the caller, who calls the yielded function once for each file it is done with.
+
+    The bytes wait in the cache of :func:`read_bytes_cached`, so a walk that parses the files one by one does not stand still while a slow disk seeks."""
+    room = threading.Semaphore(ahead)
+    stopped = threading.Event()
+
+    def read() -> None:
+        for path in paths:
+            room.acquire()
+            if stopped.is_set():
+                return
+            try:
+                _read_scanned(path)
+            except SourceReadError:  # best-effort: the walk reads the file itself and reports it
+                continue
+
+    reader = threading.Thread(target=read, name="py-ci-shared-read-ahead", daemon=True)
+    reader.start()
+    try:
+        yield room.release
+    finally:
+        stopped.set()
+        room.release()
+        reader.join()
 
 
 def read_source(path: PathLike) -> str:
