@@ -286,7 +286,7 @@ def _find_check(
     include_tests: bool = False,
     use_git: Optional[bool] = None,
 ) -> FileCheck:
-    def verdict(result: Any) -> "list[Finding]":
+    def verdict(result: "tuple[list[Finding], Any, list[SourceProblem]]") -> "list[Finding]":
         findings, _, problems = result
         return findings + [p.to_finding() for p in problems]
 

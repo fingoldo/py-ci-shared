@@ -199,7 +199,7 @@ class Sources:
         env = env_of(probe)
         try:
             imports = tuple(imp if imp.marked else imp._replace(when=_constant(imp.when(env))) for imp in reader.imports)
-        except _AnotherFile:
+        except _AnotherFile:  # best-effort: None is "not known yet", and the caller then decides this file at the end of the walk
             return None
         return Loads(imports, frozenset(reader.stubs))
 

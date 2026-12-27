@@ -304,6 +304,23 @@ def _file_facts(parsed: ParsedFile) -> _FileFacts:
     return _FileFacts(parsed.rel, _module_registries(tree), helpers, facts)
 
 
+def _run_at_import(f: _FileFacts, helpers_by_name: "dict[str, list[_Helper]]") -> "set[int]":
+    """The positions of the functions of *f* that run while a module is imported."""
+    functions = f.functions
+    # A decorator factory's inner function runs when the (import-time) factory applies it, and so does a function of
+    # this module that such code calls (``deco`` calls ``_record``): both are exempt, transitively.
+    exempt = {n for n, func in enumerate(functions) if _runs_at_import(func, f.rel, func.in_class, helpers_by_name.get(func.name, []))}
+    changed = True
+    while changed:
+        changed = False
+        called = set().union(*(functions[n].called for n in exempt))
+        for n, func in enumerate(functions):
+            if n not in exempt and (any(o in exempt for o in func.outer) or (not func.in_class and func.name in called)):
+                exempt.add(n)
+                changed = True
+    return exempt
+
+
 def _writes(files: "list[_FileFacts]") -> list[RegistryWrite]:
     # A registry is usually written through an import (``from .registry import _REGISTRY``), so every module-level
     # ``*REGISTRY*`` dict defined anywhere in the scanned files counts in every file.
@@ -317,17 +334,7 @@ def _writes(files: "list[_FileFacts]") -> list[RegistryWrite]:
             helpers_by_name.setdefault(helper.name, []).append(helper)
     for f in files:
         functions = f.functions
-        # A decorator factory's inner function runs when the (import-time) factory applies it, and so does a function of
-        # this module that such code calls (``deco`` calls ``_record``): both are exempt, transitively.
-        exempt = {n for n, func in enumerate(functions) if _runs_at_import(func, f.rel, func.in_class, helpers_by_name.get(func.name, []))}
-        changed = True
-        while changed:
-            changed = False
-            called = set().union(*(functions[n].called for n in exempt))
-            for n, func in enumerate(functions):
-                if n not in exempt and (any(o in exempt for o in func.outer) or (not func.in_class and func.name in called)):
-                    exempt.add(n)
-                    changed = True
+        exempt = _run_at_import(f, helpers_by_name)
         for n, func in enumerate(functions):
             if n in exempt:
                 continue

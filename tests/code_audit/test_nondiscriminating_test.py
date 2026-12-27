@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from py_ci_shared.code_audit import scan_nondiscriminating_test_functions
 
 
@@ -116,3 +118,31 @@ def test_nondiscriminating_nested_helper_assertions_do_not_count_for_the_parent(
     findings = scan_nondiscriminating_test_functions(tmp_path)
     assert len(findings) == 1
     assert "no-assert" in findings[0].detail
+
+
+_HANDLE = """
+def _limits_check():
+    return gate.assert_no_limits.per_file(ROOT)
+
+
+def _limits():
+    run_check(_limits_check())
+
+
+def _listing():
+    return sorted(ROOT)
+
+
+_handle = gates.add({given}, ROOT)
+
+
+def test_thing():
+    _handle()
+"""
+
+
+@pytest.mark.parametrize(("given", "count"), [("assert_no_limits", 0), ("_limits", 0), ("_listing", 1), ("find_limits", 1)])
+def test_a_handle_of_a_registered_check_is_a_check(tmp_path: Path, given: str, count: int):
+    """A handle that a shared pass returned for an assertion raises what it raises; one for a function that only lists or finds checks nothing."""
+    _write(tmp_path, "test_gate.py", _HANDLE.format(given=given))
+    assert len(scan_nondiscriminating_test_functions(tmp_path)) == count

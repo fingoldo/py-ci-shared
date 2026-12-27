@@ -356,6 +356,23 @@ def _unpaired_in_file(node: ast.AST, ctx: _FileContext) -> "Optional[set[str]]":
     return None if paired else requested
 
 
+def _unpaired_sites(parsed: ParsedFile, singletons: "tuple[str, ...]") -> "Iterator[tuple[Path, set[str], ReloadSite]]":
+    """The reload sites *parsed* does not pair itself, each with the fixtures its test requests."""
+    text = spelled_out(parsed.source)
+    if not _SOURCE_HINTS.search(text):
+        return  # every primitive spells `reload` or `modules`, whatever the alias
+    aliases = ImportAliases.from_tree(parsed.tree, scoped=True)
+    sites = [(node, prim) for node in _fast_walk(parsed.tree) for prim in [reload_primitive(node, aliases)] if prim is not None]
+    if not sites:
+        return
+    ctx = _file_context(parsed.tree, aliases)
+    singleton = any(m in text for m in singletons)
+    for node, prim in sites:
+        requested = _unpaired_in_file(node, ctx)
+        if requested is not None:
+            yield parsed.path, requested, ReloadSite(parsed.rel, getattr(node, "lineno", 0), prim, singleton, _statement_text(parsed.source, node))
+
+
 def _find_check(
     tests_dir: Path,
     *,
@@ -377,19 +394,7 @@ def _find_check(
             conftests.update(_conftest_fixtures({parsed.path: (parsed.tree, ImportAliases.from_tree(parsed.tree, scoped=True))}))
         if rel in exempt:
             return
-        text = spelled_out(parsed.source)
-        if not _SOURCE_HINTS.search(text):
-            return  # every primitive spells `reload` or `modules`, whatever the alias
-        aliases = ImportAliases.from_tree(parsed.tree, scoped=True)
-        sites = [(node, prim) for node in _fast_walk(parsed.tree) for prim in [reload_primitive(node, aliases)] if prim is not None]
-        if not sites:
-            return
-        ctx = _file_context(parsed.tree, aliases)
-        singleton = any(m in text for m in singletons)
-        for node, prim in sites:
-            requested = _unpaired_in_file(node, ctx)
-            if requested is not None:
-                pending.append((parsed.path, requested, ReloadSite(rel, getattr(node, "lineno", 0), prim, singleton, _statement_text(parsed.source, node))))
+        pending.extend(_unpaired_sites(parsed, singletons))
 
     def finish(scan: ScanResult) -> "list[ReloadSite]":
         if min_files:

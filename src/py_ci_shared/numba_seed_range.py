@@ -38,7 +38,7 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import Finding, ImportAliases, ParsedFile, child_nodes, tree_cached
+from ._core import Finding, ImportAliases, ParsedFile, ScanResult, child_nodes, tree_cached
 from ._core.node_index import nodes_of, parent_map
 from ._core.markers import has_marker, own_lines
 from ._core.source import spelled_out
@@ -278,7 +278,7 @@ def _find_check(
     min_files: int = 1,
     allow_unparsed: bool = False,
 ) -> FileCheck:
-    def verdict(result: Any) -> "list[Finding]":
+    def verdict(result: "tuple[list[Finding], ScanResult]") -> "list[Finding]":
         findings, scan = result
         scan.min_files = min_files
         scan.check_floor()

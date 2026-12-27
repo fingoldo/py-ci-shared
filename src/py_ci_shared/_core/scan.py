@@ -387,11 +387,6 @@ def files_under_roots_excluding(roots: Iterable[Path | str], exclude: Iterable[s
     return files
 
 
-def scan_roots_excluding(roots: Iterable[Path | str], exclude: Iterable[str]) -> ScanResult:
-    """Scan every ``*.py`` under *roots* outside :data:`DEFAULT_EXCLUDE`, dropping paths whose root-relative path contains any *exclude* fragment."""
-    return scan_python(files_under_roots_excluding(roots, exclude))
-
-
 def unparsed_listing(unparsed, newline: str = "\n  ", consequence: str = "so they were not checked") -> str:
     """The one message for files a gate could not check (49-T11): the count, each file on its own line, and how to clear it.
 

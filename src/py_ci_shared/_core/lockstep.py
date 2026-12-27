@@ -15,7 +15,7 @@ import os
 import traceback
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from typing import Any, Optional, TypeVar
+from typing import Any, Optional, TypeVar, cast
 
 try:
     import greenlet
@@ -45,7 +45,7 @@ _shared_paths: "dict[str, Any]" = {}
 
 def shared_path(path: "_T") -> "_T":
     """The object every gate of the running pass uses for *path*; *path* itself outside a pass."""
-    return _shared_paths.setdefault(os.fspath(path), path) if in_step() else path  # type: ignore[arg-type]
+    return _shared_paths.setdefault(str(path), path) if in_step() else path
 
 
 def in_step() -> bool:
@@ -157,7 +157,7 @@ class SharedPass:
                 wanted = self._wanted
                 batch = {key: self._pending.pop(key) for key in list(self._pending) if wanted is None or key in wanted or key == name}
                 self._done.update(_run_batch(batch, self._per_file))
-            return self._done[name].result()
+            return cast("_T", self._done[name].result())
 
         result.shared_pass, result.check_name = self, name  # type: ignore[attr-defined]
         return result
@@ -172,6 +172,6 @@ class SharedPass:
             code = getattr(getattr(item, "function", None), "__code__", None)
             for global_name in getattr(code, "co_names", ()):
                 handle = getattr(item.module, global_name, None)
-                if getattr(handle, "shared_pass", None) is self:
+                if handle is not None and getattr(handle, "shared_pass", None) is self:
                     wanted.add(handle.check_name)
         self._wanted = wanted

@@ -32,7 +32,7 @@ from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import Finding, ImportAliases, ParsedFile, child_nodes
+from ._core import Finding, ImportAliases, ParsedFile, ScanResult, child_nodes
 from ._core.node_index import walk as _fast_walk
 from ._core.markers import has_marker, own_lines
 from ._core.source import parse_expression, spelled_out
@@ -210,7 +210,7 @@ def _file_findings(parsed: ParsedFile) -> list[Finding]:
 
 
 def _find_check(root: Union[str, Path], *, skip_dir_names: Iterable[str] = (), include_tests: bool = False, use_git: Optional[bool] = None) -> FileCheck:
-    def verdict(result: Any) -> "list[Finding]":
+    def verdict(result: "tuple[list[Finding], ScanResult]") -> "list[Finding]":
         findings, scan = result
         return findings + scan.unparsed_findings()
 

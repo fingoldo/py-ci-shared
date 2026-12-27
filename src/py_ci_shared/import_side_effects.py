@@ -161,6 +161,24 @@ def find_import_time_env_mutations(root: Path, *, pattern: str = "test_*.py") ->
     return run_check(_find_check(root, pattern=pattern))
 
 
+def _rewrite_baseline(baseline_path: Path, current: "set[str]", request: Any) -> None:
+    import pytest
+
+    previous = dict.fromkeys(load_json(baseline_path), 1) if baseline_path.is_file() else None
+    try:
+        write_ratchet(
+            baseline_path,
+            dict.fromkeys(current, 1),
+            gate="import-side-effects",
+            previous=previous,
+            render=lambda kept: json.dumps(sorted(kept), indent=2) + "\n",
+            request=request,
+        )
+    except BaselineGrowthError as exc:
+        pytest.fail(str(exc), pytrace=False)
+    refreshed_skip(f"{baseline_path.name} rewritten with {len(current)} {entries_word(len(current))}")
+
+
 def _assert_check(
     root: Path,
     baseline_path: Path | None = None,
@@ -185,19 +203,7 @@ def _assert_check(
         current = set(keys)
         do_refresh = refresh if refresh is not None else refresh_requested(refresh_flag, request)
         if baseline_path is not None and do_refresh:
-            previous = dict.fromkeys(load_json(baseline_path), 1) if baseline_path.is_file() else None
-            try:
-                write_ratchet(
-                    baseline_path,
-                    dict.fromkeys(current, 1),
-                    gate="import-side-effects",
-                    previous=previous,
-                    render=lambda kept: json.dumps(sorted(kept), indent=2) + "\n",
-                    request=request,
-                )
-            except BaselineGrowthError as exc:
-                pytest.fail(str(exc), pytrace=False)
-            refreshed_skip(f"{baseline_path.name} rewritten with {len(current)} {entries_word(len(current))}")
+            _rewrite_baseline(baseline_path, current, request)
         if baseline_path is not None and not baseline_path.is_file():
             pytest.fail(f"baseline {baseline_path} does not exist, so nothing is accepted; create it with {refresh_hint(refresh_flag, 'import_side_effects')}")
         known: set[str] = set(load_json(baseline_path)) if baseline_path is not None else set()

@@ -134,7 +134,7 @@ def _calls_to(fn: "_Fn", name: str) -> list[_Call]:
 
 def _passed(call: _Call, callee: "_Fn") -> tuple[set[str], bool]:
     """``(parameter names the call supplies by keyword or position, whether it forwards *args / **kwargs)``."""
-    return call.keywords | set(callee.positional[: call.n_args]), call.star
+    return set(call.keywords) | set(callee.positional[: call.n_args]), call.star
 
 
 def _keys_in_own_kwargs(call: ast.Call, fn: _Func) -> set[str] | None:

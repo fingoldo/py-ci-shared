@@ -236,7 +236,7 @@ def _reads_check(files: Iterable[Path], *, reader_funcs: Iterable[str] = (), all
             default = None
             if isinstance(node, ast.Call):
                 default = node.args[1] if len(node.args) > 1 else next((kw.value for kw in node.keywords if kw.arg == "default"), None)
-            reads.append((name, Path(parsed.path), node.lineno, unparse_stable(default) if default is not None else None))
+            reads.append((name, Path(parsed.path), getattr(node, "lineno", 0), unparse_stable(default) if default is not None else None))
         return reads
 
     def report(reads: "list[tuple[str, Path, int, Optional[str]]]", scan: ScanResult) -> "dict[str, tuple[Path, int, Optional[str]]]":

@@ -461,6 +461,26 @@ def _tested_params(fn: _FuncLike) -> "dict[str, list[int]]":
     return out
 
 
+def _add_truth_tests(fn: _FuncLike, scope: _Scope, bound: "re.Pattern[str]", site: _Site) -> None:
+    skipped = _zero_handled(fn)
+    for node in _own_nodes(fn):
+        for tested in _tests_in(node):
+            for expr in _truth_tested(tested):
+                carried = _carried_by(expr, scope, bound)
+                if carried and id(expr) not in skipped:
+                    skipped.add(id(expr))
+                    site.tests.append((getattr(expr, "lineno", 1), unparse_stable(expr), carried, isinstance(expr, ast.Name)))
+
+
+def _add_calls(nodes: "list[ast.AST]", scope: _Scope, aliases: ImportAliases, bound: "re.Pattern[str]", site: _Site) -> None:
+    for node in nodes:
+        if isinstance(node, ast.Call) and (node.keywords or node.args):
+            keywords = [(kw.arg, carried) for kw in node.keywords if kw.arg and (carried := _carried_by(kw.value, scope, bound))]
+            positional = [() if isinstance(arg, ast.Starred) else _carried_by(arg, scope, bound) for arg in node.args]
+            if keywords or any(positional):
+                site.calls.append(_Follow(aliases.called(node) or "", isinstance(node.func, ast.Attribute), keywords, positional))
+
+
 def _collect_sites(fn: _FuncLike, scope: _Scope, model: "Optional[_ClassModel]", aliases: ImportAliases, bound: "re.Pattern[str]", out: "list[_Site]") -> None:
     params = {a.arg for a in _all_params(fn)}
     selves = set(scope.selves) - params
@@ -476,20 +496,8 @@ def _collect_sites(fn: _FuncLike, scope: _Scope, model: "Optional[_ClassModel]",
                 if carried and isinstance(target, ast.Name):
                     scope.carried[target.id] = scope.carried.get(target.id, ()) + carried
         site = _Site(model, [], [])
-        skipped = _zero_handled(fn)
-        for node in _own_nodes(fn):
-            for tested in _tests_in(node):
-                for expr in _truth_tested(tested):
-                    carried = _carried_by(expr, scope, bound)
-                    if carried and id(expr) not in skipped:
-                        skipped.add(id(expr))
-                        site.tests.append((getattr(expr, "lineno", 1), unparse_stable(expr), carried, isinstance(expr, ast.Name)))
-        for node in nodes:
-            if isinstance(node, ast.Call) and (node.keywords or node.args):
-                keywords = [(kw.arg, carried) for kw in node.keywords if kw.arg and (carried := _carried_by(kw.value, scope, bound))]
-                positional = [() if isinstance(arg, ast.Starred) else _carried_by(arg, scope, bound) for arg in node.args]
-                if keywords or any(positional):
-                    site.calls.append(_Follow(aliases.called(node) or "", isinstance(node.func, ast.Attribute), keywords, positional))
+        _add_truth_tests(fn, scope, bound, site)
+        _add_calls(nodes, scope, aliases, bound, site)
         if site.tests or site.calls:
             out.append(site)
     for inner in _nested(fn):
@@ -523,11 +531,11 @@ def _file_model(rel: str, source: str, tree: ast.Module, bound: "re.Pattern[str]
     classes = {id(node): _model_class(node, aliases, found.typed) for node in walk(tree) if isinstance(node, ast.ClassDef)}
     stack: list[tuple[ast.AST, Optional[ast.ClassDef]]] = [(n, None) for n in tree.body]
     while stack:
-        node, cls = stack.pop()
-        if isinstance(node, ast.ClassDef):
-            stack.extend((n, node) for n in node.body)
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            _collect_sites(node, _Scope(cls, frozenset(), {}), None if cls is None else classes[id(cls)], aliases, bound, found.sites)
+        item, cls = stack.pop()
+        if isinstance(item, ast.ClassDef):
+            stack.extend((n, item) for n in item.body)
+        elif isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            _collect_sites(item, _Scope(cls, frozenset(), {}), None if cls is None else classes[id(cls)], aliases, bound, found.sites)
     return found
 
 
@@ -564,9 +572,9 @@ def _attribute_findings(files: "list[_FileModel]", bound: "re.Pattern[str]") -> 
                 return next((attr for attr in reversed(candidates) if model.qualifies(attr, site.cls, file.rel, bound)), None)  # noqa: B023 -- called at once
 
             for line, text, candidates, is_name in site.tests:
-                attr = carried(candidates)
-                if attr is not None:
-                    out.add((file.rel, line, text, f"(bound from `self.{attr}`)" if is_name else ""))
+                source = carried(candidates)
+                if source is not None:
+                    out.add((file.rel, line, text, f"(bound from `self.{source}`)" if is_name else ""))
             for call in site.calls:
                 _follow_call(call, file.rel, model, carried, out)
     return sorted(out)
@@ -607,6 +615,29 @@ def finding_key(finding: str) -> str:
     return _LINE.sub(lambda m: f"{m.group('path')}: ", finding, count=1)
 
 
+def _against_baseline(findings: "list[str]", unparsed: "list[str]", baseline: Iterable[str]) -> "list[str]":
+    """What the gate has to say: the unread files, the findings the baseline does not cover, and its entries no longer found."""
+    budget = Counter(finding_key(b) for b in baseline)
+    problems: list[str] = []
+    new: list[str] = []
+    for finding in findings:
+        if finding in unparsed:
+            continue
+        key = finding_key(finding)
+        if budget[key] > 0:
+            budget[key] -= 1
+        else:
+            new.append(finding)
+    stale = sorted(budget.elements())
+    if unparsed:
+        problems.append(unparsed_listing(unparsed, newline="\n  "))
+    if new:
+        problems.append(f"{len(new)} optional(s) tested for truth rather than for None:\n  " + "\n  ".join(new))
+    if stale:
+        problems.append(f"{len(stale)} baseline {entries_word(len(stale))} no longer found -- remove them:\n  " + "\n  ".join(stale))
+    return problems
+
+
 def _assert_check(
     *,
     files: Iterable[Path],
@@ -636,24 +667,7 @@ def _assert_check(
         if parsed < min_subjects:
             pytest.fail(f"only {parsed} file(s) scanned -- expected at least {min_subjects}; the scan lost its subject")
 
-        budget = Counter(finding_key(b) for b in baseline)
-        problems: list[str] = []
-        new: list[str] = []
-        for finding in findings:
-            if finding in unparsed:
-                continue
-            key = finding_key(finding)
-            if budget[key] > 0:
-                budget[key] -= 1
-            else:
-                new.append(finding)
-        stale = sorted(budget.elements())
-        if unparsed:
-            problems.append(unparsed_listing(unparsed, newline="\n  "))
-        if new:
-            problems.append(f"{len(new)} optional(s) tested for truth rather than for None:\n  " + "\n  ".join(new))
-        if stale:
-            problems.append(f"{len(stale)} baseline {entries_word(len(stale))} no longer found -- remove them:\n  " + "\n  ".join(stale))
+        problems = _against_baseline(findings, unparsed, baseline)
         if problems:
             pytest.fail("\n".join(problems))
 

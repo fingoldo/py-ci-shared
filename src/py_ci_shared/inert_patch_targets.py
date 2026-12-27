@@ -48,10 +48,10 @@ the code. Prefer adding a guard to widening a scanner.
 from __future__ import annotations
 
 import ast
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Optional
+from typing import Optional, cast
 
 from ._core.ast_try import TRY_NODES
 from ._core.node_index import names_read
@@ -482,7 +482,7 @@ def scan(test_paths: "list[Path]", index: "dict[str, ModuleFacts]") -> "list[Fin
 
 def _tree_check(test_paths: "list[Path]", roots: "list[Path]", *, package_root: Path) -> FileCheck:
     modules = _index_check(roots, package_root=package_root)
-    known = {_module_name(path, package_root) for part in modules.also for path in part.files_or_root}  # type: ignore[union-attr]  # _index_check lists files
+    known = {_module_name(path, package_root) for part in modules.also for path in cast("Iterable[Path]", part.files_or_root)}  # _index_check lists files
     built: "dict[str, ModuleFacts]" = {}
     tests = _patches_check(test_paths, known, lambda: built)
     # the parts of `also` finish first, in order: every root's modules, then the index made of them

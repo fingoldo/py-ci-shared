@@ -69,6 +69,8 @@ dev = [
     # were never exercised.
     "pre-commit>=3.0",
     "numpy>=1.22",
+    # SharedPass steps gates that have no per-file form in greenlets; without it they run one after another and those tests skip.
+    "greenlet>=2.0",
     # njit_twin_parity's real-dispatcher tests compile a kernel and compare it with its py_func; without numba they skip (the fake-dispatcher tests still run).
     "numba>=0.58",
     # 2.1.0 was published with a duplicate extra in its pyproject, which uv refuses to build from the sdist.
@@ -266,6 +268,9 @@ root = "src"
 
 [tool.py_ci_shared.gates.drifted_duplicate_functions]
 roots = ["src"]
+# The per-file form of each gate has the same private name in every gate module, and the parameters of the public function it belongs to: the copies
+# differ by the check they build, which is their whole content.
+allow = ["_find_check", "_assert_check"]
 
 [tool.py_ci_shared.gates.identity_comparisons]
 files = ["src/**/*.py"]
@@ -318,6 +323,7 @@ constants = true
 # Test-only or framework-dispatched private names, one reason each (no production caller; a blanket skip would hide new dead code):
 ignore = [
     "_first_failing_file",  # _mutation_runner helper pinned by tests/test_mutation_output_bounded.py and test_mutation_teeth.py; no production caller
+    "_absence_is_expected",  # reference implementation kept for the parity test against _guarded_import_ids (SUPERSEDED)
     "_killed_by_crash",  # _mutation_runner helper pinned by the same tests; no production caller
     "_candidate_pairs_all_postings",  # reference implementation kept for the parity test against _candidate_pairs (SUPERSEDED)
     "_offline_suite_without_credentials",  # autouse pytest fixture, invoked by pytest by name (FRAMEWORK_HOOK)
@@ -339,6 +345,7 @@ ignore = [
     "contract_gaps",  # the rule that tests/test_gate_entry_contract.py holds every gate to
     "scans_a_corpus",  # which modules owe that contract; the same test and tests/test_gate_teeth.py ask it
     "index_size",  # lets tests/test_core_node_index.py show that the index does not keep a tree alive
+    "SharedPass",  # built by a consumer's test_meta folder (one pass over the files for all its gates)
     "parse_cache_size",  # lets the tests of the parse cache show that it is emptied
 ]
 

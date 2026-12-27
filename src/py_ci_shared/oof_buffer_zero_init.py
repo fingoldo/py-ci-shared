@@ -74,8 +74,10 @@ def _buffers(func: ast.AST, aliases: ImportAliases) -> dict[str, tuple[int, str]
     out: dict[str, tuple[int, str]] = {}
     for node in (n for n in _own_nodes(func) if isinstance(n, ASSIGNMENTS)):
         for name, value in assigned_names(node):
-            ctor = next((known for known in aliases.called_names(value) if known in _BUFFER_CTORS), None) if isinstance(value, ast.Call) else None
-            if ctor is not None and not _is_mask(value):
+            if not isinstance(value, ast.Call) or _is_mask(value):
+                continue
+            ctor = next((known for known in aliases.called_names(value) if known in _BUFFER_CTORS), None)
+            if ctor is not None:
                 out[name] = (getattr(node, "lineno", 0), ctor)
     return out
 
@@ -114,8 +116,8 @@ def _is_fold_loop(loop: ast.AST, params: set[str]) -> bool:
 
 def _item_pair(loop: ast.AST) -> "Optional[ast.Tuple]":
     """The two names each item of the loop unpacks into, looking through ``enumerate``."""
-    target = getattr(loop, "target", None)
-    if isinstance(target, ast.Tuple) and _call_name(getattr(loop, "iter", None)) == "enumerate" and target.elts:
+    target, iterable = getattr(loop, "target", None), getattr(loop, "iter", None)
+    if isinstance(target, ast.Tuple) and target.elts and isinstance(iterable, ast.AST) and _call_name(iterable) == "enumerate":
         target = target.elts[-1]
     return target if isinstance(target, ast.Tuple) and len(target.elts) == 2 else None
 

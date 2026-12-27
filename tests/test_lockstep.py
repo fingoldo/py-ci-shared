@@ -42,8 +42,8 @@ def test_a_failing_gate_raises_for_its_own_result_only(tmp_path):
     root = _corpus(tmp_path)
 
     def broken() -> None:
-        for _ in scan_python(root, use_git=False):
-            pytest.fail("finding")
+        next(iter(scan_python(root, use_git=False)))
+        pytest.fail("finding")
 
     outcomes = lockstep.run_in_step({"broken": broken, "fine": _gate(root, "fine", [])})
     assert outcomes["fine"].result() == 4

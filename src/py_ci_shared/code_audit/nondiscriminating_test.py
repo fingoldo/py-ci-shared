@@ -12,7 +12,7 @@ from collections.abc import Iterator
 from typing import Optional
 
 from .._core.aliases import ImportAliases
-from .._core.shared_helpers import final_name
+from .._core.shared_helpers import ASSIGNMENTS, assigned_names, final_name
 from ._base import walk_tree, Finding, is_line_exempt, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes, child_nodes
 
 __all__ = ["DEFAULT_ASSERTING_CALLS", "DEFAULT_TEST_PREFIX", "scan_nondiscriminating_test_functions"]
@@ -83,6 +83,46 @@ def _has_any_check(func: ast.AST, asserting_calls: frozenset[str], aliases: Impo
             if any(name in asserting_calls or name.lstrip("_").startswith("assert") for name in (*aliases.called_names(node), final_name(node.func) or "")):
                 return True
     return False
+
+
+def _checking_functions(tree: ast.Module, asserting_calls: frozenset[str], aliases: ImportAliases) -> set[str]:
+    """The functions of the module that perform a check: by themselves, through the per-file form of one (``assert_no_x.per_file(...)``), or by calling
+    another such function."""
+    calls: "dict[str, set[str]]" = {}
+    checking: "set[str]" = set()
+    for function in tree.body:
+        if not isinstance(function, _FUNC_NODES):
+            continue
+        nodes = [node for node in _own_nodes(function) if isinstance(node, (ast.Assert, ast.Call))]
+        per_file = [node.func.value for node in nodes if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "per_file"]
+        if _has_any_check(function, asserting_calls, aliases, nodes) or any(_is_check_name(final_name(gate), asserting_calls) for gate in per_file):
+            checking.add(function.name)
+        calls[function.name] = {node.func.id for node in nodes if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
+    while True:
+        more = {name for name, called in calls.items() if name not in checking and called & checking}
+        if not more:
+            return checking
+        checking |= more
+
+
+def _is_check_name(name: "Optional[str]", asserting_calls: frozenset[str]) -> bool:
+    return name is not None and (name in asserting_calls or name.lstrip("_").startswith("assert"))
+
+
+def _registered_checks(tree: ast.Module, asserting_calls: frozenset[str], aliases: ImportAliases) -> frozenset[str]:
+    """Module-level names bound to a call that is GIVEN a check: ``_gate = shared_pass.add(assert_no_x, root)``.
+
+    Calling such a handle runs the check and raises what it raised. The callable counts by its name, or as a function of this module that performs a check."""
+    bound = [(name, value) for node in tree.body if isinstance(node, ASSIGNMENTS) for name, value in assigned_names(node) if isinstance(value, ast.Call)]
+    if not bound:
+        return frozenset()
+    checking = _checking_functions(tree, asserting_calls, aliases)
+    names: "set[str]" = set()
+    for name, call in bound:
+        given = [final_name(argument) for argument in [*call.args, *(k.value for k in call.keywords)]]
+        if any(one in checking or _is_check_name(one, asserting_calls) for one in given):
+            names.add(name)
+    return frozenset(names)
 
 
 def _swallows_assertion_error(func: ast.AST, aliases: ImportAliases, nodes: "Optional[list[ast.AST]]" = None) -> bool:
@@ -175,10 +215,12 @@ def scan_nondiscriminating_test_functions(
             continue
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
+        aliases = ImportAliases.from_tree(tree)
+        checks = asserting_calls | _registered_checks(tree, asserting_calls, aliases)
         for func in walk_tree(tree):
             if not isinstance(func, _FUNC_NODES) or not func.name.startswith(test_prefix):
                 continue
-            reasons = _reasons(func, asserting_calls, ImportAliases.from_tree(tree))
+            reasons = _reasons(func, checks, aliases)
             if not reasons or is_line_exempt(src_lines, func.lineno, "nondiscriminating_test"):
                 continue
             findings.append(

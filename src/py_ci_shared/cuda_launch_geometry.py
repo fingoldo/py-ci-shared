@@ -55,7 +55,7 @@ _Element = Union[int, "tuple[str, str]", None]
 _Launch = tuple[str, int, bool, "list[_Element]"]
 
 
-def _element_value(element: ast.expr, names: ImportAliases) -> "_Element":
+def _element_value(element: ast.AST, names: ImportAliases) -> "_Element":
     """An integer literal, a name that the scope it is read from binds once, to such a literal, or the module and name it is imported from."""
     value = int_literal(element)
     if value is None and isinstance(element, ast.Name):

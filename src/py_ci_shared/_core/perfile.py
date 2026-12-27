@@ -30,7 +30,7 @@ import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Optional, TypeVar, Union
+from typing import Any, Optional, TypeVar, Union, cast
 
 from .corpus import DEFAULT_EXCLUDE
 from .findings import Finding
@@ -38,6 +38,7 @@ from .lockstep import Outcome, _run_one
 from .scan import LazyParsedFile, ParsedFile, PathLike, ScanResult, _LastRead, _parse_one, corpora_shared, corpus_pairs, record_files_read, relative_posix
 
 _F = TypeVar("_F", bound=Callable[..., Any])
+_Result = TypeVar("_Result")
 _Key = tuple[str, int]
 
 
@@ -165,9 +166,9 @@ def checked_per_file(factory: "Callable[..., FileCheck]") -> "Callable[[_F], _F]
     return mark
 
 
-def run_check(check: FileCheck) -> Any:
+def run_check(check: FileCheck) -> _Result:  # type: ignore[type-var]  # ``finish`` is untyped: the caller's own annotation says what it returns
     """Run one check by itself; returns what its ``finish`` returned, or raises what it raised."""
-    return run_checks({"": lambda: check})[""].result()
+    return cast(_Result, run_checks({"": lambda: check})[""].result())
 
 
 class _Corpus:
@@ -211,6 +212,21 @@ def _walk(
         item = parsed = None  # type: ignore[assignment]  # the tree goes before the next file is parsed
 
 
+def _finish(name: str, checks: "dict[_Key, FileCheck]", scans: "dict[_Key, ScanResult]", listed: "dict[_Key, _Corpus]") -> Any:
+    """The verdict of one check, whose facts leave the dicts with it."""
+    numbers = sorted(number for gate, number in checks if gate == name)
+    for number in numbers:  # a shared walk goes in path order; each scan reports in the order its corpus was listed
+        position = listed[name, number].position
+        scans[name, number].unparsed.sort(key=lambda p: position.get(p.path, 0))
+        scans[name, number].files.sort(key=lambda f: position.get(f.path, 0))
+    record_files_read(sum(scans[name, number].parsed_count + len(scans[name, number].unparsed) for number in numbers))
+    # out of the dicts: what this check collected goes with it, before the next one builds its report
+    own = [(checks.pop((name, number)), scans.pop((name, number))) for number in numbers]
+    for part, scan in own[1:]:
+        part.finish(scan)
+    return own[0][0].finish(own[0][1])
+
+
 def run_checks(factories: "Mapping[str, Callable[[], FileCheck]]") -> "dict[str, Outcome]":
     """Build every check and run them all over one walk of their files, returning each one's :class:`Outcome` under its name."""
     outcomes: "dict[str, Outcome]" = {}
@@ -250,20 +266,7 @@ def run_checks(factories: "Mapping[str, Callable[[], FileCheck]]") -> "dict[str,
 
     _walk(wanted, checks, scans, outcomes)
 
-    def finish(name: str) -> Any:
-        numbers = sorted(number for gate, number in checks if gate == name)
-        for number in numbers:  # a shared walk goes in path order; each scan reports in the order its corpus was listed
-            position = listed[name, number].position
-            scans[name, number].unparsed.sort(key=lambda p: position.get(p.path, 0))
-            scans[name, number].files.sort(key=lambda f: position.get(f.path, 0))
-        record_files_read(sum(scans[name, number].parsed_count + len(scans[name, number].unparsed) for number in numbers))
-        # out of the dicts: what this check collected goes with it, before the next one builds its report
-        own = [(checks.pop((name, number)), scans.pop((name, number))) for number in numbers]
-        for part, scan in own[1:]:
-            part.finish(scan)
-        return own[0][0].finish(own[0][1])
-
     for name in factories:
         if name not in outcomes:
-            outcomes[name] = _run_one(lambda: finish(name))  # noqa: B023 -- called at once
+            outcomes[name] = _run_one(lambda: _finish(name, checks, scans, listed))  # noqa: B023 -- called at once
     return {name: outcomes[name] for name in factories}

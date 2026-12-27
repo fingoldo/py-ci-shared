@@ -87,9 +87,18 @@ def _test_names(body: Sequence[ast.stmt], prefix: str = "") -> list[str]:
     return out
 
 
+def _add_markers(names: "dict[tuple[str, str], set[str]]", marks: "list[FileMarks]", package_root: Path, identifiers: Iterable[str]) -> None:
+    for marker in identifiers:
+        for marked in marked_in(marks, package_root, marker):
+            for member in marked.members or (marked.name,):
+                if (marked.file, member) in names:
+                    names[(marked.file, member)].add(marker)
+
+
 def _collect_tests_check(package_root: Path, tests_dirs: Sequence[str], identifiers: Iterable[str]) -> FileCheck:
     """The check whose ``finish`` returns ``(tests with the markers asked about, unparsed files, parsed count)``; each tests directory is a corpus of its own."""
     dirs = [package_root / d for d in tests_dirs if (package_root / d).is_dir()]
+    identifiers = sorted(set(identifiers))
     names: dict[tuple[str, str], set[str]] = {}
     parts: "list[tuple[list[FileMarks], list[ScanResult]]]" = []
 
@@ -114,21 +123,12 @@ def _collect_tests_check(package_root: Path, tests_dirs: Sequence[str], identifi
             parsed += scans[0].parsed_count
         # The parsed files keep their markers when another file is broken: that file is already a problem of its own, and
         # dropping every marker would report clean files as deselected (audit 2026-10-03 WF-11).
-        for marker in sorted(set(identifiers)):
-            for marks, _scans in parts:
-                for marked in marked_in(marks, package_root, marker):
-                    members = marked.members if marked.members else (marked.name,)
-                    for member in members:
-                        if (marked.file, member) in names:
-                            names[(marked.file, member)].add(marker)
+        for marks, _scans in parts:
+            _add_markers(names, marks, package_root, identifiers)
         return [_Test(f, n, frozenset(m)) for (f, n), m in sorted(names.items())], problems, parsed
 
     corpora = tuple(corpus(tests_dir) for tests_dir in dirs)
     return FileCheck([], lambda parsed: None, finish, min_files=0, also=corpora)
-
-
-def _collect_tests(package_root: Path, tests_dirs: Sequence[str], identifiers: Iterable[str]) -> tuple[list[_Test], list[SourceProblem], int]:
-    return run_check(_collect_tests_check(package_root, tests_dirs, identifiers))
 
 
 def _reaches(path: str, test: _Test) -> bool:
@@ -246,12 +246,12 @@ def find_path_runs_selecting_nothing(
     """Every (runner, named path) whose tests are all deselected, plus one ``unparsed-file`` finding per test file
     that could not be parsed. *commands* (``{label: (command, name)}``) replaces the pre-commit/workflow discovery;
     *addopts* replaces reading the package config. In a monorepo pass the *repo_root* holding the hooks and workflows."""
-    findings, _, problems = run_check(
+    found: "tuple[list[Finding], Any, list[SourceProblem]]" = run_check(
         _collect_check(
             package_root, repo_root=repo_root, tests_dirs=tests_dirs, precommit_path=precommit_path, workflows=workflows, addopts=addopts, commands=commands
         )
     )
-    return findings + [p.to_finding() for p in problems]
+    return found[0] + [p.to_finding() for p in found[2]]
 
 
 def _assert_check(

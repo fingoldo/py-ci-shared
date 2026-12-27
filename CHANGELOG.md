@@ -4,6 +4,12 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.32)
 
+- New `SharedPass`: the gates of a test folder run over one walk of the files, so each file is parsed once and no tree is kept. See the README.
+
+- `drifted_duplicate_functions` compares large groups of namesakes several times faster (386 s to 52 s on 3,500 modules).
+
+- The code audit no longer reports a loop that blocks on `queue.get()` as a retry loop, an `Args:` section followed by prose as incomplete, or a test that calls a `SharedPass` handle as one without a check.
+
 - The parse cache holds 512 MiB by default instead of half of the memory up to 8 GiB; `PY_CI_SHARED_PARSE_CACHE_MB` raises it.
 
 ## 1.23.31

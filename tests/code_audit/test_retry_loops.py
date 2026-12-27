@@ -158,3 +158,23 @@ def test_an_accepted_loop_is_not_reported_as_the_other_shape(tmp_path: Path, sou
     assert scan_retry_loops(tmp_path) == []
     _write(tmp_path, "a.py", source.format(marker=f"  # audit-exempt: {other} -- {reason}"))
     assert [f.check for f in scan_retry_loops(tmp_path)] == [check]
+
+
+_CONSUMER = """
+def drain(self):
+    while True:
+        item = {wait}
+        if item is None:
+            return
+        try:
+            item()
+        except Exception as exc:
+            self.failed(exc)
+"""
+
+
+@pytest.mark.parametrize(("wait", "checks"), [("self.queue.get()", []), ("self.tasks.get('next')", ["busy_retry_loop"])])
+def test_a_loop_that_blocks_for_its_next_item_is_not_a_retry(tmp_path: Path, wait: str, checks: list):
+    """The pass after a failed item handles another item; a mapping's ``get(key)`` does not wait, so that loop still spins."""
+    _write(tmp_path, "a.py", _CONSUMER.format(wait=wait))
+    assert [f.check for f in scan_retry_loops(tmp_path)] == checks

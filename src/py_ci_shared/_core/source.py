@@ -117,13 +117,15 @@ def comment_tokens(source: str) -> tuple[tuple[int, str], ...]:
     tokenize raises the tokenizer's error, and that error is not cached, so every caller sees it. The lines are numbered as ``ast`` numbers
     them: a lone CR ends one too."""
     key = hashlib.blake2b(source.encode("utf-8", "surrogatepass"), digest_size=16).digest()
-    known = _COMMENTS.get(key)
+    with _COMMENTS_LOCK:
+        known = _COMMENTS.get(key)
     if known is None:
         known = tuple((tok.start[0], tok.string) for tok in tokenize.generate_tokens(io.StringIO(source, newline=None).readline) if tok.type == tokenize.COMMENT)
         with _COMMENTS_LOCK:
-            while len(_COMMENTS) >= _COMMENTS_MAX:
-                del _COMMENTS[next(iter(_COMMENTS))]
-            _COMMENTS[key] = known
+            if key not in _COMMENTS:  # another thread may have read the same text meanwhile
+                while len(_COMMENTS) >= _COMMENTS_MAX:
+                    del _COMMENTS[next(iter(_COMMENTS))]
+                _COMMENTS[key] = known
     return known
 
 

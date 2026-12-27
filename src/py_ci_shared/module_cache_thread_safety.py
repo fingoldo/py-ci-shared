@@ -257,7 +257,7 @@ def _find_check(
     include_tests: bool = False,
     use_git: Optional[bool] = None,
 ) -> FileCheck:
-    def verdict(result: Any) -> "list[Finding]":
+    def verdict(result: "tuple[list[Finding], ScanResult]") -> "list[Finding]":
         findings, scan = result
         return findings + scan.unparsed_findings()
 

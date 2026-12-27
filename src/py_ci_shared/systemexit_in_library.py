@@ -30,6 +30,7 @@ from __future__ import annotations
 import ast
 import re
 from pathlib import Path, PurePosixPath
+from collections.abc import Iterable, Iterator
 from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, child_nodes, nodes_of, walk
@@ -155,6 +156,23 @@ def _params(fn: Union[ast.FunctionDef, ast.AsyncFunctionDef]) -> list:
     return [p.arg for p in [*a.posonlyargs, *a.args, *a.kwonlyargs, *([a.vararg] if a.vararg else []), *([a.kwarg] if a.kwarg else [])]]
 
 
+def _functions_in(tree: ast.Module) -> "Iterator[ast.FunctionDef | ast.AsyncFunctionDef]":
+    return (node for node in walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)))
+
+
+def _library_exits(
+    parsed: ParsedFile, functions: "Iterable[ast.FunctionDef | ast.AsyncFunctionDef]", aliases: ImportAliases, guarded: bool
+) -> "Iterator[tuple[str, Optional[str], bool, Finding]]":
+    own_of = {id(scope.node): scope.nodes for scope in iter_scopes(parsed.tree) if scope.node is not None}  # the shared per-tree index
+    why = "imported by another module" if guarded else "the module has no __main__ guard"
+    for fn in functions:
+        for node, kind in _exits_in(own_of[id(fn)], aliases):
+            if has_marker(parsed.lines, MARKER, *own_lines(node)):
+                continue
+            message = f"{fn.name}: {kind} in a library function ({why}); {_mechanism(kind)}. Raise a normal exception and exit in main()"
+            yield parsed.rel, fn.name, guarded, Finding(parsed.rel, node.lineno, RULE, message)
+
+
 def _find_check(
     root: Union[str, Path],
     *,
@@ -181,18 +199,8 @@ def _find_check(
         lines = parsed.lines
         if not guarded and PurePosixPath(parsed.rel).name != "__main__.py":
             candidates.extend((parsed.rel, None, guarded, found) for found in _import_time_findings(parsed.rel, parsed.tree, aliases, lines))
-        own_of = {id(scope.node): scope.nodes for scope in iter_scopes(parsed.tree) if scope.node is not None}  # the shared per-tree index
-        for fn in walk(parsed.tree):
-            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) or entry.search(fn.name):
-                continue
-            if any(opt_in.search(p) for p in _params(fn)):
-                continue
-            why = "imported by another module" if guarded else "the module has no __main__ guard"
-            for node, kind in _exits_in(own_of[id(fn)], aliases):
-                if has_marker(lines, MARKER, *own_lines(node)):
-                    continue
-                message = f"{fn.name}: {kind} in a library function ({why}); {_mechanism(kind)}. Raise a normal exception and exit in main()"
-                candidates.append((parsed.rel, fn.name, guarded, Finding(parsed.rel, node.lineno, RULE, message)))
+        library = (fn for fn in _functions_in(parsed.tree) if not entry.search(fn.name) and not any(opt_in.search(p) for p in _params(fn)))
+        candidates.extend(_library_exits(parsed, library, aliases, guarded))
 
     def finish(scan: ScanResult) -> "list[Finding]":
         scan.assert_ok(allow_unparsed=allow_unparsed)

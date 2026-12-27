@@ -67,3 +67,12 @@ def test_every_entry_after_a_wrapped_description_is_read():
 
     doc = "Do it.\n\nArgs:\n    a: long\n        wrapped text.\n    _b: private but documented.\n\nReturns:\n    x."
     assert _documented_arg_names(doc) == {"a", "_b"}
+
+
+def test_prose_after_the_entries_ends_the_section():
+    """A paragraph back at the indent of ``Args:`` was taken for the margin of the entries, so none of them was read."""
+    from py_ci_shared.code_audit.docstring_args import _documented_arg_names
+
+    doc = "Do it.\n\n    Args:\n        a: the first one\n            wrapped.\n        b: the second one.\n\n    Note that c: is prose.\n    "
+    assert _documented_arg_names(doc) == {"a", "b"}
+    assert _documented_arg_names("Do it.\n\nArgs:\na: at the header's own indent.\nb: too.\n") == {"a", "b"}

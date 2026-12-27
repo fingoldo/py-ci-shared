@@ -763,6 +763,34 @@ Other behaviour changes in 1.17.0:
   `fetch-depth: 0`. On a shallow clone it fails with that instruction rather than dating every line to the
   shallow boundary.
 
+## Running many gates over one parse (`SharedPass`)
+
+A test folder that calls fifty gates parses the repository fifty times, or keeps every tree in memory. With one `SharedPass` each file is parsed once, shown
+to every gate and dropped before the next one is read:
+
+```python
+# tests/test_meta/_gates_pass.py
+from py_ci_shared._core.lockstep import SharedPass
+
+gates = SharedPass()
+
+# tests/test_meta/test_optionals.py
+_findings = gates.add(find_drifted_duplicate_functions, [REPO / "src"])
+
+def test_no_drifted_copies():
+    assert _findings() == []  # the first handle called runs every registered gate that a selected test uses
+```
+
+```python
+# tests/test_meta/conftest.py: only the gates of the selected tests take part
+def pytest_collection_modifyitems(items):
+    gates.keep_selected(items)
+```
+
+Register at import, with a module-level name. The arguments, the errors and the results are those of the plain call. A scanner of your own joins the pass
+when it has a per-file form: write a function that returns a `FileCheck(files, visit, finish)` and decorate the scanner with `@checked_per_file(factory)`
+(`py_ci_shared._core.perfile`). `visit` must keep facts, not trees or nodes; `py_ci_shared._core.packed` stores bulky ones as compressed bytes.
+
 ## Pinning and releases
 
 Workflows: `uses: fingoldo/py-ci-shared/.github/workflows/<name>.yml@v1`, or a full SHA with the exact tag

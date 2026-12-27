@@ -126,6 +126,18 @@ def _try_body_has_blocking_wait_with_timeout(try_node: ast.Try) -> bool:
     return False
 
 
+def _waits_for_the_next_item(loop: ast.While) -> bool:
+    """True if every pass first blocks until something arrives: ``item = queue.get()`` outside any ``try``.
+
+    The next pass then handles another item instead of retrying the failed one. A ``get()`` with no argument cannot be a mapping's."""
+    return any(
+        isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "get" and not call.args and not call.keywords
+        for statement in loop.body
+        if not isinstance(statement, TRY_NODES)
+        for call in walk_nodes(statement)
+    )
+
+
 #: ``{check: (severity, detail)}``. A loop has one shape; an accepted busy loop is not reported as the other one.
 _SHAPES = {
     "busy_retry_loop": (
@@ -178,7 +190,7 @@ def scan_retry_loops(
             if not (isinstance(node, ast.While) and isinstance(node.test, ast.Constant) and node.test.value):  # `while 1:` too
                 continue
             try_nodes = [n for n in walk_nodes(node) if isinstance(n, TRY_NODES)]
-            if not try_nodes:
+            if not try_nodes or _waits_for_the_next_item(node):
                 continue
             aliases = ImportAliases.from_tree(tree)
             has_retry_shape = any(_try_has_sleep_or_continue(t, aliases) for t in try_nodes) or _handler_falls_into_next_pass(node)

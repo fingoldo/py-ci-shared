@@ -116,7 +116,7 @@ def _find_check(files: Iterable[Path], repo_root: Path, *, min_files: int = 1, a
 
     def finish(result: ScanResult) -> "list[PrintedAdvice]":
         result.assert_ok(allow_unparsed=allow_unparsed)
-        return out
+        return list(out)
 
     return FileCheck(files, visit, finish, min_files=min_files, rel_root=None if (repo_root) is None else Path(repo_root))
 

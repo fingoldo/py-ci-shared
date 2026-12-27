@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import itertools
 import re
 from pathlib import Path
 
@@ -26,6 +27,10 @@ _NEXT_SECTION_RE = re.compile(r"^\s*(Returns|Raises|Yields|Examples|Note|Notes|A
 _IGNORED_PARAM_NAMES = frozenset({"self", "cls"})
 
 
+def _indent(line: str) -> int:
+    return len(line) - len(line.lstrip())
+
+
 def _documented_arg_names(docstring: str) -> set[str] | None:
     """Return the set of parameter names listed under a Google-style ``Args:`` section, or
     ``None`` if the docstring has no such section (nothing to check)."""
@@ -38,7 +43,10 @@ def _documented_arg_names(docstring: str) -> set[str] | None:
     lines = [line for line in body.split("\n") if line.strip()]
     if not lines:
         return set()
-    margin = min(len(line) - len(line.lstrip()) for line in lines)
+    header_indent = _indent(next(line for line in m.group().split("\n") if line.strip()))
+    if _indent(lines[0]) > header_indent:  # prose back at the header's own indent ends the section
+        lines = list(itertools.takewhile(lambda line: _indent(line) > header_indent, lines))
+    margin = min(_indent(line) for line in lines)
     names: set[str] = set()
     for line in lines:
         head, colon, _ = line[margin:].partition(":")

@@ -151,6 +151,15 @@ def _record_module_scope(facts: _Facts, tree: ast.Module) -> None:
             facts.module_bindings[name] = (imported, True)
 
 
+def _record_getattr(facts: _Facts, module: _Module, node: ast.Call) -> None:
+    target = module.aliases.qualified_name(node.args[0])
+    attr = text_of(node.args[1], module.tree)
+    if attr is not None:
+        facts.function_attrs.add(attr)  # `getattr(sys.modules.get(pkg), NAME)`: a read through any object
+        if target is not None:
+            facts.function_qualified.add(f"{target}.{attr}")
+
+
 def _record_function_reads(facts: _Facts, module: _Module, func: ast.AST) -> None:
     loaded: set[str] = set()
     bound: set[str] = set()
@@ -168,12 +177,7 @@ def _record_function_reads(facts: _Facts, module: _Module, func: ast.AST) -> Non
             if qualified is not None:
                 facts.function_qualified.add(qualified)
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr" and len(node.args) >= 2:
-            target = module.aliases.qualified_name(node.args[0])
-            attr = text_of(node.args[1], module.tree)
-            if attr is not None:
-                facts.function_attrs.add(attr)  # `getattr(sys.modules.get(pkg), NAME)`: a read through any object
-                if target is not None:
-                    facts.function_qualified.add(f"{target}.{attr}")
+            _record_getattr(facts, module, node)
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
             bound.update(a.asname or a.name.split(".", 1)[0] for a in node.names)
             if isinstance(node, ast.ImportFrom):

@@ -127,7 +127,7 @@ def _collect_check(root: Union[str, Path], *, small_loop: int, skip_dir_names: I
 def _find_check(
     root: Union[str, Path], *, small_loop: int = 10, skip_dir_names: Iterable[str] = (), include_tests: bool = False, use_git: Optional[bool] = None
 ) -> FileCheck:
-    def verdict(result: Any) -> "list[Finding]":
+    def verdict(result: "tuple[list[Finding], ScanResult]") -> "list[Finding]":
         findings, scan = result
         return findings + scan.unparsed_findings()
 

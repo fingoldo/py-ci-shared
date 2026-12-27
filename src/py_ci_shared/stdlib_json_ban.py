@@ -106,8 +106,8 @@ def find_stdlib_json_imports(
     use_git: Optional[bool] = None,
 ) -> list[Finding]:
     """Every stdlib ``json`` import under *root* outside *allow*, plus one ``unparsed-file`` finding per unparsable file."""
-    findings, scan, _ = run_check(_collect_check(root, allow=allow or {}, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git))
-    return findings + scan.unparsed_findings()
+    found: "tuple[list[Finding], ScanResult, Any]" = run_check(_collect_check(root, allow=allow or {}, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git))
+    return found[0] + found[1].unparsed_findings()
 
 
 def _assert_check(

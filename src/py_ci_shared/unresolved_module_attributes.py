@@ -369,7 +369,7 @@ class _Resolver:
             try:
                 _, tree = parse_source(path)
                 self.sources[key] = _module_source(tree, is_init=path.name == "__init__.py")
-            except SourceError as exc:
+            except SourceError as exc:  # best-effort: the reason is stored in place of the module and reported as the finding
                 logger.debug("target could not be parsed: %s", type(exc).__name__)
                 self.sources[key] = str(exc.kind)
         return self.sources[key]

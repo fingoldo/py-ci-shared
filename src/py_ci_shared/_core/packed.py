@@ -23,7 +23,7 @@ def pack(value: Any) -> bytes:
 
 def unpack(data: bytes) -> Any:
     """What :func:`pack` was given, as a new object."""
-    return pickle.loads(zlib.decompress(data))  # nosec B301 -- see the import
+    return pickle.loads(zlib.decompress(data))  # nosec B301  # deserialize-ok: bytes this process packed itself
 
 
 class PackedFacts(Mapping[str, T], Generic[T]):

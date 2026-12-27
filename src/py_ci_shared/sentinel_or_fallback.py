@@ -18,7 +18,7 @@ from __future__ import annotations
 import ast
 from ._core.unparse import unparse_stable
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any, Optional, Union
 
@@ -85,6 +85,35 @@ def _falsy_constant(node: ast.expr) -> bool:
     return isinstance(node, ast.Constant) and not node.value
 
 
+def _conditional_replaces(node: ast.IfExp, wanted: "frozenset[str]") -> Optional[str]:
+    """The sentinel read that ``x if x else default`` replaces when it is falsy."""
+    if ast.dump(node.test) != ast.dump(node.body) or _falsy_constant(node.orelse):
+        return None
+    return sentinel_read(node.test, wanted)
+
+
+def _or_replaces(node: ast.BoolOp, wanted: "frozenset[str]") -> "Iterator[tuple[ast.expr, ast.expr, str]]":
+    """Each ``(operand, what replaces it, sentinel read)`` of one ``or`` chain."""
+    for i, operand in enumerate(node.values[:-1]):
+        name = sentinel_read(operand, wanted)
+        rest = node.values[i + 1 :]
+        if name is not None and not all(_falsy_constant(r) for r in rest):
+            yield operand, rest[0], name
+
+
+def _findings_in(f: ParsedFile, wanted: "frozenset[str]") -> "Iterator[Finding]":
+    lines = f.lines
+    for node in _fast_walk(f.tree):
+        if isinstance(node, ast.IfExp):
+            read = _conditional_replaces(node, wanted)
+            if read is not None and not has_marker(lines, _MARKER, *own_lines(node)):
+                yield Finding(f.rel, node.lineno, RULE, f"`{unparse_stable(node)}` replaces a falsy {read} (0 is a value for it)")
+        elif isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or) and not has_marker(lines, _MARKER, *own_lines(node)):
+            for operand, fallback, name in _or_replaces(node, wanted):
+                message = f"`{unparse_stable(operand)} or {unparse_stable(fallback)}` replaces a falsy {name} (0 is a value for it)"
+                yield Finding(f.rel, node.lineno, RULE, message)
+
+
 def _find_check(
     root: Union[str, Path, Iterable[Union[str, Path]]],
     *,
@@ -100,29 +129,7 @@ def _find_check(
     def visit(f: ParsedFile) -> None:
         if skip_test_modules and is_test_path(f.rel):
             return  # a test module at the root is as much a test as one under tests/
-        lines = f.lines
-        for node in _fast_walk(f.tree):
-            if isinstance(node, ast.IfExp):
-                read = sentinel_read(node.test, wanted)
-                if (
-                    read is not None
-                    and ast.dump(node.test) == ast.dump(node.body)
-                    and not _falsy_constant(node.orelse)
-                    and not has_marker(lines, _MARKER, *own_lines(node))
-                ):
-                    findings.append(Finding(f.rel, node.lineno, RULE, f"`{unparse_stable(node)}` replaces a falsy {read} (0 is a value for it)"))
-                continue
-            if not (isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or)):
-                continue
-            if has_marker(lines, _MARKER, *own_lines(node)):
-                continue
-            for i, operand in enumerate(node.values[:-1]):
-                name = sentinel_read(operand, wanted)
-                rest = node.values[i + 1 :]
-                if name is None or all(_falsy_constant(r) for r in rest):
-                    continue
-                message = f"`{unparse_stable(operand)} or {unparse_stable(rest[0])}` replaces a falsy {name} (0 is a value for it)"
-                findings.append(Finding(f.rel, node.lineno, RULE, message))
+        findings.extend(_findings_in(f, wanted))
 
     def finish(scan: ScanResult) -> "tuple[list[Finding], ScanResult]":
         findings.sort(key=lambda x: (x.path, x.line))
