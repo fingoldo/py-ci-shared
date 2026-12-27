@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any, NamedTuple, Optional, Union
 
 from ._core import ParsedFile, ScanResult
+from ._core.node_index import tree_memo
 from ._core.node_index import walk as _fast_walk
 from ._core.perfile import FileCheck, checked_per_file, listed_check, run_check
 from ._core.shared_helpers import assigned, name_bindings
@@ -72,7 +73,11 @@ def _check(
         scan.assert_ok(allow_unparsed=allow_unparsed)
         return judge({one.path: one for one in facts})
 
-    return listed_check(files, lambda parsed: [_file_facts(parsed)], report, min_files=min_files, rel_root=Path(repo_root).resolve())
+    def facts_of(parsed: ParsedFile) -> "list[_File]":
+        # the three checks of this module read the same facts: in a shared walk they get one copy
+        return [tree_memo(parsed.tree, ("py_ci_shared.kwarg_forwarding", parsed.rel), lambda: _file_facts(parsed))]
+
+    return listed_check(files, facts_of, report, min_files=min_files, rel_root=Path(repo_root).resolve())
 
 
 def _functions(tree: ast.Module) -> dict[str, _Func]:

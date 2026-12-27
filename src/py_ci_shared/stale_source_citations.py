@@ -33,6 +33,7 @@ Fix by citing the symbol instead of the line (``see `_mah._fit` ``), which ``pha
 
 from __future__ import annotations
 
+import functools
 import io
 import logging
 import os
@@ -159,18 +160,22 @@ def _top_package(rel: str) -> str:
 
 
 class _Target:
-    """What the gate keeps of a parsed file: where it is and its text, not its tree."""
+    """What the gate keeps of a parsed file: where it is, not its tree or its text. A file that some citation names is read again for its lines."""
 
-    def __init__(self, path: Path, rel: str, source: str) -> None:
-        self.path, self.rel, self.source = path, rel, source
-        self._lines: "Optional[list[str]]" = None
+    __slots__ = ("path", "rel")
+
+    def __init__(self, path: Path, rel: str) -> None:
+        self.path, self.rel = path, rel
 
     @property
     def lines(self) -> list[str]:
-        """The lines of the file, split once."""
-        if self._lines is None:
-            self._lines = text_lines(self.source)
-        return self._lines
+        """The lines of the file."""
+        return _lines_of(self.path)
+
+
+@functools.lru_cache(maxsize=64)
+def _lines_of(path: Path) -> list[str]:
+    return text_lines(read_source(path))
 
 
 class _Index:
@@ -361,7 +366,7 @@ def _find_check(
     def visit(f: ParsedFile) -> None:
         files.append(
             (
-                _Target(f.path, f.rel, f.source),
+                _Target(f.path, f.rel),
                 _self_citations(f) if RULE_SELF in wanted else [],
                 _line_citations(f) if RULE_PAST_END in wanted else [],
                 _symbol_citations(f) if RULE_SYMBOL in wanted else [],
@@ -370,6 +375,7 @@ def _find_check(
         )
 
     def finish(scan: ScanResult) -> "tuple[list[Finding], ScanResult]":
+        _lines_of.cache_clear()  # a file may have changed since an earlier run in this process
         index = _Index(target for target, *_ in files)
         findings: list[Finding] = []
         for target, self_cited, by_line_number, by_symbol, bare in files:

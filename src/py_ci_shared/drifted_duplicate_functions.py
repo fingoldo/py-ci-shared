@@ -27,13 +27,13 @@ from ._core.outcome import entries_word
 
 import ast
 import difflib
-import pickle
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import NamedTuple, Union
 
 from ._core import ParsedFile, ScanResult
+from ._core.packed import pack, unpack
 from ._core.perfile import FileCheck, checked_per_file, listed_check, run_check
 from ._core.scan import files_under_roots_excluding
 
@@ -152,22 +152,31 @@ def _best_pair_ratio(dumps: Sequence[str], similarity: float) -> float:
     """The largest ``SequenceMatcher.ratio()`` over the pairs of *dumps* when it reaches *similarity*; below it otherwise.
 
     A group is reported only when its best pair reaches *similarity*, so the exact ratio is needed only for pairs that can
-    still reach it: a pair whose cheap upper bounds (``real_quick_ratio``, then ``quick_ratio``) fall below the floor is skipped
-    without the quadratic ``ratio()``. The floor is *similarity* until a pair reaches it, then the best so far, so the value
-    returned when it reaches *similarity* is exactly the brute-force maximum.
+    still reach it. The two cheap upper bounds of ``SequenceMatcher`` (total length, then shared characters) are computed here
+    from one character count per body, because the matcher indexes its whole second sequence before it answers either of them.
+    Pairs are then compared best bound first, so the value returned when it reaches *similarity* is exactly the brute-force maximum.
     """
+    if len(set(dumps)) < len(dumps):
+        return 1.0  # two identical bodies: no pair can be closer
+    counts = [Counter(dump) for dump in dumps]
+    candidates: list[tuple[float, int, int]] = []
+    for j, second in enumerate(dumps):
+        for i in range(j):
+            length = len(dumps[i]) + len(second)
+            if 2.0 * min(len(dumps[i]), len(second)) / length < similarity:
+                continue
+            smaller, larger = sorted((counts[i], counts[j]), key=len)
+            bound = 2.0 * sum(min(n, larger[char]) for char, n in smaller.items()) / length
+            if bound >= similarity:
+                candidates.append((bound, j, i))
+    candidates.sort(reverse=True)
     best = -1.0
     matcher = difflib.SequenceMatcher(None)
-    for i in range(len(dumps)):
-        matcher.set_seq1(dumps[i])
-        for j in range(i + 1, len(dumps)):
-            matcher.set_seq2(dumps[j])
-            floor = max(similarity, best)
-            if matcher.real_quick_ratio() < floor or matcher.quick_ratio() < floor:
-                continue
-            ratio = matcher.ratio()
-            if ratio > best:
-                best = ratio
+    for bound, j, i in candidates:
+        if bound < best:
+            break
+        matcher.set_seqs(dumps[i], dumps[j])  # a no-op for the second body when it is the one already indexed
+        best = max(best, matcher.ratio())
     return best
 
 
@@ -186,7 +195,7 @@ def _under_roots(path: Path, roots: Sequence[Path]) -> Path:
 
 
 class _Function(NamedTuple):
-    """One module-level function as kept for the verdict: its body as bytes (or, too deep to pickle, already rendered), rendered only if a namesake exists."""
+    """One module-level function as kept for the verdict: its body packed (or, too deep to pickle, already rendered), rendered only if a namesake exists."""
 
     name: str
     signature: str
@@ -198,14 +207,14 @@ class _Function(NamedTuple):
 def _functions_of(parsed: ParsedFile) -> "Iterator[_Function]":
     for node in _module_level_functions(parsed.tree):
         try:
-            body: "Union[bytes, str]" = pickle.dumps(node, pickle.HIGHEST_PROTOCOL)
+            body: "Union[bytes, str]" = pack(node)
         except RecursionError:
             body = _body_dump(node)
         yield _Function(node.name, _signature_key(node), Path(parsed.path), node.lineno, body)
 
 
 def _rendered(function: _Function) -> str:
-    return function.body if isinstance(function.body, str) else _body_dump(pickle.loads(function.body))  # bytes this process wrote itself a moment ago
+    return function.body if isinstance(function.body, str) else _body_dump(unpack(function.body))
 
 
 def _groups_from(functions: "list[_Function]", similarity: float, roots: Sequence[Path] = ()) -> list[DriftGroup]:

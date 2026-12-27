@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import ast
 import re
+from collections import Counter
 from pathlib import Path
 from typing import Any, Optional, Union
 
@@ -97,8 +98,10 @@ def _passes_value(call: "_Passed", param: str, index: Optional[int]) -> bool:
 _Definition = tuple[str, str, int, "dict[str, Optional[int]]", bool]
 
 
-def _index(parsed: ParsedFile, regex: "re.Pattern[str]", defs: "dict[str, list[_Definition]]", calls: "dict[str, list[_Passed]]") -> None:
-    """Add the functions and calls of one file to *defs* and *calls*, each keyed by final name."""
+def _index(
+    parsed: ParsedFile, regex: "re.Pattern[str]", defs: "dict[str, list[_Definition]]", seen: "dict[_Passed, _Passed]", calls: "dict[str, Counter[_Passed]]") -> None:
+    """Add the functions and calls of one file to *defs* and *calls*, each keyed by final name. Calls that pass the same are counted, and *seen* is the one
+    copy of each spelling: a repository has a few thousand of them for hundreds of thousands of calls."""
     classes = {id(m) for c in walk(parsed.tree) if isinstance(c, ast.ClassDef) for m in c.body}
     lines = parsed.lines
     for node in walk(parsed.tree):
@@ -107,7 +110,8 @@ def _index(parsed: ParsedFile, regex: "re.Pattern[str]", defs: "dict[str, list[_
             marked = bool(params) and has_marker(lines, MARKER, *own_lines(node))
             defs.setdefault(node.name, []).append((parsed.rel, node.name, node.lineno, params, marked))
         elif isinstance(node, ast.Call) and (name := _callee(node.func)) is not None:
-            calls.setdefault(name, []).append(_passed_by(node))
+            passed = _passed_by(node)
+            calls.setdefault(name, Counter())[seen.setdefault(passed, passed)] += 1
 
 
 def _find_check(
@@ -121,11 +125,12 @@ def _find_check(
 ) -> FileCheck:
     regex = re.compile(param_regex)
     defs: "dict[str, list[_Definition]]" = {}
-    calls: "dict[str, list[_Passed]]" = {}
+    calls: "dict[str, Counter[_Passed]]" = {}
+    spellings: "dict[_Passed, _Passed]" = {}
 
     def visit(parsed: ParsedFile) -> None:
         if include_tests or not _is_test_path(parsed.rel):
-            _index(parsed, regex, defs, calls)
+            _index(parsed, regex, defs, spellings, calls)
 
     def finish(scan: ScanResult) -> "list[Finding]":
         scan.assert_ok(allow_unparsed=allow_unparsed)
@@ -134,13 +139,13 @@ def _find_check(
     return FileCheck(root, visit, finish, min_files=min_files, use_git=use_git)
 
 
-def _unwired(defs: "dict[str, list[_Definition]]", calls: "dict[str, list[_Passed]]") -> list[Finding]:
+def _unwired(defs: "dict[str, list[_Definition]]", calls: "dict[str, Counter[_Passed]]") -> list[Finding]:
     out: list[Finding] = []
     for name, entries in defs.items():
         if len(entries) != 1:
             continue
         rel, fn_name, line, params, marked = entries[0]
-        site_calls = calls.get(name, [])
+        site_calls = calls.get(name)
         if not params or not site_calls or marked:
             continue
         for param, index in params.items():
@@ -150,7 +155,7 @@ def _unwired(defs: "dict[str, list[_Definition]]", calls: "dict[str, list[_Passe
                         rel,
                         line,
                         RULE,
-                        f"{fn_name}: parameter {param}=None is never passed a value by any of its {len(site_calls)} non-test call(s); "
+                        f"{fn_name}: parameter {param}=None is never passed a value by any of its {sum(site_calls.values())} non-test call(s); "
                         "wire it at the call site or remove it",
                     )
                 )

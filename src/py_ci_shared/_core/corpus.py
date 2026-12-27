@@ -28,6 +28,8 @@ Rules here:
 from __future__ import annotations
 from .paths import display_root
 
+import contextlib
+import contextvars
 import errno
 import fnmatch
 import logging
@@ -38,7 +40,7 @@ import subprocess
 import threading
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 from .errors import CorpusError
 from .git import GitError, git_text, run_git
@@ -337,6 +339,26 @@ def _is_regular_file(path: Path, root: Path) -> bool:
         raise _unlistable(root, relative_posix(path.parent, root), exc.strerror or type(exc).__name__) from exc
 
 
+#: The listings made while a shared pass prepares its checks, and the one ``Path`` of each file in them; ``None`` outside of it, when files may come and go.
+_shared_listings: "contextvars.ContextVar[Optional[tuple[dict[Any, list[Path]], dict[str, Path]]]]" = contextvars.ContextVar("py_ci_shared_listings", default=None)
+
+
+@contextlib.contextmanager
+def listings_shared() -> Iterator[None]:
+    """Within the block a directory is listed once for the same question, and a file is one ``Path`` object in every list :func:`iter_files` returns."""
+    token = _shared_listings.set(_shared_listings.get() or ({}, {}))
+    try:
+        yield
+    finally:
+        _shared_listings.reset(token)
+
+
+def one_path(path: Path) -> Path:
+    """The object that stands for *path* in the running :func:`listings_shared` block; *path* itself outside of one."""
+    shared = _shared_listings.get()
+    return path if shared is None else shared[1].setdefault(os.fspath(path), path)
+
+
 def iter_files(
     root: PathLike,
     patterns: Sequence[str] = ("*.py",),
@@ -357,12 +379,24 @@ def iter_files(
     (it is a real package), dot-directories and ``__pycache__`` are skipped whatever git tracks. ``use_git=None`` picks git when *root* is inside a work tree; ``False`` forces the walk; ``True``
     requires git and raises when it is not available.
     """
-    base = Path(root)
+    skip = frozenset(exclude)
+    shared = _shared_listings.get()
+    if shared is None:
+        return _listed(Path(root), patterns, skip, include_untracked=include_untracked, use_git=use_git, include_stubs=include_stubs)
+    key = (os.fspath(root), tuple(patterns), skip, include_untracked, use_git, include_stubs)
+    known = shared[0].get(key)
+    if known is None:
+        found = _listed(Path(root), patterns, skip, include_untracked=include_untracked, use_git=use_git, include_stubs=include_stubs)
+        known = shared[0][key] = [one_path(path) for path in found]
+    return list(known)
+
+
+def _listed(base: Path, patterns: Sequence[str], skip: "frozenset[str]", *, include_untracked: bool, use_git: Optional[bool], include_stubs: bool) -> list[Path]:
+    """:func:`iter_files` computed anew."""
     if not base.exists():
         raise CorpusError(f"corpus root does not exist: {base}")
     if not base.is_dir():
         raise CorpusError(f"corpus root is not a directory: {base}")
-    skip = frozenset(exclude)
     rels: Optional[Iterable[str]] = None
     if use_git is not False:
         rels = git_listing(base, include_untracked=include_untracked, exclude=skip)
