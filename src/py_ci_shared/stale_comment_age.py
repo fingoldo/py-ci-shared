@@ -38,6 +38,7 @@ Both accept ``now`` (epoch seconds) to freeze the clock.
 """
 
 from __future__ import annotations
+from ._core.node_index import nodes_of
 from ._core.paths import display_root
 from ._core.console import write_text
 
@@ -350,7 +351,7 @@ def _called_names(body: str) -> set[str]:
         logger.debug("could not parse text for call names: %s", type(exc).__name__)
         return set()
     out: set[str] = set()
-    for node in shared_walk(tree):
+    for node in nodes_of(tree, ast.Call):
         if isinstance(node, ast.Call):
             func = node.func
             out.add(func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else "")
@@ -376,8 +377,8 @@ def _shapes_this_file_matches(source: str) -> frozenset[str]:
     if not imports_ast:
         return frozenset()
     found: set[str] = set()
-    for node in shared_walk(tree):
-        if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.isidentifier():
+    for node in nodes_of(tree, ast.Constant):
+        if isinstance(node.value, str) and node.value.isidentifier():
             found.add(node.value)
     return frozenset(found)
 

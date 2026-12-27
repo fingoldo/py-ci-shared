@@ -43,6 +43,7 @@ optional ``name``.
 """
 
 from __future__ import annotations
+from ._core.node_index import nodes_of
 from ._core.console import write_text
 
 import argparse
@@ -59,7 +60,6 @@ from typing import Callable, Optional, Union
 from ._core import DEFAULT_EXCLUDE, CoreError, Finding, ImportAliases, iter_files, parse_text, read_source
 from ._core.git import GitError, git_text, run_git
 from ._core.inputs import utc_now
-from ._core.node_index import walk as _fast_walk
 from ._toml_compat import tomllib
 from .version_tag_currency import is_release_tag
 from ._consumers import checkout_age
@@ -290,7 +290,7 @@ def _listed_gate_names(text: str, known: set[str]) -> list[str]:
         logger.warning("_listed_gate_names: file not parsed, its listed gates are not counted: %s", exc)
         return []
     out: list[str] = []
-    for node in _fast_walk(tree):
+    for node in nodes_of(tree, ast.List, ast.Tuple, ast.Set):
         if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
             hits = [e.value for e in node.elts if isinstance(e, ast.Constant) and isinstance(e.value, str) and e.value in known]
             if len(hits) >= _MIN_LISTED_GATES:

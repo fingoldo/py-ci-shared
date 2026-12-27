@@ -54,6 +54,7 @@ from ._core import parse_file
 from ._core.node_index import walk as _fast_walk
 from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.scan import ParsedFile, ScanResult
+from ._core.source import read_bytes_cached
 
 __all__ = [
     "CANARY",
@@ -198,7 +199,8 @@ def gate_canaries(tests_dir: Path) -> list[tuple[Path, str]]:
     """``(gate, canary)`` for every string a gate declares its patterns must match."""
     out: list[tuple[Path, str]] = []
     for path in gate_modules(tests_dir):
-        if CANARY not in _module_level_names(path):
+        # called while pytest collects: a file whose text has no canary is not worth a parse
+        if CANARY.encode() not in read_bytes_cached(path) or CANARY not in _module_level_names(path):
             continue
         canaries = getattr(load_gate(path), CANARY, ())
         if isinstance(canaries, (str, bytes)):

@@ -49,16 +49,9 @@ def text_scan(root: Union[str, Path], patterns: Sequence[str], *, under: Iterabl
 
     A file the gate cannot read is a finding and never a pass: one latin-1 accent in a comment must not take the whole file out
     of the ratchet. The caller merges *unreadable* into its findings."""
-    names = frozenset(under)
-    corpus = read_text_corpus(root, patterns=patterns, skip=DEFAULT_EXCLUDE)
-    files = [f for f in corpus.files if not names or f.rel.split("/", 1)[0] in names]
-    record_files_read(len(files))
-    unreadable = {
-        f"{p.rel}: unreadable": f"cannot be read as text ({p.message}); the gate cannot judge it"
-        for p in corpus.unreadable
-        if not names or p.rel.split("/", 1)[0] in names
-    }
-    return files, unreadable
+    corpus = read_text_corpus(root, patterns=patterns, skip=DEFAULT_EXCLUDE, under=under)
+    record_files_read(len(corpus.files))
+    return corpus.files, {f"{p.rel}: unreadable": f"cannot be read as text ({p.message}); the gate cannot judge it" for p in corpus.unreadable}
 
 
 def text_files(root: Union[str, Path], patterns: Sequence[str], *, under: Iterable[str] = ()) -> list[TextFile]:

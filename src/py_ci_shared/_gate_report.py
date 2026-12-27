@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 from ._core.paths import display_root
+from ._core.lockstep import paced
 from ._core.perfile import FileCheck, run_check
 from ._core import (
     DEFAULT_EXCLUDE,
@@ -158,19 +159,27 @@ def read_corpus_text(path: Path) -> Optional[str]:
     return text
 
 
-def read_text_corpus(root: PathLike, *, patterns: Sequence[str], skip: Iterable[str], use_git: Optional[bool] = None) -> TextCorpus:
-    """Every file under *root* matching *patterns*, decoded with the BOM stripped; undecodable files are kept as problems."""
+def read_text_corpus(root: PathLike, *, patterns: Sequence[str], skip: Iterable[str], use_git: Optional[bool] = None, under: Iterable[str] = ()) -> TextCorpus:
+    """Every file under *root* matching *patterns*, decoded with the BOM stripped; undecodable files are kept as problems.
+
+    *under* names the top folders to stay in, all when empty: a file outside them is not opened."""
     base = Path(root)
     corpus = TextCorpus(base)
-    for path in iter_files(base, patterns, exclude=frozenset(skip), use_git=use_git):
-        rel = relative_posix(path, base)
-        try:
-            text = read_corpus_text(path)
-            if text is not None:  # a binary file (image, archive, profile) is not text: skipped, not reported
-                corpus.files.append(TextFile(path, rel, text))
-        except SourceError as exc:
-            corpus.unreadable.append(SourceProblem(exc.path, rel, (exc.line if exc.line is not None else 1), exc.kind, exc.message))
+    tops = frozenset(under)
+    named = ((path, relative_posix(path, base)) for path in iter_files(base, patterns, exclude=frozenset(skip), use_git=use_git))
+    for path, rel in paced((one for one in named if not tops or one[1].split("/", 1)[0] in tops), lambda one: one[0]):
+        _read_into(corpus, path, rel)
     return corpus
+
+
+def _read_into(corpus: TextCorpus, path: Path, rel: str) -> None:
+    try:
+        text = read_corpus_text(path)
+    except SourceError as exc:
+        corpus.unreadable.append(SourceProblem(exc.path, rel, (exc.line if exc.line is not None else 1), exc.kind, exc.message))
+        return
+    if text is not None:  # a binary file (image, archive, profile) is not text: skipped, not reported
+        corpus.files.append(TextFile(path, rel, text))
 
 
 @tree_cached

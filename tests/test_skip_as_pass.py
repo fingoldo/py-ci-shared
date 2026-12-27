@@ -275,3 +275,18 @@ def test_a_failure_that_has_an_effect_or_a_question(tmp_path, name, text):
     root = _tree(tmp_path, name, text)
     assert find_failures_answered_with_a_warning(root) == {}
     assert_no_new_skip_as_pass(root)
+
+
+def test_only_the_tooling_folders_are_opened(tmp_path, monkeypatch):
+    """The gate read every file of the repository, twice, and then kept the few that lie under the tooling folders."""
+    from py_ci_shared import _gate_report
+
+    for rel in ("scripts/check.sh", "src/pkg/mod.py", "docs/guide.md"):
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("echo ok\n", encoding="utf-8")
+    opened: list[str] = []
+    real = _gate_report.read_corpus_text
+    monkeypatch.setattr(_gate_report, "read_corpus_text", lambda path: opened.append(path.name) or real(path))
+    assert find_skip_as_pass(tmp_path) == {}
+    assert opened == ["check.sh"]

@@ -35,6 +35,7 @@ Usage in a consumer's meta test::
 from __future__ import annotations
 
 import ast
+from ._core.node_index import nodes_of
 from ._core.ast_try import TRY_NODES
 import re
 from dataclasses import dataclass, field
@@ -265,7 +266,7 @@ def _kernel_names(files: "list[ParsedFile]") -> "set[str]":
 
 
 def _all_defs(tree: ast.Module) -> "list[_Func]":
-    return [n for n in walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    return [n for n in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef)]
 
 
 def _obligations(files: "list[ParsedFile]") -> "list[_Obligation]":

@@ -23,6 +23,7 @@ Existing findings are ratcheted by the baseline.
 from __future__ import annotations
 
 import ast
+from ._core.node_index import nodes_of
 from ._core.unparse import unparse_stable
 import re
 from collections.abc import Iterable
@@ -31,7 +32,6 @@ from typing import Any, Optional, Union
 
 from ._core.node_index import walk
 from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ParsedFile, ScanResult, child_nodes
-from ._core.node_index import walk as _fast_walk
 from ._core.markers import has_marker, own_lines
 from ._core.source import spelled_out
 from ._core.shared_helpers import argument, assigned_names
@@ -269,7 +269,7 @@ def _find_check(
             return
         aliases = ImportAliases.from_tree(f.tree)
         lines = f.lines
-        for fn in (n for n in _fast_walk(f.tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
+        for fn in (n for n in nodes_of(f.tree, ast.FunctionDef, ast.AsyncFunctionDef)):
             nodes = _own_nodes(fn)
             if RULE_NPSAVE in wanted:
                 findings.extend(_npsave_findings(f, fn, nodes, aliases))

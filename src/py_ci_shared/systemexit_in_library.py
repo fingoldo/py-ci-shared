@@ -33,7 +33,7 @@ from pathlib import Path, PurePosixPath
 from collections.abc import Iterable, Iterator
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, child_nodes, nodes_of, walk
+from ._core import Baseline, Finding, ImportAliases, child_nodes, nodes_of
 from ._core.markers import has_marker, own_lines
 from ._core.scopes import SCOPE_TYPES, iter_scopes
 from ._core.shared_helpers import is_main_guard, is_test_path as _is_test_path
@@ -157,7 +157,7 @@ def _params(fn: Union[ast.FunctionDef, ast.AsyncFunctionDef]) -> list:
 
 
 def _functions_in(tree: ast.Module) -> "Iterator[ast.FunctionDef | ast.AsyncFunctionDef]":
-    return (node for node in walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)))
+    return (node for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef))
 
 
 def _library_exits(

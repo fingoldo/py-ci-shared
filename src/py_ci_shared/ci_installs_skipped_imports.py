@@ -28,6 +28,7 @@ from importlib import metadata
 from pathlib import Path
 from typing import Any, Optional, Union
 
+from ._core.node_index import nodes_of
 from ._ci_install_parts import Repo, norm, table
 from ._ci_jobs import read_jobs
 from ._ci_markers import is_stdlib
@@ -56,8 +57,8 @@ def _catches_import_error(node: ast.Try) -> bool:
 
 def _guarded_names(tree: ast.Module, aliases: ImportAliases) -> Iterator[tuple[str, int]]:
     """``(module name, line)`` for every package this file can do without."""
-    for node in walk(tree):
-        if isinstance(node, ast.Call) and node.args and aliases.qualified_name(node.func) in _SKIPPERS:
+    for node in nodes_of(tree, ast.Call):
+        if node.args and aliases.qualified_name(node.func) in _SKIPPERS:
             first = node.args[0]
             if isinstance(first, ast.Constant) and isinstance(first.value, str):
                 yield first.value, node.lineno

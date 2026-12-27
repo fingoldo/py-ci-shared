@@ -49,8 +49,8 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Optional
 
+from ._core.node_index import nodes_of
 from ._core import ImportAliases, SourceError, child_nodes, parse_file, read_source, relative_posix
-from ._core.node_index import walk as _fast_walk
 from ._core.source import spelled_out
 
 __all__ = ["DEFAULT_MOCK_NAMES", "assert_doubles_are_spec_bound", "files_driving", "find_unbound_doubles", "is_bare_mock"]
@@ -105,7 +105,7 @@ def _is_bare_patch(node: ast.AST, aliases: ImportAliases) -> bool:
 def _scopes(tree: ast.Module) -> Iterator[list[ast.AST]]:
     """The nodes of the module scope and of every function, each without its nested scopes, in source order."""
     bodies: list[list[ast.stmt]] = [tree.body]
-    bodies += [n.body for n in _fast_walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    bodies += [n.body for n in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef)]
     for body in bodies:
         nodes: list[ast.AST] = []
         stack: list[ast.AST] = [n for n in body if not isinstance(n, _NESTED)]

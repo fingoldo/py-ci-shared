@@ -25,6 +25,7 @@ Usage::
 from __future__ import annotations
 
 import ast
+from ._core.node_index import nodes_of
 from ._core.ast_try import TRY_NODES
 from ._core.unparse import unparse_stable
 import logging
@@ -192,9 +193,7 @@ def _file_findings(parsed: ParsedFile) -> list[Finding]:
     lines = parsed.lines
     names = enclosing_functions(parsed.tree)
     out: list[Finding] = []
-    for func in _fast_walk(parsed.tree):
-        if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
+    for func in nodes_of(parsed.tree, ast.FunctionDef, ast.AsyncFunctionDef):
         args = func.args
         for param in [*args.posonlyargs, *args.args, *args.kwonlyargs]:
             if not _is_one_shot(param.annotation, aliases) or _rebound(func, param.arg) or has_marker(lines, MARKER, *own_lines(func)):

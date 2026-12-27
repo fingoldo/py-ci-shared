@@ -214,14 +214,12 @@ def test_floor_and_unparsable_checks_come_before_vermin(tmp_path, monkeypatch):
     assert [f.rule for f in api_floor.find_api_floor(broken, use_git=False, allow_unparsed=True)] == [api_floor.RULE_UNAVAILABLE]
 
 
-def test_findings_drop_guarded_lines_and_files_vermin_did_not_name(tmp_path):
+def test_findings_drop_guarded_lines(tmp_path):
     from py_ci_shared._core import scan_python
 
     root = _corpus(tmp_path, {"a.py": b"import sys\nif sys.version_info >= (3, 10):\n    new()\nnew()\n"})
-    files = list(scan_python(root, use_git=False))
-    path = str(files[0].path.resolve())
-    hits = [(path, 3, "3.10", "'x'"), (path, 4, "3.10", "'x'"), (str(tmp_path / "elsewhere.py"), 1, "3.10", "'y'")]
-    found = api_floor._findings(files, hits, "3.8")
+    (parsed,) = scan_python(root, use_git=False)
+    found = api_floor._findings(parsed, [("a.py", 3, "3.10", "'x'"), ("a.py", 4, "3.10", "'x'")], "3.8")
     assert [(f.path, f.line) for f in found] == [("a.py", 4)]
 
 
@@ -343,5 +341,5 @@ def test_a_file_is_keyed_from_the_shared_bytes_cache(tmp_path, monkeypatch):
     target.write_bytes(b"x = 1\n")
     old = time.time() - 3600
     os.utime(target, (old, old))
-    assert api_floor._run_vermin([str(target)], "3.8") == []
+    assert api_floor._run_vermin(str(target), "3.8", []) == []
     assert str(target) in source._BYTES

@@ -174,4 +174,5 @@ def test_python_files_are_read_by_the_walk_only(tmp_path: Path, monkeypatch: pyt
     check = gce.assert_no_new_unscrubbed_git_spawns.per_file(tmp_path)
     assert read == []
     assert sorted(find_unscrubbed_git_spawns(tmp_path)) == ["tests/test_latin.py: unreadable", "tests/test_spawn.py: subprocess.run(['git', 'status'])"]
+    assert sorted(find_unscrubbed_git_spawns(tmp_path, allow_unparsed=True)) == ["tests/test_spawn.py: subprocess.run(['git', 'status'])"]
     assert len(list(check.files_or_root)) == 2

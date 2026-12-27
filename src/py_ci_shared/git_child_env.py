@@ -37,8 +37,8 @@ import re
 from pathlib import Path
 from typing import Optional, Union
 
+from ._core.node_index import nodes_of
 from ._core import DEFAULT_EXCLUDE, ImportAliases, iter_files, relative_posix
-from ._core import walk as shared_walk
 from ._core.shared_helpers import argument, name_bindings, text_of, value_behind
 from ._core.source import code_text, text_lines
 from ._text_ratchet import DEFAULT_BASELINE_DIR, enforce_findings, is_test_path, normalize_line, record_finding, require_text_floor, text_scan
@@ -85,7 +85,7 @@ def _python_spawns(rel: str, source: str, tree: ast.Module, found: dict[str, str
     assigned = _assigned_sources(source, tree)
     aliases = ImportAliases.from_tree(tree)
     functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
-    calls = sorted((n for n in shared_walk(tree) if isinstance(n, ast.Call)), key=lambda n: (n.lineno, n.col_offset))
+    calls = sorted((n for n in nodes_of(tree, ast.Call)), key=lambda n: (n.lineno, n.col_offset))
     for node in calls:
         module, _, name = (aliases.qualified_name(node) or "").rpartition(".")
         command = argument(node, 0, "args") if module == "subprocess" and name in _SUBPROCESS_CALLS else None
@@ -135,7 +135,7 @@ def _dart_spawns(rel: str, text: str, found: dict[str, str]) -> None:
         record_finding(found, f"{rel}: {normalize_line(line)}", f"line {number} spawns git and {why}")
 
 
-def _find_check(root: Union[str, Path], *, min_files: int = 1) -> FileCheck:
+def _find_check(root: Union[str, Path], *, min_files: int = 1, allow_unparsed: bool = False) -> FileCheck:
     root = Path(root)
     dart, unreadable = text_scan(root, ("*.dart",))
     # Python files are only listed: the walk reads them, and reading the whole tree here as well would leave all its bytes in the cache.
@@ -152,10 +152,12 @@ def _find_check(root: Union[str, Path], *, min_files: int = 1) -> FileCheck:
         _python_spawns(rels[parsed.path], parsed.source, parsed.tree, spawns.setdefault(parsed.path, {}))
 
     def finish(scan: ScanResult) -> "dict[str, str]":
-        found = {k: v for k, v in unreadable.items() if is_test_path(k.rsplit(": ", 1)[0])}
+        found = {} if allow_unparsed else {k: v for k, v in unreadable.items() if is_test_path(k.rsplit(": ", 1)[0])}
         unparsed = {p.path: p for p in scan.unparsed}
         for path, rel, text in tests:
             problem = unparsed.get(path)
+            if problem is not None and allow_unparsed:
+                continue
             if problem is not None:  # a file the gate cannot read is a finding, not a traceback (audit 41-T2)
                 why = f"{problem.path}:{problem.line}: {problem.kind}: {problem.message}"
                 record_finding(found, f"{rel}: {problem.kind}", f"cannot be {'parsed' if problem.kind == 'unparsable' else 'read'}, so its git spawns cannot be checked: {why}")
@@ -169,14 +171,15 @@ def _find_check(root: Union[str, Path], *, min_files: int = 1) -> FileCheck:
     return FileCheck(list(rels), visit, finish, min_files=0)
 
 
-def find_unscrubbed_git_spawns(root: Union[str, Path], *, min_files: int = 1) -> dict[str, str]:
+def find_unscrubbed_git_spawns(root: Union[str, Path], *, min_files: int = 1, allow_unparsed: bool = False) -> dict[str, str]:
     """``{key: description}`` for each git spawn in a test file under *root* that does not scrub ``GIT_*`` from its environment.
 
-    Raises ``CorpusError`` when fewer than *min_files* test files are found (see :func:`require_text_floor`)."""
-    return run_check(_find_check(root, min_files=min_files))
+    Raises ``CorpusError`` when fewer than *min_files* test files are found (see :func:`require_text_floor`). A test file that cannot be read or
+    parsed is a finding, unless *allow_unparsed*."""
+    return run_check(_find_check(root, min_files=min_files, allow_unparsed=allow_unparsed))
 
 
-def _assert_check(repo_root: Union[str, Path], *, baseline_dir: Optional[str] = None, min_files: int = 1) -> FileCheck:
+def _assert_check(repo_root: Union[str, Path], *, baseline_dir: Optional[str] = None, min_files: int = 1, allow_unparsed: bool = False) -> FileCheck:
     def report(found: "dict[str, str]") -> None:
         enforce_findings(
             "git_child_env",
@@ -187,10 +190,10 @@ def _assert_check(repo_root: Union[str, Path], *, baseline_dir: Optional[str] = 
             guidance="A test's git child inherits GIT_DIR and friends from a hook and runs against the wrong repository. Pass an env with GIT_* removed.",
         )
 
-    return _find_check(repo_root, min_files=min_files).then(report)
+    return _find_check(repo_root, min_files=min_files, allow_unparsed=allow_unparsed).then(report)
 
 
 @checked_per_file(_assert_check)
-def assert_no_new_unscrubbed_git_spawns(repo_root: Union[str, Path], *, baseline_dir: Optional[str] = None, min_files: int = 1) -> None:
+def assert_no_new_unscrubbed_git_spawns(repo_root: Union[str, Path], *, baseline_dir: Optional[str] = None, min_files: int = 1, allow_unparsed: bool = False) -> None:
     """Fail on a git spawn in a test that does not scrub ``GIT_*`` and the baseline does not accept (``tool/meta/baselines/git_child_env.json``)."""
-    run_check(_assert_check(repo_root, baseline_dir=baseline_dir, min_files=min_files))
+    run_check(_assert_check(repo_root, baseline_dir=baseline_dir, min_files=min_files, allow_unparsed=allow_unparsed))

@@ -20,8 +20,10 @@ from __future__ import annotations
 import ast
 from collections.abc import Collection
 from pathlib import Path
-from typing import Optional, Union
+from typing import Optional, Union, cast
 
+from ._core.ast_try import TRY_NODES
+from ._core.node_index import nodes_of
 from ._core import Baseline, Finding, walk
 from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.scan import ParsedFile, ScanResult
@@ -63,7 +65,7 @@ def _logs_unconditionally(stmts: "list[ast.stmt]", log_functions: "frozenset[str
             return True
         if isinstance(stmt, ast.If):
             blocks = [stmt.orelse] if _names_verbose(stmt.test) else [stmt.body, stmt.orelse]
-        elif isinstance(stmt, ast.Try):
+        elif isinstance(stmt, TRY_NODES):
             blocks = [stmt.body, *(h.body for h in stmt.handlers)]
         else:
             body = getattr(stmt, "body", None)
@@ -83,12 +85,10 @@ def _is_hidden(handler: ast.ExceptHandler, log_functions: "frozenset[str]") -> b
 
 def _file_findings(parsed: ParsedFile, log_functions: "frozenset[str]") -> "list[Finding]":
     out: "list[Finding]" = []
-    for node in walk(parsed.tree):
-        if not isinstance(node, ast.Try):
-            continue
+    for node in nodes_of(parsed.tree, *TRY_NODES):
         out.extend(
             Finding(parsed.rel, h.lineno, RULE, "`except Exception:` swallows the error silently or logs it only under `verbose`: log it unconditionally (DEBUG is enough) or re-raise")
-            for h in node.handlers
+            for h in cast("ast.Try", node).handlers
             if _is_hidden(h, log_functions)
         )
     return out

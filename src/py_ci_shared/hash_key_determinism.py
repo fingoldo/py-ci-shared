@@ -28,6 +28,7 @@ content-normalising case and is still reported.
 from __future__ import annotations
 
 import ast
+from ._core.node_index import nodes_of
 from ._core.unparse import unparse_stable
 import re
 from collections.abc import Iterable
@@ -245,7 +246,7 @@ def _find_check(
             return  # a finding starts at a json/orjson/simplejson/ujson/rapidjson dumps call, which spells dumps under any import alias
         aliases = ImportAliases.from_tree(f.tree)
         lines = f.lines
-        scopes: list[_FunctionNode] = [f.tree, *(n for n in _fast_walk(f.tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)))]
+        scopes: list[_FunctionNode] = [f.tree, *(n for n in nodes_of(f.tree, ast.FunctionDef, ast.AsyncFunctionDef))]
         for fn in scopes:
             findings.extend(_scope_findings(f, fn, aliases, lines))
 

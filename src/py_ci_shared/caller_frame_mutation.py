@@ -42,9 +42,10 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, scan_python
+from ._core import Baseline, Finding
 from ._core import walk as shared_walk
 from ._core.markers import has_marker
+from ._core.perfile import FileCheck, checked_per_file, run_check, under_check
 from ._core.shared_helpers import stored_targets
 
 __all__ = [
@@ -176,6 +177,31 @@ def _findings_in(
     return out
 
 
+def _found_check(
+    root: Union[str, Path],
+    *,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+    frame_params: Collection[str] = DEFAULT_FRAME_PARAMS,
+    allowed: Optional[Mapping[str, str]] = None,
+    exempt_name_parts: Collection[str] = DEFAULT_EXEMPT_NAME_PARTS,
+    docstring_phrases: Collection[str] = DEFAULT_DOCSTRING_PHRASES,
+    exclude: Iterable[str] = (),
+) -> FileCheck:
+    """:func:`find_caller_frame_mutation` as a per-file check."""
+    return under_check(
+        root,
+        lambda parsed: _findings_in(parsed.tree, parsed.rel, parsed.lines, frame_params, allowed or {}, exempt_name_parts, docstring_phrases),
+        order=lambda f: (f.path, f.line),
+        min_files=min_files,
+        allow_unparsed=allow_unparsed,
+        use_git=use_git,
+        exclude=exclude,
+    )
+
+
+@checked_per_file(_found_check)
 def find_caller_frame_mutation(
     root: Union[str, Path],
     *,
@@ -193,17 +219,64 @@ def find_caller_frame_mutation(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that
     cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    skipped = tuple(exclude)
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        if any(fragment in parsed.rel for fragment in skipped):
-            continue
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.lines, frame_params, allowed or {}, exempt_name_parts, docstring_phrases))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    found: list[Finding] = run_check(_found_check(
+        root,
+        min_files=min_files,
+        allow_unparsed=allow_unparsed,
+        use_git=use_git,
+        frame_params=frame_params,
+        allowed=allowed,
+        exempt_name_parts=exempt_name_parts,
+        docstring_phrases=docstring_phrases,
+        exclude=exclude,
+    ))
+    return found
 
 
+def _gate_check(
+    root: Union[str, Path],
+    *,
+    advisory: bool = True,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+    frame_params: Collection[str] = DEFAULT_FRAME_PARAMS,
+    allowed: Optional[Mapping[str, str]] = None,
+    exempt_name_parts: Collection[str] = DEFAULT_EXEMPT_NAME_PARTS,
+    docstring_phrases: Collection[str] = DEFAULT_DOCSTRING_PHRASES,
+    exclude: Iterable[str] = (),
+) -> FileCheck:
+    """:func:`assert_caller_frame_mutation` as a per-file check."""
+
+    def report(found: "list[Finding]") -> None:
+        if advisory:
+            for f in found:
+                warnings.warn(f.render(), CallerFrameMutationWarning, stacklevel=2)
+            return
+        guidance = "copy the frame first (`X = X.copy()`), document the in-place contract in the docstring, or `# frame-mutation-ok: <reason>`"
+        if baseline_path is not None:
+            baseline = Baseline(baseline_path, gate="caller_frame_mutation", refresh_command="PY_CI_SHARED_REFRESH=caller_frame_mutation")
+            baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
+            return
+        if found:
+            raise AssertionError(f"{len(found)} caller-frame-mutation finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+
+    return _found_check(
+        root,
+        min_files=min_files,
+        allow_unparsed=allow_unparsed,
+        use_git=use_git,
+        frame_params=frame_params,
+        allowed=allowed,
+        exempt_name_parts=exempt_name_parts,
+        docstring_phrases=docstring_phrases,
+        exclude=exclude,
+    ).then(report)
+
+
+@checked_per_file(_gate_check)
 def assert_caller_frame_mutation(
     root: Union[str, Path],
     *,
@@ -221,8 +294,11 @@ def assert_caller_frame_mutation(
 ) -> None:
     """Warn on each finding (``advisory=True``, the default); with ``advisory=False`` fail on any finding, or on any
     finding *baseline_path* does not accept. A walk that parses too few files or hits an unparsable file fails either way."""
-    found = find_caller_frame_mutation(
+    run_check(_gate_check(
         root,
+        advisory=advisory,
+        baseline_path=baseline_path,
+        refresh=refresh,
         min_files=min_files,
         allow_unparsed=allow_unparsed,
         use_git=use_git,
@@ -231,15 +307,4 @@ def assert_caller_frame_mutation(
         exempt_name_parts=exempt_name_parts,
         docstring_phrases=docstring_phrases,
         exclude=exclude,
-    )
-    if advisory:
-        for f in found:
-            warnings.warn(f.render(), CallerFrameMutationWarning, stacklevel=2)
-        return
-    guidance = "copy the frame first (`X = X.copy()`), document the in-place contract in the docstring, or `# frame-mutation-ok: <reason>`"
-    if baseline_path is not None:
-        baseline = Baseline(baseline_path, gate="caller_frame_mutation", refresh_command="PY_CI_SHARED_REFRESH=caller_frame_mutation")
-        baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
-        return
-    if found:
-        raise AssertionError(f"{len(found)} caller-frame-mutation finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+    ))

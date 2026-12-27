@@ -32,8 +32,8 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Union
 
+from ._core.node_index import nodes_of
 from ._core import DEFAULT_EXCLUDE, CorpusError, SourceError, iter_files, parse_source, parse_text, read_source, relative_posix, shown_path
-from ._core.node_index import walk as _fast_walk
 
 __all__ = ["COLON_CAST_RE", "assert_no_colon_cast_binds", "colon_cast_binds", "find_colon_cast_binds", "python_colon_cast_binds"]
 
@@ -55,14 +55,14 @@ def colon_cast_binds(text: str) -> list[tuple[int, str]]:
 
 
 def _docstring_nodes(tree: ast.Module) -> set[int]:
-    return {id(n.value) for n in _fast_walk(tree) if isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)}
+    return {id(n.value) for n in nodes_of(tree, ast.Expr) if isinstance(n.value, ast.Constant)}
 
 
 def _string_parts(tree: ast.Module) -> Iterator[tuple[int, str]]:
     """``(first line, text)`` for every string literal (f-string literal parts included) that is not a docstring."""
     skip = _docstring_nodes(tree)
-    for node in _fast_walk(tree):
-        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in skip:
+    for node in nodes_of(tree, ast.Constant):
+        if isinstance(node.value, str) and id(node) not in skip:
             yield node.lineno, node.value
 
 

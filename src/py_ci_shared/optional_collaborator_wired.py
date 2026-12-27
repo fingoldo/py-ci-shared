@@ -29,6 +29,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Optional, Union
 
+from ._core.node_index import nodes_of
 from ._core import Baseline, Finding, walk
 from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import is_test_path as _is_test_path
@@ -102,7 +103,7 @@ def _index(
     parsed: ParsedFile, regex: "re.Pattern[str]", defs: "dict[str, list[_Definition]]", seen: "dict[_Passed, _Passed]", calls: "dict[str, Counter[_Passed]]") -> None:
     """Add the functions and calls of one file to *defs* and *calls*, each keyed by final name. Calls that pass the same are counted, and *seen* is the one
     copy of each spelling: a repository has a few thousand of them for hundreds of thousands of calls."""
-    classes = {id(m) for c in walk(parsed.tree) if isinstance(c, ast.ClassDef) for m in c.body}
+    classes = {id(m) for c in nodes_of(parsed.tree, ast.ClassDef) for m in c.body}
     lines = parsed.lines
     for node in walk(parsed.tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):

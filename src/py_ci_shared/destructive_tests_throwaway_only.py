@@ -60,6 +60,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Optional, Union
 
+from ._core.node_index import nodes_of
 from ._core.corpus import iter_files_pruned
 from ._core.node_index import docstring_ids
 from ._core import Baseline, CorpusError, Finding, ImportAliases, ParsedFile, ScanResult, parse_file, read_source, scan_python
@@ -181,13 +182,12 @@ def _string_literals(tree: ast.Module) -> Iterable[tuple[int, str]]:
     ``DELETE FROM {table}`` still reads as one statement."""
     skip = docstring_ids(tree)
     inside_fstring: set[int] = set()
-    for node in shared_walk(tree):
-        if isinstance(node, ast.JoinedStr):
-            inside_fstring.update(id(v) for v in node.values)
-            parts = [v.value for v in node.values if isinstance(v, ast.Constant) and isinstance(v.value, str)]
-            yield node.lineno, " ".join(parts)
-    for node in shared_walk(tree):
-        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in skip and id(node) not in inside_fstring:
+    for joined in nodes_of(tree, ast.JoinedStr):
+        inside_fstring.update(id(v) for v in joined.values)
+        parts = [v.value for v in joined.values if isinstance(v, ast.Constant) and isinstance(v.value, str)]
+        yield joined.lineno, " ".join(parts)
+    for node in nodes_of(tree, ast.Constant):
+        if isinstance(node.value, str) and id(node) not in skip and id(node) not in inside_fstring:
             yield node.lineno, node.value
 
 

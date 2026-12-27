@@ -19,7 +19,8 @@ from collections.abc import Collection
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Finding, walk
+from ._core.node_index import nodes_of
+from ._core import Finding
 from ._core.perfile import FileCheck, checked_per_file, findings_check, run_check
 from ._core.scan import ParsedFile
 from ._core.site_gate import reporting, wanted
@@ -41,9 +42,8 @@ def _is_eager(first: ast.expr) -> bool:
 def _file_findings(parsed: ParsedFile, levels: "Collection[str]") -> "list[Finding]":
     return [
         Finding(parsed.rel, node.lineno, RULE, f"`.{node.func.attr}()` formats its message before the level is checked; pass the format string and the values")
-        for node in walk(parsed.tree)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
+        for node in nodes_of(parsed.tree, ast.Call)
+        if isinstance(node.func, ast.Attribute)
         and node.func.attr in levels
         and isinstance(node.func.value, (ast.Name, ast.Attribute))
         and node.args

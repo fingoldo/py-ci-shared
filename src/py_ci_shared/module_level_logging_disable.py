@@ -19,10 +19,12 @@ from collections.abc import Collection
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Finding, child_nodes
+from ._core import Finding, ImportAliases, child_nodes
 from ._core.perfile import FileCheck, checked_per_file, findings_check, run_check
 from ._core.scan import ParsedFile
+from ._core.shared_helpers import argument
 from ._core.site_gate import reporting, wanted
+from ._core.source import spelled_out
 
 __all__ = ["RULE", "TEST_FILES", "assert_no_module_level_logging_disable", "find_module_level_logging_disable"]
 
@@ -31,13 +33,14 @@ TEST_FILES = ("test_*.py",)
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
 
 
-def _is_restore(level: ast.expr) -> bool:
-    return (isinstance(level, ast.Attribute) and level.attr == "NOTSET") or (isinstance(level, ast.Constant) and level.value == 0)
+def _is_restore(level: ast.expr, aliases: ImportAliases) -> bool:
+    return (aliases.qualified_name(level) or str(getattr(level, "attr", ""))).rpartition(".")[2] == "NOTSET" or (isinstance(level, ast.Constant) and level.value == 0)
 
 
 def _file_findings(parsed: ParsedFile) -> "list[Finding]":
-    if "disable" not in parsed.source:
+    if "disable" not in spelled_out(parsed.source):
         return []
+    aliases = ImportAliases.from_tree(parsed.tree)
     disables: "list[int]" = []
     restored = False
     stack: "list[ast.AST]" = list(parsed.tree.body)
@@ -46,12 +49,12 @@ def _file_findings(parsed: ParsedFile) -> "list[Finding]":
         if isinstance(node, _SCOPES):
             continue
         stack.extend(child_nodes(node))
-        if not (isinstance(node, ast.Call) and node.args):
+        level = argument(node, 0, "level") if isinstance(node, ast.Call) else None
+        if not isinstance(node, ast.Call) or level is None:
             continue
-        func = node.func
-        if (func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)) != "disable":
+        if (aliases.qualified_name(node.func) or str(getattr(node.func, "attr", ""))).rpartition(".")[2] != "disable":
             continue
-        if _is_restore(node.args[0]):
+        if _is_restore(level, aliases):
             restored = True
         else:
             disables.append(node.lineno)

@@ -29,8 +29,8 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Optional, Union
 
+from ._core.node_index import nodes_of
 from ._core import Finding, ImportAliases
-from ._core import walk as shared_walk
 from ._core.gate_contract import check_scan
 from ._core.markers import marker_hint, marker_reason, own_lines
 from ._core.shared_helpers import constant_of
@@ -96,9 +96,7 @@ def find_required_call_kwargs(
     out: list[Finding] = []
     for parsed in scan:
         aliases = ImportAliases.from_tree(parsed.tree)
-        for node in shared_walk(parsed.tree):
-            if not isinstance(node, ast.Call):
-                continue
+        for node in nodes_of(parsed.tree, ast.Call):
             qualified = aliases.qualified_name(node.func)
             keywords = table.get(qualified or "")
             problem = _missing(node, keywords, parsed.tree) if keywords else None

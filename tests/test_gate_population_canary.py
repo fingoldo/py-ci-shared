@@ -10,6 +10,8 @@ from pathlib import Path
 
 import pytest
 
+from py_ci_shared import gate_population_canary
+from py_ci_shared._core import parse_file
 from py_ci_shared.gate_population_canary import (
     assert_canary_is_matched,
     assert_every_gate_declares_its_population,
@@ -98,6 +100,17 @@ def test_the_canaries_are_collected_for_parametrization(tmp_path: Path):
     canaries = gate_canaries(tmp_path)
 
     assert [c for _, c in canaries] == [".messages.create(", ".messages.create = AsyncMock("]
+
+
+def test_collecting_the_canaries_parses_only_the_files_that_name_one(tmp_path: Path, monkeypatch):
+    """The list is built while pytest collects, before any shared pass: a parse there is one more parse of the file."""
+    _write(tmp_path, "test_healthy.py", _HEALTHY_GATE)
+    _write(tmp_path, "test_plain.py", "def test_nothing():\n    assert True\n")
+    parsed: "list[str]" = []
+    monkeypatch.setattr(gate_population_canary, "parse_file", lambda path: parsed.append(path.name) or parse_file(path))
+
+    assert len(gate_canaries(tmp_path)) == 2
+    assert parsed == ["test_healthy.py"]
 
 
 def test_a_gate_with_no_declared_population_is_reported(tmp_path: Path):

@@ -42,6 +42,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Optional, Union
 
+from ._core.node_index import nodes_of
 from ._core import DEFAULT_EXCLUDE, UNJUSTIFIED_MARKER, Baseline, EmptyScanError, Finding, ParsedFile, scan_python
 from ._core import walk as shared_walk
 from ._core.scan import ScanResult
@@ -90,8 +91,8 @@ def _marked_names(tree: ast.Module, markers: frozenset[str]) -> set[str]:
     if _module_marked(tree, markers):
         return _names_and_imports_in(tree)
     out: set[str] = set()
-    for node in shared_walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and any(_is_marker(d, markers) for d in node.decorator_list):
+    for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef):
+        if any(_is_marker(d, markers) for d in node.decorator_list):
             out |= _names_and_imports_in(node)
     return out
 
@@ -143,7 +144,7 @@ def _import_aliases(files: Iterable[ParsedFile], constant_names: set[str]) -> di
     """``{alias: {original constant names}}`` for ``from m import NAME as alias`` where NAME is a known statement constant."""
     out: dict[str, set[str]] = {}
     for parsed in files:
-        for node in shared_walk(parsed.tree):
+        for node in nodes_of(parsed.tree, ast.ImportFrom):
             if isinstance(node, ast.ImportFrom):
                 for alias in node.names:
                     if alias.asname and alias.name in constant_names:

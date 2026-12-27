@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -53,3 +54,9 @@ def test_assert_fails_and_excluded_parts_are_skipped(tmp_path: Path) -> None:
     assert_no_verbose_gated_except(tmp_path, exclude_parts=("legacy",))
     with pytest.raises(AssertionError, match=r"legacy/old\.py:3"):
         assert_no_verbose_gated_except(tmp_path)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="except* is 3.11 syntax")
+def test_a_handler_of_an_exception_group_is_judged_too(tmp_path: Path) -> None:
+    (tmp_path / "m.py").write_text("try:\n    f()\nexcept* Exception:\n    pass\n", encoding="utf-8")
+    assert [f.line for f in find_verbose_gated_except(tmp_path)] == [3]

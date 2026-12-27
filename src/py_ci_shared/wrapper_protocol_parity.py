@@ -40,6 +40,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any, Optional, Union
 
+from ._core.node_index import nodes_of
 from ._core import Baseline, Finding
 from ._core import walk as shared_walk
 from ._core.shared_helpers import ASSIGNMENTS, assigned, assigned_names
@@ -143,7 +144,7 @@ def _decorated_by(tree: ast.Module, providers: Mapping[str, frozenset[str]]) -> 
 
     ``def keeps(cached): ...`` applied as ``@keeps`` above ``@lru_cache`` gets an ``lru_cache`` object, not an unknown one.
     """
-    defs = [n for n in shared_walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    defs = [n for n in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef)]
     applied: dict[str, list[Optional[set[str]]]] = {}
     for node in defs:
         labels = [_decorator_label(d) for d in node.decorator_list]

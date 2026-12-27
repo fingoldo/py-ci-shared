@@ -136,7 +136,7 @@ def _owner_map(tree: ast.Module) -> dict[int, Optional[ast.AST]]:
             out[id(node)] = value
         if isinstance(scope.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             out[id(scope.node)] = scope.node
-    for lam in [node for node in shared_walk(tree) if isinstance(node, ast.Lambda)]:
+    for lam in [node for node in nodes_of(tree, ast.Lambda)]:
         for sub in shared_walk(lam):
             out[id(sub)] = out.get(id(lam))
     return out

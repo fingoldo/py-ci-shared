@@ -27,6 +27,7 @@ Usage::
 from __future__ import annotations
 
 import ast
+from ._core.node_index import nodes_of
 from ._core.ast_try import TRY_NODES
 import re
 from collections.abc import Iterable
@@ -82,9 +83,7 @@ def _restored(fn: ast.AST, name: str) -> bool:
 
 
 def _statement_lists(tree: ast.Module) -> Iterable:
-    for fn in walk(tree):
-        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
+    for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
         stack: list = [fn]
         while stack:
             node = stack.pop()

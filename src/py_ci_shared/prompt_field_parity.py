@@ -34,6 +34,7 @@ losses is per-field work. What must not happen is a NEW unread field appearing s
 from __future__ import annotations
 
 import ast
+from ._core.node_index import nodes_of
 from ._core.unparse import unparse_stable
 import logging
 import re
@@ -143,7 +144,7 @@ def _parsed(paths: Iterable[Path]) -> "list[tuple[Path, str, ast.Module]]":
 
 
 def _literals(tree: ast.AST) -> list[str]:
-    return [n.value for n in _fast_walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+    return [n.value for n in nodes_of(tree, ast.Constant) if isinstance(n.value, str)]
 
 
 def string_literals(src: str, *, strict: bool = True) -> list[str]:
@@ -376,8 +377,8 @@ def persisted_names_writer_keys(writer_roots: Iterable[Path]) -> set[str]:
     names: set[str] = set()
     for _path, src, tree in _parsed(writer_roots):
         names.update(_DICT_KEY.findall(src))
-        for node in _fast_walk(tree):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "dict":
+        for node in nodes_of(tree, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id == "dict":
                 names.update(kw.arg for kw in node.keywords if kw.arg)
     return names
 
@@ -437,7 +438,7 @@ def declared_scalar_fields(source_roots: Iterable[Path]) -> set[str]:
     class_names: set[str] = set()
     candidates: list[tuple[str, str]] = []
     for _path, _source, tree in _parsed(source_roots):
-        for node in _fast_walk(tree):
+        for node in nodes_of(tree, ast.ClassDef):
             if isinstance(node, ast.ClassDef):
                 class_names.add(node.name)
                 candidates.extend(_scalar_annotations(node))

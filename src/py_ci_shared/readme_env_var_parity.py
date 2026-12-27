@@ -29,6 +29,7 @@ functions, matching this package's other modules.
 from __future__ import annotations
 
 import ast
+from ._core.node_index import nodes_of
 from ._core.unparse import unparse_stable
 import re
 from collections.abc import Iterable, Callable
@@ -94,8 +95,8 @@ def _module_level_name_literals(tree: ast.AST) -> dict[str, set[str]]:
     """``{"KEY_NAMES": {"A", "B"}}`` for every ``NAME = (LITERAL, ...)``-shaped
     assignment anywhere in ``tree``."""
     name_literals: dict[str, set[str]] = {}
-    for node in _fast_walk(tree):
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+    for node in nodes_of(tree, ast.Assign):
+        if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
             literals = _literal_str_elts(node.value)
             if literals is not None:
                 name_literals[node.targets[0].id] = literals
@@ -184,7 +185,7 @@ def _env_var_reads_in_file(
     aliases = aliases if aliases is not None else ImportAliases.from_tree(tree)
     consts = _module_level_str_constants(tree)
     found: list[tuple[str, ast.AST]] = []
-    discarded = {id(stmt.value) for stmt in _fast_walk(tree) if isinstance(stmt, ast.Expr)}
+    discarded = {id(stmt.value) for stmt in nodes_of(tree, ast.Expr)}
     for node in _fast_walk(tree):
         names: set[str] = set()
         if isinstance(node, ast.Call) and id(node) in discarded and aliases.qualified_name(node) in _WRITE_WHEN_DISCARDED:

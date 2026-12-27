@@ -53,6 +53,7 @@ import re
 from pathlib import Path
 from typing import Any, Optional, Union
 
+from ._core.node_index import nodes_of
 from ._core.ast_try import TRY_NODES
 from ._core.scopes import own_nodes
 from ._core import Baseline, Finding, ImportAliases
@@ -181,7 +182,7 @@ def _names_in(exprs: list[ast.expr]) -> set[str]:
 def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, source: str) -> list[Finding]:
     lines = text_lines(source)
     out: list[Finding] = []
-    for scope in [tree, *(n for n in _fast_walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)))]:
+    for scope in [tree, *(n for n in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef))]:
         trailing = list(own_nodes(scope.body, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)))
         for node in trailing:
             if not isinstance(node, TRY_NODES):

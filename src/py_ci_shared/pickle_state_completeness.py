@@ -36,6 +36,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any, Callable, Optional, Union
 
+from ._core.node_index import nodes_of
 from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ScanResult
 from ._core.node_index import walk as _fast_walk
 from ._core.markers import has_marker
@@ -280,7 +281,7 @@ def _find_check(
         aliases = ImportAliases.from_tree(f.tree)
         module_collections = _string_collections(f.tree.body)
         lines = f.lines
-        for node in _fast_walk(f.tree):
+        for node in nodes_of(f.tree, ast.ClassDef):
             if isinstance(node, ast.ClassDef):
                 findings.extend(x for x in _class_findings(f.rel, node, aliases, module_collections) if not has_marker(lines, MARKER, x.line))
 

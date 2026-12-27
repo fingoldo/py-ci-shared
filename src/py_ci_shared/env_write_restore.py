@@ -40,9 +40,10 @@ from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, child_nodes, refresh_requested, scan_python
+from ._core import Baseline, Finding, ImportAliases, ParsedFile, child_nodes, refresh_requested
 from ._core import walk as shared_walk
 from ._core.markers import has_marker
+from ._core.perfile import FileCheck, checked_per_file, run_check, findings_check
 from ._core.shared_helpers import assigned
 from ._core.source import spelled_out
 from .import_side_effects import _ENV_WRITERS, _GLOBAL_STATE_WRITERS, _is_environ
@@ -198,6 +199,19 @@ def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, lines: Sequ
     return out
 
 
+def _of_file(parsed: ParsedFile) -> "list[Finding]":
+    text = spelled_out(parsed.source)
+    if not any(word in text for word in _WRITE_WORDS):
+        return []  # a write names environ, putenv or unsetenv, under any import alias
+    return _findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.lines)
+
+
+def _found_check(root: Union[str, Path], *, min_files: int = 1, allow_unparsed: bool = False, use_git: Optional[bool] = None) -> FileCheck:
+    """:func:`find_env_write_restore` as a per-file check."""
+    return findings_check(root, _of_file, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
+
+
+@checked_per_file(_found_check)
 def find_env_write_restore(
     root: Union[str, Path],
     *,
@@ -210,15 +224,8 @@ def find_env_write_restore(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that
     cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        text = spelled_out(parsed.source)
-        if not any(word in text for word in _WRITE_WORDS):
-            continue  # a write names environ, putenv or unsetenv, under any import alias
-        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.lines))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    found: list[Finding] = run_check(_found_check(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git))
+    return found
 
 
 def _drop_exempt(found: list[Finding], exempt: Optional[Mapping[str, str]]) -> list[Finding]:
@@ -231,6 +238,40 @@ def _drop_exempt(found: list[Finding], exempt: Optional[Mapping[str, str]]) -> l
     return [f for f in found if f"{f.path}::{f.message.split(': ', 1)[0]}" not in exempt]
 
 
+def _gate_check(
+    root: Union[str, Path],
+    *,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: Optional[bool] = None,
+    grow: Optional[bool] = None,
+    request: Any = None,
+    new_note: str = DEFAULT_NOTE,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+    exempt: Optional[Mapping[str, str]] = None,
+) -> FileCheck:
+    """:func:`assert_env_write_restore` as a per-file check."""
+
+    def report(every: "list[Finding]") -> None:
+        found = _drop_exempt(every, exempt)
+        guidance = (
+            "an os.environ write inside a function is never undone, so it leaks into every later test in the process (a different victim each run, "
+            "passing when run alone). Use monkeypatch.setenv / monkeypatch.delenv (pytest restores them), `with mock.patch.dict(os.environ, {...})`, "
+            "a yield-fixture that restores after the yield, or try/finally; accept a write with `# env-write-ok: <reason>`"
+        )
+        if baseline_path is not None:
+            baseline = Baseline(baseline_path, gate="env_write_restore", refresh_command="PY_CI_SHARED_REFRESH=env-write-restore", new_note=new_note)
+            do_refresh = refresh if refresh is not None else refresh_requested(REFRESH_FLAG, request)
+            baseline.enforce(found, refresh=do_refresh, guidance=guidance, grow=grow, request=request).raise_for_pytest()
+            return
+        if found:
+            raise AssertionError(f"{len(found)} env-write-restore finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+
+    return _found_check(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git).then(report)
+
+
+@checked_per_file(_gate_check)
 def assert_env_write_restore(
     root: Union[str, Path],
     *,
@@ -248,17 +289,15 @@ def assert_env_write_restore(
 
     A refresh (*refresh*, ``--refresh-env-write-restore-baseline`` via *request* or argv, or ``PY_CI_SHARED_REFRESH=env-write-restore``) is shrink-only unless *grow* (or ``--py-ci-refresh-grow`` / ``PY_CI_SHARED_REFRESH_ALLOW_GROW=1``): seed a first baseline with it.
     *new_note* is written as the justification of each newly recorded entry."""
-    found = find_env_write_restore(root, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
-    found = _drop_exempt(found, exempt)
-    guidance = (
-        "an os.environ write inside a function is never undone, so it leaks into every later test in the process (a different victim each run, "
-        "passing when run alone). Use monkeypatch.setenv / monkeypatch.delenv (pytest restores them), `with mock.patch.dict(os.environ, {...})`, "
-        "a yield-fixture that restores after the yield, or try/finally; accept a write with `# env-write-ok: <reason>`"
-    )
-    if baseline_path is not None:
-        baseline = Baseline(baseline_path, gate="env_write_restore", refresh_command="PY_CI_SHARED_REFRESH=env-write-restore", new_note=new_note)
-        do_refresh = refresh if refresh is not None else refresh_requested(REFRESH_FLAG, request)
-        baseline.enforce(found, refresh=do_refresh, guidance=guidance, grow=grow, request=request).raise_for_pytest()
-        return
-    if found:
-        raise AssertionError(f"{len(found)} env-write-restore finding(s); {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+    run_check(_gate_check(
+        root,
+        baseline_path=baseline_path,
+        refresh=refresh,
+        grow=grow,
+        request=request,
+        new_note=new_note,
+        min_files=min_files,
+        allow_unparsed=allow_unparsed,
+        use_git=use_git,
+        exempt=exempt,
+    ))

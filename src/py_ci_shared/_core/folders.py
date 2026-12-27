@@ -19,6 +19,7 @@ class Folders:
     def __init__(self) -> None:
         self._listed: dict[Path, _Folder] = {}
         self._found: dict[tuple[Path, str], tuple[tuple[Path, ...], Optional[Path]]] = {}
+        self._around: dict[Path, tuple[Path, ...]] = {}
 
     def listed(self, folder: Path) -> _Folder:
         if folder not in self._listed:
@@ -68,12 +69,14 @@ class Folders:
 
     def package_files(self, path: Path) -> list[Path]:
         """The ``__init__.py`` files of the packages around *path*, the outermost first."""
-        found: list[Path] = []
-        for folder in path.parents:
-            if not self.is_package(folder):
-                break
-            found.insert(0, folder / "__init__.py")
-        return [one for one in found if one != path]
+        return [one for one in self._packages_around(path.parent) if one.name != path.name or one != path]
+
+    def _packages_around(self, folder: Path) -> tuple[Path, ...]:
+        """The ``__init__.py`` files from the outermost package down to *folder*, kept per folder: a CI job asks for each of its thousands of test files."""
+        if folder not in self._around:
+            own = (folder / "__init__.py",) if self.is_package(folder) else ()
+            self._around[folder] = (*self._packages_around(folder.parent), *own) if own and folder.parent != folder else own
+        return self._around[folder]
 
     def package_root(self, path: Path) -> Path:
         """The folder that has to stand on ``sys.path`` for *path* to be imported: the first one upwards that is no package."""

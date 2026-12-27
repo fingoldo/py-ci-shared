@@ -49,7 +49,9 @@ guarded import the static reader misjudged (or a lazy path executed at import) s
 
 from __future__ import annotations
 
+import ast
 import concurrent.futures
+import functools
 import logging
 import os
 import re
@@ -59,7 +61,7 @@ from collections import Counter
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, NamedTuple, Optional, Union
+from typing import Any, Callable, NamedTuple, Optional, Union
 
 from ._ci_install_parts import Repo
 from ._ci_jobs import Job, Started, read_jobs, rows_text
@@ -67,6 +69,8 @@ from ._ci_markers import Version, ever_stdlib
 from ._core import Baseline, EmptyScanError, Finding, UnparsedFilesError
 from ._core.folders import Folders
 from ._core.outcome import add_note
+from ._core.perfile import FileCheck, checked_per_file
+from ._core.scan import ParsedFile, ScanResult
 from ._import_graph import Declared, Loader, ModuleIndex, Needed, Sources, chain, read_declared
 from ._import_guards import Env, ModuleImport
 from ._import_names import BUILTIN_ALIASES, MORE_ALIASES, distributions, imports_of, installed_top_levels
@@ -161,6 +165,7 @@ class _Packages:
         self._declared = frozenset(declared.known) if declared is not None else frozenset()
         self._name_map = name_map
         self._names: dict[str, list[str]] = {}
+        self._has: dict[str, bool] = {}
 
     def names(self, module: str) -> list[str]:
         """The distributions any one of which provides *module*."""
@@ -168,12 +173,18 @@ class _Packages:
             self._names[module] = distributions(module, self._name_map, self._declared | self.installed)
         return self._names[module]
 
+    def has(self, module: str) -> bool:
+        """Is one of the distributions of *module* installed? Asked once per module: the files of a test run name the same few hundreds of them a million times."""
+        if module not in self._has:
+            self._has[module] = not self.installed.isdisjoint(self.names(module))
+        return self._has[module]
+
     def is_declared(self, module: str) -> bool:
         return not self._declared.isdisjoint(self.names(module))
 
     def provides(self, module: str) -> Optional[bool]:
         """Is *module* there? Nobody can tell for a package that the project does not declare: another one may bring it along."""
-        if not self.installed.isdisjoint(self.names(module)):
+        if self.has(module):
             return True
         return False if self.is_declared(module) else None
 
@@ -212,6 +223,9 @@ class _Run:
         self._packages: dict[frozenset[str], _Packages] = {}
         self._loaders: dict[tuple[tuple[Path, ...], Version, Optional[str], frozenset[str]], Loader] = {}
         self._pytest = PytestReader(self.repo, lambda path: self._sources.reader(path, pytest_file=True))
+
+    def take(self, path: Path, source: str, tree: ast.Module) -> None:
+        self._sources.take(path, source, tree)
 
     # -- environments ---------------------------------------------------------------------------------------------------
 
@@ -354,17 +368,17 @@ class _Run:
         judged = job.key, started.line, started.command
         if judged not in self.found.judged:
             self.found.judged.append(judged)
-        for need in own:
-            self._need(job, started, need, job.workflow, "")
-        for need in loading.needs:
-            if need.path not in entry.conftests:  # what a conftest itself imports is judged by the conftest gate
-                self._need(job, started, need, self.repo.rel(need.path), chain(loading.parents, need.path, entry.index))
-
-    def _need(self, job: Job, started: Started, need: Needed, file: str, way: str) -> None:
         packages = self._installed(started)
-        names = packages.names(need.module)
-        if not packages.installed.isdisjoint(names):
-            return
+        for need in own:
+            if not packages.has(need.module):
+                self._need(job, started, need, job.workflow, lambda: "")
+        for need in loading.needs:
+            if not packages.has(need.module) and need.path not in entry.conftests:  # what a conftest itself imports is judged by the conftest gate
+                self._need(job, started, need, self.repo.rel(need.path), functools.partial(chain, loading.parents, need.path, entry.index))
+
+    def _need(self, job: Job, started: Started, need: Needed, file: str, way: Callable[[], str]) -> None:
+        """Note *need*, for which the job has no package. *way* tells how the entry reaches the file, which only a new finding asks."""
+        names = self._installed(started).names(need.module)
         dist = next((name for group in (self.declared.every_extra, self.declared.core) for name in names if name in group), None)
         if dist is None:
             self.found.unmapped.setdefault(need.module, f"{file}:{need.line}")
@@ -375,7 +389,7 @@ class _Run:
         gap = self.gaps[key]
         gap.rows.add((started.python, started.system))
         if not any(known[:2] == (file, need.line) for known in gap.sites):
-            gap.sites.append((file, need.line, need.module, way))
+            gap.sites.append((file, need.line, need.module, way()))
 
     def _lacks(self, dist: str, started: Started) -> str:
         """The end of the message: what the install steps leave out, and what to do about it."""
@@ -408,10 +422,17 @@ def scan_ci_entries(
 
     *acknowledge* maps ``"<workflow file name>::<job id>"`` to the reason why what that job has installed cannot be seen here; the job is left out.
     The ``pyproject.toml`` at *root* is required (``UnparsedFilesError`` without it)."""
+    return _judged(_new_run(root, name_map, include_pytest), exclude, acknowledge)
+
+
+def _new_run(root: Union[str, Path], name_map: Optional[Mapping[str, Any]], include_pytest: bool) -> _Run:
     base = Path(root)
     declared = read_declared(base, base / "pyproject.toml")
-    repo = Repo(base.resolve())
-    run = _Run(repo, declared, dict(name_map or {}), include_pytest)
+    return _Run(Repo(base.resolve()), declared, dict(name_map or {}), include_pytest)
+
+
+def _judged(run: _Run, exclude: Iterable[str], acknowledge: Optional[Mapping[str, str]]) -> EntryScan:
+    repo = run.repo
     acknowledged = {job: str(why) for job, why in (acknowledge or {}).items() if str(why).strip()}
     jobs, run.found.workflows = read_jobs(repo, tuple(exclude))
     for job in jobs:
@@ -457,6 +478,33 @@ def find_ci_install_covers_entry_imports(
     return _checked(scan, root, min_files, allow_unparsed)
 
 
+def _assert_check(
+    root: Union[str, Path],
+    *,
+    name_map: Optional[Mapping[str, Any]] = None,
+    exclude: Iterable[str] = (),
+    include_pytest: bool = True,
+    acknowledge: Optional[Mapping[str, str]] = None,
+    baseline_path: Optional[Union[str, Path]] = None,
+    refresh: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+) -> FileCheck:
+    """The gate for a shared pass: the pass hands over every file of the repository, so the entries are judged at the end without parsing one again.
+
+    A file that does not parse is no matter of its own here: it is reported when an entry reaches it, like a file outside the pass."""
+    run = _new_run(root, name_map, include_pytest)
+
+    def visit(parsed: ParsedFile) -> None:
+        run.take(parsed.path, parsed.source, parsed.tree)
+
+    def finish(_: ScanResult) -> None:
+        _enforce(_judged(run, exclude, acknowledge), root, baseline_path, refresh, min_files, allow_unparsed)
+
+    return FileCheck(run.repo.root, visit, finish, rel_root=run.repo.root, min_files=0)
+
+
+@checked_per_file(_assert_check)
 def assert_ci_install_covers_entry_imports(
     root: Union[str, Path],
     *,
@@ -473,6 +521,10 @@ def assert_ci_install_covers_entry_imports(
 
     A green run says how many entries it judged, and which it did not, in its note and in the log."""
     scan = scan_ci_entries(root, name_map=name_map, exclude=exclude, include_pytest=include_pytest, acknowledge=acknowledge)
+    _enforce(scan, root, baseline_path, refresh, min_files, allow_unparsed)
+
+
+def _enforce(scan: EntryScan, root: Union[str, Path], baseline_path: Optional[Union[str, Path]], refresh: bool, min_files: int, allow_unparsed: bool) -> None:
     found = _checked(scan, root, min_files, allow_unparsed)
     guidance = "install the extra the entry needs in that job, or make the module-level import lazy or guarded"
     if baseline_path is not None:

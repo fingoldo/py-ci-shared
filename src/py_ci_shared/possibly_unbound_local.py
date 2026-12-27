@@ -35,6 +35,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional, Union
 
+from ._core.node_index import nodes_of
 from ._core import Baseline, Finding, child_nodes, walk
 from ._core.markers import has_marker
 from ._core.vocabulary import EXIT_BUILTINS
@@ -483,7 +484,7 @@ def _scope_findings(rel: str, lines: "list[str]", body: "list[ast.stmt]", params
 def _findings_in(parsed: ParsedFile) -> "list[Finding]":
     tree, rel, lines = parsed.tree, parsed.rel, parsed.lines
     out = _scope_findings(rel, lines, tree.body, set())
-    for node in walk(tree):
+    for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             out.extend(_scope_findings(rel, lines, node.body, _params(node)))
     return out

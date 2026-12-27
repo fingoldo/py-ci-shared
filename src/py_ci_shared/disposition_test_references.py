@@ -20,6 +20,7 @@ edits to the round files.
 """
 
 from __future__ import annotations
+from ._core.node_index import nodes_of
 from ._core.outcome import entries_word
 
 import ast
@@ -29,7 +30,6 @@ from pathlib import Path
 from typing import NamedTuple, Optional
 
 from ._core import DEFAULT_EXCLUDE, ParsedFile, ScanResult, iter_files, read_source
-from ._core.node_index import walk as _fast_walk
 from ._core.perfile import FileCheck, checked_per_file, run_check
 from .audit_round_format import closing_word, table_cells, without_fenced_blocks
 
@@ -61,9 +61,9 @@ class _Defined:
 
 
 def _definitions(tree: ast.Module) -> _Defined:
-    names = {n.name for n in _fast_walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
+    names = {n.name for n in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)}
     members: dict[str, set[str]] = {}
-    for node in _fast_walk(tree):
+    for node in nodes_of(tree, ast.ClassDef):
         if isinstance(node, ast.ClassDef):
             members.setdefault(node.name, set()).update(c.name for c in node.body if isinstance(c, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)))
     return _Defined(names, members)

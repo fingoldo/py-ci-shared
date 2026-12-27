@@ -44,9 +44,9 @@ from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ._core.node_index import nodes_of
 from ._core.paths import display_root
 from ._core import DEFAULT_EXCLUDE, SourceError, iter_files, parse_source, read_source, relative_posix
-from ._core.node_index import walk as _fast_walk
 from ._core.source import text_lines
 
 __all__ = ["LayerRule", "assert_layering", "find_layering_violations"]
@@ -187,9 +187,7 @@ def _python_targets(path: Path, repo_root: Path, package_roots: "dict[str, str]"
     """``(line, repo-relative target)`` for every import in a Python file that resolves inside the repository: the
     submodule an imported name is, when it is one, else the module imported from. Raises ``SourceError``."""
     _source, tree = parse_source(path)
-    for node in _fast_walk(tree):
-        if not isinstance(node, (ast.Import, ast.ImportFrom)):
-            continue
+    for node in nodes_of(tree, ast.Import, ast.ImportFrom):
         seen: set[str] = set()
         for level, module, names in _import_requests(node):
             bases, module = _import_bases(path, repo_root, package_roots, level, module)

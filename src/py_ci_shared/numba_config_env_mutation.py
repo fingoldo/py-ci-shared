@@ -19,10 +19,13 @@ from collections.abc import Collection
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Finding, walk
+from ._core.node_index import nodes_of
+from ._core import Finding, ImportAliases
 from ._core.perfile import FileCheck, checked_per_file, findings_check, run_check
 from ._core.scan import ParsedFile
+from ._core.shared_helpers import argument, stored_targets
 from ._core.site_gate import reporting, wanted
+from ._core.source import spelled_out
 
 __all__ = ["CONFIG_VARS", "RULE", "TEST_FILES", "assert_no_numba_config_env_mutation", "find_numba_config_env_mutation"]
 
@@ -32,24 +35,25 @@ CONFIG_VARS = ("NUMBA_DISABLE_CUDA", "NUMBA_DISABLE_JIT")
 _MUTATORS = frozenset({"setdefault", "update", "pop", "clear", "popitem"})
 
 
-def _is_environ(node: ast.expr) -> bool:
-    return (isinstance(node, ast.Attribute) and node.attr == "environ") or (isinstance(node, ast.Name) and node.id == "environ")
+def _is_environ(node: ast.expr, aliases: ImportAliases) -> bool:
+    return (aliases.qualified_name(node) or "").rpartition(".")[2] == "environ" or (isinstance(node, ast.Attribute) and node.attr == "environ")
 
 
 def _text(node: "Optional[ast.expr]") -> "Optional[str]":
     return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
 
 
-def _writes(node: ast.AST, names: "Collection[str]") -> "list[str]":
+def _writes(node: ast.AST, names: "Collection[str]", aliases: ImportAliases) -> "list[str]":
     """How *node* mutates one of *names* in the real process environment."""
     if isinstance(node, ast.Assign):
-        keys = [_text(t.slice) for t in node.targets if isinstance(t, ast.Subscript) and _is_environ(t.value)]
+        keys = [_text(t.slice) for t in stored_targets(node) if isinstance(t, ast.Subscript) and _is_environ(t.value, aliases)]
         return [f"os.environ[{key!r}] = ..." for key in keys if key in names]
-    if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.args):
+    first = argument(node, 0, "key", "name") if isinstance(node, ast.Call) else None
+    if not isinstance(node, ast.Call) or first is None:
         return []
-    method, first = node.func.attr, node.args[0]
+    method = node.func.attr if isinstance(node.func, ast.Attribute) else (aliases.qualified_name(node.func) or "").rpartition(".")[2]
     key = _text(first)
-    if method in _MUTATORS and _is_environ(node.func.value):
+    if method in _MUTATORS and isinstance(node.func, ast.Attribute) and _is_environ(node.func.value, aliases):
         if key in names:
             return [f"os.environ.{method}({key!r}, ...)"]
         return [f"os.environ.{method}({{...}})"] if isinstance(first, ast.Dict) and any(_text(k) in names for k in first.keys) else []
@@ -59,13 +63,14 @@ def _writes(node: ast.AST, names: "Collection[str]") -> "list[str]":
 
 
 def _file_findings(parsed: ParsedFile, config_vars: "Collection[str]") -> "list[Finding]":
-    if not any(name in parsed.source for name in config_vars):
+    text = spelled_out(parsed.source)
+    if not any(word in text for word in ("environ", "putenv", "setenv")):
         return []
+    aliases = ImportAliases.from_tree(parsed.tree)
     return [
         Finding(parsed.rel, node.lineno, RULE, f"{what}: numba has cached it already or keeps it for the whole process; use CUDA_VISIBLE_DEVICES or a subprocess env")
-        for node in walk(parsed.tree)
-        if isinstance(node, (ast.Assign, ast.Call))
-        for what in _writes(node, config_vars)
+        for node in nodes_of(parsed.tree, ast.Assign, ast.Call)
+        for what in _writes(node, config_vars, aliases)
     ]
 
 

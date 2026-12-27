@@ -48,7 +48,8 @@ from ._core import (
 )
 from ._core.source import read_named_text, text_lines
 from ._gate_run import enforce_findings
-from .comment_repo_paths import _EMPTY_TREE, _EXCLUDE, _PATTERNS, DEFAULT_ROOTS, _markers, _python_comments
+from .comment_repo_paths import _EMPTY_TREE, _EXCLUDE, _PATTERNS, DEFAULT_ROOTS, _markers
+from .phantom_code_references import python_comment_lines
 
 __all__ = ["REFRESH_FLAG", "RULE", "assert_process_metadata_comments", "find_process_metadata_comments"]
 
@@ -134,7 +135,7 @@ def _scan(repo_root: Path, files: Optional[Iterable[Path]], skip: Sequence[str],
         try:
             if path.suffix == ".py":
                 source, tree = parse_source(path)
-                lines = _python_comments(source, tree)
+                lines = python_comment_lines(source, tree)
             else:
                 text = read_text_if_not_binary(path)
                 if text is None:

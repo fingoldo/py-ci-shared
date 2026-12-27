@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import textwrap
 from pathlib import Path
 from typing import Optional
@@ -189,6 +190,15 @@ def test_a_test_file_that_importorskips_the_package_first_is_skipped_not_broken(
     assert find_ci_install_covers_entry_imports(_repo(tmp_path, ['pip install -e ".[dev]"', "pytest tests"], files=files)) == []
     unguarded = {"tests/test_a.py": "import pytest\n\nimport pywt\n"}
     assert len(find_ci_install_covers_entry_imports(_repo(tmp_path / "b", ['pip install -e ".[dev]"', "pytest tests"], files=unguarded))) == 1
+
+
+def test_a_folder_whose_conftest_importorskips_the_package_is_skipped_with_all_its_files(tmp_path):
+    """mlframe's neural tests import torch at the top; their conftest skips the folder in a job without it."""
+    files = {"tests/test_plain.py": "import mypkg\n", "tests/waves/test_w.py": "import pywt\n", "tests/waves/deep/test_d.py": "import pywt\n"}
+    steps = ['pip install -e ".[dev]"', "pytest tests"]
+    skips = {**files, "tests/waves/conftest.py": 'import pytest\n\npytest.importorskip("pywt")\n'}
+    assert find_ci_install_covers_entry_imports(_repo(tmp_path / "skips", steps, files=skips)) == []
+    assert len(find_ci_install_covers_entry_imports(_repo(tmp_path / "does_not", steps, files=files))) == 1
 
 
 def test_only_what_the_entry_reaches_at_module_level_counts(tmp_path):
@@ -449,3 +459,59 @@ def test_one_module_index_serves_every_entry_with_the_same_roots(tmp_path):
     assert run.module_index([tmp_path, tmp_path / "src"]) is first
     assert run.module_index([tmp_path]) is not first
     assert first.resolve("pkg")  # still an ordinary index
+
+
+def _old(root: Path) -> None:
+    """The parse cache does not trust a file that was written a moment ago."""
+    for path in root.rglob("*.py"):
+        os.utime(path, (1_600_000_000, 1_600_000_000))
+
+
+def test_in_a_shared_pass_the_same_is_found_and_no_file_is_parsed_again(tmp_path, monkeypatch):
+    """The gate runs last over ten thousand files that the pass has just parsed; it takes what they load from the pass, a flag of another file included."""
+    from py_ci_shared._core import source
+    from py_ci_shared._core.perfile import run_checks
+
+    files = {"mypkg/flags.py": "HAS = False\n", "mypkg/nightly.py": "from mypkg import features\nfrom mypkg.flags import HAS\nif HAS:\n    import absent\n"}
+    root = _repo(tmp_path, ['pip install -e ".[dev]"', "python -m mypkg.nightly"], files=files)
+    (root / "broken_and_never_started.py").write_text("def (:\n", encoding="utf-8")
+    _old(root)
+    with pytest.raises(AssertionError) as alone:
+        assert_ci_install_covers_entry_imports(root)
+    source.clear_parse_cache()
+    parsed: list[str] = []
+    monkeypatch.setattr(source, "_on_parse", [lambda path: parsed.append(Path(path).name)])
+    outcome = run_checks({"entries": lambda: assert_ci_install_covers_entry_imports.per_file(root), "again": lambda: assert_ci_install_covers_entry_imports.per_file(root)})
+    for name in ("entries", "again"):
+        with pytest.raises(AssertionError) as shared:
+            outcome[name].result()
+        assert str(shared.value) == str(alone.value)
+    assert "features.py" in parsed
+    assert [name for name in set(parsed) if parsed.count(name) > 1] == []
+
+
+def test_the_chain_is_built_for_a_finding_only(tmp_path, monkeypatch):
+    """It was built for each import of each file that a job loads, most of them installed: the gate took ten minutes over a large repository."""
+    from py_ci_shared import ci_install_covers_entry_imports as module
+
+    built: list[Path] = []
+    real = module.chain
+    monkeypatch.setattr(module, "chain", lambda parents, leaf, index: built.append(leaf) or real(parents, leaf, index))
+    assert find_ci_install_covers_entry_imports(_repo(tmp_path / "a", ['pip install -e ".[dev,signal]"', "python -m mypkg.nightly"])) == []
+    assert built == []
+    assert len(find_ci_install_covers_entry_imports(_repo(tmp_path / "b", ['pip install -e ".[dev]"', "python -m mypkg.nightly"]))) == 1
+    assert len(built) == 1
+
+
+def test_the_packages_around_a_file_come_outermost_first_and_without_the_file_itself(tmp_path):
+    from py_ci_shared._core.folders import Folders
+
+    inner = tmp_path / "top" / "a" / "b"
+    inner.mkdir(parents=True)
+    for folder in (tmp_path / "top", tmp_path / "top" / "a", inner):
+        (folder / "__init__.py").write_text("", encoding="utf-8")
+    folders = Folders()
+    inits = [tmp_path / "top" / "__init__.py", tmp_path / "top" / "a" / "__init__.py", inner / "__init__.py"]
+    assert folders.package_files(inner / "mod.py") == inits
+    assert folders.package_files(inner / "__init__.py") == inits[:2]
+    assert folders.package_files(tmp_path / "script.py") == []

@@ -138,3 +138,19 @@ def test_a_marked_wait_passes_and_a_marker_without_a_reason_does_not(tmp_path):
 def test_a_sleep_of_zero_by_keyword_only_yields(tmp_path: Path, call: str, waits: bool) -> None:
     _tree(tmp_path, "tests/test_poll.py", f"import asyncio\n\n\nasync def test_x(pause):\n    await {call}\n")
     assert bool(find_wallclock_test_waits(tmp_path)) is waits
+
+
+def test_a_file_that_cannot_be_read_is_a_finding_unless_allowed(tmp_path, monkeypatch):
+    """The gate cannot judge such a file, so it says so; a caller that knows about it passes ``allow_unparsed``."""
+    from py_ci_shared import wallclock_test_waits
+    from py_ci_shared._core import SourceError
+
+    (tmp_path / "test").mkdir()
+    (tmp_path / "test" / "a_test.dart").write_text("sleep(Duration(seconds: 1));\n", encoding="utf-8")
+
+    def unreadable(path):
+        raise SourceError(path, "no permission")
+
+    monkeypatch.setattr(wallclock_test_waits, "read_corpus_text", unreadable)
+    assert sorted(wallclock_test_waits.find_wallclock_test_waits(tmp_path)) == ["test/a_test.dart: unreadable"]
+    assert wallclock_test_waits.find_wallclock_test_waits(tmp_path, allow_unparsed=True) == {}

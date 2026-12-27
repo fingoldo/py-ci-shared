@@ -13,9 +13,9 @@ import logging
 from . import _scan_cache
 from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, require_folder, severity_rank
 from .._core.env_values import env_number
-from .._core.lockstep import run_in_step
+from .._core.lockstep import in_step, run_in_step
 from .._core.scan import _collection_paused
-from .._core.source import SourceParseError, SourceReadError, check_parses
+from .._core.source import SourceParseError, SourceReadError, check_parses, parse_file
 from .mutable_defaults import scan_mutable_defaults, scan_parameter_aliasing_mutation
 from .closures import scan_late_binding_closures
 from .default_via_or import scan_default_via_or_trap
@@ -713,7 +713,9 @@ def _collect_pool_results(
                 failed[name] = error
 
 
-def _run_in_process(names: Iterable[str], root: Path, exclude_dirs: frozenset[str], consumer_roots: tuple[Path, ...]) -> tuple[list[Finding], dict[str, str]]:
+def _run_in_process(
+    names: Iterable[str], root: Path, exclude_dirs: frozenset[str], consumer_roots: tuple[Path, ...], meanwhile: Optional[Callable[[], object]] = None
+) -> tuple[list[Finding], dict[str, str]]:
     """Run *names* in this process, in step (:mod:`.._core.lockstep`): every scanner goes over the files in one loop, and all of them ask for a file one
     after another while its tree is held, so each file is parsed and walked once for all of them, whatever the parse cache can hold.
 
@@ -725,7 +727,12 @@ def _run_in_process(names: Iterable[str], root: Path, exclude_dirs: frozenset[st
     def run_one(name: str) -> tuple[list[Finding], Optional[str]]:
         return _run_scanner(name, _SCANNERS[name], root, exclude_dirs, extra=_consumer_kwargs(_SCANNERS[name], consumer_roots))
 
-    for name, outcome in run_in_step({name: partial(run_one, name) for name in names}).items():
+    calls: dict[str, Callable[[], object]] = {name: partial(run_one, name) for name in names}
+    beside = {} if meanwhile is None else {"": meanwhile}  # in step too: it finds each file parsed
+    outcomes = run_in_step({**calls, **beside})
+    if beside:
+        outcomes.pop("").result()
+    for name, outcome in outcomes.items():
         found, error = outcome.result()
         findings.extend(found)
         if error is not None:
@@ -760,7 +767,7 @@ def _run_scanners_parallel(
             tasks = []
     if tasks:
         _collect_pool_results(tasks, max_workers, out, failed, local_only, meanwhile)
-    local_findings, local_failed = _run_in_process(local_only, root, exclude_dirs, consumer_roots)
+    local_findings, local_failed = _run_in_process(local_only, root, exclude_dirs, consumer_roots, meanwhile=None if tasks else meanwhile)
     out.extend(local_findings)
     failed.update(local_failed)
     return out, failed
@@ -789,10 +796,11 @@ def _unparsable_findings(root: Path, exclude_dirs: frozenset[str]) -> list[Findi
     returns None), so without this an unparsable file passes every check of the run silently; it is checked here, in the
     parent process, because the scanners' parse results live in worker processes when the run is parallel."""
     out: list[Finding] = []
+    read = parse_file if in_step() else check_parses  # beside the scanners the tree is kept for them; alone it would only fill the cache
     with _collection_paused():  # a tree is acyclic: the collector would only walk the ones just built
         for path in _iter_py_files(root, exclude_dirs):
             try:
-                check_parses(path)
+                read(path)
             except (SourceReadError, SourceParseError, RecursionError, MemoryError) as exc:  # noqa: PERF203 - one bad file must not stop the others
                 rel = path.relative_to(root).as_posix()
                 out.append(Finding("unparsable", "P2", rel, 1, "", f"skipped by every check: {exc}"))
@@ -840,11 +848,11 @@ def run_all_checked(
         if not unparsable:
             unparsable.append(_unparsable_findings(root, exclude_dirs))
 
-    if parallel and len(selected) >= _MIN_SCANNERS_FOR_PARALLEL:
+    if parallel and not in_step() and len(selected) >= _MIN_SCANNERS_FOR_PARALLEL:  # in a shared pass the scanners read the files that the pass parses
         par_findings, failed = _run_scanners_parallel(selected, root, exclude_dirs, consumers, meanwhile=check_unparsable)
         out.extend(par_findings)
     else:
-        serial_findings, serial_failed = _run_in_process(selected, root, exclude_dirs, consumers)
+        serial_findings, serial_failed = _run_in_process(selected, root, exclude_dirs, consumers, meanwhile=check_unparsable)
         out.extend(serial_findings)
         failed.update(serial_failed)
 

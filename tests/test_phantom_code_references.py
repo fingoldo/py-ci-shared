@@ -465,7 +465,7 @@ def test_repo_local_prefix_rule_only_judges_names_of_this_repo(tmp_path: Path) -
 
 
 def test_declarations_constants_and_comment_lines_come_from_the_index_and_the_shared_token_cache(tmp_path, monkeypatch):
-    """Five passes visited every node of every file and `_python_comment_lines` ran its own tokenizer: same declarations and lines, from the index and `comment_tokens`."""
+    """Five passes visited every node of every file and `python_comment_lines` ran its own tokenizer: same declarations and lines, from the index and `comment_tokens`."""
     import ast
     import tokenize
 
@@ -505,7 +505,7 @@ def test_declarations_constants_and_comment_lines_come_from_the_index_and_the_sh
 
     monkeypatch.setattr(module, "_fast_walk", no_module_walk)
     assert not hasattr(module, "tokenize")  # no tokenizer of its own left: the comment tokens are `_core.source.comment_tokens`
-    assert module._python_comment_lines(source, tree) == sorted(reference_lines.items())
+    assert module.python_comment_lines(source, tree) == sorted(reference_lines.items())
     names: set[str] = set()
     got_members: dict = {}
     got_bases: dict = {}
@@ -528,8 +528,8 @@ def test_a_python_file_without_a_backtick_is_neither_tokenized_nor_asked_for_its
     broken.write_text("def f(:\n    pass\n", encoding="utf-8")
     comment_calls: list[str] = []
     import_calls: list[str] = []
-    real_lines, real_imports = module._python_comment_lines, module._names_imported_by
-    monkeypatch.setattr(module, "_python_comment_lines", lambda source, tree: comment_calls.append(source[:12]) or real_lines(source, tree))
+    real_lines, real_imports = module.python_comment_lines, module._names_imported_by
+    monkeypatch.setattr(module, "python_comment_lines", lambda source, tree: comment_calls.append(source[:12]) or real_lines(source, tree))
     monkeypatch.setattr(module, "_names_imported_by", lambda path: import_calls.append(path.name) or real_imports(path))
     out = module.find_phantom_code_references([plain, ticked, broken], tmp_path, module.python_declarations([plain, ticked]))
     assert any(v.startswith("ticked.py:5:") and "nosuchpkg.thing" in v for v in out)

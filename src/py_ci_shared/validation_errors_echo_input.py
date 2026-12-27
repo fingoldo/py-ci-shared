@@ -50,6 +50,7 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Optional, Union
 
+from ._core.node_index import nodes_of
 from ._core import Baseline, Finding, ImportAliases, ParsedFile, child_nodes, qualified_functions, scan_python
 from ._core import walk as shared_walk
 from ._core.shared_helpers import callee_name
@@ -197,8 +198,8 @@ def _is_rve(node: ast.AST, aliases: ImportAliases) -> bool:
 def _handlers(tree: ast.Module, aliases: ImportAliases) -> set[str]:
     """Names of functions registered for RequestValidationError in this file."""
     out: set[str] = set()
-    for node in shared_walk(tree):
-        if isinstance(node, ast.Call) and callee_name(node.func) == "add_exception_handler" and len(node.args) >= 2 and _is_rve(node.args[0], aliases):
+    for node in nodes_of(tree, ast.Call):
+        if callee_name(node.func) == "add_exception_handler" and len(node.args) >= 2 and _is_rve(node.args[0], aliases):
             name = callee_name(node.args[1])
             if name:
                 out.add(name)
@@ -319,8 +320,8 @@ def _seed_helpers(per_file: _PerFile, helpers: _HelperArgs) -> _Seeded:
 def _settings_methods(tree: ast.Module, aliases: ImportAliases) -> set[int]:
     """ids of the methods of a BaseSettings class (or a class named *Settings): read from the environment at startup, not per request."""
     out: set[int] = set()
-    for node in shared_walk(tree):
-        if isinstance(node, ast.ClassDef) and any(name.endswith("Settings") for b in node.bases for name in aliases.called_names(b)):
+    for node in nodes_of(tree, ast.ClassDef):
+        if any(name.endswith("Settings") for b in node.bases for name in aliases.called_names(b)):
             out.update(id(m) for m in node.body if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)))
     return out
 

@@ -9,6 +9,7 @@ time and it is switched only between files. Nothing depends on the order for cor
 
 from __future__ import annotations
 
+import functools
 import heapq
 import inspect
 import itertools
@@ -16,6 +17,7 @@ import logging
 import os
 import traceback
 import types
+import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any, Optional, TypeVar, cast
@@ -77,23 +79,19 @@ def _run_one(call: Callable[[], Any]) -> Outcome:
         return Outcome(error=exc)
 
 
-def run_in_step(calls: Mapping[str, Callable[[], Any]]) -> dict[str, Outcome]:
-    """Run every call of *calls* to its end, keeping their file loops in step, and return each one's :class:`Outcome` under its name."""
-    if greenlet is None:
-        return {name: _run_one(call) for name, call in calls.items()}
-    outcomes: dict[str, Outcome] = {}
-    # (position waited for, arrival, gate): the earliest position goes first. A position is (number of the gate's file loop, path parts), so a gate that starts its
-    # second loop waits for the gates still in their first one instead of running the whole corpus alone.
-    queue: "list[tuple[tuple[int, list[str]], int, Any]]" = []
-    arrival = itertools.count()
-    hub = greenlet.getcurrent()
+class _Steps:
+    """The gates of one pass that wait for their turn; the one furthest behind goes first."""
 
-    def start(name: str, call: Callable[[], Any]) -> None:
-        def body() -> None:
-            outcomes[name] = _run_one(call)
+    def __init__(self) -> None:
+        # (position waited for, arrival, gate). A position is (number of the gate's file loop, path parts), so a gate that starts its second loop waits for the gates
+        # still in their first one instead of running the whole corpus alone.
+        self._queue: "list[tuple[tuple[int, list[str]], int, Any]]" = []
+        self._arrival = itertools.count()
+        self._hub = greenlet.getcurrent()
 
-        gate = greenlet.greenlet(body, parent=hub)
-
+    def start(self, call: "Callable[[], Any]", done: "Callable[[Outcome], None]") -> None:
+        """Make *call* a gate of the pass; *done* gets its outcome."""
+        gate = greenlet.greenlet(lambda: done(_run_one(call)), parent=self._hub)
         loops = itertools.count(1)
 
         def enter_loop() -> "Callable[[list[str]], None]":
@@ -101,32 +99,70 @@ def run_in_step(calls: Mapping[str, Callable[[], Any]]) -> dict[str, Outcome]:
 
             def wait_for(parts: "list[str]") -> None:
                 position = (number, parts)
-                if queue and queue[0][0] < position:
-                    heapq.heappush(queue, (position, next(arrival), gate))
-                    hub.switch()
+                if self._queue and self._queue[0][0] < position:
+                    self._wait(position, gate)
+                    self._hub.switch()
 
             return wait_for
 
-        gate.enter_loop = enter_loop  # type: ignore[attr-defined]
-        heapq.heappush(queue, ((0, []), next(arrival), gate))
+        gate.enter_loop, gate.steps = enter_loop, self
+        self._wait((0, []), gate)
 
+    def _wait(self, position: "tuple[int, list[str]]", gate: Any) -> None:
+        heapq.heappush(self._queue, (position, next(self._arrival), gate))
+
+    def run(self) -> None:
+        """Give the gates their turns until every one is over."""
+        while self._queue:
+            heapq.heappop(self._queue)[2].switch()
+
+    def join(self, calls: "Mapping[str, Callable[[], Any]]") -> "dict[str, Outcome]":
+        """Run *calls* as more gates of this pass, for the gate that asks for it, which goes on when all of them are over."""
+        gate, outcomes = greenlet.getcurrent(), {}
+
+        def keep(name: str, outcome: Outcome) -> None:
+            outcomes[name] = outcome
+            if len(outcomes) == len(calls):
+                self._wait((0, []), gate)
+
+        for name, call in calls.items():
+            self.start(call, functools.partial(keep, name))
+        if calls:
+            self._hub.switch()
+        return outcomes
+
+
+def run_in_step(calls: Mapping[str, Callable[[], Any]]) -> dict[str, Outcome]:
+    """Run every call of *calls* to its end, keeping their file loops in step, and return each one's :class:`Outcome` under its name.
+
+    Called by a gate of a running pass, it adds the calls to that pass."""
+    if greenlet is None:
+        return {name: _run_one(call) for name, call in calls.items()}
+    if in_step():
+        outcomes = greenlet.getcurrent().steps.join(calls)
+        return {name: outcomes[name] for name in calls}
+    outcomes = {}
+    steps = _Steps()
     for name, call in calls.items():
-        start(name, call)
+        steps.start(call, functools.partial(outcomes.__setitem__, name))
     try:
-        while queue:
-            heapq.heappop(queue)[2].switch()
+        steps.run()
     finally:
         _shared_paths.clear()
     return {name: outcomes[name] for name in calls}
 
 
 def _run_batch(batch: "Mapping[str, Callable[[], Any]]", per_file: "Mapping[str, Callable[[], Any]]") -> "dict[str, Outcome]":
-    """Run the calls that have a per-file form over one walk of their files, and the others in step."""
+    """Run the calls that have a per-file form over one walk of their files, in step with the others."""
     from .perfile import run_checks  # perfile reads scan, which imports this module
 
-    outcomes = run_checks({name: per_file[name] for name in batch if name in per_file})
-    outcomes.update(run_in_step({name: call for name, call in batch.items() if name not in per_file}))
-    return outcomes
+    checks = {name: per_file[name] for name in batch if name in per_file}
+    others = {name: call for name, call in batch.items() if name not in per_file}
+    if not others:
+        return run_checks(checks)
+    walk = "the per-file checks"  # no check has this name: they are numbers
+    outcomes = run_in_step({walk: lambda: run_checks(checks), **others})
+    return {**outcomes.pop(walk).result(), **outcomes}
 
 
 _passes = [0]
@@ -135,6 +171,14 @@ _passes = [0]
 def passes_run() -> int:
     """How many batches of shared checks this process has run."""
     return _passes[0]
+
+
+_running = [False]
+
+
+def pass_is_running() -> bool:
+    """Whether a shared pass is walking its files now."""
+    return _running[0]
 
 
 class SharedPass:
@@ -155,11 +199,16 @@ class SharedPass:
         self._per_file: "dict[str, Callable[[], Any]]" = {}
         self._names = itertools.count()
         self._wanted: "Optional[set[str]]" = None
+        self._weight: "dict[str, int]" = {}
         self._part: "dict[str, int]" = {}  # check -> the part of the pass that runs it, when pytest-xdist splits the pass over its workers
 
     def add(self, call: "Callable[..., _T]", *args: Any, **kwargs: Any) -> "Callable[[], _T]":
-        """Register ``call(*args, **kwargs)``; returns a function that gives its result, or raises what it raised."""
+        """Register ``call(*args, **kwargs)``; returns a function that gives its result, or raises what it raised.
+
+        A gate that is many checks in one has a ``pass_weight``: called with the same arguments, it says how many, so that :meth:`share_out` makes even parts."""
         name = str(next(self._names))
+        weigh = getattr(call, "pass_weight", None)
+        self._weight[name] = weigh(*args, **kwargs) if weigh is not None else 1
         self._pending[name] = lambda: call(*args, **kwargs)
         factory = getattr(call, "per_file", None)
         if factory is not None:
@@ -177,7 +226,11 @@ class SharedPass:
                     if key == name or ((wanted is None or key in wanted) and self._part.get(key) == here)
                 }
                 _passes[0] += 1
-                self._done.update(_run_batch(batch, self._per_file))
+                _running[0] = wanted is None or name in wanted  # a check that walks alone is no shared pass
+                try:
+                    self._done.update(_run_batch(batch, self._per_file))
+                finally:
+                    _running[0] = False
             return cast("_T", self._done[name].result())
 
         result.shared_pass, result.check_name = self, name  # type: ignore[attr-defined]
@@ -190,7 +243,25 @@ class SharedPass:
         another object counts when the object has its ``shared_pass`` and ``check_name``. A check that no selected test is seen to use still runs when it is
         asked for, over a walk of its own, which is logged.
         """
-        self._wanted = {name for _, names in self._uses(items) for name in names}
+        uses = self._uses(items)
+        self._wanted = {name for _, names in uses for name in names}
+        self._warn_of_split_parts(uses)
+
+    def _warn_of_split_parts(self, uses: "list[tuple[Any, set[str]]]") -> None:
+        """Say when the tests of one part went to more than one group of xdist: each worker that gets one of the groups runs the whole part again.
+
+        That is what a hook does that gives an ``xdist_group`` to some of them after :meth:`share_out`: xdist joins the names of all groups of a test."""
+        groups: "dict[int, dict[str, str]]" = {}
+        for item, names in uses:
+            if self._part:
+                groups.setdefault(self._part[min(names)], {}).setdefault("_".join(sorted(_groups_of(item))), item.nodeid)
+        for of_part in groups.values():
+            if len(of_part) > 1:
+                warnings.warn(
+                    "the tests of one part of the shared pass are in several xdist groups, so more than one worker runs the part: "
+                    + "; ".join(f"{group} ({nodeid})" for group, nodeid in sorted(of_part.items())),
+                    stacklevel=3,
+                )
 
     def share_out(self, items: "Iterable[Any]") -> None:
         """Under ``pytest -n N --dist loadgroup``, cut the pass into N parts, one for each worker; otherwise do nothing.
@@ -207,7 +278,7 @@ class SharedPass:
         workers = int(os.environ.get("PYTEST_XDIST_WORKER_COUNT", "1"))
         uses = self._uses(items) if workers > 1 else []
         if uses and getattr(uses[0][0].config.option, "loadgroup", False):
-            self._part = _parts([names for _, names in uses], workers)
+            self._part = _parts([names for _, names in uses], workers, self._weight)
             _keep_together([(item, self._part[min(names)]) for item, names in uses])
 
     def _uses(self, items: "Iterable[Any]") -> "list[tuple[Any, set[str]]]":
@@ -224,34 +295,41 @@ class SharedPass:
 
 
 def _globals_reached(function: Any, module: Any) -> "Iterator[Any]":
-    """The values of the globals of *module* that *function* names, and those named by the functions of the same module that it reaches."""
+    """The values of the globals that *function* names, and those named by the functions it reaches in *module* or in another module of the same folder."""
+    folder = getattr(module, "__name__", "").rpartition(".")[0]
     pending, seen = [function], set()
     while pending:
         current = inspect.unwrap(pending.pop())
+        names = getattr(current, "__globals__", {})
         codes = [getattr(current, "__code__", None)]
         for code in codes:  # grows while it is read: a comprehension or a nested function is a code object among the constants of its owner
             if code is None:
                 continue
             codes.extend(constant for constant in code.co_consts if isinstance(constant, types.CodeType))
             for name in code.co_names:
-                value = getattr(module, name, None)
+                value = names.get(name)
                 if value is None or id(value) in seen:
                     continue
                 seen.add(id(value))
                 yield value
-                if callable(value) and getattr(value, "__module__", None) == getattr(module, "__name__", ""):
+                home = getattr(value, "__module__", None) or ""
+                if callable(value) and (home == getattr(module, "__name__", "") or (folder and home.rpartition(".")[0] == folder)):
                     pending.append(value)
 
 
-def _parts(together: "list[set[str]]", count: int) -> "dict[str, int]":
-    """The number of a part, below *count*, for every check: about as many checks in each, and the checks of one test (an entry of *together*) in the same one."""
+def _parts(together: "list[set[str]]", count: int, weight: "Mapping[str, int]") -> "dict[str, int]":
+    """The number of a part, below *count*, for every check: about the same weight (1 when it is not in *weight*) in each, and the checks of one test (an entry of *together*) in the same one."""
     clusters: "list[set[str]]" = []
     for names in together:
         joined = set(names).union(*(cluster for cluster in clusters if cluster & names))
         clusters = [cluster for cluster in clusters if not cluster & names] + [joined]
     parts: "list[set[str]]" = [set() for _ in range(count)]
-    for cluster in sorted(clusters, key=lambda cluster: (-len(cluster), min(cluster))):
-        min(parts, key=len).update(cluster)
+
+    def heavy(names: "set[str]") -> int:
+        return sum(weight.get(name, 1) for name in names)
+
+    for cluster in sorted(clusters, key=lambda cluster: (-heavy(cluster), min(cluster))):
+        min(parts, key=heavy).update(cluster)
     return {name: number for number, part in enumerate(parts) for name in part}
 
 
@@ -259,10 +337,15 @@ def _keep_together(items: "list[tuple[Any, int]]") -> None:
     """Give the tests of one part of the pass the same ``xdist_group``. A group that one of them already has is the group of them all: xdist joins the names."""
     groups: "dict[int, set[str]]" = {}
     for item, part in items:
-        groups.setdefault(part, set()).update(str(mark.args[0] if mark.args else mark.kwargs.get("name", "default")) for mark in item.iter_markers("xdist_group"))
+        groups.setdefault(part, set()).update(_groups_of(item))
     for item, part in items:
         for group in sorted(groups[part]) or [f"shared-pass-{part}"]:
             item.add_marker(_xdist_group(group))
+
+
+def _groups_of(item: Any) -> "set[str]":
+    """The names of the xdist groups that a test has."""
+    return {str(mark.args[0] if mark.args else mark.kwargs.get("name", "default")) for mark in item.iter_markers("xdist_group")}
 
 
 def _xdist_group(name: str) -> Any:

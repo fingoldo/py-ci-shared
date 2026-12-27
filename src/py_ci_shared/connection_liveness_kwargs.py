@@ -40,6 +40,7 @@ A package defines its own ``KEEPALIVES = {...}`` literal (or imports the one her
 from __future__ import annotations
 
 import ast
+from ._core.node_index import nodes_of
 from ._core.ast_try import TRY_NODES
 from ._core.unparse import unparse_stable
 import re
@@ -48,7 +49,6 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, ParsedFile, ScanResult
-from ._core import walk as shared_walk
 from ._core.gate_contract import check_scan
 from ._core.markers import marker_hint, marker_reason, own_lines
 from ._core.shared_helpers import assigned_names, name_bindings
@@ -302,9 +302,7 @@ def _file_findings(parsed: ParsedFile, gate: _Gate, exempt: Mapping[str, str], u
     functions = enclosing_functions(parsed.tree)
     spread = sorted(gate.shared)[0] if gate.shared else "KEEPALIVES"
     out: list[Finding] = []
-    for node in shared_walk(parsed.tree):
-        if not isinstance(node, ast.Call):
-            continue
+    for node in nodes_of(parsed.tree, ast.Call):
         qualified = rebound[node.func.id] if isinstance(node.func, ast.Name) and node.func.id in rebound else aliases.qualified_name(node.func)
         if qualified not in gate.openers:
             continue

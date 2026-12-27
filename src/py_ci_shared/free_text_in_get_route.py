@@ -33,6 +33,7 @@ Usage::
 from __future__ import annotations
 
 import ast
+from ._core.node_index import nodes_of
 from ._core.unparse import unparse_stable
 import re
 from collections.abc import Iterable
@@ -137,9 +138,7 @@ def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, names: froz
     """The free-text parameters of every GET route in one parsed file. A route decorator is matched by its shape (``<x>.get("/path")``), not by an
     imported name."""
     out: list[Finding] = []
-    for node in shared_walk(tree):
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
+    for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
         for decorator in node.decorator_list:
             path = _route_path(decorator)
             if path is None:

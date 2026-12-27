@@ -55,6 +55,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, Union
 
+from ._core.node_index import nodes_of
 from ._core import Baseline, Finding, ImportAliases, ParsedFile, ScanResult, child_nodes
 from ._core import walk as shared_walk
 from ._core.perfile import FileCheck, checked_per_file, run_check
@@ -236,7 +237,7 @@ def _is_silenced(call: ast.Call) -> bool:
 
 
 def _texts(tree: ast.AST) -> "Counter[str]":
-    return Counter(node.value for node in shared_walk(tree) if isinstance(node, ast.Constant) and isinstance(node.value, str))
+    return Counter(node.value for node in nodes_of(tree, ast.Constant) if isinstance(node.value, str))
 
 
 def _is_monkeypatch(node: ast.AST) -> bool:
@@ -322,9 +323,7 @@ def _patches_in(parsed: ParsedFile) -> list[_Patch]:
     aliases = ImportAliases.from_tree(parsed.tree)
     src_lines = parsed.lines
     texts: "Optional[Counter[str]]" = None
-    for node in shared_walk(parsed.tree):
-        if not isinstance(node, ast.Call):
-            continue
+    for node in nodes_of(parsed.tree, ast.Call):
         target = _patch_target(node, aliases, parsed.tree)
         if target is None:
             continue

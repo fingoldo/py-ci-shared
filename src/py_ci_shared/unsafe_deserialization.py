@@ -36,6 +36,7 @@ Usage in a consumer's meta test::
 from __future__ import annotations
 
 import ast
+from ._core.node_index import nodes_of
 from ._core.unparse import unparse_stable
 import logging
 import re
@@ -341,7 +342,7 @@ def _keyword_loader_message(node: ast.Call, qualified: str, aliases: ImportAlias
 
 def _check_keyword_loaders(tree: ast.Module, aliases: ImportAliases, sink: _Sink) -> None:
     """(b)(c)(e) Keyword-driven loaders anywhere in the file."""
-    for node in shared_walk(tree):
+    for node in nodes_of(tree, ast.Call):
         if isinstance(node, ast.Call):
             messages = (_keyword_loader_message(node, name, aliases, tree) for name in aliases.qualified_names(node))
             message = next((text for text in messages if text is not None), None)
@@ -529,7 +530,7 @@ def _unverified_load(call: ast.Call, calls: list[ast.Call], scope: ast.AST, tree
 def _check_pickle_loads(tree: ast.Module, aliases: ImportAliases, safe_loader_functions: set[int], sink: _Sink) -> None:
     """(d) Pickle-family loads with no preceding hash or signature check in the same function."""
     extra = [
-        (n, n.name if isinstance(n, ast.ClassDef) else "<lambda>") for n in shared_walk(tree) if isinstance(n, (ast.ClassDef, ast.Lambda))
+        (n, n.name if isinstance(n, ast.ClassDef) else "<lambda>") for n in nodes_of(tree, ast.ClassDef, ast.Lambda)
     ]  # a class body and a lambda run code of their own, with no function around them to hold a verification
     for scope, qualname in [(tree, "<module>"), *[(f, q) for q, f in qualified_functions(tree)], *extra]:
         if id(scope) in safe_loader_functions:

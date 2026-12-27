@@ -132,9 +132,7 @@ class _InitFacts:
 def _init_facts(parsed: ParsedFile, repo_root: Path) -> _InitFacts:
     rel = relative_posix(parsed.path, repo_root)
     stored_in: "list[tuple[str, str, str, int, set[str]]]" = []
-    for node in _fast_walk(parsed.tree):
-        if not isinstance(node, ast.ClassDef):
-            continue
+    for node in nodes_of(parsed.tree, ast.ClassDef):
         init = _init_of(node)
         if init is None:
             continue

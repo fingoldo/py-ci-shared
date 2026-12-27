@@ -64,13 +64,14 @@ Usage in a consumer's meta test::
 from __future__ import annotations
 
 import ast
+from ._core.node_index import nodes_of
 from ._core.ast_try import TRY_NODES
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple, Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, child_nodes, scan_python, walk
+from ._core import Baseline, Finding, ImportAliases, child_nodes, scan_python
 from ._core.assignments import assigned, assigned_names
 from ._core.markers import has_marker, own_lines
 from ._core.unparse import unparse_stable
@@ -171,7 +172,7 @@ def _decorator_kind(dec: ast.expr, aliases: ImportAliases) -> "Optional[tuple[bo
 def kernel_functions(tree: ast.Module, aliases: ImportAliases) -> "list[_Kernel]":
     """Every ``numba.cuda.jit`` function of the module (kernels and device helpers), nested ones included, in source order."""
     out = []
-    for node in walk(tree):
+    for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             for dec in node.decorator_list:
                 kind = _decorator_kind(dec, aliases)

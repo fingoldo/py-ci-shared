@@ -33,6 +33,7 @@ class _Case:
     files: "dict[str, str]" = field(default_factory=dict)  # beside the empty ones of _TREE
     cwd: str = "."
     addopts: str = ""  # PYTEST_ADDOPTS
+    unregistered: "tuple[str, ...]" = ()  # conftests that run and skip: pytest keeps no plugin of them, so its own list lacks them
 
 
 _CASES = [
@@ -94,6 +95,12 @@ _CASES = [
     _Case("collect_ignore hits only its folder", "tests perf", files={"perf/conftest.py": "collect_ignore_glob = ['test_*.py']\n"}),
     _Case("collect_ignore against the given file", "tests/unit/test_b.py", files={"tests/conftest.py": "collect_ignore = ['unit/test_b.py']\n"}),
     _Case("collect_ignore against the given folder", "tests/unit", files={"tests/conftest.py": "collect_ignore = ['unit']\n"}),
+    _Case(
+        "a conftest that skips its folder",
+        "tests",
+        files={"tests/unit/conftest.py": "import pytest\npytest.skip('not here', allow_module_level=True)\n"},
+        unregistered=("tests/unit/conftest.py",),
+    ),
     _Case(
         "collect_ignore by version, now",
         "tests",
@@ -244,7 +251,11 @@ def test_the_reader_finds_the_files_that_pytest_loads(case: _Case, judged: "dict
     real, root = judged[case.name], Path(judged[case.name]["root"])
     assert real["code"] in (0, 5), real["output"]  # 5: no test in the files
     found = _collected(root, shlex.split(case.args), case.cwd, case.addopts)
-    assert (_shown(root, found.files), _shown(root, found.conftests), found.unread) == (real["files"], real["conftests"], [])
+    assert (_shown(root, found.files), _shown(root, found.conftests), found.unread) == (
+        real["files"],
+        sorted([*real["conftests"], *case.unregistered]),
+        [],
+    )
 
 
 # --------------------------------------------------------------------------------------------------------------------

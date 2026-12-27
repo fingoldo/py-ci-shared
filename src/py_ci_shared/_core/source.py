@@ -438,7 +438,13 @@ def parse_expression(text: str) -> ast.expr:
     return body
 
 
+#: Called with the path of every file that is parsed, not one that the cache answers for. Set by :mod:`py_ci_shared.meta_memory_budget`.
+_on_parse: "list[Callable[[Path], None]]" = []
+
+
 def _parse_text(path: Path, text: str) -> ast.Module:
+    for told in _on_parse:
+        told(path)
     try:
         return quiet_parse(text, str(path))
     except SyntaxError as exc:

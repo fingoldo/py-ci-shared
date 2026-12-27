@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from ._core.node_index import nodes_of
 from ._core.ast_try import TRY_NODES
 from collections.abc import Sequence
 from typing import Optional, Union
@@ -151,9 +152,7 @@ def _flag_names(body: Sequence[ast.stmt]) -> list[str]:
 def _loudly_checked_flags(tree: ast.AST) -> set[str]:
     """Names tested as ``if not NAME:`` (or ``NAME is False``/``is None``) where that branch fails loudly."""
     out: set[str] = set()
-    for node in _fast_walk(tree):
-        if not isinstance(node, ast.If):
-            continue
+    for node in nodes_of(tree, ast.If):
         test = node.test
         name = None
         if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not) and isinstance(test.operand, (ast.Name, ast.Attribute)):

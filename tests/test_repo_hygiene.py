@@ -274,3 +274,29 @@ class TestNumericGuardForms:
         assert len(self._one(tmp_path / "b", '          [ 80 -gt "$COV" ] && exit 1\n')) == 1
         assert len(self._one(tmp_path / "c", '          test "$COV" -lt 80 && exit 1\n')) == 1
         assert self._one(tmp_path / "d", '          [ -n "$COV" ] || exit 1\n          [ 80 -gt "$COV" ] && exit 1\n') == []
+
+
+def test_the_text_files_are_read_once_and_not_kept(tmp_path, monkeypatch):
+    """All of them were held in memory until the gate ended: hundreds of megabytes for a large repository."""
+    from py_ci_shared import repo_hygiene
+
+    alive: list[int] = []
+
+    class Content(bytes):
+        def __del__(self):
+            alive.pop()
+
+    for name in ("a.txt", "b.txt", "c.txt"):
+        (tmp_path / name).write_bytes(b"\xef\xbb\xbfx\0" if name == "b.txt" else b"x")
+    most: list[int] = []
+
+    def read(path):
+        content = Content(path.read_bytes())
+        alive.append(1)
+        most.append(len(alive))
+        return content
+
+    monkeypatch.setattr(repo_hygiene, "_read_bytes_or_none", read)
+    found = repo_hygiene._read_text_files(tmp_path, (".txt",), ())
+    assert found == (3, ["b.txt (x1, first at byte 4)"], ["b.txt"])
+    assert len(most) == 3 and max(most) <= 2  # the one in hand and the one before it

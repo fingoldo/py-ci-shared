@@ -28,9 +28,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, walk
+from ._core.node_index import nodes_of
+from ._core import Baseline, Finding, ImportAliases, walk
 from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.scan import ParsedFile, ScanResult
+from ._core.shared_helpers import assigned, stored_targets
 
 __all__ = [
     "RULES",
@@ -46,34 +48,30 @@ RULE_UNLOCKED = "dict-mutation-without-lock"
 RULE_CROSS_MODULE = "dict-mutation-from-another-module"
 RULES = (RULE_NO_LOCK, RULE_UNLOCKED, RULE_CROSS_MODULE)
 _MUTATING_METHODS = frozenset({"pop", "clear", "setdefault", "update", "popitem", "move_to_end"})
-_DICT_CONSTRUCTORS = frozenset({"dict", "OrderedDict", "defaultdict"})
+_DICT_MAKERS = frozenset({"dict", "OrderedDict", "defaultdict"})
 
 
-def _called_name(node: ast.Call) -> str:
-    func = node.func
-    return func.id if isinstance(func, ast.Name) else (func.attr if isinstance(func, ast.Attribute) else "")
+def _called_name(node: ast.Call, aliases: ImportAliases) -> str:
+    """The last part of the called name, as its module spells it."""
+    return (aliases.qualified_name(node.func) or str(getattr(node.func, "attr", ""))).rpartition(".")[2]
 
 
-def _module_dicts(tree: ast.Module) -> "dict[str, int]":
+def _module_dicts(tree: ast.Module, aliases: ImportAliases) -> "dict[str, int]":
     """``{name: line}`` of every top-level binding of a fresh dict-like value."""
     out: "dict[str, int]" = {}
     for node in tree.body:
-        if isinstance(node, ast.Assign):
-            targets, value = node.targets, node.value
-        elif isinstance(node, ast.AnnAssign) and node.value is not None:
-            targets, value = [node.target], node.value
-        else:
-            continue
-        if isinstance(value, ast.Dict) or (isinstance(value, ast.Call) and _called_name(value) in _DICT_CONSTRUCTORS):
-            for target in targets:
-                if isinstance(target, ast.Name):
-                    out.setdefault(target.id, node.lineno)
+        for target, value in assigned(node) if isinstance(node, (ast.Assign, ast.AnnAssign)) else ():
+            fresh = isinstance(value, ast.Dict) or (isinstance(value, ast.Call) and _called_name(value, aliases) in _DICT_MAKERS)
+            if fresh and isinstance(target, ast.Name):
+                out.setdefault(target.id, node.lineno)
     return out
 
 
 def _written_containers(node: ast.AST) -> "list[ast.expr]":
     """The expressions whose container *node* writes into: a subscript target, or the object of a mutating method call."""
-    if isinstance(node, (ast.Assign, ast.Delete)):
+    if isinstance(node, ast.Assign):
+        return [t for t in stored_targets(node) if isinstance(t, ast.Subscript)]
+    if isinstance(node, ast.Delete):
         return [t for t in node.targets if isinstance(t, ast.Subscript)]
     if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Subscript):
         return [node.target]
@@ -129,20 +127,18 @@ class _Module:
 
 
 def _facts(parsed: ParsedFile, package: str) -> _Module:
-    tree = parsed.tree
+    tree, aliases = parsed.tree, ImportAliases.from_tree(parsed.tree)
     qual, is_package = _qualname(package, parsed.rel), parsed.rel.endswith("__init__.py")
     top = {id(node) for node in tree.body}
     imports = [
-        (id(node) in top, _source_module(node, qual, is_package), [(a.name, a.asname or a.name) for a in node.names])
-        for node in walk(tree)
-        if isinstance(node, ast.ImportFrom)
+        (id(node) in top, _source_module(node, qual, is_package), [(a.name, a.asname or a.name) for a in node.names]) for node in nodes_of(tree, ast.ImportFrom)
     ]
-    module = _Module(_module_dicts(tree), imports)
-    functions = [n for n in walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    module = _Module(_module_dicts(tree, aliases), imports)
+    functions = [n for n in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef)]
     imported = {local for _top, _src, names in imports for _name, local in names}
     names = set(module.dicts)
     mutations = [(fn, _mutated(fn, names)) for fn in functions] if names else []
-    locked_module = any(isinstance(n, ast.Call) and _called_name(n) in ("Lock", "RLock") for n in walk(tree))
+    locked_module = any(isinstance(n, ast.Call) and _called_name(n, aliases) in ("Lock", "RLock") for n in walk(tree))
     with_block: "dict[int, bool]" = {}
 
     def has_with(fn: ast.AST) -> bool:

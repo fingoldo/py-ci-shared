@@ -26,6 +26,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Optional, Union
 
+from ._core.node_index import nodes_of
 from ._core import Baseline, Finding, walk
 from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import assigned_names
@@ -128,7 +129,7 @@ def _findings_in(parsed: ParsedFile) -> "list[Finding]":
         return []
     functions = {n.name: n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
     out: "list[Finding]" = []
-    for node in walk(tree):
+    for node in nodes_of(tree, ast.ClassDef):
         if isinstance(node, ast.ClassDef):
             out.extend(_class_findings(node, rel, lines, functions, caches))
     return out

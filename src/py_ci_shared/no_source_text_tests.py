@@ -31,6 +31,7 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Optional, Union
 
+from ._core.node_index import nodes_of
 from ._core import Finding, ParsedFile
 from ._core import walk as shared_walk
 from ._core.scan import by_line
@@ -77,9 +78,7 @@ def _text_literals(node: ast.Assert) -> Iterator[str]:
 
 def _findings_in(parsed: ParsedFile) -> list[Finding]:
     out: list[Finding] = []
-    for node in shared_walk(parsed.tree):
-        if not isinstance(node, ast.Assert):
-            continue
+    for node in nodes_of(parsed.tree, ast.Assert):
         for literal in _text_literals(node):
             hit = SQL_PROBE.search(literal)
             if hit is not None and _is_sql_text(literal):

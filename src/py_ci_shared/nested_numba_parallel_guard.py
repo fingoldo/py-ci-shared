@@ -45,6 +45,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, Union
 
+from ._core.node_index import nodes_of
 from ._core import Baseline, Finding, ImportAliases, walk
 from ._core.markers import has_marker, own_lines
 from ._core.perfile import FileCheck, checked_per_file, run_check
@@ -189,7 +190,7 @@ def _add_module(graph: _Graph, parsed: ParsedFile, skip_dirs: "frozenset[str]") 
         return
     tables = _dispatch_tables(parsed.tree)
     lines, aliases = parsed.lines, ImportAliases.from_tree(parsed.tree)
-    for node in walk(parsed.tree):
+    for node in nodes_of(parsed.tree, ast.FunctionDef, ast.AsyncFunctionDef):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             graph.add_function(parsed.rel, node, tables, lines, aliases)
 

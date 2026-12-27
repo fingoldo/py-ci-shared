@@ -24,6 +24,7 @@ scanner, run by ``code_audit_meta``.
 from __future__ import annotations
 
 import ast
+from ._core.node_index import nodes_of
 from ._core.unparse import unparse_stable
 import re
 from collections.abc import Iterable
@@ -182,7 +183,7 @@ def _find_check(
             return  # a test is judged only when its name, identifiers or strings spell a day word (`_speaks_of_days`): a file without one has no finding
         aliases = ImportAliases.from_tree(f.tree)
         lines = f.lines
-        for fn in (n for n in _fast_walk(f.tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
+        for fn in (n for n in nodes_of(f.tree, ast.FunctionDef, ast.AsyncFunctionDef)):
             findings.extend(_fn_findings(f.rel, fn, aliases, f.source, lines))
 
     def finish(scan: ScanResult) -> "tuple[list[Finding], ScanResult]":

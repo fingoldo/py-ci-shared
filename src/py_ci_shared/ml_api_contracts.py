@@ -122,7 +122,7 @@ def _rewrites(init: ast.FunctionDef) -> Iterator[tuple[int, str]]:
 
 def _init_findings(tree: ast.Module, rel: str) -> list[Finding]:
     out: list[Finding] = []
-    for cls in (n for n in shared_walk(tree) if isinstance(n, ast.ClassDef) and _class_bases(n) & _ESTIMATOR_BASES):
+    for cls in (n for n in nodes_of(tree, ast.ClassDef) if _class_bases(n) & _ESTIMATOR_BASES):
         for init in (n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "__init__"):
             out.extend(
                 Finding(rel, line, RULES[2], f"{cls.name}.__init__ rewrites its parameter '{attr}': get_params/clone no longer round-trip")

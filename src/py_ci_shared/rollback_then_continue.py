@@ -32,6 +32,7 @@ from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Any, Optional, Union
 
+from ._core.node_index import nodes_of
 from ._core.ast_try import TRY_NODES
 from ._core import Finding, ParsedFile, child_nodes
 from ._core.node_index import walk as _fast_walk
@@ -216,9 +217,7 @@ def _commits_per_item(body: Sequence[ast.stmt]) -> bool:
 def _loop_trys(tree: ast.AST) -> Iterator[tuple[Any, Any]]:
     """``(outermost enclosing loop, try)`` for every ``try`` (and ``try``/``except*``) inside a loop body, in the loop's function."""
     outer: dict[int, tuple[Any, Any]] = {}
-    for loop in _fast_walk(tree):
-        if not isinstance(loop, (ast.For, ast.AsyncFor, ast.While)):
-            continue
+    for loop in nodes_of(tree, ast.For, ast.AsyncFor, ast.While):
         for node in _walk_own(loop.body):
             if isinstance(node, TRY_NODES):
                 outer.setdefault(id(node), (loop, node))  # ast.walk is breadth-first: the first loop seen is the outermost

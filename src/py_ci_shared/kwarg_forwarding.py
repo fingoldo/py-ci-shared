@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NamedTuple, Optional, Union
 
+from ._core.node_index import nodes_of
 from ._core import ParsedFile, ScanResult
 from ._core.node_index import tree_memo
 from ._core.node_index import walk as _fast_walk
@@ -571,7 +572,7 @@ def _file_facts(parsed: ParsedFile) -> _File:
             made[id(node)] = _fn_facts(node, parsed.rel)
         return made[id(node)]
 
-    imports = [n for n in _fast_walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom))]
+    imports = [n for n in nodes_of(tree, ast.Import, ast.ImportFrom)]
     return _File(
         parsed.rel,
         funcs={name: facts(node) for name, node in _functions(tree).items()},

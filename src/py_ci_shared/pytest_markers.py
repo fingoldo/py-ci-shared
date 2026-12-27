@@ -25,6 +25,7 @@ Usage::
 """
 
 from __future__ import annotations
+from ._core.node_index import nodes_of
 from ._core.scan import unparsed_listing
 
 import ast
@@ -201,8 +202,8 @@ def _module_string_constants(tree: ast.Module) -> "dict[str, list[str]]":
 def _literal_loop_variables(tree: ast.Module, constants: "dict[str, list[str]]") -> "dict[str, list[str]]":
     """Loop variables of ``for`` statements iterating over literal strings (or a constant naming them)."""
     loops: dict[str, list[str]] = {}
-    for node in _fast_walk(tree):
-        if isinstance(node, ast.For) and isinstance(node.target, ast.Name):
+    for node in nodes_of(tree, ast.For):
+        if isinstance(node.target, ast.Name):
             values = _literal_strings(node.iter)
             if values is None and isinstance(node.iter, ast.Name):
                 values = constants.get(node.iter.id)

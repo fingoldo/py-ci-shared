@@ -14,6 +14,7 @@ string first. A file that cannot be parsed is reported, never skipped.
 """
 
 from __future__ import annotations
+from ._core.node_index import docstring_ids, nodes_of
 from ._core.outcome import entries_word
 
 import ast
@@ -38,16 +39,6 @@ def open_round_names(audits_dirs: Iterable[Path], *, implemented: str = "impleme
         if audits.is_dir():
             names |= {d.name for d in audits.iterdir() if d.is_dir() and d.name != implemented and _DATED.match(d.name)}
     return names
-
-
-def _docstring_nodes(tree: ast.AST) -> set[int]:
-    ids: set[int] = set()
-    for node in _fast_walk(tree):
-        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
-            first = node.body[0]
-            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
-                ids.add(id(first.value))
-    return ids
 
 
 _PATH_CALLS = frozenset({"join", "Path", "PurePath", "PosixPath", "WindowsPath", "PurePosixPath", "PureWindowsPath"})
@@ -126,9 +117,7 @@ def _used_as_a_path(tree: ast.AST) -> set[int]:
     date sitting in a tuple of expected values is not.
     """
     ids: set[int] = set()
-    for node in _fast_walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
+    for node in nodes_of(tree, ast.Call):
         args: list[tuple[ast.Constant, str]] = [
             (a, a.value) for a in (*node.args, *(k.value for k in node.keywords)) if isinstance(a, ast.Constant) and isinstance(a.value, str)
         ]
@@ -180,24 +169,23 @@ def collect_open_round_literals(
     in_path = re.compile(r"audits[/\\](" + "|".join(re.escape(n) for n in sorted(every)) + r")(?:$|[/\\])")
     for f in scan:
         tree = f.tree
-        docs = _docstring_nodes(tree)
+        docs = docstring_ids(tree)
         chains = _path_chains(tree)
         as_path = _used_as_a_path(tree) | set(chains)
         found: set[tuple[int, str]] = set()
-        for node in _fast_walk(tree):
+        for node in nodes_of(tree, ast.Constant):
             if (
-                isinstance(node, ast.Constant)
-                and isinstance(node.value, str)
+                isinstance(node.value, str)
                 and id(node) not in docs
                 and implemented not in chains.get(id(node), [])
                 and ((node.value in own and id(node) in as_path) or in_path.search(node.value))
             ):
                 found.add((node.lineno, node.value))
-        for node, text in _folded_strings(tree):
+        for folded, text in _folded_strings(tree):
             if implemented in _SEGMENT_SPLIT.split(text):
                 continue
             if in_path.search(text) or _segments_pin(text, own, implemented):
-                found.add((node.lineno, text))
+                found.add((folded.lineno, text))
         hits += [RoundHit(f.rel, line, value) for line, value in sorted(found)]
     return hits, scan.parsed_count
 

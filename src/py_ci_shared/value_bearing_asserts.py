@@ -18,6 +18,7 @@ from the bytecode. The subject is the source.
 """
 
 from __future__ import annotations
+from ._core.node_index import nodes_of
 from ._core.scan import unparsed_listing
 
 import ast
@@ -28,7 +29,6 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ._core import DEFAULT_EXCLUDE, Baseline, Finding, ScanResult, refresh_requested
-from ._core.node_index import walk as _fast_walk
 from ._core.vocabulary import TEST_DIR_NAMES
 from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.scan import ParsedFile
@@ -84,7 +84,7 @@ def _collect_value_bearing_asserts_check(
 
     def visit(f: ParsedFile) -> None:
         nonlocal seen
-        for node in _fast_walk(f.tree):
+        for node in nodes_of(f.tree, ast.Assert):
             if isinstance(node, ast.Assert):
                 seen += 1
                 if not is_narrowing_assert(node.test, allow_isinstance=allow_isinstance, strict=strict):

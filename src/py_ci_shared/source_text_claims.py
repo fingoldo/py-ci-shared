@@ -52,6 +52,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional, Union
 
+from ._core.node_index import nodes_of
 from ._core.outcome import refreshed_skip
 from ._core import Baseline, BaselineError, ImportAliases, SourceError, child_nodes, parse_source, read_source, relative_posix
 from ._core.node_index import block_children, walk as _fast_walk
@@ -206,7 +207,7 @@ class _Detector:
         self.readers = readers
         self.aliases = ImportAliases.from_tree(tree)
         self.suffixes = (".py", ".sql") if treat_sql_as_source else (".py",)
-        self.dis_names = {"dis"} | {a.asname or a.name for n in _fast_walk(tree) if isinstance(n, ast.Import) for a in n.names if a.name == "dis"}
+        self.dis_names = {"dis"} | {a.asname or a.name for n in nodes_of(tree, ast.Import) for a in n.names if a.name == "dis"}
         self.module_paths = self._path_names(tree.body)
         self.helpers: set[str] = set()
         self.fixtures: set[str] = set()

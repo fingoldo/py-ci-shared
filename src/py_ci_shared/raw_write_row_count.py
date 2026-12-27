@@ -17,6 +17,7 @@ Usage in a consumer's meta test::
 """
 
 from __future__ import annotations
+from ._core.node_index import nodes_of
 from ._core.console import write_text
 
 import ast
@@ -45,7 +46,7 @@ def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases) -> list[Fin
         return []
     out: list[Finding] = []
     seen: set[tuple[int, int]] = set()
-    scopes: list[ast.AST] = [tree, *(n for n in walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)))]
+    scopes: list[ast.AST] = [tree, *(n for n in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef))]
     for scope in scopes:
         if any(isinstance(n, ast.Attribute) and n.attr == "rowcount" for n in walk(scope)):
             continue

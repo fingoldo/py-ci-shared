@@ -277,7 +277,7 @@ def find_emitted_vocabulary_literals(
     emitted: set[str] = set()
     out: list[Finding] = []
     for f in files:
-        for node in shared_walk(f.tree):
+        for node in nodes_of(f.tree, ast.Call):
             if isinstance(node, ast.Call):
                 for site in by_call.get(_callee(node), ()):
                     out.extend(_check_call(node, site, f, resolver, emitted, allowed | set(ignore_values), vocabulary, pass_through))

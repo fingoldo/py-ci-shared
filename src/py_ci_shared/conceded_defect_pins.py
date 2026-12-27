@@ -25,6 +25,7 @@ import re
 from collections.abc import Iterable
 from pathlib import Path
 
+from ._core.node_index import nodes_of
 from ._core import UnparsedFilesError
 from ._core.node_index import walk as _fast_walk
 from ._core.markers import has_marker, own_lines
@@ -91,7 +92,7 @@ def _find_check(files: Iterable[Path], repo_root: Path) -> FileCheck:
     def visit(parsed: ParsedFile) -> None:
         tree, rel = parsed.tree, parsed.rel
         lines = parsed.lines
-        for func in (n for n in _fast_walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
+        for func in (n for n in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef)):
             if not func.name.startswith("test_") or func.name.startswith(_KNOWN_DEFECT_PREFIX):
                 continue
             if has_marker(lines, _CITES_OK, *own_lines(func)):

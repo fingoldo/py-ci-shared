@@ -36,6 +36,7 @@ both resolve to ``tests._known_gap``).
 from __future__ import annotations
 
 import ast
+from ._core.node_index import nodes_of
 from ._core.ast_try import TRY_NODES
 import operator
 from ._core.unparse import unparse_stable
@@ -279,7 +280,7 @@ def _conditional_marker_calls(tree: ast.Module) -> set[int]:
     """ids of the mark calls bound to a name (``skip_fuzz = pytest.mark.skip(reason=...)``) in a scope with an ``if`` on a
     runtime condition: the marker is attached only while that condition holds, so its reason is not parked for good."""
     out: set[int] = set()
-    scopes: list[ast.AST] = [tree, *(n for n in _fast_walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)))]
+    scopes: list[ast.AST] = [tree, *(n for n in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef))]
     for scope in scopes:
         nodes = list(_fast_walk(scope))
         if not any(isinstance(n, ast.If) and _RUNTIME_CONDITION.search(unparse_stable(n.test)) for n in nodes):

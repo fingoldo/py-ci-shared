@@ -19,12 +19,12 @@ from __future__ import annotations
 
 import ast
 import functools
-import heapq
 import itertools
 import threading
 import weakref
 from array import array
 from collections import deque
+from operator import itemgetter
 from collections.abc import Callable, Hashable, Iterator, Sequence
 from typing import Any, Optional, TypeVar, Union, overload
 
@@ -251,7 +251,9 @@ def nodes_of(tree: ast.AST, *types: type) -> "list[Any]":
         return []
     if len(hits) == 1:
         return hits[0][1]
-    return [node for _, node in heapq.merge(*(zip(pos, nodes) for pos, nodes in hits), key=lambda pair: pair[0])]
+    pairs = [pair for pos, nodes in hits for pair in zip(pos, nodes)]
+    pairs.sort(key=itemgetter(0))  # sorted runs: one merge in C
+    return [node for _, node in pairs]
 
 
 def tree_memo(tree: ast.AST, key: Hashable, compute: "Callable[[], T]") -> T:

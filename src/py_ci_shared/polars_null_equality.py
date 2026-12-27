@@ -203,9 +203,7 @@ def _single_assignments(tree: ast.Module) -> dict[int, dict[str, ast.expr]]:
     """``{id(function): {name: value}}`` for names assigned exactly once in a function (a rebound name is ambiguous, and so is one that a loop or a ``with``
     binds as well)."""
     out: dict[int, dict[str, ast.expr]] = {}
-    for func in _fast_walk(tree):
-        if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
+    for func in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
         seen: dict[str, list[ast.expr]] = {}
         for name, value in name_bindings(func):
             seen.setdefault(name, []).append(value)

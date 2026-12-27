@@ -156,7 +156,7 @@ class _Restores:
     def __init__(self, tree: ast.AST, aliases: ImportAliases) -> None:
         self.aliases = aliases
         self.defs: dict[str, list[_FuncDef]] = {}
-        for node in _fast_walk(tree):
+        for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 self.defs.setdefault(node.name, []).append(node)
 

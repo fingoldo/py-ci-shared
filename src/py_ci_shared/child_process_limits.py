@@ -19,6 +19,7 @@ import ast
 from pathlib import Path
 from typing import Optional, Union
 
+from ._core.node_index import nodes_of
 from ._core.scan import ParsedFile
 from ._core.gate_scan import findings_over
 from ._core.markers import has_marker, own_lines
@@ -44,7 +45,7 @@ def _child_call(node: ast.AST, aliases: ImportAliases) -> str:
 def _named_true(tree: ast.Module) -> set[str]:
     """Names that the file binds to ``True`` and to nothing else, so that ``text=wanted`` reads as ``text=True``."""
     values: dict[str, list[bool]] = {}
-    for node in walk(tree):
+    for node in nodes_of(tree, ast.Assign, ast.AnnAssign):
         if isinstance(node, (ast.Assign, ast.AnnAssign)):
             is_true = isinstance(node.value, ast.Constant) and node.value.value is True
             for target in node.targets if isinstance(node, ast.Assign) else [node.target]:

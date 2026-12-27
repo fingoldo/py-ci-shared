@@ -34,6 +34,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Optional, Union
 
+from ._core.node_index import nodes_of
 from ._core.node_index import function_nodes
 from ._core.scopes import scope_nodes
 from ._core import Finding, ImportAliases, ParsedFile, ScanResult
@@ -76,7 +77,7 @@ def _module_caches(tree: ast.Module, aliases: ImportAliases, name_re: re.Pattern
 
 
 def _constructs_lock(tree: ast.Module, aliases: ImportAliases) -> bool:
-    for node in _fast_walk(tree):
+    for node in nodes_of(tree, ast.Call):
         if isinstance(node, ast.Call):
             qualified = aliases.qualified_name(node) or ""
             if qualified.rsplit(".", 1)[-1] in _LOCKS:

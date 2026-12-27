@@ -25,6 +25,7 @@ and also fails for an allowed entry that no longer matches anything, so an exemp
 """
 
 from __future__ import annotations
+from ._core.node_index import nodes_of
 from ._core.scan import unparsed_listing
 
 import ast
@@ -159,9 +160,7 @@ def _unwrapped_provider_lines(
     tree = _tree_of(source)
     aliases = ImportAliases.from_tree(tree)
     lines = []
-    for node in _fast_walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
+    for node in nodes_of(tree, ast.Call):
         func = node.func
         name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
         qualified = aliases.qualified_name(func) or ""

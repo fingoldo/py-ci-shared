@@ -20,6 +20,7 @@ import re
 from pathlib import Path
 from typing import Optional, Union
 
+from ._core.node_index import nodes_of
 from ._core.scan import ParsedFile
 from ._core.gate_scan import findings_over
 from ._core.markers import has_marker, own_lines
@@ -41,9 +42,7 @@ def _findings_in(parsed: ParsedFile) -> list[Finding]:
     tree, rel, lines = parsed.tree, parsed.rel, text_lines(parsed.source)
     aliases = ImportAliases.from_tree(tree)
     answered: set[int] = set()
-    for fn in walk(tree):
-        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
+    for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
         used = (n.id if isinstance(n, ast.Name) else n.attr if isinstance(n, ast.Attribute) else "" for n in walk(fn))
         if any(_ASKS.fullmatch(name) for name in used):
             answered.update(id(n) for n in walk(fn))

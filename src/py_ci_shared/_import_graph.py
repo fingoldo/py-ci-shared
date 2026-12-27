@@ -150,7 +150,8 @@ class ModuleIndex:
 
     def name_of(self, path: Path) -> str:
         """The dotted name of a file under the nearest root, its file name when that says nothing."""
-        roots = [root for root in self.roots if root in path.parents]
+        above = set(path.parents)
+        roots = [root for root in self.roots if root in above]
         if not roots:
             return path.name
         parts = path.relative_to(max(roots, key=lambda root: len(root.parts))).with_suffix("").parts
@@ -189,6 +190,11 @@ class Sources:
     def seed(self, path: Path, loads: Loads) -> None:
         """Take what a file loads from somebody who read it already, so that it is not parsed here."""
         self._loads[path, False] = loads
+
+    def take(self, path: Path, source: str, tree: ast.Module) -> None:
+        """Note what the file of *tree* loads, read by somebody else. Its guards stay open: a flag of another file is looked up when an environment asks."""
+        reader = read_module(path, source, tree, self.foreign)
+        self.seed(path, Loads(tuple(reader.imports), frozenset(reader.stubs)))
 
     def settled(self, path: Path, source: str, tree: ast.Module, env_of: "Callable[[Sources], Env]") -> Optional[Loads]:
         """What the file of *tree* loads, with each guard decided now for the environment ``env_of(sources)``, so that neither the tree nor the reader has to

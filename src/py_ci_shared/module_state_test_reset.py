@@ -27,6 +27,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Optional, Union
 
+from ._core.node_index import nodes_of
 from ._core import DEFAULT_EXCLUDE, Baseline, Finding
 from ._core import walk as shared_walk
 from ._core.shared_helpers import assigned_names, stored_targets
@@ -84,7 +85,7 @@ def _mutated_in_functions(tree: ast.Module, names: Iterable[str]) -> set[str]:
     """The *names* that some function in the module writes to."""
     wanted = set(names)
     hit: set[str] = set()
-    for func in (n for n in shared_walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
+    for func in (n for n in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef)):
         declared_global = {name for node in shared_walk(func) if isinstance(node, ast.Global) for name in node.names}
         for node in shared_walk(func):
             hit.update(name for name in _written_names(node, declared_global) if name in wanted)

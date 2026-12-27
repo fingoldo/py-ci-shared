@@ -311,6 +311,8 @@ class PytestReader:
             if (entered or folder in first) and conftest in self._python_files[folder] and not arguments.has("--noconftest"):
                 found.conftests.append(self.repo.root / conftest)
                 self._read_conftest(conftest, folder, walk, env, found)
+                if folder not in first and self._ends_early(conftest, env):
+                    walk.entered[folder] = entered = False  # nor what lies below it
             for path in self._python_files[folder] if entered else ():
                 if _is_collected(path, wanted, doctests) and walk.leaves_out(path) is False:
                     files.add(path)
@@ -371,6 +373,11 @@ class PytestReader:
         if "pytest_ignore_collect" in reader.functions:
             walk.deciding.append(folder)
             self._undecided(f"{path} decides in pytest_ignore_collect", folder, found)
+
+    def _ends_early(self, path: str, env: Env) -> bool:
+        """Does a conftest skip itself here, as ``pytest.importorskip("torch")`` at its top does without torch? One that is loaded at the start fails instead."""
+        reader = self._conftest(self.repo.root / path)
+        return reader is not None and reader.end(env) == DEAD
 
     def _undecided(self, why: str, folder: str, found: Collection) -> None:
         """A conftest chooses among the files below it in a way that only the running program knows: none of them is judged."""

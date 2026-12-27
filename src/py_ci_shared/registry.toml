@@ -1355,7 +1355,7 @@ summary = "A test carrying a marker must be SELECTED by some runner, or it never
 name = "meta_memory_budget"
 kind = "library"
 since = "1.23.32"
-summary = "A memory budget for every meta-test, as a fixture: the test that needs more fails and is named"
+summary = "Budgets of memory and of files parsed outside the shared pass, as fixtures: the meta-test that needs more fails and is named"
 
 [[gate]]
 name = "meta_private_imports"

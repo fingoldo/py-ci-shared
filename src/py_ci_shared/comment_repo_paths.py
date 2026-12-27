@@ -40,7 +40,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core.source import comment_tokens, text_lines
+from ._core.source import text_lines
 from ._core import (
     DEFAULT_EXCLUDE,
     Finding,
@@ -56,11 +56,11 @@ from ._core import (
     shown_path,
 )
 from ._core.git import git_text, run_git
-from ._core.node_index import walk as _fast_walk
 from ._core.outcome import add_note
 from ._gate_run import enforce_findings
 from ._core.vocabulary import HASH_COMMENT_SUFFIXES
 from ._core.perfile import FileCheck, checked_per_file, run_check
+from .phantom_code_references import python_comment_lines
 
 __all__ = ["DEFAULT_ROOTS", "REFRESH_FLAG", "RULE", "assert_comment_repo_paths", "find_comment_repo_path_problems"]
 
@@ -82,19 +82,6 @@ _EMPTY_TREE = ast.Module(body=[], type_ignores=[])
 def _token_re(roots: Sequence[str]) -> "re.Pattern[str]":
     alts = "|".join(re.escape(r.strip("/")) for r in sorted(roots, key=len, reverse=True))
     return re.compile(r"(?<![\w/.$-])(?:" + alts + r")/[\w.-]+(?:/[\w.-]+)*")
-
-
-def _python_comments(source: str, tree: ast.Module) -> list[tuple[int, str]]:
-    lines = text_lines(source)
-    out: dict[int, str] = {}
-    for node in _fast_walk(tree):
-        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
-            for lineno in range(node.lineno, (node.end_lineno or node.lineno) + 1):
-                out[lineno] = lines[lineno - 1] if lineno - 1 < len(lines) else ""
-    if "#" in source:  # a source with no '#' has no COMMENT token: the tokenizer (65-80% of this gate's run) is skipped, and the tree it came with parsed
-        for line, text in comment_tokens(source):
-            out.setdefault(line, text)
-    return sorted(out.items())
 
 
 def _text_comments(source: str, markers: tuple[str, ...]) -> list[tuple[int, str]]:
@@ -206,7 +193,7 @@ def _scan_check(
     comments: "dict[str, list[tuple[int, str]]]" = {}  # only the comments that name a path
 
     def visit(parsed: ParsedFile) -> None:
-        comments[_path_key(parsed.path)] = [(line, text) for line, text in _python_comments(parsed.source, parsed.tree) if _paths_in(text, pattern)]
+        comments[_path_key(parsed.path)] = [(line, text) for line, text in python_comment_lines(parsed.source, parsed.tree) if _paths_in(text, pattern)]
 
     def finish(parsed_scan: ScanResult) -> "tuple[list[Finding], ScanResult]":
         broken = {_path_key(p.path): p for p in parsed_scan.unparsed}

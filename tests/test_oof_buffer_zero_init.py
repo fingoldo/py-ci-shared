@@ -139,3 +139,11 @@ def test_pairs_of_a_parameter_are_still_folds(tmp_path):
         "import numpy as np\n\n\ndef f(pairs, n):\n    pred = np.zeros(n)\n    for tr, va in pairs:\n        pred[va] = tr.sum()\n    return pred\n", encoding="utf-8"
     )
     assert [f.line for f in find_oof_buffer_zero_init(tmp_path, use_git=False)] == [5]
+
+
+def test_the_last_buffer_of_a_name_is_the_one_judged(tmp_path):
+    """A name bound twice is what its later line makes it, whatever order the nodes are collected in."""
+    body = "def f(cv, X, n):\n    oof = np.{}(n)\n    oof = np.{}(n)\n    covered = True\n    for tr, va in cv.split(X):\n        oof[va] = 1\n    return oof, covered\n"
+    (tmp_path / "a.py").write_text("import numpy as np\n" + body.format("zeros", "empty"), encoding="utf-8")
+    (tmp_path / "b.py").write_text("import numpy as np\n" + body.format("empty", "zeros"), encoding="utf-8")
+    assert [(f.path, f.line) for f in find_oof_buffer_zero_init(tmp_path)] == [("a.py", 4)]

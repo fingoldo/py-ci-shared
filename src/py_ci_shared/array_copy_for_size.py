@@ -19,6 +19,7 @@ from collections.abc import Collection
 from pathlib import Path
 from typing import Optional, Union
 
+from ._core.unparse import unparse_stable
 from ._core import Finding, child_nodes, nodes_of
 from ._core.markers import has_marker
 from ._core.perfile import FileCheck, checked_per_file, findings_check, run_check
@@ -57,7 +58,7 @@ def _file_findings(parsed: ParsedFile) -> "list[Finding]":
         node, scope = stack.pop()
         if _is_size_read(node) and not has_marker(parsed.lines, MARKER, node.lineno):  # type: ignore[attr-defined]
             where = ".".join(scope) or "<module>"
-            message = f"`{ast.unparse(node)}` in {where} copies the array to read its size; read `.shape` of the object itself"
+            message = f"`{unparse_stable(node)}` in {where} copies the array to read its size; read `.shape` of the object itself"
             out.append(Finding(parsed.rel, node.lineno, RULE, message))  # type: ignore[attr-defined]
         inner = (*scope, node.name) if isinstance(node, _SCOPES) else scope
         stack.extend((child, inner) for child in child_nodes(node))

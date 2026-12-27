@@ -32,6 +32,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Optional, Union
 
+from ._core.node_index import nodes_of
 from ._core import Finding, ImportAliases, walk
 from ._core.gate_contract import check_scan
 from ._core.markers import marker_hint, marker_reason, own_lines
@@ -135,9 +136,7 @@ def find_unpruned_tree_walk(
     out: list[Finding] = []
     for parsed in scan:
         aliases = ImportAliases.from_tree(parsed.tree)
-        for fn in walk(parsed.tree):
-            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
+        for fn in nodes_of(parsed.tree, ast.FunctionDef, ast.AsyncFunctionDef):
             roots = _documented_roots(fn)
             walks = list(_walks(fn, parsed.tree, roots, aliases)) if roots else []
             if not walks or any(token in code_text(parsed.source, fn) for token in _PRUNE_EVIDENCE):

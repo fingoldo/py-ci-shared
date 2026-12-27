@@ -26,7 +26,8 @@ import ast
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import Baseline, Finding, walk
+from ._core.node_index import nodes_of
+from ._core import Baseline, Finding
 from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.scan import ParsedFile, ScanResult
 
@@ -58,7 +59,7 @@ def _signature(fn: _FuncDef) -> tuple:
 
 def _scopes(tree: ast.Module) -> list:
     scopes: list = [tree.body]
-    scopes.extend(node.body for node in walk(tree) if isinstance(node, ast.ClassDef))
+    scopes.extend(node.body for node in nodes_of(tree, ast.ClassDef))
     return scopes
 
 

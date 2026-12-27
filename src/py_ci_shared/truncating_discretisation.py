@@ -27,6 +27,7 @@ import re
 from pathlib import Path
 from typing import Any, Optional, Union
 
+from ._core.node_index import nodes_of
 from ._core import Baseline, Finding, ImportAliases
 from ._core import walk as shared_walk
 from ._core.markers import has_marker, own_lines
@@ -89,7 +90,7 @@ def _checks_integrality(guard: ast.If, aliases: ImportAliases) -> bool:
 def _findings_in(tree: ast.Module, rel: str, lines: list[str]) -> list[Finding]:
     out: list[Finding] = []
     aliases = ImportAliases.from_tree(tree)
-    for node in (n for n in shared_walk(tree) if isinstance(n, ast.If)):
+    for node in (n for n in nodes_of(tree, ast.If)):
         tested = _tested_names(node.test, aliases)
         if not tested or _checks_integrality(node, aliases):
             continue

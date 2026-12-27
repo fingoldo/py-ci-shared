@@ -213,6 +213,13 @@ def _refresh_code_audit_baseline(baseline_path: Path, current_keys: set[str], re
     refreshed_skip(f"code-audit baseline refreshed at {baseline_path.name} " f"({len(current_keys)} existing finding(s))")
 
 
+def _scanners_run(*_: Any, checks: "list[str] | None" = None, **__: Any) -> int:
+    """How many scanners a call of the gate runs: a shared pass that is split over workers counts each of them as a check."""
+    from .code_audit import get_scanners
+
+    return len(checks if checks is not None else get_scanners())
+
+
 def assert_no_new_code_audit_findings(
     root: Path,
     baseline_path: Path,
@@ -331,3 +338,6 @@ def assert_no_new_code_audit_findings(
             f"Fix the code, OR if this is a confirmed false positive, refresh the baseline "
             f"after review:\n  " + "\n  ".join(detail_lines) + (f"\n  ... and {len(new) - 20} more" if len(new) > 20 else "")
         )
+
+
+assert_no_new_code_audit_findings.pass_weight = _scanners_run  # type: ignore[attr-defined]

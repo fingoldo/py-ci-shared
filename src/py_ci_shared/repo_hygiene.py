@@ -70,10 +70,12 @@ import logging
 import re
 from collections.abc import Iterable, Sequence
 from pathlib import Path
+from typing import NamedTuple
 
 from ._core.paths import display_root
 from ._core.console import capped
 from ._core import DEFAULT_EXCLUDE, iter_files
+from ._core.lockstep import paced
 from ._core.source import read_bytes_cached
 
 __all__ = [
@@ -238,26 +240,26 @@ def _read_bytes_or_none(path: Path) -> "bytes | None":
         return None
 
 
-def _text_file_bytes(repo_root: Path, text_suffixes: Sequence[str], skip_dirs: Iterable[str]) -> "list[tuple[Path, bytes]]":
-    """``(path, content)`` for every text file, each read once, so the NUL and BOM rules share one pass."""
-    out: "list[tuple[Path, bytes]]" = []
-    for path in _walk_text_files(repo_root, text_suffixes, skip_dirs):
+class _TextFiles(NamedTuple):
+    """What one walk over the text files found, so that the NUL and BOM rules share it and no file is kept."""
+
+    read: int
+    with_nul: list[str]  # ``path (xN, first at byte B)``
+    with_bom: list[str]
+
+
+def _read_text_files(repo_root: Path, text_suffixes: Sequence[str], skip_dirs: Iterable[str]) -> _TextFiles:
+    read, with_nul, with_bom = 0, [], []
+    for path in paced(_walk_text_files(repo_root, text_suffixes, skip_dirs), lambda path: path):
         data = _read_bytes_or_none(path)
-        if data is not None:
-            out.append((path, data))
-    return out
-
-
-def _nul_problems(repo_root: Path, blobs: "list[tuple[Path, bytes]]") -> list[str]:
-    return [
-        f"{path.relative_to(repo_root).as_posix()} (x{blob.count(bytes([0]))}, first at byte {blob.index(bytes([0]))})"
-        for path, blob in blobs
-        if bytes([0]) in blob
-    ]
-
-
-def _bom_problems(repo_root: Path, blobs: "list[tuple[Path, bytes]]") -> list[str]:
-    return [path.relative_to(repo_root).as_posix() for path, blob in blobs if blob.startswith(b"\xef\xbb\xbf")]
+        if data is None:
+            continue
+        read += 1
+        if b"\0" in data:
+            with_nul.append(f"{path.relative_to(repo_root).as_posix()} (x{data.count(0)}, first at byte {data.index(0)})")
+        if data.startswith(b"\xef\xbb\xbf"):
+            with_bom.append(path.relative_to(repo_root).as_posix())
+    return _TextFiles(read, with_nul, with_bom)
 
 
 def find_text_files_with_nul_bytes(
@@ -267,7 +269,7 @@ def find_text_files_with_nul_bytes(
     skip_dirs: Iterable[str] = _DEFAULT_SKIP_DIRS,
 ) -> list[str]:
     """`path (xN, first at byte B)` for every text file holding a NUL byte."""
-    return _nul_problems(repo_root, _text_file_bytes(repo_root, text_suffixes, skip_dirs))
+    return _read_text_files(repo_root, text_suffixes, skip_dirs).with_nul
 
 
 def find_text_files_with_a_bom(
@@ -282,7 +284,7 @@ def find_text_files_with_a_bom(
     plain text every tool assumes", and a repo that disagrees about which files are text would get
     two different answers from one setting.
     """
-    return _bom_problems(repo_root, _text_file_bytes(repo_root, text_suffixes, skip_dirs))
+    return _read_text_files(repo_root, text_suffixes, skip_dirs).with_bom
 
 
 #: Suffixes of code that must not live in an audit folder (rule 6).
@@ -341,11 +343,11 @@ def find_unguarded_numeric_gates(workflows_dir: Path) -> list[str]:
     return problems
 
 
-def _floor_problem(repo_root: Path, blobs: Sequence[object], min_files: int) -> list[str]:
+def _floor_problem(repo_root: Path, read: int, min_files: int) -> list[str]:
     """A hygiene pass that read fewer text files than *min_files* checked nothing, so its silence proves nothing."""
-    if len(blobs) >= min_files:
+    if read >= min_files:
         return []
-    return [f"only {len(blobs)} text file(s) under {display_root(repo_root)}; expected at least {min_files} -- the hygiene checks are reading nothing"]
+    return [f"only {read} text file(s) under {display_root(repo_root)}; expected at least {min_files} -- the hygiene checks are reading nothing"]
 
 
 def assert_repo_hygiene(
@@ -369,16 +371,16 @@ def assert_repo_hygiene(
             f"{len(tracked)} generated file(s) are tracked by git - they land in every diff and conflict on every merge:\n    "
             + "\n    ".join(capped(tracked, 20))
         )
-    blobs = _text_file_bytes(repo_root, text_suffixes, _DEFAULT_SKIP_DIRS)
-    problems += _floor_problem(repo_root, blobs, min_files)
-    nul_files = _nul_problems(repo_root, blobs)
+    text = _read_text_files(repo_root, text_suffixes, _DEFAULT_SKIP_DIRS)
+    problems += _floor_problem(repo_root, text.read, min_files)
+    nul_files = text.with_nul
     if nul_files:
         problems.append(
             f"{len(nul_files)} text file(s) contain a NUL byte. grep reports these as BINARY and "
             "prints no matches, so every text search silently skips them. If you meant the escape, "
             "write the four characters:\n    " + "\n    ".join(capped(nul_files, 20))
         )
-    bom_files = _bom_problems(repo_root, blobs)
+    bom_files = text.with_bom
     if bom_files:
         problems.append(
             f"{len(bom_files)} text file(s) start with a UTF-8 BOM. `json.loads` and `tomllib.loads` "

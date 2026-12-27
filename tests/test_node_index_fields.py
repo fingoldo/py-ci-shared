@@ -15,14 +15,24 @@ _SOURCES = {
     "statements": "async def f():\n    async with a as b:\n        pass\n    async for i in c:\n        await d\n    try:\n        x += 1\n    except E as e:\n        raise F from e\n    return [i for i in j if k]\n",
     "types": "x = 1  # type: int\n@dec\ndef f(a):  # type: (int) -> int\n    return lambda q: {**a, 'k': [*q]}\n",
 }
-if sys.version_info >= (3, 10):
-    _SOURCES["match"] = "match v:\n    case P(1, a=Q()) | [_, *rest]:\n        pass\n    case {'k': None, **other} as whole if whole:\n        pass\n"
-if sys.version_info >= (3, 12):
-    _SOURCES["type parameters"] = "type A[T: int, *Ts, **P] = list[T]\ndef f[T](x: T) -> T: ...\nclass C[T]: ...\n"
 
 
 @pytest.mark.parametrize("source", _SOURCES.values(), ids=_SOURCES.keys())
 def test_the_walk_and_the_children_match_the_standard_library(source: str) -> None:
+    _assert_as_the_standard_library(source)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 10), reason="match is 3.10 syntax")
+def test_a_match_statement_is_walked_as_the_standard_library_does() -> None:
+    _assert_as_the_standard_library("match v:\n    case P(1, a=Q()) | [_, *rest]:\n        pass\n    case {'k': None, **other} as whole if whole:\n        pass\n")
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="type parameters are 3.12 syntax")
+def test_type_parameters_are_walked_as_the_standard_library_does() -> None:
+    _assert_as_the_standard_library("type A[T: int, *Ts, **P] = list[T]\ndef f[T](x: T) -> T: ...\nclass C[T]: ...\n")
+
+
+def _assert_as_the_standard_library(source: str) -> None:
     tree = ast.parse(source, type_comments=True)
     assert list(node_index._walk(tree)) == list(ast.walk(tree))
     for node in ast.walk(tree):

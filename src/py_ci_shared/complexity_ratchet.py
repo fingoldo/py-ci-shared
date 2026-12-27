@@ -33,8 +33,9 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ._core.outcome import refresh_hint, refreshed_skip
-from ._core import BaselineError, ScanResult, atomic_write_text, dump_json, refresh_requested, scan_python, write_ratchet
+from ._core import BaselineError, ParsedFile, ScanResult, atomic_write_text, dump_json, refresh_requested, scan_python, write_ratchet
 from ._core.scopes import iter_scopes
+from ._core.perfile import FileCheck, checked_per_file, run_check
 
 __all__ = [
     "DEFAULT_LIMIT",
@@ -239,6 +240,57 @@ def write_complexity_baseline(
         atomic_write_text(path, dump_json(merged))
 
 
+def _growth_check(
+    files: Iterable[Path],
+    root: Path,
+    baseline_path: Path,
+    *,
+    limit: int = DEFAULT_LIMIT,
+    min_functions: int = 50,
+    fail_on_shrink: bool = True,
+    refresh: Optional[bool] = None,
+    request: Any = None,
+    grow: Optional[bool] = None,
+    allow_unparsed: bool = False,
+) -> FileCheck:
+    """:func:`assert_complexity_does_not_grow` as a per-file check."""
+    values: dict[str, int] = {}
+
+    def visit(parsed: ParsedFile) -> None:
+        _measure_tree(parsed.tree, parsed.rel, values, {})
+
+    def finish(scan: ScanResult) -> None:
+        import pytest
+
+        if len(values) < min_functions:
+            pytest.fail(f"only {len(values)} function(s) measured; expected at least {min_functions} -- the file walk broke and this would check nothing")
+        unparsed = [u.rel for u in scan.unparsed]
+        problems: list[str] = [] if allow_unparsed else [f"{u.rel}:{u.line}: {u.kind}, so its functions were not measured: {u.message}" for u in scan.unparsed]
+        if refresh if refresh is not None else refresh_requested(REFRESH_FLAG, request):
+            if problems:
+                pytest.fail("cannot refresh the complexity baseline while files are unparsable:\n  " + "\n  ".join(problems))
+            try:
+                write_complexity_baseline(baseline_path, values, limit=limit, grow=grow, request=request, unparsed=unparsed)
+            except BaselineError as exc:
+                pytest.fail(str(exc), pytrace=False)
+            refreshed_skip(f"complexity baseline written to {baseline_path.name}")
+        if not Path(baseline_path).is_file():
+            pytest.fail(
+                f"complexity baseline {baseline_path.name} does not exist; create it with {refresh_hint(REFRESH_FLAG, 'complexity_ratchet')} (a clean repo commits {{}})"
+            )
+        try:
+            baseline = load_complexity_baseline(baseline_path)
+        except BaselineError as exc:
+            pytest.fail(str(exc), pytrace=False)
+        held = held_by_unparsed(baseline, unparsed)
+        problems += complexity_problems(values, {k: v for k, v in baseline.items() if k not in held}, limit=limit, fail_on_shrink=fail_on_shrink)
+        if problems:
+            pytest.fail(f"{len(problems)} complexity problem(s) ({Path(baseline_path).name}, limit {limit}):\n  " + "\n  ".join(problems))
+
+    return FileCheck([Path(f) for f in files], visit, finish, rel_root=Path(root))
+
+
+@checked_per_file(_growth_check)
 def assert_complexity_does_not_grow(
     files: Iterable[Path],
     root: Path,
@@ -255,31 +307,6 @@ def assert_complexity_does_not_grow(
     """Fail on the rules in the module docstring, on any unparsable file (unless *allow_unparsed*), on fewer than
     *min_functions* measured, and on a missing or unreadable baseline (a clean repo commits ``{}``). A refresh rewrites
     the baseline and skips."""
-    import pytest
-
-    scan = scan_python([Path(f) for f in files], root=Path(root))
-    values = _measure(scan)[0]
-    if len(values) < min_functions:
-        pytest.fail(f"only {len(values)} function(s) measured; expected at least {min_functions} -- the file walk broke and this would check nothing")
-    unparsed = [u.rel for u in scan.unparsed]
-    problems: list[str] = [] if allow_unparsed else [f"{u.rel}:{u.line}: {u.kind}, so its functions were not measured: {u.message}" for u in scan.unparsed]
-    if refresh if refresh is not None else refresh_requested(REFRESH_FLAG, request):
-        if problems:
-            pytest.fail("cannot refresh the complexity baseline while files are unparsable:\n  " + "\n  ".join(problems))
-        try:
-            write_complexity_baseline(baseline_path, values, limit=limit, grow=grow, request=request, unparsed=unparsed)
-        except BaselineError as exc:
-            pytest.fail(str(exc), pytrace=False)
-        refreshed_skip(f"complexity baseline written to {baseline_path.name}")
-    if not Path(baseline_path).is_file():
-        pytest.fail(
-            f"complexity baseline {baseline_path.name} does not exist; create it with {refresh_hint(REFRESH_FLAG, 'complexity_ratchet')} (a clean repo commits {{}})"
-        )
-    try:
-        baseline = load_complexity_baseline(baseline_path)
-    except BaselineError as exc:
-        pytest.fail(str(exc), pytrace=False)
-    held = held_by_unparsed(baseline, unparsed)
-    problems += complexity_problems(values, {k: v for k, v in baseline.items() if k not in held}, limit=limit, fail_on_shrink=fail_on_shrink)
-    if problems:
-        pytest.fail(f"{len(problems)} complexity problem(s) ({Path(baseline_path).name}, limit {limit}):\n  " + "\n  ".join(problems))
+    run_check(
+        _growth_check(files, root, baseline_path, limit=limit, min_functions=min_functions, fail_on_shrink=fail_on_shrink, refresh=refresh, request=request, grow=grow, allow_unparsed=allow_unparsed)
+    )

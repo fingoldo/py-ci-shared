@@ -43,15 +43,16 @@ import logging
 import re
 import sys
 import threading
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import Baseline, CorpusError, Finding, ImportAliases, ParsedFile, nodes_of, read_source, scan_python
+from ._core import Baseline, CorpusError, Finding, ImportAliases, ParsedFile, ScanResult, nodes_of, read_source
 from ._core.ast_try import TRY_NODES
 from ._core.cache_files import cache_home, drop_old_entries, read_cache_json, user_cache_dir, write_cache_json
 from ._core import walk as shared_walk
+from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.shared_helpers import leaves, head_name
 from ._core.source import no_compiler_warnings, read_bytes_cached, resolve_cached
 from ._toml_compat import tomllib
@@ -346,22 +347,21 @@ def _answer(path: str, target: str, version: str) -> tuple[list[str], str]:
         return [], f"{type(exc).__name__}: {str(exc)[:300]}"
 
 
-def _run_vermin(paths: Sequence[str], target: str, *, allow_unparsed: bool = False) -> list[tuple[str, int, str, str]]:
-    """Hits for *paths*. ``CorpusError`` names the files that vermin has no answer for; with *allow_unparsed* they are left out with a warning."""
-    version = _vermin_version()
-    lines: list[str] = []
-    failed: list[str] = []
-    for path in paths:
-        tails, problem = _answer(path, target, version)
-        lines.extend(f"{path}:{tail}" for tail in tails)
-        if problem:
-            failed.append(f"{path}: {problem}")
+def _no_answer(version: str, failed: "list[str]", asked: int, *, allow_unparsed: bool) -> None:
+    """``CorpusError`` naming the files that vermin has no answer for; with *allow_unparsed* they are left out with a warning."""
     if failed:
-        message = f"vermin {version} has no answer for {len(failed)} of {len(paths)} file(s), so their API level is not known:\n  " + "\n  ".join(failed[:20])
+        message = f"vermin {version} has no answer for {len(failed)} of {asked} file(s), so their API level is not known:\n  " + "\n  ".join(failed[:20])
         if not allow_unparsed:
             raise CorpusError(message)
         logger.warning("%s", message)
-    return parse_vermin_output("\n".join(lines))
+
+
+def _run_vermin(path: str, target: str, failed: "list[str]") -> list[tuple[str, int, str, str]]:
+    """Hits for one file; when vermin has no answer for it, none, and the reason goes to *failed* (see :func:`_no_answer`)."""
+    tails, problem = _answer(path, target, _vermin_version())
+    if problem:
+        failed.append(f"{path}: {problem}")
+    return parse_vermin_output("\n".join(f"{path}:{tail}" for tail in tails))
 
 
 def _passes(call: ast.Call, argument: "Optional[tuple[str, int]]") -> bool:
@@ -404,23 +404,56 @@ def _method_hits(parsed: ParsedFile, target: str) -> Iterator[tuple[str, int, st
             yield str(resolve_cached(parsed.path)), call.lineno, minimum, feature
 
 
-def _findings(files: Iterable[ParsedFile], hits: Iterable[tuple[str, int, str, str]], target: str) -> list[Finding]:
-    by_path = {str(resolve_cached(f.path)): f for f in files}
-    guards: "dict[tuple[str, str], set[int]]" = {}
+def _findings(parsed: ParsedFile, hits: Iterable[tuple[str, int, str, str]], target: str) -> list[Finding]:
+    """The *hits* of one file that no version guard covers."""
+    guards: "dict[str, set[int]]" = {}
     out = []
-    for path, line, minimum, feature in hits:
-        parsed = by_path.get(str(resolve_cached(path)))
-        if parsed is None:
-            continue
-        if (parsed.rel, minimum) not in guards:
-            guards[parsed.rel, minimum] = guarded_lines(parsed.tree, minimum)
-        if line in guards[parsed.rel, minimum]:
+    for _, line, minimum, feature in hits:
+        if minimum not in guards:
+            guards[minimum] = guarded_lines(parsed.tree, minimum)
+        if line in guards[minimum]:
             continue
         message = f"{feature} requires Python {minimum}, above the floor {target}; guard it (sys.version_info / hasattr / try-except) or raise the floor"
         out.append(Finding(parsed.rel, line, RULE, message))
     return out
 
 
+def _found_check(
+    root: PathLike,
+    *,
+    pyproject: Optional[PathLike] = None,
+    target: Optional[str] = None,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    """:func:`find_api_floor` as a per-file check."""
+    floor = target or target_from_pyproject(Path(pyproject) if pyproject is not None else Path(root) / "pyproject.toml")
+    version = _vermin_version() if _vermin_available() else ""
+    found: list[Finding] = []
+    failed: list[str] = []
+
+    def visit(parsed: ParsedFile) -> None:
+        if not version:
+            return
+        path = str(resolve_cached(parsed.path))
+        hits = _run_vermin(path, floor, failed)
+        seen = {(line, _member(feature)) for _, line, _, feature in hits}
+        hits += [hit for hit in _method_hits(parsed, floor) if (hit[1], _member(hit[3])) not in seen]
+        found.extend(_findings(parsed, hits, floor))
+
+    def finish(scan: ScanResult) -> list[Finding]:
+        scan.assert_ok(allow_unparsed=allow_unparsed)
+        if not version:
+            message = "vermin is not installed, so no API level was checked: pip install 'py-ci-shared[api]' (or vermin) in this environment"
+            return [Finding("<environment>", 1, RULE_UNAVAILABLE, message)]
+        _no_answer(version, failed, scan.parsed_count, allow_unparsed=allow_unparsed)
+        return sorted(found, key=lambda f: (f.path, f.line, f.message))
+
+    return FileCheck(root, visit, finish, min_files=min_files, use_git=use_git)
+
+
+@checked_per_file(_found_check)
 def find_api_floor(
     root: PathLike,
     *,
@@ -433,17 +466,10 @@ def find_api_floor(
     """Unguarded API uses newer than the floor (*target*, else ``requires-python`` of *pyproject*, else of
     ``<root>/pyproject.toml``). Without vermin: one ``api-floor-unavailable`` finding, never an empty list. *allow_unparsed* leaves out the files that cannot
     be parsed, and those that vermin fails on."""
-    floor = target or target_from_pyproject(Path(pyproject) if pyproject is not None else Path(root) / "pyproject.toml")
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    if not _vermin_available():
-        message = "vermin is not installed, so no API level was checked: pip install 'py-ci-shared[api]' (or vermin) in this environment"
-        return [Finding("<environment>", 1, RULE_UNAVAILABLE, message)]
-    files = list(scan)
-    hits = _run_vermin([str(resolve_cached(f.path)) for f in files], floor, allow_unparsed=allow_unparsed)
-    seen = {(path, line, _member(feature)) for path, line, _, feature in hits}
-    hits += [hit for parsed in files for hit in _method_hits(parsed, floor) if (hit[0], hit[1], _member(hit[3])) not in seen]
-    return sorted(_findings(files, hits, floor), key=lambda f: (f.path, f.line, f.message))
+    found: list[Finding] = run_check(
+        _found_check(root, pyproject=pyproject, target=target, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
+    )
+    return found
 
 
 def _member(feature: str) -> str:
@@ -452,6 +478,35 @@ def _member(feature: str) -> str:
     return quoted[1].rpartition(".")[2] if len(quoted) > 2 else feature
 
 
+def _gate_check(
+    root: PathLike,
+    *,
+    pyproject: Optional[PathLike] = None,
+    target: Optional[str] = None,
+    baseline_path: Optional[PathLike] = None,
+    refresh: bool = False,
+    min_files: int = 1,
+    allow_unparsed: bool = False,
+    use_git: Optional[bool] = None,
+) -> FileCheck:
+    """:func:`assert_api_floor` as a per-file check."""
+
+    def report(found: "list[Finding]") -> None:
+        unavailable = [f for f in found if f.rule == RULE_UNAVAILABLE]
+        if unavailable:
+            raise AssertionError(unavailable[0].render())
+        guidance = "guard the call on sys.version_info / hasattr, use the older spelling, or raise requires-python"
+        if baseline_path is not None:
+            baseline = Baseline(baseline_path, gate="api_floor", refresh_command="PY_CI_SHARED_REFRESH=api_floor")
+            baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
+            return
+        if found:
+            raise AssertionError(f"{len(found)} API use(s) newer than requires-python; {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+
+    return _found_check(root, pyproject=pyproject, target=target, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git).then(report)
+
+
+@checked_per_file(_gate_check)
 def assert_api_floor(
     root: PathLike,
     *,
@@ -465,14 +520,13 @@ def assert_api_floor(
 ) -> None:
     """Fail on any unguarded too-new API, or with *baseline_path* on one the (shrink-only) baseline does not accept. A
     missing vermin always fails."""
-    found = find_api_floor(root, pyproject=pyproject, target=target, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
-    unavailable = [f for f in found if f.rule == RULE_UNAVAILABLE]
-    if unavailable:
-        raise AssertionError(unavailable[0].render())
-    guidance = "guard the call on sys.version_info / hasattr, use the older spelling, or raise requires-python"
-    if baseline_path is not None:
-        baseline = Baseline(baseline_path, gate="api_floor", refresh_command="PY_CI_SHARED_REFRESH=api_floor")
-        baseline.enforce(found, refresh=refresh, guidance=guidance).raise_for_pytest()
-        return
-    if found:
-        raise AssertionError(f"{len(found)} API use(s) newer than requires-python; {guidance}:\n  " + "\n  ".join(f.render() for f in found))
+    run_check(_gate_check(
+        root,
+        pyproject=pyproject,
+        target=target,
+        baseline_path=baseline_path,
+        refresh=refresh,
+        min_files=min_files,
+        allow_unparsed=allow_unparsed,
+        use_git=use_git,
+    ))

@@ -112,11 +112,11 @@ def test_an_empty_corpus_fails_the_floor(tmp_path):
 
 def test_a_python_file_without_a_hash_is_never_tokenized_and_one_with_a_comment_still_is(tmp_path, monkeypatch):
     """The tokenizer is the gate's hot loop; a source with no '#' has no comment to read."""
-    from py_ci_shared import comment_repo_paths as crp
+    from py_ci_shared import phantom_code_references as reader
 
     tokenized: list[int] = []
-    real = crp.comment_tokens
-    monkeypatch.setattr(crp, "comment_tokens", lambda source: tokenized.append(len(source)) or real(source))
+    real = reader.comment_tokens
+    monkeypatch.setattr(reader, "comment_tokens", lambda source: tokenized.append(len(source)) or real(source))
     root = _corpus(
         tmp_path,
         {

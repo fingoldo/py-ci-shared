@@ -47,6 +47,7 @@ from collections.abc import Container, Iterable, Iterator
 from pathlib import Path
 from typing import Any, Optional, Union
 
+from ._core.node_index import nodes_of
 from ._core.scopes import scope_nodes
 from ._core import Baseline, Finding, ImportAliases
 from ._core.node_index import walk as _fast_walk
@@ -88,7 +89,7 @@ def _module_caches(tree: ast.Module, aliases: ImportAliases) -> dict[str, tuple[
 
 
 def _uses_weakref(tree: ast.Module, aliases: ImportAliases) -> bool:
-    for node in _fast_walk(tree):
+    for node in nodes_of(tree, ast.Call):
         if isinstance(node, ast.Call):
             qualified = aliases.qualified_name(node) or ""
             head, _, tail = qualified.rpartition(".")
@@ -98,7 +99,7 @@ def _uses_weakref(tree: ast.Module, aliases: ImportAliases) -> bool:
 
 
 def _scopes(tree: ast.Module) -> list[_Scope]:
-    return [tree] + [n for n in _fast_walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    return [tree] + [n for n in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef)]
 
 
 def _has_id_call(expr: ast.AST, id_helpers: set[str], id_names: set[str], fixed: frozenset[str]) -> bool:

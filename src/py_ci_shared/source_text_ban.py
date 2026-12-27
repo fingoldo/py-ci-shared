@@ -29,6 +29,7 @@ see will not be caught, and the honest answer to that is the next widening, in o
 from __future__ import annotations
 
 import ast
+from ._core.node_index import nodes_of
 from ._core.unparse import unparse_stable
 import io
 import logging
@@ -110,8 +111,8 @@ def _binds_python_source(lines: list[str]) -> set[str]:
 def _docstring_lines(tree: ast.Module) -> set[int]:
     """Lines of every bare string statement (docstrings and prose blocks): they DISCUSS code, never run it."""
     out: set[int] = set()
-    for node in _fast_walk(tree):
-        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+    for node in nodes_of(tree, ast.Expr):
+        if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
             out.update(range(node.lineno, (node.end_lineno or node.lineno) + 1))
     return out
 

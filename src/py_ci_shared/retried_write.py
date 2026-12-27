@@ -27,11 +27,11 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Optional, Union
 
+from ._core.node_index import nodes_of
 from ._core.ast_try import TRY_NODES
 from ._core.scan import ParsedFile
 from ._core.gate_scan import findings_over, scope_nodes
 from ._core.markers import has_marker, own_lines
-from ._core.node_index import walk
 from ._core import Baseline, Finding
 from ._core.source import text_lines
 from ._core.unparse import unparse_stable
@@ -70,7 +70,7 @@ def _findings_in(parsed: ParsedFile) -> list[Finding]:
     """The findings in one parsed file, at most one for each function."""
     tree, rel, lines = parsed.tree, parsed.rel, text_lines(parsed.source)
     out: list[Finding] = []
-    for fn in (n for n in walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
+    for fn in (n for n in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef)):
         a = fn.args
         params = {p.arg for p in a.posonlyargs + a.args + a.kwonlyargs}
         if any("idempot" in p.lower() for p in params) or has_marker(lines, "retry-safe", *own_lines(fn)):

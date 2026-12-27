@@ -33,6 +33,7 @@ Usage::
 """
 
 from __future__ import annotations
+from ._core.node_index import nodes_of
 from ._core.scan import unparsed_listing
 
 import ast
@@ -83,9 +84,9 @@ def _offending_nodes(tree: ast.Module) -> list[ast.expr]:
     """
     aliases = ImportAliases.from_tree(tree, scoped=True)
     called: dict[int, ast.Call] = {}
-    for node in _fast_walk(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-            called[id(node.func)] = node
+    for call in nodes_of(tree, ast.Call):
+        if isinstance(call.func, ast.Attribute):
+            called[id(call.func)] = call
     out: list[ast.expr] = []
     for node in _fast_walk(tree):
         if (

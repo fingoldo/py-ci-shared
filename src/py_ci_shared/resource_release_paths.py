@@ -39,6 +39,7 @@ Usage::
 from __future__ import annotations
 
 import ast
+from ._core.node_index import nodes_of
 from ._core.unparse import unparse_stable
 from collections.abc import Iterable, Iterator
 from pathlib import Path
@@ -62,7 +63,7 @@ def _callee_names(call: ast.Call, aliases: ImportAliases) -> set[str]:
 
 def _calls(tree: ast.AST) -> Iterable[str]:
     aliases = ImportAliases.from_tree(tree)
-    for node in _fast_walk(tree):
+    for node in nodes_of(tree, ast.Call):
         if isinstance(node, ast.Call):
             yield from _callee_names(node, aliases)
 

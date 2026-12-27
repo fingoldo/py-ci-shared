@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional, Union
 
+from ._core.node_index import nodes_of
 from ._core import ImportAliases, ParsedFile, ScanResult, child_nodes
 from ._core.node_index import walk as _fast_walk
 from ._core.perfile import FileCheck, checked_per_file, listed_check, run_check
@@ -217,7 +218,7 @@ def _writes_in(
 def _import_aliases_of(tree: ast.Module, registries: set[str]) -> dict[str, str]:
     """``{"REG": "_REGISTRY"}`` for ``from x import _REGISTRY as REG``."""
     out: dict[str, str] = {}
-    for node in _fast_walk(tree):
+    for node in nodes_of(tree, ast.ImportFrom):
         if isinstance(node, ast.ImportFrom):
             for alias in node.names:
                 if alias.name in registries and alias.asname:

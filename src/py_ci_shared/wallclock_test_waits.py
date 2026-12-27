@@ -28,12 +28,12 @@ import re
 from pathlib import Path
 from typing import Optional, Union
 
+from ._core.node_index import nodes_of
 from ._core.markers import marker_reason
 from ._core import DEFAULT_EXCLUDE, ImportAliases, ParsedFile, ScanResult
 from ._core.corpus import iter_files, relative_posix
 from ._core.errors import SourceError
 from ._core.perfile import FileCheck, checked_per_file, run_check
-from ._core import walk as shared_walk
 from ._core.source import spelled_out, text_lines
 from ._core.shared_helpers import argument, constant_of
 from ._gate_report import read_corpus_text
@@ -60,9 +60,7 @@ def is_wallclock_test_file(rel: str) -> bool:
 def _docstring_lines(tree: ast.Module) -> set[int]:
     """1-based line numbers inside a module, class or function docstring."""
     lines: set[int] = set()
-    for node in shared_walk(tree):
-        if not isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
+    for node in nodes_of(tree, ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef):
         body = node.body
         if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
             lines.update(range(body[0].lineno, (body[0].end_lineno or body[0].lineno) + 1))
@@ -73,8 +71,8 @@ def _python_sleep_lines(tree: ast.Module) -> set[int]:
     """The lines holding a real ``time.sleep(...)`` call."""
     aliases = ImportAliases.from_tree(tree, scoped=True)
     lines: set[int] = set()
-    for node in shared_walk(tree):
-        if isinstance(node, ast.Call) and not _SLEEPS.isdisjoint(aliases.qualified_names(node)):
+    for node in nodes_of(tree, ast.Call):
+        if not _SLEEPS.isdisjoint(aliases.qualified_names(node)):
             seconds = constant_of(argument(node, 0, "delay", "seconds"), tree)
             if seconds is not None and seconds.value == 0:
                 continue  # sleep(0) yields the thread, it does not wait
@@ -100,7 +98,16 @@ def _waiting_lines(source: str, docstrings: "set[int]", real: "Optional[set[int]
     ]
 
 
-def _find_check(root: Union[str, Path], *, python_mode: str = "ast", min_files: int = 1) -> FileCheck:
+def _waits_by_text(path: Path) -> "tuple[list[tuple[int, str]], str]":
+    """The waits that the text rule sees in a file, and why it cannot be read, or an empty string. A binary file is not text and has none."""
+    try:
+        text = read_corpus_text(path)
+    except SourceError as exc:
+        return [], exc.message or exc.kind
+    return ([] if text is None else _waiting_lines(text, set(), None)), ""
+
+
+def _find_check(root: Union[str, Path], *, python_mode: str = "ast", min_files: int = 1, allow_unparsed: bool = False) -> FileCheck:
     if python_mode not in ("text", "ast"):
         raise ValueError(f"python_mode must be 'text' or 'ast', not {python_mode!r}")
     base = Path(root)
@@ -120,13 +127,9 @@ def _find_check(root: Union[str, Path], *, python_mode: str = "ast", min_files: 
         # Dart, and a Python file that does not parse: no tree tells a wait from a string or a docstring, so the text rule judges it
         as_text = {path for path, rel in test_files.items() if not rel.endswith(".py")} | {problem.path for problem in scan.unparsed}
         for path in as_text:
-            try:
-                text = read_corpus_text(path)
-            except SourceError as exc:
-                found[f"{test_files[path]}: unreadable"] = f"cannot be read as text ({exc.message}); the gate cannot judge it"
-                continue
-            if text is not None:  # a binary file is not text
-                waits[path] = _waiting_lines(text, set(), None)
+            waits[path], unreadable = _waits_by_text(path)
+            if unreadable and not allow_unparsed:
+                found[f"{test_files[path]}: unreadable"] = f"cannot be read as text ({unreadable}); the gate cannot judge it"
         for path, rel in test_files.items():
             for number, line in waits.get(path, ()):
                 record_finding(found, f"{rel}: {normalize_line(line)}", f"line {number} waits on the wall clock inside a test")
@@ -136,20 +139,20 @@ def _find_check(root: Union[str, Path], *, python_mode: str = "ast", min_files: 
 
 
 @checked_per_file(_find_check)
-def find_wallclock_test_waits(root: Union[str, Path], *, python_mode: str = "ast", min_files: int = 1) -> dict[str, str]:
+def find_wallclock_test_waits(root: Union[str, Path], *, python_mode: str = "ast", min_files: int = 1, allow_unparsed: bool = False) -> dict[str, str]:
     """``{key: description}`` for each line of a test file under *root* that waits on the wall clock.
 
     ``python_mode="ast"`` (the default) flags only a real wait call in a Python file: ``time.sleep``, ``asyncio.sleep``,
     ``trio.sleep`` or ``anyio.sleep`` however it was imported (``from time import sleep`` included). A wait written inside a
     string literal is not a wait. A file that does not parse falls back to the text rule, so an unparsable file never escapes
-    the gate. Dart is always matched by its text.
+    the gate. Dart is always matched by its text. A file that cannot be read as text is a finding, unless *allow_unparsed*.
     ``python_mode="text"`` flags a line that contains ``time.sleep(`` anywhere, including inside a string literal. It is the
     rule every baseline recorded before 1.23.12 was written with; a refresh under it re-adds those keys.
     """
-    return run_check(_find_check(root, python_mode=python_mode, min_files=min_files))
+    return run_check(_find_check(root, python_mode=python_mode, min_files=min_files, allow_unparsed=allow_unparsed))
 
 
-def _assert_check(repo_root: Union[str, Path], *, baseline_dir: Optional[str] = None, python_mode: str = "ast", min_files: int = 1) -> FileCheck:
+def _assert_check(repo_root: Union[str, Path], *, baseline_dir: Optional[str] = None, python_mode: str = "ast", min_files: int = 1, allow_unparsed: bool = False) -> FileCheck:
     def report(found: "dict[str, str]") -> None:
         enforce_findings(
             "wallclock_test_waits",
@@ -160,12 +163,12 @@ def _assert_check(repo_root: Union[str, Path], *, baseline_dir: Optional[str] = 
             guidance="A test that sleeps on the wall clock is slow and flaky. Inject the clock or wait on the condition instead, or accept it with a note.",
         )
 
-    return _find_check(repo_root, python_mode=python_mode, min_files=min_files).then(report)
+    return _find_check(repo_root, python_mode=python_mode, min_files=min_files, allow_unparsed=allow_unparsed).then(report)
 
 
 @checked_per_file(_assert_check)
 def assert_no_new_wallclock_test_waits(
-    repo_root: Union[str, Path], *, baseline_dir: Optional[str] = None, python_mode: str = "ast", min_files: int = 1
+    repo_root: Union[str, Path], *, baseline_dir: Optional[str] = None, python_mode: str = "ast", min_files: int = 1, allow_unparsed: bool = False
 ) -> None:
     """Fail on a wall-clock wait in a test that the baseline does not accept (``tool/meta/baselines/wallclock_test_waits.json``)."""
-    run_check(_assert_check(repo_root, baseline_dir=baseline_dir, python_mode=python_mode, min_files=min_files))
+    run_check(_assert_check(repo_root, baseline_dir=baseline_dir, python_mode=python_mode, min_files=min_files, allow_unparsed=allow_unparsed))

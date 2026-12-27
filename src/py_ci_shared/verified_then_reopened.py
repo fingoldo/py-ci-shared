@@ -32,6 +32,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Optional, Union
 
+from ._core.node_index import nodes_of
 from ._core import Baseline, Finding, walk
 from ._core.scopes import scope_nodes
 from ._core.markers import has_marker, own_lines
@@ -76,7 +77,7 @@ def _rebinds(fn: ast.AST, key: str, lo: tuple, hi: tuple) -> bool:
 
 
 def _functions(tree: ast.Module) -> Iterable:
-    return [n for n in walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    return [n for n in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef)]
 
 
 def _own_calls(fn: ast.AST) -> list:

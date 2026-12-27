@@ -30,6 +30,7 @@ marker expression selects it?
 """
 
 from __future__ import annotations
+from ._core.node_index import nodes_of
 from ._core.scan import unparsed_listing
 from ._core.outcome import entries_word
 
@@ -355,9 +356,7 @@ def _python_invocations(source: str) -> "list[str]":
         logger.warning("could not parse script, its invocations are not checked: %s", type(exc).__name__)
         return []
     out: list[str] = []
-    for node in _fast_walk(tree):
-        if not isinstance(node, (ast.List, ast.Tuple)):
-            continue
+    for node in nodes_of(tree, ast.List, ast.Tuple):
         words = [e.value if isinstance(e, ast.Constant) and isinstance(e.value, str) else None for e in node.elts]
         start = next((i for i, w in enumerate(words) if w is not None and _PYTEST.fullmatch(w)), None)
         if start is None:

@@ -28,9 +28,9 @@ import re
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
+from ._core.node_index import nodes_of
 from ._core import child_nodes
 from ._core.node_index import binop_operands
-from ._core.node_index import walk as _fast_walk
 from ._core.vocabulary import SERIOUS_LOG_METHODS
 from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.scan import ParsedFile
@@ -104,7 +104,7 @@ def _find_check(files: Iterable[Path], repo_root: Path, *, min_files: int = 1, a
         tree, rel = parsed.tree, parsed.rel
         scopes = _scopes(tree)
         seen: dict[str, int] = {}
-        calls = sorted((n for n in _fast_walk(tree) if isinstance(n, ast.Call) and _message_call(n)), key=lambda n: (n.lineno, n.col_offset))
+        calls = sorted((n for n in nodes_of(tree, ast.Call) if _message_call(n)), key=lambda n: (n.lineno, n.col_offset))
         for call in calls:
             text = " ".join(_text_of(a) for a in [*call.args, *(k.value for k in call.keywords)])
             m = ADVICE_RE.search(text)

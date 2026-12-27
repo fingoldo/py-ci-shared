@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import os
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -110,8 +111,8 @@ def test_only_the_checks_of_the_selected_tests_run_together(tmp_path):
 
     module = SimpleNamespace(wanted=wanted, other=other)
     # A test reads its handle as a module global, so the function is compiled as one of a module.
-    exec("def by_global():\n    wanted()\n", namespace := {})
-    checks.keep_selected([SimpleNamespace(function=namespace["by_global"], module=module)])
+    exec("def by_global():\n    wanted()\n", vars(module))
+    checks.keep_selected([SimpleNamespace(function=module.by_global, module=module)])
     assert wanted() == 4
     assert {gate for _, gate in log} == {"a"}
     assert other() == 4
@@ -148,6 +149,20 @@ def test_a_check_reached_through_a_helper_or_held_by_an_object_belongs_to_the_te
     assert not caplog.records
     assert handles["unused"]() == 4
     assert "walks its files alone" in caplog.text
+
+
+def test_a_check_reached_through_a_function_of_a_neighbour_module_belongs_to_the_test(tmp_path):
+    checks = lockstep.SharedPass()
+    near, far, unused = (checks.add(_gate(tmp_path, name, [])) for name in ("near", "far", "unused"))
+    modules = {name: ModuleType(name) for name in ("meta.test_a", "meta.test_b", "elsewhere.c")}
+    vars(modules["meta.test_b"]).update(near=near)
+    vars(modules["elsewhere.c"]).update(far=far, unused=unused)
+    exec("def current():\n    return near()\n", vars(modules["meta.test_b"]))
+    exec("def other():\n    return far()\n", vars(modules["elsewhere.c"]))
+    vars(modules["meta.test_a"]).update(current=modules["meta.test_b"].current, other=modules["elsewhere.c"].other)
+    exec("def test():\n    return current(), other()\n", vars(modules["meta.test_a"]))
+    ((_, names),) = checks._uses([SimpleNamespace(function=modules["meta.test_a"].test, module=modules["meta.test_a"])])
+    assert names == {near.check_name}
 
 
 def test_a_scan_in_step_leaves_the_garbage_collector_on(tmp_path):
@@ -223,7 +238,82 @@ def test_xdist_workers_split_the_pass_and_run_each_check_once(pytester):
     assert sorted(name for names in ran for name in names) == [f"c{n}" for n in range(7)]  # c7 belongs to no selected test
 
 
+def test_a_part_that_a_later_hook_splits_over_groups_is_reported(pytester):
+    """A hook that groups some tests of a part after the split sends them to another worker, which runs the whole part again: 15 minutes in mlframe."""
+    pytest.importorskip("xdist")
+    pytester.makeconftest(
+        "import pytest\nfrom test_split import gates\n\n@pytest.hookimpl(hookwrapper=True, tryfirst=True)\ndef pytest_collection_modifyitems(items):\n"
+        "    gates.share_out(items)\n    for item in items:\n        if item.name == 'test_two':\n            item.add_marker(pytest.mark.xdist_group('late'))\n"
+        "    yield\n    gates.keep_selected(items)\n"
+    )
+    pytester.makeini("[pytest]\npythonpath = .\n")
+    pytester.makepyfile(test_split=_SPLIT_SUITE)
+    result = pytester.runpytest_subprocess("-n", "2", "--dist", "loadgroup", "-p", "no:randomly", "--no-cov")
+    result.assert_outcomes(passed=8, warnings=2)  # one from each worker
+    result.stdout.fnmatch_lines(["*several xdist groups*late*test_two*"])
+
+
 def test_the_parts_are_even_and_keep_the_checks_of_a_test_together():
-    parts = lockstep._parts([{"a", "b"}, {"b", "c"}, {"d"}, {"e"}, {"f"}], 2)
+    parts = lockstep._parts([{"a", "b"}, {"b", "c"}, {"d"}, {"e"}, {"f"}], 2, {})
     assert parts["a"] == parts["b"] == parts["c"] != parts["d"]
     assert sorted(parts.values()) == [0, 0, 0, 1, 1, 1]
+
+
+def test_a_gate_of_many_checks_does_not_get_a_worker_as_full_as_the_others():
+    """The code audit is a hundred scanners in one call: counted as one check, its worker ran on for minutes after the others were done."""
+    from py_ci_shared.code_audit_meta import assert_no_new_code_audit_findings
+
+    gates = lockstep.SharedPass()
+    gates.add(assert_no_new_code_audit_findings, "src", "baseline.json")
+    gates.add(assert_no_new_code_audit_findings, "tests", "baseline.json", checks=["bare_except", "sleep_then_assert"])
+    gates.add(len, "abc")
+    assert gates._weight["0"] > 50 and (gates._weight["1"], gates._weight["2"]) == (2, 1)
+    parts = lockstep._parts([{"audit"}, *({f"c{n}"} for n in range(5))], 2, {"audit": 5})
+    assert [name for name, part in parts.items() if part == parts["audit"]] == ["audit"]
+
+
+@pytest.fixture
+def parsed_files(monkeypatch) -> "list[str]":
+    """The name of every file that is really parsed, with a parse cache that holds one small file."""
+    from py_ci_shared._core import source
+
+    monkeypatch.setenv("PY_CI_SHARED_PARSE_CACHE_MB", "0")
+    source.clear_parse_cache()
+    parsed: "list[str]" = []
+    monkeypatch.setattr(source, "_on_parse", [lambda path: parsed.append(path.name)])
+    return parsed
+
+
+def test_the_gates_that_a_gate_starts_join_the_pass(tmp_path, parsed_files):
+    root = _corpus(tmp_path)
+    log: "list[tuple[str, str]]" = []
+
+    def group() -> "list[int]":
+        return [outcome.result() for outcome in lockstep.run_in_step({name: _gate(root, name, log) for name in "bc"}).values()]
+
+    outcomes = lockstep.run_in_step({"a": _gate(root, "a", log), "group": group, "empty": lambda: lockstep.run_in_step({})})
+    assert (outcomes["a"].result(), outcomes["group"].result(), outcomes["empty"].result()) == (4, [4, 4], {})
+    assert [name for name, _ in log] == sorted(name for name, _ in log)
+    assert sorted(parsed_files) == [f"m{index}.py" for index in range(4)]
+
+
+def test_a_pass_with_per_file_checks_other_gates_and_the_code_audit_parses_each_file_once(tmp_path, parsed_files, monkeypatch):
+    from py_ci_shared._core.perfile import FileCheck, checked_per_file, run_check
+    from py_ci_shared.code_audit import registry
+
+    monkeypatch.setattr(registry._scan_cache, "load", lambda *_: None)
+    root = _corpus(tmp_path)
+    for path in root.iterdir():
+        os.utime(path, (1_700_000_000, 1_700_000_000))  # the cache does not trust the times of a file that was just written
+    seen: "list[str]" = []
+
+    def factory() -> FileCheck:
+        return FileCheck(root, lambda parsed: seen.append(parsed.rel), lambda scan: scan.parsed_count, use_git=False)
+
+    checks = lockstep.SharedPass()
+    per_file = checks.add(checked_per_file(factory)(lambda: run_check(factory())))
+    in_step = checks.add(_gate(root, "loop", []))
+    audit = checks.add(registry.run_all_checked, root)
+    assert (per_file(), in_step(), audit()) == (4, 4, ([], {}))
+    assert len(seen) == 4
+    assert sorted(parsed_files) == [f"m{index}.py" for index in range(4)]

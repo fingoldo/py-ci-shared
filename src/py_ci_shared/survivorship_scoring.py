@@ -25,6 +25,7 @@ import ast
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
+from ._core.node_index import nodes_of
 from ._core import ImportAliases, ParsedFile
 from ._core.node_index import walk as _fast_walk
 from ._core.shared_helpers import ASSIGNMENTS, assigned, target_parts
@@ -157,7 +158,7 @@ def _find(parsed: Iterable[ParsedFile], metric_names: Sequence[str] | frozenset[
     out: list[SurvivorshipScore] = []
     for f in parsed:
         tree, rel, aliases = f.tree, f.rel, ImportAliases.from_tree(f.tree)
-        for func in (n for n in _fast_walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
+        for func in (n for n in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef)):
             masks = _finite_masks(func, aliases)
             if _has_remedy(func):
                 continue

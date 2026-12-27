@@ -23,6 +23,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Optional, Union
 
+from ._core.node_index import nodes_of
 from ._core.scan import ParsedFile
 from ._core.gate_scan import findings_over
 from ._core.markers import has_marker
@@ -110,8 +111,8 @@ def _findings_in(parsed: ParsedFile) -> list[Finding]:
     """The findings in one parsed file."""
     tree, rel, lines = parsed.tree, parsed.rel, text_lines(parsed.source)
     assigned: dict[str, list[ast.expr]] = {}
-    for n in walk(tree):
-        if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
+    for n in nodes_of(tree, ast.Assign):
+        if len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
             assigned.setdefault(n.targets[0].id, []).append(n.value)
     found: dict[int, str] = {}
     inner: set[int] = set()

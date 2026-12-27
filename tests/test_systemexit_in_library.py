@@ -169,10 +169,13 @@ def test_imported_names_come_from_the_index_not_from_walks_of_every_module(monke
     import ast
 
     from py_ci_shared import systemexit_in_library as module
+    from py_ci_shared._core import node_index
 
     walked: list[int] = []
-    real = module.walk
-    monkeypatch.setattr(module, "walk", lambda node: walked.append(1) or real(node))
+    real = ast.walk
+    monkeypatch.setattr(ast, "walk", lambda node: walked.append(1) or real(node))
+    monkeypatch.setattr(node_index, "walk", lambda node: walked.append(1) or real(node))
+    assert not hasattr(module, "walk"), "the module holds its own `walk` again: count that one here too"
     trees = {
         "a.py": ast.parse("import cli_tool\nfrom helpers import get_dsn as g, other\n\n\ndef f():\n    return cli_tool.get_dsn()\n"),
         "b.py": ast.parse("def f():\n    return 1\n"),

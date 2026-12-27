@@ -40,6 +40,7 @@ excuse a site: ``set_params`` bypasses it (the reason 1256fff4d fixed ``max_refi
 """
 
 from __future__ import annotations
+from ._core.node_index import nodes_of
 from ._core.scan import unparsed_listing
 from ._core.outcome import entries_word
 
@@ -53,7 +54,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, NamedTuple, Optional, Union
 
-from ._core import ImportAliases, ParsedFile, ScanResult, SourceError, parse_file, relative_posix, tree_memo, walk
+from ._core import ImportAliases, ParsedFile, ScanResult, SourceError, parse_file, relative_posix, tree_memo
 from ._core import walk as shared_walk
 from ._core.call_names import func_name as _call_name
 from ._core.perfile import FileCheck, checked_per_file, run_check
@@ -530,7 +531,7 @@ def _file_model(rel: str, source: str, tree: ast.Module, bound: "re.Pattern[str]
                 found.defs.append((fn.name, _def_facts(fn, rel, aliases)))
     if not any(bound.search(w) for w in set(_IDENTIFIER.findall(source))):
         return found
-    classes = {id(node): _model_class(node, aliases, found.typed) for node in walk(tree) if isinstance(node, ast.ClassDef)}
+    classes = {id(node): _model_class(node, aliases, found.typed) for node in nodes_of(tree, ast.ClassDef)}
     stack: list[tuple[ast.AST, Optional[ast.ClassDef]]] = [(n, None) for n in tree.body]
     while stack:
         item, cls = stack.pop()

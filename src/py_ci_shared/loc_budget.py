@@ -51,6 +51,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Optional
 
+from ._core.lockstep import paced
 from ._core.outcome import refreshed_skip
 from ._core import (
     BaselineGrowthError,
@@ -96,7 +97,7 @@ def _measure(files: Iterable[Path], root: Path, limit: int) -> "tuple[dict[str, 
     out: "dict[str, int]" = {}
     unreadable: "list[str]" = []
     measured = 0
-    for p in files:
+    for p in paced(files, lambda path: path):
         rel = relative_posix(p, root)
         try:
             n = _loc(Path(p))

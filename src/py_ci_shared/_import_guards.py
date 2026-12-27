@@ -424,6 +424,7 @@ class ModuleReader:
         self.names: dict[str, Condition] = {}
         self.functions: dict[str, Union[ast.FunctionDef, ast.AsyncFunctionDef]] = {}
         self._foreign = foreign
+        self.end: Level = _always  # whether what follows the last statement runs: not in a file that a skip ends
         self._pytest_file = pytest_file
         self._lines = text_lines(source)
         self._calls = any(text in source for text in _BY_CALL)
@@ -928,7 +929,7 @@ def _texts_in(node: ast.expr) -> list[str]:
 def read_module(path: Path, source: str, tree: ast.Module, foreign: Foreign = _no_other_file, *, pytest_file: bool = False) -> ModuleReader:
     """Read a file as it loads. *pytest_file* adds the session hooks and ``pytest_plugins`` of a conftest or a test file."""
     reader = ModuleReader(path, source, foreign, pytest_file=pytest_file)
-    reader.block(tree.body, _always)
+    reader.end = reader.block(tree.body, _always)
     return reader
 
 

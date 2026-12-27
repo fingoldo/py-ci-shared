@@ -451,7 +451,7 @@ def _names_imported_by(path: Path) -> frozenset[str]:
     return frozenset(out)
 
 
-def _python_comment_lines(source: str, tree: ast.Module) -> list[tuple[int, str]]:
+def python_comment_lines(source: str, tree: ast.Module) -> list[tuple[int, str]]:
     """COMMENT tokens (a ``#`` inside a string is not one) and the lines of every bare string statement (docstrings
     and attribute docstrings; an assigned triple-quoted literal such as ``SQL = ...`` is code, not documentation)."""
     lines = text_lines(source)
@@ -477,7 +477,7 @@ def _comment_lines_checked(path: Path, *, backticks_only: bool = False) -> "tupl
             source, tree = parse_source(path)
             if backticks_only and "`" not in source:
                 return [], None
-            return _python_comment_lines(source, tree), None
+            return python_comment_lines(source, tree), None
         source = read_source(path)
     except SourceError as exc:
         logger.debug("could not parse source for comment lines: %s", type(exc).__name__)

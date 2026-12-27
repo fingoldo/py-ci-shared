@@ -13,11 +13,21 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 - A shared pass reads the next files in a thread while it checks the current one, so a cold disk no longer stops it. `wallclock_test_waits` no longer reads the whole tree before the pass.
 - `SharedPass.keep_selected` finds the checks that a test uses through helper functions of its module. Before, each such check walked the whole tree by itself; one that still does is logged.
 - A dozen gates that each walked every function by themselves now share one walk. The findings are the same.
+- `meta_memory_budget.parse_budget_fixture(limit)`: a test that parses more files than that outside the shared pass fails. It counts real parses, so a gate that parses inside the library is seen too.
+- `function_complexity`, `complexity_ratchet`, `caller_frame_mutation`, `env_write_restore` and `api_floor` have a per-file form, so a shared pass runs them without parsing again.
+- The code audit and every other gate of a `SharedPass` read the same parse of a file. Before, the audit and the gates without a per-file form walked the tree once more.
+- `ci_install_covers_entry_imports` is about five times faster on a large repository, takes the files from a shared pass, and knows that a conftest with `pytest.importorskip("x")` skips its whole folder.
+- `skip_as_pass` and `guard_without_fixture` open only the tooling folders instead of every file of the repository, and `repo_hygiene` no longer keeps all text files in memory.
+- A `SharedPass` that is split over pytest-xdist workers counts the scanners of the code audit, so that its worker does not run on after the others.
+- A `SharedPass` warns when a later hook puts tests of one part into another xdist group, because a second worker then runs the whole part again.
+- `gate_canaries` parses only the files that name a canary.
 - `greenlet` is now a dependency: it keeps the gates and the audit scanners in step over the files.
 
 - The code audit no longer reports a loop that blocks on `queue.get()` as a retry loop, an `Args:` section followed by prose as incomplete, or a test that calls a `SharedPass` handle as one without a check.
 
 - `import_cycles.import_graph_check(src_root, package, finish)`: the load-time import graph as a per-file check, so a shared pass parses each module once.
+
+- `git_child_env` and `wallclock_test_waits` take `allow_unparsed`; `verbose_gated_except` also reads `except*` handlers.
 
 - **New gate `eager_log_format`**: a logger.debug or logger.info call formats its message before the level is checked. Moved from mlframe.
 

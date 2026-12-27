@@ -30,10 +30,10 @@ import ast
 import re
 from pathlib import Path
 from typing import Any, Optional, Union
-from collections.abc import Iterator
 
 from ._core import Baseline, Finding, ImportAliases
-from ._core import child_nodes, walk as shared_walk
+from ._core import nodes_of, walk as shared_walk
+from ._core.scopes import scope_nodes
 from ._core.source import code_text
 from ._core.call_names import call_name_or_none as _call_name
 from ._core.markers import has_marker
@@ -55,14 +55,10 @@ _COVERAGE = re.compile(r"isnan|isfinite|coverage|covered|\.fill\(", re.IGNORECAS
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 
-def _own_nodes(func: ast.AST) -> "Iterator[ast.AST]":
-    """The nodes of *func*'s own scope: a nested function has its own names, so its buffers and loops are not this function's."""
-    stack = list(reversed(child_nodes(func)))
-    while stack:
-        node = stack.pop()
-        if not isinstance(node, (*_FUNCTIONS, ast.Lambda, ast.ClassDef)):
-            yield node
-            stack.extend(reversed(child_nodes(node)))
+def _own_nodes(func: ast.AST, kinds: "tuple[type, ...]") -> "list[Any]":
+    """The *kinds* nodes of *func*'s own scope, as the source has them: a nested function has its own names, so its buffers and loops are not this
+    function's."""
+    return sorted((n for n in scope_nodes(func) if isinstance(n, kinds)), key=lambda n: (n.lineno, n.col_offset))
 
 
 def _is_mask(call: ast.Call) -> bool:
@@ -72,7 +68,7 @@ def _is_mask(call: ast.Call) -> bool:
 
 def _buffers(func: ast.AST, aliases: ImportAliases) -> dict[str, tuple[int, str]]:
     out: dict[str, tuple[int, str]] = {}
-    for node in (n for n in _own_nodes(func) if isinstance(n, ASSIGNMENTS)):
+    for node in _own_nodes(func, ASSIGNMENTS):
         for name, value in assigned_names(node):
             if not isinstance(value, ast.Call) or _is_mask(value):
                 continue
@@ -169,15 +165,16 @@ def _findings_in(tree: ast.Module, rel: str, source: str, lines: list[str]) -> l
     out: list[Finding] = []
     seen: set[int] = set()
     aliases = ImportAliases.from_tree(tree)
-    for func in (n for n in shared_walk(tree) if isinstance(n, _FUNCTIONS)):
-        buffers = _buffers(func, aliases)
+    for func in nodes_of(tree, *_FUNCTIONS):
+        params = {a.arg for a in (*func.args.posonlyargs, *func.args.args, *func.args.kwonlyargs)}
+        loops = [loop for loop in _own_nodes(func, (ast.For, ast.AsyncFor)) if _is_fold_loop(loop, params)]
+        buffers = _buffers(func, aliases) if loops else {}
         if not buffers:
             continue
         local = _local_partition_names(func, aliases)
-        params = {a.arg for a in (*func.args.posonlyargs, *func.args.args, *func.args.kwonlyargs)}
         covered = bool(_COVERAGE.search(code_text(source, func)))
-        for loop in (n for n in _own_nodes(func) if isinstance(n, (ast.For, ast.AsyncFor))):
-            if not _is_fold_loop(loop, params) or _is_local_full_partition(_splitter_of(loop.iter), local, aliases):
+        for loop in loops:
+            if _is_local_full_partition(_splitter_of(loop.iter), local, aliases):
                 continue
             for name, (line, ctor) in buffers.items():
                 named = bool(_OOF_NAME.search(name)) and _writes_subscript(loop, name)
