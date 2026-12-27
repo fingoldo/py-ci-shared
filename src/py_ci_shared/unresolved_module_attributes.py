@@ -527,6 +527,8 @@ def _asked_by_scope(tree: ast.Module) -> "dict[int, dict[str, set[str]]]":
     One pass over the file: each question is recorded under every scope that encloses it, so a scope's answer does not need its own walk.
     """
     out: dict[int, dict[str, set[str]]] = {}
+    if not any(_asked_for(node, tree) for node in nodes_of(tree, ast.Call, ast.Compare)):
+        return out
     stack: "list[tuple[ast.AST, tuple[int, ...]]]" = [(tree, ())]
     while stack:
         node, scopes = stack.pop()

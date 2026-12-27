@@ -10,9 +10,12 @@ time and it is switched only between files. Nothing depends on the order for cor
 from __future__ import annotations
 
 import heapq
+import inspect
 import itertools
+import logging
 import os
 import traceback
+import types
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any, Optional, TypeVar, cast
@@ -23,6 +26,7 @@ except ImportError:  # optional: without it run_in_step runs the gates one by on
     greenlet = None  # type: ignore[assignment]
 
 _T = TypeVar("_T")
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -164,6 +168,8 @@ class SharedPass:
         def result() -> "_T":
             if name not in self._done:
                 wanted = self._wanted
+                if wanted is not None and name not in wanted:
+                    logger.warning("no selected test is seen to use this check of the shared pass, so it walks its files alone: %s", getattr(call, "__qualname__", call))
                 here = self._part.get(name)
                 batch = {
                     key: self._pending.pop(key)
@@ -180,27 +186,61 @@ class SharedPass:
     def keep_selected(self, items: "Iterable[Any]") -> None:
         """Run together only the checks that the selected tests use: call it from ``pytest_collection_modifyitems`` with the items left after selection.
 
-        A test uses a check when its body names the module-level handle that :meth:`add` returned. A check asked for without being selected still runs.
-
-        Under ``pytest -n N --dist loadgroup`` the pass is cut into N parts, one for each worker: every worker has the whole suite collected, so without that
-        each one that got a test of the pass would run all of the checks. The hook that calls this needs ``@pytest.hookimpl(tryfirst=True)``: xdist reads the
-        groups in the same hook.
+        A test uses a check when it names the module-level handle that :meth:`add` returned, itself or through functions of its own module. A handle inside
+        another object counts when the object has its ``shared_pass`` and ``check_name``. A check that no selected test is seen to use still runs when it is
+        asked for, over a walk of its own, which is logged.
         """
-        uses: "list[tuple[Any, set[str]]]" = []
-        for item in items:
-            names: "set[str]" = set()
-            code = getattr(getattr(item, "function", None), "__code__", None)
-            for global_name in getattr(code, "co_names", ()):
-                handle = getattr(item.module, global_name, None)
-                if handle is not None and getattr(handle, "shared_pass", None) is self:
-                    names.add(handle.check_name)
-            if names:
-                uses.append((item, names))
-        self._wanted = {name for _, names in uses for name in names}
+        self._wanted = {name for _, names in self._uses(items) for name in names}
+
+    def share_out(self, items: "Iterable[Any]") -> None:
+        """Under ``pytest -n N --dist loadgroup``, cut the pass into N parts, one for each worker; otherwise do nothing.
+
+        Every worker has the whole suite collected, so without this each one that got a test of the pass would run all of the checks. xdist reads the groups of
+        the tests in ``pytest_collection_modifyitems``, and ``-k`` and ``-m`` take tests away later in the same hook: call this first and :meth:`keep_selected` last::
+
+            @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+            def pytest_collection_modifyitems(items):
+                gates.share_out(items)
+                yield
+                gates.keep_selected(items)
+        """
         workers = int(os.environ.get("PYTEST_XDIST_WORKER_COUNT", "1"))
-        if workers > 1 and uses and getattr(uses[0][0].config.option, "loadgroup", False):
+        uses = self._uses(items) if workers > 1 else []
+        if uses and getattr(uses[0][0].config.option, "loadgroup", False):
             self._part = _parts([names for _, names in uses], workers)
             _keep_together([(item, self._part[min(names)]) for item, names in uses])
+
+    def _uses(self, items: "Iterable[Any]") -> "list[tuple[Any, set[str]]]":
+        """The tests that use checks of this pass, each with the names of its checks."""
+        uses: "list[tuple[Any, set[str]]]" = []
+        for item in items:
+            names = {handle.check_name for handle in _globals_reached(getattr(item, "function", None), getattr(item, "module", None)) if self._is_handle(handle)}
+            if names:
+                uses.append((item, names))
+        return uses
+
+    def _is_handle(self, value: Any) -> bool:
+        return getattr(value, "shared_pass", None) is self and hasattr(value, "check_name")
+
+
+def _globals_reached(function: Any, module: Any) -> "Iterator[Any]":
+    """The values of the globals of *module* that *function* names, and those named by the functions of the same module that it reaches."""
+    pending, seen = [function], set()
+    while pending:
+        current = inspect.unwrap(pending.pop())
+        codes = [getattr(current, "__code__", None)]
+        for code in codes:  # grows while it is read: a comprehension or a nested function is a code object among the constants of its owner
+            if code is None:
+                continue
+            codes.extend(constant for constant in code.co_consts if isinstance(constant, types.CodeType))
+            for name in code.co_names:
+                value = getattr(module, name, None)
+                if value is None or id(value) in seen:
+                    continue
+                seen.add(id(value))
+                yield value
+                if callable(value) and getattr(value, "__module__", None) == getattr(module, "__name__", ""):
+                    pending.append(value)
 
 
 def _parts(together: "list[set[str]]", count: int) -> "dict[str, int]":

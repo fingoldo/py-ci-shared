@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import gc
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -118,6 +118,38 @@ def test_only_the_checks_of_the_selected_tests_run_together(tmp_path):
     assert {gate for _, gate in log} == {"a", "b"}
 
 
+_INDIRECT = """
+import functools
+
+def by_helper():
+    assert found()
+
+@functools.lru_cache
+def found():
+    return [n for n in range(2) if held.results()]
+
+def by_lambda():
+    return (lambda: direct())()
+"""
+
+
+def test_a_check_reached_through_a_helper_or_held_by_an_object_belongs_to_the_test(tmp_path, caplog):
+    root = _corpus(tmp_path)
+    log: "list[tuple[str, str]]" = []
+    checks = lockstep.SharedPass()
+    handles = {name: checks.add(_gate(root, name, log)) for name in ("held", "direct", "unused")}
+    module = ModuleType("test_indirect")
+    module.held = SimpleNamespace(results=handles["held"], shared_pass=checks, check_name=handles["held"].check_name)  # type: ignore[attr-defined]
+    module.direct = handles["direct"]  # type: ignore[attr-defined]
+    exec(_INDIRECT, vars(module))
+    checks.keep_selected([SimpleNamespace(function=getattr(module, name), module=module) for name in ("by_helper", "by_lambda")])
+    assert handles["held"]() == 4
+    assert {gate for _, gate in log} == {"held", "direct"}
+    assert not caplog.records
+    assert handles["unused"]() == 4
+    assert "walks its files alone" in caplog.text
+
+
 def test_a_scan_in_step_leaves_the_garbage_collector_on(tmp_path):
     for i in range(3):
         (tmp_path / f"m{i}.py").write_text("x = 1\n", encoding="utf-8")
@@ -169,6 +201,9 @@ def test_one_of_them():
 def test_grouped():
     assert h2() == "c2"
 
+def test_not_selected():
+    assert h7() == "c7"
+
 def test_a(): assert h3() == "c3"
 def test_b(): assert h4() == "c4"
 def test_c(): assert h5() == "c5"
@@ -178,10 +213,10 @@ def test_d(): assert h6() == "c6"
 
 def test_xdist_workers_split_the_pass_and_run_each_check_once(pytester):
     pytest.importorskip("xdist")
-    pytester.makeconftest("import pytest\nfrom test_split import gates\n\n@pytest.hookimpl(tryfirst=True)\ndef pytest_collection_modifyitems(items):\n    gates.keep_selected(items)\n")
+    pytester.makeconftest("import pytest\nfrom test_split import gates\n\n@pytest.hookimpl(hookwrapper=True, tryfirst=True)\ndef pytest_collection_modifyitems(items):\n    gates.share_out(items)\n    yield\n    gates.keep_selected(items)\n")
     pytester.makeini("[pytest]\npythonpath = .\n")
     pytester.makepyfile(test_split=_SPLIT_SUITE)
-    result = pytester.runpytest_subprocess("-n", "2", "--dist", "loadgroup", "-p", "no:randomly", "--no-cov")
+    result = pytester.runpytest_subprocess("-n", "2", "--dist", "loadgroup", "-k", "not not_selected", "-p", "no:randomly", "--no-cov")
     result.assert_outcomes(passed=7)
     ran = [path.read_text().split() for path in pytester.path.glob("ran-*.txt")]
     assert len(ran) == 2

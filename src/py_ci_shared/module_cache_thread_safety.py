@@ -35,8 +35,8 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 from ._core.node_index import function_nodes
-from ._core.scopes import own_nodes
-from ._core import Finding, ImportAliases, ParsedFile, ScanResult, child_nodes
+from ._core.scopes import scope_nodes
+from ._core import Finding, ImportAliases, ParsedFile, ScanResult
 from ._core.node_index import walk as _fast_walk
 from ._core.markers import has_marker, own_lines
 from ._gate_report import report, skip_set
@@ -122,7 +122,7 @@ def _operations(func: ast.AST, caches: dict[str, int], declared_global: set[str]
     value held in the cache) and ``rebind`` (``global C; C = ...``)."""
     ops: dict[str, set[str]] = {}
     elements: dict[str, str] = {}
-    nodes = list(own_nodes(child_nodes(func), (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)))
+    nodes = scope_nodes(func)
     for node in nodes:  # locals bound to an element: `sizes = C.setdefault(label, {})`
         for name, value in assigned_names(node):
             owner = _element_of(value, caches, {})

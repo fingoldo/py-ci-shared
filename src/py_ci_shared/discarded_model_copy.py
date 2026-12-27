@@ -25,7 +25,8 @@ from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import ScanResult, child_nodes, qualified_functions
+from ._core import ScanResult, qualified_functions
+from ._core.scopes import SCOPE_TYPES, body_nodes, own_nodes
 from ._core.node_index import walk as _fast_walk
 from ._core.node_index import dotted_chain
 from ._core.vocabulary import SERIOUS_LOG_METHODS
@@ -118,16 +119,9 @@ def _escapes(func: ast.AST, name: str, _seen: frozenset[str] = frozenset()) -> b
 
 def _own_scope(func: Union[_FunctionNode, ast.Module]) -> Iterator[ast.AST]:
     """Every node of *func* (a function or the module) that belongs to its own scope: nested functions, lambdas and classes are their own."""
-    if isinstance(func, ast.Module):
-        stack: list[ast.AST] = list(func.body)
-    else:
-        stack = [*func.args.defaults, *[d for d in func.args.kw_defaults if d is not None], *func.body]
-    while stack:
-        node = stack.pop()
-        yield node
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-            continue
-        stack.extend(child_nodes(node))
+    yield from body_nodes(func)
+    if not isinstance(func, ast.Module):
+        yield from own_nodes([*func.args.defaults, *[d for d in func.args.kw_defaults if d is not None]], SCOPE_TYPES)
 
 
 _RESULT_DROPPED = "<result dropped>"

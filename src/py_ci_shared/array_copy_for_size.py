@@ -19,7 +19,7 @@ from collections.abc import Collection
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Finding, child_nodes
+from ._core import Finding, child_nodes, nodes_of
 from ._core.markers import has_marker
 from ._core.perfile import FileCheck, checked_per_file, findings_check, run_check
 from ._core.scan import ParsedFile
@@ -50,6 +50,8 @@ def _file_findings(parsed: ParsedFile) -> "list[Finding]":
     if "asarray" not in parsed.source and "array(" not in parsed.source:
         return []
     out: "list[Finding]" = []
+    if not any(_is_size_read(node) for node in nodes_of(parsed.tree, ast.Attribute, ast.Call)):
+        return out
     stack: "list[tuple[ast.AST, tuple[str, ...]]]" = [(parsed.tree, ())]
     while stack:
         node, scope = stack.pop()

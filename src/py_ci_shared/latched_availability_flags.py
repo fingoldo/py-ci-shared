@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core.ast_try import TRY_NODES
+from ._core.scopes import body_nodes
 from ._core import child_nodes, ImportAliases, qualified_functions, ScanResult, unparsed_listing
 from ._core.node_index import walk as _fast_walk
 from ._core.shared_helpers import assigned
@@ -115,17 +116,6 @@ def _looks_like_a_flag(name: str) -> bool:
     return any(marker in upper for marker in _FLAG_MARKERS) or bool(_FLAG_WORDS & set(upper.split("_")))
 
 
-def _own_scope(function: _FunctionNode) -> Iterator[ast.AST]:
-    """Nodes of *function*'s own scope: a nested def or class is scanned on its own, with its own ``global``s."""
-    stack: list[ast.AST] = list(function.body)
-    while stack:
-        node = stack.pop()
-        yield node
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-            continue
-        stack.extend(child_nodes(node))
-
-
 def _bool_targets(stmt: ast.AST) -> list[ast.Name]:
     pairs = assigned(stmt)
     return [target for target, value in pairs if isinstance(target, ast.Name) and isinstance(value, ast.Constant) and isinstance(value.value, bool)]
@@ -175,7 +165,7 @@ def _file_findings(parsed: ParsedFile) -> list[Finding]:
     aliases = ImportAliases.from_tree(tree)
     module_names = _module_level_names(tree)
     for qualname, function in qualified_functions(tree):
-        own = list(_own_scope(function))
+        own = body_nodes(function)  # a nested def or class is scanned on its own, with its own ``global``s
         findings.extend(_cached_falsy_returns(parsed.path, qualname, function, own, aliases))
         declared_global = {n for node in own if isinstance(node, ast.Global) for n in node.names}
         if not declared_global:

@@ -36,9 +36,8 @@ from pathlib import Path
 from ._core.unparse import unparse_stable
 from ._core.ast_try import TRY_NODES
 from ._core import ImportAliases, ScanResult, nodes_of, parent_of
-from ._core.node_index import child_nodes
 from ._core.node_index import walk as _fast_walk
-from ._core.scopes import SCOPE_TYPES, own_nodes
+from ._core.scopes import scope_nodes
 from ._core.shared_helpers import argument, constant_of, final_name, leaves, value_behind
 from ._core.source import spelled_out
 from ._core.perfile import FileCheck, checked_per_file, listed_check, run_check
@@ -297,7 +296,7 @@ def _shown_in_a_message(scope: ast.AST, var: str, ctx: _Ctx) -> bool:
 
     ``raise SystemExit("MY_SHARE is not set")`` shows no text: it answers another question.
     """
-    for node in own_nodes(child_nodes(scope), SCOPE_TYPES):
+    for node in scope_nodes(scope):
         if isinstance(node, ast.Raise) or _is_heard(node):
             parts = list(_fast_walk(node))
             if any(isinstance(p, ast.Constant) and isinstance(p.value, str) and var in p.value for p in parts) and any(ctx.read(p) == var for p in parts):
@@ -358,7 +357,7 @@ def _for_a_typo(branch: ast.If | ast.IfExp, asked: ast.AST, ctx: _Ctx) -> list[a
 def _tested_before(scope: ast.AST, var: str, ctx: _Ctx) -> str | None:
     """What the test of the text in *scope* does with a typo: ``""`` when it answers, ``None`` when nothing asks for a number."""
     answer = None
-    for node in own_nodes(child_nodes(scope), SCOPE_TYPES):
+    for node in scope_nodes(scope):
         if not _asks_for_a_number(node, var, ctx):
             continue
         branch: ast.AST | None = node

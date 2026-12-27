@@ -791,9 +791,11 @@ def test_no_drifted_copies():
 
 ```python
 # tests/test_meta/conftest.py: only the gates of the selected tests take part
-@pytest.hookimpl(tryfirst=True)  # before pytest-xdist reads the groups
+@pytest.hookimpl(hookwrapper=True, tryfirst=True)
 def pytest_collection_modifyitems(items):
-    gates.keep_selected(items)
+    gates.share_out(items)  # before pytest-xdist reads the groups of the tests
+    yield
+    gates.keep_selected(items)  # after -k and -m
 ```
 
 With `pytest -n 4 --dist loadgroup` the pass is cut into four parts, one for each worker: each worker parses the files once and runs a quarter of the gates.

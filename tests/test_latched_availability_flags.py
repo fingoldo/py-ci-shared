@@ -278,7 +278,7 @@ def test_a_file_without_an_except_keyword_is_not_judged_function_by_function(tmp
 
     plain = _module(tmp_path, ["_READY = False", "", "def f():", "    global _READY", "    _READY = True"], "plain.py")
     seen: list[str] = []
-    real = module._own_scope
-    monkeypatch.setattr(module, "_own_scope", lambda function: seen.append(function.name) or real(function))
+    real = module.body_nodes
+    monkeypatch.setattr(module, "body_nodes", lambda function: seen.append(function.name) or real(function))
     assert module.find_latched_availability_flags([plain]) == []
     assert seen == []

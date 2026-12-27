@@ -30,8 +30,7 @@ import ast
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
-from ._core.node_index import names_read
-from ._core import child_nodes
+from ._core.node_index import block_children, names_read
 from ._core.node_index import walk as _fast_walk
 from ._core.shared_helpers import assigned, name_bindings
 from ._core.source import spelled_out
@@ -107,8 +106,8 @@ def _selections(func: ast.AST, masks: dict[str, set[str]]):
 def _functions(tree: ast.Module):
     """``(qualified name, node)`` for every function, with its enclosing classes and functions."""
 
-    # An explicit stack in source order, not recursion: a deep expression in a generated module must not reach the recursion limit.
-    pending: list[tuple[ast.AST, str]] = [(child, "") for child in reversed(child_nodes(tree))]
+    # An explicit stack in source order over the statement blocks, the only place a definition can sit.
+    pending: list[tuple[ast.AST, str]] = [(child, "") for child in reversed(block_children(tree))]
     while pending:
         child, prefix = pending.pop()
         if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -119,7 +118,7 @@ def _functions(tree: ast.Module):
             inner_prefix = f"{prefix}{child.name}."
         else:
             inner_prefix = prefix
-        pending.extend((grandchild, inner_prefix) for grandchild in reversed(child_nodes(child)))
+        pending.extend((grandchild, inner_prefix) for grandchild in reversed(block_children(child)))
 
 
 def _file_findings(parsed: ParsedFile) -> "list[OrderLosingFilter]":

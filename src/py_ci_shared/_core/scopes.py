@@ -20,7 +20,7 @@ from typing import NamedTuple, Optional, Union
 
 from .node_index import _FIELDS, child_nodes, tree_memo
 
-__all__ = ["SCOPE_TYPES", "Scope", "iter_scopes", "qualified_functions"]
+__all__ = ["SCOPE_TYPES", "Scope", "body_nodes", "iter_scopes", "qualified_functions", "scope_nodes"]
 
 #: Node types that open a scope of their own (a lambda opens one too, but holds no statements, so it is only a boundary).
 SCOPE_TYPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
@@ -73,6 +73,23 @@ def own_nodes(roots: "Iterable[ast.AST]", stops: "tuple[type, ...]") -> "Iterato
             stack.extend(child_nodes(node))
 
 
+def scope_nodes(scope: ast.AST) -> "list[ast.AST]":
+    """The nodes of *scope*'s own scope, its arguments, decorators and annotations included: ``own_nodes(child_nodes(scope), SCOPE_TYPES)``.
+
+    Collected once per scope and shared by every gate that asks (do not mutate): a dozen gates look at each function of a tree, some of them several times."""
+    return tree_memo(scope, "py_ci_shared.scope_nodes", lambda: _own_nodes(scope))  # type: ignore[arg-type]
+
+
+def body_nodes(scope: ast.AST) -> "list[ast.AST]":
+    """:func:`scope_nodes` without the header: the nodes that run when the function does, ``own_nodes(scope.body, SCOPE_TYPES)``. A lambda's body is one expression."""
+
+    def build() -> "list[ast.AST]":
+        body = scope.body  # type: ignore[attr-defined]
+        return list(own_nodes(body if isinstance(body, list) else [body], SCOPE_TYPES))
+
+    return tree_memo(scope, "py_ci_shared.body_nodes", build)
+
+
 def iter_scopes(tree: ast.Module) -> "list[Scope]":
     """Every function, class and module scope of *tree*, parents before children, each scope's own nodes collected once.
 
@@ -80,14 +97,14 @@ def iter_scopes(tree: ast.Module) -> "list[Scope]":
     """
 
     def build() -> "list[Scope]":
-        root = Scope(None, _own_nodes(tree), None)
+        root = Scope(None, scope_nodes(tree), None)
         scopes = [root]
         todo = [root]
         while todo:
             current = todo.pop()
             for node in current.nodes:
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                    child = Scope(node, _own_nodes(node), current)
+                    child = Scope(node, scope_nodes(node), current)
                     scopes.append(child)
                     todo.append(child)
         return scopes

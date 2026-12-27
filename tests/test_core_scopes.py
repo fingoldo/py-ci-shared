@@ -8,6 +8,7 @@ import textwrap
 import weakref
 
 
+from py_ci_shared._core import scopes
 from py_ci_shared._core.scopes import iter_scopes
 
 SRC = textwrap.dedent("""
@@ -107,3 +108,25 @@ def test_own_nodes_are_the_same_nodes_in_the_same_order_without_a_child_nodes_ca
     scopes = iter_scopes(fresh)
     assert [type(n).__name__ for s in scopes for n in s.nodes] == [type(n).__name__ for key in expected for n in expected[key]]
     assert len(calls) <= len(scopes)  # one per definition (its opener), not one per node
+
+
+def test_scope_and_body_nodes_are_what_own_nodes_gives_and_do_not_keep_the_tree():
+    source = """
+@deco(lambda d: d)
+def f(a=[1], *, b: int = g(2)) -> str:
+    def inner(): return x
+    class K:
+        y = 1
+    return [z for z in (lambda q: q)(a)]
+pick = lambda v: v + 1
+"""
+    tree = ast.parse(source)
+    for scope in (tree, *(node for node in ast.walk(tree) if isinstance(node, scopes.SCOPE_TYPES))):
+        body = scope.body if isinstance(scope.body, list) else [scope.body]
+        assert scopes.body_nodes(scope) == list(scopes.own_nodes(body, scopes.SCOPE_TYPES))
+        assert scopes.scope_nodes(scope) == list(scopes.own_nodes(ast.iter_child_nodes(scope), scopes.SCOPE_TYPES))
+        assert scopes.body_nodes(scope) is scopes.body_nodes(scope)
+    gone = weakref.ref(tree)
+    del tree, scope, body
+    gc.collect()
+    assert gone() is None

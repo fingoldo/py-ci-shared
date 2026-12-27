@@ -54,7 +54,7 @@ from typing import Any, Optional, Union
 
 from ._core.outcome import refreshed_skip
 from ._core import Baseline, BaselineError, ImportAliases, SourceError, child_nodes, parse_source, read_source, relative_posix
-from ._core.node_index import walk as _fast_walk
+from ._core.node_index import block_children, walk as _fast_walk
 from ._core.call_names import call_name as _call_name
 from ._core.source import spelled_out, text_lines
 from ._core.perfile import FileCheck, checked_per_file, run_check
@@ -533,15 +533,12 @@ def _walk_scope(body: Iterable[ast.stmt]) -> Iterator[ast.AST]:
 
 def _defs_in(body: Iterable[ast.stmt]) -> Iterator[ast.AST]:
     """Function and class definitions directly in *body* (inside if/try/with/for too), not inside other defs."""
-    stack: list[ast.AST] = list(body)
-    while stack:
-        node = stack.pop(0)
+    pending: list[ast.AST] = list(body)
+    for node in pending:  # breadth first: the list grows while it is read; a definition can only sit in a statement block
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             yield node
-            continue
-        if isinstance(node, ast.Lambda):
-            continue
-        stack.extend(child_nodes(node))
+        else:
+            pending.extend(block_children(node))
 
 
 def _target_names(node: ast.AST) -> set[str]:

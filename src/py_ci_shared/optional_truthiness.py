@@ -53,10 +53,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, NamedTuple, Optional, Union
 
-from ._core import ImportAliases, ParsedFile, ScanResult, SourceError, child_nodes, parse_file, relative_posix, walk
+from ._core import ImportAliases, ParsedFile, ScanResult, SourceError, parse_file, relative_posix, tree_memo, walk
 from ._core import walk as shared_walk
 from ._core.call_names import func_name as _call_name
 from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scopes import SCOPE_TYPES, body_nodes, scope_nodes
 from ._core.shared_helpers import assigned, union_members
 from ._core.scan import SourceProblem
 
@@ -95,25 +96,26 @@ def _optional_params(fn: "ast.FunctionDef | ast.AsyncFunctionDef", aliases: Impo
     return {a.arg for a in _all_params(fn) if _optional_of_meaningful_falsy(a.annotation, aliases)}
 
 
-def _own_nodes(fn: _FuncLike) -> Iterator[ast.AST]:
+def _own_nodes(fn: _FuncLike) -> "list[ast.AST]":
     """Nodes of *fn*'s body, not descending into nested functions, lambdas or classes."""
-    scoped = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
-    stack: list[ast.AST] = [n for n in (fn.body if isinstance(fn.body, list) else [fn.body]) if not isinstance(n, scoped)]
-    while stack:
-        node = stack.pop()
-        yield node
-        stack.extend(child for child in child_nodes(node) if not isinstance(child, scoped))
+    return [node for node in body_nodes(fn) if not isinstance(node, SCOPE_TYPES)]
+
+
+_TESTING = (ast.If, ast.While, ast.IfExp, ast.Assert, ast.BoolOp, ast.comprehension, ast.UnaryOp)
+
+
+def _testing_nodes(fn: _FuncLike) -> "list[ast.AST]":
+    """The nodes of *fn*'s body that read an operand for truth (what :func:`_tests_in` knows)."""
+    return tree_memo(fn, "optional_truthiness.testing", lambda: [node for node in body_nodes(fn) if isinstance(node, _TESTING)])
 
 
 def _nested(fn: ast.AST) -> Iterator[_FuncLike]:
     """Functions and lambdas defined directly inside *fn* (through any non-function nesting, classes included)."""
-    stack = list(child_nodes(fn))
-    while stack:
-        node = stack.pop()
+    for node in scope_nodes(fn):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             yield node
-            continue
-        stack.extend(child_nodes(node))
+        elif isinstance(node, ast.ClassDef):
+            yield from _nested(node)
 
 
 def _truth_tested(expr: ast.AST) -> Iterator[ast.AST]:
@@ -174,7 +176,7 @@ def _zero_handled(fn: _FuncLike) -> "set[int]":
     """Truth tests whose collapse of 0 with None is spelled out by a sibling comparison: in ``not x or x <= 0`` 0 takes
     the same branch the comparison sends it to, and so it does in ``x and x > 0``. Returns the ids of those ``x`` nodes."""
     out: set[int] = set()
-    for node in _own_nodes(fn):
+    for node in _testing_nodes(fn):
         if not isinstance(node, ast.BoolOp):
             continue
         is_or = isinstance(node.op, ast.Or)
@@ -202,7 +204,7 @@ def _scan_function(fn: _FuncLike, inherited: "frozenset[str]", rel: str, out: "l
     optional = (set(inherited) - own) | (_optional_params(fn, aliases) if not isinstance(fn, ast.Lambda) else set())
     seen: set[int] = _zero_handled(fn) if optional else set()
     if optional:
-        for node in _own_nodes(fn):
+        for node in _testing_nodes(fn):
             for tested in _tests_in(node):
                 for expr in _truth_tested(tested):
                     if isinstance(expr, ast.Name) and expr.id in optional and id(expr) not in seen:
@@ -439,7 +441,7 @@ def _carried_by(expr: ast.AST, scope: _Scope, bound: "re.Pattern[str]") -> _Carr
 
 def _truth_tests_of(fn: _FuncLike, match: "Callable[[ast.AST], Optional[str]]") -> "Iterator[tuple[ast.AST, str]]":
     skipped = _zero_handled(fn)
-    for node in _own_nodes(fn):
+    for node in _testing_nodes(fn):
         for tested in _tests_in(node):
             for expr in _truth_tested(tested):
                 attr = match(expr)
@@ -463,7 +465,7 @@ def _tested_params(fn: _FuncLike) -> "dict[str, list[int]]":
 
 def _add_truth_tests(fn: _FuncLike, scope: _Scope, bound: "re.Pattern[str]", site: _Site) -> None:
     skipped = _zero_handled(fn)
-    for node in _own_nodes(fn):
+    for node in _testing_nodes(fn):
         for tested in _tests_in(node):
             for expr in _truth_tested(tested):
                 carried = _carried_by(expr, scope, bound)

@@ -47,8 +47,8 @@ from collections.abc import Container, Iterable, Iterator
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core.scopes import own_nodes
-from ._core import Baseline, Finding, ImportAliases, child_nodes
+from ._core.scopes import scope_nodes
+from ._core import Baseline, Finding, ImportAliases
 from ._core.node_index import walk as _fast_walk
 from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import module_statements as _module_statements
@@ -119,11 +119,7 @@ def _id_helpers(tree: ast.Module) -> set[str]:
     out: set[str] = set()
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            returns = [
-                inner.value
-                for inner in own_nodes(child_nodes(node), (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda))
-                if isinstance(inner, ast.Return) and inner.value is not None
-            ]
+            returns = [inner.value for inner in scope_nodes(node) if isinstance(inner, ast.Return) and inner.value is not None]
             if returns and all(_has_id_call(value, set(), set(), frozenset()) for value in returns):
                 out.add(node.name)
     return out
@@ -154,7 +150,7 @@ def _local_names(scope: ast.AST) -> set[str]:
         return set()
     args = scope.args
     bound = {a.arg for a in [*args.posonlyargs, *args.args, *args.kwonlyargs, *(a for a in (args.vararg, args.kwarg) if a is not None)]}
-    for node in own_nodes(child_nodes(scope), (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+    for node in scope_nodes(scope):
         bound.update(_names_stored(node))
         if isinstance(node, (ast.For, ast.comprehension)) and isinstance(node.target, ast.Name):
             bound.add(node.target.id)
@@ -164,7 +160,7 @@ def _local_names(scope: ast.AST) -> set[str]:
 def _id_names(scope: ast.AST, id_helpers: set[str], fixed: frozenset[str]) -> set[str]:
     """Local names bound from an expression containing ``id(...)`` (``key = (id(a), b)``), to a fixed point."""
     names: set[str] = set()
-    own = own_nodes(child_nodes(scope), (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda))
+    own = scope_nodes(scope)
     pairs = [pair for node in own for pair in assigned_names(node)]
     changed = True
     while changed:
@@ -178,7 +174,7 @@ def _id_names(scope: ast.AST, id_helpers: set[str], fixed: frozenset[str]) -> se
 
 def _accesses(scope: ast.AST, caches: Container[str]) -> Iterator[tuple[str, ast.AST, ast.AST, bool]]:
     """``(cache, node, key expression, is_read)`` for every access of a module cache in this scope."""
-    for node in own_nodes(child_nodes(scope), (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+    for node in scope_nodes(scope):
         if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id in caches:
             yield node.value.id, node, node.slice, isinstance(node.ctx, ast.Load)
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id in caches:
@@ -192,7 +188,7 @@ def _accesses(scope: ast.AST, caches: Container[str]) -> Iterator[tuple[str, ast
 
 def _checks_identity(scope: ast.AST) -> bool:
     """Does the scope compare something with ``is``/``is not`` other than against ``None``/``True``/``False``?"""
-    for node in own_nodes(child_nodes(scope), (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+    for node in scope_nodes(scope):
         if isinstance(node, ast.Compare) and any(isinstance(op, (ast.Is, ast.IsNot)) for op in node.ops):
             sides = [node.left, *node.comparators]
             if not any(isinstance(s, ast.Constant) and (s.value is None or isinstance(s.value, bool)) for s in sides):
@@ -204,15 +200,10 @@ def _shadowed(scope: ast.AST, caches: Iterable[str]) -> set[str]:
     """Cache names rebound locally in a function (a parameter or plain assignment, no ``global``): a different object."""
     if not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
         return set()
-    declared = {
-        n
-        for node in own_nodes(child_nodes(scope), (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda))
-        if isinstance(node, ast.Global)
-        for n in node.names
-    }
+    declared = {n for node in scope_nodes(scope) if isinstance(node, ast.Global) for n in node.names}
     args = scope.args
     bound = {a.arg for a in [*args.posonlyargs, *args.args, *args.kwonlyargs]}
-    own = own_nodes(child_nodes(scope), (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda))
+    own = scope_nodes(scope)
     bound |= {name for node in own for name in _names_stored(node)}
     return (bound & set(caches)) - declared
 

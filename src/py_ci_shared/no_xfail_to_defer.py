@@ -46,7 +46,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ScanResult, child_nodes
+from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ScanResult, parent_map
 from ._core.node_index import walk as _fast_walk
 from ._core.shared_helpers import argument, constant_of, name_bindings, value_behind
 from ._core.source import spelled_out
@@ -250,7 +250,7 @@ def _is_known_gap(qualified: str, modules: frozenset[str]) -> bool:
     return any(m == module or m.endswith("." + module) for m in modules)
 
 
-def _known_gap_findings(call: ast.Call, tree: ast.AST, parents: dict[int, ast.AST], repo_strict: bool, external: frozenset[str]) -> list[tuple[str, str]]:
+def _known_gap_findings(call: ast.Call, tree: ast.AST, parents: "dict[int, Optional[ast.AST]]", repo_strict: bool, external: frozenset[str]) -> list[tuple[str, str]]:
     """The reason is judged as an xfail's. A falsy literal verdict is reported only when nothing guards the call: inside an
     ``if``/``except`` the branch IS the measurement (``if not wired: known_gap(..., gap_closed=False)``), and a closed gap
     simply never reaches the call, so the verdict cannot be wrong."""
@@ -261,7 +261,7 @@ def _known_gap_findings(call: ast.Call, tree: ast.AST, parents: dict[int, ast.AS
     return out
 
 
-def _is_conditional(node: ast.AST, parents: dict[int, ast.AST]) -> bool:
+def _is_conditional(node: ast.AST, parents: "dict[int, Optional[ast.AST]]") -> bool:
     """An imperative ``pytest.skip()`` inside an ``if``/``except`` is a condition on the environment."""
     cur = parents.get(id(node))
     while cur is not None and not isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module)):
@@ -310,7 +310,7 @@ def _find_check(
         if not any(word in text for word in _JUDGED_WORDS):
             return  # every judged construct (xfail, a skip, a known_gap call) spells one of these, under any import alias
         aliases = ImportAliases.from_tree(f.tree)
-        parents = {id(c): n for n in _fast_walk(f.tree) for c in child_nodes(n)}
+        parents = parent_map(f.tree)
         conditional = _conditional_marker_calls(f.tree)
         for node in _fast_walk(f.tree):
             if isinstance(node, ast.Call) and isinstance(parents.get(id(node)), ast.Attribute):
@@ -371,7 +371,7 @@ def _node_findings(
     node: ast.AST,
     tree: ast.AST,
     aliases: ImportAliases,
-    parents: dict[int, ast.AST],
+    parents: "dict[int, Optional[ast.AST]]",
     repo_strict: bool,
     ext: frozenset[str],
     gap_modules: frozenset[str] = frozenset(KNOWN_GAP_MODULES),

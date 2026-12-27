@@ -32,7 +32,8 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import Baseline, Finding, child_nodes, walk
+from ._core import Baseline, Finding, walk
+from ._core.scopes import scope_nodes
 from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import final_name as _final
 from ._core.perfile import FileCheck, checked_per_file, run_check
@@ -80,16 +81,7 @@ def _functions(tree: ast.Module) -> Iterable:
 
 def _own_calls(fn: ast.AST) -> list:
     """Calls in *fn* excluding nested function bodies, in source order."""
-    calls: list = []
-    stack = list(child_nodes(fn))
-    while stack:
-        node = stack.pop()
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
-            continue
-        if isinstance(node, ast.Call):
-            calls.append(node)
-        stack.extend(child_nodes(node))
-    return sorted(calls, key=_pos)
+    return sorted((node for node in scope_nodes(fn) if isinstance(node, ast.Call)), key=_pos)
 
 
 def _sink_path(call: ast.Call, sinks: frozenset) -> Optional[str]:
