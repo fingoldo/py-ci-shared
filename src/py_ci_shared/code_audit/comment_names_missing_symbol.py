@@ -13,11 +13,11 @@ import re
 import threading
 import tokenize
 from collections import OrderedDict
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Optional
 
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt
-from ._batched import corpus_index, merge_sets
 
 __all__ = ["scan_comment_cites_absolute_line", "scan_comment_names_missing_symbol"]
 
@@ -54,27 +54,22 @@ _LINE_CITATION = re.compile(r"\b(?:at |on )?line[s]? (\d+)\b", re.IGNORECASE)
 logger = logging.getLogger(__name__)
 
 
-@corpus_index(merge_sets)
-def _defined_names(root: Path, exclude_dirs: frozenset[str]) -> set[str]:
-    """Every function, class, and method name defined anywhere in the tree, plus imported names and assigned variables."""
+def _defined_names(tree: ast.Module) -> set[str]:
+    """Every function, class, and method name defined in one file, plus imported names and assigned variables."""
     names: set[str] = set()
-    for py in _iter_py_files(root, exclude_dirs):
-        tree = _safe_parse(py)
-        if tree is None:
-            continue
-        for node in walk_tree(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                names.add(node.name)
-            elif isinstance(node, ast.ImportFrom):
-                names.update(a.asname or a.name for a in node.names)
-            elif isinstance(node, ast.Import):
-                names.update((a.asname or a.name).split(".")[-1] for a in node.names)
-            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-                names.add(node.id)
-            elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):
-                names.add(node.attr)  # a callable that an object holds
-            elif isinstance(node, ast.arg):
-                names.add(node.arg)
+    for node in walk_tree(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, ast.ImportFrom):
+            names.update(a.asname or a.name for a in node.names)
+        elif isinstance(node, ast.Import):
+            names.update((a.asname or a.name).split(".")[-1] for a in node.names)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            names.add(node.id)
+        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):
+            names.add(node.attr)  # a callable that an object holds
+        elif isinstance(node, ast.arg):
+            names.add(node.arg)
     return names
 
 
@@ -162,46 +157,51 @@ def scan_comment_names_missing_symbol(
     contain a word. Names defined ANYWHERE in the tree count as resolved, so a comment may cite a
     helper from another module without being flagged.
     """
-    findings: list[Finding] = []
-    known = _defined_names(root, exclude_dirs)
-    if not known:
-        return findings
-
+    known: set[str] = set()
+    cited: "list[tuple[str, str, int, str]]" = []
     for py in _iter_py_files(root, exclude_dirs):
+        tree = _safe_parse(py)
+        if tree is not None:
+            known |= _defined_names(tree)
         rel = py.relative_to(root).as_posix()
-        src_lines = _read_src_lines(py)
-        # A comment or docstring is a substring of the source, so a file whose source carries no
-        # backticked citation anywhere cannot produce a finding -- and skipping it skips the
-        # tokenize pass, by far the most expensive phase here. Only 11 of src/pyutilz's 242 files
-        # contain one, and the gate took this scanner from 1.84 s to 0.57 s for the same findings.
-        if not any(_BACKTICKED_CALL.search(text) for text in src_lines):
-            continue
-        for text, line in _comment_texts(py):
-            reported: set[str] = set()
-            for match in _BACKTICKED_CALL.finditer(text):
-                name = match.group(1)
-                if name in known or name in reported:
-                    continue
-                cite_line = _citation_line(line, text, match.start())
-                if is_line_exempt(src_lines, cite_line, "comment_names_missing_symbol"):
-                    continue
+        cited.extend((name, rel, line, snippet) for name, line, snippet in _cited_calls(py))
+    if not known:
+        return []
+    return [
+        Finding(
+            check="comment_names_missing_symbol",
+            severity="Low",
+            file=rel,
+            line=line,
+            snippet=snippet,
+            detail=(
+                f"prose here cites `{name}()`, which is defined nowhere in this tree. "
+                "A pointer that has rotted still reads as authoritative -- one such "
+                "comment was the accepted mitigation for an earlier finding, and named "
+                "a helper that had been renamed."
+            ),
+        )
+        for name, rel, line, snippet in cited
+        if name not in known
+    ]
+
+
+def _cited_calls(py: Path) -> "Iterator[tuple[str, int, str]]":
+    """``(name, line, text of the line)`` for each backticked call that the comments and docstrings of a file cite: once per comment, exempt lines left out."""
+    src_lines = _read_src_lines(py)
+    # A comment or docstring is a substring of the source, so a file whose source carries no
+    # backticked citation anywhere cannot produce a finding -- and skipping it skips the
+    # tokenize pass, by far the most expensive phase here. Only 11 of src/pyutilz's 242 files
+    # contain one, and the gate took this scanner from 1.84 s to 0.57 s for the same findings.
+    if not any(_BACKTICKED_CALL.search(text) for text in src_lines):
+        return
+    for text, line in _comment_texts(py):
+        reported: set[str] = set()
+        for match in _BACKTICKED_CALL.finditer(text):
+            name, cite_line = match.group(1), _citation_line(line, text, match.start())
+            if name not in reported and not is_line_exempt(src_lines, cite_line, "comment_names_missing_symbol"):
                 reported.add(name)
-                findings.append(
-                    Finding(
-                        check="comment_names_missing_symbol",
-                        severity="Low",
-                        file=rel,
-                        line=cite_line,
-                        snippet=_line_text(src_lines, cite_line),
-                        detail=(
-                            f"prose here cites `{name}()`, which is defined nowhere in this tree. "
-                            "A pointer that has rotted still reads as authoritative -- one such "
-                            "comment was the accepted mitigation for an earlier finding, and named "
-                            "a helper that had been renamed."
-                        ),
-                    )
-                )
-    return findings
+                yield name, cite_line, _line_text(src_lines, cite_line)
 
 
 def scan_comment_cites_absolute_line(

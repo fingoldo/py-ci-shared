@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Iterator
 from pathlib import Path
+from typing import NamedTuple
 
+from .._core.node_index import nodes_of
 from .._core.shared_helpers import assigned_names, final_name, head_name
 from ._class_bases import ClassFamilies
 from ._base import (
@@ -190,58 +193,75 @@ def _lines_under_a_lock(func: ast.AST) -> set[int]:
     return protected
 
 
-def _owners_of_accumulators(files: ParsedFiles, root: Path, called: set[str]) -> dict[str, list[tuple[str, str]]]:
-    """Every function that keys an accumulator by one of its own parameters, per structure.
+def _names_an_accumulator(text: str) -> bool:
+    """Whether *text*, in lower case, carries one of the words that an accumulator goes by."""
+    return any(hint in text for hint in _ACCUMULATOR_HINTS)
 
-    A list, not one winner: a module routinely carries a batched sibling (`_inc_stat` and
-    `_inc_stats`), and treating a second parameter-keyed writer as ambiguous discarded both.
-    """
-    owners: dict[str, list[tuple[str, str]]] = {}
-    for py, tree in files:
-        rel, lines = py.relative_to(root).as_posix(), _read_src_lines(py)
-        # An owner writes a structure whose name carries an accumulator hint, and that name is written out in the function's own source: a module or a
-        # function whose text holds no hint cannot be one, so it is not walked.
-        module_text = "\n".join(lines).lower()
-        if not any(hint in module_text for hint in _ACCUMULATOR_HINTS):
-            continue
+
+class _Accumulation(NamedTuple):
+    """A function that accumulates into a structure outside a lock; whether it goes around a helper only the whole tree tells."""
+
+    function: str
+    structure: str
+    file: str
+    line: int
+    snippet: str
+
+
+class _Tree:
+    """What the rule needs of all files, collected file by file."""
+
+    def __init__(self) -> None:
+        # Every name called ANYWHERE in the tree. Per-file was wrong: `_inc_stat` is defined in a mixin
+        # and called only from its siblings, so its own file never mentions it and the helper was
+        # skipped as uncalled -- on the exact defect this rule was written for.
+        self.called: set[str] = set()
+        #: Every function that keys an accumulator by one of its own parameters, per structure, with its file.
+        #: A list, not one winner: a module routinely carries a batched sibling (`_inc_stat` and
+        #: `_inc_stats`), and treating a second parameter-keyed writer as ambiguous discarded both.
+        self.owners: dict[str, list[tuple[str, str]]] = {}
+        self.accumulations: "list[_Accumulation]" = []
+        self.bases: dict[str, set[str]] = {}
+        self.methods: dict[tuple[str, str], set[str]] = {}  # (file, method name) -> classes that define it
+        self.created: dict[str, set[str]] = {}  # class -> attributes it creates itself
+
+    def add(self, rel: str, tree: ast.Module, lines: list[str]) -> None:
+        self.called |= _called_names(tree)
+        for cls in nodes_of(tree, ast.ClassDef):
+            self._add_class(rel, cls)
+        # The name of the structure carries an accumulator hint and is written out in the function's own source: a module or a
+        # function whose text holds no hint has no such structure, so it is not walked.
+        if not _names_an_accumulator("\n".join(lines).lower()):
+            return
         module_level = _module_assigned_names(tree)
-        for func in walk_tree(tree):
-            if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            if _is_setup(func.name) or func.name not in called:
-                continue
-            body_text = "\n".join(lines[func.lineno - 1 : getattr(func, "end_lineno", None) or len(lines)]).lower()
-            if not any(hint in body_text for hint in _ACCUMULATOR_HINTS):
+        for func in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
+            if _is_setup(func.name) or not _names_an_accumulator("\n".join(lines[func.lineno - 1 : func.end_lineno or len(lines)]).lower()):
                 continue
             written = _mutated_structures(func, module_level)
-            if len(written) != 1:
-                continue
-            structure = next(iter(written))
-            if not any(hint in structure.lower() for hint in _ACCUMULATOR_HINTS):
-                continue
-            if _keys_by_parameter(func, structure):
-                owners.setdefault(structure, []).append((func.name, rel))
-    return owners
+            accumulators = sorted(name for name in written if _names_an_accumulator(name.lower()))
+            if len(written) == 1 and accumulators and _keys_by_parameter(func, accumulators[0]):
+                self.owners.setdefault(accumulators[0], []).append((func.name, rel))
+            # A test arranging `c.stats["count_queries"] = 0` before asserting on it is building a
+            # fixture, not bypassing an accumulator -- five of this rule's nine surviving hits were
+            # exactly that, and reporting them would teach readers to skim the rest.
+            if accumulators and not is_test_file(rel):
+                self._add_accumulations(func, accumulators, rel, lines)
 
+    def _add_class(self, rel: str, cls: ast.ClassDef) -> None:
+        self.bases.setdefault(cls.name, set()).update(final_name(base) or "" for base in cls.bases)
+        for method in cls.body:
+            if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                self.methods.setdefault((rel, method.name), set()).add(cls.name)
+                if method.name in ("__init__", "__post_init__"):
+                    stored = (node for node in walk_nodes(method) if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store))
+                    self.created.setdefault(cls.name, set()).update(node.attr for node in stored if head_name(node) == "self")
 
-def _classes(files: ParsedFiles, root: Path) -> "tuple[ClassFamilies, dict[tuple[str, str], set[str]], dict[str, set[str]]]":
-    """The families of the tree's classes, ``{(file, method name) -> classes that define it}`` and ``{class -> attributes it creates itself}``."""
-    bases: dict[str, set[str]] = {}
-    methods: dict[tuple[str, str], set[str]] = {}
-    created: dict[str, set[str]] = {}
-    for py, tree in files:
-        rel = py.relative_to(root).as_posix()
-        for cls in walk_tree(tree):
-            if not isinstance(cls, ast.ClassDef):
-                continue
-            bases.setdefault(cls.name, set()).update(final_name(base) or "" for base in cls.bases)
-            for method in cls.body:
-                if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    methods.setdefault((rel, method.name), set()).add(cls.name)
-                    if method.name in ("__init__", "__post_init__"):
-                        stored = (node for node in walk_nodes(method) if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store))
-                        created.setdefault(cls.name, set()).update(node.attr for node in stored if head_name(node) == "self")
-    return ClassFamilies(bases), methods, created
+    def _add_accumulations(self, func: "ast.FunctionDef | ast.AsyncFunctionDef", structures: list[str], rel: str, lines: list[str]) -> None:
+        protected = _lines_under_a_lock(func)
+        for structure in structures:
+            line = _first_bypass(func, structure, protected)
+            if line is not None:
+                self.accumulations.append(_Accumulation(func.name, structure, rel, line, _line_text(lines, line)))
 
 
 def _can_use(writer: "set[str]", owner: "set[str]", families: ClassFamilies, has_its_own: bool) -> bool:
@@ -250,52 +270,35 @@ def _can_use(writer: "set[str]", owner: "set[str]", families: ClassFamilies, has
     return not has_its_own or not owner or any(theirs in families.family(mine) for mine in writer for theirs in owner)
 
 
-def _bypasses_in(
-    rel: str,
-    tree: ast.Module,
-    src_lines: list[str],
-    owners: dict[str, list[tuple[str, str]]],
-    classes: "tuple[ClassFamilies, dict[tuple[str, str], set[str]], dict[str, set[str]]]",
-) -> list[Finding]:
-    """Every site in this module that accumulates into an owned structure without its helper."""
-    findings: list[Finding] = []
-    module_level = _module_assigned_names(tree)
-    for func in walk_tree(tree):
-        if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)) or _is_setup(func.name):
+def _bypasses(tree: _Tree) -> "Iterator[Finding]":
+    """Every site that accumulates into an owned structure without its helper."""
+    owners = {structure: [owner for owner in found if owner[0] in tree.called] for structure, found in tree.owners.items()}
+    families = ClassFamilies(tree.bases)
+    for function, structure, rel, line, snippet in tree.accumulations:
+        mine = tree.methods.get((rel, function), set())
+        own = any(structure in tree.created.get(cls, ()) for cls in mine)
+        entry = [(name, file) for name, file in owners.get(structure, []) if _can_use(mine, tree.methods.get((file, name), set()), families, own)]
+        # (file, name), not the bare name: a same-named helper in an unrelated module must not
+        # suppress a genuine bypass here.
+        if not entry or (function, rel) in entry:
             continue
-        protected = _lines_under_a_lock(func)
-        for structure in sorted(_mutated_structures(func, module_level)):
-            families, methods, created = classes
-            mine = methods.get((rel, func.name), set())
-            own = any(structure.rpartition(".")[2] in created.get(cls, ()) for cls in mine)
-            entry = [(name, file) for name, file in owners.get(structure, []) if _can_use(mine, methods.get((file, name), set()), families, own)]
-            # (file, name), not the bare name: a same-named helper in an unrelated module must not
-            # suppress a genuine bypass here.
-            if not entry or any(name == func.name and owner_file == rel for name, owner_file in entry):
-                continue
-            site = _first_bypass(func, structure, protected)
-            if site is None:
-                continue
-            named = ", ".join(f"`{name}`" for name, _file in entry)
-            owns, they, are, keys = ("own", "they", "are", "key") if len(entry) > 1 else ("owns", "it", "is", "keys")
-            findings.append(
-                Finding(
-                    check="accumulator_helper_bypassed",
-                    severity="P2",
-                    file=rel,
-                    line=site,
-                    snippet=_line_text(src_lines, site),
-                    detail=(
-                        f"`{func.name}` accumulates into `{structure}` directly, while {named} "
-                        f"({entry[0][1]}) {owns} it -- {they} {are} what {keys} the accumulator by an "
-                        "argument. Whatever they do on the way in (registering the key, clamping, "
-                        "locking) this write skips, and an unregistered key reached production as "
-                        "a KeyError exactly this way. Route it through the helper, or say why "
-                        "this site cannot."
-                    ),
-                )
-            )
-    return findings
+        named = ", ".join(f"`{name}`" for name, _file in entry)
+        owns, they, are, keys = ("own", "they", "are", "key") if len(entry) > 1 else ("owns", "it", "is", "keys")
+        yield Finding(
+            check="accumulator_helper_bypassed",
+            severity="P2",
+            file=rel,
+            line=line,
+            snippet=snippet,
+            detail=(
+                f"`{function}` accumulates into `{structure}` directly, while {named} "
+                f"({entry[0][1]}) {owns} it -- {they} {are} what {keys} the accumulator by an "
+                "argument. Whatever they do on the way in (registering the key, clamping, "
+                "locking) this write skips, and an unregistered key reached production as "
+                "a KeyError exactly this way. Route it through the helper, or say why "
+                "this site cannot."
+            ),
+        )
 
 
 def _first_bypass(func: ast.AST, structure: str, protected: set[int]) -> int | None:
@@ -319,33 +322,12 @@ def scan_accumulator_helper_bypassed(
     production as a `KeyError`: the key had never been declared, because the writers that would
     have declared it bypassed the helper.
 
-    Package-wide in two passes, because a mixin splits the accumulator from its writers across
+    Package-wide, because a mixin splits the accumulator from its writers across
     files: `_inc_stat` in one mixin and the direct `self.stats[...] += ...` writes in its sibling.
     A per-file rule saw a helper with no bypasses and bypasses with no helper, and so reported
     nothing on the very defect it was written for.
     """
-    files = ParsedFiles(root, exclude_dirs)
-
-    # Every name called ANYWHERE in the tree. Per-file was wrong: `_inc_stat` is defined in a mixin
-    # and called only from its siblings, so its own file never mentions it and the helper was
-    # skipped as uncalled -- on the exact defect this rule was written for.
-    called: set[str] = set()
-    for _py, tree in files:
-        called |= _called_names(tree)
-
-    owners = _owners_of_accumulators(files, root, called)
-    if not owners:
-        return []
-    classes = _classes(files, root)
-
-    findings: list[Finding] = []
-    for py, tree in files:
-        rel = py.relative_to(root).as_posix()
-        # A test arranging `c.stats["count_queries"] = 0` before asserting on it is building a
-        # fixture, not bypassing an accumulator -- five of this rule's nine surviving hits were
-        # exactly that, and reporting them would teach readers to skim the rest.
-        # A test module's direct writes are fixture setup, not a bypassed accumulator.
-        if is_test_file(rel):
-            continue
-        findings.extend(_bypasses_in(rel, tree, _read_src_lines(py), owners, classes))
-    return findings
+    seen = _Tree()
+    for py, tree in ParsedFiles(root, exclude_dirs):
+        seen.add(py.relative_to(root).as_posix(), tree, _read_src_lines(py))
+    return list(_bypasses(seen))

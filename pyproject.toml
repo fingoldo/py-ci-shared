@@ -36,7 +36,9 @@ classifiers = [
 # passed). `gate_config_honesty`, `gate_integrity` and `ignore_ratchet` each parse a pre-commit
 # config or a workflow with an unconditional `import yaml`, so a consumer that does not already
 # happen to have it gets an import error from the check instead of a finding.
-dependencies = ["tomli>=2.0; python_version < '3.11'", "PyYAML>=6.0"]
+# greenlet keeps the gates and the audit scanners in step over the files, so each file is parsed once for all of them. Without it they run one after
+# another and a repository larger than the parse cache is parsed again by each one.
+dependencies = ["tomli>=2.0; python_version < '3.11'", "PyYAML>=6.0", "greenlet>=2.0; platform_python_implementation == 'CPython'"]
 
 [project.optional-dependencies]
 dev = [
@@ -69,8 +71,6 @@ dev = [
     # were never exercised.
     "pre-commit>=3.0",
     "numpy>=1.22",
-    # SharedPass steps gates that have no per-file form in greenlets; without it they run one after another and those tests skip.
-    "greenlet>=2.0",
     # njit_twin_parity's real-dispatcher tests compile a kernel and compare it with its py_func; without numba they skip (the fake-dispatcher tests still run).
     "numba>=0.58",
     # 2.1.0 was published with a duplicate extra in its pyproject, which uv refuses to build from the sdist.

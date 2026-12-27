@@ -125,45 +125,37 @@ def _sentinel_returners_in(tree: ast.Module, rel: str) -> dict[str, tuple[str, o
     return out
 
 
-def _guard_mismatch_findings(
-    py: Path,
-    tree: ast.Module,
-    rel: str,
-    sentinel_returners: dict[str, tuple[str, object, int]],
-) -> list[Finding]:
-    """Findings for the ``is None`` guards in one file whose guarded name comes from a sentinel returner."""
+def _guards_on_call_results(py: Path, tree: ast.Module, rel: str) -> "list[tuple[str, str, str, int, str]]":
+    """``(callee, name, file, line, snippet)`` for the ``is None`` guards in one file whose guarded name comes from a call: the first name of each callee, unless exempt."""
     guards = _is_none_guards(tree)
     if not guards:
         return []
-    assigned = _assigned_from_call(tree)
     src_lines = _read_src_lines(py)
-    out: list[Finding] = []
-    for callee, names in sorted(assigned.items()):
-        if callee not in sentinel_returners:
-            continue
-        guarded = sorted(names & set(guards))
-        if not guarded:
-            continue
-        name = guarded[0]
-        if is_line_exempt(src_lines, guards[name], "sentinel_guard_mismatch"):
-            continue
-        where, value, ret_line = sentinel_returners[callee]
-        out.append(
-            Finding(
-                check="sentinel_guard_mismatch",
-                severity="P1",
-                file=rel,
-                line=guards[name],
-                snippet=_line_text(src_lines, guards[name]),
-                detail=(
-                    f"`{name}` comes from `{callee}`, which returns {value!r} from an except "
-                    f"handler ({where}:{ret_line}) and never returns None -- so this `is None` "
-                    "guard cannot see the failure, and it reads as a legitimate value. Return "
-                    "None for the failure, or test for the sentinel the function actually uses."
-                ),
-            )
-        )
+    out: "list[tuple[str, str, str, int, str]]" = []
+    for callee, names in sorted(_assigned_from_call(tree).items()):
+        name = min(names & set(guards), default=None)
+        if name is not None and not is_line_exempt(src_lines, guards[name], "sentinel_guard_mismatch"):
+            out.append((callee, name, rel, guards[name], _line_text(src_lines, guards[name])))
     return out
+
+
+def _guard_mismatch_finding(guard: "tuple[str, str, str, int, str]", returned: "tuple[str, object, int]") -> Finding:
+    """The finding for one ``is None`` guard on the result of a function that returns a falsy sentinel from except."""
+    callee, name, rel, line, snippet = guard
+    where, value, ret_line = returned
+    return Finding(
+        check="sentinel_guard_mismatch",
+        severity="P1",
+        file=rel,
+        line=line,
+        snippet=snippet,
+        detail=(
+            f"`{name}` comes from `{callee}`, which returns {value!r} from an except "
+            f"handler ({where}:{ret_line}) and never returns None -- so this `is None` "
+            "guard cannot see the failure, and it reads as a legitimate value. Return "
+            "None for the failure, or test for the sentinel the function actually uses."
+        ),
+    )
 
 
 def scan_sentinel_guard_mismatch(
@@ -180,16 +172,10 @@ def scan_sentinel_guard_mismatch(
     a real outcome and the falsy return is a second, deliberate answer. That is the shape the
     audited codebase chose twice on purpose.
     """
-    findings: list[Finding] = []
-
     sentinel_returners: dict[str, tuple[str, object, int]] = {}
-    files = ParsedFiles(root, exclude_dirs)
-    for py, tree in files:
-        sentinel_returners.update(_sentinel_returners_in(tree, py.relative_to(root).as_posix()))
-
-    if not sentinel_returners:
-        return findings
-
-    for py, tree in files:
-        findings.extend(_guard_mismatch_findings(py, tree, py.relative_to(root).as_posix(), sentinel_returners))
-    return findings
+    guards: "list[tuple[str, str, str, int, str]]" = []
+    for py, tree in ParsedFiles(root, exclude_dirs):
+        rel = py.relative_to(root).as_posix()
+        sentinel_returners.update(_sentinel_returners_in(tree, rel))
+        guards.extend(_guards_on_call_results(py, tree, rel))
+    return [_guard_mismatch_finding(guard, sentinel_returners[guard[0]]) for guard in guards if guard[0] in sentinel_returners]

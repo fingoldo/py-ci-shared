@@ -6,6 +6,7 @@ import ast
 from pathlib import Path
 
 from .._core.aliases import ImportAliases
+from .._core.node_index import nodes_of
 from .._core.shared_helpers import bindings, stored_targets
 from ._base import walk_tree, ParsedFiles, Finding, is_cached, _DEFAULT_EXCLUDE_DIRS, _line_text, _read_src_lines, walk_nodes, child_nodes
 
@@ -166,8 +167,8 @@ def _per_call_findings_for_class(node: ast.ClassDef, rel: str, src_lines: list[s
     return findings
 
 
-def _collect_shared_class_names(files: ParsedFiles) -> set[str]:
-    """Class names whose instances are SHARED rather than constructed per use.
+def _shared_class_names_in(tree: ast.Module, aliases: ImportAliases) -> set[str]:
+    """Class names that one file shows to have SHARED instances rather than ones constructed per use.
 
     Three signals, all read off the tree itself rather than assumed:
 
@@ -180,15 +181,7 @@ def _collect_shared_class_names(files: ParsedFiles) -> set[str]:
     Signal 3 is what makes the check see provider classes at all: nothing ever writes
     ``_provider_cache[key] = OpenRouterProvider(...)`` literally.
     """
-    shared: set[str] = set()
-    class_bases: list[tuple[str, list[str]]] = []
-    for _py, tree in files:
-        aliases = ImportAliases.from_tree(tree)
-        shared |= _shared_from_stores_and_caches(tree, aliases)
-        shared |= _registry_container_names(tree)
-        class_bases.extend((node.name, list(filter(None, map(aliases.called, node.bases)))) for node in walk_tree(tree) if isinstance(node, ast.ClassDef))
-    _inherit_shared_bases(class_bases, shared)
-    return shared
+    return _shared_from_stores_and_caches(tree, aliases) | _registry_container_names(tree)
 
 
 def scan_per_call_state_on_shared_instance(
@@ -211,19 +204,21 @@ def scan_per_call_state_on_shared_instance(
        (``last_*`` / ``current_*``) - either is enough, since a write-only per-call attribute is
        still misattributed the moment anything reads it;
     3. no lock-shaped ``with``/``async with`` guards the assignment;
-    4. the class's instances are shared (see :func:`_collect_shared_class_names`).
+    4. the class's instances are shared (see :func:`_shared_class_names_in`; the bases of a shared class are shared too).
 
     Severity: P2, and the check is opt-in rather than part of the default sweep. Lexical lock
     detection under-reports a lock held by the caller, and a provider that is single-caller by
     contract is a legitimate exception - so this produces a triage list to read, not a verdict.
     """
-    findings: list[Finding] = []
-    files = ParsedFiles(root, exclude_dirs)
-    shared_names = _collect_shared_class_names(files)
-    for py, tree in files:
-        src_lines = _read_src_lines(py)
+    shared_names: set[str] = set()
+    class_bases: list[tuple[str, list[str]]] = []
+    found: "list[tuple[str, list[Finding]]]" = []  # what each class would report if its instances were shared, which only the whole tree tells
+    for py, tree in ParsedFiles(root, exclude_dirs):
+        aliases = ImportAliases.from_tree(tree)
+        shared_names |= _shared_class_names_in(tree, aliases)
         rel = py.relative_to(root).as_posix()
-        for node in walk_tree(tree):
-            if isinstance(node, ast.ClassDef) and node.name in shared_names:
-                findings.extend(_per_call_findings_for_class(node, rel, src_lines))
-    return findings
+        for node in nodes_of(tree, ast.ClassDef):
+            class_bases.append((node.name, list(filter(None, map(aliases.called, node.bases)))))
+            found.append((node.name, _per_call_findings_for_class(node, rel, _read_src_lines(py))))
+    _inherit_shared_bases(class_bases, shared_names)
+    return [finding for name, findings in found if name in shared_names for finding in findings]

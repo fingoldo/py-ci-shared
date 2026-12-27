@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Iterator
 from pathlib import Path
 
 from .._core.shared_helpers import assigned_names, constant_of
@@ -71,8 +72,8 @@ def _all_bindings(tree: ast.Module) -> tuple[dict[str, int], set[str]]:
     return counts, params
 
 
-def _externally_written_names(files: ParsedFiles, root: Path) -> tuple[set[str], dict[str, set[str]]]:
-    """Names any file in the tree writes from OUTSIDE the module that defines them.
+def _collect_external_write(node: ast.AST, written: set[str], subscript_keys: set[str], tree: ast.Module) -> None:
+    """Record the names one AST node writes from OUTSIDE the module that defines them.
 
     A module-level name in Python is never truly fixed: another file can rebind it by attribute
     (`kernels._RADIX_THREADS_OVERRIDE = 256`), through the module's `globals()` dict
@@ -80,17 +81,6 @@ def _externally_written_names(files: ParsedFiles, root: Path) -> tuple[set[str],
     visible to a walk of the defining module, which is why this rule has to be package-wide --
     scoped to one module it reported four constants that a sibling file sets on every run.
     """
-    written: set[str] = set()
-    subscript_keys: dict[str, set[str]] = {}
-    for py, tree in files:
-        rel = py.relative_to(root).as_posix()
-        for node in walk_tree(tree):
-            _collect_external_write(rel, node, written, subscript_keys, tree)
-    return written, subscript_keys
-
-
-def _collect_external_write(rel: str, node: ast.AST, written: set[str], subscript_keys: dict[str, set[str]], tree: ast.Module) -> None:
-    """Record the names one AST node writes from outside its defining module."""
     if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
         written.add(node.attr)
     elif isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store):
@@ -99,7 +89,7 @@ def _collect_external_write(rel: str, node: ast.AST, written: set[str], subscrip
             # Per FILE. A string-keyed store is evidence about a name only where the two can
             # plausibly be the same thing; collected package-wide, `d['_ENABLED'] = 1` in an
             # unrelated module silenced `if _ENABLED:` everywhere.
-            subscript_keys.setdefault(rel, set()).add(index.value)
+            subscript_keys.add(index.value)
     elif isinstance(node, ast.Call):
         _collect_call_writes(node, written, tree)
 
@@ -167,44 +157,43 @@ def scan_guard_decidable_from_constants(
     Only names bound exactly once at module level, to a literal, and rebindable by nothing -- not
     by a `global`, not by an import, not by a second assignment -- are treated as constants.
     """
-    findings: list[Finding] = []
-    files = ParsedFiles(root, exclude_dirs)
-    externally_written, subscript_keys = _externally_written_names(files, root)
-
-    for py, tree in files:
-        rel = py.relative_to(root).as_posix()
-        excluded = externally_written | subscript_keys.get(rel, set())
-        constants = {n: v for n, v in _fixed_private_literals(tree).items() if n not in excluded}
-        if not constants:
-            continue
-        src_lines = _read_src_lines(py)
-
+    written: set[str] = set()
+    found: "list[tuple[str, Finding]]" = []  # the constant that decides a guard, and the finding, which stands if no file writes that name
+    for py, tree in ParsedFiles(root, exclude_dirs):
+        subscript_keys: set[str] = set()
         for node in walk_tree(tree):
-            if not isinstance(node, (ast.If, ast.IfExp)):
-                continue
-            name = _decided_by(node.test, constants)
-            if name is None:
-                continue
-            guard_line = node.test.lineno if isinstance(node, ast.IfExp) else node.lineno
-            # No exemption for `if TYPE_CHECKING:` or `__debug__`, which an earlier draft carried:
-            # the private-name restriction above already makes both unreachable here, and a guard
-            # that cannot fire reads as protection this rule does not actually have.
-            findings.append(
-                Finding(
-                    check="guard_decidable_from_constants",
-                    severity="P2",
-                    file=rel,
-                    # An `IfExp`'s own lineno is the start of the VALUE expression, which for a
-                    # multi-line ternary is a different line from the test.
-                    line=guard_line,
-                    snippet=_line_text(src_lines, guard_line),
-                    detail=(
-                        f"this condition is already decided at import time: `{name}` is bound once "
-                        f"in this module to the literal {constants[name]!r} and nothing can rebind "
-                        "it. One arm is dead code no test can reach, while the guard reads as a "
-                        "runtime decision. Remove the branch, or make the constant genuinely "
-                        "configurable."
-                    ),
-                )
-            )
-    return findings
+            _collect_external_write(node, written, subscript_keys, tree)
+        constants = {n: v for n, v in _fixed_private_literals(tree).items() if n not in subscript_keys}
+        if constants:
+            found.extend(_guards_decided_by(constants, tree, py.relative_to(root).as_posix(), _read_src_lines(py)))
+    return [finding for name, finding in found if name not in written]
+
+
+def _guards_decided_by(constants: dict[str, object], tree: ast.Module, rel: str, src_lines: list[str]) -> "Iterator[tuple[str, Finding]]":
+    """``(name, finding)`` for each condition of a file that one of its *constants* already decides."""
+    for node in walk_tree(tree):
+        if not isinstance(node, (ast.If, ast.IfExp)):
+            continue
+        name = _decided_by(node.test, constants)
+        if name is None:
+            continue
+        # An `IfExp`'s own lineno is the start of the VALUE expression, which for a
+        # multi-line ternary is a different line from the test.
+        guard_line = node.test.lineno if isinstance(node, ast.IfExp) else node.lineno
+        # No exemption for `if TYPE_CHECKING:` or `__debug__`, which an earlier draft carried:
+        # the private-name restriction above already makes both unreachable here, and a guard
+        # that cannot fire reads as protection this rule does not actually have.
+        yield name, Finding(
+            check="guard_decidable_from_constants",
+            severity="P2",
+            file=rel,
+            line=guard_line,
+            snippet=_line_text(src_lines, guard_line),
+            detail=(
+                f"this condition is already decided at import time: `{name}` is bound once "
+                f"in this module to the literal {constants[name]!r} and nothing can rebind "
+                "it. One arm is dead code no test can reach, while the guard reads as a "
+                "runtime decision. Remove the branch, or make the constant genuinely "
+                "configurable."
+            ),
+        )

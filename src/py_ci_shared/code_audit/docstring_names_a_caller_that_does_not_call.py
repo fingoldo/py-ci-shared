@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import ast
 import re
+from collections.abc import Iterator
 from pathlib import Path
 
 from .._core.aliases import ImportAliases
-from ._base import walk_tree, ParsedFiles, _DEFAULT_EXCLUDE_DIRS, Finding, _line_text, _read_src_lines, walk_nodes
+from .._core.node_index import nodes_of
+from ._base import ParsedFiles, _DEFAULT_EXCLUDE_DIRS, Finding, _line_text, _read_src_lines, walk_nodes
 
 __all__ = ["scan_docstring_names_a_caller_that_does_not_call"]
 
@@ -54,8 +56,8 @@ def _documented_callers(text: str) -> set[str]:
     return {match.group("quoted") or match.group("bare") for match in claims}
 
 
-def _calls_made_by(func: ast.AST) -> set[str]:
-    """Every name this function calls, bare or through an attribute."""
+def _calls_made_by(func: ast.AST, aliases: ImportAliases) -> set[str]:
+    """Every name this function calls, bare or through an attribute, as written and as imported."""
     called: set[str] = set()
     for node in walk_nodes(func):
         if not isinstance(node, ast.Call):
@@ -64,6 +66,9 @@ def _calls_made_by(func: ast.AST) -> set[str]:
             called.add(node.func.id)
         elif isinstance(node.func, ast.Attribute):
             called.add(node.func.attr)
+        imported = aliases.called(node)
+        if imported:
+            called.add(imported)
     return called
 
 
@@ -74,51 +79,26 @@ def _names_used_by(func: "ast.FunctionDef | ast.AsyncFunctionDef", aliases: Impo
     return written | {qualified.rpartition(".")[2] for qualified in map(aliases.qualified_name, read) if qualified}
 
 
-def _call_graph(files: ParsedFiles) -> tuple[dict[str, set[str]], set[str]]:
-    """(function name -> names it uses, union of every name called anywhere) across the tree."""
-    calls_by_function: dict[str, set[str]] = {}
-    called_anywhere: set[str] = set()
-    for _py, tree in files:
-        aliases = ImportAliases.from_tree(tree)
-        for node in walk_tree(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                made = _calls_made_by(node)
-                calls_by_function.setdefault(node.name, set()).update(_names_used_by(node, aliases))
-                called_anywhere |= made
-                called_anywhere |= {called for call in walk_nodes(node) if isinstance(call, ast.Call) for called in [aliases.called(call)] if called}
-    return calls_by_function, called_anywhere
-
-
-def _mismatched_caller_findings(
-    func: ast.FunctionDef | ast.AsyncFunctionDef, rel: str, src_lines: list[str], calls_by_function: dict[str, set[str]]
-) -> list[Finding]:
-    """Findings for one function whose docstring names a caller that does not call it."""
+def _mismatched_caller_findings(func: ast.FunctionDef | ast.AsyncFunctionDef, rel: str, py: Path) -> "Iterator[tuple[str, str, Finding]]":
+    """``(function, claimed caller, finding)`` for each caller that the docstring of one function names; the finding stands if that caller does not call it."""
     doc = ast.get_docstring(func)
-    if not doc:
-        return []
-    findings: list[Finding] = []
-    for claimed in sorted(_documented_callers(doc)):
-        if claimed == func.name or claimed not in calls_by_function:
+    for claimed in sorted(_documented_callers(doc)) if doc else ():
+        if claimed == func.name:
             continue
-        if func.name in calls_by_function[claimed]:
-            continue
-        findings.append(
-            Finding(
-                check="docstring_names_a_caller_that_does_not_call",
-                severity="P2",
-                file=rel,
-                line=func.lineno,
-                snippet=_line_text(src_lines, func.lineno),
-                detail=(
-                    f"this docstring says `{func.name}` is called from `{claimed}`, and "
-                    f"`{claimed}` contains no call to it. A pointer this specific is "
-                    "trusted completely and checked by nobody: a reader who doubts the "
-                    f"behaviour goes to `{claimed}`, finds nothing, and concludes they "
-                    "misread the docstring. Name the real caller, or drop the sentence."
-                ),
-            )
+        yield func.name, claimed, Finding(
+            check="docstring_names_a_caller_that_does_not_call",
+            severity="P2",
+            file=rel,
+            line=func.lineno,
+            snippet=_line_text(_read_src_lines(py), func.lineno),
+            detail=(
+                f"this docstring says `{func.name}` is called from `{claimed}`, and "
+                f"`{claimed}` contains no call to it. A pointer this specific is "
+                "trusted completely and checked by nobody: a reader who doubts the "
+                f"behaviour goes to `{claimed}`, finds nothing, and concludes they "
+                "misread the docstring. Name the real caller, or drop the sentence."
+            ),
         )
-    return findings
 
 
 def scan_docstring_names_a_caller_that_does_not_call(
@@ -137,15 +117,14 @@ def scan_docstring_names_a_caller_that_does_not_call(
     finding) and the documented function must be called by something (otherwise the interesting
     finding is that it is dead).
     """
-    findings: list[Finding] = []
-    files = ParsedFiles(root, exclude_dirs)
-    calls_by_function, called_anywhere = _call_graph(files)
-    for py, tree in files:
-        rel, src_lines = py.relative_to(root).as_posix(), _read_src_lines(py)
-        for func in walk_tree(tree):
-            if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            if func.name not in called_anywhere:
-                continue
-            findings.extend(_mismatched_caller_findings(func, rel, src_lines, calls_by_function))
-    return findings
+    claims: "list[tuple[str, str, Finding]]" = []
+    uses: dict[str, set[str]] = {}  # function name -> names it uses
+    called_anywhere: set[str] = set()
+    for py, tree in ParsedFiles(root, exclude_dirs):
+        rel = py.relative_to(root).as_posix()
+        aliases = ImportAliases.from_tree(tree)
+        for func in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
+            uses.setdefault(func.name, set()).update(_names_used_by(func, aliases))
+            called_anywhere |= _calls_made_by(func, aliases)
+            claims.extend(_mismatched_caller_findings(func, rel, py))
+    return [finding for name, claimed, finding in claims if name in called_anywhere and claimed in uses and name not in uses[claimed]]

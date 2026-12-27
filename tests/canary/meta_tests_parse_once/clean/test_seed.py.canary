@@ -1,0 +1,5 @@
+import ast
+
+
+def tree():
+    return ast.parse("x = 1")

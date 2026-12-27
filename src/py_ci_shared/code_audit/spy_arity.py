@@ -1,15 +1,17 @@
 """(internal) part of py_ci_shared.code_audit; see package __init__ for docs."""
+
 from __future__ import annotations
 
 import ast
+from collections.abc import Iterator
 from pathlib import Path
+from typing import NamedTuple
 
 from .._core.aliases import ImportAliases
 from .._core.node_index import nodes_of
 from .._core.shared_helpers import head_name, module_statements
 from .._patch_calls import StandIn, stand_ins
-from ._base import walk_tree, Finding, is_test_file, _DEFAULT_EXCLUDE_DIRS, _dotted_module_path, _iter_py_files, _line_text, _read_src_lines, _safe_parse
-from ._batched import corpus_index, merge_max_by_key
+from ._base import Finding, is_test_file, _DEFAULT_EXCLUDE_DIRS, _dotted_module_path, _iter_py_files, _line_text, _read_src_lines, _safe_parse
 from .._patch_calls import patched_name
 
 __all__ = ["scan_stale_test_spy_arity"]
@@ -61,9 +63,8 @@ def _patched_as(node: ast.Call, own_module: str, own_names: set[str], aliases: I
     return aliases.qualified_name(node) if aliases.is_imported(head_name(node.func) or "") else None
 
 
-@corpus_index(merge_max_by_key)
-def _collect_prod_call_max(root: Path, exclude_dirs: frozenset[str]) -> dict[str, int]:
-    """Pass 1: the name to patch for a production call -> max positional args seen at any call that this patch reaches.
+def _add_prod_calls(tree: ast.Module, rel: str, calls: "dict[str, dict[str, int]]") -> None:
+    """Add the calls of one production file to *calls*: last name -> name to patch -> max positional args seen at any call that this patch reaches.
 
     Keyed by the QUALIFIED name (``pkg.mod.build_rows``), not by the bare short name. Keying on the
     short name let an unrelated ``Other.build_rows(self, a, b, c)`` in another class raise the maximum
@@ -73,74 +74,45 @@ def _collect_prod_call_max(root: Path, exclude_dirs: frozenset[str]) -> dict[str
     does not reach that call. A call whose receiver cannot be resolved to a module (any ordinary method
     call) is not recorded at all -- a false negative, the safe failure mode here.
     """
-    prod_call_max: dict[str, int] = {}
-    for py in _iter_py_files(root, exclude_dirs):
-        rel = py.relative_to(root).as_posix()
-        if is_test_file(rel):
-            continue
-        tree = _safe_parse(py)
-        if tree is None:
-            continue
-        own_module = _dotted_module_path(rel)
-        aliases = ImportAliases.from_tree(tree, package=_package_of(rel))
-        own_names = _names_of_module(tree)
-        for node in walk_tree(tree):
-            if not isinstance(node, ast.Call):
-                continue
-            patched_as = _patched_as(node, own_module, own_names, aliases)
-            if patched_as is None:
-                continue
-            n = _call_positional_count(node)
-            if n < 0:
-                continue
-            if n > prod_call_max.get(patched_as, -1):
-                prod_call_max[patched_as] = n
-    return prod_call_max
+    own_module = _dotted_module_path(rel)
+    aliases = ImportAliases.from_tree(tree, package=_package_of(rel))
+    own_names = _names_of_module(tree)
+    for node in nodes_of(tree, ast.Call):
+        patched_as = _patched_as(node, own_module, own_names, aliases)
+        if patched_as is not None:
+            most = calls.setdefault(_short_name(patched_as), {})
+            most[patched_as] = max(most.get(patched_as, -1), _call_positional_count(node))
 
 
-def _real_max_for(target: str, prod_call_max: dict[str, int]) -> "int | None":
-    """The production maximum for a patch target, matched on a dotted-path SUFFIX.
+def _real_max_for(target: str, calls: "dict[str, dict[str, int]]") -> "int | None":
+    """The production maximum for a patch target, matched on a dotted-path SUFFIX; None when no call with a known number of arguments reaches it.
 
     The scan root is rarely the import root (``src/pkg/mod.py`` is imported as ``pkg.mod``), so an
     exact match would make the scanner a no-op on an ordinary layout.
     """
-    hits = [count for key, count in prod_call_max.items() if key == target or key.endswith("." + target)]
-    return max(hits) if hits else None
+    hits = [count for key, count in calls.get(_short_name(target), {}).items() if count >= 0 and (key == target or key.endswith("." + target))]
+    return max(hits, default=None)
 
 
-def _find_spy_findings_in_test_file(
-    tree: ast.Module,
-    rel: str,
-    src_lines: list[str],
-    prod_call_max: dict[str, int],
-) -> list[Finding]:
-    """Pass 2: the functions of a test file that a patch puts in the place of a production function, flagged when their positional arity has fallen
-    behind ``prod_call_max``."""
-    findings: dict[tuple[int, str], Finding] = {}
+class _Spy(NamedTuple):
+    """A function of a test file that a patch puts in the place of *target*."""
+
+    target: str
+    name: str
+    accepts: float  # positional arguments
+    file: str
+    line: int
+    snippet: str
+
+
+def _spies_in(tree: ast.Module, rel: str, py: Path) -> "Iterator[_Spy]":
     aliases = ImportAliases.from_tree(tree, package=_package_of(rel), scoped=True)
     for node in nodes_of(tree, ast.Call):
         for replaced, spy in stand_ins(node, tree):
             target = patched_name(replaced, aliases)
-            real_max = _real_max_for(target, prod_call_max) if target is not None else None
-            if target is None or real_max is None:
-                continue
-            spy_max = _positional_arity(spy)
-            if real_max > spy_max:
+            if target is not None:
                 name = "lambda" if isinstance(spy, ast.Lambda) else spy.name
-                findings[(spy.lineno, target)] = Finding(
-                    check="stale_test_spy_arity",
-                    severity="P1",
-                    file=rel,
-                    line=spy.lineno,
-                    snippet=_line_text(src_lines, spy.lineno),
-                    detail=(
-                        f"spy/recorder '{name}' (patched in for '{target}') accepts at most "
-                        f"{spy_max if spy_max != float('inf') else 'unbounded'} positional arg(s), but a real "
-                        f"call site for '{_short_name(target)}' passes {real_max} -- the spy's arity has fallen behind the "
-                        f"production signature it mocks. Add the missing parameter(s) (with a default) to the spy."
-                    ),
-                )
-    return list(findings.values())
+                yield _Spy(target, name, _positional_arity(spy), rel, spy.lineno, _line_text(_read_src_lines(py), spy.lineno))
 
 
 def scan_stale_test_spy_arity(
@@ -178,16 +150,34 @@ def scan_stale_test_spy_arity(
     raises TypeError the instant the new positional value is passed, which is confusing to debug
     days after the signature change that caused it).
     """
-    prod_call_max = _collect_prod_call_max(root, exclude_dirs)
-
-    findings: list[Finding] = []
+    calls: "dict[str, dict[str, int]]" = {}
+    spies: list[_Spy] = []
     for py in _iter_py_files(root, exclude_dirs):
-        rel = py.relative_to(root).as_posix()
-        if not is_test_file(rel):
-            continue
         tree = _safe_parse(py)
         if tree is None:
             continue
-        src_lines = _read_src_lines(py)
-        findings.extend(_find_spy_findings_in_test_file(tree, rel, src_lines, prod_call_max))
-    return findings
+        rel = py.relative_to(root).as_posix()
+        if is_test_file(rel):
+            spies.extend(_spies_in(tree, rel, py))
+        else:
+            _add_prod_calls(tree, rel, calls)
+
+    findings: dict[tuple[str, int, str], Finding] = {}
+    for spy in spies:
+        real_max = _real_max_for(spy.target, calls)
+        if real_max is None or real_max <= spy.accepts:
+            continue
+        findings[(spy.file, spy.line, spy.target)] = Finding(
+            check="stale_test_spy_arity",
+            severity="P1",
+            file=spy.file,
+            line=spy.line,
+            snippet=spy.snippet,
+            detail=(
+                f"spy/recorder '{spy.name}' (patched in for '{spy.target}') accepts at most "
+                f"{spy.accepts} positional arg(s), but a real "
+                f"call site for '{_short_name(spy.target)}' passes {real_max} -- the spy's arity has fallen behind the "
+                f"production signature it mocks. Add the missing parameter(s) (with a default) to the spy."
+            ),
+        )
+    return list(findings.values())

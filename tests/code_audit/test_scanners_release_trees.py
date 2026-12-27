@@ -1,4 +1,4 @@
-"""No whole-corpus scanner keeps the trees of the files it has read: with a small parse cache, only a few trees exist at any moment of a run."""
+"""The scanners parse each file once for all of them, and none keeps the trees of the files it has read: with a small parse cache, only a few trees exist at any moment of a run."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from py_ci_shared._core import source
 from py_ci_shared.code_audit import registry
 
 _FILES = 40
-_WHOLE_CORPUS = sorted(name for name in registry._BUILTIN_SCANNERS if name not in registry.PER_FILE_SCANNERS and name not in registry.INDEXED_SCANNERS)
+_SCANNERS = sorted(registry._BUILTIN_SCANNERS)
 
 # One module with something for each of the scanners that used to keep trees: a dataclass, a custom exception, a class with a base, a helper owning a
 # counter, a cached factory, a guard on a constant, a sentinel returned from ``except`` and a docstring naming a caller.
@@ -94,8 +94,8 @@ def _count_live_trees(monkeypatch) -> "list[int]":
     return live
 
 
-@pytest.mark.parametrize("name", _WHOLE_CORPUS)
-def test_a_whole_corpus_scanner_holds_a_few_trees_at_a_time(corpus, monkeypatch, name):
+@pytest.mark.parametrize("name", _SCANNERS)
+def test_a_scanner_holds_a_few_trees_at_a_time(corpus, monkeypatch, name):
     monkeypatch.setattr("py_ci_shared._core.memory.parse_cache_budget_bytes", lambda: 1)
     source.clear_parse_cache()
     live = _count_live_trees(monkeypatch)
@@ -105,13 +105,12 @@ def test_a_whole_corpus_scanner_holds_a_few_trees_at_a_time(corpus, monkeypatch,
         assert max(live) <= source._ALWAYS_KEPT + 4, f"{name} held {max(live)} of {_FILES} trees"
 
 
-def test_the_whole_corpus_scanners_parse_a_file_once_for_all_of_them(corpus, monkeypatch):
-    """They run in step, so the files are parsed once per loop of the scanner with the most loops, not once per scanner."""
-    pytest.importorskip("greenlet")
+def test_a_run_of_every_scanner_parses_each_file_once(corpus, monkeypatch):
+    """Also where the parse cache can hold next to nothing: a scanner that goes over the files a second time shows up here as a second parse."""
     monkeypatch.setattr("py_ci_shared._core.memory.parse_cache_budget_bytes", lambda: 1)
-    names = ["duplicate_function_body", "near_duplicate_function_body", "unread_declared_field", "unraised_exception_class", "override_signature_drift"]
     source.clear_parse_cache()
     live = _count_live_trees(monkeypatch)
-    _findings, failed = registry._run_in_process(names, corpus, frozenset(), ())
+    findings, failed = registry._run_in_process(_SCANNERS, corpus, frozenset(), ())
     assert not failed
+    assert findings
     assert len(live) == _FILES + 1  # with __init__.py

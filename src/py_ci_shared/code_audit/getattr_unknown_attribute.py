@@ -3,23 +3,24 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Optional
 
 from .._core.aliases import ImportAliases
-from .._core.node_index import nodes_of
-from .._core.shared_helpers import ASSIGNMENTS, assigned_names, constant_of, name_bindings, value_behind
+from .._core.node_index import nodes_of, tree_cached
+from .._core.shared_helpers import constant_of, name_bindings, value_behind
 
-from ._base import walk_tree, Finding, _arg_names, module_level_names, setattr_names, walk_nodes, child_nodes
+from ._base import Finding, _arg_names, module_level_names, setattr_names, walk_nodes
 from ._base import _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse
-from ._batched import corpus_index, merge_sets, merge_tuple
-from ._class_bases import FOREIGN_BASES, ClassFamilies, base_names, modules_of, own_annotated, own_class_called, rebound_parameters, tree_modules
+from ._class_bases import FOREIGN_BASES, ClassFamilies, base_names, modules_of, receiver_classes
 
 __all__ = ["scan_getattr_unknown_attribute"]
 
 
-@corpus_index(merge_sets)
-def _class_attribute_names(root: Path, exclude_dirs: frozenset[str]) -> set[str]:
-    """Every name that is a class attribute ANYWHERE in the tree.
+@tree_cached
+def attribute_names_in(tree: ast.Module) -> set[str]:
+    """Every name that one file shows to be an attribute; a name counts as known when ANY file of the tree shows it.
 
     Deliberately the union across the whole project rather than the attributes of the specific object being
     read. Resolving `getattr(a.b.c, "x")` to a type needs cross-module inference, which is where this kind of
@@ -47,7 +48,7 @@ def _class_attribute_names(root: Path, exclude_dirs: frozenset[str]) -> set[str]
         constant naming it appears anywhere in the source. Measured: a single large sklearn-style estimator
         with ~500 constructor parameters bound this way produced ~500 false `getattr_unknown_attribute` hits
         for its own fields before this widening;
-      * what a class has from a builtin base, ``args`` of an exception or ``items`` of a dict;
+      * what a class has from a builtin base, ``args`` of an exception or ``items`` of a dict (added by :class:`TreeClasses`);
       * module-level ``def``/``class``/``from X import Y`` bindings, not just module-level ``Assign``. A
         very common facade-patchability pattern is ``getattr(some_module, "func_name", func_name)`` --
         looking a name up on a live module object (so a test's ``monkeypatch.setattr(module, "func_name",
@@ -69,22 +70,14 @@ def _class_attribute_names(root: Path, exclude_dirs: frozenset[str]) -> set[str]
     written in the tree, and the defect this rule exists for - a name that appears NOWHERE as an attribute -
     survives all four widenings.
     """
-    names: set[str] = set()
-    modules = modules_of(root, exclude_dirs)
-    for py in _iter_py_files(root, exclude_dirs):
-        tree = _safe_parse(py)
-        if tree is None:
-            continue
-        names |= module_level_names(tree) | setattr_names(tree)
-        # An attribute assignment target (`anything.x = ...`) is an Attribute node of the tree like any read, so one bucket covers the
-        # assignment, annotated-assignment and read cases; classes are the only other node that adds names.
-        aliases = ImportAliases.from_tree(tree)
-        for node in nodes_of(tree, ast.ClassDef, ast.Attribute):
-            if isinstance(node, ast.ClassDef):
-                _add_class_body_names(node, names)
-                names.update(*(FOREIGN_BASES.get(base, ()) for base in base_names(node, aliases, modules)))
-            else:
-                names.add(node.attr)
+    names = set(module_level_names(tree)) | setattr_names(tree)
+    # An attribute assignment target (`anything.x = ...`) is an Attribute node of the tree like any read, so one bucket covers the
+    # assignment, annotated-assignment and read cases; classes are the only other node that adds names.
+    for node in nodes_of(tree, ast.ClassDef, ast.Attribute):
+        if isinstance(node, ast.ClassDef):
+            _add_class_body_names(node, names)
+        else:
+            names.add(node.attr)
     return names
 
 
@@ -114,6 +107,7 @@ def _binds_computed_names(call: ast.Call, tree: ast.Module) -> bool:
     return isinstance(owner, ast.Attribute) and owner.attr == "__dict__" and _is_self(owner.value)
 
 
+@tree_cached
 def _dynamic_attribute_classes(tree: ast.Module) -> set[str]:
     """Classes in one module that bind attributes onto ``self`` DYNAMICALLY -- a
     ``setattr(self, k, v)`` with a non-literal name, or ``self.__dict__.update(...)``.
@@ -130,53 +124,47 @@ def _dynamic_attribute_classes(tree: ast.Module) -> set[str]:
     return computed | answering
 
 
-@corpus_index(merge_tuple(merge_sets, merge_sets))
-def _in_tree_classes(root: Path, exclude_dirs: frozenset[str]) -> tuple[set[tuple[str, str]], set[str]]:
-    """``({(class defined in the tree, one of its bases)}, classes with dynamic attribute binding)``."""
-    bases: set[tuple[str, str]] = set()
-    dynamic: set[str] = set()
-    modules = modules_of(root, exclude_dirs)
-    for py in _iter_py_files(root, exclude_dirs):
-        tree = _safe_parse(py)
-        if tree is None:
-            continue
+class TreeClasses:
+    """The classes of a tree and the names of their attributes, collected file by file with :meth:`add`; the questions make sense once every file is in."""
+
+    def __init__(self, modules: "frozenset[str]") -> None:
+        self._modules = modules
+        self._names: set[str] = set()
+        self._bases: dict[str, set[str]] = {}
+        self._dynamic: set[str] = set()  # the classes that bind attributes by computed names
+
+    def add(self, tree: ast.Module) -> None:
+        self._names |= attribute_names_in(tree)
         aliases = ImportAliases.from_tree(tree)
-        bases.update((node.name, base) for node in nodes_of(tree, ast.ClassDef) for base in base_names(node, aliases, modules))
-        dynamic |= _dynamic_attribute_classes(tree)
-    return bases, dynamic
+        for node in nodes_of(tree, ast.ClassDef):
+            self._bases.setdefault(node.name, set()).update(base_names(node, aliases, self._modules))
+        self._dynamic |= _dynamic_attribute_classes(tree)
+
+    def attribute_names(self) -> set[str]:
+        """Every name that is an attribute of something in the tree."""
+        return self._names.union(*(FOREIGN_BASES.get(base, ()) for bases in self._bases.values() for base in bases))
+
+    def fully_known(self) -> set[str]:
+        """The classes of the tree whose objects have no attribute from anywhere else, see ``_class_bases``."""
+        families = ClassFamilies(self._bases)
+        return {name for name in self._bases if families.is_known(name, self._dynamic)}
+
+    def own(self) -> set[str]:
+        """The classes of the tree whose objects have every attribute that the tree gives them in plain sight, those with a base from another package included."""
+        families = ClassFamilies(self._bases)
+        return {name for name in self._bases if families.is_own(name, self._dynamic)}
 
 
-def _families(pairs: set[tuple[str, str]]) -> tuple[ClassFamilies, set[str]]:
-    """The classes of the tree with their bases, and the names of these classes."""
-    bases: dict[str, set[str]] = {}
-    for name, base in pairs:
-        bases.setdefault(name, set()).add(base)
-    return ClassFamilies(bases), set(bases)
-
-
-def _fully_known_classes(pairs: set[tuple[str, str]], dynamic: set[str]) -> set[str]:
-    """The classes of the tree whose objects have no attribute from anywhere else, see ``_class_bases``."""
-    families, names = _families(pairs)
-    return {name for name in names if families.is_known(name, dynamic)}
-
-
-def _own_classes(root: Path, exclude_dirs: frozenset[str]) -> set[str]:
-    """The classes of the tree whose objects have every attribute that the tree gives them in plain sight, those with a base from another package included."""
-    pairs, dynamic = _in_tree_classes(root, exclude_dirs)
-    families, names = _families(pairs)
-    return {name for name in names if families.is_own(name, dynamic)}
-
-
-def _receivers_defined_in_tree(tree: ast.Module, classes: set[str], modules: "frozenset[str]") -> set[int]:
-    """``{id(receiver_node)}`` for every ``getattr`` receiver this module can PROVE is an instance
-    of one of *classes*, the ones the scanned tree defines completely.
+def getattr_receiver_classes(tree: ast.Module, receivers: "list[ast.expr]", modules: "frozenset[str]") -> "dict[int, set[str]]":
+    """``{id(receiver) -> classes}`` for every one of *receivers* that this module can PROVE to be an instance
+    of a class, provided the scanned tree defines one of these classes completely, which the caller knows once it has seen the tree.
 
     Deliberately conservative -- exactly three bindings are recognised, each of them written in the
     file being scanned:
 
     * ``self`` inside a class defined here (and not one that binds its attributes dynamically);
     * a parameter or variable ANNOTATED with an in-tree class name (``sheet: Sheet``);
-    * a local assigned straight from an in-tree class's constructor (``sheet = Sheet(...)``).
+    * a local assigned straight from an in-tree class's constructor (``sheet = Sheet(...)``), or the constructor call itself.
 
     Everything else is left alone. That is the whole repair of 2026-09-03: without it the rule's
     premise ("an attribute of no class in this tree") is applied to receivers this tree does not
@@ -189,83 +177,13 @@ def _receivers_defined_in_tree(tree: ast.Module, classes: set[str], modules: "fr
     report, ``getattr(provider, "last_upstream_model", None)`` with ``provider: LLMProvider | None``
     and ``class LLMProvider(Protocol)``, were reported as attributes nobody has.
     """
-    # One pass over the module instead of a subtree walk per function, twice. Each function's bound names and its Name nodes
-    # are collected together, and a node joins every function that encloses it: that is exactly the subtree `ast.walk(func)`
-    # visited, so the result is the same set. The per-function walks cost O(nodes x nesting) with `ast.walk`'s generator
-    # overhead, which was ~40s of the audit's ~70s on this repository; this pass is linear with a small constant.
-    bound: dict[int, set[str]] = {}
-    names: dict[int, list[ast.Name]] = {}
-    aliases = ImportAliases.from_tree(tree)
-    _collect_function_scopes(tree, [], classes, aliases, modules, bound, names)
-    # ``getattr(Sheet(path), "x", None)``: the object is made where it is read.
-    read = (call.args[0] for call in nodes_of(tree, ast.Call) if isinstance(call.func, ast.Name) and call.func.id == "getattr" and call.args)
-    resolved = {id(made) for made in read if isinstance(made, ast.Call) and own_class_called(made, aliases, modules) in classes}
-    for fid, local in bound.items():
-        if local:
-            resolved |= {id(node) for node in names.get(fid, ()) if node.id in local}
-    resolved |= _self_receiver_ids(tree, classes)
-    return resolved
-
-
-def _collect_function_scopes(
-    node: ast.AST,
-    enclosing: list[int],
-    plain: set[str],
-    aliases: ImportAliases,
-    modules: "frozenset[str]",
-    bound: dict[int, set[str]],
-    names: dict[int, list[ast.Name]],
-) -> None:
-    """Fill ``bound`` and ``names`` for every function in ``node``'s subtree, in one traversal."""
-    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        _open_function(node, plain, aliases, modules, bound, names)
-        enclosing = [*enclosing, id(node)]
-    elif isinstance(node, ASSIGNMENTS):
-        targets = _in_tree_bindings(node, plain, aliases, modules)
-        for fid in enclosing:
-            bound[fid].update(targets)
-    elif isinstance(node, ast.Name):
-        for fid in enclosing:
-            names[fid].append(node)
-    for child in child_nodes(node):
-        _collect_function_scopes(child, enclosing, plain, aliases, modules, bound, names)
-
-
-def _open_function(
-    node: ast.FunctionDef | ast.AsyncFunctionDef,
-    plain: set[str],
-    aliases: ImportAliases,
-    modules: "frozenset[str]",
-    bound: dict[int, set[str]],
-    names: dict[int, list[ast.Name]],
-) -> None:
-    """Register a function's own annotated parameters as in-tree instances; its scope starts with no names."""
-    own = bound.setdefault(id(node), set())
-    names.setdefault(id(node), [])
-    args = node.args
-    typed: dict[str, str] = {}
-    for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs):
-        cls = own_annotated(arg.annotation, aliases, modules)
-        if cls is not None and cls in plain:
-            typed[arg.arg] = cls
-    own.update(typed.keys() - rebound_parameters(node, typed, aliases))
-
-
-def _in_tree_bindings(node: ast.AST, plain: set[str], aliases: ImportAliases, modules: "frozenset[str]") -> set[str]:
-    """The names an annotated assignment or a constructor call binds to an in-tree class instance."""
-    names = {name for name, value in assigned_names(node) if isinstance(value, ast.Call) and own_class_called(value, aliases, modules) in plain}
-    if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and own_annotated(node.annotation, aliases, modules) in plain:
-        names.add(node.target.id)
-    return names
-
-
-def _self_receiver_ids(tree: ast.Module, classes: set[str]) -> set[int]:
-    """``id`` of every ``self`` Name inside one of *classes*."""
-    ids: set[int] = set()
-    for cls in walk_tree(tree):
-        if isinstance(cls, ast.ClassDef) and cls.name in classes:
-            ids |= {id(node) for node in walk_nodes(cls) if isinstance(node, ast.Name) and node.id == "self"}
-    return ids
+    found = {node: set(classes) for node, classes in receiver_classes(tree, receivers, ImportAliases.from_tree(tree), modules).items()}
+    selves = {id(node) for node in receivers if _is_self(node)}
+    for cls in nodes_of(tree, ast.ClassDef) if selves else ():
+        for node in walk_nodes(cls):
+            if id(node) in selves:
+                found.setdefault(id(node), set()).add(cls.name)
+    return found
 
 
 def _module_receiver_names(tree: ast.Module) -> set[str]:
@@ -277,8 +195,8 @@ def _module_receiver_names(tree: ast.Module) -> set[str]:
     return {name for name, value in name_bindings(tree) if isinstance(value, ast.Subscript) and aliases.is_called(value.value, "modules")}
 
 
-def _unknown_name_getattrs(tree: ast.AST, known: set[str]) -> list[tuple[ast.Call, str]]:
-    """Every ``getattr(obj, "<literal>", default)`` of a module whose literal is neither a known attribute nor a dunder, with the literal."""
+def _named_getattrs(tree: ast.AST) -> list[tuple[ast.Call, str]]:
+    """Every ``getattr(obj, "<literal>", default)`` of a module whose literal is no dunder, with the literal."""
     found: list[tuple[ast.Call, str]] = []
     for node in nodes_of(tree, ast.Call):
         if not (isinstance(node.func, ast.Name) and node.func.id == "getattr"):
@@ -289,11 +207,24 @@ def _unknown_name_getattrs(tree: ast.AST, known: set[str]) -> list[tuple[ast.Cal
         attribute = constant_of(node.args[1], tree)
         if attribute is None or not isinstance(attribute.value, str):
             continue  # a computed name is a different pattern and this rule cannot judge it
-        name = attribute.value
-        if name in known or name.startswith("__"):
-            continue
-        found.append((node, name))
+        if not attribute.value.startswith("__"):
+            found.append((node, attribute.value))
     return found
+
+
+def _judged_getattrs(tree: ast.Module, modules: "frozenset[str]") -> "Iterator[tuple[ast.Call, str, Optional[set[str]]]]":
+    """The calls of :func:`_named_getattrs` whose receiver may be the tree's own, with the classes it can be of; None for a module object, which is."""
+    calls = _named_getattrs(tree)
+    if not calls:
+        return
+    classes = getattr_receiver_classes(tree, [node.args[0] for node, _name in calls], modules)
+    module_receivers = _module_receiver_names(tree)
+    for node, name in calls:
+        receiver = node.args[0]
+        if isinstance(receiver, ast.Name) and receiver.id in module_receivers:
+            yield node, name, None
+        elif id(receiver) in classes:
+            yield node, name, classes[id(receiver)]
 
 
 def scan_getattr_unknown_attribute(
@@ -336,38 +267,33 @@ def scan_getattr_unknown_attribute(
     Severity: P1 - silently wrong output, and by construction invisible to any test that asserts on the
     same expression.
     """
-    known = _class_attribute_names(root, exclude_dirs) | set(extra_known)
-    classes = _fully_known_classes(*_in_tree_classes(root, exclude_dirs)) if require_known_receiver else set()
-    findings: list[Finding] = []
-    modules = tree_modules(root, exclude_dirs) if require_known_receiver else frozenset()
+    modules = modules_of(root, exclude_dirs)
+    tree_classes = TreeClasses(modules)
+    reads: "list[tuple[str, Optional[set[str]], str, int, str]]" = []
     for py in _iter_py_files(root, exclude_dirs):
         tree = _safe_parse(py)
         if tree is None:
             continue
-        src_lines = _read_src_lines(py)
+        tree_classes.add(tree)
         rel = py.relative_to(root).as_posix()
-        calls = _unknown_name_getattrs(tree, known)
-        if not calls:
-            continue  # the receiver maps below exist only to judge such a call
-        resolved = _receivers_defined_in_tree(tree, classes, modules) if require_known_receiver else set()
-        module_receivers = _module_receiver_names(tree) if require_known_receiver else set()
-        for node, name in calls:
-            if require_known_receiver:
-                receiver = node.args[0]
-                if id(receiver) not in resolved and not (isinstance(receiver, ast.Name) and receiver.id in module_receivers):
-                    continue
-            findings.append(
-                Finding(
-                    check="getattr_unknown_attribute",
-                    severity="P1",
-                    file=rel,
-                    line=node.lineno,
-                    snippet=_line_text(src_lines, node.lineno),
-                    detail=(
-                        f"getattr(..., {name!r}, default) always returns the default: {name!r} is an "
-                        f"attribute of no class defined in this tree. Read the real field, or pass the name "
-                        f"in `extra_known` if it belongs to a class defined outside it."
-                    ),
-                )
-            )
-    return findings
+        judged = _judged_getattrs(tree, modules) if require_known_receiver else ((node, name, None) for node, name in _named_getattrs(tree))
+        reads.extend((name, classes, rel, node.lineno, _line_text(_read_src_lines(py), node.lineno)) for node, name, classes in judged)
+
+    known = tree_classes.attribute_names() | extra_known
+    ours = tree_classes.fully_known() if require_known_receiver else set()
+    return [
+        Finding(
+            check="getattr_unknown_attribute",
+            severity="P1",
+            file=rel,
+            line=line,
+            snippet=snippet,
+            detail=(
+                f"getattr(..., {name!r}, default) always returns the default: {name!r} is an "
+                f"attribute of no class defined in this tree. Read the real field, or pass the name "
+                f"in `extra_known` if it belongs to a class defined outside it."
+            ),
+        )
+        for name, classes, rel, line, snippet in reads
+        if name not in known and (classes is None or not classes.isdisjoint(ours))
+    ]

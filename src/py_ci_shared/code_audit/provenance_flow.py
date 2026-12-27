@@ -14,7 +14,7 @@ from .._core.node_index import docstring_ids, nodes_of
 from .._core.shared_helpers import argument, constant_of, final_name, value_behind
 from ._class_bases import modules_of
 from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, _subscript_index, module_level_names
-from .getattr_unknown_attribute import _class_attribute_names, _own_classes, _receivers_defined_in_tree
+from .getattr_unknown_attribute import TreeClasses, getattr_receiver_classes
 
 __all__ = ["scan_record_field_flow"]
 
@@ -72,7 +72,7 @@ class _Fields:
     def __init__(self) -> None:
         self.written: dict[str, int] = {}  # into a record: {"k": v}, d["k"] = v, d.setdefault("k", v)
         self.keys: dict[str, int] = {}  # read as d.get("k", default)
-        self.attributes: dict[str, int] = {}  # read as getattr(o, "k", default)
+        self.attributes: "list[tuple[str, int, set[str]]]" = []  # read as getattr(o, "k", default): the field, the line and the classes that o can be of
         self.plain: dict[str, int] = {}  # read as d["k"], which raises where the field is missing: a loud failure, not a silent one
         self.given: set[str] = set()  # to an object: o.k = v, a field or a method in a class body
         self.named: set[str] = set()  # k=v in a call, "k" as a value (a column, an option, a word that is counted), a word of a query
@@ -98,17 +98,20 @@ def _filled_outside(mapping: ast.expr, tree: ast.Module) -> bool:
     return any(aliases.is_called(node, _FILLED_OUTSIDE) for node in seen)
 
 
-def _asked_for(call: ast.Call, found: _Fields, tree: ast.Module, ours: set[int]) -> "ast.Constant | None":
-    """Record the field that *call* reads with a default; the name that it asks for with or without one, which is no sign that the field is there. *ours* are
-    the expressions that stand for an object of this tree."""
+def _asked_for(call: ast.Call, found: _Fields, tree: ast.Module, receivers: "dict[int, set[str]]") -> "ast.Constant | None":
+    """Record the field that *call* reads with a default; the name that it asks for with or without one, which is no sign that the field is there. *receivers*:
+    the classes that an object which is asked by ``getattr`` can be of."""
     first, second = argument(call, 0), argument(call, 1)
     if isinstance(call.func, ast.Name) and call.func.id in {"getattr", "hasattr"}:
-        judged = len(call.args) == 3 and id(first) in ours
-        return _note(found.attributes if judged else {}, second, tree, call.lineno)
+        judged: dict[str, int] = {}
+        key = _note(judged, second, tree, call.lineno)
+        if len(call.args) == 3 and id(first) in receivers:
+            found.attributes.extend((name, line, receivers[id(first)]) for name, line in judged.items())
+        return key
     if not isinstance(call.func, ast.Attribute) or call.func.attr not in {"get", "pop"}:
         return None
-    judged = call.func.attr == "get" and len(call.args) == 2 and not _filled_outside(call.func.value, tree)
-    return _note(found.keys if judged else {}, first, tree, call.lineno)
+    defaulted = call.func.attr == "get" and len(call.args) == 2 and not _filled_outside(call.func.value, tree)
+    return _note(found.keys if defaulted else {}, first, tree, call.lineno)
 
 
 _Reads = dict[object, set[int]]  # the texts by which each field is read through get, pop or getattr
@@ -151,15 +154,16 @@ def _note_the_keys(tree: ast.Module, found: _Fields, asked: "set[int]") -> None:
             _note(found.written, key, tree)  # the key's own line, not the literal's opening brace
 
 
-def _collect(tree: ast.Module, own_classes: set[str], modules: "frozenset[str]") -> _Fields:
+def _collect(tree: ast.Module, modules: "frozenset[str]") -> _Fields:
     """Every place of the file that gives a field, names it or asks for it."""
     found = _Fields()
     asked: set[int] = set()  # the strings that only ask: row.get("k"), "k" in row
     reads: _Reads = {}
     calls = nodes_of(tree, ast.Call)
-    ours = _receivers_defined_in_tree(tree, own_classes, modules) if any(final_name(call.func) == "getattr" for call in calls) else set()
+    asked_objects = [call.args[0] for call in calls if len(call.args) == 3 and isinstance(call.func, ast.Name) and call.func.id == "getattr"]
+    receivers = getattr_receiver_classes(tree, asked_objects, modules) if asked_objects else {}
     for call in calls:
-        key = _asked_for(call, found, tree, ours)
+        key = _asked_for(call, found, tree, receivers)
         asked.add(id(key))
         if key is not None and final_name(call.func) != "hasattr":
             reads.setdefault(key.value, set()).add(id(key))
@@ -195,17 +199,26 @@ class _Tree:
     def __init__(self) -> None:
         self.written: dict[str, _Place] = {}
         self.keys: dict[str, _Place] = {}
-        self.attributes: dict[str, _Place] = {}
+        self._attributes: "list[tuple[str, _Place, set[str]]]" = []
         self.plain: dict[str, _Place] = {}
         self.given: set[str] = set()
         self.named: set[str] = set()
 
     def add(self, rel: str, found: _Fields) -> None:
-        for total, names in ((self.written, found.written), (self.keys, found.keys), (self.attributes, found.attributes), (self.plain, found.plain)):
+        for total, names in ((self.written, found.written), (self.keys, found.keys), (self.plain, found.plain)):
             for name, line in names.items():
                 total.setdefault(name, (rel, line))
+        self._attributes.extend((name, (rel, line), classes) for name, line, classes in found.attributes)
         self.given |= found.given
         self.named |= found.named
+
+    def attributes_of(self, ours: set[str]) -> dict[str, _Place]:
+        """The fields that a ``getattr`` with a default reads from an object of one of the classes *ours*, each with the first place."""
+        places: dict[str, _Place] = {}
+        for name, place, classes in self._attributes:
+            if not classes.isdisjoint(ours):
+                places.setdefault(name, place)
+        return places
 
 
 def scan_record_field_flow(
@@ -236,19 +249,20 @@ def scan_record_field_flow(
     Severity: P1 for a defaulted read of a key nothing writes (the default wins on every run, so the
     code behind it is unreachable), P2 for a written key nothing reads.
     """
-    own_classes = _own_classes(root, exclude_dirs)
     modules = modules_of(root, exclude_dirs)
-    fields = _Tree()
+    fields, classes = _Tree(), TreeClasses(modules)
     for py in _iter_py_files(root, exclude_dirs):
         tree = _safe_parse(py)
         if tree is not None:
-            fields.add(py.relative_to(root).as_posix(), _collect(tree, own_classes, modules))
+            classes.add(tree)
+            fields.add(py.relative_to(root).as_posix(), _collect(tree, modules))
 
+    attributes = fields.attributes_of(classes.own())
     there = set(fields.written) | set(fields.plain) | fields.given | fields.named | known_external_fields
     findings: list[Finding] = []
     for reads, known, similar in (
         (fields.keys, there, fields.written.keys()),
-        (fields.attributes, there | _class_attribute_names(root, exclude_dirs), fields.given),
+        (attributes, there | classes.attribute_names(), fields.given),
     ):
         names = sorted(similar)
         for key in sorted(set(reads) - known):
@@ -256,7 +270,7 @@ def scan_record_field_flow(
             if near or not near_miss_only:
                 findings.append(_never_written(key, reads[key], near, root))
     if report_written_never_read:
-        unread = set(fields.written) - set(fields.keys) - set(fields.attributes) - set(fields.plain) - known_external_fields
+        unread = set(fields.written) - set(fields.keys) - set(attributes) - set(fields.plain) - known_external_fields
         findings += [_never_read(key, fields.written[key], root) for key in sorted(unread)]
     return findings
 

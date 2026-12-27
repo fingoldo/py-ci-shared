@@ -169,17 +169,11 @@ def scan_stats_key_coverage(
                 _record_class(cls, rel, tree, declared, declaring_method, writes)
 
     findings: list[Finding] = []
-    sources: dict[str, list[str]] = {}
-    for py in _iter_py_files(root, exclude_dirs):
-        rel = py.relative_to(root).as_posix()
-        if any(w[2] == rel for w in writes):
-            sources[rel] = _read_src_lines(py)
-
     for attr, key, rel, line, cls_name in sorted(writes, key=lambda w: (w[2], w[3])):
         known = declared.get(attr)
         if known is None or key in known:
             continue
-        findings.append(_undeclared_key_finding(attr, key, rel, line, cls_name, declaring_method[attr], sources.get(rel, [])))
+        findings.append(_undeclared_key_finding(attr, key, rel, line, cls_name, declaring_method[attr], _read_src_lines(root / rel)))
     return findings
 
 

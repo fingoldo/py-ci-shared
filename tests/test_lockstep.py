@@ -30,7 +30,6 @@ def _gate(root: Path, name: str, log: "list[tuple[str, str]]"):
 
 
 def test_every_gate_sees_a_file_before_any_gate_sees_the_next(tmp_path):
-    pytest.importorskip("greenlet")
     log: "list[tuple[str, str]]" = []
     root = _corpus(tmp_path)
     outcomes = lockstep.run_in_step({name: _gate(root, name, log) for name in "abc"})
@@ -61,7 +60,6 @@ def test_without_greenlet_the_gates_run_one_after_another(tmp_path, monkeypatch)
 
 
 def test_a_gate_that_starts_its_second_loop_waits_for_the_others(tmp_path):
-    pytest.importorskip("greenlet")
     log: "list[tuple[str, str]]" = []
     root = _corpus(tmp_path)
 
@@ -90,7 +88,6 @@ def test_a_shared_pass_runs_everything_once_on_the_first_result(tmp_path):
 
 
 def test_the_scanners_of_code_audit_are_handed_their_files_in_step(tmp_path):
-    pytest.importorskip("greenlet")
     root = _corpus(tmp_path)
     log: "list[str]" = []
 

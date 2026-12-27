@@ -112,28 +112,18 @@ def _names_read(tree: ast.Module) -> set[str]:
     return names
 
 
-def _attribute_corpus(py_files: list[Path]) -> set[str]:
-    """Every attribute name read anywhere in ``py_files``; a file that Python cannot parse is read as text."""
-    used_attrs: set[str] = set()
-    unreadable: list[str] = []
-    for py in py_files:
-        tree = _safe_parse(py)
-        if tree is not None:
-            used_attrs.update(_names_read(tree))
-            continue
-        try:
-            src = spelled_out(py.read_text(encoding="utf-8", errors="replace"))
-        except OSError as exc:
-            unreadable.append(f"{py}: {exc}")
-            continue
-        used_attrs.update(_DOT_NAME.findall(src), _NAMED_ACCESS.findall(src))
-    if unreadable:
-        logger.warning("%d file(s) could not be read and were not scanned: %s", len(unreadable), "; ".join(unreadable))
-    return used_attrs
+def _names_in_unparsable(py: Path, unreadable: list[str]) -> set[str]:
+    """Every attribute name that a file which Python cannot parse seems to read, by its text; a file that cannot be read goes to *unreadable*."""
+    try:
+        src = spelled_out(py.read_text(encoding="utf-8", errors="replace"))
+    except OSError as exc:
+        unreadable.append(f"{py}: {exc}")
+        return set()
+    return {*_DOT_NAME.findall(src), *_NAMED_ACCESS.findall(src)}
 
 
-def _dead_flag_name(node: ast.Call, used_attrs: set[str], tree: ast.AST) -> str | None:
-    """The bound attribute name of an unreferenced argparse flag, or None when the call is not one."""
+def _flag_name(node: ast.Call, tree: ast.AST) -> str | None:
+    """The bound attribute name of an argparse flag that the program has to read, or None when the call is not one."""
     # audit-2026-07-22 false-positive fix: Selenium's ChromeOptions/FirefoxOptions
     # expose an UNRELATED add_argument(flag_string) method (appends a raw CLI flag to a
     # list passed to the external Chrome/Firefox binary) -- no dest=/action=/etc. concept
@@ -144,9 +134,7 @@ def _dead_flag_name(node: ast.Call, used_attrs: set[str], tree: ast.AST) -> str 
     if not node.keywords or _is_self_handling_action(node, tree):
         return None
     name = _flag_dest_name(node, tree)
-    if not name or name == "help" or name in used_attrs:
-        return None
-    return name
+    return None if name == "help" else name or None
 
 
 def scan_dead_cli_flags(
@@ -177,35 +165,36 @@ def scan_dead_cli_flags(
     Severity: P2 (a CLI flag silently not doing what its help text
     promises is a real behavior-vs-documentation gap, but not a crash).
     """
-    findings: list[Finding] = []
-    py_files = list(_iter_py_files(root, exclude_dirs))
-
-    # Build corpus of `.attr` usages across the whole tree once, up front.
-    used_attrs = _attribute_corpus(py_files)
-
-    for py in py_files:
+    used_attrs: set[str] = set()  # every attribute name read anywhere in the tree
+    flags: "list[tuple[str, str, int, str]]" = []
+    unreadable: list[str] = []
+    for py in _iter_py_files(root, exclude_dirs):
         tree = _safe_parse(py)
         if tree is None:
+            used_attrs |= _names_in_unparsable(py, unreadable)
             continue
-        src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        used_attrs |= _names_read(tree)
         for node in walk_tree(tree):
-            if not isinstance(node, ast.Call) or not _is_add_argument_call(node):
-                continue
-            name = _dead_flag_name(node, used_attrs, tree)
-            if name is None:
-                continue
-            findings.append(Finding(
-                check="dead_cli_flag",
-                severity="P2",
-                file=rel,
-                line=node.lineno,
-                snippet=_line_text(src_lines, node.lineno),
-                detail=(
-                    f"CLI flag binds to `.{name}` but that attribute is never "
-                    f"referenced anywhere in the scanned tree -- either dead "
-                    f"code (remove it) or a flag that silently does nothing "
-                    f"(wire it into the behavior it's meant to gate)."
-                ),
-            ))
-    return findings
+            name = _flag_name(node, tree) if isinstance(node, ast.Call) and _is_add_argument_call(node) else None
+            if name is not None and isinstance(node, ast.Call):
+                flags.append((name, py.relative_to(root).as_posix(), node.lineno, _line_text(_read_src_lines(py), node.lineno)))
+    if unreadable:
+        logger.warning("%d file(s) could not be read and were not scanned: %s", len(unreadable), "; ".join(unreadable))
+    return [_dead_flag_finding(*flag) for flag in flags if flag[0] not in used_attrs]
+
+
+def _dead_flag_finding(name: str, rel: str, line: int, snippet: str) -> Finding:
+    """The P2 finding for a flag whose attribute *name* nothing reads."""
+    return Finding(
+        check="dead_cli_flag",
+        severity="P2",
+        file=rel,
+        line=line,
+        snippet=snippet,
+        detail=(
+            f"CLI flag binds to `.{name}` but that attribute is never "
+            f"referenced anywhere in the scanned tree -- either dead "
+            f"code (remove it) or a flag that silently does nothing "
+            f"(wire it into the behavior it's meant to gate)."
+        ),
+    )

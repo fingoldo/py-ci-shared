@@ -66,6 +66,7 @@ kind = "gate"
 entries = ["assert_no_array_copy_for_size"]
 since = "1.23.32"
 summary = "An array converted with np.asarray only to read its size is copied for nothing"
+tests = ["tests/test_moved_site_gates.py"]
 
 [[gate]]
 name = "atomic_write_staging"
@@ -864,6 +865,7 @@ kind = "gate"
 entries = ["assert_no_eager_log_format"]
 since = "1.23.32"
 summary = "A logger.debug or logger.info call formats its message before the level is checked"
+tests = ["tests/test_moved_site_gates.py"]
 
 [[gate]]
 name = "edge_function_hygiene"
@@ -875,7 +877,7 @@ summary = "A serverless edge function is not a hole in the product's own back en
 [[gate]]
 name = "effect_assertion_parity"
 kind = "gate"
-entries = ["assert_effects_are_asserted"]
+entries = ["assert_effects_are_asserted", "assert_repo_effects_are_asserted"]
 since = "1.4.0"
 summary = "A side effect the code performs must be one some test actually inspects"
 
@@ -1350,11 +1352,24 @@ since = "1.17.0"
 summary = "A test carrying a marker must be SELECTED by some runner, or it never runs"
 
 [[gate]]
+name = "meta_memory_budget"
+kind = "library"
+since = "1.23.32"
+summary = "A memory budget for every meta-test, as a fixture: the test that needs more fails and is named"
+
+[[gate]]
 name = "meta_private_imports"
 kind = "gate"
 entries = ["assert_no_private_meta_imports"]
 since = "1.13.0"
 summary = "A meta-test does not import a private name of the package it polices, unless a permitted entry says why"
+
+[[gate]]
+name = "meta_tests_parse_once"
+kind = "gate"
+entries = ["assert_meta_tests_parse_once"]
+since = "1.23.32"
+summary = "Meta-tests read the corpus through a shared pass, never by parsing it themselves"
 
 [[gate]]
 name = "ml_api_contracts"
@@ -1383,6 +1398,7 @@ kind = "gate"
 entries = ["assert_no_module_level_logging_disable"]
 since = "1.23.32"
 summary = "A test module calls logging.disable at import time and never restores it"
+tests = ["tests/test_moved_site_gates.py"]
 
 [[gate]]
 name = "module_reload_safety"
@@ -1521,6 +1537,7 @@ kind = "gate"
 entries = ["assert_no_numba_config_env_mutation"]
 since = "1.23.32"
 summary = "A test sets NUMBA_DISABLE_CUDA or NUMBA_DISABLE_JIT in its own process, which numba caches for good"
+tests = ["tests/test_moved_site_gates.py"]
 
 [[gate]]
 name = "numba_cuda_kernels"

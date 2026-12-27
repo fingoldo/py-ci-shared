@@ -94,6 +94,7 @@ INTERNAL_MODULES: dict[str, str] = {
     "_numba_compiled": "private part of njit_fastmath_nan and njit_unsupported_calls: which functions of a module numba or torch.jit.script compiles, with which options",
     "_real_functions": "private part of stub_signature_parity: which function of the project a dotted name leads to, and how production code calls it",
     "_effect_inspections": "private part of effect_assertion_parity: which effects a test file inspects on a mock, and whether it runs on a real database",
+    "_name_uses": "private part of source_text_claims: where a name that holds a source text is used",
     "_dart_label_defaults": "private part of dart_scanners: English in the default of a parameter or in a constant",
     "_dart_tap_semantics": "private part of dart_scanners: scan_tappable_semantics and its rules, split out for the 1000-LOC budget",
     "_dart_source": "source-text helpers of dart_scanners: comment stripping, string masking, bracket matching, finding keys",

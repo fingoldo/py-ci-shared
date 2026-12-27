@@ -134,7 +134,7 @@ def _facts(parsed: ParsedFile, package: str) -> _Module:
     top = {id(node) for node in tree.body}
     imports = [
         (id(node) in top, _source_module(node, qual, is_package), [(a.name, a.asname or a.name) for a in node.names])
-        for node in ast.walk(tree)
+        for node in walk(tree)
         if isinstance(node, ast.ImportFrom)
     ]
     module = _Module(_module_dicts(tree), imports)

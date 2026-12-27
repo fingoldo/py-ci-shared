@@ -4,7 +4,6 @@ from __future__ import annotations
 import logging
 
 import ast
-import contextlib
 import os
 import re
 import threading
@@ -28,7 +27,7 @@ from .._core.aliases import file_in_tree as file_in_tree  # the scanners look a 
 
 # Parse trees live in ONE cache, ``_core.source`` (see ``_safe_parse``); this module keeps only the source-line cache below.
 
-# Files whose lines stay split at a time. The scanners of one slice share a file's lines, and splitting a file again costs far less than parsing it, so the
+# Files whose lines stay split at a time. The scanners go over the files in step and share a file's lines, and splitting a file again costs far less than parsing it, so the
 # lines of a whole corpus (hundreds of megabytes on a few thousand files) are never held at once.
 _SRC_LINES_CACHE_MAX_FILES = 256
 
@@ -217,23 +216,6 @@ def is_test_file(path: "Path | str", root: Optional[Path] = None, extra_test_glo
     return is_test_path("/".join(parts)) or any(fnmatch(parts[-1], pattern) for pattern in extra_test_globs)
 
 
-# (root, exclude_dirs, files) while a batched run is in progress, else None: ``_iter_py_files`` for that root and exclusion set then yields exactly *files* (a slice of the corpus), so a scanner
-# that walks "the corpus" sees only this batch and nothing walks the directory tree again. Set only by :func:`pinned_files`, in the one thread that runs the scanners.
-_PINNED_FILES: "Optional[tuple[Path, frozenset[str], list[Path]]]" = None
-
-
-@contextlib.contextmanager
-def pinned_files(root: Path, exclude_dirs: frozenset[str], files: "list[Path]") -> Iterator[None]:
-    """Make every ``_iter_py_files(root, exclude_dirs)`` inside the block yield *files* (already sorted, as ``_iter_py_files`` returns them) instead of walking the tree."""
-    global _PINNED_FILES
-    previous = _PINNED_FILES
-    _PINNED_FILES = (root, exclude_dirs, files)
-    try:
-        yield
-    finally:
-        _PINNED_FILES = previous
-
-
 def _iter_py_files(root: Path, exclude_dirs: frozenset[str]) -> Iterable[Path]:
     """The files of :func:`_walk_py_files`, handed out in step with the other gates of a shared pass (see ``_core.lockstep``)."""
     return paced(_walk_py_files(root, exclude_dirs), lambda path: path)
@@ -262,10 +244,6 @@ def _walk_py_files(root: Path, exclude_dirs: frozenset[str]) -> Iterable[Path]:
     # ``run_all()``: 0.173 s -> 0.006 s over src/pyutilz's 242 files, same 242 paths in the same
     # order. Deliberately NOT memoised across calls: a scanner's own test writes a file into a tmp
     # tree and rescans within one process, and a stale file list would silently miss it.
-    pinned = _PINNED_FILES
-    if pinned is not None and pinned[0] == root and pinned[1] == exclude_dirs:
-        yield from pinned[2]
-        return
     require_folder(root)
     candidates: dict[str, Path] = {}
     above = len(os.fspath(root))

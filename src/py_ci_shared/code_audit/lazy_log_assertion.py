@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import ast
 import re
+from collections.abc import Iterator
 from pathlib import Path
 
+from .._core.node_index import nodes_of
 from .._core.shared_helpers import argument, constant_of, text_of, value_behind
 from ._base import walk_tree, Finding, is_test_file, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
-from ._batched import corpus_index, merge_lists, merge_sets, merge_tuple
 
 __all__ = ["scan_lazy_log_assertion"]
 
@@ -52,9 +53,8 @@ def _message_template(message: ast.expr, tree: ast.Module) -> str:
     return text_of(message, tree, unknown=_RENDERED) or ""
 
 
-@corpus_index(merge_tuple(merge_sets, merge_lists))
-def _format_strings(root: Path, exclude_dirs: frozenset[str]) -> tuple[set[str], list[str]]:
-    """Logger message formats, split by WHEN they are formatted.
+def _format_strings(tree: ast.Module) -> tuple[set[str], list[str]]:
+    """The logger message formats of one file, split by WHEN they are formatted.
 
     Returns (lazy `%`-style formats, eager templates with ``\\x00`` for each value the code writes into the text itself).
 
@@ -65,24 +65,18 @@ def _format_strings(root: Path, exclude_dirs: frozenset[str]) -> tuple[set[str],
     """
     formats: set[str] = set()
     eager: list[str] = []
-    for py in _iter_py_files(root, exclude_dirs):
-        tree = _safe_parse(py)
-        if tree is None:
+    for node in nodes_of(tree, ast.Call):
+        if not isinstance(node.func, ast.Attribute) or node.func.attr not in _LOG_LEVELS:
             continue
-        for node in walk_tree(tree):
-            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
-                continue
-            if node.func.attr not in _LOG_LEVELS:
-                continue
-            # `logger.log(LEVEL, fmt, ...)` puts the level first: the format string is args[1].
-            # Harvesting args[0] there collected the level object as a "format", so the real format
-            # was never known and every assertion against it was reported.
-            message = argument(node, 1 if node.func.attr == "log" else 0, "msg")
-            template = _message_template(message, tree) if message is not None else ""
-            if _RENDERED in template:
-                eager.append(template)
-            elif template:
-                formats.add(template)
+        # `logger.log(LEVEL, fmt, ...)` puts the level first: the format string is args[1].
+        # Harvesting args[0] there collected the level object as a "format", so the real format
+        # was never known and every assertion against it was reported.
+        message = argument(node, 1 if node.func.attr == "log" else 0, "msg")
+        template = _message_template(message, tree) if message is not None else ""
+        if _RENDERED in template:
+            eager.append(template)
+        elif template:
+            formats.add(template)
     return formats, eager
 
 
@@ -150,19 +144,31 @@ def _asserted_literals(test: ast.AST, tree: ast.Module) -> list[str]:
     return [constant.value for constant in constants if constant is not None and isinstance(constant.value, str)]
 
 
-def _is_unrenderable_literal(literal: str, formats: set[str], eager: list[str]) -> bool:
-    """True when *literal* is a message-text-plus-digit assertion that no rendered log record could ever contain."""
-    if not _HAS_DIGIT.search(literal):
-        return False
+def _reads_as_a_rendered_message(literal: str) -> bool:
+    """True for message text with a digit in it: what an assertion on a rendered log line would look for."""
     # The literal must carry MESSAGE text, not just a value. `"j1"` is a job id the
     # test supplied, and production logs it through an f-string, so it genuinely is
     # in `args[0]`. Only a literal that also contains static prose can be the "I
     # expected the format to be rendered" mistake this rule is about.
-    if not any(len(f.strip()) > 2 for f in re.split(r"\d+", literal)):
-        return False
+    return _HAS_DIGIT.search(literal) is not None and any(len(f.strip()) > 2 for f in re.split(r"\d+", literal))
+
+
+def _is_unrenderable_literal(literal: str, formats: set[str], eager: list[str]) -> bool:
+    """True when no log record could ever contain *literal*, a message with a digit."""
     if any(literal in fmt for fmt in formats):
         return False  # a lazy format really does carry this text, digit and all
     return not _could_be_an_eager_rendering(literal, eager)  # an f-string renders its values, so the assertion can match
+
+
+def _asserted_on_log_records(tree: ast.Module) -> "Iterator[tuple[str, str, int]]":
+    """``(literal, call record, line)`` for each rendered message that a test file asserts to be in the call record of a mock logger."""
+    for node in walk_tree(tree):
+        # `assert x in y` and the unittest spelling `self.assertIn(x, y)` state the same thing.
+        expression = _assertion_expression(node)
+        record = None if expression is None else _touches_a_log_record(expression)
+        if expression is not None and record is not None:
+            line: int = getattr(node, "lineno", expression.lineno)
+            yield from ((literal, record, line) for literal in _asserted_literals(expression, tree) if _reads_as_a_rendered_message(literal))
 
 
 def scan_lazy_log_assertion(
@@ -181,44 +187,35 @@ def scan_lazy_log_assertion(
 
     The fix is to read the arguments: `c.args[0]` for the format, `c.args[2]` for the value.
     """
-    findings: list[Finding] = []
-    formats, eager = _format_strings(root, exclude_dirs)
-
+    formats: set[str] = set()
+    eager: list[str] = []
+    asserted: "list[tuple[str, str, str, int, str]]" = []
     for py in _iter_py_files(root, exclude_dirs):
-        if not is_test_file(py, root):
-            continue
         tree = _safe_parse(py)
         if tree is None:
             continue
-        src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        lazy_here, eager_here = _format_strings(tree)
+        formats |= lazy_here
+        eager += eager_here
+        if is_test_file(py, root):
+            rel = py.relative_to(root).as_posix()
+            asserted.extend((literal, record, rel, line, _line_text(_read_src_lines(py), line)) for literal, record, line in _asserted_on_log_records(tree))
 
-        for node in walk_tree(tree):
-            # `assert x in y` and the unittest spelling `self.assertIn(x, y)` state the same thing.
-            expression = _assertion_expression(node)
-            if expression is None:
-                continue
-            assertion_line: int = getattr(node, "lineno", expression.lineno)
-            record = _touches_a_log_record(expression)
-            if record is None:
-                continue
-            for literal in _asserted_literals(expression, tree):
-                if not _is_unrenderable_literal(literal, formats, eager):
-                    continue
-                findings.append(
-                    Finding(
-                        check="lazy_log_assertion",
-                        severity="P2",
-                        file=rel,
-                        line=assertion_line,
-                        snippet=_line_text(src_lines, assertion_line),
-                        detail=(
-                            f"asserts the literal {literal!r} against `{record}`, but no logger "
-                            "format string in this package contains it and it carries a digit -- "
-                            "`%`-formatting is deferred, so the values live in the call's ARGS and "
-                            "never in the format. Read `c.args[0]` for the format and `c.args[N]` "
-                            "for the value instead."
-                        ),
-                    )
-                )
-    return findings
+    return [
+        Finding(
+            check="lazy_log_assertion",
+            severity="P2",
+            file=rel,
+            line=line,
+            snippet=snippet,
+            detail=(
+                f"asserts the literal {literal!r} against `{record}`, but no logger "
+                "format string in this package contains it and it carries a digit -- "
+                "`%`-formatting is deferred, so the values live in the call's ARGS and "
+                "never in the format. Read `c.args[0]` for the format and `c.args[N]` "
+                "for the value instead."
+            ),
+        )
+        for literal, record, rel, line, snippet in asserted
+        if _is_unrenderable_literal(literal, formats, eager)
+    ]

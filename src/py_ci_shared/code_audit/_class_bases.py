@@ -14,9 +14,9 @@ from typing import Optional
 
 from .._core.aliases import ImportAliases
 from .._core.corpus import iter_files_pruned
-from .._core.shared_helpers import annotated_class, assigned_names
+from .._core.node_index import nodes_of
+from .._core.shared_helpers import ASSIGNMENTS, annotated_class, assigned_names
 from ._base import walk_nodes
-from ._batched import corpus_index, merge_sets
 
 
 def _attributes(*classes: type) -> "frozenset[str]":
@@ -37,9 +37,7 @@ COMPUTED = "?"
 
 
 def modules_of(root: Path, exclude_dirs: "frozenset[str]") -> "frozenset[str]":
-    """Every dotted name under which a file of the tree can be imported: each tail of its path, with the name of *root* in front.
-
-    It walks the whole tree also when a scan goes over it in slices."""
+    """Every dotted name under which a file of the tree can be imported: each tail of its path, with the name of *root* in front."""
     names: set[str] = set()
     for file in iter_files_pruned(root, (".py",)):
         if exclude_dirs.intersection(file.relative_to(root).parts[:-1]):
@@ -48,12 +46,6 @@ def modules_of(root: Path, exclude_dirs: "frozenset[str]") -> "frozenset[str]":
         parts = parts[:-1] if parts[-1] == "__init__" else parts
         names.update(".".join(parts[start:end]) for start in range(len(parts)) for end in range(start + 1, len(parts) + 1))
     return frozenset(names)
-
-
-@corpus_index(merge_sets)
-def tree_modules(root: Path, exclude_dirs: "frozenset[str]") -> "frozenset[str]":
-    """:func:`modules_of` as a summary that a scan in slices computes before its loop."""
-    return modules_of(root, exclude_dirs)
 
 
 def is_foreign(qualified: str, modules: "frozenset[str]") -> bool:
@@ -93,6 +85,60 @@ def rebound_parameters(func: ast.AST, typed: "Mapping[str, str]", aliases: Impor
     plain = (node for node in walk_nodes(func) if isinstance(node, ast.Assign))
     bound = (pair for node in plain for pair in assigned_names(node))
     return {name for name, value in bound if name in typed and not (isinstance(value, ast.Call) and aliases.called(value) == typed[name])}
+
+
+def _local_classes(
+    func: "ast.FunctionDef | ast.AsyncFunctionDef", wanted: "set[str]", aliases: ImportAliases, modules: "frozenset[str]"
+) -> "dict[str, list[str]]":
+    """``{local variable name -> classes}`` for the *wanted* names, inferred within ONE function: a parameter annotated with a class, and an assignment
+    that annotates a class or calls its constructor directly.
+
+    Conservative on purpose (a missed binding only costs a missed finding, never a false one): a function return, an attribute chain and a parameter
+    that is bound again to something else are left untracked rather than guessed at."""
+    classes: "dict[str, list[str]]" = {}
+    args = func.args
+    for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+        cls = own_annotated(arg.annotation, aliases, modules) if arg.arg in wanted else None
+        if cls is not None:
+            classes[arg.arg] = [cls]
+    for name in rebound_parameters(func, {name: options[0] for name, options in classes.items()}, aliases) if classes else ():
+        del classes[name]
+    for node in walk_nodes(func):
+        if not isinstance(node, ASSIGNMENTS):
+            continue
+        bound = [(name, own_class_called(value, aliases, modules)) for name, value in assigned_names(node) if name in wanted and isinstance(value, ast.Call)]
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id in wanted:
+            bound.insert(0, (node.target.id, own_annotated(node.annotation, aliases, modules)))
+        for name, cls in bound:
+            if cls is not None:
+                classes.setdefault(name, []).append(cls)
+    return classes
+
+
+def receiver_classes(tree: ast.Module, receivers: "Iterable[ast.AST]", aliases: ImportAliases, modules: "frozenset[str]") -> "dict[int, list[str]]":
+    """``{id(node) -> classes}`` for each of *receivers* that is visibly an object of a class: a constructor call, or a local that a function around it types.
+
+    The classes come in the order of the code, those of the innermost function last. Which of them the tree defines is for the caller to say, once it
+    has seen all of the tree."""
+    classes: "dict[int, list[str]]" = {}
+    names: "list[ast.Name]" = []
+    for node in receivers:
+        if isinstance(node, ast.Name):
+            names.append(node)
+        elif isinstance(node, ast.Call):
+            built = own_class_called(node, aliases, modules)
+            if built is not None:
+                classes[id(node)] = [built]
+    for func in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef) if names else ():
+        first = min(node.lineno for node in (func, *func.decorator_list))
+        near = [node for node in names if first <= node.lineno <= (func.end_lineno or node.lineno)]
+        inside = set(map(id, walk_nodes(func))) if near else set()
+        here = [node for node in near if id(node) in inside]
+        local = _local_classes(func, {node.id for node in here}, aliases, modules) if here else {}
+        for node in here:
+            if node.id in local:
+                classes.setdefault(id(node), []).extend(local[node.id])
+    return classes
 
 
 class ClassFamilies:

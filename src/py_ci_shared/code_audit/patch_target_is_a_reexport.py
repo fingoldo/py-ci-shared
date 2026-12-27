@@ -150,17 +150,11 @@ class _Module(NamedTuple):
     bare_calls: set[str]
 
 
-def _index_modules(root: Path, exclude_dirs: frozenset[str]) -> dict[str, _Module]:
-    """Every parsable module under *root* by dotted path."""
-    modules: dict[str, _Module] = {}
-    for py in _iter_py_files(root, exclude_dirs):
-        tree = _safe_parse(py)
-        if tree is not None:
-            dotted = _dotted_module_path(py.relative_to(root).as_posix())
-            called = _any_calls(tree)
-            reexports = {name: origin for name, origin in _reexports(tree, dotted, py.name == "__init__.py").items() if name not in called}
-            modules[dotted] = _Module(reexports, _bare_calls(tree))
-    return modules
+def _module_facts(tree: ast.Module, dotted: str, is_package: bool) -> _Module:
+    """What a patch on the module *dotted*, whose tree this is, needs to know about it."""
+    called = _any_calls(tree)
+    reexports = {name: origin for name, origin in _reexports(tree, dotted, is_package).items() if name not in called}
+    return _Module(reexports, _bare_calls(tree))
 
 
 def _vacuous_reexport_origin(module_path: str, attribute: str, modules: dict[str, _Module]) -> str | None:
@@ -186,37 +180,38 @@ def scan_patch_target_is_a_reexport(
     Silent when the facade calls the name too -- the patch does reach that call, and which one the
     test means is not decidable from here.
     """
-    findings: list[Finding] = []
-    modules = _index_modules(root, exclude_dirs)
-
+    modules: dict[str, _Module] = {}
+    patches: "list[tuple[str, str, int, str]]" = []  # what a test patches, and where
     for py in _iter_py_files(root, exclude_dirs):
-        if not is_test_file(py, root):
-            continue
         tree = _safe_parse(py)
         if tree is None:
             continue
-        src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
+        dotted = _dotted_module_path(rel)
+        modules[dotted] = _module_facts(tree, dotted, py.name == "__init__.py")
+        if is_test_file(py, root):
+            patches.extend((target, rel, line, _line_text(_read_src_lines(py), line)) for target, line in _patch_targets(tree))
 
-        for target, line in _patch_targets(tree):
-            module_path, _, attribute = target.rpartition(".")
-            origin = _vacuous_reexport_origin(module_path, attribute, modules)
-            if origin is None:
-                continue
-            findings.append(
-                Finding(
-                    check="patch_target_is_a_reexport",
-                    severity="P1",
-                    file=rel,
-                    line=line,
-                    snippet=_line_text(src_lines, line),
-                    detail=(
-                        f"`{module_path}` does not define `{attribute}` -- it re-exports it from "
-                        f"`{origin}`, which is also where it is called. Patching it here rebinds a "
-                        "name nothing reads at call time: the production function still runs, the "
-                        f"mock records nothing, and every assertion about it holds vacuously. Patch "
-                        f"`{origin}.{attribute}` instead."
-                    ),
-                )
+    findings: list[Finding] = []
+    for target, rel, line, snippet in patches:
+        module_path, _, attribute = target.rpartition(".")
+        origin = _vacuous_reexport_origin(module_path, attribute, modules)
+        if origin is None:
+            continue
+        findings.append(
+            Finding(
+                check="patch_target_is_a_reexport",
+                severity="P1",
+                file=rel,
+                line=line,
+                snippet=snippet,
+                detail=(
+                    f"`{module_path}` does not define `{attribute}` -- it re-exports it from "
+                    f"`{origin}`, which is also where it is called. Patching it here rebinds a "
+                    "name nothing reads at call time: the production function still runs, the "
+                    f"mock records nothing, and every assertion about it holds vacuously. Patch "
+                    f"`{origin}.{attribute}` instead."
+                ),
             )
+        )
     return findings

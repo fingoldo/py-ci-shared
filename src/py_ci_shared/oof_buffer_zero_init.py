@@ -33,7 +33,7 @@ from typing import Any, Optional, Union
 from collections.abc import Iterator
 
 from ._core import Baseline, Finding, ImportAliases
-from ._core import walk as shared_walk
+from ._core import child_nodes, walk as shared_walk
 from ._core.source import code_text
 from ._core.call_names import call_name_or_none as _call_name
 from ._core.markers import has_marker
@@ -57,12 +57,12 @@ _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 def _own_nodes(func: ast.AST) -> "Iterator[ast.AST]":
     """The nodes of *func*'s own scope: a nested function has its own names, so its buffers and loops are not this function's."""
-    stack = list(ast.iter_child_nodes(func))[::-1]
+    stack = list(reversed(child_nodes(func)))
     while stack:
         node = stack.pop()
         if not isinstance(node, (*_FUNCTIONS, ast.Lambda, ast.ClassDef)):
             yield node
-            stack.extend(list(ast.iter_child_nodes(node))[::-1])
+            stack.extend(reversed(child_nodes(node)))
 
 
 def _is_mask(call: ast.Call) -> bool:

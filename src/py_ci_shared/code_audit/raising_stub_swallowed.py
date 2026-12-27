@@ -7,6 +7,7 @@ from .._core.ast_try import TRY_NODES
 from pathlib import Path
 
 from .._core.aliases import ImportAliases
+from .._core.node_index import nodes_of
 from .._core.shared_helpers import argument, constant_of
 from ._base import walk_tree, Finding, is_test_file, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 from .._core.vocabulary import BROAD_EXCEPTIONS
@@ -168,72 +169,43 @@ def scan_raising_stub_swallowed(
     a spy rather than on the driving call's return value. A test that asserts on the return value
     is exercising the degradation path on purpose, which is the rule's main false positive.
     """
-    findings: list[Finding] = []
-    production_swallows, test_files = _partition_swallowing_production(root, exclude_dirs)
-    if not production_swallows:
-        return findings
-
-    for py in test_files:
-        tree = _safe_parse(py)
-        if tree is None:
-            continue
-        src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
-        for func in walk_tree(tree):
-            if isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                findings.extend(_stub_swallow_findings(func, rel, src_lines, production_swallows, tree))
-    return findings
-
-
-def _partition_swallowing_production(root: Path, exclude_dirs: frozenset[str]) -> tuple[dict[str, set[str]], list[Path]]:
-    """``({production file: swallowing call names}, test files)`` for the tree under ``root``."""
-    production_swallows: dict[str, set[str]] = {}
-    test_files: list[Path] = []
+    swallowed_in: dict[str, str] = {}  # a name that production calls inside a swallowing handler, and the first file that does
+    stubs: "list[tuple[str, str, str, int, str]]" = []
     for py in _iter_py_files(root, exclude_dirs):
         tree = _safe_parse(py)
         if tree is None:
             continue
         rel = py.relative_to(root).as_posix()
-        if is_test_file(py, root):
-            test_files.append(py)
-        else:
-            swallowed = _swallowing_calls(tree)
-            if swallowed:
-                production_swallows[rel] = swallowed
-    return production_swallows, test_files
+        if not is_test_file(py, root):
+            for name in _swallowing_calls(tree):
+                swallowed_in[name] = min(rel, swallowed_in.get(name, rel))
+            continue
+        for func in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
+            stubs.extend((func.name, attr, rel, line, _line_text(_read_src_lines(py), line)) for attr, line in _raising_stubs_of(func, tree))
+    return [
+        Finding(
+            check="raising_stub_swallowed",
+            severity="P2",
+            file=rel,
+            line=line,
+            snippet=snippet,
+            detail=(
+                f"`{test}` patches `{attr}` with a stub that raises unconditionally, "
+                f"but {swallowed_in[attr]} calls `{attr}` inside a broad `except` that does not "
+                "re-raise -- the raise is converted to a benign path and the assertion "
+                "beside it cannot fail. Assert on a RECORDED call instead of raising."
+            ),
+        )
+        for test, attr, rel, line, snippet in stubs
+        if attr in swallowed_in
+    ]
 
 
-def _stub_swallow_findings(
-    func: ast.FunctionDef | ast.AsyncFunctionDef,
-    rel: str,
-    src_lines: list[str],
-    production_swallows: dict[str, set[str]],
-    tree: ast.Module,
-) -> list[Finding]:
-    """Findings for one spy-style test that patches a raising stub into a function a production broad-except swallows."""
+def _raising_stubs_of(func: ast.FunctionDef | ast.AsyncFunctionDef, tree: ast.Module) -> list[tuple[str, int]]:
+    """``(patched name, line)`` for the raising stubs that one spy-style test installs; none when the test expects the exception."""
     if not func.name.startswith("test_"):
         return []
     raising_stubs = _stub_names_that_raise(func)
     if not raising_stubs or _asserts_on_a_raise(func, ImportAliases.from_tree(tree)) or not _spy_style_assertions(func):
         return []
-    out: list[Finding] = []
-    for attr, line in _patched_targets_of_raising_stubs(func, raising_stubs, tree):
-        swallowers = sorted(f for f, names in production_swallows.items() if attr in names)
-        if not swallowers:
-            continue
-        out.append(
-            Finding(
-                check="raising_stub_swallowed",
-                severity="P2",
-                file=rel,
-                line=line,
-                snippet=_line_text(src_lines, line),
-                detail=(
-                    f"`{func.name}` patches `{attr}` with a stub that raises unconditionally, "
-                    f"but {swallowers[0]} calls `{attr}` inside a broad `except` that does not "
-                    "re-raise -- the raise is converted to a benign path and the assertion "
-                    "beside it cannot fail. Assert on a RECORDED call instead of raising."
-                ),
-            )
-        )
-    return out
+    return _patched_targets_of_raising_stubs(func, raising_stubs, tree)

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+from typing import Optional
 
 from .._core.aliases import ImportAliases
 from .._core.shared_helpers import name_bindings
@@ -77,39 +78,45 @@ def _is_nonempty_literal(node: ast.expr) -> bool:
     return False
 
 
-def _cannot_be_empty(node: ast.expr, known: set[str], aliases: ImportAliases) -> bool:
-    """Whether this iterable is provably non-empty by construction."""
+#: What has to be a non-empty literal somewhere in the tree for an iterable to be non-empty: one of the names of EVERY tuple. ``()``: nothing, it is non-empty as it stands.
+_Proof = tuple[tuple[str, ...], ...]
+#: A loop that may be vacuous: what would clear it, and its finding.
+_Candidate = tuple[Optional[_Proof], Finding]
+
+
+def _nonempty_if(node: ast.expr, known: set[str], aliases: ImportAliases) -> Optional[_Proof]:
+    """What makes this iterable provably non-empty by construction (see ``_Proof``), given the names *known* to be non-empty; None when nothing does."""
     if _is_nonempty_literal(node):
-        return True
+        return ()
     if isinstance(node, (ast.Name, ast.Attribute)):
-        return aliases.is_called(node, known)
+        return () if aliases.is_called(node, known) else (aliases.called_names(node),)
     if isinstance(node, ast.Call):
         func = node.func
         # `REGISTRY.items()` is as non-empty as `REGISTRY`.
         if isinstance(func, ast.Attribute) and func.attr in {"items", "keys", "values"}:
-            return _cannot_be_empty(func.value, known, aliases)
+            return _nonempty_if(func.value, known, aliases)
         #  in full, not just .  is an INDEX loop:
         # what could be empty is the frame, decided by a fixture this cannot see, and it supplied
         # the bulk of the remaining hits in one codebase. The shape this rule is for is iterating
         # a RESULT SET, where emptiness is the thing the reader can act on.
         if isinstance(func, ast.Name) and func.id == "range":
-            return True
+            return ()
         if isinstance(func, ast.Name) and func.id in {"enumerate", "sorted", "list", "tuple", "set", "reversed"} and node.args:
-            return _cannot_be_empty(node.args[0], known, aliases)
+            return _nonempty_if(node.args[0], known, aliases)
         if isinstance(func, ast.Name) and func.id == "zip" and node.args:
-            return all(_cannot_be_empty(arg, known, aliases) for arg in node.args)
-    return False
+            parts = [_nonempty_if(arg, known, aliases) for arg in node.args]
+            return None if None in parts else tuple(names for part in parts if part is not None for names in part)
+    return None
 
 
-def _vacuous_loop_findings(
+def _vacuous_loop_candidates(
     func: ast.FunctionDef | ast.AsyncFunctionDef,
-    module_constants: set[str],
     aliases: ImportAliases,
     rel: str,
     src_lines: list[str],
-) -> list[Finding]:
-    """P2 findings for a test whose every assertion sits in a loop over a collection that may be empty."""
-    known = module_constants | _nonempty_literal_names([func])
+) -> "list[_Candidate]":
+    """The loops of a test whose every assertion sits in a loop, each with its P2 finding and with what would show that its collection cannot be empty."""
+    known = _nonempty_literal_names([func])
     assertions = _assertion_nodes(func, aliases)
     if not assertions:
         return []
@@ -123,10 +130,11 @@ def _vacuous_loop_findings(
     if any(id(node) not in inside for node in assertions):
         return []
 
-    findings: list[Finding] = []
+    candidates: "list[_Candidate]" = []
     for loop in loops:
         owned = [node for node in assertions if id(node) in {id(sub) for sub in walk_nodes(loop)}]
-        if not owned or _cannot_be_empty(loop.iter, known, aliases):
+        proof = _nonempty_if(loop.iter, known, aliases)
+        if not owned or proof == ():
             continue
         # Only a collection PRODUCED here: a call, or a comprehension. Iterating a name
         # handed in by a fixture or imported from a registry is where every one of this
@@ -134,24 +142,22 @@ def _vacuous_loop_findings(
         # cannot see. A query result can be empty in a way the reader can act on.
         if not isinstance(loop.iter, (ast.Call, ast.ListComp, ast.GeneratorExp, ast.SetComp, ast.DictComp)):
             continue
-        findings.append(
-            Finding(
-                check="vacuous_loop_assertion",
-                severity="P2",
-                file=rel,
-                line=loop.lineno,
-                snippet=_line_text(src_lines, loop.lineno),
-                detail=(
-                    f"every assertion in `{func.name}` is inside this loop, and nothing "
-                    "establishes that it iterates at all. If the collection comes back "
-                    "empty the test passes having asserted nothing, and it will keep "
-                    "passing. One line before the loop -- `assert <collection>`, or a "
-                    "count -- is the whole fix."
-                ),
-            )
+        finding = Finding(
+            check="vacuous_loop_assertion",
+            severity="P2",
+            file=rel,
+            line=loop.lineno,
+            snippet=_line_text(src_lines, loop.lineno),
+            detail=(
+                f"every assertion in `{func.name}` is inside this loop, and nothing "
+                "establishes that it iterates at all. If the collection comes back "
+                "empty the test passes having asserted nothing, and it will keep "
+                "passing. One line before the loop -- `assert <collection>`, or a "
+                "count -- is the whole fix."
+            ),
         )
-        break
-    return findings
+        candidates.append((proof, finding))
+    return candidates
 
 
 def scan_vacuous_loop_assertion(
@@ -168,26 +174,19 @@ def scan_vacuous_loop_assertion(
     Silent when anything asserts the collection is non-empty first, when the iterable is a literal
     that cannot be empty, and when any assertion sits outside the loop.
     """
-    findings: list[Finding] = []
-
     # PACKAGE-WIDE, because a test iterates registries it imports: `_ALIASES.items()`,
     # `_PROVIDER_MODULES.items()`, `_CC_REGISTRY.items()`, `EXPECTED_ABSENT.items()`. Resolved only
     # within the test file, those read as collections that might be empty, and they were the bulk
     # of this rule's remaining 176 hits across four codebases.
     everywhere: set[str] = set()
-    own_names: dict[Path, set[str]] = {}
+    per_test: "list[list[_Candidate]]" = []
     for py in _iter_py_files(root, exclude_dirs):
-        tree = _safe_parse(py)
-        if tree is not None:
-            own_names[py] = _nonempty_literal_names([tree])
-            everywhere |= own_names[py]
-
-    for py in _iter_py_files(root, exclude_dirs):
-        # No filename filter: `_is_test` already requires a `test_`-prefixed function, and adding a
-        # path check on top of it was dead code that read like protection.
         tree = _safe_parse(py)
         if tree is None:
             continue
+        everywhere |= _nonempty_literal_names([tree])
+        # No filename filter: `_is_test` already requires a `test_`-prefixed function, and adding a
+        # path check on top of it was dead code that read like protection.
         # Inlined rather than a helper returning bool: mypy needs the isinstance here to
         # narrow `func`, and a TypeGuard import only for that was dead weight vulture
         # was right to flag.
@@ -196,9 +195,10 @@ def scan_vacuous_loop_assertion(
             continue  # only a test function can carry a finding
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
-
-        module_constants = everywhere | own_names[py]
         aliases = ImportAliases.from_tree(tree)
-        for func in test_funcs:
-            findings.extend(_vacuous_loop_findings(func, module_constants, aliases, rel, src_lines))
+        per_test.extend(_vacuous_loop_candidates(func, aliases, rel, src_lines) for func in test_funcs)
+
+    findings: list[Finding] = []
+    for candidates in per_test:
+        findings.extend([finding for proof, finding in candidates if proof is None or not all(everywhere.intersection(names) for names in proof)][:1])
     return findings

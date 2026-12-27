@@ -34,7 +34,7 @@ from typing import Any, Optional, TypeVar, Union, cast
 
 from .corpus import DEFAULT_EXCLUDE
 from .findings import Finding
-from .lockstep import Outcome, _run_one
+from .lockstep import Outcome, _run_one, paced
 from .scan import LazyParsedFile, ParsedFile, PathLike, ScanResult, _LastRead, _parse_one, corpora_shared, corpus_pairs, record_files_read, relative_posix
 
 _F = TypeVar("_F", bound=Callable[..., Any])
@@ -191,7 +191,7 @@ def _walk(
     last_read: "dict[_Key, _LastRead]" = {}
     # One check alone walks in the order it listed its files; a shared walk goes by the POSIX spelling, which is how a directory is listed.
     order = list(wanted) if len(checks) == 1 else sorted(wanted, key=lambda p: p.as_posix())
-    for path in order:
+    for path in paced(order, lambda item: item):  # a check that runs inside a shared pass keeps in step with the others
         users = [(name, rel) for corpus, rel in wanted.pop(path) for name in corpus.readers if name[0] not in outcomes]
         if not users:
             continue

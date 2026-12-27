@@ -894,6 +894,7 @@ CANARIES: dict[str, Canary] = {
 
 # Registered gates and libraries that are not corpus scanners, or whose subject cannot be seeded as a file corpus.
 EXEMPT: dict[str, str] = {
+    "meta_memory_budget": "a fixture that measures the memory of a running test, no source corpus to scan; test_meta_memory_budget.py pins it with a hungry test",
     "option_effects": "calls a function of the consumer with each option changed, no source corpus to scan; test_option_effects.py pins it",
     "core_only_import": "imports a whole package in a child process, so a seeded file corpus says nothing; test_core_only_import.py pins it with built packages",
     "cuda_optout_allocations": "runtime allocation counter around a caller's GPU opt-out, no source corpus to scan; test_cuda_optout_allocations.py pins it with a fake cupy module",

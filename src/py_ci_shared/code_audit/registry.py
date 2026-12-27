@@ -5,17 +5,12 @@ from __future__ import annotations
 import inspect
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Callable, Optional
 from collections.abc import Iterable
 
 import logging
 
 from . import _scan_cache
-from ._batched import PER_FILE_SCANNERS, run_per_file
-from . import comment_names_missing_symbol as _m_comment_names
-from . import getattr_unknown_attribute as _m_getattr_unknown
-from . import lazy_log_assertion as _m_lazy_log
-from . import spy_arity as _m_spy_arity
 from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, require_folder, severity_rank
 from .._core.env_values import env_number
 from .._core.lockstep import run_in_step
@@ -718,37 +713,19 @@ def _collect_pool_results(
                 failed[name] = error
 
 
-#: Built-in scanners that summarise the whole corpus through the named :func:`._batched.corpus_index` helpers and then look at one file at a time; a sliced run computes those summaries slice by slice first.
-INDEXED_SCANNERS: "dict[str, tuple[Callable[..., Any], ...]]" = {
-    "comment_names_missing_symbol": (_m_comment_names._defined_names,),
-    "getattr_unknown_attribute": (_m_getattr_unknown._class_attribute_names, _m_getattr_unknown._in_tree_classes, _m_getattr_unknown.tree_modules),
-    "lazy_log_assertion": (_m_lazy_log._format_strings,),
-    "stale_test_spy_arity": (_m_spy_arity._collect_prod_call_max,),
-}
-
-
 def _run_in_process(names: Iterable[str], root: Path, exclude_dirs: frozenset[str], consumer_roots: tuple[Path, ...]) -> tuple[list[Finding], dict[str, str]]:
-    """Run *names* in this process; the built-in scanners that look at one file at a time go together, a slice of the corpus at a time (see :mod:`._batched`).
+    """Run *names* in this process, in step (:mod:`.._core.lockstep`): every scanner goes over the files in one loop, and all of them ask for a file one
+    after another while its tree is held, so each file is parsed and walked once for all of them, whatever the parse cache can hold.
 
-    Run one after another each scanner parses and walks the whole corpus itself, and a host that cannot keep the corpus in memory pays that parse again for every scanner (one scanner: 91 to 104 s of CPU on
-    mlframe's 9928 files whatever the cache size). In slices each file is parsed and walked once for all of them. The rest need facts of the whole corpus, so they run in step
-    (:mod:`.._core.lockstep`): they ask for each file one after another while its tree is still held.
-    """
-    names = list(names)
-    sliceable = [n for n in names if n in PER_FILE_SCANNERS and _module_registered(n, _SCANNERS[n])]
-    indexed = {n: INDEXED_SCANNERS[n] for n in names if n in INDEXED_SCANNERS and _module_registered(n, _SCANNERS[n])}
+    Run one after another each scanner would parse and walk the whole corpus itself on a host that cannot keep it in memory (one scanner: 91 to 104 s of
+    CPU on mlframe's 9928 files whatever the cache size)."""
     findings: list[Finding] = []
     failed: dict[str, str] = {}
 
     def run_one(name: str) -> tuple[list[Finding], Optional[str]]:
         return _run_scanner(name, _SCANNERS[name], root, exclude_dirs, extra=_consumer_kwargs(_SCANNERS[name], consumer_roots))
 
-    if sliceable or indexed:
-        found, errors = run_per_file(sliceable, root, exclude_dirs, run_one, indexed=indexed)
-        findings.extend(found)
-        failed.update(errors)
-    corpus_wide = [name for name in names if name not in sliceable and name not in indexed]
-    for name, outcome in run_in_step({name: partial(run_one, name) for name in corpus_wide}).items():
+    for name, outcome in run_in_step({name: partial(run_one, name) for name in names}).items():
         found, error = outcome.result()
         findings.extend(found)
         if error is not None:

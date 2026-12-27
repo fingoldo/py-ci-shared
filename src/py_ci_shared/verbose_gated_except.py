@@ -35,7 +35,7 @@ DEFAULT_LOG_FUNCTIONS = ("log_throttle",)
 
 def _names_verbose(test: ast.AST) -> bool:
     return any(
-        (isinstance(sub, ast.Name) and "verbose" in sub.id.lower()) or (isinstance(sub, ast.Attribute) and "verbose" in sub.attr.lower()) for sub in ast.walk(test)
+        (isinstance(sub, ast.Name) and "verbose" in sub.id.lower()) or (isinstance(sub, ast.Attribute) and "verbose" in sub.attr.lower()) for sub in walk(test)
     )
 
 
@@ -76,7 +76,7 @@ def _logs_unconditionally(stmts: "list[ast.stmt]", log_functions: "frozenset[str
 def _is_hidden(handler: ast.ExceptHandler, log_functions: "frozenset[str]") -> bool:
     if not (isinstance(handler.type, ast.Name) and handler.type.id == "Exception"):
         return False
-    if any(isinstance(sub, ast.Raise) for sub in ast.walk(handler)):
+    if any(isinstance(sub, ast.Raise) for sub in walk(handler)):
         return False
     return is_silent_handler(handler) or not _logs_unconditionally(handler.body, log_functions)
 

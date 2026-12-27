@@ -56,20 +56,39 @@ def _all_node_types() -> "list[type]":
 # every ``ast`` node type with its field names, filled once at import and only read afterwards (no lock needed); a node of an unknown subclass reads ``_fields`` directly
 _FIELDS: "dict[type, tuple[str, ...]]" = {cls: getattr(cls, "_fields", ()) for cls in _all_node_types()}
 
+# fields that never hold a node, whatever the class: names, numbers and flags
+_PLAIN_FIELDS = frozenset(
+    {"id", "attr", "arg", "asname", "module", "level", "kind", "type_comment", "simple", "conversion", "is_async", "rest", "kwd_attrs", "lineno", "tag"}
+)
+# the same for fields whose name holds nodes in another class (``Import.names``, ``TypeAlias.name``, ``Return.value``)
+_PLAIN_IN_CLASS = {
+    "Constant": {"value"},
+    "MatchSingleton": {"value"},
+    "Global": {"names"},
+    "Nonlocal": {"names"},
+    **{name: {"name"} for name in ("FunctionDef", "AsyncFunctionDef", "ClassDef", "alias", "ExceptHandler", "MatchStar", "MatchAs", "TypeVar", "ParamSpec", "TypeVarTuple")},
+}
+# node type -> its fields that can hold nodes: half of the fields of a typical tree hold none, and every walk paid for reading them
+_NODE_FIELDS: "dict[type, tuple[str, ...]]" = {
+    cls: tuple(name for name in fields if name not in _PLAIN_FIELDS and name not in _PLAIN_IN_CLASS.get(cls.__name__, ()))
+    for cls, fields in _FIELDS.items()
+    if cls.__module__ in ("ast", "_ast")
+}
+
 
 def _walk(node: ast.AST) -> "Iterator[ast.AST]":
     """The breadth-first walk itself (no caching); see :func:`walk`."""
-    _ast, fields_of = ast.AST, _FIELDS
+    _ast, fields_of = ast.AST, _NODE_FIELDS
     todo = deque([node])
     pop, push, extend = todo.popleft, todo.append, todo.extend
     while todo:
         current = pop()
-        fields = fields_of.get(type(current)) or current._fields
-        for name in fields:
+        fields = fields_of.get(type(current))
+        for name in current._fields if fields is None else fields:
             value = getattr(current, name, None)
             if isinstance(value, _ast):
                 push(value)
-            elif isinstance(value, list):
+            elif value and isinstance(value, list):
                 extend([item for item in value if isinstance(item, _ast)])
         yield current
 
@@ -103,15 +122,16 @@ def child_nodes(node: ast.AST) -> "list[ast.AST]":
     """The direct children of *node*, in the order ``ast.iter_child_nodes`` yields them, as a list.
 
     The stdlib generator goes through ``iter_fields`` and a second generator layer per node; a gate that recurses over a tree calls it millions of times.
-    This reads the node's field names once per node type and returns a plain list (about 2x faster); callers that only iterate need no change.
+    This reads only the fields that can hold nodes and returns a plain list; callers that only iterate need no change.
+    Keeping the list on the node was measured and does not pay: trees took 36% more memory and the first walk twice the time, for repeats 1.6 times faster.
     """
-    fields = _FIELDS.get(type(node)) or node._fields
+    fields = _NODE_FIELDS.get(type(node))
     out: "list[ast.AST]" = []
-    for name in fields:
+    for name in node._fields if fields is None else fields:
         value = getattr(node, name, None)
         if isinstance(value, ast.AST):
             out.append(value)
-        elif isinstance(value, list):
+        elif value and isinstance(value, list):
             out.extend([item for item in value if isinstance(item, ast.AST)])
     return out
 

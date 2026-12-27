@@ -8,7 +8,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 - `drifted_duplicate_functions` compares large groups of namesakes several times faster (386 s to 52 s on 3,500 modules).
 
-- The code audit holds a few files at a time, whatever the size of the repository: the scanners that compare files go over them together and keep facts, not syntax trees. The findings are the same.
+- The code audit parses each file once for all its scanners, whatever the size of the repository, and holds a few files at a time. The findings are the same.
+- `greenlet` is now a dependency: it keeps the gates and the audit scanners in step over the files.
 
 - The code audit no longer reports a loop that blocks on `queue.get()` as a retry loop, an `Args:` section followed by prose as incomplete, or a test that calls a `SharedPass` handle as one without a check.
 
