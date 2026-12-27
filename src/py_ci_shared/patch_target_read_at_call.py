@@ -58,6 +58,7 @@ from typing import Optional, Union
 from ._core import Baseline, Finding, ImportAliases, ParsedFile, ScanResult, child_nodes
 from ._core import walk as shared_walk
 from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.packed import PackedFacts, pack
 from ._core.shared_helpers import argument, text_of
 from ._core.shared_helpers import head_name as _head
 from ._core.source import spelled_out
@@ -270,26 +271,26 @@ def _patch_target(call: ast.Call, aliases: ImportAliases, tree: ast.Module) -> O
     return _split_dotted(dotted) if dotted is not None else None
 
 
-def _root_check(root: Union[str, Path], modules: dict[str, _Facts], *, allow_unparsed: bool, use_git: Optional[bool]) -> FileCheck:
+def _root_check(root: Union[str, Path], modules: "PackedFacts[_Facts]", *, allow_unparsed: bool, use_git: Optional[bool]) -> FileCheck:
     """One package root: the facts of each of its modules, added to *modules* under its dotted name (the first root and file to claim a name keeps it)."""
     root_path = Path(root)
     # A root that is itself a package (holds __init__.py) names its modules under its own name: ``dashboard/data.py`` is
     # ``dashboard.data``, the name the code imports it by. A plain source root (``src``) names them from its contents.
     prefix = root_path.name if (root_path / "__init__.py").is_file() else ""
-    seen: dict[Path, tuple[str, _Facts]] = {}
+    seen: dict[Path, tuple[str, bytes]] = {}
 
     def visit(parsed: ParsedFile) -> None:
         name = ".".join(p for p in (prefix, _module_name(parsed.rel)) if p)
         if not name:
             return
         package = name if _is_package_init(parsed.rel) else name.rpartition(".")[0]
-        seen[parsed.path] = name, _facts_of(_Module(name, parsed.tree, ImportAliases.from_tree(parsed.tree, package=package or None)))
+        seen[parsed.path] = name, pack(_facts_of(_Module(name, parsed.tree, ImportAliases.from_tree(parsed.tree, package=package or None))))
 
     def finish(scan: ScanResult) -> None:
         scan.assert_ok(allow_unparsed=allow_unparsed)
         for one in scan.files:
             if one.path in seen:
-                modules.setdefault(*seen[one.path])
+                modules.add(*seen.pop(one.path))
 
     return FileCheck(root_path, visit, finish, use_git=use_git, keep_files=True)
 
@@ -374,7 +375,7 @@ def _find_check(
     allow_unparsed: bool = False,
     use_git: Optional[bool] = None,
 ) -> FileCheck:
-    modules: dict[str, _Facts] = {}
+    modules: "PackedFacts[_Facts]" = PackedFacts()
     roots = [_root_check(root, modules, allow_unparsed=allow_unparsed, use_git=use_git) for root in package_roots]
     patches: dict[Path, list[_Patch]] = {}
 

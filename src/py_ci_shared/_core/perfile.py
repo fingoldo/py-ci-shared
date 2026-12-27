@@ -26,6 +26,7 @@ learned from a file (names, lines, counts) and never the file's tree; what needs
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -235,7 +236,7 @@ def run_checks(factories: "Mapping[str, Callable[[], FileCheck]]") -> "dict[str,
             if corpus is None:
                 corpus = corpora[id(pairs)] = _Corpus(pairs)
                 for path, base in pairs:
-                    wanted.setdefault(path, []).append((corpus, relative_posix(path, base)))
+                    wanted.setdefault(path, []).append((corpus, sys.intern(relative_posix(path, base))))  # every check notes the same names
             corpus.readers.append((name, number))
             listed[name, number] = corpus
             scans[name, number] = (ScanResult if part.keep_files else CheckedScan)(root=rel_root, min_files=part.min_files)
@@ -256,9 +257,11 @@ def run_checks(factories: "Mapping[str, Callable[[], FileCheck]]") -> "dict[str,
             scans[name, number].unparsed.sort(key=lambda p: position.get(p.path, 0))
             scans[name, number].files.sort(key=lambda f: position.get(f.path, 0))
         record_files_read(sum(scans[name, number].parsed_count + len(scans[name, number].unparsed) for number in numbers))
-        for number in numbers[1:]:
-            checks[name, number].finish(scans[name, number])
-        return checks[name, 0].finish(scans[name, 0])
+        # out of the dicts: what this check collected goes with it, before the next one builds its report
+        own = [(checks.pop((name, number)), scans.pop((name, number))) for number in numbers]
+        for part, scan in own[1:]:
+            part.finish(scan)
+        return own[0][0].finish(own[0][1])
 
     for name in factories:
         if name not in outcomes:

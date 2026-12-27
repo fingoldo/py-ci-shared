@@ -123,3 +123,65 @@ def test_a_listed_check_reads_a_generator_of_files(tmp_path):
         (tmp_path / name).write_text("x = 1\n", encoding="utf-8")
     check = perfile.listed_check((p for p in tmp_path.glob("*.py")), lambda parsed: [parsed.path.name], lambda found, scan: found)
     assert sorted(perfile.run_check(check)) == ["a.py", "b.py"]
+
+
+def test_what_a_check_collected_is_gone_when_the_next_one_finishes(tmp_path):
+    """A shared walk of many checks would otherwise hold the facts of all of them until the last report is built."""
+    import weakref
+
+    class Facts(list):
+        """A list that can be weakly referenced."""
+
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    collected, alive = [], []
+
+    def factory():
+        facts = Facts()
+        collected.append(weakref.ref(facts))
+
+        def finish(_scan):
+            alive.append(sum(ref() is not None for ref in collected))
+            return len(facts)
+
+        return FileCheck(tmp_path, lambda parsed: facts.append(parsed.rel), finish)
+
+    outcomes = run_checks({"first": factory, "second": factory, "third": factory})
+
+    assert [outcome.result() for outcome in outcomes.values()] == [1, 1, 1]
+    assert alive == [3, 2, 1]
+
+
+def test_checks_prepared_together_list_a_directory_once_and_share_its_paths(tmp_path, monkeypatch):
+    """A hundred checks of one repository would otherwise stat every file a hundred times and hold a hundred copies of its name."""
+    from py_ci_shared._core import corpus
+
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    listed, kept = [], []
+    real = corpus._listed
+    monkeypatch.setattr(corpus, "_listed", lambda base, *args, **kwargs: listed.append(base) or real(base, *args, **kwargs))
+
+    def factory():
+        files = corpus.iter_files(tmp_path)
+        kept.append(files[0])
+        files.clear()  # the caller's own list: the next one still gets the file
+        return FileCheck(tmp_path, lambda parsed: None, lambda scan: scan.parsed_count)
+
+    outcomes = run_checks({"first": factory, "second": factory})
+    assert [outcome.result() for outcome in outcomes.values()] == [1, 1]
+    assert listed == [tmp_path]
+    assert kept[0] is kept[1]
+
+    (tmp_path / "b.py").write_text("y = 1\n", encoding="utf-8")
+    assert len(corpus.iter_files(tmp_path)) == 2  # outside of a pass nothing is remembered
+
+
+def test_packed_facts_come_back_as_they_were():
+    """The first facts given for a name stay, and reading them leaves nothing unpacked behind."""
+    from py_ci_shared._core.packed import PackedFacts, pack
+
+    facts = PackedFacts()
+    facts.add("m", pack({"names": {"a", "b"}}))
+    facts.add("m", pack({"names": set()}))
+    assert dict(facts) == {"m": {"names": {"a", "b"}}}
+    assert "m" in facts and "n" not in facts and len(facts) == 1
+    assert facts["m"] is not facts["m"]

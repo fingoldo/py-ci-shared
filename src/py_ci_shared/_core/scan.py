@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional, TypeVar, Union
 
-from .corpus import DEFAULT_EXCLUDE, iter_files, relative_posix
+from .corpus import DEFAULT_EXCLUDE, iter_files, listings_shared, one_path, relative_posix
 from .errors import CorpusError, EmptyScanError, SourceError, UnparsedFilesError
 from .findings import UNPARSED_RULE, Finding
 from .lockstep import in_step, paced, shared_path
@@ -204,11 +204,10 @@ _Pairs = list[tuple[Path, Optional[Path]]]
 
 
 class _SharedCorpora:
-    """The file lists built while a pass prepares its checks: one list per distinct corpus and one ``Path`` per file, however many checks read it."""
+    """The file lists built while a pass prepares its checks: one list per distinct corpus, however many checks read it."""
 
     def __init__(self) -> None:
         self.listed: "dict[Any, tuple[_Pairs, Optional[Path]]]" = {}
-        self.paths: "dict[str, Path]" = {}
 
 
 _shared_corpora: "contextvars.ContextVar[Optional[_SharedCorpora]]" = contextvars.ContextVar("py_ci_shared_corpora", default=None)
@@ -219,7 +218,8 @@ def corpora_shared() -> Iterator[None]:
     """Within the block :func:`corpus_pairs` returns the SAME list for the same corpus: the callers read it and must not change it."""
     token = _shared_corpora.set(_shared_corpora.get() or _SharedCorpora())
     try:
-        yield
+        with listings_shared():
+            yield
     finally:
         _shared_corpora.reset(token)
 
@@ -252,7 +252,7 @@ def corpus_pairs(
     known = shared.listed.get(key)
     if known is None:
         pairs, base = _list_corpus(entries, **options)
-        known = shared.listed[key] = ([(shared.paths.setdefault(os.fspath(path), path), root) for path, root in pairs], base)
+        known = shared.listed[key] = ([(one_path(path), root) for path, root in pairs], base)
     return known
 
 

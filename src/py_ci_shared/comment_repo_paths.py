@@ -180,13 +180,13 @@ def _scan_check(
     siblings = siblings or _Siblings({}, "")
     pattern = _token_re(folders)
     paths = [Path(p) for p in files] if files is not None else _candidates(repo_root, folders, use_git)
-    comments: "dict[str, list[tuple[int, str]]]" = {}
+    comments: "dict[str, list[tuple[int, str]]]" = {}  # only the comments that name a path
 
     def key(path: Path) -> str:
         return os.path.normcase(os.path.abspath(path))
 
     def visit(parsed: ParsedFile) -> None:
-        comments[key(parsed.path)] = list(_python_comments(parsed.source, parsed.tree))
+        comments[key(parsed.path)] = [(line, text) for line, text in _python_comments(parsed.source, parsed.tree) if _paths_in(text, pattern)]
 
     def finish(parsed_scan: ScanResult) -> "tuple[list[Finding], ScanResult]":
         broken = {key(p.path): p for p in parsed_scan.unparsed}
