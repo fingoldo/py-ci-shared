@@ -34,7 +34,7 @@ from typing import Any, Optional, TypeVar, Union
 from .corpus import DEFAULT_EXCLUDE
 from .findings import Finding
 from .lockstep import Outcome, _run_one
-from .scan import LazyParsedFile, ParsedFile, PathLike, ScanResult, _LastRead, _parse_one, corpus_pairs, record_files_read, relative_posix
+from .scan import LazyParsedFile, ParsedFile, PathLike, ScanResult, _LastRead, _parse_one, corpora_shared, corpus_pairs, record_files_read, relative_posix
 
 _F = TypeVar("_F", bound=Callable[..., Any])
 _Key = tuple[str, int]
@@ -137,7 +137,7 @@ def listed_check(
     def done(scan: ScanResult) -> Any:
         return finish([item for path in listed for item in got.get(path, ())], scan)
 
-    return FileCheck(files, visit, done, rel_root=base, min_files=min_files, exclude=exclude, include_stubs=include_stubs, use_git=use_git)
+    return FileCheck(entries, visit, done, rel_root=base, min_files=min_files, exclude=exclude, include_stubs=include_stubs, use_git=use_git)
 
 
 @dataclass
@@ -169,8 +169,19 @@ def run_check(check: FileCheck) -> Any:
     return run_checks({"": lambda: check})[""].result()
 
 
+class _Corpus:
+    """One list of files and the checks that read exactly it: their names and positions are stored once, not once per check."""
+
+    def __init__(self, pairs: "list[tuple[Path, Optional[Path]]]") -> None:
+        self.pairs = pairs  # held so that its id stays the key of this corpus
+        self.readers: "list[_Key]" = []
+        self.position: "dict[Path, int]" = {}
+        for path, _ in pairs:
+            self.position.setdefault(path, len(self.position))
+
+
 def _walk(
-    wanted: "dict[Path, list[tuple[_Key, str]]]", checks: "dict[_Key, FileCheck]", scans: "dict[_Key, ScanResult]", outcomes: "dict[str, Outcome]"
+    wanted: "dict[Path, list[tuple[_Corpus, str]]]", checks: "dict[_Key, FileCheck]", scans: "dict[_Key, ScanResult]", outcomes: "dict[str, Outcome]"
 ) -> None:
     """Parse each file of *wanted* once and give it to the checks that list it; a check that raises is taken out of *checks*.
 
@@ -179,7 +190,7 @@ def _walk(
     # One check alone walks in the order it listed its files; a shared walk goes by the POSIX spelling, which is how a directory is listed.
     order = list(wanted) if len(checks) == 1 else sorted(wanted, key=lambda p: p.as_posix())
     for path in order:
-        users = [(name, rel) for name, rel in wanted.pop(path) if name[0] not in outcomes]
+        users = [(name, rel) for corpus, rel in wanted.pop(path) for name in corpus.readers if name[0] not in outcomes]
         if not users:
             continue
         item = _parse_one(path, users[0][1])
@@ -204,8 +215,9 @@ def run_checks(factories: "Mapping[str, Callable[[], FileCheck]]") -> "dict[str,
     outcomes: "dict[str, Outcome]" = {}
     checks: "dict[_Key, FileCheck]" = {}
     scans: "dict[_Key, ScanResult]" = {}
-    wanted: "dict[Path, list[tuple[_Key, str]]]" = {}
-    listed: "dict[_Key, dict[Path, int]]" = {}
+    wanted: "dict[Path, list[tuple[_Corpus, str]]]" = {}
+    corpora: "dict[int, _Corpus]" = {}
+    listed: "dict[_Key, _Corpus]" = {}
 
     def prepare(name: str, factory: "Callable[[], FileCheck]") -> None:
         check = factory()
@@ -219,24 +231,28 @@ def run_checks(factories: "Mapping[str, Callable[[], FileCheck]]") -> "dict[str,
                 use_git=part.use_git,
                 include_stubs=part.include_stubs,
             )
-            position = listed[name, number] = {}
-            for path, base in pairs:
-                position.setdefault(path, len(position))
-                wanted.setdefault(path, []).append(((name, number), relative_posix(path, base)))
+            corpus = corpora.get(id(pairs))
+            if corpus is None:
+                corpus = corpora[id(pairs)] = _Corpus(pairs)
+                for path, base in pairs:
+                    wanted.setdefault(path, []).append((corpus, relative_posix(path, base)))
+            corpus.readers.append((name, number))
+            listed[name, number] = corpus
             scans[name, number] = (ScanResult if part.keep_files else CheckedScan)(root=rel_root, min_files=part.min_files)
-            checks[name, number] = part
+            checks[name, number] = replace(part, files_or_root=())  # the corpus is listed: the caller's own list of paths can go
 
-    for name, factory in factories.items():
-        outcome = _run_one(lambda: prepare(name, factory))  # noqa: B023 -- called at once
-        if outcome.error is not None:
-            outcomes[name] = outcome
+    with corpora_shared():
+        for name, factory in factories.items():
+            outcome = _run_one(lambda: prepare(name, factory))  # noqa: B023 -- called at once
+            if outcome.error is not None:
+                outcomes[name] = outcome
 
     _walk(wanted, checks, scans, outcomes)
 
     def finish(name: str) -> Any:
         numbers = sorted(number for gate, number in checks if gate == name)
         for number in numbers:  # a shared walk goes in path order; each scan reports in the order its corpus was listed
-            position = listed[name, number]
+            position = listed[name, number].position
             scans[name, number].unparsed.sort(key=lambda p: position.get(p.path, 0))
             scans[name, number].files.sort(key=lambda f: position.get(f.path, 0))
         record_files_read(sum(scans[name, number].parsed_count + len(scans[name, number].unparsed) for number in numbers))

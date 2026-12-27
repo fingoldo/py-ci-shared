@@ -172,76 +172,12 @@ def _words(corpus: str) -> frozenset[str]:
     return frozenset(out)
 
 
-_PARALLEL_MIN_TOKENS = 64
+def _membership(tokens: Iterable[str], words: Iterable[str]) -> dict[str, bool]:
+    """Whether each token is a substring of the corpus that *words* are the distinct words of.
 
-_WORKER_CORPUS: bytes | None = None
-
-
-def _init_corpus_worker(shm_name: str, size: int) -> None:
-    """Give a worker its own copy of the corpus bytes, read once from the shared-memory block the parent filled."""
-    global _WORKER_CORPUS
-    from multiprocessing import shared_memory
-
-    shm = shared_memory.SharedMemory(name=shm_name)
-    try:
-        if shm.buf is None:
-            raise RuntimeError("shared corpus block has no buffer")
-        _WORKER_CORPUS = bytes(shm.buf[:size])
-    finally:
-        shm.close()
-
-
-def _check_chunk(tokens: list[str]) -> list[tuple[str, bool]]:
-    """Substring membership of each token in the corpus, searched as the UTF-8 bytes the serial test sees."""
-    corpus = _WORKER_CORPUS
-    if corpus is None:
-        raise RuntimeError("corpus worker was not initialised")
-    return [(token, token.encode("utf-8") in corpus) for token in tokens]
-
-
-def _membership(tokens: list[str], corpus: str, words: frozenset[str]) -> dict[str, bool]:
-    """``token in corpus`` for every distinct token. Small batches are searched in-process; large ones run in a process
-    pool over one shared copy of the corpus, so the answers are the same and the wall time is divided by the cores."""
-    import os
-
-    memo: dict[str, bool] = {}
-    pending: list[str] = []
-    for token in dict.fromkeys(tokens):
-        if token in words:
-            memo[token] = True
-        else:
-            pending.append(token)
-    # A token made only of word characters that occurs in the corpus lies inside one maximal run of them, i.e. inside one word, so
-    # it is searched in the few megabytes of distinct words instead of the whole corpus (hundreds of megabytes for a large suite).
-    word_only = [token for token in pending if _CORPUS_WORD.fullmatch(token)]
-    if word_only:
-        vocabulary = "\n".join(words)
-        for token in word_only:
-            memo[token] = token in vocabulary
-        pending = [token for token in pending if token not in memo]
-    if len(pending) < _PARALLEL_MIN_TOKENS:
-        for token in pending:
-            memo[token] = token in corpus
-        return memo
-    from concurrent.futures import ProcessPoolExecutor
-    from multiprocessing import shared_memory
-
-    data = corpus.encode("utf-8")
-    workers = max(1, min(os.cpu_count() or 1, len(pending)))
-    per_chunk = max(1, len(pending) // (workers * 4) + 1)
-    chunks = [pending[i : i + per_chunk] for i in range(0, len(pending), per_chunk)]
-    shm = shared_memory.SharedMemory(create=True, size=len(data))
-    try:
-        if shm.buf is None:
-            raise RuntimeError("shared corpus block has no buffer")
-        shm.buf[: len(data)] = data
-        with ProcessPoolExecutor(max_workers=workers, initializer=_init_corpus_worker, initargs=(shm.name, len(data))) as pool:
-            for result in pool.map(_check_chunk, chunks):
-                memo.update(result)
-    finally:
-        shm.close()
-        shm.unlink()
-    return memo
+    Both token shapes hold word characters only, so an occurrence lies inside one word: the few megabytes of distinct words are searched instead of the text."""
+    vocabulary = "\n".join(words)
+    return {token: token in vocabulary for token in dict.fromkeys(tokens)}
 
 
 def _collect_entries(
@@ -300,10 +236,13 @@ def _absent(
     if corpus_files is None:
         corpus_files = default_corpus_files(root)
     # A directory named like a source file (vendored trees can hold `*.py` directories) is not corpus text (audit 41-T3).
-    corpus = "\n".join(p.read_text(encoding="utf-8-sig", errors="replace") for p in corpus_files if p.is_file())
-    words = _words(corpus)
+    # One file at a time, and only its distinct words are kept: the whole text of a large repository and the list of all its words took a gigabyte.
+    words: set[str] = set()
+    for path in corpus_files:
+        if path.is_file():
+            words |= _words(path.read_text(encoding="utf-8-sig", errors="replace"))
     entries, checked = _collect_entries(docs, root, set(exclude_docs), set(ignore), external_commands, allow_unparsed)
-    present = _membership([entry[2] for entry in entries if isinstance(entry, tuple)], corpus, words)
+    present = _membership([entry[2] for entry in entries if isinstance(entry, tuple)], words)
     return _report(entries, present), checked
 
 

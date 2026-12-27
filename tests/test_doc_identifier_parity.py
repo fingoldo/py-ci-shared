@@ -159,21 +159,3 @@ def test_words_equal_the_regular_expression_runs_of_the_corpus():
     corpus = _corpus_sample() + "\nfoo_bar-baz qux\u00e9rty ab\u2014cd \u0660\u0661x"
     assert dip._words(corpus) == frozenset(dip._CORPUS_WORD.findall(corpus))
     assert dip._words("") == frozenset()
-
-
-def test_a_token_of_word_characters_is_searched_in_the_vocabulary_not_the_corpus():
-    from py_ci_shared import doc_identifier_parity as dip
-
-    class Counting(str):
-        searches = 0
-
-        def __contains__(self, item):  # type: ignore[override]
-            Counting.searches += 1
-            return super().__contains__(item)
-
-    corpus = Counting("def gather_rows():\n    return load_all_rows  # --a-flag x.y.z\n")
-    words = dip._words(corpus)
-    tokens = ["gather_rows", "rows", "load_all", "gather_cols", "a-flag", "x.y", "missing_word_here"]
-    got = dip._membership(tokens, corpus, words)
-    assert got == {t: str.__contains__(corpus, t) for t in tokens}
-    assert Counting.searches == 1  # only "x.y" is no word: it is the one searched in the corpus

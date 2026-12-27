@@ -1,42 +1,28 @@
-"""doc_identifier_parity answers a known whole word without searching the corpus (audit 2026-11-16 48-T4)."""
+"""doc_identifier_parity searches the distinct words of the corpus, one file at a time, instead of the text (audit 2026-11-16 48-T4)."""
 
 from __future__ import annotations
 
-from py_ci_shared.doc_identifier_parity import _membership, _words
+from pathlib import Path
 
-CORPUS = "def alpha_beta():\n    return --dry-run\n"
-
-
-class CountingText(str):
-    """A corpus string that counts its substring searches."""
-
-    searches = 0
-
-    def __contains__(self, item: object) -> bool:
-        CountingText.searches += 1
-        return super().__contains__(item)  # type: ignore[operator]
+from py_ci_shared import doc_identifier_parity as dip
 
 
-def test_whole_word_token_is_answered_from_the_word_set() -> None:
-    CountingText.searches = 0
-    corpus = CountingText(CORPUS)
-    words = _words(corpus)
-    assert _membership(["alpha_beta"], corpus, words) == {"alpha_beta": True}
-    assert CountingText.searches == 0
+def test_membership_equals_a_substring_search_of_the_text() -> None:
+    """Whole words, parts of words, flags, absent tokens and neighbours of non-ASCII letters get the answer the text itself gives."""
+    corpus = "\n".join(f"line {i} uses name_{i} and --alpha-{i}, caf\u00e9-{i}" for i in range(400)) + "\ndef alpha_beta():\n    return --dry-run\n"
+    tokens = [f"name_{i}" for i in range(0, 600, 7)] + ["alpha_beta", "lpha_bet", "--dry", "--alpha-3", "--alpha-900", "gamma_delta", "ame_1", "caf\u00e9-9"]
+    assert dip._membership(tokens, dip._words(corpus)) == {token: token in corpus for token in tokens}
 
 
-def test_absent_word_token_is_searched_in_the_vocabulary_and_a_non_word_token_in_the_corpus() -> None:
-    CountingText.searches = 0
-    corpus = CountingText(CORPUS)
-    words = _words(corpus)
-    # a token made of word characters can only occur inside one word of the corpus: the few megabytes of distinct words are searched, not the corpus
-    assert _membership(["gamma_delta"], corpus, words) == {"gamma_delta": False}
-    assert CountingText.searches == 0
-    assert _membership(["gamma.delta"], corpus, words) == {"gamma.delta": False}
-    assert CountingText.searches == 1
-
-
-def test_substring_that_is_not_a_word_still_matches() -> None:
-    corpus = CORPUS
-    words = _words(corpus)
-    assert _membership(["lpha_bet", "--dry"], corpus, words) == {"lpha_bet": True, "--dry": True}
+def test_the_corpus_is_read_one_file_at_a_time(tmp_path: Path, monkeypatch) -> None:
+    """No call sees the text of two files, and a name in any one of them counts."""
+    (tmp_path / "a.py").write_text("first_known_name = 1\n", encoding="utf-8")
+    (tmp_path / "b.py").write_text("second_known_name = 1\n", encoding="utf-8")
+    doc = tmp_path / "README.md"
+    doc.write_text("`first_known_name` `second_known_name` `third_absent_name`\n", encoding="utf-8")
+    texts = []
+    real = dip._words
+    monkeypatch.setattr(dip, "_words", lambda text: texts.append(text) or real(text))
+    found = dip.find_absent_doc_identifiers(tmp_path, doc_files=[doc], corpus_files=[tmp_path / "a.py", tmp_path / "b.py"])
+    assert len(texts) == 2
+    assert len(found) == 1 and "third_absent_name" in found[0]
