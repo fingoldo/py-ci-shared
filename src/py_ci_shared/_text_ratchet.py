@@ -9,7 +9,7 @@ from a line number, so an unrelated edit above an accepted line does not invalid
 from __future__ import annotations
 
 import os
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Optional, Union
 
@@ -43,14 +43,16 @@ def normalize_line(text: str) -> str:
     return " ".join(text.split())
 
 
-def text_scan(root: Union[str, Path], patterns: Sequence[str], *, under: Iterable[str] = ()) -> "tuple[list[TextFile], dict[str, str]]":
+def text_scan(
+    root: Union[str, Path], patterns: Sequence[str], *, under: Iterable[str] = (), keep_text: "Optional[Callable[[str], bool]]" = None
+) -> "tuple[list[TextFile], dict[str, str]]":
     """``(files, unreadable)``: readable files matching *patterns* under *root* (limited to those whose first path component is in
     *under*; all when empty), and one finding ``{'<rel>: unreadable': reason}`` per matching file that could not be decoded.
 
     A file the gate cannot read is a finding and never a pass: one latin-1 accent in a comment must not take the whole file out
-    of the ratchet. The caller merges *unreadable* into its findings."""
+    of the ratchet. The caller merges *unreadable* into its findings. *keep_text* says which files' text the caller needs (all by default)."""
     names = frozenset(under)
-    corpus = read_text_corpus(root, patterns=patterns, skip=DEFAULT_EXCLUDE)
+    corpus = read_text_corpus(root, patterns=patterns, skip=DEFAULT_EXCLUDE, keep_text=keep_text)
     files = [f for f in corpus.files if not names or f.rel.split("/", 1)[0] in names]
     record_files_read(len(files))
     unreadable = {

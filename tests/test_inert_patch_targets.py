@@ -12,7 +12,7 @@ import ast
 
 import pytest
 
-from py_ci_shared.inert_patch_targets import module_index, scan
+from py_ci_shared.inert_patch_targets import module_index, scan, scan_tree
 
 
 @pytest.fixture
@@ -28,10 +28,17 @@ def project(tmp_path):
     return tmp_path, pkg, tests
 
 
+def _both_ways(paths, root):
+    """The findings against an index made beforehand, which one walk over the modules and the tests must find as well."""
+    found = scan(paths, module_index([root], package_root=root))
+    assert scan_tree(paths, [root], package_root=root) == found
+    return found
+
+
 def _scan(tmp_path, tests, body: str):
     path = tests / "test_probe.py"
     path.write_text(body, encoding="utf-8")
-    return scan([path], module_index([tmp_path], package_root=tmp_path))
+    return _both_ways([path], tmp_path)
 
 
 class TestTheDefect:
@@ -259,7 +266,7 @@ class TestAuditRegressions:
         tests.mkdir(exist_ok=True)
         path = tests / "test_probe.py"
         path.write_text(test, encoding="utf-8")
-        return scan([path], module_index([tmp_path], package_root=tmp_path))
+        return _both_ways([path], tmp_path)
 
     def test_a_function_local_is_not_a_module_attribute(self, tmp_path):
         found = self._index_and_scan(tmp_path, "def f():\n    NAME = 1\n    return NAME\n", "import pkg._state as m\n\n\ndef test_it():\n    m.NAME = 2\n")
@@ -337,8 +344,34 @@ def test_the_sentinel_pass_runs_only_over_a_file_that_spells_getattr(project, mo
     monkeypatch.setattr(module, "_fast_walk", lambda node: walked.append(node) or real(node))
     plain = "import pkg._facade as f\n\n\ndef test_x():\n    f._SINGLETON = 1\n"
     with_getattr = plain + "    seen = getattr(f, '_SINGLETON', None)\n"
-    assert [x.target for x in _scan(tmp_path, tests, plain)] == ["pkg._facade._SINGLETON"]
+    probe = tests / "test_probe.py"
+    index = module_index([tmp_path], package_root=tmp_path)
+    walked.clear()
+    probe.write_text(plain, encoding="utf-8")
+    assert [x.target for x in scan([probe], index)] == ["pkg._facade._SINGLETON"]
     assert not [n for n in walked if isinstance(n, ast.Module)]  # no whole-tree walk for the sentinels
     walked.clear()
-    assert [x.target for x in _scan(tmp_path, tests, with_getattr)] == ["pkg._facade._SINGLETON"]
+    probe.write_text(with_getattr, encoding="utf-8")
+    assert [x.target for x in scan([probe], index)] == ["pkg._facade._SINGLETON"]
     assert len([n for n in walked if isinstance(n, ast.Module)]) == 1  # exactly the sentinel walk
+
+
+def test_one_walk_parses_every_file_once(project, monkeypatch):
+    """The modules and the tests are read together: a file under both is still parsed once."""
+    tmp_path, _pkg, tests = project
+    (tests / "test_probe.py").write_text("import pkg._facade as f\n\n\ndef test_x():\n    f._SINGLETON = None\n", encoding="utf-8")
+    parsed = []
+    real = ast.parse
+    monkeypatch.setattr(ast, "parse", lambda source, *args, **kwargs: parsed.append(source) or real(source, *args, **kwargs))
+
+    findings = scan_tree([tests / "test_probe.py"], [tmp_path], package_root=tmp_path)
+
+    assert [f.target for f in findings] == ["pkg._facade._SINGLETON"]
+    assert len(parsed) == len(set(parsed)) <= 4
+
+
+def test_a_module_that_cannot_be_parsed_is_not_judged(project):
+    """Nothing is known about its names, so a patch of it is no finding, in one walk and in two."""
+    tmp_path, pkg, tests = project
+    (pkg / "_broken.py").write_text("def (:\n", encoding="utf-8")
+    assert _scan(tmp_path, tests, "import pkg._broken as b\n\n\ndef test_x():\n    b.anything = 1\n") == []

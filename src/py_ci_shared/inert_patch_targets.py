@@ -48,8 +48,8 @@ the code. Prefer adding a guard to widening a scanner.
 from __future__ import annotations
 
 import ast
-from collections.abc import Iterator
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Optional
 
@@ -103,6 +103,10 @@ class ModuleFacts:
     bound: frozenset[str]
     defined: frozenset[str]
     forwards: bool
+
+
+#: ``(test file, line, dotted module, attribute)`` of one assignment to a module attribute.
+_Patch = tuple[Path, int, str, str]
 
 
 def _module_name(path: Path, root: Path) -> str:
@@ -401,9 +405,9 @@ def _module_assignments(body: "list[ast.stmt]", known: "set[str]", inherited: "d
             yield from _module_assignments(handler.body, known, aliases)
 
 
-def _file_findings(parsed: ParsedFile, index: "dict[str, ModuleFacts]", known: "set[str]") -> "list[Finding]":
-    findings: list[Finding] = []
-    path, tree = parsed.path, parsed.tree
+def _file_patches(parsed: ParsedFile, known: "set[str]") -> "list[_Patch]":
+    """Every module attribute a test file sets, not judged: that needs the facts of the modules, which a shared walk may read after this file."""
+    tree = parsed.tree
 
     _FILE_SENTINELS.clear()
     for node in _fast_walk(tree) if "getattr" in spelled_out(parsed.source) else ():  # the sentinels come from `getattr(obj, "name", default)` only
@@ -417,8 +421,16 @@ def _file_findings(parsed: ParsedFile, index: "dict[str, ModuleFacts]", known: "
         bound_to = {t.id for t in node.targets if isinstance(t, ast.Name)}
         _FILE_SENTINELS.setdefault(str(call.args[1].value), set()).update(bound_to)
 
-    for lineno, dotted, attr in _module_assignments(tree.body, known, {}):
-        facts = index[dotted]
+    return [(parsed.path, lineno, dotted, attr) for lineno, dotted, attr in _module_assignments(tree.body, known, {})]
+
+
+def _judge(patches: "list[_Patch]", index: "dict[str, ModuleFacts]") -> "list[Finding]":
+    """The patches that set a name their module does not have."""
+    findings: list[Finding] = []
+    for path, lineno, dotted, attr in patches:
+        facts = index.get(dotted)
+        if facts is None:
+            continue  # the module could not be parsed, so nothing is known about its names
         if facts.forwards:
             continue  # its attributes are decided at run time; the source cannot say
         if attr in facts.bound:
@@ -441,19 +453,22 @@ def _file_findings(parsed: ParsedFile, index: "dict[str, ModuleFacts]", known: "
     return findings
 
 
-def _scan_check(test_paths: "list[Path]", index: "dict[str, ModuleFacts]") -> FileCheck:
-    known = set(index)
+def _patches_check(test_paths: "list[Path]", known: "set[str]", index: "Callable[[], dict[str, ModuleFacts]]") -> FileCheck:
+    """The walk over the tests; *index* is asked for when all files were read."""
 
-    def report(found: "list[Finding]", scan_result: ScanResult) -> "list[Finding]":
-        findings: list[Finding] = []
-        findings.extend(
+    def report(patches: "list[_Patch]", scan_result: ScanResult) -> "list[Finding]":
+        unparsed = [
             Finding(path=u.path, lineno=u.line, target="<unparsable>", detail=f"{u.kind}: {u.message} -- nothing in this file was checked")
             for u in scan_result.unparsed
-        )
-        return findings + found
+        ]
+        return unparsed + _judge(patches, index())
 
     tests = [p for p in test_paths if "__pycache__" not in Path(p).parts]
-    return listed_check(tests, lambda parsed: _file_findings(parsed, index, known), report, min_files=1)
+    return listed_check(tests, lambda parsed: _file_patches(parsed, known), report, min_files=1)
+
+
+def _scan_check(test_paths: "list[Path]", index: "dict[str, ModuleFacts]") -> FileCheck:
+    return _patches_check(test_paths, set(index), lambda: index)
 
 
 @checked_per_file(_scan_check)
@@ -463,3 +478,18 @@ def scan(test_paths: "list[Path]", index: "dict[str, ModuleFacts]") -> "list[Fin
     A test file that cannot be parsed is reported as a finding with target ``<unparsable>``: nothing in it was checked.
     """
     return run_check(_scan_check(test_paths, index))
+
+
+def _tree_check(test_paths: "list[Path]", roots: "list[Path]", *, package_root: Path) -> FileCheck:
+    modules = _index_check(roots, package_root=package_root)
+    known = {_module_name(path, package_root) for part in modules.also for path in part.files_or_root}  # type: ignore[union-attr]  # _index_check lists files
+    built: "dict[str, ModuleFacts]" = {}
+    tests = _patches_check(test_paths, known, lambda: built)
+    # the parts of `also` finish first, in order: every root's modules, then the index made of them
+    return replace(tests, also=[*modules.also, replace(modules.then(built.update), also=())])
+
+
+@checked_per_file(_tree_check)
+def scan_tree(test_paths: "list[Path]", roots: "list[Path]", *, package_root: Path) -> "list[Finding]":
+    """:func:`scan` against the :func:`module_index` of *roots*, reading the modules and the tests in one walk, each file once."""
+    return run_check(_tree_check(test_paths, roots, package_root=package_root))

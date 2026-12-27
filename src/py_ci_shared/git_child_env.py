@@ -136,14 +136,13 @@ def _dart_spawns(rel: str, text: str, found: dict[str, str]) -> None:
 
 
 def _find_check(root: Union[str, Path], *, min_files: int = 1) -> FileCheck:
-    files, unreadable = text_scan(root, ("*.py", "*.dart"))
+    files, unreadable = text_scan(root, ("*.py", "*.dart"), keep_text=lambda rel: not rel.endswith(".py"))
     # An unreadable file is in the corpus too: the gate reached it and reports it, so it counts toward the floor.
     corpus_count = sum(is_test_path(f.rel) for f in files) + sum(is_test_path(k.rsplit(": ", 1)[0]) for k in unreadable)
     require_text_floor("git_child_env", corpus_count, min_files=min_files, root=root)
     count = len(files)
     # Python text comes back with the walk; only Dart text is kept, or the check would hold the source of the whole test suite while the others run.
     tests = [(f.path, f.rel, None if f.rel.endswith(".py") else f.text) for f in files if is_test_path(f.rel)]
-    del files
     spawns: "dict[Path, dict[str, str]]" = {}
     rels = {path: rel for path, rel, text in tests if text is None}
 

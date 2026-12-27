@@ -92,3 +92,13 @@ def test_a_python_file_with_nul_bytes_is_reported_not_skipped(tmp_path, content)
     corpus = read_text_corpus(tmp_path, patterns=("*",), skip=())
     assert [f.rel for f in corpus.files] == ["ok.py"]
     assert [p.rel for p in corpus.unreadable] == ["test_broken.py"]
+
+
+def test_the_text_of_files_the_caller_does_not_need_is_not_kept(tmp_path):
+    """They are still read, so an undecodable one is reported and the count of files is the same."""
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "b.dart").write_bytes(b"var x = 1;\n")
+    (tmp_path / "c.py").write_bytes("# caf\u00e9\n".encode("latin-1"))
+    corpus = read_text_corpus(tmp_path, patterns=("*",), skip=(), keep_text=lambda rel: rel.endswith(".dart"))
+    assert {f.rel: f.text for f in corpus.files} == {"a.py": "", "b.dart": "var x = 1;\n"}
+    assert [p.rel for p in corpus.unreadable] == ["c.py"]
