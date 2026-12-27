@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from typing import Optional
 
 from .._core.aliases import ImportAliases
@@ -69,7 +69,7 @@ def _own_nodes(func: ast.AST) -> Iterator[ast.AST]:
             stack.extend(child_nodes(node))
 
 
-def _has_any_check(func: ast.AST, asserting_calls: frozenset[str], aliases: ImportAliases, nodes: "Optional[list[ast.AST]]" = None) -> bool:
+def _has_any_check(func: ast.AST, asserting_calls: frozenset[str], aliases: ImportAliases, nodes: "Optional[Sequence[ast.AST]]" = None) -> bool:
     """True when the function contains an assert statement or a call that performs a check."""
     for node in _own_nodes(func) if nodes is None else nodes:
         if isinstance(node, ast.Assert):
