@@ -140,9 +140,12 @@ def _find_check(root: Union[str, Path], *, min_files: int = 1) -> FileCheck:
     # An unreadable file is in the corpus too: the gate reached it and reports it, so it counts toward the floor.
     corpus_count = sum(is_test_path(f.rel) for f in files) + sum(is_test_path(k.rsplit(": ", 1)[0]) for k in unreadable)
     require_text_floor("git_child_env", corpus_count, min_files=min_files, root=root)
-    tests = [f for f in files if is_test_path(f.rel)]
+    count = len(files)
+    # Python text comes back with the walk; only Dart text is kept, or the check would hold the source of the whole test suite while the others run.
+    tests = [(f.path, f.rel, None if f.rel.endswith(".py") else f.text) for f in files if is_test_path(f.rel)]
+    del files
     spawns: "dict[Path, dict[str, str]]" = {}
-    rels = {f.path: f.rel for f in tests if f.rel.endswith(".py")}
+    rels = {path: rel for path, rel, text in tests if text is None}
 
     def visit(parsed: ParsedFile) -> None:
         _python_spawns(rels[parsed.path], parsed.source, parsed.tree, spawns.setdefault(parsed.path, {}))
@@ -150,16 +153,16 @@ def _find_check(root: Union[str, Path], *, min_files: int = 1) -> FileCheck:
     def finish(scan: ScanResult) -> "dict[str, str]":
         found = {k: v for k, v in unreadable.items() if is_test_path(k.rsplit(": ", 1)[0])}
         unparsed = {p.path: p for p in scan.unparsed}
-        for file in tests:
-            problem = unparsed.get(file.path)
+        for path, rel, text in tests:
+            problem = unparsed.get(path)
             if problem is not None:  # a file the gate cannot read is a finding, not a traceback (audit 41-T2)
                 why = f"{problem.path}:{problem.line}: {problem.kind}: {problem.message}"
-                record_finding(found, f"{rels[file.path]}: unparsable", f"cannot be parsed, so its git spawns cannot be checked: {why}")
-            elif file.path in rels:
-                found.update(spawns.get(file.path, {}))
+                record_finding(found, f"{rel}: unparsable", f"cannot be parsed, so its git spawns cannot be checked: {why}")
+            elif text is None:
+                found.update(spawns.get(path, {}))
             else:
-                _dart_spawns(file.rel, file.text, found)
-        record_files_read(len(files))
+                _dart_spawns(rel, text, found)
+        record_files_read(count)
         return found
 
     return FileCheck(list(rels), visit, finish, min_files=0)
