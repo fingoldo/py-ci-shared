@@ -43,6 +43,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+from ._core.source import indent_width
 from ._core import read_source
 
 __all__ = ["DEFAULT_MAX_MINUTES", "JobTimeout", "assert_all_jobs_have_timeout", "collect_jobs", "find_jobs_missing_timeout"]
@@ -91,10 +92,6 @@ class JobTimeout:
         return None
 
 
-def _indent(line: str) -> int:
-    return len(line) - len(line.lstrip(" "))
-
-
 def _job_opened_by(line: str, lineno: int, indent: int, job_indent: int) -> Optional[dict]:
     """The fresh job record when *line* is a job header at the job level, else None."""
     m = _JOB_HEADER_RE.match(line)
@@ -140,7 +137,7 @@ def collect_jobs(workflow_path: Path) -> list[JobTimeout]:
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        indent = _indent(line)
+        indent = indent_width(line)
         if indent == 0:
             close()
             in_jobs = bool(_JOBS_HEADER_RE.match(line))

@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .._core.aliases import ImportAliases
 from .._core.shared_helpers import bindings, stored_targets
-from ._base import walk_tree, Finding, is_cached, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes, child_nodes
+from ._base import walk_tree, ParsedFiles, Finding, is_cached, _DEFAULT_EXCLUDE_DIRS, _line_text, _read_src_lines, walk_nodes, child_nodes
 
 __all__ = ["scan_per_call_state_on_shared_instance"]
 
@@ -81,52 +81,45 @@ def _first_arg_name(func: ast.AST) -> str:
     return "self"
 
 
-def _shared_from_stores_and_caches(trees: dict[Path, ast.Module]) -> set[str]:
+def _shared_from_stores_and_caches(tree: ast.Module, aliases: ImportAliases) -> set[str]:
     """Signals 1 and 2: classes constructed into a container subscript or inside an ``lru_cache`` factory."""
-    shared: set[str] = set()
-    for tree in trees.values():
-        aliases = ImportAliases.from_tree(tree)
-        built = [value for target, value in bindings(tree) if isinstance(target, ast.Subscript)]
-        for node in walk_tree(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and is_cached(node, aliases):
-                built.extend(inner for inner in walk_nodes(node) if isinstance(inner, ast.Call))
-        shared.update(filter(None, (aliases.called(value) for value in built if isinstance(value, ast.Call))))
-    return shared
+    built = [value for target, value in bindings(tree) if isinstance(target, ast.Subscript)]
+    for node in walk_tree(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and is_cached(node, aliases):
+            built.extend(inner for inner in walk_nodes(node) if isinstance(inner, ast.Call))
+    return set(filter(None, (aliases.called(value) for value in built if isinstance(value, ast.Call))))
 
 
-def _registry_container_names(trees: dict[Path, ast.Module]) -> set[str]:
+def _registry_container_names(tree: ast.Module) -> set[str]:
     """Signal 3: capitalised identifier strings inside MODULE-LEVEL containers (the registry shape)."""
     # Signal 3 is deliberately restricted to MODULE-LEVEL containers (the registry shape). Walking the
     # whole tree instead let any capitalised identifier-shaped string in any local list -- e.g.
     # `labels = ["Worker", "Other"]` in an unrelated function -- mark a class as shared.
     names: set[str] = set()
-    for tree in trees.values():
-        for stmt in tree.body:
-            if not isinstance(stmt, (ast.Assign, ast.AnnAssign)) or stmt.value is None:
+    for stmt in tree.body:
+        if not isinstance(stmt, (ast.Assign, ast.AnnAssign)) or stmt.value is None:
+            continue
+        for container in walk_nodes(stmt.value):
+            if not isinstance(container, (ast.Dict, ast.List, ast.Tuple, ast.Set)):
                 continue
-            for container in walk_nodes(stmt.value):
-                if not isinstance(container, (ast.Dict, ast.List, ast.Tuple, ast.Set)):
-                    continue
-                for element in walk_nodes(container):
-                    if isinstance(element, ast.Constant) and isinstance(element.value, str) and element.value.isidentifier() and element.value[:1].isupper():
-                        names.add(element.value)
+            for element in walk_nodes(container):
+                if isinstance(element, ast.Constant) and isinstance(element.value, str) and element.value.isidentifier() and element.value[:1].isupper():
+                    names.add(element.value)
     return names
 
 
-def _inherit_shared_bases(trees: dict[Path, ast.Module], shared_names: set[str]) -> None:
+def _inherit_shared_bases(class_bases: list[tuple[str, list[str]]], shared_names: set[str]) -> None:
     """Grow ``shared_names`` with the in-tree bases of every shared class (bounded transitive closure)."""
     # A shared subclass makes its in-tree bases shared too: the attributes usually live on the base
     # (OpenAICompatibleProvider), while only the concrete subclass is ever named in a registry.
     for _ in range(4):  # bounded transitive closure; provider hierarchies here are 2-3 deep
         grew = False
-        for tree in trees.values():
-            aliases = ImportAliases.from_tree(tree)
-            for node in walk_tree(tree):
-                if isinstance(node, ast.ClassDef) and node.name in shared_names:
-                    for name in map(aliases.called, node.bases):
-                        if name and name not in shared_names:
-                            shared_names.add(name)
-                            grew = True
+        for class_name, bases in class_bases:
+            if class_name in shared_names:
+                for name in bases:
+                    if name not in shared_names:
+                        shared_names.add(name)
+                        grew = True
         if not grew:
             break
 
@@ -173,7 +166,7 @@ def _per_call_findings_for_class(node: ast.ClassDef, rel: str, src_lines: list[s
     return findings
 
 
-def _collect_shared_class_names(trees: dict[Path, ast.Module]) -> set[str]:
+def _collect_shared_class_names(files: ParsedFiles) -> set[str]:
     """Class names whose instances are SHARED rather than constructed per use.
 
     Three signals, all read off the tree itself rather than assumed:
@@ -187,8 +180,14 @@ def _collect_shared_class_names(trees: dict[Path, ast.Module]) -> set[str]:
     Signal 3 is what makes the check see provider classes at all: nothing ever writes
     ``_provider_cache[key] = OpenRouterProvider(...)`` literally.
     """
-    shared = _shared_from_stores_and_caches(trees)
-    shared |= _registry_container_names(trees)
+    shared: set[str] = set()
+    class_bases: list[tuple[str, list[str]]] = []
+    for _py, tree in files:
+        aliases = ImportAliases.from_tree(tree)
+        shared |= _shared_from_stores_and_caches(tree, aliases)
+        shared |= _registry_container_names(tree)
+        class_bases.extend((node.name, list(filter(None, map(aliases.called, node.bases)))) for node in walk_tree(tree) if isinstance(node, ast.ClassDef))
+    _inherit_shared_bases(class_bases, shared)
     return shared
 
 
@@ -219,16 +218,9 @@ def scan_per_call_state_on_shared_instance(
     contract is a legitimate exception - so this produces a triage list to read, not a verdict.
     """
     findings: list[Finding] = []
-    trees: dict[Path, ast.Module] = {}
-    for py in _iter_py_files(root, exclude_dirs):
-        tree = _safe_parse(py)
-        if tree is not None:
-            trees[py] = tree
-
-    shared_names = _collect_shared_class_names(trees)
-    _inherit_shared_bases(trees, shared_names)
-
-    for py, tree in trees.items():
+    files = ParsedFiles(root, exclude_dirs)
+    shared_names = _collect_shared_class_names(files)
+    for py, tree in files:
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
         for node in walk_tree(tree):

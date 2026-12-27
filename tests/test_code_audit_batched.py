@@ -162,6 +162,8 @@ def _loop_shape_problem(fn) -> Optional[str]:
     body = list(function.body)
     if body and isinstance(body[0], ast.Expr) and isinstance(getattr(body[0], "value", None), ast.Constant) and isinstance(body[0].value.value, str):
         body = body[1:]
+    if hasattr(target, "per_file") and len(body) == 1 and ast.unparse(body[0]).startswith("return run_check("):
+        return None  # a per-file check: ``run_check`` hands it one file at a time by construction
     if len(body) != 3:
         return f"{len(body)} statements besides the docstring; expected `findings = []`, the loop and `return findings`"
     first, loop, last = body

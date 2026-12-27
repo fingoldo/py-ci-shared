@@ -128,20 +128,19 @@ def _generically_read(tree: ast.Module, aliases: ImportAliases) -> tuple[bool, s
     return anything, named
 
 
-def _result_types(trees: "list[ast.Module]") -> set[str]:
-    """Names of classes that the tree builds itself and takes nowhere as an argument: what they hold is for the caller to read."""
+def _built_and_taken(tree: ast.Module) -> tuple[set[str], set[str]]:
+    """The names that *tree* calls with arguments, and the class names its functions take as annotated arguments."""
     built: set[str] = set()
     taken: set[str] = set()
-    for tree in trees:
-        for node in walk_tree(tree):
-            if isinstance(node, ast.Call) and isinstance(node.func, (ast.Name, ast.Attribute)) and (node.args or node.keywords):
-                built.add(node.func.id if isinstance(node.func, ast.Name) else node.func.attr)
-            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                arguments = node.args
-                for argument in [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs]:
-                    if argument.annotation is not None:
-                        taken.update(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", unparse_stable(argument.annotation)))
-    return built - taken
+    for node in walk_tree(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, (ast.Name, ast.Attribute)) and (node.args or node.keywords):
+            built.add(node.func.id if isinstance(node.func, ast.Name) else node.func.attr)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            arguments = node.args
+            for argument in [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs]:
+                if argument.annotation is not None:
+                    taken.update(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", unparse_stable(argument.annotation)))
+    return built, taken
 
 
 def _strings_of(tree: ast.Module) -> Iterator[str]:
@@ -177,45 +176,50 @@ def scan_unread_declared_fields(
     the code does not say which class is read that way, and neither is a result type: one that the tree builds and no function takes as an argument. Suppress one field with ``# audit-exempt: unread_declared_field -- <reason of 20+ chars>``.
     Severity P2: the declared knob silently does nothing, which is a documentation-versus-behaviour gap, not a crash.
     """
-    findings: list[Finding] = []
-    parsed: list[tuple[Path, ast.Module, ImportAliases]] = []
+    # Only names and positions are kept from a file, so its tree can go before the next one is parsed.
+    declared: list[tuple[Path, str, str, int]] = []
     read: set[str] = set()
+    built: set[str] = set()
+    taken: set[str] = set()
+    in_bulk: set[str] = set()
     for py in _iter_py_files(root, exclude_dirs):
         tree = _safe_parse(py)
         if tree is None:
             read.update(_ATTR_RE.findall("\n".join(_read_src_lines(py))))  # no tree: every word counts, so no field is reported because of this file
             continue
-        parsed.append((py, tree, ImportAliases.from_tree(tree)))
-        read |= _names_read(tree)
-    trees = [tree for _py, tree, _aliases in parsed]
-    in_bulk = _result_types(trees)
-    for _py, tree, aliases in parsed:
+        aliases = ImportAliases.from_tree(tree)
         anything, classes = _generically_read(tree, aliases)
         if anything:
-            return findings
+            return []
         in_bulk |= classes
-
-    for py, tree, aliases in parsed:
-        src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        read |= _names_read(tree)
+        built_here, taken_here = _built_and_taken(tree)
+        built |= built_here
+        taken |= taken_here
         for node in walk_tree(tree):
-            if not isinstance(node, ast.ClassDef) or not _is_dataclass(node, aliases) or node.name in in_bulk:
-                continue
-            for name, field in _declared_fields(node):
-                if name in read or is_line_exempt(src_lines, field.lineno, _CHECK):
-                    continue
-                findings.append(
-                    Finding(
-                        check=_CHECK,
-                        severity="P2",
-                        file=rel,
-                        line=field.lineno,
-                        snippet=_line_text(src_lines, field.lineno),
-                        detail=(
-                            f"dataclass `{node.name}` declares field `{name}`, but no `.{name}` is read anywhere in the scanned tree. "
-                            f"Either the knob does nothing (wire it into the code it is meant to govern, or remove it), or the read "
-                            f"goes through a path this scanner cannot see."
-                        ),
-                    )
-                )
+            if isinstance(node, ast.ClassDef) and _is_dataclass(node, aliases):
+                declared.extend((py, node.name, name, field.lineno) for name, field in _declared_fields(node))
+    in_bulk |= built - taken  # result types: classes the tree builds itself and takes nowhere as an argument, so what they hold is for the caller to read
+
+    findings: list[Finding] = []
+    for py, class_name, name, lineno in declared:
+        if class_name in in_bulk or name in read:
+            continue
+        src_lines = _read_src_lines(py)
+        if is_line_exempt(src_lines, lineno, _CHECK):
+            continue
+        findings.append(
+            Finding(
+                check=_CHECK,
+                severity="P2",
+                file=py.relative_to(root).as_posix(),
+                line=lineno,
+                snippet=_line_text(src_lines, lineno),
+                detail=(
+                    f"dataclass `{class_name}` declares field `{name}`, but no `.{name}` is read anywhere in the scanned tree. "
+                    f"Either the knob does nothing (wire it into the code it is meant to govern, or remove it), or the read "
+                    f"goes through a path this scanner cannot see."
+                ),
+            )
+        )
     return findings

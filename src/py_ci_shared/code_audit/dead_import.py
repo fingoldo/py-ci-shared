@@ -196,33 +196,35 @@ def _string_spelled_references(tree: ast.Module) -> set[str]:
     return names
 
 
-def _corpus_import_index(roots: "Path | Iterable[Path]", exclude_dirs: frozenset[str]) -> "tuple[set[str], dict[Path, set[str]]]":
-    """Both whole-corpus indexes in ONE ``ast.walk`` per file: the attribute names and the per-file
-    ``from ... import`` names.
+def _consumed_names(tree: ast.Module) -> tuple[set[str], set[str]]:
+    """The names a module reads as an attribute or spells as a string, and the names its ``from ... import`` statements bring.
 
-    They were two back-to-back full-corpus walks called one line apart, walking the same
-    (parse-cached) trees twice for two disjoint node types: 0.73 s against 0.39 s fused over
-    src/pyutilz, with both structures byte-identical. The two public helpers above stay as thin
-    wrappers so each keeps its own explanation of the false-positive class it exists to prevent.
-    """
-    attr_names: set[str] = set()
-    by_file: dict[Path, set[str]] = {}
-    for root in ([roots] if isinstance(roots, Path) else roots):
-        for py in _iter_py_files(root, exclude_dirs):
-            tree = _safe_parse(py)
-            if tree is None:
-                continue
-            names: set[str] = set()
-            for node in walk_tree(tree):
-                if isinstance(node, ast.Attribute):
-                    attr_names.add(node.attr)
-                elif isinstance(node, ast.ImportFrom):
-                    for alias in node.names:
-                        if alias.name != "*":
-                            names.add(alias.name)
-            attr_names |= _string_spelled_references(tree)
-            by_file[py] = names
-    return attr_names, by_file
+    Both come from ONE walk of the tree: as two walks for two disjoint node types they took 0.73 s against 0.39 s over src/pyutilz."""
+    attr_names = _string_spelled_references(tree)
+    imported: set[str] = set()
+    for node in walk_tree(tree):
+        if isinstance(node, ast.Attribute):
+            attr_names.add(node.attr)
+        elif isinstance(node, ast.ImportFrom):
+            imported.update(alias.name for alias in node.names if alias.name != "*")
+    return attr_names, imported
+
+
+def _unreferenced_bindings(py: Path, tree: ast.Module) -> list[tuple[str, int, str]]:
+    """The import bindings of one module that the module itself never uses."""
+    bindings = _imported_bindings(tree, _read_src_lines(py))
+    if py.name == "__init__.py":
+        # A package ``__init__.py`` is a public facade. A plain ``import pkg.module`` there is kept on
+        # purpose (it often installs a patch as a side effect), so only ``from X import Y`` re-exports
+        # are checked. A re-export listed in ``__all__`` already counts as used (see
+        # ``_names_referenced_in_file``), and one consumed as ``package.name`` is caught by the corpus
+        # attribute check, so what remains is a re-export nothing consumes.
+        plain_import_lines = {node.lineno for node in tree.body if isinstance(node, ast.Import)}
+        bindings = [b for b in bindings if b[1] not in plain_import_lines]
+    if not bindings:
+        return []
+    referenced = _names_referenced_in_file(tree)
+    return [b for b in bindings if b[0] not in referenced]
 
 
 def _is_consumed_by_another_files_from_import(name: str, this_file: Path, from_import_names_by_file: dict[Path, set[str]]) -> bool:
@@ -266,50 +268,39 @@ def scan_possibly_dead_import(
     runtime; the risk it guards against is reader confusion and import-time side-effect surprise,
     not a correctness bug).
     """
-    findings: list[Finding] = []
-    corpus_roots = [root, *(c for c in consumer_roots if c.is_dir() and c.resolve() != root.resolve())]
-    corpus_attr_names, from_import_names_by_file = _corpus_import_index(corpus_roots, exclude_dirs)
-
-    for py in _iter_py_files(root, exclude_dirs):
-        tree = _safe_parse(py)
-        if tree is None:
-            continue
-        src_lines = _read_src_lines(py)
-        bindings = _imported_bindings(tree, src_lines)
-        if py.name == "__init__.py":
-            # A package ``__init__.py`` is a public facade. A plain ``import pkg.module`` there is kept on
-            # purpose (it often installs a patch as a side effect), so only ``from X import Y`` re-exports
-            # are checked. A re-export listed in ``__all__`` already counts as used (see
-            # ``_names_referenced_in_file``), and one consumed as ``package.name`` is caught by the corpus
-            # attribute check, so what remains is a re-export nothing consumes.
-            plain_import_lines = {node.lineno for node in tree.body if isinstance(node, ast.Import)}
-            bindings = [b for b in bindings if b[1] not in plain_import_lines]
-        if not bindings:
-            continue
-        referenced = _names_referenced_in_file(tree)
-        rel = py.relative_to(root).as_posix()
-
-        for name, lineno, display in bindings:
-            if name in referenced:
+    unreferenced: list[tuple[Path, str, int, str]] = []
+    corpus_attr_names: set[str] = set()
+    from_import_names_by_file: dict[Path, set[str]] = {}
+    for corpus_root in [root, *(c for c in consumer_roots if c.is_dir() and c.resolve() != root.resolve())]:
+        for py in _iter_py_files(corpus_root, exclude_dirs):
+            tree = _safe_parse(py)
+            if tree is None:
                 continue
-            if name in corpus_attr_names:
-                continue  # possibly a facade re-export consumed as <module>.name elsewhere
-            if _is_consumed_by_another_files_from_import(name, py, from_import_names_by_file):
-                continue  # a facade re-export consumed via `from this_module import name` elsewhere
-            findings.append(
-                Finding(
-                    check="possibly_dead_import",
-                    severity="Low",
-                    file=rel,
-                    line=lineno,
-                    snippet=_line_text(src_lines, lineno),
-                    detail=(
-                        f"'{display}' binds '{name}', never referenced as a bare name in this file and never "
-                        f"accessed as '<anything>.{name}' anywhere in the scanned corpus -- looks genuinely "
-                        f"unused, not a facade re-export. Remove it, or if it IS consumed indirectly in a way "
-                        f"this scan can't see (e.g. via getattr(), a string-keyed dispatch table, or an "
-                        f"external consumer outside this scan root), leave a comment explaining why."
-                    ),
-                )
+            attr_names, from_import_names_by_file[py] = _consumed_names(tree)
+            corpus_attr_names |= attr_names
+            if corpus_root is root:
+                unreferenced.extend((py, *binding) for binding in _unreferenced_bindings(py, tree))
+
+    findings: list[Finding] = []
+    for py, name, lineno, display in unreferenced:
+        if name in corpus_attr_names:
+            continue  # possibly a facade re-export consumed as <module>.name elsewhere
+        if _is_consumed_by_another_files_from_import(name, py, from_import_names_by_file):
+            continue  # a facade re-export consumed via `from this_module import name` elsewhere
+        findings.append(
+            Finding(
+                check="possibly_dead_import",
+                severity="Low",
+                file=py.relative_to(root).as_posix(),
+                line=lineno,
+                snippet=_line_text(_read_src_lines(py), lineno),
+                detail=(
+                    f"'{display}' binds '{name}', never referenced as a bare name in this file and never "
+                    f"accessed as '<anything>.{name}' anywhere in the scanned corpus -- looks genuinely "
+                    f"unused, not a facade re-export. Remove it, or if it IS consumed indirectly in a way "
+                    f"this scan can't see (e.g. via getattr(), a string-keyed dispatch table, or an "
+                    f"external consumer outside this scan root), leave a comment explaining why."
+                ),
             )
+        )
     return findings

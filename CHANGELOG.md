@@ -8,6 +8,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 - `drifted_duplicate_functions` compares large groups of namesakes several times faster (386 s to 52 s on 3,500 modules).
 
+- The code audit holds a few files at a time, whatever the size of the repository: the scanners that compare files go over them together and keep facts, not syntax trees. The findings are the same.
+
 - The code audit no longer reports a loop that blocks on `queue.get()` as a retry loop, an `Args:` section followed by prose as incomplete, or a test that calls a `SharedPass` handle as one without a check.
 
 - The parse cache holds 512 MiB by default instead of half of the memory up to 8 GiB; `PY_CI_SHARED_PARSE_CACHE_MB` raises it.

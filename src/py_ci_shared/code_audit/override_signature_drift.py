@@ -30,12 +30,22 @@ __all__ = ["scan_override_signature_drift"]
 _MIN_SIBLINGS = 2
 
 
+class _Method(NamedTuple):
+    """The signature facts of one method."""
+
+    lineno: int
+    params: set[str]
+    placeholders: set[str]
+    is_stub: bool
+    accepts_anything: bool
+
+
 class _Class(NamedTuple):
-    """One class of the tree: its file, its definition, and what the imports of that file mean."""
+    """One class of the tree: its file, the names of its bases as the imports of that file mean them, and its methods."""
 
     rel: str
-    node: ast.ClassDef
-    aliases: ImportAliases
+    bases: list[str]
+    methods: dict[str, _Method]
 
 
 def _is_stub(func: "ast.FunctionDef | ast.AsyncFunctionDef", aliases: ImportAliases) -> bool:
@@ -78,22 +88,22 @@ def _placeholder_variants(func: "ast.FunctionDef | ast.AsyncFunctionDef") -> set
     return {name.lstrip("_") for name in _declared_params(func) if name.startswith("_")}
 
 
-def _methods(klass: _Class) -> "dict[str, ast.FunctionDef | ast.AsyncFunctionDef]":
-    """The directly defined methods of ``klass``, by name, excluding dunders and ``@overload`` stubs."""
-    found: "dict[str, ast.FunctionDef | ast.AsyncFunctionDef]" = {}
-    for node in klass.node.body:
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+def _methods(node: ast.ClassDef, aliases: ImportAliases) -> dict[str, _Method]:
+    """The directly defined methods of a class, by name, excluding dunders and ``@overload`` stubs."""
+    found: dict[str, _Method] = {}
+    for func in node.body:
+        if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
-        if node.name.startswith("__") and node.name.endswith("__"):
+        if func.name.startswith("__") and func.name.endswith("__"):
             continue
-        if any(klass.aliases.is_called(decorator, "overload") for decorator in node.decorator_list):
+        if any(aliases.is_called(decorator, "overload") for decorator in func.decorator_list):
             continue
-        found[node.name] = node
+        found[func.name] = _Method(func.lineno, _declared_params(func), _placeholder_variants(func), _is_stub(func, aliases), _accepts_anything(func))
     return found
 
 
 def _index_classes(root: Path, exclude_dirs: "frozenset[str]") -> "dict[str, Optional[_Class]]":
-    """Map every class name under ``root`` to its ``(relative file, node)``, or to ``None`` when the name is ambiguous.
+    """Map every class name under ``root`` to what :class:`_Class` keeps of it, or to ``None`` when the name is ambiguous.
 
     A name defined by two different modules cannot be resolved to one base without an import graph,
     and guessing would attribute a subclass's parameters to a class that never had them.
@@ -104,9 +114,14 @@ def _index_classes(root: Path, exclude_dirs: "frozenset[str]") -> "dict[str, Opt
         if tree is None:
             continue
         rel = py.relative_to(root).as_posix()
+        aliases = ImportAliases.from_tree(tree)
         for node in walk_tree(tree):
-            if isinstance(node, ast.ClassDef):
-                index[node.name] = None if node.name in index else _Class(rel, node, ImportAliases.from_tree(tree))
+            if not isinstance(node, ast.ClassDef):
+                continue
+            if node.name in index:
+                index[node.name] = None
+            else:
+                index[node.name] = _Class(rel, list(filter(None, map(aliases.called, node.bases))), _methods(node, aliases))
     return index
 
 
@@ -118,7 +133,7 @@ def _ancestors(
     """Resolvable ancestors of ``klass`` in declaration order, breadth first, as ``(name, class)``."""
     seen = set() if seen is None else seen
     out: "list[tuple[str, _Class]]" = []
-    for name in filter(None, map(klass.aliases.called, klass.node.bases)):
+    for name in klass.bases:
         entry = index.get(name)
         if entry is None or name in seen:
             continue
@@ -137,15 +152,15 @@ def _collect_widened_params(index: "dict[str, Optional[_Class]]") -> "dict[tuple
         ancestors = _ancestors(entry, index)
         if not ancestors:
             continue
-        for method_name, method in _methods(entry).items():
-            base = next(((bn, known) for bn, known in ancestors if method_name in _methods(known)), None)
+        for method_name, method in entry.methods.items():
+            base = next(((bn, known) for bn, known in ancestors if method_name in known.methods), None)
             if base is None:
                 continue
             base_name, base_class = base
-            base_method = _methods(base_class)[method_name]
-            if _is_stub(base_method, base_class.aliases) or _accepts_anything(base_method):
+            base_method = base_class.methods[method_name]
+            if base_method.is_stub or base_method.accepts_anything:
                 continue
-            extra = _declared_params(method) - _declared_params(base_method) - _placeholder_variants(base_method)
+            extra = method.params - base_method.params - base_method.placeholders
             for param in extra:
                 widened.setdefault((base_name, method_name), {}).setdefault(param, set()).add(name)
     return widened
@@ -181,7 +196,7 @@ def scan_override_signature_drift(
         entry = index[base_name]
         if entry is None:
             continue
-        rel, base_method = entry.rel, _methods(entry)[method_name]
+        rel, base_method = entry.rel, entry.methods[method_name]
         src_lines = _read_src_lines(root / rel)
         for param, subclasses in sorted(params.items()):
             if len(subclasses) < _MIN_SIBLINGS:

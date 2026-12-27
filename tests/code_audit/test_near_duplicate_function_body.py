@@ -145,8 +145,8 @@ def test_prefix_filtered_candidates_equal_the_all_postings_reference():
             for _ in range(rng.randint(0, 6)):
                 drifted[rng.randrange(len(drifted))] = rng.choice(vocab)
             cut = rng.randint(0, len(drifted) // 3)
-            entries.append((None, None, None, tuple(drifted[cut:] + [rng.choice(vocab)] * rng.randint(0, 5))))
-    entries.append((None, None, None, ()))
+            entries.append(tuple(drifted[cut:] + [rng.choice(vocab)] * rng.randint(0, 5)))
+    entries.append(())
     assert m._candidate_pairs(entries) == m._candidate_pairs_all_postings(entries)
     assert len(m._candidate_pairs_all_postings(entries)) > 10, "the corpus must produce real candidates, or the equality is vacuous"
 

@@ -6,7 +6,7 @@ import ast
 from pathlib import Path
 
 from .._core.shared_helpers import assigned_names, constant_of
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, _subscript_index
+from ._base import walk_tree, ParsedFiles, Finding, _DEFAULT_EXCLUDE_DIRS, _line_text, _read_src_lines, _subscript_index
 
 __all__ = ["scan_guard_decidable_from_constants"]
 
@@ -71,7 +71,7 @@ def _all_bindings(tree: ast.Module) -> tuple[dict[str, int], set[str]]:
     return counts, params
 
 
-def _externally_written_names(trees: dict[str, ast.Module]) -> tuple[set[str], dict[str, set[str]]]:
+def _externally_written_names(files: ParsedFiles, root: Path) -> tuple[set[str], dict[str, set[str]]]:
     """Names any file in the tree writes from OUTSIDE the module that defines them.
 
     A module-level name in Python is never truly fixed: another file can rebind it by attribute
@@ -82,7 +82,8 @@ def _externally_written_names(trees: dict[str, ast.Module]) -> tuple[set[str], d
     """
     written: set[str] = set()
     subscript_keys: dict[str, set[str]] = {}
-    for rel, tree in trees.items():
+    for py, tree in files:
+        rel = py.relative_to(root).as_posix()
         for node in walk_tree(tree):
             _collect_external_write(rel, node, written, subscript_keys, tree)
     return written, subscript_keys
@@ -167,18 +168,11 @@ def scan_guard_decidable_from_constants(
     by a `global`, not by an import, not by a second assignment -- are treated as constants.
     """
     findings: list[Finding] = []
-    trees: dict[str, ast.Module] = {}
-    for py in _iter_py_files(root, exclude_dirs):
-        tree = _safe_parse(py)
-        if tree is not None:
-            trees[py.relative_to(root).as_posix()] = tree
-    externally_written, subscript_keys = _externally_written_names(trees)
+    files = ParsedFiles(root, exclude_dirs)
+    externally_written, subscript_keys = _externally_written_names(files, root)
 
-    for py in _iter_py_files(root, exclude_dirs):
+    for py, tree in files:
         rel = py.relative_to(root).as_posix()
-        tree = trees.get(rel)
-        if tree is None:
-            continue
         excluded = externally_written | subscript_keys.get(rel, set())
         constants = {n: v for n, v in _fixed_private_literals(tree).items() if n not in excluded}
         if not constants:

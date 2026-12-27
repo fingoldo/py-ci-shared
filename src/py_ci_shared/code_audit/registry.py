@@ -18,6 +18,7 @@ from . import lazy_log_assertion as _m_lazy_log
 from . import spy_arity as _m_spy_arity
 from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, require_folder, severity_rank
 from .._core.env_values import env_number
+from .._core.lockstep import run_in_step
 from .._core.scan import _collection_paused
 from .._core.source import SourceParseError, SourceReadError, check_parses
 from .mutable_defaults import scan_mutable_defaults, scan_parameter_aliasing_mutation
@@ -730,7 +731,8 @@ def _run_in_process(names: Iterable[str], root: Path, exclude_dirs: frozenset[st
     """Run *names* in this process; the built-in scanners that look at one file at a time go together, a slice of the corpus at a time (see :mod:`._batched`).
 
     Run one after another each scanner parses and walks the whole corpus itself, and a host that cannot keep the corpus in memory pays that parse again for every scanner (one scanner: 91 to 104 s of CPU on
-    mlframe's 9928 files whatever the cache size). In slices each file is parsed and walked once for all of them. The rest run over the whole corpus, as they always did.
+    mlframe's 9928 files whatever the cache size). In slices each file is parsed and walked once for all of them. The rest need facts of the whole corpus, so they run in step
+    (:mod:`.._core.lockstep`): they ask for each file one after another while its tree is still held.
     """
     names = list(names)
     sliceable = [n for n in names if n in PER_FILE_SCANNERS and _module_registered(n, _SCANNERS[n])]
@@ -745,10 +747,9 @@ def _run_in_process(names: Iterable[str], root: Path, exclude_dirs: frozenset[st
         found, errors = run_per_file(sliceable, root, exclude_dirs, run_one, indexed=indexed)
         findings.extend(found)
         failed.update(errors)
-    for name in names:
-        if name in sliceable or name in indexed:
-            continue
-        found, error = run_one(name)
+    corpus_wide = [name for name in names if name not in sliceable and name not in indexed]
+    for name, outcome in run_in_step({name: partial(run_one, name) for name in corpus_wide}).items():
+        found, error = outcome.result()
         findings.extend(found)
         if error is not None:
             failed[name] = error

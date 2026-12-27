@@ -10,10 +10,14 @@ import ast
 import difflib
 import math
 import re
+import sys
+from array import array
+from bisect import bisect_left
 from collections import Counter, defaultdict
+from collections.abc import Sequence
 from itertools import chain
 from pathlib import Path
-from typing import Optional as _Optional
+from typing import NamedTuple, Optional as _Optional
 
 from .._core.node_index import nodes_of
 from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt, walk_nodes
@@ -149,7 +153,7 @@ def _called_names(node: "ast.FunctionDef | ast.AsyncFunctionDef") -> set[str]:
     return names
 
 
-def _delegates_to_shared_helper(sub: "ast.FunctionDef | ast.AsyncFunctionDef", sup: "ast.FunctionDef | ast.AsyncFunctionDef") -> bool:
+def _delegates_to_shared_helper(sub: "_Entry", sup: "_Entry") -> bool:
     """True if ``sub`` and ``sup`` both call at least one function/method of the SAME name
     somewhere in their own bodies (excluding calls to each other).
 
@@ -163,9 +167,7 @@ def _delegates_to_shared_helper(sub: "ast.FunctionDef | ast.AsyncFunctionDef", s
     (duplicating a helper's internals instead of importing it), so a shared-callee pair is
     the false-positive case for this specific check, not its target.
     """
-    sub_calls = _called_names(sub) - {sup.name}
-    sup_calls = _called_names(sup) - {sub.name}
-    return bool(sub_calls & sup_calls)
+    return bool((set(sub.calls) - {sup.name}) & (set(sup.calls) - {sub.name}))
 
 
 def _is_deprecated_alias_boilerplate(node: "ast.FunctionDef | ast.AsyncFunctionDef") -> bool:
@@ -189,20 +191,17 @@ def _is_deprecated_alias_boilerplate(node: "ast.FunctionDef | ast.AsyncFunctionD
     return False
 
 
-def _is_nested(outer: "ast.FunctionDef | ast.AsyncFunctionDef", inner: "ast.FunctionDef | ast.AsyncFunctionDef") -> bool:
-    """True if ``inner`` is lexically defined somewhere inside ``outer``'s body (a closure,
-    a decorator factory's builder function, ...). Only meaningful for two nodes from the SAME
-    file/tree; the caller is responsible for that check."""
-    if outer is inner:
-        return False
-    return any(child is inner for child in walk_nodes(outer))
+def _is_nested(outer: "_Entry", inner: "_Entry") -> bool:
+    """True if ``inner`` is lexically defined somewhere inside ``outer`` (a closure, a decorator factory's builder function, ...), read
+    from the two spans: definitions of one file either nest or do not overlap."""
+    return outer.path == inner.path and outer.span != inner.span and outer.span[0] <= inner.span[0] and inner.span[1] <= outer.span[1]
 
 
-def _shingles(tokens: tuple[str, ...], k: int = _SHINGLE_SIZE) -> set[int]:
+def _shingles(tokens: Sequence, k: int = _SHINGLE_SIZE) -> set[int]:
     """The set of hashed overlapping k-token windows in ``tokens`` (or a single hash of the
     whole tuple if it's shorter than ``k``, or empty for an empty tuple)."""
     if len(tokens) < k:
-        return {hash(tokens)} if tokens else set()
+        return {hash(tuple(tokens))} if tokens else set()
     # zip over k offset slices yields the same windows as indexing each one, but the window
     # tuples are built in C instead of one Python-level slice per position.
     return {hash(window) for window in zip(*(tokens[i:] for i in range(k)))}
@@ -222,39 +221,52 @@ def _is_data_splat_body(body: list) -> bool:
     return any(isinstance(n, ast.Name) for n in nodes) and all(isinstance(n, _SPLAT_NODES) for n in nodes)
 
 
+class _Entry(NamedTuple):
+    """What comparing and reporting one function needs. It holds no AST node and no source text, so the file's tree can be released
+    before the next file is read."""
+
+    path: Path
+    name: str
+    lineno: int
+    span: tuple[tuple[int, int], tuple[int, int]]
+    calls: tuple[str, ...]
+    is_alias_shim: bool
+    tokens: "array[int]"
+
+
 def _collect_entries(
     root: Path,
     exclude_dirs: frozenset[str],
     min_nodes: int,
-) -> list[tuple[Path, "ast.FunctionDef | ast.AsyncFunctionDef", list[str], tuple[str, ...]]]:
-    """Return ``(path, node, source lines, tokens)`` for every non-dunder function whose body is large enough to compare."""
-    entries: list[tuple[Path, "ast.FunctionDef | ast.AsyncFunctionDef", list[str], tuple[str, ...]]] = []
+) -> list[_Entry]:
+    """Return an entry for every non-dunder function whose body is large enough to compare. Equal tokens get equal numbers across all entries."""
+    entries: list[_Entry] = []
+    token_ids: defaultdict[str, int] = defaultdict()
+    token_ids.default_factory = token_ids.__len__
     for py in _iter_py_files(root, exclude_dirs):
         tree = _safe_parse(py)
         if tree is None:
             continue
-        src_lines = _read_src_lines(py)
         for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
             if node.name.startswith("__") and node.name.endswith("__"):
                 continue
             body = _stripped_body(node)
             if _node_count(body) < min_nodes or _is_data_splat_body(body):
                 continue
-            normalized = _normalized_body(body)
-            if not normalized:
-                continue
-            tokens = _tokenize(normalized)
+            tokens = array("I", map(token_ids.__getitem__, _tokenize(_normalized_body(body))))
             if not tokens:
                 continue
-            entries.append((py, node, src_lines, tokens))
+            span = ((node.lineno, node.col_offset), (node.end_lineno or node.lineno, node.end_col_offset or node.col_offset))
+            calls = tuple(map(sys.intern, _called_names(node)))
+            entries.append(_Entry(py, node.name, node.lineno, span, calls, _is_deprecated_alias_boilerplate(node), tokens))
     return entries
 
 
-def _candidate_pairs_all_postings(entries: list) -> set[tuple[int, int]]:
+def _candidate_pairs_all_postings(token_lists: Sequence[Sequence]) -> set[tuple[int, int]]:
     """The reference candidate generator: count every shared shingle of every entry (kept as the oracle ``_candidate_pairs`` must equal)."""
     shingle_index: dict[int, list[int]] = defaultdict(list)
     entry_shingles: list[set[int]] = []
-    for idx, (_py, _node, _src, tokens) in enumerate(entries):
+    for idx, tokens in enumerate(token_lists):
         sh = _shingles(tokens)
         entry_shingles.append(sh)
         for h in sh:
@@ -278,7 +290,44 @@ def _candidate_pairs_all_postings(entries: list) -> set[tuple[int, int]]:
     return candidate_pairs
 
 
-def _candidate_pairs(entries: list) -> set[tuple[int, int]]:
+# The shingles are indexed one slice of the hash range at a time, so only one slice exists as Python objects.
+_HASH_SLICES = 32
+_SLICE_STARTS = [-(2**63) + n * (2**64 // _HASH_SLICES) for n in range(1, _HASH_SLICES)]
+
+
+def _shared_shingles(token_lists: Sequence[Sequence]) -> tuple[list[int], list["array[int]"], list["array[int]"]]:
+    """Number the shingles that can make a pair: held by at least two entries and by at most ``_MAX_POSTING_LIST``.
+
+    Returns the count of all distinct shingles of each entry, the numbered shingles of each entry, and the entries holding each numbered
+    shingle. Most shingles occur in one function only; they never reach the result, which is what keeps it small.
+    """
+    sizes: list[int] = []
+    slices = [(array("q"), array("I")) for _ in range(_HASH_SLICES)]
+    for idx, tokens in enumerate(token_lists):
+        ordered = array("q", sorted(_shingles(tokens)))
+        sizes.append(len(ordered))
+        cuts = [0, *(bisect_left(ordered, start) for start in _SLICE_STARTS), len(ordered)]
+        for (hashes, owners), begin, end in zip(slices, cuts, cuts[1:]):
+            hashes.extend(ordered[begin:end])
+            owners.extend(array("I", [idx]) * (end - begin))
+
+    kept = [array("I") for _ in sizes]
+    postings: list[array[int]] = []
+    while slices:
+        hashes, owners = slices.pop()
+        holders: dict[int, list[int]] = {}
+        repeated = {h for h, count in Counter(hashes).items() if 2 <= count <= _MAX_POSTING_LIST}
+        for h, idx in zip(hashes, owners):
+            if h in repeated:
+                holders.setdefault(h, []).append(idx)
+        for held_by in holders.values():
+            for idx in held_by:
+                kept[idx].append(len(postings))
+            postings.append(array("I", held_by))
+    return sizes, kept, postings
+
+
+def _candidate_pairs(token_lists: Sequence[Sequence]) -> set[tuple[int, int]]:
     """Return index pairs of entries that share enough shingles to be worth an exact comparison.
 
     Same pairs as :func:`_candidate_pairs_all_postings`, without counting every posting of every shingle. A pair qualifies when its shared
@@ -286,83 +335,52 @@ def _candidate_pairs(entries: list) -> set[tuple[int, int]]:
     only has to follow a prefix of its rarest shingles: if it needs ``need`` shared ones out of ``m``, any qualifying partner holds at least one of
     any ``m - need + 1`` of them (pigeonhole). The partners found that way get their exact shared count from a set intersection.
     """
-    shingle_index: dict[int, list[int]] = defaultdict(list)
-    entry_shingles: list[set[int]] = []
-    for idx, (_py, _node, _src, tokens) in enumerate(entries):
-        sh = _shingles(tokens)
-        entry_shingles.append(sh)
-        for h in sh:
-            shingle_index[h].append(idx)
-
-    generic_shingles = {h for h, postings in shingle_index.items() if len(postings) > _MAX_POSTING_LIST}
-    for h in generic_shingles:
-        del shingle_index[h]
-    kept = [sh - generic_shingles if generic_shingles else sh for sh in entry_shingles]
-    # (size, index): a pair is visited from the side that sorts first, which is also the side whose size is the min.
-    rank = [(len(sh), idx) for idx, sh in enumerate(entry_shingles)]
-
+    sizes, kept, postings = _shared_shingles(token_lists)
     candidate_pairs: set[tuple[int, int]] = set()
-    for idx, sh in enumerate(entry_shingles):
-        if not sh:
+    for idx, size in enumerate(sizes):
+        need = math.ceil(_MIN_SHARED_SHINGLE_FRACTION * size)
+        if not size or len(kept[idx]) < need:
             continue
-        need = math.ceil(_MIN_SHARED_SHINGLE_FRACTION * len(sh))
-        if len(kept[idx]) < need:
-            continue
-        for other in _partners(kept[idx], need, shingle_index):
-            if rank[other] > rank[idx] and len(kept[idx] & kept[other]) >= need:
+        mine = set(kept[idx])
+        for other in _partners(kept[idx], need, postings):
+            # (size, index): a pair is visited from the side that sorts first, which is also the side whose size is the min.
+            if (sizes[other], other) > (size, idx) and len(mine.intersection(kept[other])) >= need:
                 candidate_pairs.add((idx, other) if idx < other else (other, idx))
     return candidate_pairs
 
 
-def _partners(mine: set[int], need: int, shingle_index: dict[int, list[int]]) -> set[int]:
+def _partners(mine: "array[int]", need: int, postings: list["array[int]"]) -> set[int]:
     """Entries holding at least one of the ``len(mine) - need + 1`` rarest shingles of ``mine`` (pigeonhole prefix)."""
-    rare_first = sorted(mine, key=lambda h: len(shingle_index[h]))
+    rare_first = sorted(mine, key=lambda shingle: len(postings[shingle]))
     partners: set[int] = set()
-    for h in rare_first[: len(mine) - need + 1]:
-        partners.update(shingle_index[h])
+    for shingle in rare_first[: len(mine) - need + 1]:
+        partners.update(postings[shingle])
     return partners
 
 
-def _near_duplicate_finding(
-    rel_i: str,
-    rel_j: str,
-    node_i: "ast.FunctionDef | ast.AsyncFunctionDef",
-    node_j: "ast.FunctionDef | ast.AsyncFunctionDef",
-    src_j: list[str],
-    ratio: float,
-) -> _Optional[Finding]:
+def _near_duplicate_finding(root: Path, first: _Entry, second: _Entry, ratio: float) -> _Optional[Finding]:
     """Build the near-duplicate finding for two similarly sized bodies, or None for a deprecated-alias shim pair."""
-    if _is_deprecated_alias_boilerplate(node_i) and _is_deprecated_alias_boilerplate(node_j):
+    if first.is_alias_shim and second.is_alias_shim:
         return None  # both are independent deprecated-alias shims -- see docstring
-    if is_line_exempt(src_j, node_j.lineno, "near_duplicate_function_body"):
+    src_lines = _read_src_lines(second.path)
+    if is_line_exempt(src_lines, second.lineno, "near_duplicate_function_body"):
         return None
     return Finding(
         check="near_duplicate_function_body",
         severity="Low",
-        file=rel_j,
-        line=node_j.lineno,
-        snippet=_line_text(src_j, node_j.lineno),
+        file=second.path.relative_to(root).as_posix(),
+        line=second.lineno,
+        snippet=_line_text(src_lines, second.lineno),
         detail=(
-            f"def {node_j.name}(...) is {ratio:.0%} structurally similar to "
-            f"{rel_i}:{node_i.lineno} (def {node_i.name}) -- likely copy-paste that "
+            f"def {second.name}(...) is {ratio:.0%} structurally similar to "
+            f"{first.path.relative_to(root).as_posix()}:{first.lineno} (def {first.name}) -- likely copy-paste that "
             "then drifted; consider unifying into one shared function, or confirm "
             "these are genuinely independent implementations that happen to look alike."
         ),
     )
 
 
-def _subset_finding(
-    rel_i: str,
-    rel_j: str,
-    node_i: "ast.FunctionDef | ast.AsyncFunctionDef",
-    node_j: "ast.FunctionDef | ast.AsyncFunctionDef",
-    src_i: list[str],
-    src_j: list[str],
-    len_i: int,
-    len_j: int,
-    containment: float,
-    coverage: float,
-) -> _Optional[Finding]:
+def _subset_finding(root: Path, first: _Entry, second: _Entry, containment: float, coverage: float) -> _Optional[Finding]:
     """Build the subset finding when the shorter body sits verbatim inside the longer one, or None for a suppressed pair.
 
     ``coverage`` is the share of the longer body the match accounts for; below ``_MIN_SUBSET_COVERAGE`` the hit is a shared idiom. The
@@ -370,29 +388,24 @@ def _subset_finding(
     if coverage < _MIN_SUBSET_COVERAGE:
         return None
     # Whichever body is SHORTER is the one (near-)wholly embedded in the longer one.
-    if len_i <= len_j:
-        sub_node, sub_rel = node_i, rel_i
-        sup_node, sup_src, sup_rel = node_j, src_j, rel_j
-    else:
-        sub_node, sub_rel = node_j, rel_j
-        sup_node, sup_src, sup_rel = node_i, src_i, rel_i
-
-    if is_line_exempt(sup_src, sup_node.lineno, "duplicate_function_body_subset"):
+    sub, sup = (first, second) if len(first.tokens) <= len(second.tokens) else (second, first)
+    src_lines = _read_src_lines(sup.path)
+    if is_line_exempt(src_lines, sup.lineno, "duplicate_function_body_subset"):
         return None
-    if _delegates_to_shared_helper(sub_node, sup_node):
+    if _delegates_to_shared_helper(sub, sup):
         return None  # both funnel through one already-shared helper -- see docstring
-    if _is_deprecated_alias_boilerplate(sub_node) and _is_deprecated_alias_boilerplate(sup_node):
+    if sub.is_alias_shim and sup.is_alias_shim:
         return None  # both are independent deprecated-alias shims -- see docstring
 
     return Finding(
         check="duplicate_function_body_subset",
         severity="Low",
-        file=sup_rel,
-        line=sup_node.lineno,
-        snippet=_line_text(sup_src, sup_node.lineno),
+        file=sup.path.relative_to(root).as_posix(),
+        line=sup.lineno,
+        snippet=_line_text(src_lines, sup.lineno),
         detail=(
-            f"def {sup_node.name}(...) contains {containment:.0%} of "
-            f"{sub_rel}:{sub_node.lineno} (def {sub_node.name})'s body verbatim -- "
+            f"def {sup.name}(...) contains {containment:.0%} of "
+            f"{sub.path.relative_to(root).as_posix()}:{sub.lineno} (def {sub.name})'s body verbatim -- "
             "looks like that helper's whole logic was inlined here instead of called; "
             "consider extracting the shared part into one function both use."
         ),
@@ -401,39 +414,32 @@ def _subset_finding(
 
 def _pair_finding(
     root: Path,
-    entry_i: tuple,
-    entry_j: tuple,
+    first: _Entry,
+    second: _Entry,
     min_similarity: float,
     min_containment: float,
 ) -> _Optional[Finding]:
     """Compare one candidate pair and return its near-duplicate or subset finding, or None when it is not reported."""
-    py_i, node_i, src_i, tokens_i = entry_i
-    py_j, node_j, src_j, tokens_j = entry_j
-    if tokens_i == tokens_j:
+    if first.tokens == second.tokens:
         return None  # exact duplicate: scan_duplicate_function_body's job, not ours
-    if max(len(tokens_i), len(tokens_j)) > _MAX_TOKENS_FOR_EXACT_CHECK:
+    longer_len = max(len(first.tokens), len(second.tokens))
+    if longer_len > _MAX_TOKENS_FOR_EXACT_CHECK:
         return None
-    if py_i == py_j and (_is_nested(node_i, node_j) or _is_nested(node_j, node_i)):
+    if _is_nested(first, second) or _is_nested(second, first):
         # A nested def is trivially "contained" in its enclosing function's AST -- that's
         # not copy-paste, it's just lexical scope. Confirmed in the wild: this was the
         # dominant false-positive source before the check existed (e.g. a closure factory
         # whose inner builder function got reported as "inlining" the outer function).
         return None
 
-    matcher = difflib.SequenceMatcher(None, tokens_i, tokens_j, autojunk=False)
+    matcher = difflib.SequenceMatcher(None, first.tokens, second.tokens, autojunk=False)
     ratio = matcher.ratio()
     matched = sum(block.size for block in matcher.get_matching_blocks())
-    len_i, len_j = len(tokens_i), len(tokens_j)
-    shorter_len = min(len_i, len_j)
-    containment = (matched / shorter_len) if shorter_len else 0.0
-
-    rel_i = py_i.relative_to(root).as_posix()
-    rel_j = py_j.relative_to(root).as_posix()
-
+    containment = matched / min(len(first.tokens), len(second.tokens))
     if ratio >= min_similarity:
-        return _near_duplicate_finding(rel_i, rel_j, node_i, node_j, src_j, ratio)
+        return _near_duplicate_finding(root, first, second, ratio)
     if containment >= min_containment:
-        return _subset_finding(rel_i, rel_j, node_i, node_j, src_i, src_j, len_i, len_j, containment, matched / max(len_i, len_j))
+        return _subset_finding(root, first, second, containment, matched / longer_len)
     return None
 
 
@@ -490,7 +496,7 @@ def scan_near_duplicate_function_body(
     """
     entries = _collect_entries(root, exclude_dirs, min_nodes)
     findings: list[Finding] = []
-    for i, j in sorted(_candidate_pairs(entries)):
+    for i, j in sorted(_candidate_pairs([entry.tokens for entry in entries])):
         finding = _pair_finding(root, entries[i], entries[j], min_similarity, min_containment)
         if finding is not None:
             findings.append(finding)

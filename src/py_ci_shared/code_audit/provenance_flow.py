@@ -239,13 +239,10 @@ def scan_record_field_flow(
     own_classes = _own_classes(root, exclude_dirs)
     modules = modules_of(root, exclude_dirs)
     fields = _Tree()
-    lines_by_file: dict[str, list[str]] = {}
     for py in _iter_py_files(root, exclude_dirs):
         tree = _safe_parse(py)
         if tree is not None:
-            rel = py.relative_to(root).as_posix()
-            lines_by_file[rel] = _read_src_lines(py)
-            fields.add(rel, _collect(tree, own_classes, modules))
+            fields.add(py.relative_to(root).as_posix(), _collect(tree, own_classes, modules))
 
     there = set(fields.written) | set(fields.plain) | fields.given | fields.named | known_external_fields
     findings: list[Finding] = []
@@ -257,14 +254,14 @@ def scan_record_field_flow(
         for key in sorted(set(reads) - known):
             near = difflib.get_close_matches(key, names, n=1, cutoff=0.85)
             if near or not near_miss_only:
-                findings.append(_never_written(key, reads[key], near, lines_by_file))
+                findings.append(_never_written(key, reads[key], near, root))
     if report_written_never_read:
         unread = set(fields.written) - set(fields.keys) - set(fields.attributes) - set(fields.plain) - known_external_fields
-        findings += [_never_read(key, fields.written[key], lines_by_file) for key in sorted(unread)]
+        findings += [_never_read(key, fields.written[key], root) for key in sorted(unread)]
     return findings
 
 
-def _never_written(key: str, place: _Place, near: list[str], lines_by_file: dict[str, list[str]]) -> Finding:
+def _never_written(key: str, place: _Place, near: list[str], root: Path) -> Finding:
     rel, line = place
     near_note = f" Did you mean {near[0]!r}?" if near else ""
     return Finding(
@@ -272,18 +269,18 @@ def _never_written(key: str, place: _Place, near: list[str], lines_by_file: dict
         severity="P1",
         file=rel,
         line=line,
-        snippet=_line_text(lines_by_file[rel], line),
+        snippet=_line_text(_read_src_lines(root / rel), line),
         detail=f"{key!r} is read with a default but nothing in this tree writes it -- the default wins on every run, so whatever depends on it never fires.{near_note}",
     )
 
 
-def _never_read(key: str, place: _Place, lines_by_file: dict[str, list[str]]) -> Finding:
+def _never_read(key: str, place: _Place, root: Path) -> Finding:
     rel, line = place
     return Finding(
         check="field_written_never_read",
         severity="P2",
         file=rel,
         line=line,
-        snippet=_line_text(lines_by_file[rel], line),
+        snippet=_line_text(_read_src_lines(root / rel), line),
         detail=f"{key!r} is written but never read -- provenance nobody consumes costs storage and delivers no guarantee.",
     )

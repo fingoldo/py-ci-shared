@@ -8,15 +8,14 @@ from pathlib import Path
 from .._core.shared_helpers import assigned_names, final_name, head_name
 from ._class_bases import ClassFamilies
 from ._base import (
+    ParsedFiles,
     walk_tree,
     Finding,
     is_test_file,
     _DEFAULT_EXCLUDE_DIRS,
     _arg_names,
-    _iter_py_files,
     _line_text,
     _read_src_lines,
-    _safe_parse,
     _subscript_index,
     walk_nodes,
 )
@@ -191,14 +190,15 @@ def _lines_under_a_lock(func: ast.AST) -> set[int]:
     return protected
 
 
-def _owners_of_accumulators(parsed: list[tuple[str, ast.Module, list[str]]], called: set[str]) -> dict[str, list[tuple[str, str]]]:
+def _owners_of_accumulators(files: ParsedFiles, root: Path, called: set[str]) -> dict[str, list[tuple[str, str]]]:
     """Every function that keys an accumulator by one of its own parameters, per structure.
 
     A list, not one winner: a module routinely carries a batched sibling (`_inc_stat` and
     `_inc_stats`), and treating a second parameter-keyed writer as ambiguous discarded both.
     """
     owners: dict[str, list[tuple[str, str]]] = {}
-    for rel, tree, lines in parsed:
+    for py, tree in files:
+        rel, lines = py.relative_to(root).as_posix(), _read_src_lines(py)
         # An owner writes a structure whose name carries an accumulator hint, and that name is written out in the function's own source: a module or a
         # function whose text holds no hint cannot be one, so it is not walked.
         module_text = "\n".join(lines).lower()
@@ -224,12 +224,13 @@ def _owners_of_accumulators(parsed: list[tuple[str, ast.Module, list[str]]], cal
     return owners
 
 
-def _classes(parsed: list[tuple[str, ast.Module, list[str]]]) -> "tuple[ClassFamilies, dict[tuple[str, str], set[str]], dict[str, set[str]]]":
+def _classes(files: ParsedFiles, root: Path) -> "tuple[ClassFamilies, dict[tuple[str, str], set[str]], dict[str, set[str]]]":
     """The families of the tree's classes, ``{(file, method name) -> classes that define it}`` and ``{class -> attributes it creates itself}``."""
     bases: dict[str, set[str]] = {}
     methods: dict[tuple[str, str], set[str]] = {}
     created: dict[str, set[str]] = {}
-    for rel, tree, _lines in parsed:
+    for py, tree in files:
+        rel = py.relative_to(root).as_posix()
         for cls in walk_tree(tree):
             if not isinstance(cls, ast.ClassDef):
                 continue
@@ -323,32 +324,28 @@ def scan_accumulator_helper_bypassed(
     A per-file rule saw a helper with no bypasses and bypasses with no helper, and so reported
     nothing on the very defect it was written for.
     """
-    parsed: list[tuple[str, ast.Module, list[str]]] = []
-    for py in _iter_py_files(root, exclude_dirs):
-        tree = _safe_parse(py)
-        if tree is None:
-            continue
-        parsed.append((py.relative_to(root).as_posix(), tree, _read_src_lines(py)))
+    files = ParsedFiles(root, exclude_dirs)
 
     # Every name called ANYWHERE in the tree. Per-file was wrong: `_inc_stat` is defined in a mixin
     # and called only from its siblings, so its own file never mentions it and the helper was
     # skipped as uncalled -- on the exact defect this rule was written for.
     called: set[str] = set()
-    for _rel, tree, _lines in parsed:
+    for _py, tree in files:
         called |= _called_names(tree)
 
-    owners = _owners_of_accumulators(parsed, called)
-    classes = _classes(parsed)
+    owners = _owners_of_accumulators(files, root, called)
     if not owners:
         return []
+    classes = _classes(files, root)
 
     findings: list[Finding] = []
-    for rel, tree, src_lines in parsed:
+    for py, tree in files:
+        rel = py.relative_to(root).as_posix()
         # A test arranging `c.stats["count_queries"] = 0` before asserting on it is building a
         # fixture, not bypassing an accumulator -- five of this rule's nine surviving hits were
         # exactly that, and reporting them would teach readers to skim the rest.
         # A test module's direct writes are fixture setup, not a bypassed accumulator.
         if is_test_file(rel):
             continue
-        findings.extend(_bypasses_in(rel, tree, src_lines, owners, classes))
+        findings.extend(_bypasses_in(rel, tree, _read_src_lines(py), owners, classes))
     return findings

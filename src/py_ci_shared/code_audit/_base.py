@@ -28,9 +28,9 @@ from .._core.aliases import file_in_tree as file_in_tree  # the scanners look a 
 
 # Parse trees live in ONE cache, ``_core.source`` (see ``_safe_parse``); this module keeps only the source-line cache below.
 
-# One full corpus is the working set a single run_all() needs (it bounds the source-line cache); the cap is generous enough that a
-# realistic repo (a few thousand files) never evicts mid-run, and small enough to bound a daemon.
-_PARSE_CACHE_MAX_ENTRIES = 20000
+# Files whose lines stay split at a time. The scanners of one slice share a file's lines, and splitting a file again costs far less than parsing it, so the
+# lines of a whole corpus (hundreds of megabytes on a few thousand files) are never held at once.
+_SRC_LINES_CACHE_MAX_FILES = 256
 
 
 # Keyed on (path, mtime_ns, size) and bounded (LRU) like the parse cache once was, for the source TEXT the scanners quote in their snippets: the tree cache
@@ -324,6 +324,23 @@ def _safe_parse(path: Path) -> Optional[ast.Module]:
         return None
 
 
+class ParsedFiles:
+    """The parsable files of *root* as ``(path, tree)`` pairs, for a scanner that goes over them more than once.
+
+    Every loop asks the parse cache for each tree again and none is kept here, so the scanner holds one file at a time whatever the size
+    of the corpus. Two loops may see two different trees of one file: remember names and lines between loops, never ``id(node)``.
+    """
+
+    def __init__(self, root: Path, exclude_dirs: frozenset[str]) -> None:
+        self._files = list(_walk_py_files(root, exclude_dirs))
+
+    def __iter__(self) -> Iterator[tuple[Path, ast.Module]]:
+        for py in paced(self._files, lambda path: path):
+            tree = _safe_parse(py)
+            if tree is not None:
+                yield py, tree
+
+
 def walk_tree(tree: ast.AST) -> list[ast.AST]:
     """``list(ast.walk(tree))``, computed once per tree and shared with every other gate (``_core.node_index``); callers must not mutate the list."""
     return list(walk_nodes(tree))
@@ -366,7 +383,7 @@ def _read_src_lines(path: Path) -> list[str]:
     lines = split_src_lines(src)
     with _CACHE_LOCK:
         _SRC_LINES_CACHE[cache_key] = lines
-        while len(_SRC_LINES_CACHE) > _PARSE_CACHE_MAX_ENTRIES:
+        while len(_SRC_LINES_CACHE) > _SRC_LINES_CACHE_MAX_FILES:
             _SRC_LINES_CACHE.popitem(last=False)
     return lines
 

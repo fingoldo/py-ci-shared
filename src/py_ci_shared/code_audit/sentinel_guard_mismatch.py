@@ -6,7 +6,7 @@ import ast
 from pathlib import Path
 
 from .._core.shared_helpers import ASSIGNMENTS, assigned
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt, walk_nodes
+from ._base import walk_tree, ParsedFiles, Finding, _DEFAULT_EXCLUDE_DIRS, _line_text, _read_src_lines, is_line_exempt, walk_nodes
 
 __all__ = ["scan_sentinel_guard_mismatch"]
 
@@ -183,18 +183,13 @@ def scan_sentinel_guard_mismatch(
     findings: list[Finding] = []
 
     sentinel_returners: dict[str, tuple[str, object, int]] = {}
-    parsed: list[tuple[Path, ast.Module, str]] = []
-    for py in _iter_py_files(root, exclude_dirs):
-        tree = _safe_parse(py)
-        if tree is None:
-            continue
-        rel = py.relative_to(root).as_posix()
-        parsed.append((py, tree, rel))
-        sentinel_returners.update(_sentinel_returners_in(tree, rel))
+    files = ParsedFiles(root, exclude_dirs)
+    for py, tree in files:
+        sentinel_returners.update(_sentinel_returners_in(tree, py.relative_to(root).as_posix()))
 
     if not sentinel_returners:
         return findings
 
-    for py, tree, rel in parsed:
-        findings.extend(_guard_mismatch_findings(py, tree, rel, sentinel_returners))
+    for py, tree in files:
+        findings.extend(_guard_mismatch_findings(py, tree, py.relative_to(root).as_posix(), sentinel_returners))
     return findings

@@ -5,11 +5,9 @@ from __future__ import annotations
 import ast
 import re
 from pathlib import Path
+from typing import NamedTuple
 
 from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
-
-#: A constant that names something by a dotted path: ``app.job``, ``app:create_app``.
-_DOTTED = re.compile(r"[\w.]+[.:]\w+")
 
 #: A constant that names something by a dotted path: ``app.job``, ``app:create_app``.
 _DOTTED = re.compile(r"[\w.]+[.:]\w+")
@@ -51,47 +49,28 @@ def _names_mentioned(node: ast.AST) -> set[str]:
     return out
 
 
-def _collect_top_level_functions(
-    audited: list[Path], trees: dict[Path, ast.Module]
-) -> tuple[dict[tuple[Path, str], ast.FunctionDef | ast.AsyncFunctionDef], dict[Path, set[str]]]:
-    """Top-level functions of the audited files, plus the names each file mentions at module scope."""
-    funcs: dict[tuple[Path, str], ast.FunctionDef | ast.AsyncFunctionDef] = {}
-    module_scope: dict[Path, set[str]] = {}
-    for path in audited:
-        tree = trees.get(path)
-        if tree is None:
-            continue
-        scope: set[str] = set()
-        for node in tree.body:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                funcs[(path, node.name)] = node
-            else:
-                scope |= _names_mentioned(node)
-        module_scope[path] = scope
-    return funcs, module_scope
+class _Function(NamedTuple):
+    """What reachability needs to know about one top-level function."""
+
+    lineno: int
+    decorated: bool
+    mentions: frozenset[str]
 
 
-def _seed_live(
-    funcs: dict[tuple[Path, str], ast.FunctionDef | ast.AsyncFunctionDef],
-    module_scope: dict[Path, set[str]],
-    external: dict[Path, set[str]],
-    entry_point_names: frozenset[str],
-) -> set[tuple[Path, str]]:
-    """Functions reachable directly: entry points, decorated, module-scope referenced, or called from a consumer."""
-    seed: set[tuple[Path, str]] = set()
-    for (path, name), node in funcs.items():
-        if name in entry_point_names or getattr(node, "decorator_list", []):
-            seed.add((path, name))
-        elif any(name in scope for scope in module_scope.values()):
-            # Module scope in ANY audited file still seeds (`__all__`, a dispatch table, a default
-            # argument) -- that is a wiring statement, not a call from a possibly-dead function.
-            seed.add((path, name))
-        elif any(name in names for names in external.values()):
-            seed.add((path, name))
-    return seed
+def _identifiers_mentioned(node: ast.AST) -> frozenset[str]:
+    """The mentioned names that can name a function. The other string constants (docstrings, messages) are not worth holding for a whole corpus."""
+    return frozenset(name for name in _names_mentioned(node) if name.isidentifier())
 
 
-def _propagate_live(seed: set[tuple[Path, str]], funcs: dict[tuple[Path, str], ast.FunctionDef | ast.AsyncFunctionDef]) -> set[tuple[Path, str]]:
+def _seed_live(funcs: dict[tuple[Path, str], _Function], referenced: set[str], entry_point_names: frozenset[str]) -> set[tuple[Path, str]]:
+    """Functions reachable directly: entry points, decorated, or *referenced* at the module scope of any audited file or in a consumer.
+
+    Module scope in ANY audited file seeds (`__all__`, a dispatch table, a default argument) -- that is a wiring statement, not a call from a
+    possibly-dead function."""
+    return {(path, name) for (path, name), func in funcs.items() if func.decorated or name in entry_point_names or name in referenced}
+
+
+def _propagate_live(seed: set[tuple[Path, str]], funcs: dict[tuple[Path, str], _Function]) -> set[tuple[Path, str]]:
     """Close ``seed`` over the names each live function mentions."""
     by_name: dict[str, list[tuple[Path, str]]] = {}
     for key in funcs:
@@ -104,7 +83,7 @@ def _propagate_live(seed: set[tuple[Path, str]], funcs: dict[tuple[Path, str], a
         if key in live:
             continue
         live.add(key)
-        for mentioned in _names_mentioned(funcs[key]):
+        for mentioned in funcs[key].mentions:
             stack.extend(target for target in by_name.get(mentioned, ()) if target not in live)
     return live
 
@@ -131,30 +110,34 @@ def scan_dead_public_callables(
     Severity: P2. The code is not wrong; it is unreachable, which is worse than wrong because it
     accrues maintenance, documentation and measurement while changing nothing.
     """
-    audited = sorted(_iter_py_files(root, exclude_dirs))
-    consumers = list(audited)
-    for extra in consumer_roots:
-        consumers.extend(sorted(_iter_py_files(Path(extra), exclude_dirs)))
-
-    trees: dict[Path, ast.Module] = {}
-    for path in {*audited, *consumers}:
+    funcs: dict[tuple[Path, str], _Function] = {}
+    referenced: set[str] = set()
+    audited: set[Path] = set()
+    for path in _iter_py_files(root, exclude_dirs):
+        audited.add(path)
         tree = _safe_parse(path)
-        if tree is not None:
-            trees[path] = tree
+        if tree is None:
+            continue
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                funcs[(path, node.name)] = _Function(node.lineno, bool(node.decorator_list), _identifiers_mentioned(node))
+            else:
+                referenced |= _identifiers_mentioned(node)
 
-    funcs, module_scope = _collect_top_level_functions(audited, trees)
-
-    # Seeded from the CONSUMER files only. Built from every tree, an audited sibling merely naming
+    # The names used by CONSUMER files only. Built from every tree, an audited sibling merely naming
     # a callee seeded it live before propagation ran, so "a public function called only by another
     # dead public function is dead too" -- this module's stated purpose -- never held.
-    audited_paths = set(audited)
-    external = {path: _names_mentioned(tree) for path, tree in trees.items() if path not in audited_paths}
+    for extra in consumer_roots:
+        for path in _iter_py_files(Path(extra), exclude_dirs):
+            tree = None if path in audited else _safe_parse(path)
+            if tree is not None:
+                referenced |= _identifiers_mentioned(tree)
 
-    seed = _seed_live(funcs, module_scope, external, entry_point_names)
+    seed = _seed_live(funcs, referenced, entry_point_names)
     live = _propagate_live(seed, funcs)
 
     findings: list[Finding] = []
-    for (path, name), node in sorted(funcs.items(), key=lambda kv: (str(kv[0][0]), kv[0][1])):
+    for (path, name), func in sorted(funcs.items(), key=lambda kv: (str(kv[0][0]), kv[0][1])):
         if (path, name) in live or name.startswith("_"):
             continue
         src_lines = _read_src_lines(path)
@@ -163,8 +146,8 @@ def scan_dead_public_callables(
                 check="dead_public_callable",
                 severity="P2",
                 file=path.relative_to(root).as_posix(),
-                line=node.lineno,
-                snippet=_line_text(src_lines, node.lineno),
+                line=func.lineno,
+                snippet=_line_text(src_lines, func.lineno),
                 detail=(
                     f"public callable {name!r} is not reachable from any module body, entry point, decorator or "
                     f"consumer outside the test suite -- it is built, documented and dead. Wire it or delete it."

@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 
 from .._core.aliases import ImportAliases
-from ._base import walk_tree, _DEFAULT_EXCLUDE_DIRS, Finding, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import walk_tree, ParsedFiles, _DEFAULT_EXCLUDE_DIRS, Finding, _line_text, _read_src_lines, walk_nodes
 
 __all__ = ["scan_docstring_names_a_caller_that_does_not_call"]
 
@@ -67,16 +67,6 @@ def _calls_made_by(func: ast.AST) -> set[str]:
     return called
 
 
-def _parse_tree_files(root: Path, exclude_dirs: frozenset[str]) -> list[tuple[str, ast.Module, list[str]]]:
-    """Every parseable ``.py`` file under ``root`` as (relative path, module tree, source lines)."""
-    parsed: list[tuple[str, ast.Module, list[str]]] = []
-    for py in _iter_py_files(root, exclude_dirs):
-        tree = _safe_parse(py)
-        if tree is not None:
-            parsed.append((py.relative_to(root).as_posix(), tree, _read_src_lines(py)))
-    return parsed
-
-
 def _names_used_by(func: "ast.FunctionDef | ast.AsyncFunctionDef", aliases: ImportAliases) -> set[str]:
     """Every name the body of *func* reads, as written and as imported: a function that is handed over (``pool.map(helper, xs)``) is called all the same."""
     read = [node for statement in func.body for node in walk_nodes(statement) if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load)]
@@ -84,11 +74,11 @@ def _names_used_by(func: "ast.FunctionDef | ast.AsyncFunctionDef", aliases: Impo
     return written | {qualified.rpartition(".")[2] for qualified in map(aliases.qualified_name, read) if qualified}
 
 
-def _call_graph(parsed: list[tuple[str, ast.Module, list[str]]]) -> tuple[dict[str, set[str]], set[str]]:
+def _call_graph(files: ParsedFiles) -> tuple[dict[str, set[str]], set[str]]:
     """(function name -> names it uses, union of every name called anywhere) across the tree."""
     calls_by_function: dict[str, set[str]] = {}
     called_anywhere: set[str] = set()
-    for _rel, tree, _lines in parsed:
+    for _py, tree in files:
         aliases = ImportAliases.from_tree(tree)
         for node in walk_tree(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -148,9 +138,10 @@ def scan_docstring_names_a_caller_that_does_not_call(
     finding is that it is dead).
     """
     findings: list[Finding] = []
-    parsed = _parse_tree_files(root, exclude_dirs)
-    calls_by_function, called_anywhere = _call_graph(parsed)
-    for rel, tree, src_lines in parsed:
+    files = ParsedFiles(root, exclude_dirs)
+    calls_by_function, called_anywhere = _call_graph(files)
+    for py, tree in files:
+        rel, src_lines = py.relative_to(root).as_posix(), _read_src_lines(py)
         for func in walk_tree(tree):
             if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue

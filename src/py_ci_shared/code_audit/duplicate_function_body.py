@@ -7,9 +7,10 @@ that drifted apart. This scanner reports identical bodies under any name, which 
 from __future__ import annotations
 
 import ast
+import hashlib
 from collections import defaultdict
 from pathlib import Path
-from typing import Union
+from typing import NamedTuple
 
 from .._core.node_index import _descendants, nodes_of
 from ..drifted_duplicate_functions import _canonical
@@ -49,31 +50,36 @@ def _normalized_body(body: list) -> str:
     return _canonical(ast.Module(body=body, type_ignores=[]))
 
 
-_FuncNode = Union[ast.FunctionDef, ast.AsyncFunctionDef]
+class _Occurrence(NamedTuple):
+    """Where one function is defined. It holds no AST node and no source text, so the file's tree can be released before the next file is read."""
+
+    path: Path
+    name: str
+    lineno: int
 
 
 def _group_by_body(
     root: Path,
     exclude_dirs: frozenset[str],
     min_nodes: int,
-) -> defaultdict[str, list[tuple[Path, _FuncNode, list[str]]]]:
-    """Every non-dunder function over ``min_nodes`` AST nodes, grouped by its normalized body."""
-    by_hash: defaultdict[str, list[tuple[Path, _FuncNode, list[str]]]] = defaultdict(list)
+) -> defaultdict[bytes, list[_Occurrence]]:
+    """Every non-dunder function over ``min_nodes`` AST nodes, grouped by the digest of its normalized body."""
+    by_hash: defaultdict[bytes, list[_Occurrence]] = defaultdict(list)
     for py in _iter_py_files(root, exclude_dirs):
         tree = _safe_parse(py)
         if tree is None:
             continue
-        src_lines = _read_src_lines(py)
         for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
             if node.name.startswith("__") and node.name.endswith("__"):
                 continue
             body = _stripped_body(node)
             if _node_count(body) < min_nodes:
                 continue
-            key = _normalized_body(body)
-            if not key:
+            normalized = _normalized_body(body)
+            if not normalized:
                 continue
-            by_hash[key].append((py, node, src_lines))
+            key = hashlib.sha256(normalized.encode("utf-8", "surrogatepass")).digest()
+            by_hash[key].append(_Occurrence(py, node.name, node.lineno))
     return by_hash
 
 
@@ -124,22 +130,22 @@ def scan_duplicate_function_body(
     for occurrences in by_hash.values():
         if len(occurrences) < 2:
             continue
-        first_path, first_node, _ = occurrences[0]
-        first_rel = first_path.relative_to(root).as_posix()
-        for py, node, src_lines in occurrences[1:]:
-            rel = py.relative_to(root).as_posix()
-            if is_line_exempt(src_lines, node.lineno, "duplicate_function_body"):
+        first = occurrences[0]
+        first_rel = first.path.relative_to(root).as_posix()
+        for py, name, lineno in occurrences[1:]:
+            src_lines = _read_src_lines(py)
+            if is_line_exempt(src_lines, lineno, "duplicate_function_body"):
                 continue
             findings.append(
                 Finding(
                     check="duplicate_function_body",
                     severity="P2",
-                    file=rel,
-                    line=node.lineno,
-                    snippet=_line_text(src_lines, node.lineno),
+                    file=py.relative_to(root).as_posix(),
+                    line=lineno,
+                    snippet=_line_text(src_lines, lineno),
                     detail=(
-                        f"def {node.name}(...) has a structurally identical body to "
-                        f"{first_rel}:{first_node.lineno} (def {first_node.name}) -- extract into one "
+                        f"def {name}(...) has a structurally identical body to "
+                        f"{first_rel}:{first.lineno} (def {first.name}) -- extract into one "
                         "shared function/module and import it from both call sites instead of "
                         "maintaining copies that can silently drift apart."
                     ),

@@ -194,7 +194,6 @@ def scan_getattr_literal_on_known_dataclass(
     real fields were `ask`/`obtain`/`refused`/`notes` and `hypotheses`/`mechanisms`/`findings`/`flows` - two
     panels of the same flagship demo printed empty while the work behind them was computed and paid for.
     """
-    trees: dict[Path, ast.Module] = {}
     known: dict[str, set[str]] = {}
     all_members: dict[str, set[str]] = {}
     all_bases: dict[str, set[str]] = {}
@@ -206,7 +205,6 @@ def scan_getattr_literal_on_known_dataclass(
         tree = _safe_parse(py)
         if tree is None:
             continue
-        trees[py] = tree
         module_members, module_bases, module_decorated = _class_shapes(tree, modules)
         for cls, own in module_members.items():
             all_members.setdefault(cls, set()).update(own)
@@ -220,7 +218,12 @@ def scan_getattr_literal_on_known_dataclass(
     known = _known_members(decorated, all_members, all_bases, dynamic)
 
     findings: list[Finding] = []
-    for py, tree in trees.items():
+    if not known:
+        return findings
+    for py in _iter_py_files(root, exclude_dirs):  # a second pass over the files: keeping the trees of the first one holds the whole corpus in memory
+        tree = _safe_parse(py)
+        if tree is None:
+            continue
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
         aliases = ImportAliases.from_tree(tree)
