@@ -89,3 +89,37 @@ def test_a_shared_pass_runs_a_marked_gate_through_its_per_file_form(tmp_path, mo
     monkeypatch.setattr(perfile, "record_files_read", walked.append)
     assert (marked(), plain()) == (3, "ran")
     assert walked == [3]
+
+
+def test_checks_of_one_corpus_share_its_file_list(tmp_path, monkeypatch):
+    """Many checks of one directory list it once and hold one Path per file; another corpus over the same files reuses those Path objects."""
+    from py_ci_shared._core import perfile, scan
+
+    for number in range(5):
+        (tmp_path / f"m{number}.py").write_text("x = 1\n", encoding="utf-8")
+    listings = []
+    real = scan._list_corpus
+    monkeypatch.setattr(scan, "_list_corpus", lambda *a, **k: listings.append(a) or real(*a, **k))
+    seen = {}
+
+    def check(name, target):
+        seen[name] = []
+        return perfile.FileCheck(target, lambda parsed: seen[name].append((parsed.rel, id(parsed.path))), lambda scan: scan.parsed_count)
+
+    factories = {f"g{i}": (lambda i=i: check(f"g{i}", tmp_path)) for i in range(20)}
+    factories["files"] = lambda: check("files", sorted(tmp_path.glob("*.py")))
+    outcomes = perfile.run_checks(factories)
+    assert [outcome.result() for outcome in outcomes.values()] == [5] * 21
+    assert len(listings) == 2
+    assert all(seen[f"g{i}"] == seen["g0"] for i in range(20))
+    assert [identity for _, identity in seen["files"]] == [identity for _, identity in seen["g0"]]
+
+
+def test_a_listed_check_reads_a_generator_of_files(tmp_path):
+    """The files may come from a generator: it is read once, for the order and for the walk."""
+    from py_ci_shared._core import perfile
+
+    for name in ("b.py", "a.py"):
+        (tmp_path / name).write_text("x = 1\n", encoding="utf-8")
+    check = perfile.listed_check((p for p in tmp_path.glob("*.py")), lambda parsed: [parsed.path.name], lambda found, scan: found)
+    assert sorted(perfile.run_check(check)) == ["a.py", "b.py"]
