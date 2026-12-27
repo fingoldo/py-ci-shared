@@ -158,13 +158,8 @@ def _text_of(path: Path) -> Optional[str]:
     return text
 
 
-def read_text_corpus(
-    root: PathLike, *, patterns: Sequence[str], skip: Iterable[str], use_git: Optional[bool] = None, keep_text: "Optional[Callable[[str], bool]]" = None
-) -> TextCorpus:
-    """Every file under *root* matching *patterns*, decoded with the BOM stripped; undecodable files are kept as problems.
-
-    Where *keep_text* is false for a file's relative path, the file is read to know that it can be, and its ``text`` is empty.
-    """
+def read_text_corpus(root: PathLike, *, patterns: Sequence[str], skip: Iterable[str], use_git: Optional[bool] = None) -> TextCorpus:
+    """Every file under *root* matching *patterns*, decoded with the BOM stripped; undecodable files are kept as problems."""
     base = Path(root)
     corpus = TextCorpus(base)
     for path in iter_files(base, patterns, exclude=frozenset(skip), use_git=use_git):
@@ -172,7 +167,7 @@ def read_text_corpus(
         try:
             text = _text_of(path)
             if text is not None:  # a binary file (image, archive, profile) is not text: skipped, not reported
-                corpus.files.append(TextFile(path, rel, text if keep_text is None or keep_text(rel) else ""))
+                corpus.files.append(TextFile(path, rel, text))
         except SourceError as exc:
             corpus.unreadable.append(SourceProblem(exc.path, rel, (exc.line if exc.line is not None else 1), exc.kind, exc.message))
     return corpus

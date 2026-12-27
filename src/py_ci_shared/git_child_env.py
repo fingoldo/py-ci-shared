@@ -37,7 +37,7 @@ import re
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import ImportAliases
+from ._core import DEFAULT_EXCLUDE, ImportAliases, iter_files, relative_posix
 from ._core import walk as shared_walk
 from ._core.shared_helpers import argument, name_bindings, text_of, value_behind
 from ._core.source import code_text, text_lines
@@ -136,13 +136,15 @@ def _dart_spawns(rel: str, text: str, found: dict[str, str]) -> None:
 
 
 def _find_check(root: Union[str, Path], *, min_files: int = 1) -> FileCheck:
-    files, unreadable = text_scan(root, ("*.py", "*.dart"), keep_text=lambda rel: not rel.endswith(".py"))
+    root = Path(root)
+    dart, unreadable = text_scan(root, ("*.dart",))
+    # Python files are only listed: the walk reads them, and reading the whole tree here as well would leave all its bytes in the cache.
+    python = [(path, relative_posix(path, root)) for path in iter_files(root, ("*.py",), exclude=DEFAULT_EXCLUDE)]
+    tests = [(path, rel, None) for path, rel in python if is_test_path(rel)] + [(f.path, f.rel, f.text) for f in dart if is_test_path(f.rel)]
+    tests.sort(key=lambda test: test[1])
     # An unreadable file is in the corpus too: the gate reached it and reports it, so it counts toward the floor.
-    corpus_count = sum(is_test_path(f.rel) for f in files) + sum(is_test_path(k.rsplit(": ", 1)[0]) for k in unreadable)
-    require_text_floor("git_child_env", corpus_count, min_files=min_files, root=root)
-    count = len(files)
-    # Python text comes back with the walk; only Dart text is kept, or the check would hold the source of the whole test suite while the others run.
-    tests = [(f.path, f.rel, None if f.rel.endswith(".py") else f.text) for f in files if is_test_path(f.rel)]
+    require_text_floor("git_child_env", len(tests) + sum(is_test_path(k.rsplit(": ", 1)[0]) for k in unreadable), min_files=min_files, root=root)
+    count = len(python) + len(dart)
     spawns: "dict[Path, dict[str, str]]" = {}
     rels = {path: rel for path, rel, text in tests if text is None}
 
@@ -156,7 +158,7 @@ def _find_check(root: Union[str, Path], *, min_files: int = 1) -> FileCheck:
             problem = unparsed.get(path)
             if problem is not None:  # a file the gate cannot read is a finding, not a traceback (audit 41-T2)
                 why = f"{problem.path}:{problem.line}: {problem.kind}: {problem.message}"
-                record_finding(found, f"{rel}: unparsable", f"cannot be parsed, so its git spawns cannot be checked: {why}")
+                record_finding(found, f"{rel}: {problem.kind}", f"cannot be {'parsed' if problem.kind == 'unparsable' else 'read'}, so its git spawns cannot be checked: {why}")
             elif text is None:
                 found.update(spawns.get(path, {}))
             else:

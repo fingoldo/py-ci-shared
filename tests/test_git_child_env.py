@@ -160,3 +160,18 @@ def test_an_environment_is_judged_by_its_value_however_it_is_assigned(tmp_path: 
         assignment = binding.replace("{scrubbed}", scrubbed)
         body = f"import os, subprocess\n\n\ndef run(repo):\n    {assignment}\n    subprocess.run(['git', 'status'], cwd=repo, env=env)\n"
         assert len(find_unscrubbed_git_spawns(_tree(tmp_path, "tests/test_repo.py", body))) == count
+
+
+def test_python_files_are_read_by_the_walk_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Preparing the check reads no Python source: in a shared walk that would hold the bytes of the whole tree beside it."""
+    from py_ci_shared._core import source
+
+    _tree(tmp_path, "tests/test_spawn.py", "import subprocess\n\n\ndef test_a():\n    subprocess.run(['git', 'status'])\n")
+    (tmp_path / "tests" / "test_latin.py").write_bytes("# caf\u00e9\n".encode("latin-1"))
+    read: "list[str]" = []
+    real = source.read_bytes_cached
+    monkeypatch.setattr(source, "read_bytes_cached", lambda path: read.append(Path(path).name) or real(path))
+    check = gce.assert_no_new_unscrubbed_git_spawns.per_file(tmp_path)
+    assert read == []
+    assert sorted(find_unscrubbed_git_spawns(tmp_path)) == ["tests/test_latin.py: unreadable", "tests/test_spawn.py: subprocess.run(['git', 'status'])"]
+    assert len(list(check.files_or_root)) == 2
