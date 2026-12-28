@@ -2,7 +2,7 @@
 
 Milestones only; the commit log has the detail. Versions are the release tags (`vX.Y.Z`).
 
-## Unreleased (next: 1.23.32)
+## 1.23.32
 
 - New `SharedPass`: the gates of a test folder run over one walk of the files, so each file is parsed once and no tree is kept. See the README.
 
