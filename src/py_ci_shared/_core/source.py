@@ -101,7 +101,7 @@ _BYTES: dict[str, tuple[tuple[int, int, int, int], int, bytes]] = {}
 _BYTES_TOTAL = 0
 _BYTES_MAX_FILE = 4_000_000
 _BYTES_MAX_TOTAL = 64_000_000
-_BYTES_MAX_IN_PASS = 6_000_000  # a shared pass is over with a file before the next one: this is room for what it reads ahead
+_BYTES_MAX_IN_PASS = 3_000_000  # a shared pass is over with a file before the next one: this is room for what it reads ahead
 
 # A file larger than this is refused by the scanning readers (read_source, read_text_if_not_binary, parse_source) instead of being read whole: a 260 MiB
 # file took 780 MiB peak to parse (audit 51-T2). Override with PY_CI_SHARED_MAX_SCANNED_BYTES for a legitimately huge generated module: read when a file

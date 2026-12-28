@@ -53,14 +53,17 @@ def available_memory_bytes() -> Optional[int]:
 
 def parse_cache_budget_bytes() -> Optional[int]:
     """Bytes the parse cache and the tables derived from it may hold before what was used longest ago goes: ``PY_CI_SHARED_PARSE_CACHE_MB`` when set (``0``
-    or negative: no limit),
+    or negative: no limit), and in a shared pass at most :data:`PASS_PARSE_CACHE_BYTES`: its gates read a file one after another, so a number chosen for tests
+    that come back to a file later only makes it hold trees nobody asks for again;
     else :data:`PASS_PARSE_CACHE_BYTES` in a shared pass, else :data:`DEFAULT_PARSE_CACHE_BYTES`, or half of the physical memory on a host where that is less, or ``None`` (no limit) when the host memory is unknown. A value that is not a number is reported and
     ignored."""
     mb = env_number("PY_CI_SHARED_PARSE_CACHE_MB", int, unit="a whole number of megabytes", instead="the default budget is used")
-    if mb is not None:
-        return mb * 2**20 if mb > 0 else None
+    if mb is not None and mb <= 0:
+        return None
     if pass_is_running():
-        return PASS_PARSE_CACHE_BYTES
+        return PASS_PARSE_CACHE_BYTES if mb is None else min(mb * 2**20, PASS_PARSE_CACHE_BYTES)
+    if mb is not None:
+        return mb * 2**20
     total = total_memory_bytes()
     if total is None:
         return None
