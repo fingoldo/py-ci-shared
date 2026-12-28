@@ -5,6 +5,9 @@ from __future__ import annotations
 import difflib
 import random
 from array import array
+from pathlib import Path
+
+import pytest
 
 from py_ci_shared.code_audit import near_duplicate_function_body as scanner
 
@@ -43,3 +46,16 @@ def test_a_body_too_short_for_the_container_is_dropped_without_matching() -> Non
     one = array("I", range(20))
     assert not scanner._could_match(one, one + array("I", range(100, 200)), 0.99, 0.98)
     assert scanner._could_match(one, one + array("I", range(100, 110)), 0.99, 0.98)
+
+
+def test_a_body_too_long_to_compare_is_not_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """It could never be reported, and holding and hashing such bodies was a quarter of the scan's work on a large package."""
+    for name, extra in (("a", ""), ("b", "    total = total + 1\n")):
+        lines = "".join(f"    total = total + step_{i}(first, second)\n" for i in range(30))
+        (tmp_path / f"{name}.py").write_text(f"def work_{name}(first, second):\n    total = 0\n{lines}{extra}    return total\n", encoding="utf-8")
+    entries = scanner._collect_entries(tmp_path, frozenset(), 20)
+    assert len(entries) == 2
+    assert len(scanner.scan_near_duplicate_function_body(tmp_path, frozenset(), min_similarity=0.9)) == 1
+    monkeypatch.setattr(scanner, "_MAX_TOKENS_FOR_EXACT_CHECK", max(entry.size for entry in entries) - 1)
+    assert [entry.size for entry in scanner._collect_entries(tmp_path, frozenset(), 20)] == [min(entry.size for entry in entries)]
+    assert scanner.scan_near_duplicate_function_body(tmp_path, frozenset(), min_similarity=0.9) == []

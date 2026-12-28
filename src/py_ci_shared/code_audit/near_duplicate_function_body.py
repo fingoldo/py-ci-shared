@@ -264,7 +264,7 @@ def _collect_entries(
     exclude_dirs: frozenset[str],
     min_nodes: int,
 ) -> list[_Entry]:
-    """Return an entry for every non-dunder function whose body is large enough to compare. Equal tokens get equal numbers across all entries."""
+    """Return an entry for every non-dunder function whose body is large enough to compare and not too long for it. Equal tokens get equal numbers across all entries."""
     entries: list[_Entry] = []
     token_ids: defaultdict[str, int] = defaultdict()
     token_ids.default_factory = token_ids.__len__
@@ -279,8 +279,8 @@ def _collect_entries(
             if _node_count(body) < min_nodes or _is_data_splat_body(body):
                 continue
             tokens = array("I", map(token_ids.__getitem__, _tokenize(_normalized_body(body))))
-            if not tokens:
-                continue
+            if not tokens or len(tokens) > _MAX_TOKENS_FOR_EXACT_CHECK:
+                continue  # one that is too long is never compared, and on mlframe those held a quarter of all tokens
             span = ((node.lineno, node.col_offset), (node.end_lineno or node.lineno, node.end_col_offset or node.col_offset))
             calls = tuple(map(sys.intern, _called_names(node)))
             entries.append(_Entry(py, node.name, node.lineno, span, calls, _is_deprecated_alias_boilerplate(node), zlib.compress(tokens, 1), len(tokens)))
@@ -511,8 +511,6 @@ def _pair_finding(
 ) -> Optional[Finding]:
     """Compare one candidate pair and return its near-duplicate or subset finding, or None when it is not reported."""
     longer_len = max(first.size, second.size)
-    if longer_len > _MAX_TOKENS_FOR_EXACT_CHECK:
-        return None
     if _is_nested(first, second) or _is_nested(second, first):
         # A nested def is trivially "contained" in its enclosing function's AST -- that's
         # not copy-paste, it's just lexical scope. Confirmed in the wild: this was the
