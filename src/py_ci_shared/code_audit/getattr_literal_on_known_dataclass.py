@@ -17,7 +17,7 @@ from .._core.node_index import nodes_of
 from .._core.shared_helpers import constant_of
 from .._core.unparse import unparse_stable
 from .getattr_unknown_attribute import _dynamic_attribute_classes
-from ._base import walk_tree, Finding, module_level_names, setattr_names
+from ._base import Finding, module_level_names, setattr_names
 from ._base import _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse
 from ._class_bases import FOREIGN_BASES, ClassFamilies, base_names, modules_of, receiver_classes
 
@@ -35,9 +35,7 @@ def _class_shapes(tree: ast.Module, modules: "frozenset[str]") -> tuple[dict[str
     bases: dict[str, set[str]] = {}
     decorated: set[str] = set()
     aliases = ImportAliases.from_tree(tree)
-    for node in walk_tree(tree):
-        if not isinstance(node, ast.ClassDef):
-            continue
+    for node in nodes_of(tree, ast.ClassDef):
         # Two modules can define same-named classes; union the shapes rather than let the last one
         # win, so an unrelated namesake can never make a correct read look like a miss.
         members.setdefault(node.name, set()).update(module_level_names(node))

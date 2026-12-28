@@ -5,7 +5,8 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-from ._base import walk_tree, _DEFAULT_EXCLUDE_DIRS, Finding, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from .._core.node_index import nodes_of
+from ._base import _DEFAULT_EXCLUDE_DIRS, Finding, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 from .._core.shared_helpers import identifiers_in
 
 __all__ = ["scan_sibling_guard_missing"]
@@ -167,9 +168,7 @@ def scan_sibling_guard_missing(
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
 
-        for klass in walk_tree(tree):
-            if not isinstance(klass, ast.ClassDef):
-                continue
+        for klass in nodes_of(tree, ast.ClassDef):
             methods = [node for node in klass.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not node.name.startswith("__")]
             if len(methods) <= _MIN_SIBLINGS:
                 continue

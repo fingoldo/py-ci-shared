@@ -213,6 +213,7 @@ class _Judge:
     # ---- the rules --------------------------------------------------------------------------------------------------
 
     def guards(self) -> "Iterator[_Guard]":
+        node: ast.AST
         for node in nodes_of(self.tree, *TRY_NODES):
             for handler in getattr(node, "handlers", ()):
                 names = _caught(handler)

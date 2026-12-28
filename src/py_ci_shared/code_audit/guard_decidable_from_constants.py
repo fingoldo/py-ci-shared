@@ -6,6 +6,7 @@ import ast
 from collections.abc import Iterator
 from pathlib import Path
 
+from .._core.node_index import nodes_of
 from .._core.shared_helpers import assigned_names, constant_of
 from ._base import walk_tree, ParsedFiles, Finding, _DEFAULT_EXCLUDE_DIRS, _line_text, _read_src_lines, _subscript_index
 
@@ -122,10 +123,9 @@ def _fixed_private_literals(tree: ast.Module) -> dict[str, object]:
         if isinstance(value, ast.Constant) and name.startswith("_") and counts.get(name, 0) == 1 and name not in params:
             constants[name] = value.value
 
-    for node in walk_tree(tree):
-        if isinstance(node, ast.Global):
-            for name in node.names:
-                constants.pop(name, None)
+    for node in nodes_of(tree, ast.Global):
+        for name in node.names:
+            constants.pop(name, None)
     return constants
 
 
@@ -171,9 +171,7 @@ def scan_guard_decidable_from_constants(
 
 def _guards_decided_by(constants: dict[str, object], tree: ast.Module, rel: str, src_lines: list[str]) -> "Iterator[tuple[str, Finding]]":
     """``(name, finding)`` for each condition of a file that one of its *constants* already decides."""
-    for node in walk_tree(tree):
-        if not isinstance(node, (ast.If, ast.IfExp)):
-            continue
+    for node in nodes_of(tree, ast.If, ast.IfExp):
         name = _decided_by(node.test, constants)
         if name is None:
             continue

@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from typing import Optional
 
+from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
 from .._core.shared_helpers import head_name
 from ._base import walk_tree, Finding, is_test_file, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
@@ -125,8 +126,8 @@ def _asserted_comparisons(tree: ast.Module) -> list[tuple[ast.expr, ast.expr, in
     pairs: list[tuple[ast.expr, ast.expr, int]] = []
     # Nodes inside a `test_*` function: the unittest-helper arm applies only there.
     in_test: set[int] = set()
-    for fn in walk_tree(tree):
-        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and fn.name.startswith("test_"):
+    for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
+        if fn.name.startswith("test_"):
             for sub in walk_nodes(fn):
                 in_test.add(id(sub))
     for node in walk_tree(tree):

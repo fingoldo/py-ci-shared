@@ -6,8 +6,9 @@ import ast
 from pathlib import Path
 from typing import Any, Optional
 
+from .._core.node_index import nodes_of
 from .._core.assignments import assigned
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes, child_nodes
+from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes, child_nodes
 
 __all__ = ["scan_late_binding_closures"]
 
@@ -17,8 +18,8 @@ __all__ = ["scan_late_binding_closures"]
 def _names_referenced(tree: ast.AST) -> set[str]:
     """Set of ``Name(id=...)`` strings loaded inside ``tree`` (not stored)."""
     used: set[str] = set()
-    for n in walk_tree(tree):
-        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
+    for n in nodes_of(tree, ast.Name):
+        if isinstance(n.ctx, ast.Load):
             used.add(n.id)
     return used
 
@@ -298,16 +299,14 @@ def _comprehension_lambda_findings(node: Any, loop_vars: set, rel: str, src_line
 def _file_closure_findings(tree: ast.AST, rel: str, src_lines: list) -> list[Finding]:
     """All late-binding closure findings for one parsed module."""
     findings: list[Finding] = []
-    for node in walk_tree(tree):
-        if isinstance(node, (ast.For, ast.AsyncFor)):
-            loop_vars = _loop_target_names(node)
-            if loop_vars:
-                findings += _loop_closure_findings(node, loop_vars, rel, src_lines)
-    for node in walk_tree(tree):
-        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
-            loop_vars = _comprehension_target_names(node)
-            if loop_vars:
-                findings += _comprehension_lambda_findings(node, loop_vars, rel, src_lines)
+    for node in nodes_of(tree, ast.For, ast.AsyncFor):
+        loop_vars = _loop_target_names(node)
+        if loop_vars:
+            findings += _loop_closure_findings(node, loop_vars, rel, src_lines)
+    for comprehension in nodes_of(tree, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp):
+        loop_vars = _comprehension_target_names(comprehension)
+        if loop_vars:
+            findings += _comprehension_lambda_findings(comprehension, loop_vars, rel, src_lines)
     return findings
 
 

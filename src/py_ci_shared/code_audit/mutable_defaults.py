@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from .._core.node_index import nodes_of
 from .._core.ast_try import TRY_NODES
 from .._core.aliases import ImportAliases
 from .._core.shared_helpers import ASSIGNMENTS, assigned, stored_targets, target_parts, union_members
@@ -12,7 +13,6 @@ from collections import Counter
 from collections.abc import Iterator
 
 from ._base import (
-    walk_tree,
     Finding,
     _DEFAULT_EXCLUDE_DIRS,
     _arg_names,
@@ -435,9 +435,7 @@ def scan_parameter_aliasing_mutation(
             continue
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
-        for node in walk_tree(tree):
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
+        for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
             for param_name, local_name, lineno in _find_param_aliasing_mutation(node, ImportAliases.from_tree(tree)):
                 findings.append(
                     Finding(
@@ -473,9 +471,7 @@ def scan_mutable_defaults(
             continue
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
-        for node in walk_tree(tree):
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-                continue
+        for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda):
             fname = node.name if not isinstance(node, ast.Lambda) else "lambda"
             args = node.args
             # Pair every positional default with its corresponding name.

@@ -8,7 +8,7 @@ from pathlib import Path
 from .._core.aliases import ImportAliases
 from .._core.node_index import nodes_of
 from .._core.shared_helpers import bindings, stored_targets
-from ._base import walk_tree, ParsedFiles, Finding, is_cached, _DEFAULT_EXCLUDE_DIRS, _line_text, _read_src_lines, walk_nodes, child_nodes
+from ._base import ParsedFiles, Finding, is_cached, _DEFAULT_EXCLUDE_DIRS, _line_text, _read_src_lines, walk_nodes, child_nodes
 
 __all__ = ["scan_per_call_state_on_shared_instance"]
 
@@ -85,8 +85,8 @@ def _first_arg_name(func: ast.AST) -> str:
 def _shared_from_stores_and_caches(tree: ast.Module, aliases: ImportAliases) -> set[str]:
     """Signals 1 and 2: classes constructed into a container subscript or inside an ``lru_cache`` factory."""
     built = [value for target, value in bindings(tree) if isinstance(target, ast.Subscript)]
-    for node in walk_tree(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and is_cached(node, aliases):
+    for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
+        if is_cached(node, aliases):
             built.extend(inner for inner in walk_nodes(node) if isinstance(inner, ast.Call))
     return set(filter(None, (aliases.called(value) for value in built if isinstance(value, ast.Call))))
 

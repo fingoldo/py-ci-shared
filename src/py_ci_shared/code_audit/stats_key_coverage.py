@@ -6,8 +6,9 @@ import ast
 from pathlib import Path
 from typing import Optional
 
+from .._core.node_index import nodes_of
 from .._core.shared_helpers import ASSIGNMENTS, assigned, bindings, constant_of
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, _subscript_index, walk_nodes
+from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, _subscript_index, walk_nodes
 
 __all__ = ["scan_stats_key_coverage"]
 
@@ -164,9 +165,8 @@ def scan_stats_key_coverage(
             continue
         rel = py.relative_to(root).as_posix()
 
-        for cls in walk_tree(tree):
-            if isinstance(cls, ast.ClassDef):
-                _record_class(cls, rel, tree, declared, declaring_method, writes)
+        for cls in nodes_of(tree, ast.ClassDef):
+            _record_class(cls, rel, tree, declared, declaring_method, writes)
 
     findings: list[Finding] = []
     for attr, key, rel, line, cls_name in sorted(writes, key=lambda w: (w[2], w[3])):

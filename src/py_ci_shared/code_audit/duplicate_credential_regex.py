@@ -5,10 +5,11 @@ import ast
 import re
 from pathlib import Path
 
+from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
 from .._core.shared_helpers import argument, constant_of
 
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse
+from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["DEFAULT_CREDENTIAL_KEYWORDS_RE", "scan_duplicate_credential_regex"]
 
@@ -71,8 +72,8 @@ def scan_duplicate_credential_regex(
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
         aliases = ImportAliases.from_tree(tree)
-        for node in walk_tree(tree):
-            if not (isinstance(node, ast.Call) and aliases.qualified_name(node.func) == "re.compile"):
+        for node in nodes_of(tree, ast.Call):
+            if not (aliases.qualified_name(node.func) == "re.compile"):
                 continue
             given = argument(node, 0, "pattern")
             text = constant_of(given, tree) if given is not None else None

@@ -8,6 +8,7 @@ log or re-raise, in every tree, so it stays.
 from __future__ import annotations
 
 import ast
+from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
 from .._core.ast_try import TRY_NODES
 from .._core.shared_helpers import argument, assigned
@@ -237,8 +238,8 @@ def _logging_emit_try_ids(tree: ast.AST) -> set[int]:
     handler's emit() must never raise into the logging call, so a swallow there is the required behaviour
     (glossum/llm/benchmark_mode.py:175)."""
     ids: set[int] = set()
-    for fn in walk_tree(tree):
-        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and fn.name == "emit" and any(a.arg == "record" for a in fn.args.args):
+    for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
+        if fn.name == "emit" and any(a.arg == "record" for a in fn.args.args):
             ids.update(id(sub) for sub in walk_tree(fn) if isinstance(sub, TRY_NODES))
     return ids
 
@@ -265,8 +266,8 @@ def scan_broad_except_swallows(
         rel = py.relative_to(root).as_posix()
         handler_tries = _logging_emit_try_ids(tree)
         aliases = ImportAliases.from_tree(tree)
-        for node in walk_tree(tree):
-            if not isinstance(node, TRY_NODES) or id(node) in handler_tries:
+        for node in nodes_of(tree, *TRY_NODES):
+            if id(node) in handler_tries:
                 continue
             # Suppress whole Try if the body is one of the documented-safe
             # shapes (import guard / single best-effort op). The handler

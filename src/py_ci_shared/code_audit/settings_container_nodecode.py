@@ -4,9 +4,10 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
 from .._core.shared_helpers import assigned_names
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, _subscript_index
+from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, _subscript_index
 from .._core.vocabulary import CONTAINER_TYPE_NAMES
 
 __all__ = ["scan_settings_container_field_needs_nodecode"]
@@ -99,7 +100,7 @@ def _decoding_disabled(cls: ast.ClassDef) -> bool:
 
 def _settings_classes(tree: ast.Module, aliases: ImportAliases) -> list[ast.ClassDef]:
     """Classes deriving from ``BaseSettings``, directly or through another settings class in the same module."""
-    classes = [n for n in walk_tree(tree) if isinstance(n, ast.ClassDef)]
+    classes = [n for n in nodes_of(tree, ast.ClassDef)]
     settings: dict[str, ast.ClassDef] = {}
     changed = True
     while changed:

@@ -196,8 +196,8 @@ def scan_unread_declared_fields(
         built_here, taken_here = _built_and_taken(tree)
         built |= built_here
         taken |= taken_here
-        for node in walk_tree(tree):
-            if isinstance(node, ast.ClassDef) and _is_dataclass(node, aliases):
+        for node in nodes_of(tree, ast.ClassDef):
+            if _is_dataclass(node, aliases):
                 declared.extend((py, node.name, name, field.lineno) for name, field in _declared_fields(node))
     in_bulk |= built - taken  # result types: classes the tree builds itself and takes nowhere as an argument, so what they hold is for the caller to read
 

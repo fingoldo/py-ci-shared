@@ -473,12 +473,12 @@ def _guarded_ids(tree: ast.Module) -> "set[int]":
     """The nodes whose ``AttributeError`` is expected: under ``try``/``except AttributeError``, in a block of ``pytest.raises``, ``assertRaises`` or
     ``contextlib.suppress``, or in the function that one of them is given."""
     expected: "list[ast.AST]" = []
-    for node in nodes_of(tree, *TRY_NODES):
-        if any("AttributeError" in identifiers_in(handler.type) for handler in node.handlers):  # type: ignore[attr-defined]
-            expected.extend(node.body)  # type: ignore[attr-defined]
-    for node in nodes_of(tree, ast.With, ast.AsyncWith):
-        if any("AttributeError" in _expected_errors(item.context_expr, tree)[1] for item in node.items):  # type: ignore[attr-defined]
-            expected.extend(node.body)  # type: ignore[attr-defined]
+    for attempt in nodes_of(tree, *TRY_NODES):
+        if any("AttributeError" in identifiers_in(handler.type) for handler in attempt.handlers):
+            expected.extend(attempt.body)
+    for block in nodes_of(tree, ast.With, ast.AsyncWith):
+        if any("AttributeError" in _expected_errors(item.context_expr, tree)[1] for item in block.items):
+            expected.extend(block.body)
     expected.extend(node for node in nodes_of(tree, ast.Call) if "AttributeError" in _expected_errors(node, tree)[1])  # type: ignore[arg-type]
     return {id(inner) for top in expected for inner in shared_walk(top)}
 

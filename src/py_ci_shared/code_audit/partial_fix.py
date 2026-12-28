@@ -6,8 +6,9 @@ import ast
 import re
 from pathlib import Path
 
+from .._core.node_index import nodes_of
 from .._core.source import code_text
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _safe_parse, split_src_lines
+from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _safe_parse, split_src_lines
 
 __all__ = ["scan_inconsistent_filter", "scan_partial_guard_across_siblings"]
 
@@ -126,9 +127,7 @@ def scan_inconsistent_filter(
         src = py.read_text(encoding="utf-8", errors="replace")
         src_lines = split_src_lines(src)
         rel = py.relative_to(root).as_posix()
-        for fn in walk_tree(tree):
-            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
+        for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
             body = code_text(src, fn)
             for accessor, required in filter_pairs:
                 if fn.name in (accessor, required):

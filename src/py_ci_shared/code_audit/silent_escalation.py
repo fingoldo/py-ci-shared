@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
 from .._core.ast_try import TRY_NODES
 from .._core.shared_helpers import assigned
@@ -218,9 +219,7 @@ def scan_log_only_except(
         lines = split_src_lines(src_lines)
         rel = py.relative_to(root).as_posix()
         aliases = ImportAliases.from_tree(tree)
-        for node in walk_tree(tree):
-            if not isinstance(node, TRY_NODES):
-                continue
+        for node in nodes_of(tree, *TRY_NODES):
             for handler in node.handlers:
                 if not _is_log_only_handler(handler, escalation_attrs, lines, aliases):
                     continue

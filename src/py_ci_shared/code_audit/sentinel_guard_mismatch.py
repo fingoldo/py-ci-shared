@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from .._core.node_index import nodes_of
 from .._core.shared_helpers import ASSIGNMENTS, assigned
 from ._base import walk_tree, ParsedFiles, Finding, _DEFAULT_EXCLUDE_DIRS, _line_text, _read_src_lines, is_line_exempt, walk_nodes
 
@@ -78,8 +79,8 @@ def _returns_none_anywhere(func: ast.AST) -> bool:
 def _is_none_guards(tree: ast.AST) -> dict[str, int]:
     """{name: line} for every `X is None` / `X is not None` guard, keyed by the name tested."""
     guards: dict[str, int] = {}
-    for node in walk_tree(tree):
-        if not isinstance(node, ast.Compare) or len(node.ops) != 1:
+    for node in nodes_of(tree, ast.Compare):
+        if len(node.ops) != 1:
             continue
         if not isinstance(node.ops[0], (ast.Is, ast.IsNot)):
             continue
@@ -113,9 +114,7 @@ def _assigned_from_call(tree: ast.AST) -> dict[str, set[str]]:
 def _sentinel_returners_in(tree: ast.Module, rel: str) -> dict[str, tuple[str, object, int]]:
     """``{function name: (file, sentinel, line)}`` for the functions in *tree* that return a falsy sentinel from except."""
     out: dict[str, tuple[str, object, int]] = {}
-    for func in walk_tree(tree):
-        if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
+    for func in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
         if _returns_none_anywhere(func):
             continue
         sentinels = _returns_falsy_from_except(func)

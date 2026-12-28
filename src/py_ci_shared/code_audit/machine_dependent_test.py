@@ -15,7 +15,6 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._base import (
-    walk_tree,
     Finding,
     file_in_tree,
     is_line_exempt,
@@ -110,7 +109,7 @@ def _own_body_nodes(fn: ast.AST) -> list[ast.AST]:
 
 def _test_functions(tree: ast.Module) -> list[_FunctionDef]:
     """Every ``test_*`` function in the module, methods of ``Test*`` classes included."""
-    return [n for n in walk_tree(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("test_")]
+    return [n for n in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef) if n.name.startswith("test_")]
 
 
 def _durations(fn: _FunctionDef, aliases: ImportAliases) -> set[int]:
@@ -343,9 +342,7 @@ def scan_deleted_attribute_read_unconditionally(
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
         aliases = ImportAliases.from_tree(tree)
-        for fn in walk_tree(tree):
-            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
+        for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
             body = list(walk_nodes(fn))
             reads = _unguarded_first_reads(body, _guarded_lines(fn))
             for node in body:

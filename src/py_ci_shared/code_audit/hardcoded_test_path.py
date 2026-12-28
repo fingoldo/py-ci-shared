@@ -5,7 +5,8 @@ import ast
 import re
 from pathlib import Path
 
-from ._base import walk_tree, Finding, is_line_exempt, is_test_file, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse
+from .._core.node_index import nodes_of
+from ._base import Finding, is_line_exempt, is_test_file, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["scan_hardcoded_absolute_path_in_test"]
 
@@ -54,8 +55,8 @@ def scan_hardcoded_absolute_path_in_test(
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
 
-        for node in walk_tree(tree):
-            if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
+        for node in nodes_of(tree, ast.Constant):
+            if not (isinstance(node.value, str)):
                 continue
             if not _ABS_PATH_RE.match(node.value):
                 continue

@@ -59,7 +59,7 @@ def _is_add_argument_call(node: ast.AST) -> bool:
 def _acting_classes(tree: ast.AST) -> set[str]:
     """The classes of the file whose ``__call__`` does the work of a flag and writes nothing to the namespace."""
     found: set[str] = set()
-    for cls in (node for node in walk_nodes(tree) if isinstance(node, ast.ClassDef)):
+    for cls in (node for node in nodes_of(tree, ast.ClassDef)):
         for method in cls.body:
             if not isinstance(method, ast.FunctionDef) or method.name != "__call__" or len(method.args.args) < 3:
                 continue

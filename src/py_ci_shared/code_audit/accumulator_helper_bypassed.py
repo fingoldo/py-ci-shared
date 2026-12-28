@@ -12,7 +12,6 @@ from .._core.shared_helpers import assigned_names, final_name, head_name
 from ._class_bases import ClassFamilies
 from ._base import (
     ParsedFiles,
-    walk_tree,
     Finding,
     is_test_file,
     _DEFAULT_EXCLUDE_DIRS,
@@ -95,13 +94,12 @@ def _module_assigned_names(tree: ast.Module) -> frozenset[str]:
 def _called_names(tree: ast.Module) -> set[str]:
     """Every name called anywhere in this module. A function nobody calls is not the way in."""
     called: set[str] = set()
-    for node in walk_tree(tree):
-        if isinstance(node, ast.Call):
-            func = node.func
-            if isinstance(func, ast.Name):
-                called.add(func.id)
-            elif isinstance(func, ast.Attribute):
-                called.add(func.attr)
+    for node in nodes_of(tree, ast.Call):
+        func = node.func
+        if isinstance(func, ast.Name):
+            called.add(func.id)
+        elif isinstance(func, ast.Attribute):
+            called.add(func.attr)
     return called
 
 

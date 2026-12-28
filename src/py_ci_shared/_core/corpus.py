@@ -37,6 +37,7 @@ import os
 import re
 import stat
 import subprocess
+import sys
 import threading
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from pathlib import Path
@@ -370,6 +371,14 @@ def is_listed(path: Path) -> bool:
     return shared is not None and os.fspath(path) in shared[1]
 
 
+def _share_names(path: Path) -> None:
+    """Let a Windows path of Python before 3.12 hold the shared spelling of each folder name.
+
+    Hashing or comparing it makes and keeps a lower-cased copy of every part: 9 MB for the 12,000 files of a large repository."""
+    if os.name == "nt" and hasattr(type(path), "_cached_cparts"):
+        path._cached_cparts = [sys.intern(part) for part in path._cparts]  # type: ignore[attr-defined]
+
+
 def one_path(path: PathLike) -> Path:
     """The object that stands for *path* in the running :func:`listings_shared` block; the path itself outside of one."""
     shared = _shared_listings.get()
@@ -377,6 +386,7 @@ def one_path(path: PathLike) -> Path:
     if known is None:
         known = shared_path(path if isinstance(path, Path) else Path(path))
         if shared is not None:
+            _share_names(known)
             shared[1][os.fspath(path)] = known
     return known
 

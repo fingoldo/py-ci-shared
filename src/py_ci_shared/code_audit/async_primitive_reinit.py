@@ -6,6 +6,7 @@ import ast
 from collections.abc import Iterator
 from pathlib import Path
 
+from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
 from .._core.shared_helpers import bindings, name_bindings
 from ._base import (
@@ -302,9 +303,7 @@ def scan_async_primitive_reinit_per_call(
         module_aliases, direct_names = _asyncio_bindings(tree, primitive_names)
         aliases = ImportAliases.from_tree(tree)
 
-        for func in walk_tree(tree):
-            if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
+        for func in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
             if is_cached(func, aliases):
                 continue  # one object for every caller: the cached factory that the message asks for
             for node in _private_to_one_call(func, module_names, (primitive_names, module_aliases, direct_names)):

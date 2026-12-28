@@ -16,6 +16,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Optional
 
+from .._core.node_index import nodes_of
 from .._core.lockstep import in_step
 from .._core.source import comment_tokens
 from ._base import _CACHED_FILES_IN_STEP, walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt
@@ -123,14 +124,13 @@ def _comment_texts(py: Path) -> list[tuple[str, int]]:
         pass
 
     if tree is not None:
-        for node in walk_tree(tree):
-            if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                doc = ast.get_docstring(node, clean=False)
-                if doc:
-                    # The docstring's OWN first line, not the `def`/`class` header's: a citation
-                    # twenty lines into a docstring must not be reported at the definition line
-                    # (and a module docstring's, at line 1 always).
-                    out.append((doc, getattr(node.body[0], "lineno", getattr(node, "lineno", 1))))
+        for node in nodes_of(tree, ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef):
+            doc = ast.get_docstring(node, clean=False)
+            if doc:
+                # The docstring's OWN first line, not the `def`/`class` header's: a citation
+                # twenty lines into a docstring must not be reported at the definition line
+                # (and a module docstring's, at line 1 always).
+                out.append((doc, getattr(node.body[0], "lineno", getattr(node, "lineno", 1))))
     with _COMMENT_TEXTS_LOCK:
         _COMMENT_TEXTS_CACHE[cache_key] = out
         while len(_COMMENT_TEXTS_CACHE) > (_CACHED_FILES_IN_STEP if in_step() else _COMMENT_TEXTS_CACHE_MAX_ENTRIES):

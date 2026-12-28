@@ -6,9 +6,10 @@ import ast
 import re
 from pathlib import Path
 
+from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
 from .._core.shared_helpers import argument, constant_of
-from ._base import walk_tree, Finding, is_test_file, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import Finding, is_test_file, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_regex_integer_parse", "scan_thresholds_below_documented_result"]
 
@@ -62,9 +63,7 @@ def scan_regex_integer_parse(
             continue
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
-        for fn in walk_tree(tree):
-            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
+        for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
             for call in walk_nodes(fn):
                 if not (isinstance(call, ast.Call) and ImportAliases.from_tree(tree).is_called(call, {"search", "match", "findall", "fullmatch"})):
                     continue
@@ -138,8 +137,8 @@ def scan_thresholds_below_documented_result(
             continue
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
-        for fn in walk_tree(tree):
-            if not (isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and fn.name.startswith("test_")):
+        for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
+            if not (fn.name.startswith("test_")):
                 continue
             claimed = _documented_claim(fn)
             if claimed is None:

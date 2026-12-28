@@ -6,8 +6,9 @@ import ast
 from pathlib import Path
 from typing import NamedTuple, Optional
 
+from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
-from ._base import walk_tree, _DEFAULT_EXCLUDE_DIRS, Finding, _iter_py_files, _line_text, _read_src_lines, _safe_parse
+from ._base import _DEFAULT_EXCLUDE_DIRS, Finding, _iter_py_files, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["scan_override_signature_drift"]
 
@@ -115,9 +116,7 @@ def _index_classes(root: Path, exclude_dirs: "frozenset[str]") -> "dict[str, Opt
             continue
         rel = py.relative_to(root).as_posix()
         aliases = ImportAliases.from_tree(tree)
-        for node in walk_tree(tree):
-            if not isinstance(node, ast.ClassDef):
-                continue
+        for node in nodes_of(tree, ast.ClassDef):
             if node.name in index:
                 index[node.name] = None
             else:

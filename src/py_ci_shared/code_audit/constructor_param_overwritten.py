@@ -9,8 +9,9 @@ from pathlib import Path
 from typing import Any, Optional
 
 
+from .._core.node_index import nodes_of
 from .._core.shared_helpers import assigned, bindings, head_name, target_parts, value_behind
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _arg_names, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _arg_names, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_constructor_param_overwritten"]
 
@@ -212,11 +213,7 @@ def scan_constructor_param_overwritten(
 
         rel = py.relative_to(root).as_posix()
 
-        for cls in walk_tree(tree):
-
-            if not isinstance(cls, ast.ClassDef):
-
-                continue
+        for cls in nodes_of(tree, ast.ClassDef):
 
             methods = [m for m in cls.body if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef))]
 

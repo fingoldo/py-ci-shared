@@ -8,12 +8,12 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import NamedTuple
 
+from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
 from .._core.shared_helpers import leaves, value_behind
 from .._core.sql_text import INTERPOLATION, executed_sql
 from .._core.unparse import unparse_stable
 from ._base import (
-    walk_tree,
     Finding,
     _DEFAULT_EXCLUDE_DIRS,
     _iter_py_files,
@@ -256,9 +256,7 @@ def scan_count_then_fetch_same_table(
         # Nested functions are walked as part of their parent too, so the same site is visited
         # more than once; one finding per (file, count line, fetch line, table).
         reported: set[tuple[str, int, int, str]] = set()
-        for func in walk_tree(tree):
-            if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
+        for func in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
             for line, table, other_line in _redundant_counts(func, tree, aliases):
                 key = (rel, line, other_line, table)
                 if key in reported:

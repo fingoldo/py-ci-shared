@@ -6,9 +6,10 @@ import ast
 from pathlib import Path
 from typing import Optional
 
+from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
 from .._core.shared_helpers import argument, name_bindings
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_table_header_row_drift"]
 
@@ -134,9 +135,7 @@ def scan_table_header_row_drift(
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
         aliases = ImportAliases.from_tree(tree)
-        for fn in walk_tree(tree):
-            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
+        for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
 
             for declared_line, header_only, row_only in _dictwriter_drifts(fn, aliases):
                 findings.append(

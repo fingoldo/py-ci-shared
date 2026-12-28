@@ -5,8 +5,9 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from .._core.node_index import nodes_of
 from .._core import ImportAliases
-from ._base import walk_tree, Finding, is_cached, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _own_nodes, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import Finding, is_cached, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _own_nodes, _line_text, _read_src_lines, _safe_parse, walk_nodes
 from ._base import is_test_file
 
 __all__ = ["scan_uncached_constant_cost_probe"]
@@ -171,8 +172,8 @@ def scan_uncached_constant_cost_probe(
         aliases = ImportAliases.from_tree(tree)
         in_tests = is_test_file(rel)
 
-        for func in walk_tree(tree):
-            if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)) or (in_tests and func.name.startswith("test")):
+        for func in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
+            if in_tests and func.name.startswith("test"):
                 continue
             if is_cached(func, aliases) or _has_module_level_memo(func) or not _takes_only_config_parameters(func):
                 continue

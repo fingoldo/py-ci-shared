@@ -7,9 +7,10 @@ import re
 from collections.abc import Sequence
 from pathlib import Path
 
+from .._core.node_index import nodes_of
 from .._core.shared_helpers import constant_of
 from .._core.unparse import unparse_stable
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes, is_line_exempt
+from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes, is_line_exempt
 from .._core.vocabulary import SERIOUS_LOG_METHODS
 
 __all__ = ["scan_credential_shaped_log_args"]
@@ -95,8 +96,8 @@ def _redacting_assignments(tree: ast.AST) -> "list[tuple[int, str]]":
     """``(line, name)`` for every name bound to a redaction call or split (code, never comments)."""
     return [
         (node.lineno, target.id if isinstance(target, ast.Name) else target.attr)
-        for node in walk_tree(tree)
-        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None and _REDACT_HINT_RE.search(unparse_stable(node.value))
+        for node in nodes_of(tree, ast.Assign, ast.AnnAssign)
+        if node.value is not None and _REDACT_HINT_RE.search(unparse_stable(node.value))
         for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
         if isinstance(target, (ast.Name, ast.Attribute))
     ]
@@ -118,9 +119,7 @@ def _dumps_kwargs(arg: ast.AST) -> bool:
 def _kwargs_dump_calls(tree: ast.AST) -> "set[int]":
     """``id`` of every call that is handed a variable holding a dump of ``kwargs``, built earlier in the same function."""
     found: set[int] = set()
-    for function in walk_tree(tree):
-        if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
+    for function in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
         nodes = list(walk_nodes(function))
         dumped: set[str] = set()
         for node in sorted((n for n in nodes if isinstance(n, ast.Assign)), key=lambda n: n.lineno):
@@ -195,8 +194,8 @@ def scan_credential_shaped_log_args(
         rel = py.relative_to(root).as_posix()
         assignments = _redacting_assignments(tree)
         dumps = _kwargs_dump_calls(tree)
-        for node in walk_tree(tree):
-            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in _LOG_METHODS):
+        for node in nodes_of(tree, ast.Call):
+            if not (isinstance(node.func, ast.Attribute) and node.func.attr in _LOG_METHODS):
                 continue
             if not _is_logger_receiver(node.func.value):
                 continue

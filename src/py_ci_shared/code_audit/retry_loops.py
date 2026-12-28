@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import ast
+from .._core.node_index import nodes_of
 from .._core.ast_try import TRY_NODES
 from pathlib import Path
 from collections.abc import Iterator
 
 from .._core.aliases import ImportAliases
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt, walk_nodes, child_nodes
+from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt, walk_nodes, child_nodes
 
 __all__ = ["scan_retry_loops"]
 
@@ -186,8 +187,8 @@ def scan_retry_loops(
             continue
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
-        for node in walk_tree(tree):
-            if not (isinstance(node, ast.While) and isinstance(node.test, ast.Constant) and node.test.value):  # `while 1:` too
+        for node in nodes_of(tree, ast.While):
+            if not (isinstance(node.test, ast.Constant) and node.test.value):  # `while 1:` too
                 continue
             try_nodes = [n for n in walk_nodes(node) if isinstance(n, TRY_NODES)]
             if not try_nodes or _waits_for_the_next_item(node):

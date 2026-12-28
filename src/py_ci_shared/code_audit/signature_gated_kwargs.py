@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import ast
+from .._core.node_index import nodes_of
 from .._core.ast_try import TRY_NODES
 from .._core.aliases import ImportAliases
 from .._core.shared_helpers import ASSIGNMENTS, assigned_names, name_bindings, stored_targets
 from pathlib import Path
 
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_signature_gated_kwarg_drops"]
 
@@ -103,9 +104,7 @@ def scan_signature_gated_kwarg_drops(
             continue
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
-        for fn in walk_tree(tree):
-            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
+        for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
             aliases = ImportAliases.from_tree(tree)
             parameter_sets = _parameter_set_names(fn, aliases)
             for node in walk_nodes(fn):

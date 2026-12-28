@@ -6,9 +6,9 @@ import ast
 import re
 from pathlib import Path
 
+from .._core.node_index import nodes_of
 from .._core.sql_text import sql_text
 from ._base import (
-    walk_tree,
     Finding,
     _DEFAULT_EXCLUDE_DIRS,
     _iter_py_files,
@@ -131,9 +131,7 @@ def _docstring_constant_ids(tree: ast.Module) -> set[int]:
     executable SQL literal.
     """
     ids: set[int] = set()
-    for node in walk_tree(tree):
-        if not isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
+    for node in nodes_of(tree, ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef):
         body = node.body
         if not body:
             continue
@@ -157,16 +155,14 @@ def _string_constants(tree: ast.Module) -> list[tuple[ast.expr, str]]:
     # interpolated query, the common shape.
     inside_fstring: set[int] = set()
     joined: list[tuple[ast.expr, str]] = []
-    for n in walk_tree(tree):
-        if not isinstance(n, ast.JoinedStr):
-            continue
-        for part in walk_nodes(n):
+    for fstring in nodes_of(tree, ast.JoinedStr):
+        for part in walk_nodes(fstring):
             if isinstance(part, ast.Constant):
                 inside_fstring.add(id(part))
-        joined.append((n, sql_text(n, tree)))
+        joined.append((fstring, sql_text(fstring, tree)))
     out: list[tuple[ast.expr, str]] = []
-    for n in walk_tree(tree):
-        if isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in docstring_ids and id(n) not in inside_fstring:
+    for n in nodes_of(tree, ast.Constant):
+        if isinstance(n.value, str) and id(n) not in docstring_ids and id(n) not in inside_fstring:
             out.append((n, n.value))  # noqa: PERF401 -- a comprehension loses mypy's isinstance narrowing here
     return out + joined
 

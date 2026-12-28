@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from .._core.node_index import nodes_of
 from .._core.unparse import unparse_stable
 from .._core.shared_helpers import assigned, assigned_names, text_of
 from .._core.source import spelled_out
@@ -14,7 +15,6 @@ from typing import Union
 from ._base import (
     child_nodes,
     walk_nodes,
-    walk_tree,
     Finding,
     _DEFAULT_EXCLUDE_DIRS,
     _subscript_index,
@@ -210,9 +210,8 @@ def _counter_assignments(stmts: list[ast.stmt], tree: ast.Module) -> list[tuple[
 def _module_functions(tree: ast.Module) -> dict[str, _FuncDef]:
     """Module functions and class methods by name, for the one-hop helper follow. The first definition wins."""
     out: dict[str, _FuncDef] = {}
-    for node in walk_tree(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            out.setdefault(node.name, node)
+    for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
+        out.setdefault(node.name, node)
     return out
 
 
@@ -290,9 +289,7 @@ def scan_write_counted_from_input(
         # None, so a "have I read it yet" guard could not tell the two apart.
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
-        for fn in walk_tree(tree):
-            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
+        for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
             findings.extend(_function_findings(fn, rel, src_lines, tree, helpers))
     if unreadable:
         logger.warning("%d file(s) could not be read and were not scanned: %s", len(unreadable), "; ".join(unreadable))

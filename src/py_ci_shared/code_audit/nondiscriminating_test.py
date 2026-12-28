@@ -11,9 +11,10 @@ from pathlib import Path
 from collections.abc import Iterator, Sequence
 from typing import Optional
 
+from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
 from .._core.shared_helpers import ASSIGNMENTS, assigned_names, final_name
-from ._base import walk_tree, Finding, is_line_exempt, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes, child_nodes
+from ._base import Finding, is_line_exempt, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes, child_nodes
 
 __all__ = ["DEFAULT_ASSERTING_CALLS", "DEFAULT_TEST_PREFIX", "scan_nondiscriminating_test_functions"]
 
@@ -217,8 +218,8 @@ def scan_nondiscriminating_test_functions(
         rel = py.relative_to(root).as_posix()
         aliases = ImportAliases.from_tree(tree)
         checks = asserting_calls | _registered_checks(tree, asserting_calls, aliases)
-        for func in walk_tree(tree):
-            if not isinstance(func, _FUNC_NODES) or not func.name.startswith(test_prefix):
+        for func in nodes_of(tree, *_FUNC_NODES):
+            if not func.name.startswith(test_prefix):
                 continue
             reasons = _reasons(func, checks, aliases)
             if not reasons or is_line_exempt(src_lines, func.lineno, "nondiscriminating_test"):

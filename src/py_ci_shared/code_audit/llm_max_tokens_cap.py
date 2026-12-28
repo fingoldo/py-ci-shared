@@ -6,12 +6,13 @@ import ast
 from pathlib import Path
 from typing import Optional
 
+from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
 from .._core.scopes import scope_bodies
 from .._core.node_index import parent_map
 from .._core.shared_helpers import constant_of, name_bindings, value_behind
 from .._core.unparse import unparse_stable
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_llm_call_missing_max_tokens_cap"]
 
@@ -135,9 +136,7 @@ def scan_llm_call_missing_max_tokens_cap(
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
 
-        for node in walk_tree(tree):
-            if not isinstance(node, ast.Call):
-                continue
+        for node in nodes_of(tree, ast.Call):
             func = node.func
             if not (isinstance(func, ast.Attribute) and func.attr in _CAPPED_METHOD_NAMES):
                 continue

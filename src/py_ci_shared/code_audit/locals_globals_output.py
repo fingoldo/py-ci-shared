@@ -6,8 +6,9 @@ import re
 from pathlib import Path
 from typing import cast
 
+from .._core.node_index import nodes_of
 from .._core.shared_helpers import value_behind
-from ._base import walk_tree, Finding, is_locals_or_globals_call, walk_nodes, _arg_names, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse
+from ._base import Finding, is_locals_or_globals_call, walk_nodes, _arg_names, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["scan_locals_globals_as_output"]
 
@@ -70,13 +71,10 @@ def _never_arrives(tree: ast.Module) -> "set[int]":
     """``id`` of each ``locals()``/``globals()`` call whose writes do not reach the caller's variables: ``locals()`` inside a function, and ``globals()``
     inside a function that binds, without ``global``, a name which the outer call spells in a string."""
     owner: dict[int, "ast.FunctionDef | ast.AsyncFunctionDef"] = {}
-    for func in walk_tree(tree):  # an inner function is visited after the outer one, and wins
-        if isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            owner.update((id(node), func) for statement in func.body for node in walk_nodes(statement) if isinstance(node, ast.Call) and is_locals_or_globals_call(node))
+    for func in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):  # an inner function is visited after the outer one, and wins
+        owner.update((id(node), func) for statement in func.body for node in walk_nodes(statement) if isinstance(node, ast.Call) and is_locals_or_globals_call(node))
     found: set[int] = set()
-    for call in walk_tree(tree):
-        if not isinstance(call, ast.Call):
-            continue
+    for call in nodes_of(tree, ast.Call):
         for given in [*call.args, *(kw.value for kw in call.keywords)]:
             function = owner.get(id(given))
             if function is None:
@@ -119,9 +117,7 @@ def scan_locals_globals_as_output(
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
         lost = _never_arrives(tree)
-        for node in walk_tree(tree):
-            if not isinstance(node, ast.Call):
-                continue
+        for node in nodes_of(tree, ast.Call):
             if isinstance(node.func, ast.Name) and node.func.id in ("locals", "globals"):
                 continue  # this Call IS the locals()/globals() call itself, not a use of it
             if isinstance(node.func, ast.Name) and node.func.id in _READ_ONLY_BUILTIN_CONSUMERS:

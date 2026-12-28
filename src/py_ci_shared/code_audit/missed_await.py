@@ -6,8 +6,9 @@ import ast
 from pathlib import Path
 from collections.abc import Iterator
 
+from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes, child_nodes
+from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes, child_nodes
 
 __all__ = ["scan_missed_await", "scan_sync_blocking_in_async"]
 
@@ -62,12 +63,12 @@ def scan_missed_await(
         tree = _safe_parse(py)
         if tree is None:
             continue
-        async_names = {n.name for n in walk_tree(tree) if isinstance(n, ast.AsyncFunctionDef)}
+        async_names = {n.name for n in nodes_of(tree, ast.AsyncFunctionDef)}
         if not async_names:
             continue
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
-        scopes: list[ast.AST] = [n for n in walk_tree(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        scopes: list[ast.AST] = [n for n in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef)]
         # Module scope counts too: a script body (or an `if __name__ == "__main__":` block) that
         # calls an async def without awaiting it exits having done nothing.
         scopes.append(tree)
@@ -220,9 +221,7 @@ def scan_sync_blocking_in_async(
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
         aliases = ImportAliases.from_tree(tree)
-        for func in walk_tree(tree):
-            if not isinstance(func, ast.AsyncFunctionDef):
-                continue
+        for func in nodes_of(tree, ast.AsyncFunctionDef):
             finder = _BlockingCallFinder(aliases)
             for stmt in func.body:
                 finder.visit(stmt)

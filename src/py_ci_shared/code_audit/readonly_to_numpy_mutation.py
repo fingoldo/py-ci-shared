@@ -9,7 +9,7 @@ from .._core.aliases import ImportAliases
 from .._core.node_index import nodes_of
 from .._core.shared_helpers import argument, assigned_names, constant_of
 from .._core.unparse import unparse_stable
-from ._base import walk_nodes, walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _own_nodes, _line_text, _read_src_lines, _safe_parse
+from ._base import walk_nodes, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _own_nodes, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["scan_readonly_to_numpy_mutation"]
 
@@ -54,9 +54,7 @@ def _risky_to_numpy_names(func_node: ast.AST, tree: ast.Module) -> set[str]:
 def _uncopied_targets(tree: ast.Module, aliases: ImportAliases) -> "Iterator[tuple[ast.Call, ast.expr]]":
     """Each in-place mutator call of *tree* with the uncopied ``.to_numpy()`` view it writes into."""
     inherited: "dict[int, set[str]]" = {}  # names a closure reads from the functions around it
-    for func_node in walk_tree(tree):
-        if not isinstance(func_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
+    for func_node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
         rebound = {name for node in _own_nodes(func_node) for name, _value in assigned_names(node)}
         risky_names = _risky_to_numpy_names(func_node, tree) | (inherited.get(id(func_node), set()) - rebound)
         for inner in walk_nodes(func_node):

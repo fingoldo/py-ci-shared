@@ -5,8 +5,9 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, _subscript_index, walk_nodes
+from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, _subscript_index, walk_nodes
 
 __all__ = ["scan_dead_endpoint_parameters"]
 
@@ -102,8 +103,8 @@ def scan_dead_endpoint_parameters(
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
         aliases = ImportAliases.from_tree(tree)
-        for fn in walk_tree(tree):
-            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) or not _is_route(fn):
+        for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
+            if not _is_route(fn):
                 continue
             params = _request_bound_params(fn, aliases)
             if not params:

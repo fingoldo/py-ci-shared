@@ -7,10 +7,11 @@ import logging
 from pathlib import Path
 from typing import Optional
 
+from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
 from .._core.shared_helpers import bindings, final_name, value_behind
 from .._core.source import parse_text
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_console_unicode"]
 
@@ -126,8 +127,8 @@ def _cannot_raise(call: ast.Call) -> bool:
 def _loop_streams(tree: ast.AST, aliases: ImportAliases) -> "dict[str, list[str]]":
     """``{name -> streams}`` for ``for name in (sys.stdout, sys.stderr):``."""
     found: dict[str, list[str]] = {}
-    for node in walk_nodes(tree):
-        if isinstance(node, ast.For) and isinstance(node.target, ast.Name) and isinstance(node.iter, (ast.Tuple, ast.List)):
+    for node in nodes_of(tree, ast.For):
+        if isinstance(node.target, ast.Name) and isinstance(node.iter, (ast.Tuple, ast.List)):
             found[node.target.id] = [aliases.qualified_name(item) or "" for item in node.iter.elts]
     return found
 
@@ -142,11 +143,11 @@ def _live_reconfigured_streams(tree: ast.AST) -> frozenset[str]:
     so it does not count either. Calls at module level, under ``if __name__ == "__main__":``, or inside a
     called ``main()`` do count: they run before the print/log calls that follow them.
     """
-    referenced = {n.id for n in walk_nodes(tree) if isinstance(n, ast.Name)} | {n.attr for n in walk_nodes(tree) if isinstance(n, ast.Attribute)}
+    referenced = {n.id for n in nodes_of(tree, ast.Name)} | {n.attr for n in nodes_of(tree, ast.Attribute)}
     dead: set[int] = set()
-    for node in walk_nodes(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name not in referenced:
-            dead.update(id(inner) for inner in walk_nodes(node))
+    for function in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
+        if function.name not in referenced:
+            dead.update(id(inner) for inner in walk_nodes(function))
     aliases = ImportAliases.from_tree(tree)
     loops = _loop_streams(tree, aliases)
     forced: set[str] = set()
@@ -252,9 +253,7 @@ def scan_console_unicode(
         own_streams = _live_reconfigured_streams(tree)
         aliases = ImportAliases.from_tree(tree)
         rel = py.relative_to(root).as_posix()
-        for node in walk_tree(tree):
-            if not isinstance(node, ast.Call):
-                continue
+        for node in nodes_of(tree, ast.Call):
             stream = _console_stream(node, aliases)
             if stream is None or stream in own_streams:
                 continue  # not a console write, or this module already forces UTF-8 on the stream it writes to

@@ -8,6 +8,7 @@ import unicodedata
 from pathlib import Path
 from collections.abc import Iterable
 
+from .._core.node_index import nodes_of
 from .._core.shared_helpers import exported_by, module_statements
 from .._core.source import parse_expression
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
@@ -153,7 +154,7 @@ def _quoted_annotation_names(tree: ast.Module) -> set[str]:
 def _names_referenced_in_file(tree: ast.Module) -> set[str]:
     """Every bare ``Name`` reference in ``tree``, those of quoted annotations included. An import statement holds no ``Name``, so what shares its line
     (``import os; HOME = os.getcwd()``) counts."""
-    referenced = {node.id for node in walk_tree(tree) if isinstance(node, ast.Name)} | _quoted_annotation_names(tree)
+    referenced = {node.id for node in nodes_of(tree, ast.Name)} | _quoted_annotation_names(tree)
     # `__all__ = ["name", ...]` entries and dynamic-lookup string arguments count as usage.
     return referenced | _string_spelled_references(tree)
 
@@ -183,9 +184,7 @@ def _string_spelled_references(tree: ast.Module) -> set[str]:
             for elt in walk_nodes(exports):
                 if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
                     names.add(elt.value)
-    for call in walk_tree(tree):
-        if not isinstance(call, ast.Call):
-            continue
+    for call in nodes_of(tree, ast.Call):
         func = call.func
         callee = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else None
         if callee not in _DYNAMIC_LOOKUP_CALLS:

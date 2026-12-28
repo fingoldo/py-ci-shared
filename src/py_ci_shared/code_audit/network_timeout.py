@@ -6,6 +6,7 @@ import ast
 from pathlib import Path
 from typing import NamedTuple, Optional
 
+from .._core.node_index import nodes_of
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, child_nodes
 from .._core.aliases import ImportAliases
 from .._core.node_index import tree_memo
@@ -164,7 +165,7 @@ def _sets_socket_default(tree: ast.Module, aliases: ImportAliases) -> bool:
     """Whether the module calls ``socket.setdefaulttimeout`` with a limit, which every callable of ``_STDLIB_OPENERS`` then uses."""
 
     def look() -> bool:
-        calls = [n for n in walk_tree(tree) if isinstance(n, ast.Call) and aliases.qualified_name(n.func) == "socket.setdefaulttimeout" and n.args]
+        calls = [n for n in nodes_of(tree, ast.Call) if aliases.qualified_name(n.func) == "socket.setdefaulttimeout" and n.args]
         return any(constant is None or constant.value is not None for constant in (constant_of(call.args[0], tree) for call in calls))
 
     return tree_memo(tree, "network_timeout.socket_default", look)
@@ -226,9 +227,7 @@ def scan_missing_network_timeout(
         rel = py.relative_to(root).as_posix()
         aliases = ImportAliases.from_tree(tree)
         scope_tables = _scope_tables(tree, aliases)
-        for node in walk_tree(tree):
-            if not isinstance(node, ast.Call):
-                continue
+        for node in nodes_of(tree, ast.Call):
             label = _network_verdict(node, tree, aliases, scope_tables)
             if label is None:
                 continue

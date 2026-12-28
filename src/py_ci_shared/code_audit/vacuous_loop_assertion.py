@@ -10,9 +10,10 @@ import ast
 from pathlib import Path
 from typing import Optional
 
+from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
 from .._core.shared_helpers import name_bindings
-from ._base import walk_tree, _DEFAULT_EXCLUDE_DIRS, Finding, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import _DEFAULT_EXCLUDE_DIRS, Finding, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_vacuous_loop_assertion"]
 
@@ -190,7 +191,7 @@ def scan_vacuous_loop_assertion(
         # Inlined rather than a helper returning bool: mypy needs the isinstance here to
         # narrow `func`, and a TypeGuard import only for that was dead weight vulture
         # was right to flag.
-        test_funcs = [func for func in walk_tree(tree) if isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)) and func.name.startswith("test_")]
+        test_funcs = [func for func in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef) if func.name.startswith("test_")]
         if not test_funcs:
             continue  # only a test function can carry a finding
         src_lines = _read_src_lines(py)

@@ -4,7 +4,8 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse
+from .._core.node_index import nodes_of
+from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["DEFAULT_GUARDABLE_OP_SUFFIXES", "DEFAULT_GUARD_ATTR_NAMES", "DEFAULT_GUARD_CALL_NAMES", "scan_asymmetric_resource_guard"]
 
@@ -179,9 +180,7 @@ def scan_asymmetric_resource_guard(
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
 
-        for cls in walk_tree(tree):
-            if not isinstance(cls, ast.ClassDef):
-                continue
+        for cls in nodes_of(tree, ast.ClassDef):
             methods = [n for n in cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
             shape_uses: dict[str, list[tuple[str, bool, ast.Call]]] = {}
             for method in methods:

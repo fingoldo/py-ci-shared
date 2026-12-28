@@ -15,9 +15,10 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from collections.abc import Iterator
 from typing import NamedTuple
 
+from .._core.node_index import nodes_of
 from .._core.corpus import git_ignored, relative_posix
 from .._core.source import parse_text
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines
+from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines
 import logging
 
 __all__ = ["scan_stale_source_citations"]
@@ -43,8 +44,8 @@ def _docstring_lines(src: str) -> set[int]:
         logger.warning("_docstring_lines: source does not parse, no docstring lines collected: %s: %s", type(exc).__name__, exc)
         return set()
     lines: set[int] = set()
-    for node in walk_tree(tree):
-        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
+    for node in nodes_of(tree, ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef):
+        if node.body:
             first = node.body[0]
             if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
                 lines.add(first.lineno)

@@ -237,7 +237,7 @@ def nodes_of(
 
 
 @overload
-def nodes_of(tree: ast.AST, *types: type) -> "list[ast.AST]": ...
+def nodes_of(tree: ast.AST, *types: "type[_A]") -> "list[_A]": ...
 
 
 def nodes_of(tree: ast.AST, *types: type) -> "list[Any]":
@@ -407,7 +407,7 @@ def postorder_fold(root: ast.AST, children: "Callable[[ast.AST], list[ast.AST]]"
     return values[id(root)]
 
 
-def ids_leading_to(tree: ast.Module, *types: "type") -> "frozenset[int]":
+def ids_leading_to(tree: ast.Module, *types: "type[ast.AST]") -> "frozenset[int]":
     """Ids of the nodes of *types* and of all their ancestors. A subtree whose root is not among them holds no such node, so a visitor can skip it."""
     parents = parent_map(tree)
     out: "set[int]" = set()

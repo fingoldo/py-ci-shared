@@ -6,9 +6,10 @@ import ast
 from collections.abc import Iterator
 from pathlib import Path
 
+from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
 from .._core.shared_helpers import assigned
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_effect_flag_outside_its_effect"]
 
@@ -178,9 +179,8 @@ def scan_effect_flag_outside_its_effect(
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
         aliases = ImportAliases.from_tree(tree)
-        for func in walk_tree(tree):
-            if isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                findings.extend(_function_findings(func, rel, src_lines, reported, aliases))
+        for func in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
+            findings.extend(_function_findings(func, rel, src_lines, reported, aliases))
     return findings
 
 

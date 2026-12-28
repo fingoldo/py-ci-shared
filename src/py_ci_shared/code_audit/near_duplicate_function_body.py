@@ -492,6 +492,16 @@ def _subset_finding(root: Path, first: _Entry, second: _Entry, containment: floa
     )
 
 
+def _could_match(one: "array[int]", other: "array[int]", min_similarity: float, min_containment: float) -> bool:
+    """Whether the pair can reach a threshold at all. The matcher never matches more tokens than both bodies hold, whatever their order, and it is a hundred times dearer."""
+    shorter, longer = sorted((len(one), len(other)))
+    for most in (lambda: shorter, lambda: sum((Counter(one) & Counter(other)).values())):  # the sizes alone rule out many pairs
+        matched = most()
+        if 2.0 * matched / (shorter + longer) < min_similarity and (matched / shorter < min_containment or matched / longer < _MIN_SUBSET_COVERAGE):
+            return False
+    return True
+
+
 def _pair_finding(
     root: Path,
     first: _Entry,
@@ -513,6 +523,8 @@ def _pair_finding(
     one, other = first.tokens, second.tokens
     if one == other:
         return None  # exact duplicate: scan_duplicate_function_body's job, not ours
+    if not _could_match(one, other, min_similarity, min_containment):
+        return None
     matcher = difflib.SequenceMatcher(None, one, other, autojunk=False)
     ratio = matcher.ratio()
     matched = sum(block.size for block in matcher.get_matching_blocks())

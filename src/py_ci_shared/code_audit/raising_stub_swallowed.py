@@ -9,7 +9,7 @@ from pathlib import Path
 from .._core.aliases import ImportAliases
 from .._core.node_index import nodes_of
 from .._core.shared_helpers import argument, constant_of
-from ._base import walk_tree, Finding, is_test_file, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import Finding, is_test_file, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 from .._core.vocabulary import BROAD_EXCEPTIONS
 
 __all__ = ["scan_raising_stub_swallowed"]
@@ -112,9 +112,7 @@ def _reraises(handler: ast.ExceptHandler) -> bool:
 def _swallowing_calls(tree: ast.AST) -> set[str]:
     """Names called inside a broad `except` that does not re-raise, in this production module."""
     swallowed: set[str] = set()
-    for node in walk_tree(tree):
-        if not isinstance(node, TRY_NODES):
-            continue
+    for node in nodes_of(tree, *TRY_NODES):
         if not any(_handler_is_broad(h) and not _reraises(h) for h in node.handlers):
             continue
         for stmt in node.body:

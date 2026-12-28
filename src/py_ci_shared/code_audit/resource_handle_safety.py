@@ -128,8 +128,8 @@ def scan_resource_handle_safety(
         parent_map = _build_parent_map(tree)
         aliases = ImportAliases.from_tree(tree)
         closed_at_exit = _names_closed_by_atexit(tree, aliases)
-        for node in walk_tree(tree):
-            if not isinstance(node, ast.Call) or not _is_resource_call(node, aliases):
+        for node in nodes_of(tree, ast.Call):
+            if not _is_resource_call(node, aliases):
                 continue
             chain = _ancestor_chain_via_parent_map(node, parent_map)
             if _is_under_with_statement(node, chain):

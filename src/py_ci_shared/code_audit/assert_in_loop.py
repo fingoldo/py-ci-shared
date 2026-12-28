@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import ast
+from .._core.node_index import nodes_of
 from .._core.ast_try import TRY_NODES
 from .._core.shared_helpers import final_name, head_name
 from .._core.unparse import unparse_stable
 from pathlib import Path
 
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_assert_in_loop_reports_only_the_first"]
 
@@ -55,11 +56,10 @@ def _enclosing_function(tree: ast.Module, lineno: int) -> str:
     iterate the same expression (``for row in edges.values()`` twice is the common shape).
     """
     best, best_start = "<module>", -1
-    for node in walk_tree(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            end = node.end_lineno if node.end_lineno is not None else node.lineno
-            if node.lineno <= lineno <= end and node.lineno > best_start:
-                best, best_start = node.name, node.lineno
+    for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
+        end = node.end_lineno if node.end_lineno is not None else node.lineno
+        if node.lineno <= lineno <= end and node.lineno > best_start:
+            best, best_start = node.name, node.lineno
     return best
 
 
@@ -109,8 +109,8 @@ def scan_assert_in_loop_reports_only_the_first(
             continue
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
-        for node in walk_tree(tree):
-            if not isinstance(node, (ast.For, ast.AsyncFor)) or not _is_data_sweep(node.iter) or _body_accumulates(node.body):
+        for node in nodes_of(tree, ast.For, ast.AsyncFor):
+            if not _is_data_sweep(node.iter) or _body_accumulates(node.body):
                 continue
             body = ast.Module(body=node.body, type_ignores=[])
             goes_on = _asserts_that_do_not_stop(body)

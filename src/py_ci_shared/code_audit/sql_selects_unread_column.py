@@ -6,10 +6,10 @@ import ast
 import re
 from pathlib import Path
 
+from .._core.node_index import nodes_of
 from .._core.shared_helpers import assigned_names
 from .._core.sql_text import executed_sql
 from ._base import (
-    walk_tree,
     Finding,
     _DEFAULT_EXCLUDE_DIRS,
     _iter_py_files,
@@ -206,9 +206,7 @@ def scan_sql_selects_unread_column(
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
 
-        for func in walk_tree(tree):
-            if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
+        for func in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
             executed, cursor_names = _executed_selects(func, tree)
             if len(executed) != 1:
                 # More than one SELECT in a function, and this cannot say which unpacking belongs

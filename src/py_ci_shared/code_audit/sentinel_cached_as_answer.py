@@ -6,6 +6,7 @@ import ast
 from collections.abc import Iterator
 from pathlib import Path
 
+from .._core.node_index import nodes_of
 from .._core.shared_helpers import argument, assigned
 from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt, walk_nodes
 
@@ -198,9 +199,7 @@ def _kept_default_findings(tree: ast.Module, src_lines: list[str], rel: str, see
     """The findings for defaults of a broad handler that the function stores afterwards."""
     findings: list[Finding] = []
     module_dicts = _module_dict_names(tree)
-    for function in walk_tree(tree):
-        if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
+    for function in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
         for stmt, name, origin_line in _kept_defaults(function, module_dicts):
             if id(stmt) in seen or is_line_exempt(src_lines, stmt.lineno, "sentinel_cached_as_answer"):
                 continue

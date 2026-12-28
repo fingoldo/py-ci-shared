@@ -565,7 +565,7 @@ def _with_expects_import_failure(node: "ast.With | ast.AsyncWith", tree: ast.Mod
     return False
 
 
-_GUARD_TYPES: "tuple[type, ...]" = (*TRY_NODES, ast.With, ast.AsyncWith)
+_GUARD_TYPES: "tuple[type[ast.AST], ...]" = (*TRY_NODES, ast.With, ast.AsyncWith)
 
 
 def _guard_bodies(node: ast.AST, tree: ast.Module) -> "list[ast.stmt] | None":

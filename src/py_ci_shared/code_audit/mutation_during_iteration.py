@@ -6,8 +6,9 @@ import ast
 from pathlib import Path
 from typing import Optional
 
+from .._core.node_index import nodes_of
 from .._core.shared_helpers import assigned, target_parts
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_mutation_during_iteration"]
 
@@ -224,9 +225,7 @@ def scan_mutation_during_iteration(
             continue
         src_lines = _read_src_lines(py)
         rel = py.relative_to(root).as_posix()
-        for node in walk_tree(tree):
-            if not isinstance(node, (ast.For, ast.AsyncFor)):
-                continue
+        for node in nodes_of(tree, ast.For, ast.AsyncFor):
             iter_chain = _iter_target_chain(node.iter)
             if iter_chain is None:
                 continue  # Iterated chain wasn't a live view we can track.

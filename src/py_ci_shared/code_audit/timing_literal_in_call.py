@@ -5,8 +5,9 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_timing_literal_in_call"]
 
@@ -55,9 +56,7 @@ def _timing_literals_in_calls(tree: ast.Module) -> list[ast.Constant]:
     """The duration literals found in sleep/wait arguments and duration-named keyword values."""
     hits: list[ast.Constant] = []
     aliases = ImportAliases.from_tree(tree)
-    for node in walk_tree(tree):
-        if not isinstance(node, ast.Call):
-            continue
+    for node in nodes_of(tree, ast.Call):
         if aliases.is_called(node, _SLEEP_CALLS):
             for arg in [*node.args, *(kw.value for kw in node.keywords if kw.arg in _SLEEP_KEYWORDS)]:
                 hits.extend(_nonzero_numbers(arg))
