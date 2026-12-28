@@ -22,7 +22,7 @@ from typing import NamedTuple, Optional
 
 from .._core.node_index import nodes_of
 from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt, walk_nodes
-from .duplicate_function_body import _stripped_body, _node_count, _normalized_body
+from .duplicate_function_body import _has_nodes, _rendered_body, _stripped_body
 
 __all__ = ["scan_near_duplicate_function_body"]
 
@@ -276,9 +276,9 @@ def _collect_entries(
             if node.name.startswith("__") and node.name.endswith("__"):
                 continue
             body = _stripped_body(node)
-            if _node_count(body) < min_nodes or _is_data_splat_body(body):
+            if not _has_nodes(body, min_nodes) or _is_data_splat_body(body):
                 continue
-            tokens = array("I", map(token_ids.__getitem__, _tokenize(_normalized_body(body))))
+            tokens = array("I", map(token_ids.__getitem__, _tokenize(_rendered_body(tree, node, body))))
             if not tokens or len(tokens) > _MAX_TOKENS_FOR_EXACT_CHECK:
                 continue  # one that is too long is never compared, and on mlframe those held a quarter of all tokens
             span = ((node.lineno, node.col_offset), (node.end_lineno or node.lineno, node.end_col_offset or node.col_offset))

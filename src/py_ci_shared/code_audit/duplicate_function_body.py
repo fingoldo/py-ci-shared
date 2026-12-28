@@ -9,10 +9,11 @@ from __future__ import annotations
 import ast
 import hashlib
 from collections import defaultdict
+from itertools import chain, islice
 from pathlib import Path
 from typing import NamedTuple
 
-from .._core.node_index import _descendants, nodes_of
+from .._core.node_index import _walk, nodes_of, tree_memo
 from ..drifted_duplicate_functions import _canonical
 from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt
 
@@ -29,14 +30,23 @@ def _stripped_body(func_node: "ast.FunctionDef | ast.AsyncFunctionDef") -> list:
     return body
 
 
-def _node_count(body: list) -> int:
-    """Total AST node count across every statement in ``body``, recursively -- a proxy for
+def _has_nodes(body: list, least: int) -> bool:
+    """Whether the statements of ``body`` have at least *least* AST nodes together, themselves included -- a proxy for
     real logical complexity. Counting only TOP-LEVEL statements undercounts a single
     ``try/except`` with substantial nested logic as "1 statement" (trivially filtered by a
     statement-count gate even though it's genuinely non-trivial code); counting LINES
     overcounts a one-line ``return None`` that happens to sit under a multi-line decorated
-    signature. Recursive node count avoids both traps."""
-    return sum(1 + len(_descendants(stmt)) for stmt in body)  # a statement and every node below it: the length of the node's memoised descendant list, not a walk
+    signature. A recursive node count avoids both traps. It stops at *least* and leaves no list of nodes behind."""
+    return sum(1 for _ in islice(chain.from_iterable(map(_walk, body)), least)) >= least
+
+
+def _rendered_body(tree: ast.Module, func_node: "ast.FunctionDef | ast.AsyncFunctionDef", body: list) -> str:
+    """:func:`_normalized_body` of ``func_node``, whose stripped body is ``body``: rendered once for both scanners that compare bodies and let go with the tree."""
+    rendered: dict[int, str] = tree_memo(tree, "code_audit._rendered_body", dict)
+    known = rendered.get(id(func_node))
+    if known is None:
+        known = rendered[id(func_node)] = _normalized_body(body)
+    return known
 
 
 def _normalized_body(body: list) -> str:
@@ -73,9 +83,9 @@ def _group_by_body(
             if node.name.startswith("__") and node.name.endswith("__"):
                 continue
             body = _stripped_body(node)
-            if _node_count(body) < min_nodes:
+            if not _has_nodes(body, min_nodes):
                 continue
-            normalized = _normalized_body(body)
+            normalized = _rendered_body(tree, node, body)
             if not normalized:
                 continue
             key = hashlib.sha256(normalized.encode("utf-8", "surrogatepass")).digest()

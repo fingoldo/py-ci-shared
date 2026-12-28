@@ -72,6 +72,7 @@ _FunctionNode = Union[ast.FunctionDef, ast.AsyncFunctionDef]
 # Fields whose presence or spelling varies between interpreter versions without changing the code: the source
 # form of a string literal, and the type-comment slot that the parser fills only on some grammars.
 _VOLATILE_FIELDS = frozenset({"kind", "type_comment"})
+_RENDERED_FIELDS: "dict[type, tuple[str, ...]]" = {}  # node type -> its fields without the volatile ones
 
 
 def _canonical(value: object) -> str:
@@ -81,19 +82,21 @@ def _canonical(value: object) -> str:
     ``type_ignores=[]`` where 3.14 omits them, which halved the similarity of identical bodies. This renders
     only what the code says: empty lists, unset optional fields and the implicit ``Load`` context are skipped.
     """
-    if isinstance(value, ast.AST):
-        parts = []
-        for field in value._fields:
-            if field in _VOLATILE_FIELDS:
-                continue
-            child = getattr(value, field, None)
-            if child is None or child == [] or (field == "ctx" and isinstance(child, ast.Load)):
-                continue
-            parts.append(f"{field}={_canonical(child)}")
-        return f"{type(value).__name__}({','.join(parts)})"
-    if isinstance(value, list):
-        return "[" + ",".join(_canonical(item) for item in value) + "]"
-    return repr(value)
+    kind = type(value)
+    fields = _RENDERED_FIELDS.get(kind)
+    if fields is None:
+        if isinstance(value, list):
+            return "[" + ",".join([_canonical(item) for item in value]) + "]"
+        if not isinstance(value, ast.AST):
+            return repr(value)
+        fields = _RENDERED_FIELDS[kind] = tuple(field for field in value._fields if field not in _VOLATILE_FIELDS)
+    parts = []
+    for field in fields:
+        child = getattr(value, field, None)
+        if child is None or child == [] or (field == "ctx" and isinstance(child, ast.Load)):
+            continue
+        parts.append(f"{field}={child!r}" if type(child) is str else f"{field}={_canonical(child)}")
+    return f"{kind.__name__}({','.join(parts)})"
 
 
 def _body_dump(fn: _FunctionNode) -> str:
