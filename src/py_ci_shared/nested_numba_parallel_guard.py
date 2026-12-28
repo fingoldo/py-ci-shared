@@ -45,6 +45,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, Union
 
+from ._core.packed import LateDict
 from ._core.node_index import nodes_of
 from ._core import Baseline, Finding, ImportAliases, walk
 from ._core.markers import has_marker, own_lines
@@ -142,7 +143,7 @@ class _Graph:
     own_module_first: bool = False
     argument_callees: bool = True
     kernels: "set[str]" = field(default_factory=set)
-    calls: "dict[tuple[str, str], set[str]]" = field(default_factory=dict)
+    calls: "LateDict[tuple[str, str], set[str]]" = field(default_factory=LateDict)
     where: "dict[str, list[str]]" = field(default_factory=dict)
     pools: "list[tuple[str, str, int, str]]" = field(default_factory=list)
 

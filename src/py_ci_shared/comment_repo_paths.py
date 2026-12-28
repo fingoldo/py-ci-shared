@@ -40,6 +40,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Union
 
+from ._core.corpus import one_path
 from ._core.source import text_lines
 from ._core import (
     DEFAULT_EXCLUDE,
@@ -189,7 +190,7 @@ def _scan_check(
     folders = _relative_roots(repo_root, roots)
     siblings = siblings or _Siblings({}, "")
     pattern = _token_re(folders)
-    paths = [Path(p) for p in files] if files is not None else _candidates(repo_root, folders, use_git)
+    paths = [one_path(p) for p in files] if files is not None else _candidates(repo_root, folders, use_git)
     comments: "dict[str, list[tuple[int, str]]]" = {}  # only the comments that name a path
 
     def visit(parsed: ParsedFile) -> None:

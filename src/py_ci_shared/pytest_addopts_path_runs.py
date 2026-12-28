@@ -29,11 +29,12 @@ import ast
 import configparser
 import posixpath
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional, Union
 
+from ._core.packed import FactLog, LateDict
 from ._core import Finding, SourceProblem, read_source, relative_posix
 from ._gate_report import report
 from .marker_runner_coverage import Runner, expression_selects, keyword_selects, runners
@@ -87,7 +88,7 @@ def _test_names(body: Sequence[ast.stmt], prefix: str = "") -> list[str]:
     return out
 
 
-def _add_markers(names: "dict[tuple[str, str], set[str]]", marks: "list[FileMarks]", package_root: Path, identifiers: Iterable[str]) -> None:
+def _add_markers(names: "MutableMapping[tuple[str, str], set[str]]", marks: "Iterable[FileMarks]", package_root: Path, identifiers: Iterable[str]) -> None:
     for marker in identifiers:
         for marked in marked_in(marks, package_root, marker):
             for member in marked.members or (marked.name,):
@@ -99,11 +100,11 @@ def _collect_tests_check(package_root: Path, tests_dirs: Sequence[str], identifi
     """The check whose ``finish`` returns ``(tests with the markers asked about, unparsed files, parsed count)``; each tests directory is a corpus of its own."""
     dirs = [package_root / d for d in tests_dirs if (package_root / d).is_dir()]
     identifiers = sorted(set(identifiers))
-    names: dict[tuple[str, str], set[str]] = {}
-    parts: "list[tuple[list[FileMarks], list[ScanResult]]]" = []
+    names: "LateDict[tuple[str, str], set[str]]" = LateDict()
+    parts: "list[tuple[FactLog[FileMarks], list[ScanResult]]]" = []
 
     def corpus(tests_dir: Path) -> FileCheck:
-        marks: "list[FileMarks]" = []
+        marks: "FactLog[FileMarks]" = FactLog()
         scans: "list[ScanResult]" = []
         parts.append((marks, scans))
 

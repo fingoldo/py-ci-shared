@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import logging
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from importlib.metadata import EntryPoint, entry_points
 from typing import Any
 
@@ -42,6 +42,14 @@ def _bounded(reseed: Callable[[int], None]) -> Callable[[int], None]:
 _SEEDED_LIBRARIES = ("torch", "cupy", "mxnet", "tensorflow")
 
 
+def _in_use(libraries: Iterable[str]) -> bool:
+    """Whether one of *libraries* is imported and none of them is a stand-in, which a test put into ``sys.modules`` and which has no spec.
+
+    A reseeder that is loaded beside a stand-in keeps it: thinc held a test's empty torch, and every later test of the session failed."""
+    there = [sys.modules[name] for name in libraries if sys.modules.get(name) is not None]
+    return bool(there) and all(getattr(module, "__spec__", None) is not None for module in there)
+
+
 def _loaded_when_needed(entry_point: EntryPoint) -> Callable[[int], None]:
     """A reseeder that loads *entry_point* at the first test that has its package or one of :data:`_SEEDED_LIBRARIES` imported.
 
@@ -52,7 +60,7 @@ def _loaded_when_needed(entry_point: EntryPoint) -> Callable[[int], None]:
     def lazy(seed: int) -> None:
         nonlocal reseed
         if reseed is None:
-            if not any(name in sys.modules for name in libraries):
+            if not _in_use(libraries):
                 return
             reseed = entry_point.load()
         reseed(seed)

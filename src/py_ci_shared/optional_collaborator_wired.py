@@ -29,6 +29,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Optional, Union
 
+from ._core.packed import FactLog
 from ._core.node_index import nodes_of
 from ._core import Baseline, Finding, walk
 from ._core.markers import has_marker, own_lines
@@ -125,16 +126,26 @@ def _find_check(
     use_git: Optional[bool] = None,
 ) -> FileCheck:
     regex = re.compile(param_regex)
-    defs: "dict[str, list[_Definition]]" = {}
-    calls: "dict[str, Counter[_Passed]]" = {}
-    spellings: "dict[_Passed, _Passed]" = {}
+    facts: "FactLog[tuple[dict[str, list[_Definition]], dict[str, Counter[_Passed]]]]" = FactLog()
 
     def visit(parsed: ParsedFile) -> None:
         if include_tests or not _is_test_path(parsed.rel):
-            _index(parsed, regex, defs, spellings, calls)
+            defs: "dict[str, list[_Definition]]" = {}
+            calls: "dict[str, Counter[_Passed]]" = {}
+            _index(parsed, regex, defs, {}, calls)
+            facts.append((defs, calls))
 
     def finish(scan: ScanResult) -> "list[Finding]":
         scan.assert_ok(allow_unparsed=allow_unparsed)
+        defs: "dict[str, list[_Definition]]" = {}
+        for of_file, _ in facts:
+            for name, entries in of_file.items():
+                defs.setdefault(name, []).extend(entries)
+        calls: "dict[str, Counter[_Passed]]" = {}
+        for _, by_name in facts:
+            for name, counted in by_name.items():
+                if any(params and not marked for *_, params, marked in defs.get(name, ())):  # the calls of a function without such a parameter say nothing
+                    calls.setdefault(name, Counter()).update(counted)
         return _unwired(defs, calls)
 
     return FileCheck(root, visit, finish, min_files=min_files, use_git=use_git)

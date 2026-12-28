@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Callable
 
 import pytest
 
-from py_ci_shared._core.config import load_config
-from py_ci_shared._core.runner import PASSED, run_gate
+from py_ci_shared._core.config import load_config, resolve_kwargs
+from py_ci_shared._core.lockstep import SharedPass
+from py_ci_shared._core.runner import resolve_gate
 
 REPO = Path(__file__).resolve().parents[1]
 CONFIG = load_config(REPO)
@@ -63,7 +65,24 @@ def test_the_dogfood_set_covers_the_gates_this_repo_can_break():
     assert timed == workflows, f"workflows without a timeout gate entry: {sorted(workflows - timed)}"
 
 
-@pytest.mark.parametrize("run", CONFIG.gates, ids=lambda r: r.name)
-def test_gate_passes_on_this_repo(run):
-    result = run_gate(CONFIG, run)
-    assert result.status == PASSED, f"{run.name} ({run.module}) {result.status} on this repo:\n{result.message}"
+def _checks() -> "dict[str, Callable[[], object]]":
+    """Every enabled gate, called as the runner calls it, in one pass over the files: each gate by itself parsed the whole repository again."""
+    checks = SharedPass()
+    found = {}
+    for run in CONFIG.gates:
+        gate, _budget = resolve_gate(run)
+        found[run.name] = checks.add(gate, **resolve_kwargs(gate, dict(run.kwargs), CONFIG.repo_root))
+    return found
+
+
+_CHECKS = _checks()
+
+
+@pytest.mark.xdist_group("self_gates")
+@pytest.mark.parametrize("name", list(_CHECKS))
+def test_gate_passes_on_this_repo(name: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(REPO)
+    try:
+        _CHECKS[name]()
+    except pytest.skip.Exception as skipped:
+        pytest.fail(f"{name} checked nothing on this repo: {skipped}")

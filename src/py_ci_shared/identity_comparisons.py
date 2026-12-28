@@ -17,6 +17,7 @@ strings), or a name imported from a module outside the scan (``p.kind is inspect
 from __future__ import annotations
 
 import ast
+from ._core.corpus import one_path
 from ._core.unparse import unparse_stable
 import logging
 import os
@@ -268,7 +269,7 @@ def _find(files: "list[_FileFacts]", base: Optional[Path], names: "set[str] | No
 
 
 def _find_check(files: Iterable[Path], *, root: "Path | None" = None, names: "set[str] | None" = None) -> FileCheck:
-    paths = [Path(p) for p in files]
+    paths = [one_path(p) for p in files]
     base = root if root is not None else _common_root(paths)
     return listed_check(paths, lambda parsed: [_file_facts(parsed)], lambda facts, _scan: _find(facts, base, names, root), min_files=1)
 
@@ -289,7 +290,7 @@ def find_identity_comparisons(files: Iterable[Path], *, root: "Path | None" = No
 def _assert_check(files: Iterable[Path], *, root: "Path | None" = None, min_files: int = 1, allow_unparsed: bool = False) -> FileCheck:
     import pytest
 
-    paths = [Path(p) for p in files]
+    paths = [one_path(p) for p in files]
 
     def report(facts: "list[_FileFacts]", scan: ScanResult) -> None:
         if scan.parsed_count < min_files:

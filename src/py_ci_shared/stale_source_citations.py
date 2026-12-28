@@ -260,7 +260,7 @@ def _prose_blocks(f: ParsedFile) -> "Iterable[tuple[int, str]]":
             yield first.lineno, first.value
     block: list[str] = []
     start = last = 0
-    for line, text in comment_tokens(f.source):
+    for line, text in comment_tokens(f.source, parses=True):
         if block and line != last + 1:
             yield start, "\n".join(block)
             block = []

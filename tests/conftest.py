@@ -9,6 +9,7 @@ passphrase, on a machine with signing configured.
 from __future__ import annotations
 
 import dataclasses
+import gc
 import os
 import subprocess
 import sys
@@ -199,6 +200,12 @@ def pytest_configure(config: pytest.Config) -> None:
     with its entry point registered.
     """
     bound_randomly_reseeders(config)
+
+
+def pytest_collection_finish() -> None:
+    """Leave the 21,000 collected tests out of every later garbage collection: with them, one full collection took more than a second."""
+    gc.collect()
+    gc.freeze()
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list) -> None:

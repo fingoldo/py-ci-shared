@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 import re
+import sys
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -530,7 +532,20 @@ def pip_uninstall(provided: Provided, args: Sequence[str]) -> None:
 
 @functools.lru_cache(maxsize=1)
 def installed_map() -> dict[str, tuple[str, ...]]:
-    """Import name -> distributions, from the running interpreter's installed metadata."""
+    """Import name -> distributions, from the running interpreter's installed metadata; read again after a package was installed or removed."""
+    return _installed_map(tuple((folder, _changed_at(folder)) for folder in sys.path))
+
+
+def _changed_at(folder: str) -> int:
+    try:
+        return os.stat(folder or ".").st_mtime_ns
+    except OSError:  # best-effort: a folder of sys.path that does not exist holds no package
+        return 0
+
+
+@functools.lru_cache(maxsize=1)
+def _installed_map(_folders: "tuple[tuple[str, int], ...]") -> dict[str, tuple[str, ...]]:
+    """:func:`installed_map` for one state of ``sys.path``: reading it takes seconds in a large environment."""
     from importlib import metadata
 
     getter = getattr(metadata, "packages_distributions", None)

@@ -193,7 +193,7 @@ def _assert_check(repo_root: Union[str, Path], *, baseline_dir: Optional[str] = 
     return _find_check(repo_root, min_files=min_files, allow_unparsed=allow_unparsed).then(report)
 
 
-@checked_per_file(_assert_check)
+@checked_per_file(_assert_check, weight=4)
 def assert_no_new_unscrubbed_git_spawns(repo_root: Union[str, Path], *, baseline_dir: Optional[str] = None, min_files: int = 1, allow_unparsed: bool = False) -> None:
     """Fail on a git spawn in a test that does not scrub ``GIT_*`` and the baseline does not accept (``tool/meta/baselines/git_child_env.json``)."""
     run_check(_assert_check(repo_root, baseline_dir=baseline_dir, min_files=min_files, allow_unparsed=allow_unparsed))

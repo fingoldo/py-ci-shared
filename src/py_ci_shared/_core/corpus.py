@@ -44,6 +44,7 @@ from typing import Any, Optional, Union
 
 from .errors import CorpusError
 from .git import GitError, git_text, run_git
+from .lockstep import shared_path
 from .source import resolve_cached
 
 PathLike = Union[str, "os.PathLike[str]"]
@@ -369,10 +370,15 @@ def is_listed(path: Path) -> bool:
     return shared is not None and os.fspath(path) in shared[1]
 
 
-def one_path(path: Path) -> Path:
-    """The object that stands for *path* in the running :func:`listings_shared` block; *path* itself outside of one."""
+def one_path(path: PathLike) -> Path:
+    """The object that stands for *path* in the running :func:`listings_shared` block; the path itself outside of one."""
     shared = _shared_listings.get()
-    return path if shared is None else shared[1].setdefault(os.fspath(path), path)
+    known = None if shared is None else shared[1].get(os.fspath(path))
+    if known is None:
+        known = shared_path(path if isinstance(path, Path) else Path(path))
+        if shared is not None:
+            shared[1][os.fspath(path)] = known
+    return known
 
 
 def iter_files(

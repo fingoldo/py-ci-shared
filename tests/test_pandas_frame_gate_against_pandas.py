@@ -43,6 +43,13 @@ FORMS = [
 ]
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _small_heap() -> None:
+    """What earlier tests of this worker left in the caches stays out of the 80 collections below, each of which took a second with it."""
+    gc.collect()
+    gc.freeze()
+
+
 def _peak(setup: str, expression: str, **options: bool) -> float:
     """The peak memory of the frame over *expression*, in units of the data; the lines of *setup* run before the measurement. Both come from the table above."""
     space = {"np": np, "pd": pd, "N": N}

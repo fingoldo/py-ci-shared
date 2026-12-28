@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Union
 
+from ._core.packed import LateDict
 from ._core import Finding, ImportAliases, SourceError, nodes_of, parse_file
 from ._core.gate_contract import check_scan
 from ._core.perfile import FileCheck, checked_per_file, run_check
@@ -139,7 +140,7 @@ def _find_check(
     accept_lines: "Collection[str]" = (),
 ) -> FileCheck:
     base = Path(root)
-    summaries: "dict[Path, dict[str, tuple[Optional[str], bool]]]" = {}
+    summaries: "LateDict[Path, dict[str, tuple[Optional[str], bool]]]" = LateDict()
     writes: "list[_Write]" = []
 
     def visit(parsed: ParsedFile) -> None:

@@ -462,7 +462,7 @@ def python_comment_lines(source: str, tree: ast.Module) -> list[tuple[int, str]]
                 out[lineno] = lines[lineno - 1] if lineno - 1 < len(lines) else ""
     # no '#', no COMMENT token (and the source parsed): the tokenizer is skipped; the tokens of a source are shared with every other gate that asks
     if "#" in source:
-        for line, text in comment_tokens(source):
+        for line, text in comment_tokens(source, parses=True):
             out.setdefault(line, text)
     return sorted(out.items())
 

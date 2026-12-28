@@ -46,7 +46,7 @@ def _python_comments(text: str) -> "Optional[dict[int, str]]":
     """Line number -> its comment for Python source; ``None`` for text that is not Python (a YAML or shell file)."""
     try:
         parse_text(text)
-        return dict(comment_tokens(text))
+        return dict(comment_tokens(text, parses=True))
     except (SyntaxError, ValueError, tokenize.TokenError):  # best-effort: without a tokenizer for it, the quotes of the one line decide what is a comment
         return None
 

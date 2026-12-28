@@ -54,6 +54,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Union
 
+from ._core.corpus import one_path
 from ._core.outcome import refreshed_skip
 from ._core import Baseline, ScanResult, UnparsedFilesError, child_nodes, nodes_of, refresh_requested, relative_posix, scan_python
 from ._core import walk as shared_walk
@@ -466,7 +467,7 @@ def _find_check(
     constants: bool = False,
     defined_in: Optional[Iterable[Path]] = None,
 ) -> FileCheck:
-    paths = [Path(p) for p in files]
+    paths = [one_path(p) for p in files]
 
     def report(facts: "list[_FileFacts]", scan: ScanResult) -> "dict[str, str]":
         judged = _judged_files(paths, defined_in)
@@ -553,7 +554,7 @@ def _assert_check(
 ) -> FileCheck:
     import pytest
 
-    paths = [Path(p) for p in files]
+    paths = [one_path(p) for p in files]
 
     def report(facts: "list[_FileFacts]", scan: ScanResult) -> None:
         problems = _walk_problems(scan, allow_unparsed)

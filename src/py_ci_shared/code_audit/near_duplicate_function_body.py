@@ -11,13 +11,14 @@ import difflib
 import math
 import re
 import sys
+import zlib
 from array import array
 from bisect import bisect_left
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from itertools import chain
 from pathlib import Path
-from typing import NamedTuple, Optional as _Optional
+from typing import NamedTuple, Optional
 
 from .._core.node_index import nodes_of
 from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt, walk_nodes
@@ -231,7 +232,31 @@ class _Entry(NamedTuple):
     span: tuple[tuple[int, int], tuple[int, int]]
     calls: tuple[str, ...]
     is_alias_shim: bool
-    tokens: "array[int]"
+    packed: bytes  # the numbers of its tokens: mlframe's 24,326 bodies have 27 million of them, and they are held until the last file was read
+    size: int  # how many tokens there are
+
+    @property
+    def tokens(self) -> "array[int]":
+        """The numbers of the tokens, unpacked anew on every reading."""
+        out = array("I")
+        out.frombytes(zlib.decompress(self.packed))
+        return out
+
+
+class _TokenLists(Sequence):  # type: ignore[type-arg]
+    """The tokens of each entry, one of them unpacked at a time."""
+
+    def __init__(self, entries: "list[_Entry]") -> None:
+        self._entries = entries
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def __getitem__(self, index: int) -> "array[int]":  # type: ignore[override]
+        return self._entries[index].tokens
+
+    def __iter__(self) -> "Iterator[array[int]]":
+        return (entry.tokens for entry in self._entries)
 
 
 def _collect_entries(
@@ -258,7 +283,7 @@ def _collect_entries(
                 continue
             span = ((node.lineno, node.col_offset), (node.end_lineno or node.lineno, node.end_col_offset or node.col_offset))
             calls = tuple(map(sys.intern, _called_names(node)))
-            entries.append(_Entry(py, node.name, node.lineno, span, calls, _is_deprecated_alias_boilerplate(node), tokens))
+            entries.append(_Entry(py, node.name, node.lineno, span, calls, _is_deprecated_alias_boilerplate(node), zlib.compress(tokens, 1), len(tokens)))
     return entries
 
 
@@ -295,36 +320,91 @@ _HASH_SLICES = 32
 _SLICE_STARTS = [-(2**63) + n * (2**64 // _HASH_SLICES) for n in range(1, _HASH_SLICES)]
 
 
-def _shared_shingles(token_lists: Sequence[Sequence]) -> tuple[list[int], list["array[int]"], list["array[int]"]]:
+class _Postings:
+    """For each numbered shingle the entries that hold it, end to end in one array: an array object for each of a million shingles takes 100 MB."""
+
+    def __init__(self) -> None:
+        self._entries = array("I")
+        self._ends = array("I", [0])
+
+    def __len__(self) -> int:
+        return len(self._ends) - 1
+
+    def __getitem__(self, shingle: int) -> "array[int]":
+        return self._entries[self._ends[shingle] : self._ends[shingle + 1]]
+
+    def append(self, held_by: "list[int]") -> None:
+        """Give the next number to the shingle that the entries *held_by* hold."""
+        self._entries.extend(held_by)
+        self._ends.append(len(self._entries))
+
+    def holders(self, shingle: int) -> int:
+        """How many entries hold it."""
+        return self._ends[shingle + 1] - self._ends[shingle]
+
+
+_MARKS = 2**25
+
+
+def _most_holders(token_lists: Sequence[Sequence]) -> bytearray:
+    """A table that says at ``shingle % _MARKS`` how many entries hold the shingle at the most, up to one more than ``_MAX_POSTING_LIST``.
+
+    Collisions make a number too large and never too small. Three quarters of what the entries hold is generic, and the index would need 12 bytes for each."""
+    marks = bytearray(_MARKS)
+    for tokens in token_lists:
+        for shingle in _shingles(tokens):
+            if marks[shingle % _MARKS] <= _MAX_POSTING_LIST:
+                marks[shingle % _MARKS] += 1
+    return marks
+
+
+def _rare_shingles(token_lists: Sequence[Sequence]) -> "tuple[list[int], list[tuple[array[int], array[int]]], list[list[int]]]":
+    """The count of all distinct shingles of each entry, and the shingles that are not generic with their holders: most as ``(shingles, entries)`` for each
+    slice of the hash range, those that looked generic at first as finished lists of holders."""
+    most = _most_holders(token_lists)
+    many: dict[int, Optional[list[int]]] = {}  # the holders of a shingle that looks generic; None once it is
+    sizes: list[int] = []
+    slices = [(array("q"), array("I")) for _ in range(_HASH_SLICES)]
+    for idx, tokens in enumerate(token_lists):
+        shingles = _shingles(tokens)
+        sizes.append(len(shingles))
+        ordered = array("q", sorted(shingle for shingle in shingles if 2 <= most[shingle % _MARKS] <= _MAX_POSTING_LIST))
+        for shingle in shingles:
+            if most[shingle % _MARKS] > _MAX_POSTING_LIST and (known := many.setdefault(shingle, [])) is not None:
+                known.append(idx)
+                if len(known) > _MAX_POSTING_LIST:
+                    many[shingle] = None
+        cuts = [0, *(bisect_left(ordered, start) for start in _SLICE_STARTS), len(ordered)]
+        for (hashes, owners), begin, end in zip(slices, cuts, cuts[1:]):
+            hashes.extend(ordered[begin:end])
+            owners.extend(array("I", [idx]) * (end - begin))
+    return sizes, slices, [holders for holders in many.values() if holders is not None]
+
+
+def _shared_shingles(token_lists: Sequence[Sequence]) -> tuple[list[int], list["array[int]"], _Postings]:
     """Number the shingles that can make a pair: held by at least two entries and by at most ``_MAX_POSTING_LIST``.
 
     Returns the count of all distinct shingles of each entry, the numbered shingles of each entry, and the entries holding each numbered
     shingle. Most shingles occur in one function only; they never reach the result, which is what keeps it small.
     """
-    sizes: list[int] = []
-    slices = [(array("q"), array("I")) for _ in range(_HASH_SLICES)]
-    for idx, tokens in enumerate(token_lists):
-        ordered = array("q", sorted(_shingles(tokens)))
-        sizes.append(len(ordered))
-        cuts = [0, *(bisect_left(ordered, start) for start in _SLICE_STARTS), len(ordered)]
-        for (hashes, owners), begin, end in zip(slices, cuts, cuts[1:]):
-            hashes.extend(ordered[begin:end])
-            owners.extend(array("I", [idx]) * (end - begin))
-
+    sizes, slices, groups = _rare_shingles(token_lists)
     kept = [array("I") for _ in sizes]
-    postings: list[array[int]] = []
-    while slices:
+    postings = _Postings()
+    while True:
+        for held_by in groups:
+            if len(held_by) > 1:
+                for idx in held_by:
+                    kept[idx].append(len(postings))
+                postings.append(held_by)
+        if not slices:
+            return sizes, kept, postings
         hashes, owners = slices.pop()
         holders: dict[int, list[int]] = {}
         repeated = {h for h, count in Counter(hashes).items() if 2 <= count <= _MAX_POSTING_LIST}
         for h, idx in zip(hashes, owners):
             if h in repeated:
                 holders.setdefault(h, []).append(idx)
-        for held_by in holders.values():
-            for idx in held_by:
-                kept[idx].append(len(postings))
-            postings.append(array("I", held_by))
-    return sizes, kept, postings
+        groups = list(holders.values())
 
 
 def _candidate_pairs(token_lists: Sequence[Sequence]) -> set[tuple[int, int]]:
@@ -349,16 +429,16 @@ def _candidate_pairs(token_lists: Sequence[Sequence]) -> set[tuple[int, int]]:
     return candidate_pairs
 
 
-def _partners(mine: "array[int]", need: int, postings: list["array[int]"]) -> set[int]:
+def _partners(mine: "array[int]", need: int, postings: _Postings) -> set[int]:
     """Entries holding at least one of the ``len(mine) - need + 1`` rarest shingles of ``mine`` (pigeonhole prefix)."""
-    rare_first = sorted(mine, key=lambda shingle: len(postings[shingle]))
+    rare_first = sorted(mine, key=postings.holders)
     partners: set[int] = set()
     for shingle in rare_first[: len(mine) - need + 1]:
         partners.update(postings[shingle])
     return partners
 
 
-def _near_duplicate_finding(root: Path, first: _Entry, second: _Entry, ratio: float) -> _Optional[Finding]:
+def _near_duplicate_finding(root: Path, first: _Entry, second: _Entry, ratio: float) -> Optional[Finding]:
     """Build the near-duplicate finding for two similarly sized bodies, or None for a deprecated-alias shim pair."""
     if first.is_alias_shim and second.is_alias_shim:
         return None  # both are independent deprecated-alias shims -- see docstring
@@ -380,7 +460,7 @@ def _near_duplicate_finding(root: Path, first: _Entry, second: _Entry, ratio: fl
     )
 
 
-def _subset_finding(root: Path, first: _Entry, second: _Entry, containment: float, coverage: float) -> _Optional[Finding]:
+def _subset_finding(root: Path, first: _Entry, second: _Entry, containment: float, coverage: float) -> Optional[Finding]:
     """Build the subset finding when the shorter body sits verbatim inside the longer one, or None for a suppressed pair.
 
     ``coverage`` is the share of the longer body the match accounts for; below ``_MIN_SUBSET_COVERAGE`` the hit is a shared idiom. The
@@ -388,7 +468,7 @@ def _subset_finding(root: Path, first: _Entry, second: _Entry, containment: floa
     if coverage < _MIN_SUBSET_COVERAGE:
         return None
     # Whichever body is SHORTER is the one (near-)wholly embedded in the longer one.
-    sub, sup = (first, second) if len(first.tokens) <= len(second.tokens) else (second, first)
+    sub, sup = (first, second) if first.size <= second.size else (second, first)
     src_lines = _read_src_lines(sup.path)
     if is_line_exempt(src_lines, sup.lineno, "duplicate_function_body_subset"):
         return None
@@ -418,11 +498,9 @@ def _pair_finding(
     second: _Entry,
     min_similarity: float,
     min_containment: float,
-) -> _Optional[Finding]:
+) -> Optional[Finding]:
     """Compare one candidate pair and return its near-duplicate or subset finding, or None when it is not reported."""
-    if first.tokens == second.tokens:
-        return None  # exact duplicate: scan_duplicate_function_body's job, not ours
-    longer_len = max(len(first.tokens), len(second.tokens))
+    longer_len = max(first.size, second.size)
     if longer_len > _MAX_TOKENS_FOR_EXACT_CHECK:
         return None
     if _is_nested(first, second) or _is_nested(second, first):
@@ -432,10 +510,13 @@ def _pair_finding(
         # whose inner builder function got reported as "inlining" the outer function).
         return None
 
-    matcher = difflib.SequenceMatcher(None, first.tokens, second.tokens, autojunk=False)
+    one, other = first.tokens, second.tokens
+    if one == other:
+        return None  # exact duplicate: scan_duplicate_function_body's job, not ours
+    matcher = difflib.SequenceMatcher(None, one, other, autojunk=False)
     ratio = matcher.ratio()
     matched = sum(block.size for block in matcher.get_matching_blocks())
-    containment = matched / min(len(first.tokens), len(second.tokens))
+    containment = matched / min(first.size, second.size)
     if ratio >= min_similarity:
         return _near_duplicate_finding(root, first, second, ratio)
     if containment >= min_containment:
@@ -496,7 +577,7 @@ def scan_near_duplicate_function_body(
     """
     entries = _collect_entries(root, exclude_dirs, min_nodes)
     findings: list[Finding] = []
-    for i, j in sorted(_candidate_pairs([entry.tokens for entry in entries])):
+    for i, j in sorted(_candidate_pairs(_TokenLists(entries))):
         finding = _pair_finding(root, entries[i], entries[j], min_similarity, min_containment)
         if finding is not None:
             findings.append(finding)

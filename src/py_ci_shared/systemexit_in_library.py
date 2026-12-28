@@ -33,6 +33,7 @@ from pathlib import Path, PurePosixPath
 from collections.abc import Iterable, Iterator
 from typing import Optional, Union
 
+from ._core.packed import FactLog
 from ._core import Baseline, Finding, ImportAliases, child_nodes, nodes_of
 from ._core.markers import has_marker, own_lines
 from ._core.scopes import SCOPE_TYPES, iter_scopes
@@ -183,14 +184,13 @@ def _find_check(
     allow_unparsed: bool = False,
     use_git: Optional[bool] = None,
 ) -> FileCheck:
-    imported: "dict[str, set[str]]" = {}
+    imports: "FactLog[tuple[str, list[str]]]" = FactLog()
     entry, opt_in = re.compile(entry_names, re.IGNORECASE), re.compile(opt_in_param_regex, re.IGNORECASE)
     # (file, function, whether its module has a __main__ guard, finding) in report order; an import-time finding has no function
     candidates: "list[tuple[str, Optional[str], bool, Finding]]" = []
 
     def visit(parsed: ParsedFile) -> None:
-        for name, rels in _imported_names({parsed.rel: parsed.tree}).items():
-            imported.setdefault(name, set()).update(rels)
+        imports.append((parsed.rel, sorted(_imported_names({parsed.rel: parsed.tree}))))
         # Every exit spells exit, quit, abort or SystemExit, under whatever alias it was imported: a file without them has none.
         if (not include_tests and _is_test_path(parsed.rel)) or not _EXIT_WORDS.search(spelled_out(parsed.source)):
             return
@@ -204,6 +204,10 @@ def _find_check(
 
     def finish(scan: ScanResult) -> "list[Finding]":
         scan.assert_ok(allow_unparsed=allow_unparsed)
+        imported: "dict[str, set[str]]" = {}
+        for importer, names in imports:
+            for name in names:
+                imported.setdefault(name, set()).add(importer)
         # in a guarded module a function is a library one only when another module imports it
         out = [found for rel, name, guarded, found in candidates if name is None or not guarded or imported.get(name, set()) - {rel}]
         return sorted(out, key=lambda f: (f.path, f.line))

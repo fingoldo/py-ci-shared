@@ -21,6 +21,10 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 - A `SharedPass` that is split over pytest-xdist workers counts the scanners of the code audit, so that its worker does not run on after the others.
 - A `SharedPass` warns when a later hook puts tests of one part into another xdist group, because a second worker then runs the whole part again.
 - `gate_canaries` parses only the files that name a canary.
+- A `SharedPass` needs far less memory: what the checks collect is kept packed, and they share one list of files. The meta-tests of a repository with 4,000 modules went from 2.8 GB to 1.2 GB over all workers.
+- `checked_per_file(..., weight=N)` says how many ordinary checks a heavy gate takes the time of, so the parts of a pass that is split over workers end at about the same time.
+- Gates that read comments are faster on Python 3.11 and older, where the tokenizer is written in Python.
+- The guard for pytest-randomly no longer imports torch and cupy at the end of a test that put a stand-in of one of them into `sys.modules`.
 - `greenlet` is now a dependency: it keeps the gates and the audit scanners in step over the files.
 
 - The code audit no longer reports a loop that blocks on `queue.get()` as a retry loop, an `Args:` section followed by prose as incomplete, or a test that calls a `SharedPass` handle as one without a check.

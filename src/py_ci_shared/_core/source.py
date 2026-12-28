@@ -31,12 +31,13 @@ import unicodedata
 import warnings
 import weakref
 from collections import OrderedDict
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any, Optional, Union
 
 from .env_values import env_number
 from .errors import SourceParseError, SourceReadError
+from .lockstep import pass_is_running
 from .node_index import nodes_of
 
 PathLike = Union[str, "os.PathLike[str]"]
@@ -86,17 +87,21 @@ def resolve_cached(path: PathLike) -> Path:
     with _LOCK:
         hit = _RESOLVED.get(key)
         if hit is None:
-            hit = _RESOLVED[key] = Path(os.path.abspath(spelled)).resolve()  # anchor first: Windows resolve() can leave a relative, missing path relative
+            hit = Path(os.path.abspath(spelled)).resolve()  # anchor first: Windows resolve() can leave a relative, missing path relative
+            if isinstance(path, Path) and os.fspath(hit) == spelled:
+                hit = path  # one object for each file, not a second one that says the same
+            _RESOLVED[key] = hit
     return hit
 
 
 # path as given -> (stat signature, time it was read, bytes). One process-wide copy of a file's bytes for every reader (parse, text gates, content hashing): a gate suite used to open each file ~14 times,
 # and an open is the slow part on NTFS with a virus scanner (audit 2026-11-04 35-F3). Trusted under the same racy-timestamp rule as ``_FAST``; files over ``_BYTES_MAX_FILE`` are never kept and
-# the whole table is dropped when it passes ``_BYTES_MAX_TOTAL``, so memory is bounded whatever the corpus.
+# the ones read first go when the table passes :func:`_bytes_budget`, so memory is bounded whatever the corpus.
 _BYTES: dict[str, tuple[tuple[int, int, int, int], int, bytes]] = {}
 _BYTES_TOTAL = 0
 _BYTES_MAX_FILE = 4_000_000
-_BYTES_MAX_TOTAL = 400_000_000
+_BYTES_MAX_TOTAL = 64_000_000
+_BYTES_MAX_IN_PASS = 6_000_000  # a shared pass is over with a file before the next one: this is room for what it reads ahead
 
 # A file larger than this is refused by the scanning readers (read_source, read_text_if_not_binary, parse_source) instead of being read whole: a 260 MiB
 # file took 780 MiB peak to parse (audit 51-T2). Override with PY_CI_SHARED_MAX_SCANNED_BYTES for a legitimately huge generated module: read when a file
@@ -107,23 +112,51 @@ MAX_SCANNED_BYTES = 16 * 1024 * 1024
 #: digest of a text -> its comments, oldest first. The digest and not the text is the key: thousands of remembered texts took five times the memory of their comments.
 _COMMENTS: "dict[bytes, tuple[tuple[int, str], ...]]" = {}
 _COMMENTS_MAX = 8192  # above the 512 files that thrashed on corpora of 2,000+ files (48-T5)
+_COMMENTS_MAX_IN_PASS = 64  # the checks of a shared pass read a file one after another
 _COMMENTS_LOCK = threading.Lock()
 
 
-def comment_tokens(source: str) -> tuple[tuple[int, str], ...]:
+# A string literal or a comment, whichever comes first. Its strings end at the first closing quote, which is how they are read before Python 3.12.
+_STRING_OR_COMMENT = re.compile(
+    r"""#[^\n]*"""
+    r'''|"""[^"\\]*(?:(?:\\.|"(?!""))[^"\\]*)*"""'''
+    r"""|'''[^'\\]*(?:(?:\\.|'(?!''))[^'\\]*)*'''"""
+    r'''|"[^"\\\n]*(?:\\.[^"\\\n]*)*"'''
+    r"""|'[^'\\\n]*(?:\\.[^'\\\n]*)*'""",
+    re.DOTALL,
+)
+
+
+def _comments_by_pattern(source: str) -> "Iterator[tuple[int, str]]":
+    """The comments of *source*, which parses. The tokenizer of Python 3.11 is written in Python and takes twenty times as long."""
+    text = source.replace("\r\n", "\n").replace("\r", "\n")
+    line, counted = 1, 0
+    for match in _STRING_OR_COMMENT.finditer(text):
+        if text[match.start()] == "#":
+            line += text.count("\n", counted, match.start())
+            counted = match.start()
+            yield line, match.group()
+
+
+def _comments_by_tokens(source: str) -> "Iterator[tuple[int, str]]":
+    return ((tok.start[0], tok.string) for tok in tokenize.generate_tokens(io.StringIO(source, newline=None).readline) if tok.type == tokenize.COMMENT)
+
+
+def comment_tokens(source: str, *, parses: bool = False) -> tuple[tuple[int, str], ...]:
     """``(line, text)`` of every COMMENT token of *source*, in token order (``text`` keeps its ``#``).
 
     Several gates read the comments of the same file in one process, so the tokenizer runs once per source; a source that does not
     tokenize raises the tokenizer's error, and that error is not cached, so every caller sees it. The lines are numbered as ``ast`` numbers
-    them: a lone CR ends one too."""
+    them: a lone CR ends one too. With *parses* the caller has a syntax tree of *source*, so there is no error to raise and a quicker way."""
     key = hashlib.blake2b(source.encode("utf-8", "surrogatepass"), digest_size=16).digest()
     with _COMMENTS_LOCK:
         known = _COMMENTS.get(key)
     if known is None:
-        known = tuple((tok.start[0], tok.string) for tok in tokenize.generate_tokens(io.StringIO(source, newline=None).readline) if tok.type == tokenize.COMMENT)
+        known = tuple(_comments_by_pattern(source) if parses and sys.version_info < (3, 12) else _comments_by_tokens(source))
+        limit = min(_COMMENTS_MAX, _COMMENTS_MAX_IN_PASS) if pass_is_running() else _COMMENTS_MAX
         with _COMMENTS_LOCK:
             if key not in _COMMENTS:  # another thread may have read the same text meanwhile
-                while len(_COMMENTS) >= _COMMENTS_MAX:
+                while len(_COMMENTS) >= limit:
                     del _COMMENTS[next(iter(_COMMENTS))]
                 _COMMENTS[key] = known
     return known
@@ -284,9 +317,9 @@ def _store_bytes(spath: str, sig: tuple[int, int, int, int], read_ns: int, raw: 
         old = _BYTES.pop(spath, None)
         if old is not None:
             _BYTES_TOTAL -= len(old[2])
-        if _BYTES_TOTAL + len(raw) > _BYTES_MAX_TOTAL:
-            _BYTES.clear()
-            _BYTES_TOTAL = 0
+        limit = min(_BYTES_MAX_TOTAL, _BYTES_MAX_IN_PASS) if pass_is_running() else _BYTES_MAX_TOTAL
+        while _BYTES and _BYTES_TOTAL + len(raw) > limit:
+            _BYTES_TOTAL -= len(_BYTES.pop(next(iter(_BYTES)))[2])
         _BYTES[spath] = (sig, read_ns, raw)
         _BYTES_TOTAL += len(raw)
 
@@ -326,7 +359,7 @@ def _read_scanned(p: Path) -> bytes:
 
 
 @contextlib.contextmanager
-def read_ahead(paths: "Sequence[Path]", ahead: int = 64) -> "Iterator[Callable[[], object]]":
+def read_ahead(paths: "Iterable[Path]", ahead: int = 64) -> "Iterator[Callable[[], object]]":
     """Read *paths* in a thread, at most *ahead* files before the caller, who calls the yielded function once for each file it is done with.
 
     The bytes wait in the cache of :func:`read_bytes_cached`, so a walk that parses the files one by one does not stand still while a slow disk seeks."""
@@ -496,7 +529,7 @@ def parse_source(path: PathLike) -> tuple[str, ast.Module]:
     raw = _read_scanned(p)
     try:
         read_ns = time.time_ns()
-        key = str(resolve_cached(spath))
+        key = str(resolve_cached(path))
     except OSError as exc:
         raise SourceReadError(p, f"cannot read: {exc.strerror or exc}") from exc
     digest = hashlib.blake2b(raw, digest_size=16).digest()
@@ -530,10 +563,8 @@ def _keep(key: str, entry: "tuple[bytes, str, ast.Module]") -> None:
 
 
 def _make_room(budget: int) -> None:
-    """Drop the entries that were used longest ago until half of *budget* is free, never the last :data:`_ALWAYS_KEPT`.
-
-    The bytes of all files go too: nothing needs them beside a tree, and they are no part of the budget."""
-    global _BYTES_TOTAL, _COST_TOTAL
+    """Drop the entries that were used longest ago until half of *budget* is free, never the last :data:`_ALWAYS_KEPT`."""
+    global _COST_TOTAL
     for key in list(_CACHE)[:-_ALWAYS_KEPT]:
         if _COST_TOTAL <= budget // 2:
             break
@@ -541,8 +572,7 @@ def _make_room(budget: int) -> None:
         _COST_TOTAL -= _COST.pop(key)
         if key.startswith(_TEXT_KEY):
             del _TEXT_KEYS[text]
-    _BYTES.clear()
-    _BYTES_TOTAL = 0
+        _FAST.pop(key, None)  # says nothing without the entry
 
 
 def parse_text(text: str, filename: str = "<unknown>") -> ast.Module:

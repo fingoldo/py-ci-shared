@@ -390,7 +390,7 @@ def _assert_check(
     )
 
 
-@checked_per_file(_assert_check)
+@checked_per_file(_assert_check, weight=10)
 def assert_stub_signature_parity(
     root: Union[str, Path],
     *,

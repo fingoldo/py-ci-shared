@@ -115,15 +115,15 @@ class _Config:
 @pytest.mark.parametrize("manager", [_Manager(blocked=True, registered=False), _Manager(blocked=False, registered=False)])
 def test_nothing_is_loaded_when_randomly_is_not_running(monkeypatch: pytest.MonkeyPatch, manager: _Manager) -> None:
     """With ``-p no:randomly`` the reseeders are never used, and loading them imports thinc, torch and cupy (13 s): the guard must not load any."""
-    monkeypatch.setattr(pytest_randomly, "entrypoint_reseeds", None)
 
     def _forbidden(group: str):
         raise AssertionError(f"loaded the {group} entry points although pytest-randomly is not running")
 
-    monkeypatch.setattr(randomly_seed_guard, "_entry_points_in", _forbidden)
-
-    assert randomly_seed_guard.bound_randomly_reseeders(_Config(manager)) is False
-    assert pytest_randomly.entrypoint_reseeds is None
+    with monkeypatch.context() as patched:  # undone here: pytest-randomly reseeds before the fixtures are torn down, and None makes it load everything
+        patched.setattr(pytest_randomly, "entrypoint_reseeds", None)
+        patched.setattr(randomly_seed_guard, "_entry_points_in", _forbidden)
+        assert randomly_seed_guard.bound_randomly_reseeders(_Config(manager)) is False
+        assert pytest_randomly.entrypoint_reseeds is None
 
 
 def test_reseeders_are_still_bounded_when_randomly_is_running(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -172,3 +172,24 @@ def test_a_reseeder_is_loaded_only_once_a_library_it_seeds_is_in_use(monkeypatch
     reseed(4)
     assert entry_point.loads == 1
     assert entry_point.seen == [3, 4]
+
+
+def test_a_stand_in_for_a_library_loads_no_reseeder(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A test that put a fake cupy into ``sys.modules`` made the reseeder import the real torch and cupy when it ended (20 s)."""
+    import sys
+    import types
+
+    entry_point = _HeavyEntryPoint()
+    for name in ("some_heavy_library", *randomly_seed_guard._SEEDED_LIBRARIES):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    reseed = randomly_seed_guard._loaded_when_needed(entry_point)
+    with monkeypatch.context() as patched:  # undone before pytest-randomly reseeds at the end of this test
+        patched.setitem(sys.modules, "cupy", types.ModuleType("cupy"))
+        reseed(1)
+        assert entry_point.loads == 0
+        patched.setitem(sys.modules, "torch", pytest)  # the real one: loaded now, the reseeder would keep the stand-in of cupy
+        reseed(1)
+        assert entry_point.loads == 0
+        patched.delitem(sys.modules, "cupy")
+        reseed(1)
+        assert entry_point.loads == 1

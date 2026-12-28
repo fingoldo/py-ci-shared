@@ -8,7 +8,6 @@ from __future__ import annotations
 import logging
 
 import ast
-import io
 import re
 import threading
 import tokenize
@@ -17,7 +16,9 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Optional
 
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt
+from .._core.lockstep import in_step
+from .._core.source import comment_tokens
+from ._base import _CACHED_FILES_IN_STEP, walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt
 
 __all__ = ["scan_comment_cites_absolute_line", "scan_comment_names_missing_symbol"]
 
@@ -115,12 +116,12 @@ def _comment_texts(py: Path) -> list[tuple[str, int]]:
         logger.warning("_comment_texts: read failed, file skipped by the comment scan: %s: %s", type(exc).__name__, exc)
         return out
 
+    tree = _safe_parse(py)
     try:
-        out.extend((tok.string, tok.start[0]) for tok in tokenize.generate_tokens(io.StringIO(source).readline) if tok.type == tokenize.COMMENT)
+        out.extend((text, line) for line, text in comment_tokens(source, parses=tree is not None))
     except (tokenize.TokenError, IndentationError, SyntaxError):
         pass
 
-    tree = _safe_parse(py)
     if tree is not None:
         for node in walk_tree(tree):
             if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -132,7 +133,7 @@ def _comment_texts(py: Path) -> list[tuple[str, int]]:
                     out.append((doc, getattr(node.body[0], "lineno", getattr(node, "lineno", 1))))
     with _COMMENT_TEXTS_LOCK:
         _COMMENT_TEXTS_CACHE[cache_key] = out
-        while len(_COMMENT_TEXTS_CACHE) > _COMMENT_TEXTS_CACHE_MAX_ENTRIES:
+        while len(_COMMENT_TEXTS_CACHE) > (_CACHED_FILES_IN_STEP if in_step() else _COMMENT_TEXTS_CACHE_MAX_ENTRIES):
             _COMMENT_TEXTS_CACHE.popitem(last=False)
     return out
 

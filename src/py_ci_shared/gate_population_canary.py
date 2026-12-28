@@ -51,6 +51,7 @@ from typing import Any
 
 from ._core.ast_try import TRY_NODES
 from ._core import parse_file
+from ._core.corpus import one_path
 from ._core.node_index import walk as _fast_walk
 from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.scan import ParsedFile, ScanResult
@@ -127,7 +128,7 @@ def gate_modules(tests_dir: Path) -> list[Path]:
 
 def _find_check(tests_dir: Path, exempt: frozenset[str] = frozenset()) -> FileCheck:
     declared = {CANDIDATE_FUNCTION, CANDIDATE_CONSTANT, EXPECTED_EMPTY}
-    gates = [path for path in gate_modules(tests_dir) if path.name not in exempt]
+    gates = [one_path(path) for path in gate_modules(tests_dir) if path.name not in exempt]
     names: "dict[Path, set[str]]" = {}
 
     def visit(parsed: ParsedFile) -> None:

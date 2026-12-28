@@ -53,6 +53,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Optional, cast
 
+from ._core.packed import FactLog
 from ._core.ast_try import TRY_NODES
 from ._core.node_index import names_read
 from ._core import DEFAULT_EXCLUDE, child_nodes, iter_files, nodes_of, relative_posix
@@ -236,7 +237,7 @@ def _module_facts(tree: ast.AST) -> "tuple[set[str], set[str], bool]":
 
 def _index_check(roots: "list[Path]", *, package_root: Path, unparsed: "Optional[list[str]]" = None) -> FileCheck:
     """:func:`module_index` as a per-file check: one corpus per root, so a later root's module of the same name wins."""
-    per_root: "list[list[ModuleFacts]]" = [[] for _ in roots]
+    per_root: "list[FactLog[ModuleFacts]]" = [FactLog() for _ in roots]
     problems: "list[list[str]]" = [[] for _ in roots]
 
     def part(number: int, root: Path) -> FileCheck:

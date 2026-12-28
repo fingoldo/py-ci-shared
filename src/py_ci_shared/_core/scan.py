@@ -12,8 +12,10 @@ import ast
 import contextlib
 import contextvars
 import gc
+import hashlib
 import logging
 import os
+from array import array
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -203,11 +205,44 @@ def _collection_paused() -> Iterator[None]:
 _Pairs = list[tuple[Path, Optional[Path]]]
 
 
+class Listing:
+    """What :func:`corpus_pairs` lists, kept as numbers into one table of paths that every corpus of a pass shares.
+
+    A pass over a repository of 12,000 files has about ninety different corpora. As lists of ``(path, base)`` pairs with their own ``Path`` objects they took 4 to 10 MB each."""
+
+    __slots__ = ("base", "numbers", "other_bases", "table")
+
+    def __init__(self, pairs: "_Pairs", table: "list[Path]", number_of: "dict[str, int]") -> None:
+        self.table = table
+        self.base: Optional[Path] = pairs[0][1] if pairs else None
+        self.numbers = array("I")
+        self.other_bases: "dict[int, Optional[Path]]" = {}  # only the files whose base is not ``base``
+        for path, base in pairs:
+            number = number_of.setdefault(os.fspath(path), len(table))
+            if number == len(table):
+                table.append(one_path(path))
+            self.numbers.append(number)
+            if base is not self.base:
+                self.other_bases[number] = base
+
+    def base_of(self, number: int) -> Optional[Path]:
+        """The folder that the name of file *number* is relative to."""
+        return self.other_bases.get(number, self.base)
+
+    def __len__(self) -> int:
+        return len(self.numbers)
+
+    def __iter__(self) -> "Iterator[tuple[Path, Optional[Path]]]":
+        return ((self.table[number], self.base_of(number)) for number in self.numbers)
+
+
 class _SharedCorpora:
     """The file lists built while a pass prepares its checks: one list per distinct corpus, however many checks read it."""
 
     def __init__(self) -> None:
-        self.listed: "dict[Any, tuple[_Pairs, Optional[Path]]]" = {}
+        self.listed: "dict[bytes, tuple[Listing, Optional[Path]]]" = {}
+        self.table: "list[Path]" = []
+        self.number_of: "dict[str, int]" = {}
 
 
 _shared_corpora: "contextvars.ContextVar[Optional[_SharedCorpora]]" = contextvars.ContextVar("py_ci_shared_corpora", default=None)
@@ -233,7 +268,7 @@ def corpus_pairs(
     include_untracked: bool,
     use_git: Optional[bool],
     include_stubs: bool,
-) -> "tuple[_Pairs, Optional[Path]]":
+) -> "tuple[Union[_Pairs, Listing], Optional[Path]]":
     """The files :func:`scan_python` reads, each with the root its relative name is taken from, and the root of the whole corpus."""
     options: "dict[str, Any]" = {
         "rel_root": rel_root,
@@ -248,11 +283,14 @@ def corpus_pairs(
         return _list_corpus(files_or_root, **options)
     single = isinstance(files_or_root, (str, os.PathLike))
     entries: Any = files_or_root if single else list(files_or_root)  # type: ignore[arg-type]
-    key = (single, os.fspath(entries) if single else tuple(os.fspath(e) for e in entries), tuple(options.values()))
+    # A digest: the names of a corpus that was handed over as a list of files would stay in memory as its key.
+    names = [os.fspath(entries)] if single else [os.fspath(e) for e in entries]
+    described = repr((single, names, {**options, "exclude": sorted(options["exclude"])}))
+    key = hashlib.blake2b(described.encode("utf-8", "surrogatepass"), digest_size=16).digest()
     known = shared.listed.get(key)
     if known is None:
         pairs, base = _list_corpus(entries, **options)
-        known = shared.listed[key] = ([(one_path(path), root) for path, root in pairs], base)
+        known = shared.listed[key] = (Listing(pairs, shared.table, shared.number_of), base)
     return known
 
 
@@ -279,7 +317,7 @@ def _list_corpus(
     else:
         # Deduped on the RESOLVED path: one file reached as "pkg" and as "/abs/pkg/m.py" is scanned once, under the
         # first spelling (audit 2026-10-03 K-8: twice before, so every finding counted double in a baseline).
-        seen: set[Path] = set()
+        seen: set[str] = set()
         for entry in (e if isinstance(e, Path) else Path(e) for e in files_or_root):
             new_pairs: list[tuple[Path, Optional[Path]]]
             if is_listed(entry):  # a list of a few thousand files that a gate was handed: each one cost two stats per gate
@@ -293,11 +331,12 @@ def _list_corpus(
             else:
                 raise CorpusError(f"corpus entry does not exist: {entry}")
             for found_path, found_base in new_pairs:
-                identity = _identity(found_path)
+                identity = os.path.normcase(os.fspath(_identity(found_path)))
                 if identity not in seen:
                     seen.add(identity)
                     pairs.append((found_path, found_base))
-        pairs.sort(key=lambda pr: pr[0])
+        # The order of ``Path`` itself, whose comparison leaves a list of the lower-cased parts in every path: 1 KB for each file.
+        pairs.sort(key=lambda pr: os.path.normcase(os.fspath(pr[0])).split(os.sep))
     return pairs, rel_root
 
 

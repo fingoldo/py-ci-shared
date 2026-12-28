@@ -214,10 +214,10 @@ def _refresh_code_audit_baseline(baseline_path: Path, current_keys: set[str], re
 
 
 def _scanners_run(*_: Any, checks: "list[str] | None" = None, **__: Any) -> int:
-    """How many scanners a call of the gate runs: a shared pass that is split over workers counts each of them as a check."""
+    """The weight of a call in a shared pass that is split over workers: a scanner takes a little less time than a gate."""
     from .code_audit import get_scanners
 
-    return len(checks if checks is not None else get_scanners())
+    return max(1, round(0.85 * len(checks if checks is not None else get_scanners())))
 
 
 def assert_no_new_code_audit_findings(

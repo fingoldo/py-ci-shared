@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from py_ci_shared._core import gate_cache, runner
 from py_ci_shared._core.config import GateRun, RepoConfig
+
+PACKAGE = Path(gate_cache.__file__).parents[1]
 
 
 @pytest.fixture
@@ -56,7 +60,7 @@ def test_gates_of_one_process_share_one_tree_walk(repo, monkeypatch):
     real = gate_cache._stat_entries
 
     def counting(path, rel_dir, out):
-        if not rel_dir:
+        if not rel_dir and not Path(path).samefile(PACKAGE):  # the package itself is looked at once per process, by whichever test is first
             walks.append(path)
         return real(path, rel_dir, out)
 

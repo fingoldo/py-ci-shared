@@ -21,6 +21,7 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any, Optional
 
+from ._core.corpus import one_path
 from ._core import ImportAliases
 from ._core.node_index import walk as _fast_walk
 from ._core.shared_helpers import value_behind
@@ -91,7 +92,7 @@ def _common_root(files: list[Path]) -> Optional[Path]:
 def _fail_message_problems_check(
     files: Iterable[Path], *, pattern: re.Pattern[str] = ACTIONABLE_RE, root: Optional[Path] = None, allow_unparsed: bool = False
 ) -> FileCheck:
-    paths = [Path(p) for p in files]
+    paths = [one_path(p) for p in files]
     base = root if root is not None else _common_root(paths)
     audited = 0
     bad: list[str] = []

@@ -30,6 +30,7 @@ marker expression selects it?
 """
 
 from __future__ import annotations
+from ._core.packed import FactLog
 from ._core.node_index import nodes_of
 from ._core.scan import unparsed_listing
 from ._core.outcome import entries_word
@@ -247,7 +248,7 @@ def marked_in(files: "Iterable[FileMarks]", repo_root: Path, marker: str) -> "li
 
 def _collect_check(tests_dir: Path, repo_root: Path, marker: str) -> FileCheck:
     """The check whose ``finish`` returns ``(tests carrying marker, one problem per test file that could not be read or parsed)``."""
-    files: "list[FileMarks]" = []
+    files: "FactLog[FileMarks]" = FactLog()
 
     def visit(parsed: ParsedFile) -> None:
         files.append(file_marks_of(parsed))

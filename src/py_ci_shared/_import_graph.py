@@ -9,17 +9,18 @@ import ast
 import copy
 import functools
 from collections import deque
-from collections.abc import Container, Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, NamedTuple, Optional
+from typing import Callable, NamedTuple, Optional, Union
 
 from ._ci_install_parts import Provided, Repo, add_project, extra_names
 from ._ci_markers import Version, ever_stdlib, in_stdlib
+from ._core.packed import pack, unpack
 from ._core import SourceError, UnparsedFilesError, parse_source
 from ._core.folders import Folders
 from ._core.source import parse_text
-from ._import_guards import RUNS, Env, ModuleImport, ModuleReader, read_module
+from ._import_guards import RUNS, Env, ModuleImport, ModuleReader, always, read_module
 from ._import_names import asked_for
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -175,6 +176,20 @@ class Loads(NamedTuple):
     stubs: frozenset[str] = frozenset()  # top-level names that the file puts into sys.modules by itself
 
 
+class _PackedLoads:
+    """The :class:`Loads` of a file that nobody has asked about yet. A guard that is still open is a function and stays one."""
+
+    __slots__ = ("_open", "_rest")
+
+    def __init__(self, loads: Loads) -> None:
+        self._open = {number: imp.when for number, imp in enumerate(loads.imports) if imp.when is not always and not isinstance(imp.when, _Constant)}
+        self._rest = pack((loads.stubs, [imp._replace(when=always) if number in self._open else imp for number, imp in enumerate(loads.imports)]))
+
+    def loads(self) -> Loads:
+        stubs, imports = unpack(self._rest)
+        return Loads(tuple(imp._replace(when=self._open[number]) if number in self._open else imp for number, imp in enumerate(imports)), stubs)
+
+
 class Sources:
     """Reads each file of the repository once. A file that cannot be read goes to *unreadable* and loads nothing."""
 
@@ -184,12 +199,12 @@ class Sources:
     def __init__(self, index: ModuleIndex, unreadable: Callable[[Path, SourceError], None]) -> None:
         self._index = index  # in which a flag of another file is looked up
         self._unreadable = unreadable
-        self._loads: dict[tuple[Path, bool], Loads] = {}
+        self._loads: "dict[tuple[Path, bool], Union[Loads, _PackedLoads]]" = {}
         self._readers: dict[tuple[Path, bool], Optional[ModuleReader]] = {}
 
     def seed(self, path: Path, loads: Loads) -> None:
         """Take what a file loads from somebody who read it already, so that it is not parsed here."""
-        self._loads[path, False] = loads
+        self._loads[path, False] = _PackedLoads(loads)
 
     def take(self, path: Path, source: str, tree: ast.Module) -> None:
         """Note what the file of *tree* loads, read by somebody else. Its guards stay open: a flag of another file is looked up when an environment asks."""
@@ -204,7 +219,7 @@ class Sources:
         reader = read_module(path, source, tree, probe.foreign)
         env = env_of(probe)
         try:
-            imports = tuple(imp if imp.marked else imp._replace(when=_constant(imp.when(env))) for imp in reader.imports)
+            imports = tuple(imp if imp.marked else imp._replace(when=_Constant(imp.when(env))) for imp in reader.imports)
         except _AnotherFile:  # best-effort: None is "not known yet", and the caller then decides this file at the end of the walk
             return None
         return Loads(imports, frozenset(reader.stubs))
@@ -214,7 +229,10 @@ class Sources:
         if key not in self._loads:
             reader = self.reader(path, pytest_file)
             self._loads[key] = Loads(tuple(reader.imports), frozenset(reader.stubs)) if reader is not None else Loads()
-        return self._loads[key]
+        known = self._loads[key]
+        if isinstance(known, _PackedLoads):
+            known = self._loads[key] = known.loads()
+        return known
 
     def reader(self, path: Path, pytest_file: bool = False) -> Optional[ModuleReader]:
         key = (path, pytest_file)
@@ -246,8 +264,14 @@ class _AnotherFile(Exception):  # noqa: N818 - no error: a guard cannot be decid
     pass
 
 
-def _constant(level: int) -> "Callable[[Env], int]":
-    return lambda _: level
+@dataclass(frozen=True)
+class _Constant:
+    """A guard that was decided: the same level in every environment."""
+
+    level: int
+
+    def __call__(self, _env: Env, /) -> int:
+        return self.level
 
 
 class Needed(NamedTuple):
@@ -262,8 +286,23 @@ class Needed(NamedTuple):
 class Loading:
     """What a start loads."""
 
-    parents: dict[Path, Optional[Path]] = field(default_factory=dict)  # each file -> the one that imported it first, None for a start
+    paths: list[Path]  # by their number in the loader: a start loads thousands of files, and Python hashes and compares a Path slowly
+    first: dict[int, Optional[int]] = field(default_factory=dict)  # the number of each file -> that of the one that imported it first, None for a start
     needs: list[Needed] = field(default_factory=list)
+
+    @functools.cached_property
+    def parents(self) -> dict[Path, Optional[Path]]:
+        """Each file -> the one that imported it first, None for a start."""
+        return {self.paths[file]: None if parent is None else self.paths[parent] for file, parent in self.first.items()}
+
+
+class _Steps(NamedTuple):
+    """What one file asks for when it is loaded."""
+
+    needs: list[Needed]
+    files: list[Path]
+    numbers: tuple[int, ...]  # of *files*, each once
+    stubs: frozenset[str]
 
 
 class Loader:
@@ -288,43 +327,62 @@ class Loader:
         self._sources = sources
         self._provides = provides
         self._env = Env(python, system, self.has, False, exact)
-        self._steps: dict[tuple[Path, bool, bool], tuple[list[Needed], list[Path]]] = {}
+        self._steps: dict[tuple[Path, bool, bool], _Steps] = {}
+        self._numbered: dict[tuple[int, bool, bool], _Steps] = {}  # the same by the number of the file
+        self._numbers: dict[Path, int] = {}
+        self._paths: list[Path] = []
         self._works: dict[Path, Optional[bool]] = {}
 
     def env_with(self, sources: Sources) -> Env:
         """The environment of a file that is not run by itself, in which the files that a question leads to are read through *sources*."""
         other = copy.copy(self)
-        other._sources, other._steps, other._works = sources, {}, {}
+        other._sources, other._steps, other._numbered, other._works = sources, {}, {}, {}
         return Env(self._env.python, self._env.system, other.has, False, self._env.exact)
 
-    def load(self, starts: Iterable[Path], *, main: Optional[Path] = None, pytest_files: Container[Path] = ()) -> Loading:
+    def load(self, starts: Iterable[Path], *, main: Optional[Path] = None, pytest_files: Iterable[Path] = ()) -> Loading:
         """Load *starts* one after the other. *main* is the one of them that is run, *pytest_files* are read as pytest does."""
-        found = Loading()
+        found = Loading(self._paths)
         stubs: set[str] = set()
-        for path, parent, needs in self._walk(starts, main, pytest_files):
-            found.parents[path] = parent
-            found.needs += needs
-            stubs |= self._sources.loads(path, path in pytest_files).stubs
+        for file, parent, steps in self._walk(starts, main, pytest_files):
+            found.first[file] = parent
+            found.needs += steps.needs
+            stubs |= steps.stubs
         found.needs = [need for need in found.needs if need.module.partition(".")[0] not in stubs]
         return found
 
-    def _walk(self, starts: Iterable[Path], main: Optional[Path], pytest_files: Container[Path]) -> Iterator[tuple[Path, Optional[Path], list[Needed]]]:
-        seen = set()
-        queue: deque[tuple[Path, Optional[Path]]] = deque((start, None) for start in starts)
+    def _number(self, path: Path) -> int:
+        if path not in self._numbers:
+            self._numbers[path] = len(self._paths)
+            self._paths.append(path)
+        return self._numbers[path]
+
+    def _walk(self, starts: Iterable[Path], main: Optional[Path], pytest_files: Iterable[Path]) -> Iterator[tuple[int, Optional[int], _Steps]]:
+        run = None if main is None else self._number(main)
+        by_pytest = set(map(self._number, pytest_files))
+        seen: set[int] = set()
+        queue: deque[tuple[int, Optional[int]]] = deque((self._number(start), None) for start in starts)
         while queue:
-            path, parent = queue.popleft()
-            if path not in seen:
-                seen.add(path)
-                needs, files = self.steps(path, path == main, path in pytest_files)
-                yield path, parent, needs
-                queue.extend((file, path) for file in files if file not in seen)
+            file, parent = queue.popleft()
+            if file not in seen:
+                seen.add(file)
+                key = (file, file == run, file in by_pytest)
+                steps = self._numbered.get(key)
+                if steps is None:
+                    steps = self._numbered[key] = self._steps_from(self._paths[file], *key[1:])
+                yield file, parent, steps
+                queue.extend((other, file) for other in steps.numbers if other not in seen)
+
+    def _steps_from(self, path: Path, main: bool, pytest_file: bool) -> _Steps:
+        key = (path, main, pytest_file)
+        if key not in self._steps:
+            loads = self._sources.loads(path, pytest_file)
+            needs, files = self.steps_of(path, loads.imports, main)
+            self._steps[key] = _Steps(needs, files, tuple(dict.fromkeys(map(self._number, files))), loads.stubs)
+        return self._steps[key]
 
     def steps(self, path: Path, main: bool = False, pytest_file: bool = False) -> tuple[list[Needed], list[Path]]:
         """What *path* itself asks for when it is loaded: packages from outside, and files of the repository."""
-        key = (path, main, pytest_file)
-        if key not in self._steps:
-            self._steps[key] = self.steps_of(path, self._sources.loads(path, pytest_file).imports, main)
-        return self._steps[key]
+        return self._steps_from(path, main, pytest_file)[:2]
 
     def steps_of(self, path: Path, imports: Iterable[ModuleImport], main: bool = False) -> tuple[list[Needed], list[Path]]:
         env = self._env if not main else Env(self._env.python, self._env.system, self.has, True, self._env.exact)
@@ -355,7 +413,7 @@ class Loader:
         """Can this file of the repository be loaded: True when everything that it needs is there."""
         if path not in self._works:
             self._works[path] = None  # for a circle of questions
-            answers = (self._provides(need.module) for _, _, needs in self._walk([path], None, ()) for need in needs)
+            answers = (self._provides(need.module) for _, _, steps in self._walk([path], None, ()) for need in steps.needs)
             self._works[path] = all_of(answers)
         return self._works[path]
 

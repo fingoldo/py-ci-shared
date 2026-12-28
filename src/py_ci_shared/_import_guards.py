@@ -82,7 +82,7 @@ def plugin_module(name: str) -> str:
     return f"_pytest.{name}" if name in _OWN_PLUGINS else name
 
 
-def _always(_: "Env") -> int:
+def always(_: "Env") -> int:
     return RUNS
 
 
@@ -93,7 +93,7 @@ class ModuleImport(NamedTuple):
     module: str
     level: int = 0
     names: tuple[str, ...] = ()
-    when: Level = _always
+    when: Level = always
     marked: bool = False  # the statement carries ``# optional-import-ok: <reason>``
 
 
@@ -424,7 +424,7 @@ class ModuleReader:
         self.names: dict[str, Condition] = {}
         self.functions: dict[str, Union[ast.FunctionDef, ast.AsyncFunctionDef]] = {}
         self._foreign = foreign
-        self.end: Level = _always  # whether what follows the last statement runs: not in a file that a skip ends
+        self.end: Level = always  # whether what follows the last statement runs: not in a file that a skip ends
         self._pytest_file = pytest_file
         self._lines = text_lines(source)
         self._calls = any(text in source for text in _BY_CALL)
@@ -867,7 +867,7 @@ class ModuleReader:
         inner._calls, inner._depth = True, depth
         inner.names, inner.functions = dict(self.names), self.functions
         inner._bound = {**self._bound, **{name: _Bound(texts=tuple(texts)) for name, texts in arguments.items()}}
-        end = inner.block(function.body, _always)
+        end = inner.block(function.body, always)
         returns = [*inner._returns, *([] if end in _ENDS else [(end, FALSE)])]
         return _Returned(returns) if inner.imports or any(value.asks() for _, value in returns) else None
 
@@ -929,7 +929,7 @@ def _texts_in(node: ast.expr) -> list[str]:
 def read_module(path: Path, source: str, tree: ast.Module, foreign: Foreign = _no_other_file, *, pytest_file: bool = False) -> ModuleReader:
     """Read a file as it loads. *pytest_file* adds the session hooks and ``pytest_plugins`` of a conftest or a test file."""
     reader = ModuleReader(path, source, foreign, pytest_file=pytest_file)
-    reader.end = reader.block(tree.body, _always)
+    reader.end = reader.block(tree.body, always)
     return reader
 
 

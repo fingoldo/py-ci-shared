@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Iterator
+
 from .._core.ast_try import TRY_NODES
 from pathlib import Path
 from .._core.shared_helpers import final_name
@@ -111,24 +113,22 @@ def _methods_of(cls: ast.ClassDef) -> list[ast.FunctionDef | ast.AsyncFunctionDe
     Walking only direct children of the class body missed a correctly-reported asymmetric pair the
     moment it sat under `if TYPE_CHECKING:`-style conditional definition.
     """
-    out: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+    return list(_functions_in(cls.body))
 
-    def descend(statements: list[ast.stmt]) -> None:
-        """Collect FunctionDefs from these statements, not entering nested classes or functions."""
-        for stmt in statements:
-            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                out.append(stmt)
-            elif isinstance(stmt, ast.ClassDef):
-                continue
-            elif isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)) or isinstance(stmt, TRY_NODES):
-                descend(list(stmt.body))
-                descend(list(getattr(stmt, "orelse", [])))
-                descend(list(getattr(stmt, "finalbody", [])))
-                for inner in getattr(stmt, "handlers", []):
-                    descend(list(inner.body))
 
-    descend(list(cls.body))
-    return out
+def _functions_in(statements: list[ast.stmt]) -> Iterator[ast.FunctionDef | ast.AsyncFunctionDef]:
+    """The functions among *statements*, not entering nested classes or functions.
+
+    At module level: a function nested in its caller that calls itself is a reference cycle, and what it collected held the tree until a garbage collection."""
+    for stmt in statements:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            yield stmt
+        elif isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)) or isinstance(stmt, TRY_NODES):
+            yield from _functions_in(stmt.body)
+            yield from _functions_in(getattr(stmt, "orelse", []))
+            yield from _functions_in(getattr(stmt, "finalbody", []))
+            for inner in getattr(stmt, "handlers", []):
+                yield from _functions_in(inner.body)
 
 
 def _class_recovery_sites(cls: ast.ClassDef) -> dict[tuple[frozenset[str], str], list[tuple[str, bool, int]]]:

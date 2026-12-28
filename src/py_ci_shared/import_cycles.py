@@ -26,6 +26,7 @@ Usage from a repository's meta tests::
 """
 
 from __future__ import annotations
+from ._core.packed import FactLog
 from ._core.console import write_text
 
 import ast
@@ -216,7 +217,7 @@ def build_import_graph(scan: ScanResult, src_root: Path, package: str) -> dict[s
     return _graph_of([_file_facts(f) for f in scan], src_root, package)
 
 
-def _graph_of(files: "list[_FileFacts]", src_root: Path, package: str) -> dict[str, _Module]:
+def _graph_of(files: "Iterable[_FileFacts]", src_root: Path, package: str) -> dict[str, _Module]:
     known: dict[str, tuple[_FileFacts, str]] = {}
     for f in files:
         known[module_of(f.path, src_root, package)] = (f, package_of(f.path, src_root, package))
@@ -234,7 +235,7 @@ def _graph_of(files: "list[_FileFacts]", src_root: Path, package: str) -> dict[s
 
 def import_graph_check(src_root: Path, package: str, finish: Callable[[dict[str, _Module]], Any], *, use_git: bool = False) -> FileCheck:
     """:func:`build_import_graph` as a per-file check: each file gives up its import facts and *finish* gets the graph, which holds no tree."""
-    facts: "list[_FileFacts]" = []
+    facts: "FactLog[_FileFacts]" = FactLog()
 
     def visit(parsed: ParsedFile) -> None:
         """Keep what the graph needs of one file."""
@@ -383,7 +384,7 @@ def _find_check(
     root = Path(src_root)
     if package is None:
         package = root.name if (root / "__init__.py").is_file() else ""
-    files: "list[_FileFacts]" = []
+    files: "FactLog[_FileFacts]" = FactLog()
 
     def visit(parsed: ParsedFile) -> None:
         files.append(_file_facts(parsed))

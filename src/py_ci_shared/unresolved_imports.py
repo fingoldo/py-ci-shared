@@ -20,6 +20,7 @@ with the skip recorded so a reader can tell "checked and clean" from "not checke
 from __future__ import annotations
 
 import ast
+from ._core.packed import LateDict
 from ._core.ast_try import TRY_NODES
 from ._core.unparse import unparse_stable
 from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -459,7 +460,7 @@ def _scan_check(
 ) -> FileCheck:
     """The check over the files under *scan_roots*; ``report`` gets the problems and the parsed file count. *index* is complete by the time it is asked."""
     listed = [path for root in scan_roots for path in iter_files(Path(root), ("*.py",), exclude=DEFAULT_EXCLUDE)]
-    imports: "dict[Path, list[_Import]]" = {}
+    imports: "LateDict[Path, list[_Import]]" = LateDict()
 
     def visit(parsed: ParsedFile) -> None:
         imports[resolve_cached(parsed.path)] = _imports_of(parsed)
@@ -499,7 +500,7 @@ def _find_check(scan_roots: Sequence[Path], index: ModuleIndex, *, resolvable_pr
 def _index_check(index: ModuleIndex, roots: Sequence[Path]) -> FileCheck:
     """The check that fills *index* with the files under *roots*, as its constructor does."""
     listed = [(path, index._dotted(path)) for root in roots for path in iter_files(Path(root), ("*.py",), exclude=DEFAULT_EXCLUDE)]
-    found: "dict[Path, _FileNames]" = {}
+    found: "LateDict[Path, _FileNames]" = LateDict()
 
     def visit(parsed: ParsedFile) -> None:
         dotted = index._dotted(parsed.path)

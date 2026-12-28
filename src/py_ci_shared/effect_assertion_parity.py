@@ -39,12 +39,13 @@ no test currently inspects.
 """
 
 from __future__ import annotations
+from ._core.packed import LateDict
 from ._core.outcome import entries_word
 
 import ast
 import logging
 import re
-from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
@@ -563,7 +564,7 @@ def _import_map(repo_root: Path, package_name: str, src_dir: str, seen: "Optiona
     tests = [p for p in files if (_pytest_collects(p) if seen is None else p in seen.collected)]
     by_module = _modules_by_name(sources, repo_root, package_name, src_dir)
 
-    records: dict[Path, list[_ImportRecord]] = {} if seen is None else seen.records
+    records: "MutableMapping[Path, list[_ImportRecord]]" = {} if seen is None else seen.records
 
     def records_of(path: Path) -> list[_ImportRecord]:
         if path not in records:
@@ -759,7 +760,7 @@ class _Seen:
 
     files: "list[Path]"
     collected: "set[Path]" = field(default_factory=set)
-    records: "dict[Path, list[_ImportRecord]]" = field(default_factory=dict)
+    records: "MutableMapping[Path, list[_ImportRecord]]" = field(default_factory=LateDict)
     #: The modules, relative to the repository, that perform an effect.
     effectful: "set[str]" = field(default_factory=set)
     helper_files: "list[tuple[Path, str, bool]]" = field(default_factory=list)
@@ -806,7 +807,7 @@ def _repo_check(
     return FileCheck(seen.files, visit, finish, rel_root=repo_root, min_files=0)
 
 
-@checked_per_file(_repo_check)
+@checked_per_file(_repo_check, weight=4)
 def assert_repo_effects_are_asserted(
     repo_root: Path,
     accepted: Iterable[str] = (),

@@ -59,6 +59,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Optional
 
+from ._core.corpus import one_path
 from ._core.outcome import refreshed_skip
 from ._core import atomic_write_text, dump_json, load_json, refresh_requested
 from ._core.refresh import refresh_option_registrar
@@ -103,7 +104,7 @@ def content_hash(files: Iterable[Path]) -> str:
     """
     import hashlib
 
-    paths = [Path(p) for p in files]
+    paths = [one_path(p) for p in files]
     if not paths:
         raise ValueError("content_hash() needs at least one file; an empty list hashes to a constant and tracks nothing")
     h = hashlib.sha256()
@@ -166,7 +167,7 @@ def assert_version_bumped_with_content(
     """
     import pytest
 
-    paths = [Path(p) for p in files]
+    paths = [one_path(p) for p in files]
     if not paths:
         pytest.fail("assert_version_bumped_with_content() was given no files -- it would pin a constant hash and track nothing")
     current_hash = content_hash(paths)

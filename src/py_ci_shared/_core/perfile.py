@@ -26,7 +26,6 @@ learned from a file (names, lines, counts) and never the file's tree; what needs
 
 from __future__ import annotations
 
-import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
@@ -36,7 +35,8 @@ from typing import Any, Optional, TypeVar, Union, cast
 from .corpus import DEFAULT_EXCLUDE
 from .findings import Finding
 from .lockstep import Outcome, _run_one, paced
-from .scan import LazyParsedFile, ParsedFile, PathLike, ScanResult, _LastRead, _parse_one, corpora_shared, corpus_pairs, record_files_read, relative_posix
+from .packed import FileFacts
+from .scan import LazyParsedFile, Listing, ParsedFile, PathLike, ScanResult, _LastRead, _parse_one, corpora_shared, corpus_pairs, record_files_read, relative_posix
 from .source import read_ahead
 
 _F = TypeVar("_F", bound=Callable[..., Any])
@@ -133,13 +133,14 @@ def listed_check(
     entries = [files] if isinstance(files, (str, Path)) else list(files)
     pairs, _ = corpus_pairs(entries, rel_root=base, patterns=("*.py",), exclude=exclude, include_untracked=True, use_git=use_git, include_stubs=include_stubs)
     listed = [path for path, _ in pairs]
-    got: "dict[Path, list[Any]]" = {}
+    got: "FileFacts[list[Any]]" = FileFacts(listed)
 
     def visit(parsed: ParsedFile) -> None:
-        got[parsed.path] = list(of_file(parsed))
+        got.note(parsed.path, list(of_file(parsed)))
 
     def done(scan: ScanResult) -> Any:
-        return finish([item for path in listed for item in got.get(path, ())], scan)
+        got.leave_out(problem.path for problem in scan.unparsed)
+        return finish([item for items in got.values() for item in items], scan)
 
     return FileCheck(entries, visit, done, rel_root=base, min_files=min_files, exclude=exclude, include_stubs=include_stubs, use_git=use_git)
 
@@ -158,11 +159,15 @@ class CheckedScan(ScanResult):
         raise TypeError("a per-file check gets each file in visit(); finish() has none to walk")
 
 
-def checked_per_file(factory: "Callable[..., FileCheck]") -> "Callable[[_F], _F]":
-    """Mark a gate function with the factory of its per-file form, so that a shared pass can run it together with others."""
+def checked_per_file(factory: "Callable[..., FileCheck]", *, weight: int = 1) -> "Callable[[_F], _F]":
+    """Mark a gate function with the factory of its per-file form, so that a shared pass can run it together with others.
+
+    *weight* says how many ordinary checks it takes the time of, measured on a large repository: ``SharedPass.share_out`` makes even parts from it."""
 
     def mark(gate: _F) -> _F:
         gate.per_file = factory  # type: ignore[attr-defined]
+        if weight != 1:
+            gate.pass_weight = lambda *_, **__: weight  # type: ignore[attr-defined]
         return gate
 
     return mark
@@ -174,29 +179,55 @@ def run_check(check: FileCheck) -> _Result:  # type: ignore[type-var]  # ``finis
 
 
 class _Corpus:
-    """One list of files and the checks that read exactly it: their names and positions are stored once, not once per check."""
+    """One list of files and the checks that read exactly it."""
 
-    def __init__(self, pairs: "list[tuple[Path, Optional[Path]]]") -> None:
-        self.pairs = pairs  # held so that its id stays the key of this corpus
+    def __init__(self, files: Listing) -> None:
+        self.files = files
         self.readers: "list[_Key]" = []
-        self.position: "dict[Path, int]" = {}
-        for path, _ in pairs:
-            self.position.setdefault(path, len(self.position))
+
+    def positions(self) -> "dict[Path, int]":
+        """The place of each file in the list."""
+        return {path: place for place, (path, _) in enumerate(self.files)}
 
 
-def _walk(
-    wanted: "dict[Path, list[tuple[_Corpus, str]]]", checks: "dict[_Key, FileCheck]", scans: "dict[_Key, ScanResult]", outcomes: "dict[str, Outcome]"
-) -> None:
+class _Wanted:
+    """The union of some corpora. Which of them hold a file is one integer for the file: bit N for corpus N."""
+
+    def __init__(self, corpora: "Sequence[_Corpus]") -> None:
+        self.corpora = corpora
+        self.table: "list[Path]" = corpora[0].files.table if corpora else []
+        self.holders: "dict[int, int]" = {}  # number of a file -> the corpora that hold it, files in the order they were listed
+        for place, corpus in enumerate(corpora):
+            for number in corpus.files.numbers:
+                self.holders[number] = self.holders.get(number, 0) | 1 << place
+
+    def in_path_order(self) -> "list[int]":
+        return sorted(self.holders, key=lambda number: self.table[number].as_posix())
+
+    def users(self, number: int, outcomes: "Mapping[str, Outcome]") -> "list[tuple[_Key, str]]":
+        """The checks without an outcome that read the file, each with the name it knows the file by."""
+        holders, path = self.holders[number], self.table[number]
+        names: "dict[Optional[Path], str]" = {}  # every check notes the same string
+        found: "list[tuple[_Key, str]]" = []
+        for place, corpus in enumerate(self.corpora):
+            if holders >> place & 1:
+                base = corpus.files.base_of(number)
+                rel = names.get(base) or names.setdefault(base, relative_posix(path, base))
+                found.extend((name, rel) for name in corpus.readers if name[0] not in outcomes)
+        return found
+
+
+def _walk(wanted: _Wanted, checks: "dict[_Key, FileCheck]", scans: "dict[_Key, ScanResult]", outcomes: "dict[str, Outcome]") -> None:
     """Parse each file of *wanted* once and give it to the checks that list it; a check that raises is taken out of *checks*.
 
     A name is a gate and the number of its corpus: ``0`` for the check itself, ``1`` and on for its ``also``."""
     last_read: "dict[_Key, _LastRead]" = {}
     # One check alone walks in the order it listed its files; a shared walk goes by the POSIX spelling, which is how a directory is listed.
-    order = list(wanted) if len(checks) == 1 else sorted(wanted, key=lambda p: p.as_posix())
+    numbers = list(wanted.holders) if len(checks) == 1 else wanted.in_path_order()
     # A gate by itself is over before a thread pays off; the shared walk of a cold tree would spend minutes waiting for the disk.
-    with read_ahead(order) if len(checks) > 1 else nullcontext(lambda: None) as done_with_one:
-        for path in paced(order, lambda item: item):  # a check that runs inside a shared pass keeps in step with the others
-            users = [(name, rel) for corpus, rel in wanted.pop(path) for name in corpus.readers if name[0] not in outcomes]
+    with read_ahead(wanted.table[n] for n in numbers) if len(checks) > 1 else nullcontext(lambda: None) as done_with_one:
+        for number in paced(numbers, lambda n: wanted.table[n]):  # a check that runs inside a shared pass keeps in step with the others
+            path, users = wanted.table[number], wanted.users(number, outcomes)
             if not users:
                 done_with_one()
                 continue
@@ -222,9 +253,11 @@ def _finish(name: str, checks: "dict[_Key, FileCheck]", scans: "dict[_Key, ScanR
     """The verdict of one check, whose facts leave the dicts with it."""
     numbers = sorted(number for gate, number in checks if gate == name)
     for number in numbers:  # a shared walk goes in path order; each scan reports in the order its corpus was listed
-        position = listed[name, number].position
-        scans[name, number].unparsed.sort(key=lambda p: position.get(p.path, 0))
-        scans[name, number].files.sort(key=lambda f: position.get(f.path, 0))
+        scan = scans[name, number]
+        if scan.unparsed or scan.files:
+            position = listed[name, number].positions()
+            scan.unparsed.sort(key=lambda p: position.get(p.path, 0))
+            scan.files.sort(key=lambda f: position.get(f.path, 0))
     record_files_read(sum(scans[name, number].parsed_count + len(scans[name, number].unparsed) for number in numbers))
     # out of the dicts: what this check collected goes with it, before the next one builds its report
     own = [(checks.pop((name, number)), scans.pop((name, number))) for number in numbers]
@@ -238,14 +271,13 @@ def run_checks(factories: "Mapping[str, Callable[[], FileCheck]]") -> "dict[str,
     outcomes: "dict[str, Outcome]" = {}
     checks: "dict[_Key, FileCheck]" = {}
     scans: "dict[_Key, ScanResult]" = {}
-    wanted: "dict[Path, list[tuple[_Corpus, str]]]" = {}
     corpora: "dict[int, _Corpus]" = {}
     listed: "dict[_Key, _Corpus]" = {}
 
     def prepare(name: str, factory: "Callable[[], FileCheck]") -> None:
         check = factory()
         for number, part in enumerate((check, *check.also)):
-            pairs, rel_root = corpus_pairs(
+            files, rel_root = corpus_pairs(
                 part.files_or_root,
                 rel_root=part.rel_root,
                 patterns=part.patterns,
@@ -254,11 +286,7 @@ def run_checks(factories: "Mapping[str, Callable[[], FileCheck]]") -> "dict[str,
                 use_git=part.use_git,
                 include_stubs=part.include_stubs,
             )
-            corpus = corpora.get(id(pairs))
-            if corpus is None:
-                corpus = corpora[id(pairs)] = _Corpus(pairs)
-                for path, base in pairs:
-                    wanted.setdefault(path, []).append((corpus, sys.intern(relative_posix(path, base))))  # every check notes the same names
+            corpus = corpora.setdefault(id(files), _Corpus(cast(Listing, files)))  # the corpus holds the listing, so its id stays its own
             corpus.readers.append((name, number))
             listed[name, number] = corpus
             scans[name, number] = (ScanResult if part.keep_files else CheckedScan)(root=rel_root, min_files=part.min_files)
@@ -270,7 +298,7 @@ def run_checks(factories: "Mapping[str, Callable[[], FileCheck]]") -> "dict[str,
             if outcome.error is not None:
                 outcomes[name] = outcome
 
-    _walk(wanted, checks, scans, outcomes)
+    _walk(_Wanted(list(corpora.values())), checks, scans, outcomes)
 
     for name in factories:
         if name not in outcomes:

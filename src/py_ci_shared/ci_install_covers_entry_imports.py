@@ -504,7 +504,7 @@ def _assert_check(
     return FileCheck(run.repo.root, visit, finish, rel_root=run.repo.root, min_files=0)
 
 
-@checked_per_file(_assert_check)
+@checked_per_file(_assert_check, weight=7)
 def assert_ci_install_covers_entry_imports(
     root: Union[str, Path],
     *,

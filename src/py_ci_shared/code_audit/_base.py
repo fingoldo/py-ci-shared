@@ -14,8 +14,8 @@ from pathlib import Path
 from collections.abc import Iterable, Iterator
 from typing import Optional
 
-from .._core.lockstep import paced
-from .._core.corpus import git_ignored, refuse_unlistable, relative_posix
+from .._core.lockstep import in_step, once_in_step, paced
+from .._core.corpus import git_ignored, one_path, refuse_unlistable, relative_posix
 from .._core.errors import CorpusError
 from .._core.markers import marker_texts
 from .._core.node_index import child_nodes, walk as walk_nodes
@@ -30,6 +30,7 @@ from .._core.aliases import file_in_tree as file_in_tree  # the scanners look a 
 # Files whose lines stay split at a time. The scanners go over the files in step and share a file's lines, and splitting a file again costs far less than parsing it, so the
 # lines of a whole corpus (hundreds of megabytes on a few thousand files) are never held at once.
 _SRC_LINES_CACHE_MAX_FILES = 256
+_CACHED_FILES_IN_STEP = 16  # all scanners of a shared pass read a file one after another
 
 
 # Keyed on (path, mtime_ns, size) and bounded (LRU) like the parse cache once was, for the source TEXT the scanners quote in their snippets: the tree cache
@@ -222,6 +223,13 @@ def _iter_py_files(root: Path, exclude_dirs: frozenset[str]) -> Iterable[Path]:
 
 
 def _walk_py_files(root: Path, exclude_dirs: frozenset[str]) -> Iterable[Path]:
+    """The files of :func:`_find_py_files`: one list for all the scanners of a shared pass, looked for again on every call outside of one.
+
+    Eighty scanners that each kept their own list of mlframe's 4,181 modules took 200 MB for it."""
+    return once_in_step((_walk_py_files, root, exclude_dirs), lambda: tuple(_find_py_files(root, exclude_dirs)))
+
+
+def _find_py_files(root: Path, exclude_dirs: frozenset[str]) -> Iterable[Path]:
     """Yield every ``.py`` file under ``root`` in a stable, sorted-by-path order, skipping
     files whose path BELOW ``root`` has a component matching ``exclude_dirs``. Where the root
     itself lives is never a reason to skip anything - see the comment on the check below.
@@ -242,7 +250,7 @@ def _walk_py_files(root: Path, exclude_dirs: frozenset[str]) -> Iterable[Path]:
     # walk never enters them, and everything ``os.walk`` yields is already below ``root``, so no
     # ``resolve()`` is needed to decide exclusion at all. Repeated once per scanner, ~74 times per
     # ``run_all()``: 0.173 s -> 0.006 s over src/pyutilz's 242 files, same 242 paths in the same
-    # order. Deliberately NOT memoised across calls: a scanner's own test writes a file into a tmp
+    # order. NOT memoised across calls outside a shared pass: a scanner's own test writes a file into a tmp
     # tree and rescans within one process, and a stale file list would silently miss it.
     require_folder(root)
     candidates: dict[str, Path] = {}
@@ -255,7 +263,7 @@ def _walk_py_files(root: Path, exclude_dirs: frozenset[str]) -> Iterable[Path]:
             if name.lower().endswith(_PY_EXTS) or _is_python_script(path, name):
                 candidates[f"{folder}/{name}" if folder else name] = path
     ignored = git_ignored(root, candidates)
-    yield from sorted((path for name, path in candidates.items() if name not in ignored), key=lambda p: p.as_posix())
+    yield from map(one_path, sorted((path for name, path in candidates.items() if name not in ignored), key=lambda p: p.as_posix()))
 
 
 def require_folder(root: Path) -> None:
@@ -361,7 +369,7 @@ def _read_src_lines(path: Path) -> list[str]:
     lines = split_src_lines(src)
     with _CACHE_LOCK:
         _SRC_LINES_CACHE[cache_key] = lines
-        while len(_SRC_LINES_CACHE) > _SRC_LINES_CACHE_MAX_FILES:
+        while len(_SRC_LINES_CACHE) > (_CACHED_FILES_IN_STEP if in_step() else _SRC_LINES_CACHE_MAX_FILES):
             _SRC_LINES_CACHE.popitem(last=False)
     return lines
 

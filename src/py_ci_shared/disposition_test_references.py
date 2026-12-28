@@ -20,12 +20,13 @@ edits to the round files.
 """
 
 from __future__ import annotations
+from ._core.packed import LateDict
 from ._core.node_index import nodes_of
 from ._core.outcome import entries_word
 
 import ast
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import NamedTuple, Optional
 
@@ -160,7 +161,7 @@ def _name_reference_problems(where: str, para: str, all_names: set[str], tests_d
 class _Read(NamedTuple):
     """What the pass read, by resolved path: the definitions of each file, and why the others could not be parsed."""
 
-    defined: "dict[Path, _Defined]"
+    defined: "Mapping[Path, _Defined]"
     unparsed: "dict[Path, str]"
 
 
@@ -181,7 +182,7 @@ def _find_check(
     # The paragraphs are text, read before the walk: a file that a reference names, outside the test folders too, is part of this check's corpus.
     paragraphs = [(audit.name, para) for audit in audit_files for para in disposition_paragraphs(read_source(audit))]
     cited = [path for _, para in paragraphs for _, path, first, _ in _referenced(para, project_root, tests_dir, siblings) if path is not None and first]
-    definitions: "dict[Path, _Defined]" = {}
+    definitions: "LateDict[Path, _Defined]" = LateDict()
 
     def visit(parsed: ParsedFile) -> None:
         definitions[parsed.path.resolve()] = _definitions(parsed.tree)

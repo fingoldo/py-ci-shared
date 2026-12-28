@@ -23,11 +23,12 @@ Usage in a consumer's meta test::
 from __future__ import annotations
 
 import ast
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, Union
 
+from ._core.packed import LateDict
 from ._core.node_index import nodes_of
 from ._core import Baseline, Finding, ImportAliases, walk
 from ._core.perfile import FileCheck, checked_per_file, run_check
@@ -166,7 +167,7 @@ def _facts(parsed: ParsedFile, package: str) -> _Module:
     return module
 
 
-def _reexported_dicts(modules: "dict[str, _Module]", package: str, index: "dict[str, set[str]]") -> "dict[str, dict[str, str]]":
+def _reexported_dicts(modules: "Mapping[str, _Module]", package: str, index: "dict[str, set[str]]") -> "dict[str, dict[str, str]]":
     """Per module, the dicts of other modules it imports at its top level: local name -> ``module:name``."""
     reexports: "dict[str, dict[str, str]]" = {}
     for rel, module in modules.items():
@@ -177,7 +178,7 @@ def _reexported_dicts(modules: "dict[str, _Module]", package: str, index: "dict[
     return reexports
 
 
-def _cross_module(modules: "dict[str, _Module]", package: str) -> "list[Finding]":
+def _cross_module(modules: "Mapping[str, _Module]", package: str) -> "list[Finding]":
     index = {_qualname(package, rel): set(m.dicts) for rel, m in modules.items()}
     reexports = _reexported_dicts(modules, package, index)
     out: "list[Finding]" = []
@@ -214,7 +215,7 @@ def _find_check(
         raise ValueError(f"unknown rule(s) {sorted(unknown)}; known: {list(RULES)}")
     package = package_name or Path(root).resolve().name
     skipped, wanted = frozenset(exclude_parts), frozenset(rules)
-    modules: "dict[str, _Module]" = {}
+    modules: "LateDict[str, _Module]" = LateDict()
 
     def visit(parsed: ParsedFile) -> None:
         if not skipped & set(parsed.rel.split("/")):

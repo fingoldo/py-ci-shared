@@ -20,6 +20,8 @@ from py_ci_shared._core import parse_file
 from py_ci_shared._core.shared_helpers import is_main_guard
 from py_ci_shared.entry_points_read_argv import find_entry_points_read_argv
 
+pytestmark = pytest.mark.xdist_group("tools_refuse_unknown_options")  # one worker starts the fifty tools, not each of them
+
 SRC = Path(__file__).resolve().parents[1] / "src"
 OPTION = "--no-such-option"
 
@@ -60,6 +62,7 @@ def runs(tmp_path_factory) -> "dict[str, Run]":
         done = subprocess.run(command, cwd=repo, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
         return Run(done.returncode, done.stdout, done.stderr, sorted(p.name for p in repo.iterdir() if p.name != ".git"))
 
+    tmp_path_factory.getbasetemp()  # made here: the threads below would each try to make it
     with ThreadPoolExecutor(max_workers=3) as pool:
         return dict(zip(TOOLS, pool.map(start, TOOLS)))
 

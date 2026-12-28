@@ -54,6 +54,19 @@ def shared_path(path: "_T") -> "_T":
     return _shared_paths.setdefault(str(path), path) if in_step() else path
 
 
+# What the gates of the running pass would each work out for themselves, such as the files below a folder.
+_shared_answers: "dict[Any, Any]" = {}
+
+
+def once_in_step(key: Any, compute: "Callable[[], _T]") -> "_T":
+    """``compute()``, asked once for all gates of the running pass, which must not change it; asked every time outside a pass, where files come and go."""
+    if not in_step():
+        return compute()
+    if key not in _shared_answers:
+        _shared_answers[key] = compute()
+    return cast("_T", _shared_answers[key])
+
+
 def in_step() -> bool:
     """Whether the caller is a gate of a running :func:`run_in_step`."""
     return greenlet is not None and hasattr(greenlet.getcurrent(), "enter_loop")
@@ -149,6 +162,7 @@ def run_in_step(calls: Mapping[str, Callable[[], Any]]) -> dict[str, Outcome]:
         steps.run()
     finally:
         _shared_paths.clear()
+        _shared_answers.clear()
     return {name: outcomes[name] for name in calls}
 
 

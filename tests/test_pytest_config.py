@@ -19,6 +19,8 @@ from py_ci_shared._import_guards import Env, ModuleReader, read_module
 from py_ci_shared._pytest_config import Collection, PytestReader, read_arguments
 from py_ci_shared._shell_words import unknown
 
+pytestmark = pytest.mark.xdist_group("pytest_config")  # the fixture that runs pytest on every case takes half a minute: once, not in each worker
+
 _TREE = (
     "tests/conftest.py tests/test_a.py tests/helper.py tests/unit/conftest.py tests/unit/test_b.py tests/unit/later_test.py tests/unit/my_conftest.py"
     " tests/unit/deep/conftest.py tests/unit/deep/test_c.py tests/live/conftest.py tests/live/test_live.py src/pkg/__init__.py src/pkg/mod.py"

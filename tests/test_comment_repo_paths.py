@@ -116,7 +116,7 @@ def test_a_python_file_without_a_hash_is_never_tokenized_and_one_with_a_comment_
 
     tokenized: list[int] = []
     real = reader.comment_tokens
-    monkeypatch.setattr(reader, "comment_tokens", lambda source: tokenized.append(len(source)) or real(source))
+    monkeypatch.setattr(reader, "comment_tokens", lambda source, **given: tokenized.append(len(source)) or real(source, **given))
     root = _corpus(
         tmp_path,
         {

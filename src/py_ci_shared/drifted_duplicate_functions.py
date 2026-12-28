@@ -27,14 +27,15 @@ from ._core.outcome import entries_word
 
 import ast
 import difflib
+import pickle  # nosec B403 -- only bytes this process packed itself are unpacked
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from pathlib import Path
-from typing import NamedTuple, Union
+from typing import Any, NamedTuple, Union
 
 from ._core import ParsedFile, ScanResult
-from ._core.packed import pack, unpack
-from ._core.perfile import FileCheck, checked_per_file, listed_check, run_check
+from ._core.packed import FactLog
+from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.scan import files_under_roots_excluding
 
 __all__ = [
@@ -207,14 +208,14 @@ class _Function(NamedTuple):
 def _functions_of(parsed: ParsedFile) -> "Iterator[_Function]":
     for node in _module_level_functions(parsed.tree):
         try:
-            body: "Union[bytes, str]" = pack(node)
+            body: "Union[bytes, str]" = pickle.dumps(node, pickle.HIGHEST_PROTOCOL)
         except RecursionError:
             body = _body_dump(node)
-        yield _Function(node.name, _signature_key(node), Path(parsed.path), node.lineno, body)
+        yield _Function(node.name, _signature_key(node), parsed.path, node.lineno, body)
 
 
 def _rendered(function: _Function) -> str:
-    return function.body if isinstance(function.body, str) else _body_dump(unpack(function.body))
+    return function.body if isinstance(function.body, str) else _body_dump(pickle.loads(function.body))  # nosec B301  # deserialize-ok: bytes this process packed itself
 
 
 def _groups_from(functions: "list[_Function]", similarity: float, roots: Sequence[Path] = ()) -> list[DriftGroup]:
@@ -237,9 +238,27 @@ def _groups_from(functions: "list[_Function]", similarity: float, roots: Sequenc
     return sorted(found, key=lambda g: (-g.similarity, g.name))
 
 
+def _namesakes_check(files: "list[Path]", report: "Callable[[list[_Function], ScanResult], Any]", min_files: int = 1) -> FileCheck:
+    """The check whose *report* gets the functions that share name and signature with another one, in the order the files are listed in."""
+    heads: "FactLog[tuple[str, str]]" = FactLog()
+    functions: "FactLog[_Function]" = FactLog()
+
+    def visit(parsed: ParsedFile) -> None:
+        for function in _functions_of(parsed):
+            heads.append((function.name, function.signature))
+            functions.append(function)
+
+    def finish(scan: ScanResult) -> Any:
+        copies = Counter(heads)  # first the names alone: most functions have no namesake, and their bodies need not be held together
+        position = {path: number for number, path in enumerate(files)}
+        found = [function for function in functions if copies[function.name, function.signature] > 1]
+        return report(sorted(found, key=lambda function: position[function.path]), scan)
+
+    return FileCheck(files, visit, finish, min_files=min_files)
+
+
 def _find_check(roots: Sequence[Path], exclude: Iterable[str] = (), similarity: float = _DEFAULT_SIMILARITY) -> FileCheck:
-    files = files_under_roots_excluding(roots, exclude)
-    return listed_check(files, _functions_of, lambda functions, _scan: _groups_from(functions, similarity, roots))
+    return _namesakes_check(files_under_roots_excluding(roots, exclude), lambda functions, _scan: _groups_from(functions, similarity, roots))
 
 
 @checked_per_file(_find_check)
@@ -298,7 +317,7 @@ def _assert_check(
         if problems:
             raise AssertionError(newline.join(problems))
 
-    return listed_check(files_under_roots_excluding(roots, exclude), _functions_of, report, min_files=min_files)
+    return _namesakes_check(files_under_roots_excluding(roots, exclude), report, min_files)
 
 
 @checked_per_file(_assert_check)

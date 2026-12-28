@@ -6,9 +6,13 @@ collide with unrelated in-flight work in that file.
 
 from __future__ import annotations
 
+import random
 from pathlib import Path
 
+import pytest
+
 from py_ci_shared.code_audit import scan_near_duplicate_function_body
+from py_ci_shared.code_audit import near_duplicate_function_body as ndf
 
 _NEAR_DUP_PAIR = """
 def process_records(records, threshold):
@@ -199,3 +203,26 @@ def test_a_subset_finding_honours_the_audit_exempt_marker_on_the_container(tmp_p
     assert scan_near_duplicate_function_body(tmp_path, min_nodes=5) == []
     _write(tmp_path, "c.py", _SUBSET_SUPERSET)
     assert [f.check for f in scan_near_duplicate_function_body(tmp_path, min_nodes=5)] == ["duplicate_function_body_subset"]
+
+
+def test_table_collisions_do_not_change_the_pairs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With a tiny table every shingle looks generic; the holders are then counted one by one."""
+    rng = random.Random(7)
+    base = [[rng.randrange(40) for _ in range(rng.randrange(12, 90))] for _ in range(60)]
+    lists = [tokens[:] for tokens in base] + [[*tokens[3:], 99] for tokens in base]
+    expected = ndf._candidate_pairs_all_postings(lists)
+    assert expected
+    for marks in (1, 64, 2**12):
+        monkeypatch.setattr(ndf, "_MARKS", marks)
+        assert ndf._candidate_pairs(lists) == expected
+
+
+def test_a_generic_shingle_is_dropped_whatever_the_table_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    """More holders than the cap: no pair from it, also when the holders are listed one by one."""
+    monkeypatch.setattr(ndf, "_MAX_POSTING_LIST", 5)
+    lists = [list(range(20)) for _ in range(6)] + [list(range(100, 130)) for _ in range(5)]
+    expected = ndf._candidate_pairs_all_postings(lists)
+    assert expected == {(i, j) for i in range(6, 11) for j in range(i + 1, 11)}
+    for marks in (1, 2**12):
+        monkeypatch.setattr(ndf, "_MARKS", marks)
+        assert ndf._candidate_pairs(lists) == expected

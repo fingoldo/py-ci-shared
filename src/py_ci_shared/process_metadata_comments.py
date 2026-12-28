@@ -35,6 +35,7 @@ from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any, Optional, Union
 
+from ._core.corpus import one_path
 from ._core import (
     Finding,
     ParsedFile,
@@ -124,7 +125,7 @@ def _notes_in(text: str, ids: frozenset[str]) -> list[tuple[str, str]]:
 
 def _scan(repo_root: Path, files: Optional[Iterable[Path]], skip: Sequence[str], use_git: Optional[bool]) -> tuple[list[Finding], ScanResult]:
     patterns = (*_PATTERNS, "*.arb", *(f"{r}/*" for r in DEFAULT_ROOTS))
-    paths = [Path(p) for p in files] if files is not None else iter_files(repo_root, patterns, exclude=_EXCLUDE, use_git=use_git)
+    paths = [one_path(p) for p in files] if files is not None else iter_files(repo_root, patterns, exclude=_EXCLUDE, use_git=use_git)
     ids = _declared_ids(repo_root, use_git)
     scan = ScanResult(root=repo_root, min_files=0)
     findings: list[Finding] = []

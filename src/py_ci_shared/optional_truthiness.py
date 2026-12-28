@@ -40,6 +40,7 @@ excuse a site: ``set_params`` bypasses it (the reason 1256fff4d fixed ``max_refi
 """
 
 from __future__ import annotations
+from ._core.packed import LateDict
 from ._core.node_index import nodes_of
 from ._core.scan import unparsed_listing
 from ._core.outcome import entries_word
@@ -242,7 +243,7 @@ def _unparsed_problem(path: Path, rel: str) -> str:
 def _files_check(paths: "list[Path]", of_file: "Callable[[ParsedFile], Any]", report: "Callable[[list[Any]], Any]") -> FileCheck:
     """A check over exactly *paths*: ``report`` gets, for each of them in the order given (repeats too), what *of_file* said, or the
     :class:`~py_ci_shared._core.source.SourceProblem` of a file that cannot be parsed, or None for one that is no file."""
-    got: "dict[Path, Any]" = {}
+    got: "LateDict[Path, Any]" = LateDict()
 
     def visit(parsed: ParsedFile) -> None:
         got[parsed.path.resolve()] = of_file(parsed)

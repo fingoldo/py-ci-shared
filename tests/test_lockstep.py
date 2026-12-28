@@ -317,3 +317,19 @@ def test_a_pass_with_per_file_checks_other_gates_and_the_code_audit_parses_each_
     assert (per_file(), in_step(), audit()) == (4, 4, ([], {}))
     assert len(seen) == 4
     assert sorted(parsed_files) == [f"m{index}.py" for index in range(4)]
+
+
+def test_a_gate_that_says_it_is_heavy_weighs_that_much_in_the_pass() -> None:
+    """Three workers of one mlframe run took 861, 670 and 544 s, because every gate counted the same."""
+    from py_ci_shared._core.lockstep import SharedPass
+    from py_ci_shared.code_audit_meta import assert_no_new_code_audit_findings
+    from py_ci_shared.stub_signature_parity import assert_stub_signature_parity
+    from py_ci_shared.unsafe_deserialization import assert_unsafe_deserialization
+
+    gates = SharedPass()
+    handles = [
+        gates.add(assert_unsafe_deserialization, "src"),
+        gates.add(assert_stub_signature_parity, root="tests"),
+        gates.add(assert_no_new_code_audit_findings, "src", "baseline.json", checks=[f"scanner_{n}" for n in range(10)]),
+    ]
+    assert [gates._weight[handle.check_name] for handle in handles] == [1, 10, 8]

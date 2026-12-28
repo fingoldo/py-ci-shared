@@ -52,6 +52,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional, Union
 
+from ._core.corpus import one_path
+from ._core.packed import FileFacts
 from ._core.node_index import nodes_of
 from ._core.outcome import refreshed_skip
 from ._core import Baseline, BaselineError, ImportAliases, SourceError, child_nodes, parse_source, read_source, relative_posix
@@ -801,28 +803,33 @@ def _keys_check(
     follow_helpers: bool = True,
 ) -> FileCheck:
     """The check of *files* whose *finish* gets ``(key -> claim lines, files checked, problems)``; a file that cannot be read or parsed is a problem."""
-    paths = [Path(p) for p in files]
+    paths = [one_path(p) for p in files]
     reader_names = frozenset(readers)
-    claimed: "dict[Path, list[SourceTextClaim]]" = {}
+    claimed: "FileFacts[list[SourceTextClaim]]" = FileFacts(paths)
 
     def visit(parsed: ParsedFile) -> None:
         if mode not in ("assertion", "read"):
             raise ValueError(f"mode must be 'assertion' or 'read', not {mode!r}")
         spelled = spelled_out(parsed.source)
         if not any(token in spelled for token in (*reader_names, *_TRIGGER_TOKENS, "inspect", "import dis", "from dis")):
-            claimed[parsed.path] = []
+            claimed.note(parsed.path, [])
             return
-        claimed[parsed.path] = _claims_in(
+        claims = _claims_in(
             parsed.tree, parsed.source, mode=mode, reader_names=reader_names, treat_sql_as_source=treat_sql_as_source, follow_helpers=follow_helpers
         )
+        claimed.note(parsed.path, claims)
 
-    def done(_scan: ScanResult) -> Any:
+    readable = [path for path in paths if path.is_file()]
+
+    def done(scan: ScanResult) -> Any:
+        claimed.leave_out([*(problem.path for problem in scan.unparsed), *set(paths).difference(readable)])
+        of_file = claimed.as_dict()
         found: dict[str, list[int]] = {}
         scanned = 0
         problems: list[str] = []
         for path in paths:
             rel = relative_posix(path, repo_root)
-            claims = claimed.get(path)
+            claims = of_file.get(path)
             if claims is None:  # missing or unparsable: read it the way a single-file scan does, which skips one that names no reader
                 try:
                     claims = find_source_text_claims(
@@ -836,7 +843,7 @@ def _keys_check(
                 found.setdefault(claim.key(rel), []).append(claim.line)
         return finish((found, scanned, problems))
 
-    return FileCheck([path for path in paths if path.is_file()], visit, done, min_files=0)
+    return FileCheck(readable, visit, done, min_files=0)
 
 
 def _baseline(baseline_path: Path) -> Baseline:

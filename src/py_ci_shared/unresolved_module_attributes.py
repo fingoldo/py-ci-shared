@@ -37,11 +37,12 @@ from __future__ import annotations
 import ast
 import logging
 import os
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, MutableMapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, NamedTuple, Optional, Union
 
+from ._core.packed import LateDict
 from ._core import Baseline, Finding, ParsedFile, ScanResult, SourceError, child_nodes, nodes_of, parse_source
 from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core import walk as shared_walk
@@ -308,7 +309,7 @@ class _Resolver:
 
     def __init__(self) -> None:
         #: resolved path -> what was read of it, or the kind of the error that stopped the reading. The files of the pass are here before anything is asked.
-        self.sources: "dict[Path, Union[_ModuleSource, str]]" = {}
+        self.sources: "MutableMapping[Path, Union[_ModuleSource, str]]" = LateDict()
         self._infos: dict[Path, _ModuleInfo] = {}
         self._active: set[Path] = set()
         # Filled by _alias_candidates. Keyed on the importing directory, which fixes the search directories for one scan.
@@ -747,7 +748,7 @@ def _report_check(
     for missing in (p for p in extra if not p.is_dir()):
         raise FileNotFoundError(f"resolve_roots entry is not a directory: {missing}")
     resolver = _Resolver()
-    reads: "dict[Path, _FileReads]" = {}
+    reads: "LateDict[Path, _FileReads]" = LateDict()
 
     def visit(parsed: ParsedFile) -> None:
         key = resolve_cached(parsed.path)
