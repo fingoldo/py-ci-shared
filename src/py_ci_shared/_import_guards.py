@@ -477,7 +477,7 @@ class ModuleReader:
         for alias in node.names:
             if alias.name != "*":
                 # a flag of another file of the repository, else an object, which is true
-                self._bind(alias.asname or alias.name, _Later(functools.partial(self.flag_elsewhere, base + alias.name), TRUE), base + alias.name)
+                self._bind(alias.asname or alias.name, _Later(functools.partial(_flag_elsewhere, self.path, self._foreign, base + alias.name), TRUE), base + alias.name)
 
     def _record(self, imp: ModuleImport) -> None:
         when = imp.when
@@ -746,7 +746,7 @@ class ModuleReader:
             return FALSE
         if isinstance(node, ast.Name):
             return self.names.get(node.id, EITHER)
-        return _Later(functools.partial(self.flag_elsewhere, origin), EITHER) if self._is_imported(node) else EITHER
+        return _Later(functools.partial(_flag_elsewhere, self.path, self._foreign, origin), EITHER) if self._is_imported(node) else EITHER
 
     def _comparison(self, node: ast.Compare) -> Optional[Condition]:
         parts = [self._compared(left, op, right) for left, op, right in zip([node.left, *node.comparators], node.ops, node.comparators)]
@@ -851,13 +851,15 @@ class ModuleReader:
         args = [self.texts(value) for value in call.args]
         named = {keyword.arg: self.texts(keyword.value) for keyword in call.keywords if keyword.arg}
 
+        path, foreign, depth, here = self.path, self._foreign, self._depth + 1, self if local else None  # the reader only where the answer is in its file
+
         def answer() -> Optional[Condition]:
-            reader, _, name = (self, "", origin) if local else self._elsewhere(origin)
+            reader, name = (here, origin) if local else _elsewhere(path, foreign, origin)
             function = reader.functions.get(name) if reader is not None else None
             if reader is None or function is None:
                 return None
             params = [arg.arg for arg in (*function.args.posonlyargs, *function.args.args)]
-            return reader.result_of(function, {**dict(zip(params, args)), **named}, self._depth + 1)
+            return reader.result_of(function, {**dict(zip(params, args)), **named}, depth)
 
         return answer
 
@@ -884,18 +886,19 @@ class ModuleReader:
                 held.append(test)
         return _Later(lambda: _PROBES if any(test.asks() for test in held) else None, EITHER) if held else EITHER
 
-    # -- other files ----------------------------------------------------------------------------------------------------------------------------
 
-    def _elsewhere(self, origin: str) -> "tuple[Optional[ModuleReader], str, str]":
-        """``(reader, module, name)`` of a dotted name that another file of the repository defines."""
-        dots = len(origin) - len(origin.lstrip("."))
-        module, _, name = origin[dots:].rpartition(".")
-        reader = self._foreign(self.path, dots, module) if module or dots else None
-        return reader, module, name
+def _elsewhere(path: Path, foreign: Foreign, origin: str) -> "tuple[Optional[ModuleReader], str]":
+    """The reader of the file of the repository that defines the dotted name *origin* of *path*, and the last part of that name."""
+    dots = len(origin) - len(origin.lstrip("."))
+    module, _, name = origin[dots:].rpartition(".")
+    return foreign(path, dots, module) if module or dots else None, name
 
-    def flag_elsewhere(self, origin: str) -> Optional[Condition]:
-        reader, _, name = self._elsewhere(origin)
-        return reader.names.get(name) if reader is not None else None
+
+def _flag_elsewhere(path: Path, foreign: Foreign, origin: str) -> Optional[Condition]:
+    """What a flag of another file is worth. No method: a reader keeps such a question for each name that its file imports, and one that led back to the reader
+    would keep it, and the syntax tree of each function in the file, until the garbage collector comes."""
+    reader, name = _elsewhere(path, foreign, origin)
+    return reader.names.get(name) if reader is not None else None
 
 
 def _merged(test: Condition, done: dict[str, Condition], other: dict[str, Condition]) -> dict[str, Condition]:

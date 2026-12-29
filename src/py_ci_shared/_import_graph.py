@@ -8,6 +8,7 @@ from __future__ import annotations
 import ast
 import copy
 import functools
+import weakref
 from collections import deque
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
@@ -208,7 +209,7 @@ class Sources:
 
     def take(self, path: Path, source: str, tree: ast.Module) -> None:
         """Note what the file of *tree* loads, read by somebody else. Its guards stay open: a flag of another file is looked up when an environment asks."""
-        reader = read_module(path, source, tree, self.foreign)
+        reader = read_module(path, source, tree, self._foreign())
         self.seed(path, Loads(tuple(reader.imports), frozenset(reader.stubs)))
 
     def settled(self, path: Path, source: str, tree: ast.Module, env_of: "Callable[[Sources], Env]") -> Optional[Loads]:
@@ -242,7 +243,7 @@ class Sources:
             reader = None
             try:
                 source, tree = parse_source(path)
-                reader = read_module(path, source, tree, self.foreign, pytest_file=pytest_file)
+                reader = read_module(path, source, tree, self._foreign(), pytest_file=pytest_file)
             except SourceError as exc:
                 self._unreadable(path, exc)
             while len(self._readers) >= self._KEPT:
@@ -252,7 +253,19 @@ class Sources:
 
     def code(self, path: Path, source: str) -> ModuleReader:
         """The reader of code that stands in no file: *path* is where it would lie. ``SyntaxError`` or ``ValueError`` when it is no Python."""
-        return read_module(path, source, parse_text(source, str(path)), self.foreign)
+        return read_module(path, source, parse_text(source, str(path)), self._foreign())
+
+    def _foreign(self) -> "Callable[[Path, int, str], Optional[ModuleReader]]":
+        """:meth:`foreign` for a reader that is kept here: held weakly, or each reader and its syntax tree would keep these sources, and they the reader."""
+        weak = weakref.ref(self)
+
+        def foreign(path: Path, level: int, module: str) -> Optional[ModuleReader]:
+            sources = weak()
+            if sources is None:
+                raise ReferenceError(f"a guard of {path} was asked after the sources that it was read from were gone")
+            return sources.foreign(path, level, module)
+
+        return foreign
 
     def foreign(self, path: Path, level: int, module: str) -> Optional[ModuleReader]:
         """The reader of the module that *path* names, for a flag that is imported from there."""
@@ -326,18 +339,23 @@ class Loader:
         self._marker = marker
         self._sources = sources
         self._provides = provides
-        self._env = Env(python, system, self.has, False, exact)
+        self._python, self._system, self._exact = python, system, exact
         self._steps: dict[tuple[Path, bool, bool], _Steps] = {}
         self._numbered: dict[tuple[int, bool, bool], _Steps] = {}  # the same by the number of the file
         self._numbers: dict[Path, int] = {}
         self._paths: list[Path] = []
         self._works: dict[Path, Optional[bool]] = {}
 
+    def _env(self, main: bool = False) -> Env:
+        """The environment as a guard sees it. Made for each file and not kept: it leads back to this loader, and an object that holds itself stays in memory
+        with the whole import graph until the garbage collector looks for it."""
+        return Env(self._python, self._system, self.has, main, self._exact)
+
     def env_with(self, sources: Sources) -> Env:
         """The environment of a file that is not run by itself, in which the files that a question leads to are read through *sources*."""
         other = copy.copy(self)
         other._sources, other._steps, other._numbered, other._works = sources, {}, {}, {}
-        return Env(self._env.python, self._env.system, other.has, False, self._env.exact)
+        return other._env()
 
     def load(self, starts: Iterable[Path], *, main: Optional[Path] = None, pytest_files: Iterable[Path] = ()) -> Loading:
         """Load *starts* one after the other. *main* is the one of them that is run, *pytest_files* are read as pytest does."""
@@ -385,7 +403,7 @@ class Loader:
         return self._steps_from(path, main, pytest_file)[:2]
 
     def steps_of(self, path: Path, imports: Iterable[ModuleImport], main: bool = False) -> tuple[list[Needed], list[Path]]:
-        env = self._env if not main else Env(self._env.python, self._env.system, self.has, True, self._env.exact)
+        env = self._env(main)
         needs: list[Needed] = []
         files: list[Path] = []
         for imp in imports:
@@ -405,7 +423,7 @@ class Loader:
             return all_of(self._loads_well(file) for file in own.files) if own.complete else None
         top = imp.module.partition(".")[0]
         if ever_stdlib(top):
-            there = in_stdlib(top, self._env.python, self._env.system)
+            there = in_stdlib(top, self._python, self._system)
             return None if there and imp.names else there  # a name of the standard library can be newer than its module
         return all_of(self._provides(module) for module in asked_for(imp.module, imp.names))
 

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import ast
+import gc
 import json
 import subprocess
 import sys
+import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -13,6 +16,7 @@ import pytest
 from py_ci_shared._core import SourceError
 from py_ci_shared._core.folders import Folders
 from py_ci_shared._import_graph import Loader, ModuleIndex, Sources, chain
+from py_ci_shared._import_guards import read_module
 
 _HAS = "try:\n    import absent_a\n    HAS_A = True\nexcept ImportError:\n    HAS_A = False\n"
 
@@ -268,3 +272,19 @@ def test_an_answer_that_nobody_can_give_does_not_become_a_yes_or_a_no(tmp_path: 
     index = ModuleIndex([root])
     loader = Loader(Sources(index, lambda path, exc: None), index, lambda module: None if module == "absent_a" else False)
     assert not loader.load([root / "pkg/b.py"]).needs
+
+
+def test_a_reader_is_freed_without_the_garbage_collector_although_its_file_imports_names(tmp_path: Path) -> None:
+    source = "from os import path\nfrom .flags import HAS_X\nif HAS_X:\n    import x\ndef work():\n    return path\n"
+    collecting = gc.isenabled()
+    gc.disable()
+    try:
+        tree = ast.parse(source)
+        function = weakref.ref(tree.body[-1])
+        reader = read_module(tmp_path / "a.py", source, tree)
+        imports = reader.imports
+        del tree, reader
+        assert function() is None and [imp.module for imp in imports] == ["os", "flags", "x"]
+    finally:
+        if collecting:
+            gc.enable()

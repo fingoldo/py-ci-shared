@@ -219,10 +219,11 @@ class _Run:
         self._declared_names = _Packages(self.declared, self.name_map, frozenset())
         self._indexes: dict[tuple[Path, ...], ModuleIndex] = {}
         self._everywhere = ModuleIndex([], self._declared_names.is_declared, self._folders)  # in which a flag of another file is looked up
-        self._sources = Sources(self._everywhere, lambda path, exc: self.repo.unreadable(path, exc))
+        # The callbacks below hold what they need and not the run: a run that holds itself stays in memory, with the import graph, after the scan.
+        self._sources = sources = Sources(self._everywhere, self.repo.unreadable)
         self._packages: dict[frozenset[str], _Packages] = {}
         self._loaders: dict[tuple[tuple[Path, ...], Version, Optional[str], frozenset[str]], Loader] = {}
-        self._pytest = PytestReader(self.repo, lambda path: self._sources.reader(path, pytest_file=True))
+        self._pytest = PytestReader(self.repo, lambda path: sources.reader(path, pytest_file=True))
 
     def take(self, path: Path, source: str, tree: ast.Module) -> None:
         self._sources.take(path, source, tree)
