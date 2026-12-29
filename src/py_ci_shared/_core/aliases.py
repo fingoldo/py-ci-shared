@@ -86,6 +86,9 @@ _COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 _CAPTURES = tuple(getattr(ast, name) for name in ("MatchAs", "MatchStar", "MatchMapping") if hasattr(ast, name))
 
 
+_MAY_BIND = frozenset((ast.Assign, ast.NamedExpr, ast.AnnAssign, ast.AugAssign, ast.For, ast.AsyncFor, ast.With, ast.AsyncWith, ast.ExceptHandler, *_CAPTURES))
+
+
 def _runs_in(scope: ast.AST, child: ast.AST, below: Optional[ast.AST]) -> bool:
     """Whether code in *child*, a child of *scope*, runs in the scope that *scope* opens (False when it opens none). *below* is the child of *child* it is
     in."""
@@ -108,6 +111,8 @@ def _scope_params(scope: ast.AST) -> "list[str]":
 
 def _bound_targets(n: ast.AST) -> "list[tuple[ast.AST, Optional[ast.expr]]]":
     """``(target, assigned value or None)`` pairs the node *n* binds (assignment, loop, ``with``, walrus, ``except`` and ``case`` targets)."""
+    if n.__class__ not in _MAY_BIND:
+        return []
     if isinstance(n, (ast.Assign, ast.NamedExpr)):
         return list(assigned(n))
     if isinstance(n, ast.AnnAssign):

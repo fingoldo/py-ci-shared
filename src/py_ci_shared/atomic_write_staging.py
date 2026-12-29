@@ -34,7 +34,7 @@ from ._core.node_index import walk
 from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ParsedFile, ScanResult, child_nodes
 from ._core.markers import has_marker, own_lines
 from ._core.source import spelled_out
-from ._core.shared_helpers import argument, assigned_names
+from ._core.shared_helpers import ASSIGNMENTS, argument, assigned_names
 from ._gate_run import enforce_findings
 from ._core.vocabulary import TEST_DIR_NAMES
 from ._core.perfile import FileCheck, checked_per_file, run_check
@@ -107,7 +107,7 @@ def _assignments(nodes: list[ast.AST]) -> tuple[dict[str, ast.expr], set[str]]:
     """``(name -> last assigned value, names bound as file objects by with/open)``."""
     assigned: dict[str, ast.expr] = {}
     handles: set[str] = set()
-    for node in sorted((n for n in nodes if hasattr(n, "lineno")), key=lambda n: (n.lineno, n.col_offset)):  # type: ignore[attr-defined]
+    for node in sorted((n for n in nodes if isinstance(n, (*ASSIGNMENTS, ast.With, ast.AsyncWith))), key=lambda n: (n.lineno, n.col_offset)):  # type: ignore[attr-defined]
         assigned.update(assigned_names(node))
         if isinstance(node, (ast.With, ast.AsyncWith)):
             for item in node.items:

@@ -9,6 +9,7 @@ import ast
 
 #: The nodes that give a target a value: ``x = v``, ``x: T = v`` and ``(x := v)``. An augmented assignment changes a value and is none of them.
 ASSIGNMENTS = (ast.Assign, ast.AnnAssign, ast.NamedExpr)
+_ASSIGNING = frozenset(ASSIGNMENTS)
 
 
 def _unpacked(target: ast.expr, value: ast.expr) -> list[tuple[ast.expr, ast.expr]]:
@@ -25,6 +26,8 @@ def assigned(node: ast.AST) -> list[tuple[ast.expr, ast.expr]]:
     ``(x := v)``, none for ``x: T`` and for a node that is no assignment. ``a, b = f()`` is one pair with the tuple as its target.
 
     A rule that asks for ``ast.Assign`` alone goes blind, or reports correct code, as soon as somebody annotates the variable."""
+    if node.__class__ not in _ASSIGNING:  # most callers ask about every node of a scope
+        return []
     if isinstance(node, ast.Assign):
         return [pair for target in node.targets for pair in _unpacked(target, node.value)]
     if isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
@@ -49,4 +52,6 @@ def stored_targets(node: ast.AST) -> list[ast.expr]:
 
 def assigned_names(node: ast.AST) -> list[tuple[str, ast.expr]]:
     """The ``(name, value)`` pairs among :func:`assigned`; an attribute, a subscript and an unpacked tuple are left out."""
+    if node.__class__ not in _ASSIGNING:
+        return []
     return [(target.id, value) for target, value in assigned(node) if isinstance(target, ast.Name)]

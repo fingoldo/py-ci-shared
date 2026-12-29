@@ -18,7 +18,7 @@ import ast
 from collections.abc import Iterable, Iterator
 from typing import NamedTuple, Optional, Union
 
-from .node_index import _FIELDS, child_nodes, tree_memo
+from .node_index import _NODE_FIELDS, child_nodes, tree_memo
 
 __all__ = ["SCOPE_TYPES", "Scope", "body_nodes", "iter_scopes", "qualified_functions", "scope_nodes"]
 
@@ -43,19 +43,25 @@ def _own_nodes(opener: _Opener) -> "list[ast.AST]":
     """Nodes that execute in *opener*'s own body; nested function, class and lambda bodies are other scopes (the definition node is kept)."""
     out: "list[ast.AST]" = []
     stack: "list[ast.AST]" = list(opener.body) if isinstance(opener, ast.Module) else list(child_nodes(opener))
-    fields_of, ast_node, scope_types = _FIELDS, ast.AST, SCOPE_TYPES
+    fields_of, push, extend = _NODE_FIELDS, stack.append, stack.extend
     while stack:
         node = stack.pop()
         out.append(node)
-        if isinstance(node, scope_types):
+        if isinstance(node, SCOPE_TYPES):
+            continue
+        fields = fields_of.get(node.__class__)
+        if fields is None:  # a class that ``ast`` does not have
+            extend(child_nodes(node))
             continue
         # ``child_nodes`` inlined: the same children in the same order, without a call and a list per node (every node of every tree passes here)
-        for name in fields_of.get(type(node)) or node._fields:
+        for name in fields:
             value = getattr(node, name, None)
-            if isinstance(value, ast_node):
-                stack.append(value)
-            elif isinstance(value, list):
-                stack.extend([item for item in value if isinstance(item, ast_node)])
+            if value is None:
+                continue
+            if value.__class__ is list:
+                extend(value if None not in value else [item for item in value if item is not None])
+            else:
+                push(value)
     return out
 
 

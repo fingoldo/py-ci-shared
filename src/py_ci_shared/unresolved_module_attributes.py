@@ -130,6 +130,9 @@ class _Binding:
     member: str = ""  # set for ``from module import member``: the alias is ``module.member`` when that is a submodule
 
 
+_ENTERED_IN_PART = frozenset((ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, *_COMPREHENSIONS))
+
+
 def _own_nodes(scope: ast.AST) -> Iterator["tuple[ast.AST, frozenset[str]]"]:
     """Every node of one scope with the comprehension variables shadowing names at that node. A nested def/class/lambda is yielded
     but not entered, except for its decorators, defaults, annotations and bases, which run in this scope."""
@@ -140,7 +143,9 @@ def _own_nodes(scope: ast.AST) -> Iterator["tuple[ast.AST, frozenset[str]]"]:
     while stack:
         node, shadow = stack.pop()
         yield node, shadow
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        if node.__class__ not in _ENTERED_IN_PART:
+            stack.extend([(n, shadow) for n in child_nodes(node)])
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             stack.extend((n, shadow) for n in [*node.decorator_list, node.args, *([node.returns] if node.returns else [])])
         elif isinstance(node, ast.ClassDef):
             stack.extend((n, shadow) for n in [*node.decorator_list, *node.bases, *(k.value for k in node.keywords)])
@@ -153,8 +158,6 @@ def _own_nodes(scope: ast.AST) -> Iterator["tuple[ast.AST, frozenset[str]]"]:
             for gen in node.generators:
                 children.extend([gen.iter, *gen.ifs])
             stack.extend((n, inner) for n in children)
-        else:
-            stack.extend((n, shadow) for n in child_nodes(node))
 
 
 def _param_names(scope: ast.AST) -> set[str]:

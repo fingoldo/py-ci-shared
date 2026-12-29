@@ -6,10 +6,10 @@ import ast
 from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
 from .._core.ast_try import TRY_NODES
-from .._core.shared_helpers import assigned
+from .._core.shared_helpers import ASSIGNMENTS, assigned
 from pathlib import Path
 
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _safe_parse, split_src_lines, walk_nodes
+from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _safe_parse, split_src_lines, walk_nodes
 from .broad_except import _has_log_call, _has_raise, _is_broad_except, _is_log_call, _handler_has_documented_rationale
 
 __all__ = ["DEFAULT_ESCALATION_ATTRS", "scan_log_only_except"]
@@ -92,7 +92,7 @@ def _file_uses_escalation_convention(tree: ast.Module, escalation_attrs: frozens
     branch, which is a method-name signal independent of file-wide scope) since this only needs
     to confirm the naming convention is genuinely IN USE as a collection somewhere, not gate on
     a single handler's own escalation."""
-    for node in walk_tree(tree):
+    for node in nodes_of(tree, ast.Call, ast.AugAssign, *ASSIGNMENTS):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("append", "extend"):
             base = node.func.value
             if isinstance(base, (ast.Attribute, ast.Name)) and _recorded_under(base) in escalation_attrs:

@@ -5,8 +5,9 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-from .._core.shared_helpers import assigned
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, _subscript_index
+from .._core.node_index import nodes_of
+from .._core.shared_helpers import ASSIGNMENTS, assigned
+from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, _subscript_index
 
 __all__ = ["scan_unit_suffix_mismatch"]
 
@@ -129,7 +130,7 @@ def _target_names(node: ast.AST) -> list[str]:
 def _assigned_pairs(tree: ast.AST) -> list[tuple[str, ast.AST, int]]:
     """Every ``(target name, assigned value, line)`` triple in *tree*: assignments, annotated, augmented and keywords."""
     pairs: list[tuple[str, ast.AST, int]] = []
-    for node in walk_tree(tree):
+    for node in nodes_of(tree, ast.Call, ast.AugAssign, *ASSIGNMENTS):
         if isinstance(node, ast.Call):
             # The keyword VALUE's own line, so a multi-line call does not report the opening paren.
             pairs.extend((kw.arg, kw.value, getattr(kw.value, "lineno", node.lineno)) for kw in node.keywords if kw.arg)
