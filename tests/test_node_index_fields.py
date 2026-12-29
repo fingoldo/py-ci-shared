@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import sys
 from pathlib import Path
+from typing import Union
 
 import pytest
 
@@ -64,3 +65,13 @@ def test_the_nodes_of_a_function_are_those_of_a_filtered_walk() -> None:
     for types in ((ast.FunctionDef,), (ast.Call, ast.Name), (ast.expr,), (ast.Await,)):
         assert node_index.nodes_of(function, *types) == [node for node in ast.walk(function) if isinstance(node, types)]
     assert tree in node_index._INDEX and function not in node_index._INDEX
+
+
+def test_a_flag_that_a_later_python_adds_to_a_node_is_not_taken_for_a_child() -> None:
+    """Python 3.15 gave the imports ``is_lazy``, a number, and the walk went on into it."""
+
+    declared = {"flag": int, "one": ast.expr, "many": list[ast.stmt], "maybe": Union[ast.expr, None]}
+    Later = type("Later", (ast.AST,), {"_fields": tuple(declared), "_field_types": declared})
+
+    assert [name for name in (*declared, "unknown") if node_index._declared_plain(Later, name)] == ["flag"]
+    assert "is_lazy" in node_index._PLAIN_FIELDS

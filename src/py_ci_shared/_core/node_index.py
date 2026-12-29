@@ -26,7 +26,7 @@ from array import array
 from collections import deque
 from operator import itemgetter
 from collections.abc import Callable, Hashable, Iterator, Sequence
-from typing import Any, Optional, TypeVar, Union, overload
+from typing import Any, Optional, TypeVar, Union, get_args, overload
 
 T = TypeVar("T")
 _A = TypeVar("_A", bound=ast.AST)
@@ -58,7 +58,7 @@ _FIELDS: "dict[type, tuple[str, ...]]" = {cls: getattr(cls, "_fields", ()) for c
 
 # fields that never hold a node, whatever the class: names, numbers and flags
 _PLAIN_FIELDS = frozenset(
-    {"id", "attr", "arg", "asname", "module", "level", "kind", "type_comment", "simple", "conversion", "is_async", "rest", "kwd_attrs", "lineno", "tag"}
+    {"id", "attr", "arg", "asname", "module", "level", "kind", "type_comment", "simple", "conversion", "is_async", "rest", "kwd_attrs", "lineno", "tag", "is_lazy"}
 )
 # the same for fields whose name holds nodes in another class (``Import.names``, ``TypeAlias.name``, ``Return.value``)
 _PLAIN_IN_CLASS = {
@@ -68,9 +68,17 @@ _PLAIN_IN_CLASS = {
     "Nonlocal": {"names"},
     **{name: {"name"} for name in ("FunctionDef", "AsyncFunctionDef", "ClassDef", "alias", "ExceptHandler", "MatchStar", "MatchAs", "TypeVar", "ParamSpec", "TypeVarTuple")},
 }
+
+
+def _declared_plain(cls: type, name: str) -> bool:
+    """Whether Python itself says that the field holds no node (``_field_types``, Python 3.13): a later version can bring a flag that the lists above do not have."""
+    declared = getattr(cls, "_field_types", {}).get(name)
+    return declared is not None and not any(isinstance(part, type) and issubclass(part, ast.AST) for part in (declared, *get_args(declared)))
+
+
 # node type -> its fields that can hold nodes: half of the fields of a typical tree hold none, and every walk paid for reading them
 _NODE_FIELDS: "dict[type, tuple[str, ...]]" = {
-    cls: tuple(name for name in fields if name not in _PLAIN_FIELDS and name not in _PLAIN_IN_CLASS.get(cls.__name__, ()))
+    cls: tuple(name for name in fields if name not in _PLAIN_FIELDS and name not in _PLAIN_IN_CLASS.get(cls.__name__, ()) and not _declared_plain(cls, name))
     for cls, fields in _FIELDS.items()
     if cls.__module__ in ("ast", "_ast")
 }
