@@ -52,3 +52,15 @@ def test_a_node_class_of_the_caller_is_read_by_its_own_fields() -> None:
 
     inner = ast.Pass()
     assert node_index.child_nodes(Own(name=inner)) == [inner]
+
+
+def test_the_nodes_of_a_function_are_those_of_a_filtered_walk() -> None:
+    """Only a module gets an index by type; a part of it is looked through, and the function itself counts as its first node."""
+    from py_ci_shared._core import node_index
+
+    tree = ast.parse("def f(a, *, b, c=1):\n    def g():\n        return {**a, 'k': f(b)}\n    return g\n")
+    function = tree.body[0]
+    node_index.nodes_of(tree, ast.Call)
+    for types in ((ast.FunctionDef,), (ast.Call, ast.Name), (ast.expr,), (ast.Await,)):
+        assert node_index.nodes_of(function, *types) == [node for node in ast.walk(function) if isinstance(node, types)]
+    assert tree in node_index._INDEX and function not in node_index._INDEX

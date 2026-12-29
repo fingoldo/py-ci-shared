@@ -93,6 +93,26 @@ def _walk(node: ast.AST) -> "Iterator[ast.AST]":
         yield current
 
 
+def _walked(node: ast.AST) -> "list[ast.AST]":
+    """:func:`_walk` as a list, a third faster: a field of ``_NODE_FIELDS`` holds a node, a list of nodes or None, so only a list is told apart, and the list is its own queue."""
+    out: "list[ast.AST]" = [node]
+    push, extend, fields_of = out.append, out.extend, _NODE_FIELDS
+    for current in out:  # grows while it is read
+        fields = fields_of.get(current.__class__)
+        if fields is None:  # a class that ``ast`` does not have
+            extend(child_nodes(current))
+            continue
+        for name in fields:
+            value = getattr(current, name, None)
+            if value is None:
+                continue
+            if value.__class__ is list:
+                extend(value if None not in value else [item for item in value if item is not None])  # ``{**a}`` and ``*, key`` leave a None
+            else:
+                push(value)
+    return out
+
+
 def walk(node: ast.AST) -> "Iterator[ast.AST]":
     """``ast.walk`` with the same breadth-first order, about 1.5x faster: the stdlib version goes through two generator
     layers (``iter_child_nodes`` over ``iter_fields``) per node, and every gate here walks millions of nodes.
@@ -110,9 +130,8 @@ def _descendants(tree: ast.AST) -> "list[ast.AST]":
         hit = _DESCENDANTS.get(tree)
     if hit is not None:
         return hit
-    nodes = _walk(tree)
-    next(nodes)  # the root
-    rest = list(nodes)
+    rest = _walked(tree)
+    del rest[0]  # the root
     with _LOCK:
         _DESCENDANTS[tree] = rest
     return rest
@@ -127,7 +146,17 @@ def child_nodes(node: ast.AST) -> "list[ast.AST]":
     """
     fields = _NODE_FIELDS.get(type(node))
     out: "list[ast.AST]" = []
-    for name in node._fields if fields is None else fields:
+    if fields is not None:  # see _walked
+        for name in fields:
+            value = getattr(node, name, None)
+            if value is None:
+                continue
+            if value.__class__ is list:
+                out.extend(value if None not in value else [item for item in value if item is not None])
+            else:
+                out.append(value)
+        return out
+    for name in node._fields:
         value = getattr(node, name, None)
         if isinstance(value, ast.AST):
             out.append(value)
@@ -243,6 +272,8 @@ def nodes_of(tree: ast.AST, *types: "type[_A]") -> "list[_A]": ...
 def nodes_of(tree: ast.AST, *types: type) -> "list[Any]":
     """Every node of *tree* that is an instance of one of *types*, in ``ast.walk`` order. Subclasses count, as with
     ``isinstance``. The returned list is shared: do not mutate it."""
+    if not isinstance(tree, ast.Module):  # a function or an expression is asked once or twice: numbering its nodes by type costs more than looking at each
+        return [node for node in walk(tree) if isinstance(node, types)]
     by_type = _index(tree)
     hits = [entry for node_type, entry in by_type.items() if issubclass(node_type, types)]
     if isinstance(tree, types):  # the root is walk position 0 and is not stored in the index
