@@ -40,7 +40,7 @@ from typing import Optional, Union
 from ._core.node_index import nodes_of
 from ._core import DEFAULT_EXCLUDE, ImportAliases, iter_files, relative_posix
 from ._core.shared_helpers import argument, name_bindings, text_of, value_behind
-from ._core.source import code_text, text_lines
+from ._core.source import code_text, spelled_out, text_lines
 from ._text_ratchet import DEFAULT_BASELINE_DIR, enforce_findings, is_test_path, normalize_line, record_finding, require_text_floor, text_scan
 from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.scan import record_files_read
@@ -64,27 +64,20 @@ def _is_git_argv(node: ast.expr, tree: ast.Module) -> bool:
     return (text_of(command, tree, unknown="") or "").startswith("git ")
 
 
-def _assigned_sources(source: str, tree: ast.Module) -> dict[str, list[str]]:
-    """``{name: [source of each value assigned to it]}``, so ``env=env`` is judged by what ``env`` was built from."""
-    assigned: dict[str, list[str]] = {}
-    for name, value in name_bindings(tree):
-        assigned.setdefault(name, []).append(code_text(source, value))
-    return assigned
-
-
-def _env_scrubs(env: ast.expr, source: str, assigned: dict[str, list[str]], functions: dict[str, ast.FunctionDef]) -> bool:
-    if isinstance(env, ast.Name):
-        return any(_SCRUBBER.search(text) for text in assigned.get(env.id, []))
+def _env_scrubs(env: ast.expr, source: str, tree: ast.Module) -> bool:
+    if isinstance(env, ast.Name):  # ``env=env`` is judged by what ``env`` was built from
+        return any(_SCRUBBER.search(code_text(source, value)) for name, value in name_bindings(tree) if name == env.id)
+    functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
     # a helper of this module is judged by the environment it builds: its code names GIT_* (audit 37-F27)
     helper = functions.get(getattr(env.func, "id", "")) if isinstance(env, ast.Call) else None
     return bool(_SCRUBBER.search(code_text(source, helper or env)))
 
 
 def _python_spawns(rel: str, source: str, tree: ast.Module, found: dict[str, str]) -> None:
+    if "subprocess" not in spelled_out(source):  # a call of that module names it
+        return
     lines = text_lines(source)
-    assigned = _assigned_sources(source, tree)
     aliases = ImportAliases.from_tree(tree)
-    functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
     calls = sorted((n for n in nodes_of(tree, ast.Call)), key=lambda n: (n.lineno, n.col_offset))
     for node in calls:
         module, _, name = (aliases.qualified_name(node) or "").rpartition(".")
@@ -92,7 +85,7 @@ def _python_spawns(rel: str, source: str, tree: ast.Module, found: dict[str, str
         if command is None or not _is_git_argv(command, tree):
             continue
         env = next((kw.value for kw in node.keywords if kw.arg == "env"), None)
-        if env is not None and _env_scrubs(env, source, assigned, functions):
+        if env is not None and _env_scrubs(env, source, tree):
             continue
         line = lines[node.lineno - 1]
         why = "passes no env=" if env is None else "passes an env that neither drops GIT_* nor calls a scrubbing helper"
