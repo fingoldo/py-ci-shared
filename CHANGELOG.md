@@ -2,6 +2,13 @@
 
 Milestones only; the commit log has the detail. Versions are the release tags (`vX.Y.Z`).
 
+## 1.23.33
+
+- The code audit and the gates of a `SharedPass` take less processor time: the scanners look only at the nodes they judge. The findings are the same.
+- The gates that read files from the git index (line endings, secret shapes) hold one batch of files at a time: 280 MB went down to 49 MB on a repository of 128 MB.
+- `git_child_env` is about twenty times faster on a large test tree.
+- The gates that follow imports free the import graph and the syntax trees behind it as soon as they end.
+
 ## 1.23.32
 
 - New `SharedPass`: the gates of a test folder run over one walk of the files, so each file is parsed once and no tree is kept. See the README.
