@@ -26,7 +26,7 @@ Usage in a consumer's meta test::
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Union
@@ -144,6 +144,22 @@ def _cat_blobs(root: Path, shas: list[str]) -> dict[str, bytes]:
     return out
 
 
+_BLOBS_AT_ONCE = 500
+
+
+def _each_blob(root: Path, blobs: Mapping[str, str]) -> "Iterator[tuple[str, Optional[bytes]]]":
+    """``(path, content)`` for each path of *blobs* (path -> blob id) in path order, None for a blob git does not have.
+
+    One batch of blobs is held at a time: all of mlframe's index is 128 MB, and the answer of git and the contents cut out of it were held together."""
+    paths = sorted(blobs)
+    for start in range(0, len(paths), _BLOBS_AT_ONCE):
+        batch = paths[start : start + _BLOBS_AT_ONCE]
+        contents = _cat_blobs(root, sorted({blobs[path] for path in batch}))
+        for path in batch:
+            yield path, contents.get(blobs[path])
+        del contents  # before the next batch is read
+
+
 def _decodes_as_text(data: bytes) -> bool:
     if b"\0" in data:
         return False
@@ -167,18 +183,14 @@ def index_endings(root: PathLike, *, skip_clean: bool = False) -> list[Endings]:
     verdict = _text_files(base)  # path -> git's eol verdict on the index blob
     ids = {path: sha for path, sha in _blobs(base).items() if path in verdict}
     unread = {path for path in ids if skip_clean and verdict[path] in _CLEAN_VERDICTS}
-    blobs = _cat_blobs(base, sorted({sha for path, sha in ids.items() if path not in unread}))
-    out = []
-    for path in sorted(ids):
-        if path in unread:
-            out.append(Endings(path, 0, 0, 0))
-            continue
-        data = blobs.get(ids[path], b"")
+    out = [Endings(path, 0, 0, 0) for path in unread]
+    for path, content in _each_blob(base, {path: sha for path, sha in ids.items() if path not in unread}):
+        data = content or b""
         if verdict[path] == "-text" and not _decodes_as_text(data):
             continue
         crlf = data.count(b"\r\n")
         out.append(Endings(path, crlf, data.count(b"\n") - crlf, data.count(b"\r") - crlf))
-    return out
+    return sorted(out, key=lambda endings: endings.path)
 
 
 def _grep_blobs(root: Path, *pattern_args: str) -> Optional[set[str]]:
@@ -235,10 +247,9 @@ def _cr_candidate_endings(root: Path) -> Optional[tuple[list[Endings], int]]:
         return None
     verdict = _text_files(root, candidates)
     candidates = [path for path in candidates if path in verdict]
-    data = _cat_blobs(root, sorted({blobs[path] for path in candidates}))
     out: list[Endings] = []
-    for path in candidates:
-        blob = data.get(blobs[path], b"")
+    for path, content in _each_blob(root, {path: blobs[path] for path in candidates}):
+        blob = content or b""
         if verdict[path] == "-text" and not _decodes_as_text(blob):
             continue
         crlf = blob.count(b"\r\n")

@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from py_ci_shared import committed_line_endings
 from py_ci_shared import tracked_secret_shapes as tss
 from py_ci_shared._core import CorpusError, EmptyScanError
 from py_ci_shared._core.config import ConfigError
@@ -348,16 +349,33 @@ def test_the_prefilter_reads_only_the_blobs_that_can_match_and_counts_the_rest_l
     repo = _repo(tmp_path, files)
     shapes = {"or": "sk-or-v1-[0-9a-f]{32,}"}
     read: "list[int]" = []
-    real = tss._cat_blobs
-    monkeypatch.setattr(tss, "_cat_blobs", lambda root, shas: read.append(len(shas)) or real(root, shas))
+    real = committed_line_endings._cat_blobs
+    monkeypatch.setattr(committed_line_endings, "_cat_blobs", lambda root, shas: read.append(len(shas)) or real(root, shas))
     fast = tss.scan_tracked_secret_shapes(repo, shapes=shapes, max_bytes=10000, min_files=0)
-    monkeypatch.setattr(tss, "_prefiltered_contents", lambda *a, **k: None)
+    monkeypatch.setattr(tss, "_prefiltered_blobs", lambda *a, **k: None)
     full = tss.scan_tracked_secret_shapes(repo, shapes=shapes, max_bytes=10000, min_files=0)
     assert [(f.path, f.line, f.key) for f in fast.findings] == [(f.path, f.line, f.key) for f in full.findings]
     assert {f.path for f in fast.findings} == {"hit.py", "late_nul.bin"}
     assert fast.summary() == full.summary()
     assert (fast.skipped_binary, fast.skipped_large) == (1, 1)
     assert read[0] <= 3 and read[0] < read[-1] / 4  # the NUL holders, then the candidates; the full read took every blob
+
+
+def test_a_full_read_holds_one_batch_of_blobs_at_a_time(tmp_path, monkeypatch):
+    """When git cannot prefilter, every blob is read: the whole index at once took 180 MB on a large repository."""
+    files = {f"f{i}.py": f"x = {i}\n".encode() for i in range(9)}
+    files["f7.py"] = files["copy.py"] = f'TOKEN = "sk-or-v1-{"0f" * 20}"\n'.encode()
+    repo = _repo(tmp_path, files)
+    asked: "list[int]" = []
+    real = committed_line_endings._cat_blobs
+    monkeypatch.setattr(committed_line_endings, "_cat_blobs", lambda root, shas: asked.append(len(shas)) or real(root, shas))
+    monkeypatch.setattr(committed_line_endings, "_BLOBS_AT_ONCE", 4)
+    monkeypatch.setattr(tss, "_prefiltered_blobs", lambda *a, **k: None)
+    report = tss.scan_tracked_secret_shapes(repo, shapes={"or": "sk-or-v1-[0-9a-f]{32,}"})
+    assert [f.path for f in report.findings] == ["copy.py", "f7.py"]
+    assert report.scanned == 10 and not report.unreadable
+    assert asked == [4, 4, 2]
+    assert [e.path for e in committed_line_endings.index_endings(repo)] == sorted(files)
 
 
 @pytest.mark.parametrize("encoding", ["utf-16", "utf-32"])
