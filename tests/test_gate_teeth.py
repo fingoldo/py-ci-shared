@@ -264,6 +264,7 @@ CORPUS_SCAN_EXEMPT_REASONS: dict[str, str] = {
     "deferred_entries": "returns counts, not a verdict: there is no violation to seed, and test_deferred_entries.py pins each form it counts",
     "gate_population_canary": "judges the gate modules of a consumer by importing them; test_gate_population_canary.py seeds both outcomes",
     "flutter_gates_adopted": "lists files only to see which kinds of file a Flutter repository has",
+    "package_doctests": "imports the modules of a package and runs their examples; test_package_doctests.py seeds a failing one",
     "dart_doc_examples": "it compiles with the Dart SDK, which this suite does not have; test_dart_doc_examples.py plays the analyzer",
     "cuda_kernel_sources": "returns the kernel source texts of a package as a mapping, not a verdict: there is no violation to seed, and test_cuda_kernel_sources.py pins each source shape it reads and the ones it must not",
     "config_getattr_default_parity": "its input is live pydantic schema classes; the corpus helper only locates the source files that read them",
