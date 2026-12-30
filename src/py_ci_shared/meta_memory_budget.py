@@ -40,6 +40,7 @@ from typing import Any, Optional
 import pytest
 
 from ._core import lockstep, source, visit_cache
+from ._core.paths import os_functions, replace_function
 
 __all__ = [
     "DiskBudget",
@@ -202,9 +203,8 @@ class DiskQuestions:
         self._root = _folder(os.path.abspath(root))
         self.noting = False
         self.files: "dict[str, set[str]]" = {}
-        for owner, names in ((os, _QUESTIONS), (os.path, _PATH_QUESTIONS)):
-            for name in names:
-                setattr(owner, name, self._noted(getattr(owner, name)))
+        for owner, name in [*os_functions(_QUESTIONS), *((os.path, name) for name in _PATH_QUESTIONS)]:
+            replace_function(owner, name, self._noted(getattr(owner, name)))
         sys.addaudithook(lambda event, args: self._note(args[0]) if self.noting and event == "open" else None)
 
     def _noted(self, real: "Callable[..., Any]") -> "Callable[..., Any]":

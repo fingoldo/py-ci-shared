@@ -16,6 +16,7 @@ from test_gate_teeth import CANARIES, CANARY_DIR, _materialize, _outcome
 
 from py_ci_shared._core import clear_parse_cache
 from py_ci_shared._core.lockstep import SharedPass
+from py_ci_shared._core.paths import os_functions, replace_function
 
 _MODULE = '''"""Module {n} of the pack."""
 
@@ -217,16 +218,16 @@ class Counted:
     @contextlib.contextmanager
     def within(self, folder: Path) -> "Iterator[None]":
         self.asked, self.who = Counter(), Counter()
-        replaced = [(os, name, getattr(os, name)) for name in _QUESTIONS] + [(os.path, name, getattr(os.path, name)) for name in _PATH_QUESTIONS]
+        replaced = [(owner, name, getattr(owner, name)) for owner, name in os_functions(_QUESTIONS)] + [(os.path, name, getattr(os.path, name)) for name in _PATH_QUESTIONS]
         for owner, name, real in replaced:
-            setattr(owner, name, self._noting(real))
+            replace_function(owner, name, self._noting(real))
         self._below = os.path.normcase(os.fspath(folder))
         try:
             yield
         finally:
             self._below = ""
             for owner, name, real in replaced:
-                setattr(owner, name, real)
+                replace_function(owner, name, real)
 
 
 def alone(gate: str, corpus: Path) -> Any:

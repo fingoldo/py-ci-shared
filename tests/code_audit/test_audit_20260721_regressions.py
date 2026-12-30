@@ -112,13 +112,14 @@ def test_registry_register_scanner_rejects_collision():
 
     with pytest.raises(ValueError):
         register_scanner("mutable_default", _dummy)
-    assert get_scanners()["mutable_default"] is not _dummy
+    built_in = get_scanners()["mutable_default"]  # not the name imported above: conftest.py puts a wrapper there, which later tests must not get
+    assert built_in is not _dummy
 
     register_scanner("mutable_default", _dummy, allow_override=True)
     try:
         assert get_scanners()["mutable_default"] is _dummy
     finally:
-        register_scanner("mutable_default", scan_mutable_defaults, allow_override=True)
+        register_scanner("mutable_default", built_in, allow_override=True)
 
 
 def test_duplicate_conditions_not_flagged_for_impure_bare_function_retry(tmp_path: Path):

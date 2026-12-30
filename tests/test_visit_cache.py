@@ -21,6 +21,7 @@ from py_ci_shared._core import scan, visit_cache
 from py_ci_shared._core.cache_files import user_cache_dir
 from py_ci_shared._core.lockstep import SharedPass
 from py_ci_shared._core.packed import FactLog, FileFacts, LateDict
+from py_ci_shared._core.paths import os_functions
 from py_ci_shared._core.perfile import FileCheck, run_check, run_checks
 from py_ci_shared._core.source import read_bytes_cached
 from py_ci_shared._core.visit_state import Collected, NotSeparable
@@ -273,9 +274,13 @@ def test_a_visit_that_asks_for_another_file_is_not_remembered(tmp_path):
 
 
 def test_the_questions_of_the_os_module_are_put_back(tmp_path):
-    before = (os.stat, os.path.exists, os.getenv)
+    def now() -> "list[Any]":
+        return [getattr(owner, name) for owner, name in os_functions(("stat", "lstat"))] + [os.path.exists, os.path.realpath, os.getenv]
+
+    before = now()
     _run(_corpus(tmp_path), all=_all_kinds)
-    assert (os.stat, os.path.exists, os.getenv) == before
+    assert now() == before
+    assert (tmp_path / "corpus").parent.stat() == os.stat(tmp_path)
 
 
 def test_a_failing_check_fails_every_time_and_leaves_the_others_right(tmp_path):
@@ -784,3 +789,52 @@ def test_a_visit_that_failed_once_is_remembered_when_it_works(tmp_path, parsed):
     first = _run(root, divides=divides)
     parsed.clear()
     assert _run(root, divides=divides) == first and parsed == []
+
+
+def test_an_effect_that_another_module_decides_is_remembered_and_follows_that_module(tmp_path, monkeypatch):
+    """Whether ``execute(sql)`` is a driver's or the repository's own function stands in the file that it is imported from: the visit read that file, so the
+    check of a repository with one such import was not remembered at all."""
+    from py_ci_shared.effect_assertion_parity import assert_repo_effects_are_asserted
+
+    refused: "list[str]" = []
+    save = visit_cache.VisitCache.save
+    monkeypatch.setattr(visit_cache.VisitCache, "save", lambda self: (save(self), refused.extend(self.without.values()))[0])
+    for folder in ("src/pkg", "tests"):
+        (tmp_path / folder).mkdir(parents=True)
+    _write(tmp_path / "pyproject.toml", '[project]\nname = "pkg"\nversion = "1"\n')
+    _write(tmp_path / "src/pkg/__init__.py", "")
+    _write(tmp_path / "src/pkg/_common.py", "def execute(sql):\n    return sql\n")
+    _write(tmp_path / "src/pkg/store.py", "from pkg._common import execute\n\ndef save(row):\n    execute('INSERT INTO t VALUES (1)')\n")
+    _write(tmp_path / "tests/test_store.py", "from pkg.store import save\n\ndef test_save():\n    assert save(1) is None\n")
+
+    def said() -> str:
+        outcome = run_checks({"effects": lambda: assert_repo_effects_are_asserted.per_file(tmp_path)})["effects"]
+        return str(outcome.error or outcome.value)
+
+    assert [said(), said()] == ["2", "2"]
+    _write(tmp_path / "src/pkg/_common.py", "from psycopg2.extras import execute_values as execute\n")
+    assert "store.py calls `execute(...)`" in said()
+    assert not refused
+
+
+def test_the_modules_without_a_doctest_are_read_once_and_not_in_the_next_run(tmp_path, monkeypatch):
+    from py_ci_shared import package_doctests
+
+    root = tmp_path / "dtremembered"
+    root.mkdir()
+    for index in range(3):
+        _write(root / f"m{index}.py", f"value = {index}\n")
+    _write(root / "__init__.py", 'def one():\n    """\n    >>> one()\n    1\n    """\n    return 1\n')
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(visit_cache, "MANY_FILES", 1)
+    looked: "list[str]" = []
+    real = package_doctests.read_bytes_cached
+    monkeypatch.setattr(package_doctests, "read_bytes_cached", lambda path: (looked.append(Path(path).name), real(path))[1])
+    try:
+        assert package_doctests.run_package_doctests("dtremembered") == (1, [], [])
+        assert sorted(looked) == ["__init__.py", "m0.py", "m1.py", "m2.py"]
+        looked.clear()
+        assert package_doctests.run_package_doctests("dtremembered") == (1, [], [])
+        assert looked == []
+    finally:
+        sys.modules.pop("dtremembered", None)

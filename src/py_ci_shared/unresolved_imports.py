@@ -196,6 +196,7 @@ class ModuleIndex:
         self._literal_all: dict[str, set[str]] = {}
         self._package_roots = [Path(p) for p in (package_roots or roots)]
         self._dotted_names: dict[Path, Optional[str]] = {}
+        self.real: dict[Path, Path] = {}  # each file whose dotted name was asked, resolved
         self._resolved_roots: Optional[list[Path]] = None  # resolved once, not once per file and root
         #: ``(path, "line: kind: message")`` for every file under the roots that could not be read or parsed. Its
         #: module is known to exist but its names are not, so imports from it are not judged.
@@ -295,7 +296,7 @@ class ModuleIndex:
         resolved: Optional[Path] = None
         for base in self._resolved_roots:
             if resolved is None:
-                resolved = resolve_cached(path)  # the file is resolved on first use, so a run with no roots makes no call
+                resolved = self.real[path] = resolve_cached(path)  # the file is resolved on first use, so a run with no roots makes no call
             quick = _prefix_relative(str(resolved), str(base))
             if quick is None and not resolved.is_relative_to(base):
                 continue
@@ -500,7 +501,7 @@ def _scan_check(
         seen_unparsed: set[str] = set()
         for path in listed:
             importing = index._dotted(path) or ""
-            resolved = resolve_cached(path)
+            resolved = index.real.get(path) or resolve_cached(path)
             if resolved in unparsed:
                 if allow_unparsed:
                     continue
@@ -538,7 +539,7 @@ def _index_check(index: ModuleIndex, roots: Sequence[Path]) -> FileCheck:
         for path, dotted in listed:
             if dotted is None:
                 continue
-            resolved = resolve_cached(path)
+            resolved = index.real.get(path) or resolve_cached(path)
             if resolved in unparsed:
                 problem = unparsed[resolved]
                 index._add_unparsed(path, dotted, f"{(problem.line if problem.line is not None else 1)}: {problem.kind}: {problem.message}")

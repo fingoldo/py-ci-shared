@@ -14,30 +14,44 @@ import importlib
 import importlib.util
 import logging
 import pkgutil
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
+from pathlib import Path
 from types import ModuleType
+from typing import Optional
+
+from ._core.source import read_bytes_cached
+from ._core.visit_cache import facts_of_files
 
 logger = logging.getLogger(__name__)
 
 __all__ = ["assert_package_doctests_pass", "run_package_doctests"]
 
 
-def _has_example(module_name: str) -> bool:
-    """True unless the module's source is readable and contains no ``>>>`` prompt (then there is nothing to run)."""
+def _source_of(module_name: str) -> Optional[Path]:
+    """The Python file of a module, None when it has none or the module is not found."""
     try:
         spec = importlib.util.find_spec(module_name)
     except (ImportError, ValueError) as exc:
         logger.warning("module spec could not be found, doctests assumed present: %s", type(exc).__name__)
-        return True
+        return None
     origin = getattr(spec, "origin", None) if spec is not None else None
-    if not origin or not origin.endswith(".py"):
-        return True
+    return Path(origin) if origin and origin.endswith(".py") else None
+
+
+def _shows_a_prompt(path: Path) -> bool:
     try:
-        with open(origin, encoding="utf-8", errors="replace") as fh:
-            return ">>>" in fh.read()
+        return b">>>" in read_bytes_cached(path)
     except OSError as exc:
         logger.warning("module source could not be read, doctests assumed present: %s", type(exc).__name__)
         return True
+
+
+def _with_examples(names: "Sequence[str]") -> "list[str]":
+    """*names* without the modules whose source is readable and contains no ``>>>`` prompt: there is nothing to run in them."""
+    sources = {name: _source_of(name) for name in names}
+    files = list(dict.fromkeys(path for path in sources.values() if path is not None))
+    shown = dict(zip(files, facts_of_files(files, _shows_a_prompt, "package_doctests")))
+    return [name for name, path in sources.items() if path is None or shown[path]]
 
 
 def _under(name: str, prefix: str) -> bool:
@@ -82,9 +96,7 @@ def run_package_doctests(
     attempted = 0
     failures: list[str] = []
     unimportable: list[str] = [f"{name}: cannot walk (import failed)" for name in unwalkable if not skipped(name)]
-    for name in names:
-        if skipped(name) or not _has_example(name):
-            continue
+    for name in _with_examples([name for name in names if not skipped(name)]):
         try:
             module = importlib.import_module(name)
         except Exception as exc:  # an unimportable module is another check's problem, but it is reported

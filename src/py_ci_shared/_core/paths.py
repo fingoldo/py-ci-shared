@@ -6,14 +6,16 @@ from __future__ import annotations
 
 import logging
 import os
+import pathlib
 import stat
+from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional, Union
+from typing import TYPE_CHECKING, Any, Optional, Union
 
 if TYPE_CHECKING:
     from .folders import Listing
 
-__all__ = ["exists_exact_case", "is_junction"]
+__all__ = ["exists_exact_case", "is_junction", "os_functions", "replace_function"]
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +53,18 @@ def exists_exact_case(path: Union[str, "os.PathLike[str]"], root: Optional[Union
             return False
         current = current / part
     return True
+
+
+def os_functions(names: "Iterable[str]") -> "list[tuple[Any, str]]":
+    """Where Python looks up these functions of ``os``: there, and before Python 3.11 also in a class of ``pathlib`` that took them when it was imported,
+    so that ``Path.stat`` and ``Path.is_file`` do not see a function put into ``os`` later."""
+    accessor = getattr(pathlib, "_NormalAccessor", None)
+    return [(owner, name) for name in names for owner in (os, accessor) if owner is not None and hasattr(owner, name)]
+
+
+def replace_function(owner: Any, name: str, function: "Callable[..., Any]") -> None:
+    """Put *function* at a place that :func:`os_functions` named, or put the old one back; a class would hand a plain function its instance."""
+    setattr(owner, name, staticmethod(function) if isinstance(owner, type) else function)
 
 
 def is_junction(path: str) -> bool:

@@ -196,11 +196,15 @@ def _binds_a_module(repo_root: Path, module_path: Path, node: ast.ImportFrom, na
     return any(target.with_suffix(".py").is_file() or (target / "__init__.py").is_file() for target in targets)
 
 
+def _files_imported_from(repo_root: Path, module_path: Path, node: ast.ImportFrom) -> "list[Path]":
+    """The files of this repository that ``from <node.module> import ...`` in *module_path* may read."""
+    return [file for base in _import_bases(repo_root, module_path, node) for file in (base.with_suffix(".py"), base / "__init__.py") if file.is_file()]
+
+
 def _binds_an_own_function(repo_root: Path, module_path: Path, node: ast.ImportFrom, name: str) -> bool:
     """Whether ``from <node.module> import <name>`` in *module_path* names a function that a module of this repository DEFINES. One that the module got from a
     driver is the driver's."""
-    files = [file for base in _import_bases(repo_root, module_path, node) for file in (base.with_suffix(".py"), base / "__init__.py") if file.is_file()]
-    trees = [tree for tree in map(_tree, files) if tree is not None]
+    trees = [tree for tree in map(_tree, _files_imported_from(repo_root, module_path, node)) if tree is not None]
     return any(isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name == name for tree in trees for stmt in tree.body)
 
 
@@ -240,7 +244,8 @@ class _LazyLocalModules:
 class _Performed:
     """The effects that the calls of one module have."""
 
-    def __init__(self, tree: ast.Module, path: Path, effects: Collection[str], repo_root: Optional[Path]) -> None:
+    def __init__(self, tree: ast.Module, path: Path, effects: Collection[str], repo_root: Optional[Path], own_files: "Optional[set[Path]]" = None) -> None:
+        self.own_files = own_files
         self.tree, self.path, self.effects, self.repo_root = tree, path, frozenset(effects), repo_root
         self.aliases = ImportAliases.from_tree(tree)
         self.defined_here = {node.name for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef) if node.name in effects}
@@ -286,6 +291,9 @@ class _Performed:
             return False
         statements = [node for node in import_statements(self.tree) if isinstance(node, ast.ImportFrom)]
         found = [(node, alias.name) for node in statements for alias in node.names if (alias.asname or alias.name) == local]
+        if self.own_files is not None:  # the visit of one file: which other files say so is noted, and the call counts until they are read
+            self.own_files.update(file for node, _ in found for file in _files_imported_from(self.repo_root, self.path, node))
+            return False
         return any(_binds_an_own_function(self.repo_root, self.path, node, name) for node, name in found)
 
     def _is_own(self, base: ast.expr, name: str) -> bool:
@@ -332,7 +340,9 @@ def _spelled_in_code(tree: ast.Module) -> "set[str]":
     return spelled
 
 
-def _performs(path: Path, effects: Sequence[str], *, repo_root: Optional[Path] = None, tree: Optional[ast.Module] = None) -> set[str]:
+def _performs(
+    path: Path, effects: Sequence[str], *, repo_root: Optional[Path] = None, tree: Optional[ast.Module] = None, own_files: "Optional[set[Path]]" = None
+) -> set[str]:
     """Effects this module performs, as method calls: ``conn.commit()``, ``cur.execute(sql)``.
 
     ``execute`` is also an ordinary word. A module that DEFINES ``def execute(...)`` -- a GraphQL
@@ -351,6 +361,8 @@ def _performs(path: Path, effects: Sequence[str], *, repo_root: Optional[Path] =
     A read is not an effect: an execute-like call whose statement is a SQL literal that only reads (``SELECT``,
     ``WITH ... SELECT``, ``SHOW``) or a ``select(...)`` construct is skipped. A statement built at run time (an
     f-string that starts with a variable, a parameter) cannot be read, so it still counts.
+
+    With *own_files* no other file is read: a function imported from this repository counts as an effect, and the files that may define it are put there.
     """
     if tree is None:
         tree = _tree(path)
@@ -358,7 +370,7 @@ def _performs(path: Path, effects: Sequence[str], *, repo_root: Optional[Path] =
             return set()
     if _spelled_in_code(tree).isdisjoint(effects):
         return set()
-    performed = _Performed(tree, path, effects, repo_root)
+    performed = _Performed(tree, path, effects, repo_root, own_files)
     return {effect for node in nodes_of(tree, ast.Call) for effect in performed.of(node)}
 
 
@@ -703,6 +715,7 @@ def _unasserted_effects(
     judged, wanted, broken = tuple(sorted(modules.items())), tuple(effects), tuple(sorted(seen.unparsed.items()))
     helpers = helpers_of(seen.helper_files, wanted, repo_root) if judged else Known()
     read = dict.fromkeys(there[rel] for module, tests in judged for rel in (module, *tests) if rel in there)
+    read.update(dict.fromkeys(file for module, files in seen.own_files if module in modules for file in files))
     return remembered_over(list(read), lambda: _problems(repo_root, judged, wanted, allow_unparsed, helpers, broken), repo_root)
 
 
@@ -800,8 +813,10 @@ class _Seen:
     files: "list[Path]" = field(default_factory=list)
     collected: "set[Path]" = field(default_factory=set)
     records: "MutableMapping[Path, list[_ImportRecord]]" = field(default_factory=LateDict)
-    #: The modules, relative to the repository, that perform an effect.
+    #: The modules, relative to the repository, that perform an effect, or call a function of its name that they import from the repository.
     effectful: "set[str]" = field(default_factory=set)
+    #: Such a module and the files that may define the function.
+    own_files: "list[tuple[str, tuple[Path, ...]]]" = field(default_factory=list)
     helper_files: "list[Told]" = field(default_factory=list)
     unparsed: "dict[str, str]" = field(default_factory=dict)
 
@@ -847,8 +862,11 @@ def _look_check(repo_root: Path, effects: Sequence[str]) -> FileCheck:
             seen.collected.add(path)
         elif is_test_path(rel) or any(word in parsed.source for word in _LOOKS):
             seen.helper_files.append(told_by(path, rel, tree, parsed.words, effects, beside_tests=is_test_path(rel)))
-        if not parsed.words.isdisjoint(effects) and _performs(path, effects, repo_root=repo_root, tree=tree):
+        own_files: "set[Path]" = set()
+        if not parsed.words.isdisjoint(effects) and _performs(path, effects, repo_root=repo_root, tree=tree, own_files=own_files):
             seen.effectful.add(rel)
+            if own_files:
+                seen.own_files.append((rel, tuple(sorted(own_files))))
 
     def finish(scan: ScanResult) -> _Seen:
         for bad in scan.unparsed:

@@ -45,6 +45,7 @@ from .folders import Listing
 from .inputs import REFRESH_SETTINGS, TOOL_SETTINGS, collect_inputs, environment_identity, interpreter_identity
 from .lockstep import in_step, once_in_step, paced, visiting
 from .packed import dumps
+from .paths import os_functions, replace_function
 from .source import READ_EVENT, SourceReadError, read_ahead, read_bytes_cached
 from .visit_identity import INSTALLED, CodeDigests, Identity
 from .visit_state import AskedNames, Collected, NotSeparable
@@ -140,19 +141,18 @@ class _Watch:
             sys.addaudithook(lambda event, args: self._note(event, args[0] if args else None) if self._file is not None and event in _LOOKS_OUTSIDE else None)
         self._walks += 1
         if self._walks == 1:
-            self._replaced = [(os, name, getattr(os, name)) for name in _ASKED + _THERE]
+            self._replaced = [(owner, name, getattr(owner, name)) for owner, name in os_functions(_ASKED + _THERE)]
             self._replaced += [(os.path, name, getattr(os.path, name)) for name in _ASKED_PATH + _THERE_PATH]
-            real = os.path.realpath
-            self._replaced.append((os.path, "realpath", real))
+            self._replaced.append((os.path, "realpath", os.path.realpath))
             for owner, name, real in self._replaced:
-                setattr(owner, name, self._noting(name, real) if name != "realpath" else self._silent(real))
+                replace_function(owner, name, self._noting(name, real) if name != "realpath" else self._silent(real))
         try:
             yield
         finally:
             self._walks -= 1
             if not self._walks:
                 for owner, name, real in self._replaced:
-                    setattr(owner, name, real)
+                    replace_function(owner, name, real)
 
     def _silent(self, real: "Callable[..., Any]") -> "Callable[..., Any]":
         """*real* without a note of the ``lstat`` calls that it makes on POSIX: which name a path has says nothing about what is in a file."""
