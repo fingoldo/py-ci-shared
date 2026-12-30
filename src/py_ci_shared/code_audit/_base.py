@@ -11,19 +11,21 @@ from fnmatch import fnmatch
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from typing import Optional
 
 from .._core.lockstep import in_step, once_in_step, paced
-from .._core.corpus import git_ignored, one_path, refuse_unlistable, relative_posix
+from .._core.corpus import _prefix_relative, git_ignored, one_path, refuse_unlistable, relative_posix
 from .._core.errors import CorpusError
 from .._core.markers import marker_texts
-from .._core.node_index import child_nodes, walk as walk_nodes
+from .._core.node_index import child_nodes as child_nodes, walk as walk_nodes  # the scanners take both from here
 from .._core.shared_helpers import argument, final_name, constant_of, is_test_path, module_statements, stored_targets
-from .._core.source import SourceParseError, SourceReadError, parse_file, read_bytes_cached
+from .._core.source import SourceParseError, SourceReadError, parse_file, parse_source, read_bytes_cached, spelled_out, stat_once, words_of
+from .._core.visit_cache import visit_files
 from .._core.node_index import dotted_name as dotted_name  # the one copy lives in _core
 from .._core import ImportAliases, nodes_of
 from .._core.aliases import file_in_tree as file_in_tree  # the scanners look a module up through this module
+from .._core.scopes import function_nodes
 
 # Parse trees live in ONE cache, ``_core.source`` (see ``_safe_parse``); this module keeps only the source-line cache below.
 
@@ -167,6 +169,31 @@ def setattr_names(tree: ast.Module) -> "set[str]":
     return {name.value for name in named if name is not None and isinstance(name.value, str)}
 
 
+def _is_namespace(node: ast.AST) -> bool:
+    """``anything.__dict__`` or ``vars(anything)``: the mapping that holds the attributes of an object."""
+    if isinstance(node, ast.Attribute):
+        return node.attr == "__dict__"
+    return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "vars" and len(node.args) == 1
+
+
+def names_put_into_dict(tree: ast.Module) -> "set[str]":
+    """The attribute names that *tree* binds in the namespace of an object: ``x.__dict__["name"] = v``, ``vars(x).update(name=v)``, ``.setdefault("name", v)``."""
+    keys: "list[Optional[ast.expr]]" = [
+        node.slice for node in nodes_of(tree, ast.Subscript) if isinstance(node.ctx, ast.Store) and _is_namespace(node.value)  # type: ignore[misc]
+    ]
+    names: set[str] = set()
+    for call in nodes_of(tree, ast.Call):
+        if not isinstance(call.func, ast.Attribute) or call.func.attr not in ("update", "setdefault") or not _is_namespace(call.func.value):
+            continue
+        if call.func.attr == "setdefault":
+            keys += call.args[:1]
+        else:
+            names.update(keyword.arg for keyword in call.keywords if keyword.arg is not None)
+            keys += [key for given in call.args if isinstance(given, ast.Dict) for key in given.keys]
+    named = (constant_of(key, tree) for key in keys)
+    return names | {name.value for name in named if name is not None and isinstance(name.value, str)}
+
+
 def module_level_names(tree: "ast.Module | ast.ClassDef") -> "frozenset[str]":
     """Every name bound at module scope, or in the body of a class: assignments, imports, and def/class names.
 
@@ -222,7 +249,15 @@ def _iter_py_files(root: Path, exclude_dirs: frozenset[str]) -> Iterable[Path]:
     return paced(_walk_py_files(root, exclude_dirs), lambda path: path)
 
 
-def _walk_py_files(root: Path, exclude_dirs: frozenset[str]) -> Iterable[Path]:
+def each_py_file(root: Path, exclude_dirs: frozenset[str], visit: "Callable[[Path], None]") -> None:
+    """Call *visit* for each of the files of :func:`_iter_py_files`; in a shared pass only for those that changed since the last one.
+
+    *visit* is a function in the scanner that adds what it finds to the lists, sets and dictionaries of the scanner, and does not look at what is there: what it
+    added for a file is remembered (``_core.visit_cache``). What needs two files is worked out after the call."""
+    visit_files(_walk_py_files(root, exclude_dirs), visit, root)
+
+
+def _walk_py_files(root: Path, exclude_dirs: frozenset[str]) -> "tuple[Path, ...]":
     """The files of :func:`_find_py_files`: one list for all the scanners of a shared pass, looked for again on every call outside of one.
 
     Eighty scanners that each kept their own list of mlframe's 4,181 modules took 200 MB for it."""
@@ -253,17 +288,30 @@ def _find_py_files(root: Path, exclude_dirs: frozenset[str]) -> Iterable[Path]:
     # order. NOT memoised across calls outside a shared pass: a scanner's own test writes a file into a tmp
     # tree and rescans within one process, and a stale file list would silently miss it.
     require_folder(root)
-    candidates: dict[str, Path] = {}
+    candidates: dict[str, str] = {}
     above = len(os.fspath(root))
     for dirpath, dirnames, filenames in os.walk(root, onerror=refuse_unlistable(root)):
         dirnames[:] = [d for d in dirnames if d not in exclude_dirs]
         folder = dirpath[above:].replace(os.sep, "/").strip("/")
         for name in filenames:
-            path = Path(dirpath) / name
+            path = os.path.join(dirpath, name)
             if name.lower().endswith(_PY_EXTS) or _is_python_script(path, name):
                 candidates[f"{folder}/{name}" if folder else name] = path
     ignored = git_ignored(root, candidates)
-    yield from map(one_path, sorted((path for name, path in candidates.items() if name not in ignored), key=lambda p: p.as_posix()))
+    yield from map(one_path, sorted((path for name, path in candidates.items() if name not in ignored), key=lambda p: p.replace(os.sep, "/")))
+
+
+_last_rel: "list[tuple[Optional[Path], Optional[Path], str]]" = [(None, None, "")]
+
+
+def _rel(py: Path, root: Path) -> str:
+    """*py* below *root* with forward slashes: a hundred scanners ask it of the same file one after another, so the last answer is kept."""
+    path, base, rel = _last_rel[0]
+    if path is not py or base is not root:
+        inside = _prefix_relative(os.fspath(py), os.fspath(root))
+        rel = py.relative_to(root).as_posix() if inside is None else inside
+        _last_rel[0] = (py, root, rel)
+    return rel
 
 
 def require_folder(root: Path) -> None:
@@ -282,16 +330,28 @@ def not_ignored(root: Path, paths: Iterable[Path]) -> "list[Path]":
 _SHEBANG_PYTHON = re.compile(rb"^#!.*\bpython[0-9.]*\b")
 
 
-def _is_python_script(path: Path, name: str) -> bool:
+def _is_python_script(path: str, name: str) -> bool:
     """An extensionless file whose first line is a ``python`` shebang (``bin/deploy``): shipped Python with no suffix to match."""
     if "." in name:
         return False
     try:
-        with path.open("rb") as fh:
+        with open(path, "rb") as fh:
             first = fh.readline(256)
     except OSError:
         return False
     return bool(_SHEBANG_PYTHON.match(first.removeprefix(b"\xef\xbb\xbf")))
+
+
+def _holds_all(py: Path, *texts: str) -> bool:
+    """Whether the source holds each of *texts* in any case. For a rule about SQL: most files hold none, and
+    putting their strings together to see that is the dear part."""
+    source = spelled_out(parse_source(py)[0]).lower()
+    return all(text in source for text in texts)
+
+
+def _words(py: Path, tree: ast.Module) -> "frozenset[str]":
+    """Every word of the file *tree* was parsed from: a rule whose names are not among them has nothing to look for there."""
+    return words_of(tree, parse_source(py)[0])
 
 
 def _safe_parse(path: Path) -> Optional[ast.Module]:
@@ -348,7 +408,7 @@ def _read_src_lines(path: Path) -> list[str]:
     ``_line_text``), never mutate it.
     """
     try:
-        stat = path.stat()
+        stat = stat_once(os.fspath(path))
     except OSError as exc:
         logger.warning("_read_src_lines: stat failed, file skipped by the code audit: %s: %s", type(exc).__name__, exc)
         return []
@@ -447,20 +507,14 @@ def _dotted_module_path(rel: str) -> str:
     return stem.replace("/", ".")
 
 
-def _own_nodes(func: ast.AST) -> "Iterator[ast.AST]":
-    """Walk ``func``'s own body without descending into a nested ``def``/``lambda`` scope.
+def _own_nodes(func: ast.AST) -> "list[ast.AST]":
+    """The nodes of ``func``'s own body without those of a nested ``def``/``lambda`` scope, collected once per function (do not mutate).
 
     A nested function is its own function, visited in its own right: descending into it both
     double-reports every finding inside it and leaks names out of the nested scope into the
     enclosing one, so an unrelated same-named outer variable gets flagged.
     """
-    todo: "list[ast.AST]" = child_nodes(func)
-    while todo:
-        node = todo.pop()
-        yield node
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-            continue
-        todo.extend(child_nodes(node))
+    return function_nodes(func)
 
 
 _SQL_FROM = re.compile(r"\bFROM\s+([A-Za-z_][\w.\"]*)", re.I)

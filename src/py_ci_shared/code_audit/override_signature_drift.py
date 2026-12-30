@@ -8,7 +8,7 @@ from typing import NamedTuple, Optional
 
 from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
-from ._base import _DEFAULT_EXCLUDE_DIRS, Finding, _iter_py_files, _line_text, _read_src_lines, _safe_parse
+from ._base import _rel, _DEFAULT_EXCLUDE_DIRS, Finding, each_py_file, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["scan_override_signature_drift"]
 
@@ -109,18 +109,21 @@ def _index_classes(root: Path, exclude_dirs: "frozenset[str]") -> "dict[str, Opt
     A name defined by two different modules cannot be resolved to one base without an import graph,
     and guessing would attribute a subclass's parameters to a class that never had them.
     """
-    index: "dict[str, Optional[_Class]]" = {}
-    for py in _iter_py_files(root, exclude_dirs):
+    classes: "list[tuple[str, _Class]]" = []
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
-        rel = py.relative_to(root).as_posix()
+            return
+        rel = _rel(py, root)
         aliases = ImportAliases.from_tree(tree)
         for node in nodes_of(tree, ast.ClassDef):
-            if node.name in index:
-                index[node.name] = None
-            else:
-                index[node.name] = _Class(rel, list(filter(None, map(aliases.called, node.bases))), _methods(node, aliases))
+            classes.append((node.name, _Class(rel, list(filter(None, map(aliases.called, node.bases))), _methods(node, aliases))))
+
+    each_py_file(root, exclude_dirs, visit)
+    index: "dict[str, Optional[_Class]]" = {}
+    for name, found in classes:
+        index[name] = None if name in index else found
     return index
 
 

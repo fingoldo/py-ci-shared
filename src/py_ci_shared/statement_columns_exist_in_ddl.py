@@ -44,7 +44,9 @@ Usage in a consumer's meta test::
 """
 
 from __future__ import annotations
+from ._core.source import resolve_cached
 
+import functools
 import logging
 import re
 from collections.abc import Iterable
@@ -57,15 +59,14 @@ from ._core import (
     Baseline,
     CorpusError,
     Finding,
-    ScanResult,
     SourceError,
     SourceProblem,
     iter_files,
     read_source,
     relative_posix,
-    scan_python,
 )
-from .sql_verifier_coverage import DEFAULT_STATEMENT_STARTS, StatementConstant, statement_constants
+from ._core.visit_cache import call_gate, visit_files
+from .sql_verifier_coverage import DEFAULT_STATEMENT_STARTS, StatementConstant, _constants_of, _over_production
 
 logger = logging.getLogger(__name__)
 
@@ -528,7 +529,6 @@ def _file_events(tokens: list[_Tok], file: str) -> list[_Event]:
 
 def _build_catalogue(root: Path, ddl_dirs: Iterable[Union[str, Path]], use_git: Optional[bool]) -> tuple[_Catalogue, list[SourceProblem], list[Path]]:
     """The DDL catalogue, the problems reading it, and the DDL directories that do not exist (a repo with no database has none)."""
-    problems: list[SourceProblem] = []
     files: list[Path] = []
     missing: list[Path] = []
     for entry in ddl_dirs:
@@ -537,26 +537,32 @@ def _build_catalogue(root: Path, ddl_dirs: Iterable[Union[str, Path]], use_git: 
             missing.append(base)
             continue
         files.extend(iter_files(base, ("*.sql",), exclude=DEFAULT_EXCLUDE, use_git=use_git))
-    catalogue = _Catalogue()
-    seen: set[Path] = set()
-    ordered = sorted(set(files), key=lambda p: relative_posix(p, Path(root)))
-    for path in ordered:
-        if path.resolve() in seen:
-            continue
-        seen.add(path.resolve())
-        rel = relative_posix(path, Path(root))
+    once: dict[Path, Path] = {}  # resolved path -> the first path that leads there
+    for path in sorted(set(files), key=lambda p: relative_posix(p, Path(root))):
+        once.setdefault(resolve_cached(path), path)
+    by_file, problems = call_gate(lambda: _read_ddl(list(once.values()), Path(root)))
+    catalogue = _Catalogue(files=len(by_file))
+    for event in (event for events in by_file for event in events):
+        catalogue.apply(event)
+    return catalogue, problems, missing
+
+
+def _read_ddl(files: list[Path], root: Path) -> tuple[list[list[_Event]], list[SourceProblem]]:
+    """What each DDL file that can be read does to the tables, and the problems with the others."""
+    by_file: list[list[_Event]] = []
+    problems: list[SourceProblem] = []
+
+    def visit(path: Path) -> None:
+        rel = relative_posix(path, root)
         try:
-            tokens = _tokenize(read_source(path))
+            by_file.append(_file_events(_tokenize(read_source(path)), rel))
         except SourceError as exc:
             problems.append(SourceProblem(path, rel, (exc.line if exc.line is not None else 1), exc.kind, exc.message))
-            continue
         except _DdlSyntaxError as exc:
             problems.append(SourceProblem(path, rel, exc.line, "unparsable", exc.message))
-            continue
-        catalogue.files += 1
-        for event in _file_events(tokens, rel):
-            catalogue.apply(event)
-    return catalogue, problems, missing
+
+    visit_files(files, visit, root)
+    return by_file, problems
 
 
 def ddl_catalogue(root: Union[str, Path], *, ddl_dirs: Iterable[Union[str, Path]] = ("sql",), use_git: Optional[bool] = None) -> dict[str, list[str]]:
@@ -610,6 +616,7 @@ def _sqlglot() -> Any:
     return sqlglot, exp
 
 
+@functools.lru_cache(maxsize=64)  # tests and modules repeat the same few statements
 def _parse(sqlglot: Any, exp: Any, text: str) -> list[Any]:
     """The statement's trees, or ``[]`` when sqlglot cannot parse it (a ``Command`` fallback understands nothing, so it is no parse)."""
     sqlglot_log = logging.getLogger("sqlglot")
@@ -864,13 +871,11 @@ def statement_column_report(
     root_path = Path(root)
     sqlglot, exp = _sqlglot()
     skip = set(exclude_top_dirs)
-    scan: ScanResult = scan_python(root_path, min_files=min_files, use_git=use_git)
-    scan.files = [f for f in scan.files if f.rel.split("/")[0] not in skip]
-    scan.unparsed = [p for p in scan.unparsed if p.rel.split("/")[0] not in skip]
+    starts = tuple(s.upper() for s in statement_starts)
+    constants, scan = _over_production(root_path, skip, lambda parsed: _constants_of(parsed, starts, True), min_files=min_files, use_git=use_git)
     catalogue, problems, missing_dirs = _build_catalogue(root_path, ddl_dirs, use_git)
     scan.unparsed.extend(problems)
     scan.assert_ok(allow_unparsed=allow_unparsed)
-    constants = list(statement_constants(scan, tuple(s.upper() for s in statement_starts), include_dynamic=True))
     if missing_dirs:
         return _without_ddl_directory(constants, missing_dirs)
     known = _known_tables(catalogue, ddl_dirs, min_tables)

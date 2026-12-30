@@ -47,7 +47,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import CoreError, Finding, SourceError, parse_source, scan_python
+from ._core import CoreError, Finding, ParsedFile, SourceError, parse_source
+from ._core.perfile import collected_over
 from ._core.inputs import utc_now
 from ._core import walk as shared_walk
 from ._core.source import text_lines
@@ -244,21 +245,21 @@ def find_expiring_fact_tables(
 def find_undeclared_fact_tables(root: PathLike, tables: Optional[Mapping[str, Any]] = None, *, use_git: Optional[bool] = None) -> list[Finding]:
     """Advisory: module-level numeric dict literals named like vendor facts that are not declared. Never a gate."""
     declared = set(parse_declarations(tables or {}))
-    scan = scan_python(root, min_files=0, use_git=use_git)
-    out: list[Finding] = []
-    for parsed in scan:
+
+    def of_file(parsed: ParsedFile) -> "Iterator[tuple[str, Finding]]":
         if any(part in ("tests", "test") for part in parsed.rel.split("/")[:-1]):
-            continue
+            return
         for name, node in _module_bindings(parsed.tree):
             value = getattr(node, "value", None)
-            if not _FACT_NAME.search(name) or not isinstance(value, ast.Dict) or len(value.keys) < 3 or (parsed.rel, name) in declared:
+            if not _FACT_NAME.search(name) or not isinstance(value, ast.Dict) or len(value.keys) < 3:
                 continue
             numbers = sum(isinstance(x, ast.Constant) and isinstance(x.value, (int, float)) and not isinstance(x.value, bool) for x in shared_walk(value))
             if numbers >= 3:
-                out.append(
-                    Finding(parsed.rel, node.lineno, UNDECLARED_RULE, f"{name} looks like a table of external facts; declare it (or ignore if internal)")
-                )
-    return sorted(out, key=lambda f: (f.path, f.line))
+                message = f"{name} looks like a table of external facts; declare it (or ignore if internal)"
+                yield name, Finding(parsed.rel, node.lineno, UNDECLARED_RULE, message)
+
+    named = collected_over(root, of_file, min_files=0, use_git=use_git)[0]
+    return sorted((finding for name, finding in named if (finding.path, name) not in declared), key=lambda f: (f.path, f.line))
 
 
 def assert_external_fact_tables_current(

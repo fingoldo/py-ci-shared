@@ -36,6 +36,7 @@ both resolve to ``tests._known_gap``).
 from __future__ import annotations
 
 import ast
+import functools
 from ._core.node_index import nodes_of
 from ._core.ast_try import TRY_NODES
 import operator
@@ -50,11 +51,10 @@ from typing import Any, Optional, Union
 from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ScanResult, parent_map
 from ._core.node_index import walk as _fast_walk
 from ._core.shared_helpers import argument, constant_of, name_bindings, value_behind
-from ._core.source import spelled_out
 from ._gate_run import enforce_findings
-from ._toml_compat import tomllib
 from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.scan import ParsedFile
+from ._core.documents import toml_of
 
 __all__ = [
     "EXTERNAL_WORDS",
@@ -90,7 +90,9 @@ EXTERNAL_WORDS = frozenset(
 )
 _TRACKED = re.compile(r"#\d+|\b[A-Z][A-Z0-9]+-\d+\b|https?://|\bissue\b|\bgh-\d+", re.IGNORECASE)
 _MARK_NAMES = {"xfail": "xfail", "skip": "skip"}
-_JUDGED_WORDS = ("xfail", "skip", "known_gap")
+_NAMESPACES = frozenset({"pytest", "known_gap"})
+#: The last names that :func:`_node_findings` can judge.
+_JUDGED_NAMES = frozenset({"xfail", "skip", "skipif", "known_gap"})
 _REASON_VARIABLE = re.compile(r"reason|xfail|gap|why|msg|message|note", re.IGNORECASE)
 
 
@@ -100,7 +102,7 @@ def read_xfail_strict(repo_root: Union[str, Path]) -> bool:
     pyproject = root / "pyproject.toml"
     if pyproject.is_file():
         try:
-            data = tomllib.loads(pyproject.read_text(encoding="utf-8-sig"))
+            data = toml_of(pyproject.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             data = {}
         value = data.get("tool", {}).get("pytest", {}).get("ini_options", {}).get("xfail_strict")
@@ -213,6 +215,7 @@ def _strict(call: Optional[ast.Call], tree: ast.AST) -> Optional[bool]:
     return bool(literal.value) if literal is not None else (True if given is not None else None)
 
 
+@functools.lru_cache(maxsize=1024)
 def _is_tracked(reason: str, external: frozenset[str]) -> bool:
     text = reason.lower()
     return bool(_TRACKED.search(reason)) or any(re.search(r"(?<![a-z0-9])" + re.escape(w) + r"(?![a-z0-9])", text) for w in external)
@@ -307,18 +310,19 @@ def _find_check(
     findings: list[Finding] = []
 
     def visit(f: ParsedFile) -> None:
-        text = spelled_out(f.source)
-        if not any(word in text for word in _JUDGED_WORDS):
-            return  # every judged construct (xfail, a skip, a known_gap call) spells one of these, under any import alias
+        if _JUDGED_NAMES.isdisjoint(f.words) or _NAMESPACES.isdisjoint(f.words):
+            return  # every judged construct (xfail, a skip, a known_gap call) spells one of the first, under any import alias, and is reached through one of the others
         aliases = ImportAliases.from_tree(f.tree)
         parents = parent_map(f.tree)
-        conditional = _conditional_marker_calls(f.tree)
-        for node in _fast_walk(f.tree):
+        conditional: Optional[set[int]] = None  # looked for when there is a finding that it can excuse
+        for node in [node for node in nodes_of(f.tree, ast.Call, ast.Attribute) if aliases.called(node) in _JUDGED_NAMES]:
             if isinstance(node, ast.Call) and isinstance(parents.get(id(node)), ast.Attribute):
                 continue  # ``pytest.mark.xfail(...).with_args`` and similar: the outer call is judged
             results = _node_findings(node, f.tree, aliases, parents, xfail_strict, ext, gap_modules)
-            if id(node) in conditional:
-                results = [r for r in results if r[0] != RULE_UNTRACKED]  # attached only under a runtime condition
+            if any(rule == RULE_UNTRACKED for rule, _ in results):
+                conditional = _conditional_marker_calls(f.tree) if conditional is None else conditional
+                if id(node) in conditional:
+                    results = [r for r in results if r[0] != RULE_UNTRACKED]  # attached only under a runtime condition
             findings.extend(Finding(f.rel, getattr(node, "lineno", 1), rule, message) for rule, message in results)
 
     def finish(scan: ScanResult) -> "tuple[list[Finding], ScanResult]":

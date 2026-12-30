@@ -35,6 +35,8 @@ Usage::
 from __future__ import annotations
 
 import ast
+from ._core.node_index import nodes_of
+from ._core.source import resolve_cached
 from ._core.unparse import unparse_stable
 import concurrent.futures
 import logging
@@ -42,12 +44,14 @@ import os
 import subprocess
 import sys
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Finding, ImportAliases, ParsedFile, ScanResult, scan_python
+from ._core import Finding, ImportAliases, ParsedFile
 from ._core import walk as shared_walk
 from ._core.gate_contract import check_scan
+from ._core.perfile import collected_over
 from ._core.shared_helpers import is_main_guard, name_bindings
 
 logger = logging.getLogger(__name__)
@@ -83,7 +87,7 @@ def _main_blocks(tree: ast.Module) -> list[ast.If]:
 
 def _registers_itself(block: ast.If, name: str) -> bool:
     """The block calls ``<x>.modules.setdefault("<name>", <y>["__main__"])``, whatever ``sys`` was imported as."""
-    for node in shared_walk(block):
+    for node in nodes_of(block, ast.Call):
         if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "setdefault"):
             continue
         owner = node.func.value
@@ -97,15 +101,14 @@ def _registers_itself(block: ast.If, name: str) -> bool:
     return False
 
 
-def _imported_names(tree: ast.Module, known: frozenset[str]) -> dict[str, int]:
-    """``{module name: first line}`` of every absolute import of a *known* module, at ANY depth."""
+def _imported_names(tree: ast.Module) -> dict[str, int]:
+    """``{module name: first line}`` of every absolute import, at ANY depth."""
     found: dict[str, int] = {}
-    for node in shared_walk(tree):
+    for node in nodes_of(tree, ast.Import, ast.ImportFrom):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name in known:
-                    found.setdefault(alias.name, node.lineno)
-        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module in known:
+                found.setdefault(alias.name, node.lineno)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
             found.setdefault(node.module, node.lineno)
     return found
 
@@ -151,7 +154,7 @@ def _cwd_path_edits(tree: ast.Module, aliases: ImportAliases) -> list[tuple[int,
     from_file = _names_where(tree, _reads_file)
     from_cwd = _names_where(tree, lambda expr, names: _reads_cwd(expr, names) and not _reads_file(expr, from_file))
     out: list[tuple[int, str]] = []
-    for node in shared_walk(tree):
+    for node in nodes_of(tree, ast.Call):
         if not isinstance(node, ast.Call) or aliases.qualified_name(node) not in ("sys.path.insert", "sys.path.append"):
             continue
         if not node.args:
@@ -182,24 +185,52 @@ def _flat_py_files(directory: Path) -> list[Path]:
     return sorted(directory.glob("*.py")) if directory.is_dir() else []
 
 
+@dataclass(frozen=True)
+class _File:
+    """What one script or probe says."""
+
+    path: Path
+    rel: str
+    main_line: Optional[int]  # the line of its first ``if __name__ == "__main__":``
+    registers: bool  # such a block registers the module under its own name
+    imports: dict[str, int]
+    cwd_edits: list[tuple[int, str]]
+
+    @property
+    def name(self) -> str:
+        return self.path.stem
+
+
+def _file_of(parsed: ParsedFile) -> _File:
+    tree, blocks = parsed.tree, _main_blocks(parsed.tree)
+    return _File(
+        parsed.path,
+        parsed.rel,
+        blocks[0].lineno if blocks else None,
+        any(_registers_itself(block, parsed.path.stem) for block in blocks),
+        _imported_names(tree),
+        _cwd_path_edits(tree, ImportAliases.from_tree(tree)),
+    )
+
+
 class _Corpus:
-    """The parsed script and probe files, keyed by path, plus which directory each came from."""
+    """What the script and probe files say, and which of them are scripts."""
 
     def __init__(self, root: Path, script_dirs: Sequence[PathLike], probe_dirs: Sequence[PathLike], min_files: int) -> None:
         if not script_dirs:
             raise ValueError("script_entry_points needs at least one script directory: pass the directories that hold the flat scripts")
         self.root = root
         self.script_files = [p for d in _resolve_dirs(root, script_dirs) for p in _flat_py_files(d)]
-        script_set = {p.resolve() for p in self.script_files}
-        self.probe_files = [p for d in _resolve_dirs(root, probe_dirs) for p in _flat_py_files(d) if p.resolve() not in script_set]
+        script_set = {resolve_cached(p) for p in self.script_files}
+        self.probe_files = [p for d in _resolve_dirs(root, probe_dirs) for p in _flat_py_files(d) if resolve_cached(p) not in script_set]
         for d in _resolve_dirs(root, [*script_dirs, *probe_dirs]):
             if not d.is_dir():
                 raise FileNotFoundError(f"script directory does not exist: {d}. Pass directories relative to the root {root} or absolute ones")
-        self.scan: ScanResult = scan_python([*self.script_files, *self.probe_files], min_files=min_files, root=root)
-        self.script_set = script_set
+        self.files, self.scan = collected_over([*self.script_files, *self.probe_files], lambda parsed: [_file_of(parsed)], min_files=min_files, root=root)
+        self.scripts = [file for file in self.files if resolve_cached(file.path) in script_set]
 
 
-def _collisions(by_name: dict[str, list[ParsedFile]]) -> list[Finding]:
+def _collisions(by_name: dict[str, list[_File]]) -> list[Finding]:
     out: list[Finding] = []
     for name, group in sorted(by_name.items()):
         if len(group) > 1:
@@ -209,15 +240,15 @@ def _collisions(by_name: dict[str, list[ParsedFile]]) -> list[Finding]:
     return out
 
 
-def _unregistered(entry_points: dict[str, tuple[ParsedFile, list[ast.If]]], importers: dict[str, list[tuple[str, int]]]) -> list[Finding]:
+def _unregistered(entry_points: dict[str, tuple[_File, int]], importers: dict[str, list[tuple[str, int]]]) -> list[Finding]:
     out: list[Finding] = []
-    for name, (parsed, blocks) in sorted(entry_points.items()):
-        if importers[name] and not any(_registers_itself(b, name) for b in blocks):
+    for name, (file, main_line) in sorted(entry_points.items()):
+        if importers[name] and not file.registers:
             who = ", ".join(f"{rel}:{line}" for rel, line in sorted(importers[name]))
             out.append(
                 Finding(
-                    parsed.rel,
-                    blocks[0].lineno,
+                    file.rel,
+                    main_line,
                     RULE_UNREGISTERED,
                     f'`{name}` is a script (`if __name__ == "__main__"`) that is imported by bare name ({who}) but does not register itself; run as a '
                     f'script the import executes it a second time with its own globals. Add `sys.modules.setdefault("{name}", sys.modules["__main__"])` '
@@ -227,39 +258,36 @@ def _unregistered(entry_points: dict[str, tuple[ParsedFile, list[ast.If]]], impo
     return out
 
 
-def _structural(corpus: _Corpus) -> tuple[list[Finding], dict[str, Path], dict[str, tuple[ParsedFile, list[ast.If]]]]:
-    """(findings, name -> path of every script module, entry points by name)."""
+def _structural(corpus: _Corpus) -> tuple[list[Finding], dict[str, _File], set[str]]:
+    """(findings, name -> file of every script module, names of the entry points)."""
     findings: list[Finding] = []
-    by_name: dict[str, list[ParsedFile]] = {}
-    scripts = [f for f in corpus.scan if f.path.resolve() in corpus.script_set]
-    for parsed in scripts:
-        if parsed.path.stem not in _IGNORED_STEMS:
-            by_name.setdefault(parsed.path.stem, []).append(parsed)
+    by_name: dict[str, list[_File]] = {}
+    for file in corpus.scripts:
+        if file.name not in _IGNORED_STEMS:
+            by_name.setdefault(file.name, []).append(file)
 
     findings.extend(_collisions(by_name))
     unique = {name: group[0] for name, group in by_name.items() if len(group) == 1}
-    known = frozenset(unique)
-    entry_points = {name: (f, blocks) for name, f in unique.items() if (blocks := _main_blocks(f.tree))}
+    entry_points = {name: (file, file.main_line) for name, file in unique.items() if file.main_line is not None}
 
     importers: dict[str, list[tuple[str, int]]] = {name: [] for name in entry_points}
-    for parsed in scripts:
-        own = parsed.path.stem
-        for imported, line in _imported_names(parsed.tree, known).items():
-            if imported in importers and imported != own:
-                importers[imported].append((parsed.rel, line))
+    for file in corpus.scripts:
+        for imported, line in file.imports.items():
+            if imported in importers and imported != file.name:
+                importers[imported].append((file.rel, line))
 
     findings.extend(_unregistered(entry_points, importers))
     findings.extend(
         Finding(
-            parsed.rel,
+            file.rel,
             line,
             RULE_CWD,
             f"`{rendered}` puts the working directory on sys.path; derive it from `__file__` instead (`Path(__file__).resolve().parent`)",
         )
-        for parsed in corpus.scan
-        for line, rendered in _cwd_path_edits(parsed.tree, ImportAliases.from_tree(parsed.tree))
+        for file in corpus.files
+        for line, rendered in file.cwd_edits
     )
-    return findings, {n: f.path for n, f in unique.items()}, entry_points
+    return findings, unique, set(entry_points)
 
 
 def find_script_entry_points(
@@ -370,8 +398,8 @@ def double_execution_findings(
     base = Path(root)
     corpus = _Corpus(base, script_dirs, (), min_files)
     check_scan(corpus.scan, min_files=min_files, allow_unparsed=allow_unparsed)
-    _, paths, entry_points = _structural(corpus)
-    imported_by = _exposed(corpus, set(entry_points))
+    _, scripts, entry_points = _structural(corpus)
+    imported_by = _exposed(corpus, entry_points)
     skips = dict(skip or {})
     for name, reason in skips.items():
         if not str(reason).strip():
@@ -384,8 +412,7 @@ def double_execution_findings(
     exe = python or sys.executable
 
     def run(name: str) -> Optional[Finding]:
-        path = paths[name]
-        rel = next(f.rel for f in corpus.scan if f.path == path)
+        path, rel = scripts[name].path, scripts[name].rel
         try:
             proc = subprocess.run(
                 [exe, "-c", _DOUBLE_EXEC, str(path), name, *dirs],
@@ -419,12 +446,9 @@ def double_execution_findings(
 
 def _exposed(corpus: _Corpus, entry_names: set[str]) -> dict[str, list[str]]:
     """``{entry point: importers}`` for the entry points some other file imports by name."""
-    known = frozenset(p.stem for p in corpus.script_files if p.stem not in _IGNORED_STEMS)
     out: dict[str, list[str]] = {}
-    for parsed in corpus.scan:
-        if parsed.path.resolve() not in corpus.script_set:
-            continue
-        for imported in _imported_names(parsed.tree, known):
-            if imported in entry_names and imported != parsed.path.stem:
-                out.setdefault(imported, []).append(parsed.rel)
+    for file in corpus.scripts:
+        for imported in file.imports:
+            if imported in entry_names and imported != file.name:
+                out.setdefault(imported, []).append(file.rel)
     return out

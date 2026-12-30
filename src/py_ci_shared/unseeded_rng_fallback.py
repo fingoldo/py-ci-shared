@@ -33,11 +33,12 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, Optional, Union
 
+from ._core.node_index import nodes_of
 from ._core import Baseline, Finding, ImportAliases
-from ._core import walk as shared_walk
 from ._core.markers import has_marker, own_lines
 from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.scan import ParsedFile, ScanResult
+from ._core.scopes import functions_around
 
 __all__ = ["DEFAULT_CONSTRUCTORS", "RULE", "SUPPRESSION", "assert_unseeded_rng_fallback", "find_unseeded_rng_fallback"]
 
@@ -53,17 +54,17 @@ DEFAULT_CONSTRUCTORS = frozenset(
         "random.seed",
     }
 )
-_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 
 def _entropy_call(call: ast.Call) -> bool:
     """No argument at all, or a lone literal ``None`` (positional or ``seed=None``)."""
-    if any(isinstance(a, ast.Starred) for a in call.args) or any(kw.arg is None for kw in call.keywords):
+    given = len(call.args) + len(call.keywords)
+    if given != 1:
+        return not given
+    if call.keywords and call.keywords[0].arg is None:
         return False
-    args: list[ast.expr] = list(call.args) + [kw.value for kw in call.keywords]
-    if not args:
-        return True
-    return len(args) == 1 and isinstance(args[0], ast.Constant) and args[0].value is None
+    only = call.args[0] if call.args else call.keywords[0].value
+    return isinstance(only, ast.Constant) and only.value is None
 
 
 def _findings_in(
@@ -77,10 +78,11 @@ def _findings_in(
     aliases = ImportAliases.from_tree(tree)
     out: list[Finding] = []
     seen: set[int] = set()
-    for func in (n for n in shared_walk(tree) if isinstance(n, _FUNCTIONS)):
+    entropy = [call for call in nodes_of(tree, ast.Call) if _entropy_call(call) and aliases.qualified_name(call) in constructors]
+    for func in functions_around(tree, entropy):
         if f"{rel}::{func.name}" in allowed or any(fnmatchcase(func.name, p) for p in allowed_functions):
             continue
-        for call in (n for n in shared_walk(func) if isinstance(n, ast.Call)):
+        for call in (n for n in nodes_of(func, ast.Call)):
             qualified = aliases.qualified_name(call)
             if qualified not in constructors or not _entropy_call(call) or id(call) in seen:
                 continue
@@ -110,10 +112,11 @@ def _find_check(
     exclude: Iterable[str] = (),
 ) -> FileCheck:
     skipped = tuple(exclude)
+    last_names = {name.rsplit(".", 1)[-1] for name in constructors}
     out: list[Finding] = []
 
     def visit(parsed: ParsedFile) -> None:
-        if any(fragment in parsed.rel for fragment in skipped):
+        if last_names.isdisjoint(parsed.words) or any(fragment in parsed.rel for fragment in skipped):
             return
         out.extend(_findings_in(parsed.tree, parsed.rel, parsed.lines, constructors, allowed or {}, allowed_functions))
 

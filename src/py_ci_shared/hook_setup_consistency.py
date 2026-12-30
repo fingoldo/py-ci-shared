@@ -32,6 +32,7 @@ from typing import Any, Optional, Union
 from ._core.corpus import iter_files_pruned
 from ._core import EmptyScanError, Finding, read_source
 from ._core.corpus import git_listing
+from ._core.documents import yaml_of
 from ._ci_install_parts import Repo, norm
 from ._ci_markers import is_stdlib
 from ._import_names import BUILTIN_ALIASES
@@ -148,7 +149,6 @@ def find_hook_setup_consistency(root: Union[str, Path], *, allow: Optional[Mappi
     Raises ``EmptyScanError`` when fewer than *min_files* of the hook config, ``MANIFEST.in`` and the workflows exist: with nothing to read, nothing is
     checked.
     """
-    import yaml
 
     base = Path(root)
     workflows = sorted((base / ".github" / "workflows").glob("*.y*ml"))
@@ -158,7 +158,7 @@ def find_hook_setup_consistency(root: Union[str, Path], *, allow: Optional[Mappi
     out = _manifest_findings(base)
     if (base / _CONFIG).is_file():
         text = read_source(base / _CONFIG)
-        config = yaml.safe_load(text) or {}
+        config = yaml_of(text) or {}
         docs = _setup_texts(base)
         out += _stage_findings(config, text, docs) + _module_findings(base, config, text, docs) + _unpinned(_CONFIG, text)
     for workflow in workflows:

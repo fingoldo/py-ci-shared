@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import NamedTuple, Optional
 
 from .._core.node_index import nodes_of
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, child_nodes
+from ._base import _rel, walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, child_nodes
 from .._core.aliases import ImportAliases
 from .._core.node_index import tree_memo
 from .._core.shared_helpers import ASSIGNMENTS, assigned, constant_of
@@ -198,6 +198,18 @@ def _network_verdict(node: ast.Call, tree: ast.Module, aliases: ImportAliases, s
     return f"{receiver}.{func.attr}"
 
 
+_ROOTS = frozenset(name.partition(".")[0] for name in (*_SESSION_CONSTRUCTORS, *_STDLIB_OPENERS, *_NETWORK_MODULE_ROOTS))
+
+
+def _names_a_network_module(tree: ast.Module) -> bool:
+    """Whether the file imports, or uses as a bare name, one of the modules that a call has to come from to be reported."""
+    for node in nodes_of(tree, ast.Import, ast.ImportFrom):
+        dotted = [alias.name for alias in node.names] + ([node.module] if isinstance(node, ast.ImportFrom) and node.module else [])
+        if any(not _ROOTS.isdisjoint(name.split(".")) for name in dotted):
+            return True
+    return not _ROOTS.isdisjoint([node.id for node in nodes_of(tree, ast.Name)])
+
+
 def scan_missing_network_timeout(
     root: Path,
     exclude_dirs: frozenset[str] = _DEFAULT_EXCLUDE_DIRS,
@@ -219,12 +231,15 @@ def scan_missing_network_timeout(
     Severity: P2 (a real, if narrow, hang risk -- not a crash, so lower than a correctness bug).
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
+        if not _names_a_network_module(tree):
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         aliases = ImportAliases.from_tree(tree)
         scope_tables = _scope_tables(tree, aliases)
         for node in nodes_of(tree, ast.Call):
@@ -245,4 +260,6 @@ def scan_missing_network_timeout(
                     ),
                 )
             )
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

@@ -126,7 +126,23 @@ pick = lambda v: v + 1
         assert scopes.body_nodes(scope) == list(scopes.own_nodes(body, scopes.SCOPE_TYPES))
         assert scopes.scope_nodes(scope) == list(scopes.own_nodes(ast.iter_child_nodes(scope), scopes.SCOPE_TYPES))
         assert scopes.body_nodes(scope) is scopes.body_nodes(scope)
+        assert scopes.statement_nodes(scope) == [node for node in scopes.body_nodes(scope) if not isinstance(node, scopes.SCOPE_TYPES)]
     gone = weakref.ref(tree)
     del tree, scope, body
     gc.collect()
     assert gone() is None
+
+
+def test_functions_around_names_every_function_that_holds_a_node_and_no_other():
+    tree = ast.parse(SRC)
+    returned = [node for node in ast.walk(tree) if isinstance(node, ast.Return) and isinstance(node.value, ast.Name) and node.value.id == "g"]
+    assert [function.name for function in scopes.functions_around(tree, returned)] == ["m"]
+    inner = [node for node in ast.walk(tree) if isinstance(node, ast.Return) and isinstance(node.value, ast.Name) and node.value.id == "X"]
+    assert [function.name for function in scopes.functions_around(tree, inner)] == ["f", "m", "g"]  # the order of ast.walk
+    assert scopes.functions_around(tree, tree.body[:1]) == []
+
+
+def test_the_list_of_own_nodes_equals_the_walk_in_order():
+    tree = ast.parse(SRC)
+    for stops in (scopes.SCOPE_TYPES, (ast.Lambda,)):
+        assert scopes.own_nodes_list(tree.body, stops) == list(scopes.own_nodes(tree.body, stops))

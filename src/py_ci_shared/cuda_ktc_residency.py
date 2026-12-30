@@ -30,9 +30,11 @@ import ast
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, child_nodes, nodes_of, scan_python
+from ._core import Baseline, Finding, ImportAliases, ParsedFile, nodes_of
 from ._core.markers import has_marker, own_lines
+from ._core.perfile import collected_over
 from ._core.unparse import unparse_stable
+from ._core.scopes import scope_nodes
 
 __all__ = ["MARKER", "RULE", "assert_cuda_ktc_residency", "find_cuda_ktc_residency"]
 
@@ -49,18 +51,13 @@ DEFAULT_MODULE_DECLARATIONS = ("_SWEEP_RESIDENCIES",)
 def _bound_once(scope: ast.AST) -> "dict[str, Optional[ast.expr]]":
     """``{name: value}`` for the plain assignments directly in *scope* (not in nested defs); a name bound twice maps to ``None``."""
     out: "dict[str, Optional[ast.expr]]" = {}
-    todo = list(child_nodes(scope))
-    while todo:
-        node = todo.pop()
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-            continue
+    for node in scope_nodes(scope):
         if isinstance(node, ast.Assign):
             for target in node.targets:
                 if isinstance(target, ast.Name):
                     out[target.id] = None if target.id in out else node.value
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
             out[node.target.id] = None if node.target.id in out else node.value
-        todo.extend(child_nodes(node))
     return out
 
 
@@ -198,22 +195,21 @@ def find_cuda_ktc_residency(
     """Every GPU-capable registration under *root* that declares no residency scenario, sorted by path and line.
 
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for an unreadable file (unless *allow_unparsed*)."""
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: "list[Finding]" = []
-    for parsed in scan:
-        out.extend(
-            _findings_in(
-                parsed.tree,
-                parsed.rel,
-                parsed.lines,
-                api_names=api_names,
-                gpu_keyword=gpu_keyword,
-                name_keyword=name_keyword,
-                declaring_keywords=declaring_keywords,
-                module_declarations=module_declarations,
-            )
+
+    def of_file(parsed: ParsedFile) -> "list[Finding]":
+        return _findings_in(
+            parsed.tree,
+            parsed.rel,
+            parsed.lines,
+            api_names=api_names,
+            gpu_keyword=gpu_keyword,
+            name_keyword=name_keyword,
+            declaring_keywords=declaring_keywords,
+            module_declarations=module_declarations,
         )
+
+    out, scan = collected_over(root, of_file, min_files=min_files, use_git=use_git)
+    scan.assert_ok(allow_unparsed=allow_unparsed)
     return sorted(out, key=lambda f: (f.path, f.line))
 
 

@@ -39,14 +39,14 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any, Callable, Optional, Union
 
+from ._core.node_index import nodes_of
 from ._core.ast_try import TRY_NODES
 from ._core import Finding, ImportAliases, ParsedFile, ScanResult, child_nodes
-from ._core import walk as shared_walk
 from ._core.markers import has_marker, own_lines
 from ._core.node_index import parent_map
 from ._core.shared_helpers import name_bindings
 from ._core.source import spelled_out
-from ._gate_report import enclosing_functions, report, scan_tree, skip_set
+from ._gate_report import collect_findings, enclosing_functions, report
 
 __all__ = ["DEFAULT_CALLEES", "DEFAULT_SANITIZERS", "DEFAULT_SINKS", "RULE", "REFRESH_FLAG", "find_connect_error_echo", "assert_no_connect_error_echo"]
 
@@ -253,7 +253,7 @@ def _file_findings(parsed: ParsedFile, callees: frozenset[str], sinks: frozenset
     functions = enclosing_functions(tree)
     lines = parsed.lines
     out: list[Finding] = []
-    for node in shared_walk(tree):
+    for node in nodes_of(tree, *TRY_NODES):
         if not isinstance(node, TRY_NODES) or not resolver.in_body(node.body):  # type: ignore[attr-defined]
             continue
         for handler in node.handlers:  # type: ignore[attr-defined]
@@ -280,16 +280,15 @@ def _collect(
     include_tests: bool,
     use_git: Optional[bool],
 ) -> tuple[list[Finding], ScanResult]:
-    scan = scan_tree(root, skip=skip_set(skip_dir_names, include_tests=include_tests), use_git=use_git)
     wanted, sink_names = frozenset(callees), frozenset(sinks)
     spelled = tuple(sorted({c.rsplit(".", 1)[-1] for c in wanted}))  # a connect call spells its final name, under any import alias or re-binding
     lowered = tuple(x.lower() for x in sanitizers)
-    findings: list[Finding] = []
-    for parsed in scan:
+
+    def file_findings(parsed: ParsedFile) -> list[Finding]:
         text = spelled_out(parsed.source)
-        if any(name in text for name in spelled):
-            findings.extend(_file_findings(parsed, wanted, sink_names, lowered))
-    return sorted(findings, key=lambda f: (f.path, f.line)), scan
+        return _file_findings(parsed, wanted, sink_names, lowered) if any(name in text for name in spelled) else []
+
+    return collect_findings(root, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git, file_findings=file_findings)
 
 
 def find_connect_error_echo(

@@ -54,13 +54,15 @@ import re
 import types
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Optional
+from typing import NamedTuple, Optional
 
 from ._ci_markers import is_stdlib
-from ._core import DEFAULT_EXCLUDE, SourceError, iter_files, load_json, parse_source, read_source, relative_posix
-from ._core.node_index import nodes_of, walk as _fast_walk
+from ._core import DEFAULT_EXCLUDE, ParsedFile, SourceError, iter_files, load_json, parse_source, read_source, relative_posix
+from ._core.node_index import nodes_of
+from ._core.perfile import collected_over
 from ._core.shared_helpers import is_test_path
 from ._core.source import comment_tokens, text_lines
+from ._core.visit_cache import facts_of_files
 from ._phantom_vocabulary import is_sql_token, local_package_prefixes, stdlib_names
 
 __all__ = [
@@ -288,7 +290,7 @@ def _direct_member_names(child: ast.stmt) -> list[str]:
 
 def _collect_self_attrs(node: ast.ClassDef, own: set[str]) -> None:
     """Add every ``self.x`` / ``cls.x`` assignment target inside the class to *own*."""
-    for sub in _fast_walk(node):
+    for sub in nodes_of(node, ast.Assign, ast.AnnAssign, ast.AugAssign):
         if isinstance(sub, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
             targets = sub.targets if isinstance(sub, ast.Assign) else [sub.target]
             for target in targets:
@@ -328,22 +330,18 @@ def _resolved_members(cls: str, seen: frozenset[str], members: dict[str, set[str
     return out
 
 
-def _collect_file(path: Path, names: set[str], members: dict[str, set[str]], bases: dict[str, list[str]]) -> None:
-    """Record the module stem (and package name for ``__init__``) and every declaration of one ``.py`` file."""
-    names.add(path.stem)
-    if path.stem == "__init__":
-        names.add(path.parent.name)
-    try:
-        _, tree = parse_source(path)
-    except SourceError as exc:
-        logger.warning("phantom_code_references: %s was skipped, its names are not known: %s", path, exc)
-        return
+def _declared_in(parsed: ParsedFile) -> "list[tuple[frozenset[str], dict[str, set[str]], dict[str, list[str]]]]":
+    """``[(names, members of its classes, bases of its classes)]`` of one file, beside the names that its path gives."""
+    names: set[str] = set()
+    members: dict[str, set[str]] = {}
+    bases: dict[str, list[str]] = {}
     # the index query, in walk order: only these node types declare anything (every other node was a no-op in `_collect_non_class`)
-    for node in nodes_of(tree, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.Assign, ast.AnnAssign, ast.Import, ast.ImportFrom):
+    for node in nodes_of(parsed.tree, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.Assign, ast.AnnAssign, ast.Import, ast.ImportFrom):
         if isinstance(node, ast.ClassDef):
             _collect_class(node, names, members, bases)
         else:
             _collect_non_class(node, names)
+    return [(frozenset(names), members, bases)]
 
 
 def python_declarations(files: Iterable[Path]) -> set[str]:
@@ -355,12 +353,18 @@ def python_declarations(files: Iterable[Path]) -> set[str]:
     ``Enum``, ``Exception``...) also gets ``Class.*``: its members cannot all be listed, so a ``Class.member``
     reference to it is not judged. A package's ``__init__.py`` also declares the package directory name.
     """
-    names: set[str] = set()
+    python = [path for path in files if path.suffix == ".py"]
+    names = {path.stem for path in python} | {path.parent.name for path in python if path.stem == "__init__"}
     members: dict[str, set[str]] = {}
     bases: dict[str, list[str]] = {}
-    for path in files:
-        if path.suffix == ".py":
-            _collect_file(path, names, members, bases)
+    declared, scan = collected_over(python, _declared_in, min_files=0)
+    for problem in scan.unparsed:
+        logger.warning("phantom_code_references: %s was skipped, its names are not known: %s", problem.path, problem.message)
+    for own, own_members, own_bases in declared:
+        names |= own
+        for cls, found_members in own_members.items():
+            members.setdefault(cls, set()).update(found_members)
+            bases.setdefault(cls, []).extend(own_bases[cls])
 
     for cls in members:
         found = _resolved_members(cls, frozenset({cls}), members, bases)
@@ -407,7 +411,27 @@ def _docstring_ids(tree: ast.Module) -> set[int]:
     return {id(node.value) for node in nodes_of(tree, ast.Expr) if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)}
 
 
-def _data_name_index(files: Iterable[Path], repo_root: Path) -> "tuple[frozenset[str], dict[str, frozenset[int]], list[str]]":
+class _PythonFacts(NamedTuple):
+    """What one Python file says for the judgement of all of them."""
+
+    rel: str
+    constants: "tuple[str, ...]"  # its strings, docstrings left out
+    cited: "tuple[tuple[int, str], ...]"  # (line, backticked token) in its comments and docstrings
+    imported: "frozenset[str]"  # the names it binds by an import, asked of a file that cites something
+
+
+def _python_facts(parsed: ParsedFile) -> "list[_PythonFacts]":
+    docstrings = _docstring_ids(parsed.tree)
+    strings = (node.value for node in nodes_of(parsed.tree, ast.Constant) if isinstance(node.value, str) and node.value and id(node) not in docstrings)
+    cited = _tokens_in(python_comment_lines(parsed.source, parsed.tree)) if "`" in parsed.source else ()  # only backticked tokens are judged
+    return [_PythonFacts(parsed.rel, tuple(strings), cited, _names_imported_in(parsed.tree) if cited else frozenset())]
+
+
+def _tokens_in(lines: "Iterable[tuple[int, str]]") -> "tuple[tuple[int, str], ...]":
+    return tuple((lineno, m.group(1).strip()) for lineno, text in lines for m in _BACKTICK_RE.finditer(text))
+
+
+def _data_name_index(facts: "Iterable[_PythonFacts]") -> "tuple[frozenset[str], dict[str, frozenset[int]], list[str]]":
     """What the repo's code SPELLS OUT, from its string constants. A string that a NON-TEST module uses as a literal, in
     any role (a comparison, a call argument, a key, a column read, an assignment), is a data name: the repo handles that
     value, so a comment naming it is not a phantom. Docstrings are excluded (a docstring naming a thing is the claim being
@@ -416,39 +440,28 @@ def _data_name_index(files: Iterable[Path], repo_root: Path) -> "tuple[frozenset
     exact: set[str] = set()
     constants: list[str] = []
     words: dict[str, set[int]] = {}
-    for path in files:
-        if path.suffix != ".py":
-            continue
-        try:
-            _, tree = parse_source(path)
-        except SourceError:
-            continue
-        docstrings = _docstring_ids(tree)
-        production = not is_test_path(relative_posix(path, repo_root))
-        for node in nodes_of(tree, ast.Constant):
-            if isinstance(node.value, str) and id(node) not in docstrings and node.value:
-                if production:
-                    exact.add(node.value)
-                index = len(constants)
-                constants.append(node.value)
-                for word in set(re.findall(r"[A-Za-z_]\w*", node.value)):
-                    words.setdefault(word, set()).add(index)
+    for of_file in facts:
+        if not is_test_path(of_file.rel):
+            exact.update(of_file.constants)
+        for value in of_file.constants:
+            for word in set(re.findall(r"[A-Za-z_]\w*", value)):
+                words.setdefault(word, set()).add(len(constants))
+            constants.append(value)
     return frozenset(exact), {w: frozenset(ix) for w, ix in words.items()}, constants
 
 
-def _names_imported_by(path: Path) -> frozenset[str]:
+def _names_imported_in(tree: ast.Module) -> frozenset[str]:
     """The names a Python file binds with ``import`` / ``from ... import`` (a file that imports ``StataReader`` has it)."""
-    if path.suffix != ".py":
-        return frozenset()
-    try:
-        _, tree = parse_source(path)
-    except SourceError:  # best-effort: an unparsable file imports nothing here; the comment check reports the file itself
-        return frozenset()
-    out: set[str] = set()
-    for node in nodes_of(tree, ast.Import, ast.ImportFrom):
-        for alias in node.names:
-            out.add((alias.asname or alias.name).split(".")[0])
-    return frozenset(out)
+    return frozenset((alias.asname or alias.name).split(".")[0] for node in nodes_of(tree, ast.Import, ast.ImportFrom) for alias in node.names)
+
+
+_Problem = tuple[int, str, str]  # line, kind and message of a file that cannot be read or parsed
+
+
+def _text_cites(path: Path) -> "tuple[tuple[tuple[int, str], ...], Optional[_Problem]]":
+    """The backticked tokens in the comments of a file that is not Python, and why it cannot be read."""
+    lines, problem = _comment_lines_checked(path)
+    return _tokens_in(lines), None if problem is None else (problem.line if problem.line is not None else 1, problem.kind, problem.message)
 
 
 def python_comment_lines(source: str, tree: ast.Module) -> list[tuple[int, str]]:
@@ -467,16 +480,11 @@ def python_comment_lines(source: str, tree: ast.Module) -> list[tuple[int, str]]
     return sorted(out.items())
 
 
-def _comment_lines_checked(path: Path, *, backticks_only: bool = False) -> "tuple[list[tuple[int, str]], Optional[SourceError]]":
-    """``(lines, problem)``: comment/docstring lines, or the reason the file could not be read or parsed.
-
-    With *backticks_only* a Python file whose text has no backtick returns no lines at all: the caller judges backticked tokens only, and the file was read and parsed (so
-    its problem, if any, is still reported) before the comment tokens were skipped."""
+def _comment_lines_checked(path: Path) -> "tuple[list[tuple[int, str]], Optional[SourceError]]":
+    """``(lines, problem)``: comment/docstring lines, or the reason the file could not be read or parsed."""
     try:
         if path.suffix == ".py":
             source, tree = parse_source(path)
-            if backticks_only and "`" not in source:
-                return [], None
             return python_comment_lines(source, tree), None
         source = read_source(path)
     except SourceError as exc:
@@ -707,32 +715,24 @@ def find_phantom_code_references(
     # The heads of every dotted declaration, once: `_token_problem` asks per token whether a head has any member declared.
     declared_heads = frozenset(k.partition(".")[0] for k in declared if "." in k)
     test_names, test_paths = _test_file_index(repo_root)
-    spelled_exact, spelled_words, spelled_constants = _data_name_index(files, repo_root)
+    facts, scan = collected_over([path for path in files if path.suffix == ".py"], _python_facts, root=repo_root, min_files=0)
+    of_python = {of_file.rel: of_file for of_file in facts}
+    unparsed = {problem.rel: (problem.line or 1, problem.kind, problem.message) for problem in scan.unparsed}
+    texts = [path for path in files if path.suffix != ".py"]
+    of_text = dict(zip(texts, facts_of_files(texts, _text_cites, repo_root)))
+    spelled = _data_name_index(facts)
     violations: list[str] = []
     for path in files:
         rel = relative_posix(path, repo_root)
-        lines, problem = _comment_lines_checked(path, backticks_only=True)
+        python = of_python.get(rel)
+        cited, problem = of_text[path] if path in of_text else (python.cited if python is not None else (), unparsed.get(rel))
         if problem is not None and not allow_unparsed:
-            violations.append(f"{rel}:{(problem.line if problem.line is not None else 1)}: {problem.kind}: {problem.message}")
-        imported: Optional[frozenset[str]] = None
-        for lineno, text in lines:
-            for m in _BACKTICK_RE.finditer(text):
-                if imported is None:
-                    imported = _names_imported_by(path)  # only a file with a backticked token needs its import list
-                token = m.group(1).strip()
-                problem_text = _token_problem(
-                    token,
-                    known,
-                    repo_known,
-                    test_names,
-                    test_paths,
-                    (spelled_exact, spelled_words, spelled_constants),
-                    imported,
-                    declared_heads,
-                    prefixes,
-                )
-                if problem_text is not None:
-                    violations.append(f"{rel}:{lineno}: {problem_text}")
+            violations.append("{}:{}: {}: {}".format(rel, *problem))
+        imported = python.imported if python is not None else frozenset()
+        for lineno, token in cited:
+            problem_text = _token_problem(token, known, repo_known, test_names, test_paths, spelled, imported, declared_heads, prefixes)
+            if problem_text is not None:
+                violations.append(f"{rel}:{lineno}: {problem_text}")
     return violations
 
 

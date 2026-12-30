@@ -10,6 +10,8 @@ import ast
 #: The nodes that give a target a value: ``x = v``, ``x: T = v`` and ``(x := v)``. An augmented assignment changes a value and is none of them.
 ASSIGNMENTS = (ast.Assign, ast.AnnAssign, ast.NamedExpr)
 _ASSIGNING = frozenset(ASSIGNMENTS)
+_WRITING = _ASSIGNING | {ast.AugAssign}
+_HOLDERS = frozenset((ast.Tuple, ast.List, ast.Starred))
 
 
 def _unpacked(target: ast.expr, value: ast.expr) -> list[tuple[ast.expr, ast.expr]]:
@@ -29,6 +31,9 @@ def assigned(node: ast.AST) -> list[tuple[ast.expr, ast.expr]]:
     if node.__class__ not in _ASSIGNING:  # most callers ask about every node of a scope
         return []
     if isinstance(node, ast.Assign):
+        first = node.targets[0]
+        if len(node.targets) == 1 and not isinstance(first, (ast.Tuple, ast.List)):  # nearly every assignment
+            return [(first, node.value)]
         return [pair for target in node.targets for pair in _unpacked(target, node.value)]
     if isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
         return [(node.target, node.value)]
@@ -46,7 +51,16 @@ def stored_targets(node: ast.AST) -> list[ast.expr]:
     """Every name, attribute and subscript that *node* writes, ``+=`` and unpacking included: ``a`` and ``d[k]`` for ``a, d[k] = f()``; none for ``x: T``.
 
     For a rule that asks WHERE something is written; :func:`assigned` pairs each target with its value."""
-    targets = [node.target] if isinstance(node, ast.AugAssign) else [target for target, _ in assigned(node)]
+    if node.__class__ not in _WRITING:  # as in :func:`assigned`
+        return []
+    if isinstance(node, ast.Assign):
+        if len(node.targets) == 1 and node.targets[0].__class__ not in _HOLDERS:
+            return [node.targets[0]]
+        targets = node.targets
+    elif isinstance(node, ast.AugAssign):
+        return [node.target]
+    else:
+        targets = [target for target, _ in assigned(node)]
     return [part for target in targets for part in target_parts(target)]
 
 

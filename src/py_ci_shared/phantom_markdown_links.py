@@ -32,10 +32,13 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 from pathlib import Path
+from typing import Union
 from urllib.parse import unquote
 
 from ._core import SourceError, exists_exact_case, read_source, relative_posix
+from ._core.folders import Listing
 from ._core.source import text_lines
+from ._core.visit_cache import facts_of_files
 
 __all__ = ["assert_no_phantom_markdown_links", "find_phantom_markdown_links", "tracked_markdown_files"]
 
@@ -127,6 +130,15 @@ def tracked_markdown_files(repo_root: Path) -> list[Path]:
     return [repo_root / rel for rel in tracked_files(repo_root) if rel.endswith(".md")]
 
 
+def _local_links(path: Path) -> "Union[list[tuple[int, str, str]], str]":
+    """``(line, target, path that it names)`` of every link of one document to a file of the repository, or where and why the document cannot be read."""
+    try:
+        source = read_source(path)
+    except SourceError as exc:
+        return f"{(exc.line if exc.line is not None else 1)}: {exc.kind}: {exc.message}"
+    return [(lineno, raw, local) for lineno, raw in _link_targets(source) if (local := _local_path(raw)) is not None]
+
+
 def find_phantom_markdown_links(md_files: Iterable[Path], repo_root: Path) -> list[str]:
     """Return ``"<rel_path>:<line>: dead markdown-link target '<target>'"`` for every link target that does not
     resolve the way a markdown renderer resolves it: relative to the referencing file's own directory, or, for a
@@ -138,20 +150,16 @@ def find_phantom_markdown_links(md_files: Iterable[Path], repo_root: Path) -> li
     reported, not skipped.
     """
     violations: list[str] = []
-    for path in md_files:
+    files, there = list(md_files), Listing()
+    for path, links in zip(files, facts_of_files(files, _local_links, repo_root)):
         rel = relative_posix(path, repo_root)
-        try:
-            source = read_source(path)
-        except SourceError as exc:
-            violations.append(f"{rel}:{(exc.line if exc.line is not None else 1)}: {exc.kind}: {exc.message}")
+        if isinstance(links, str):
+            violations.append(f"{rel}:{links}")
             continue
-        for lineno, raw in _link_targets(source):
-            local = _local_path(raw)
-            if local is None:
-                continue
+        for lineno, raw, local in links:
             base = repo_root if local.startswith("/") else path.parent
             resolved = base / local.lstrip("/")
-            if exists_exact_case(resolved, base):
+            if exists_exact_case(resolved, base, there=there):
                 continue
             violations.append(f"{rel}:{lineno}: dead markdown-link target {raw.strip('<>')!r}")
     return violations
@@ -168,7 +176,7 @@ def assert_no_phantom_markdown_links(md_files: Iterable[Path], repo_root: Path, 
     md_files = list(md_files)
     violations = find_phantom_markdown_links(md_files, repo_root)
     unreadable = {v.split(":", 1)[0] for v in violations if ": unreadable: " in v}
-    read = len({relative_posix(p, repo_root) for p in md_files} - unreadable)
+    read = len(set(md_files)) - len(unreadable)
     if read < min_files:
         violations.append(f"only {read} markdown file(s) read; expected at least {min_files}. The scan lost its subject.")
     if violations:

@@ -16,6 +16,7 @@ import ast
 from typing import NamedTuple, Optional, Union
 
 from ._core import ImportAliases, Scope, iter_scopes, nodes_of
+from ._core.node_index import tree_cached
 from ._core.scopes import function_param_names
 from ._core.shared_helpers import value_behind
 
@@ -89,23 +90,32 @@ class _Reader:
         return out
 
 
-def _function_named(name: str, scope: "Optional[Scope]") -> "list[_Function]":
+def _definitions(scope: Scope, known: "dict[int, list[_Function]]") -> "list[_Function]":
+    """The functions defined in *scope*, looked for once for each scope (*known*)."""
+    if id(scope) not in known:
+        known[id(scope)] = [n for n in scope.nodes if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    return known[id(scope)]
+
+
+def _function_named(name: str, scope: "Optional[Scope]", known: "dict[int, list[_Function]]") -> "list[_Function]":
     """The definitions that *name* can mean in *scope*; none when a parameter has the name."""
     start = scope
     while scope is not None:
         if scope is start or not isinstance(scope.node, ast.ClassDef):  # a class body is invisible to the functions written inside it
-            found = [n for n in scope.nodes if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == name]
+            found = [n for n in _definitions(scope, known) if n.name == name]
             if found or (scope.node is not None and name in function_param_names(scope.node)):
                 return found
         scope = scope.parent
     return []
 
 
+@tree_cached
 def compiled_functions(tree: ast.Module) -> "list[Compiled]":
-    """Every compiled function of *tree*, once for each compiler it is given to."""
+    """Every compiled function of *tree*, once for each compiler it is given to. The list is shared: do not change it."""
     if not _imports_a_compiler(tree):
         return []
     reader = _Reader(tree)
+    known: "dict[int, list[_Function]]" = {}
     out: "list[Compiled]" = []
     for scope in iter_scopes(tree):
         for node in scope.nodes:
@@ -113,7 +123,7 @@ def compiled_functions(tree: ast.Module) -> "list[Compiled]":
                 found = [reader.compiler_options(decorator) for decorator in node.decorator_list]
                 out.extend(Compiled(node, options, node) for options in found if options is not None)
             elif isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Name):
-                functions = _function_named(node.args[0].id, scope)
+                functions = _function_named(node.args[0].id, scope, known)
                 options = reader.compiler_options(node) if functions and reader.compiler_options(node.func) is not None else None
                 out.extend(Compiled(func, options, node) for func in functions if options is not None)
     return out

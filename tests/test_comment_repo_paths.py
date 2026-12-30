@@ -130,10 +130,11 @@ def test_a_python_file_without_a_hash_is_never_tokenized_and_one_with_a_comment_
 
 def test_the_scan_does_not_keep_the_trees_it_read(tmp_path):
     """The verdict needs the count of files read, not their trees and texts: keeping them held the whole corpus alive until the gate ended."""
-    from py_ci_shared.comment_repo_paths import _scan
+    from py_ci_shared._core.perfile import run_check
+    from py_ci_shared.comment_repo_paths import _scan_check
 
     root = _corpus(tmp_path, {"a.py": b"# see scripts/missing.sh\nx = 1\n", "b.py": b"y = 2\n"})
-    _, scan = _scan(root, None, ("scripts",), False)
+    _, scan = run_check(_scan_check(root, None, ("scripts",), False))
     assert len(scan.files) == 2
     assert all(f.source == "" and not f.tree.body for f in scan.files)
 

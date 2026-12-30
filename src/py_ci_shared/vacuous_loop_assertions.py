@@ -56,14 +56,14 @@ from __future__ import annotations
 import ast
 from ._core.unparse import unparse_stable
 import logging
-from collections.abc import Iterable, Iterator, Callable
+from collections.abc import Iterable, Callable
 from pathlib import Path
 from typing import Union, Any
 
 from ._core import child_nodes, load_json, nodes_of, relative_posix
 from ._core.source import resolve_cached
-from ._core.node_index import walk as _fast_walk
-from ._core.scopes import iter_scopes
+from ._core.node_index import parent_of, walk as _fast_walk
+from ._core.scopes import statement_nodes
 from ._core.shared_helpers import assigned_names
 from ._core.perfile import FileCheck, checked_per_file, listed_check, run_check
 from ._core import ParsedFile, ScanResult
@@ -159,16 +159,6 @@ def _is_assert_only(stmts: list[ast.stmt]) -> bool:
 _FuncDef = Union[ast.FunctionDef, ast.AsyncFunctionDef]
 
 
-def _own_nodes(fn: _FuncDef) -> Iterator[ast.AST]:
-    """Nodes of *fn*'s own body; a nested ``def``/``lambda``/``class`` is its own scope and is not entered."""
-    scoped = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
-    stack: list[ast.AST] = [n for n in fn.body if not isinstance(n, scoped)]
-    while stack:
-        node = stack.pop()
-        yield node
-        stack.extend(c for c in child_nodes(node) if not isinstance(c, scoped))
-
-
 def _enclosing_loops(fn: _FuncDef) -> "dict[int, frozenset[int]]":
     """``id(node) -> ids of the loops whose BODY contains it`` for every node of *fn*'s own body."""
     out: dict[int, frozenset[int]] = {}
@@ -209,10 +199,10 @@ def _floor_exists(fn: ast.FunctionDef | ast.AsyncFunctionDef, loop: ast.For | as
     enclosing = enclosing if enclosing is not None else _enclosing_loops(fn)
     allowed_loops = enclosing.get(id(loop), frozenset())
     alternatives = _floor_sources(loop.iter, _assignments(fn), 0)
-    var_names = {n.id for n in _fast_walk(loop.target) if isinstance(n, ast.Name)}
+    var_names = {n.id for n in nodes_of(loop.target, ast.Name) if isinstance(n, ast.Name)}
 
     loop_ids = {id(n) for n in _fast_walk(loop)}
-    for node in _own_nodes(fn):
+    for node in statement_nodes(fn):
         test = _assert_test(node)
         if id(node) in loop_ids or test is None:
             continue
@@ -222,7 +212,7 @@ def _floor_exists(fn: ast.FunctionDef | ast.AsyncFunctionDef, loop: ast.For | as
             test_src = unparse_stable(test)
         except Exception:  # swallow-ok: an assert that cannot be unparsed is skipped, so the loop is reported, not hidden
             continue
-        mentioned = {n.id for n in _fast_walk(test) if isinstance(n, ast.Name)}
+        mentioned = {n.id for n in nodes_of(test, ast.Name) if isinstance(n, ast.Name)}
         if any(all((src in mentioned) if src.isidentifier() else (src in test_src) for src in needed) for needed in alternatives):
             return True
         if var_names & mentioned:
@@ -237,7 +227,7 @@ _PASS_THROUGH_METHODS = frozenset({"items", "keys", "values", "splitlines", "spl
 def _assignments(fn: _FuncDef) -> "dict[str, list[ast.expr]]":
     """Values bound to each plain name in *fn*'s own body (``lines = src.splitlines()``)."""
     out: dict[str, list[ast.expr]] = {}
-    for node in _own_nodes(fn):
+    for node in statement_nodes(fn):
         for name, value in assigned_names(node):
             out.setdefault(name, []).append(value)
     return out
@@ -363,6 +353,24 @@ def find_floorless_loops(
     return run_check(_find_check(files, repo_root, allow_unparsed=allow_unparsed))
 
 
+def _owner_of(node: ast.AST, tree: ast.Module) -> "ast.AST | None":
+    """The function or class whose own body holds the statement *node*; the module for one outside both."""
+    owner = parent_of(tree, node)
+    while owner is not None and not isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Module)):
+        owner = parent_of(tree, owner)
+    return owner
+
+
+def _assert_only_loops(tree: ast.Module) -> "dict[_FuncDef, list[ast.For | ast.AsyncFor]]":
+    """The loops that only verify, under the function that owns them: few functions have one, so only these need their maps."""
+    loops_of: "dict[_FuncDef, list[ast.For | ast.AsyncFor]]" = {}
+    for loop in nodes_of(tree, ast.For, ast.AsyncFor):
+        owner = _owner_of(loop, tree) if _is_assert_only(loop.body) else None
+        if isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            loops_of.setdefault(owner, []).append(loop)
+    return loops_of
+
+
 def _loops_check(files: Iterable[Path], repo_root: Path, finish: "Callable[[list[FloorlessLoop], int], Any]", *, allow_unparsed: bool = False) -> FileCheck:
     """The check of *files* whose *finish* gets the floorless loops and the number of files parsed."""
     root = resolve_cached(repo_root)
@@ -372,12 +380,7 @@ def _loops_check(files: Iterable[Path], repo_root: Path, finish: "Callable[[list
         tree = parsed.tree
         rel = relative_posix(parsed.path, root)
         per_file: list[tuple[str, int]] = []
-        own_of = {id(scope.node): scope.nodes for scope in iter_scopes(tree) if scope.node is not None}  # the shared per-tree index, not a walk per function
-        for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
-            # Most functions have no assert-only loop: find those first, and build the per-function maps only for the rest.
-            candidates = [node for node in own_of[id(fn)] if isinstance(node, (ast.For, ast.AsyncFor)) and _is_assert_only(node.body)]
-            if not candidates:
-                continue
+        for fn, candidates in _assert_only_loops(tree).items():
             enclosing = _enclosing_loops(fn)
             assigned = _assignments(fn)
             for node in candidates:

@@ -9,7 +9,7 @@ from pathlib import Path
 from collections.abc import Iterator
 
 from .._core.aliases import ImportAliases
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt, walk_nodes, child_nodes
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, is_line_exempt, walk_nodes, child_nodes
 
 __all__ = ["scan_retry_loops"]
 
@@ -121,7 +121,7 @@ def _try_body_has_blocking_wait_with_timeout(try_node: ast.Try) -> bool:
     the wild (a queue-drain loop) during the first real run of this scanner.
     """
     for stmt in try_node.body:
-        for n in walk_nodes(stmt):
+        for n in nodes_of(stmt, ast.Call):
             if isinstance(n, ast.Call) and any(kw.arg == "timeout" for kw in n.keywords):
                 return True
     return False
@@ -181,16 +181,17 @@ def scan_retry_loops(
     "needs confirmation" disposition for ``connect_to_db``'s deliberately-infinite retry).
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         for node in nodes_of(tree, ast.While):
             if not (isinstance(node.test, ast.Constant) and node.test.value):  # `while 1:` too
                 continue
-            try_nodes = [n for n in walk_nodes(node) if isinstance(n, TRY_NODES)]
+            try_nodes = [n for n in nodes_of(node, *TRY_NODES) if isinstance(n, TRY_NODES)]
             if not try_nodes or _waits_for_the_next_item(node):
                 continue
             aliases = ImportAliases.from_tree(tree)
@@ -209,4 +210,6 @@ def scan_retry_loops(
                 continue
             severity, detail = _SHAPES[check]
             findings.append(Finding(check=check, severity=severity, file=rel, line=node.lineno, snippet=_line_text(src_lines, node.lineno), detail=detail))
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

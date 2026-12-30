@@ -7,15 +7,18 @@ from __future__ import annotations
 
 import ast
 import builtins
+import os
 from collections import namedtuple
-from collections.abc import Iterable, Mapping
+from collections.abc import Container, Iterable, Mapping
 from pathlib import Path
 from typing import Optional
 
 from .._core.aliases import ImportAliases
-from .._core.corpus import iter_files_pruned
+from .._core.corpus import iter_files_pruned, relative_posix
+from .._core.lockstep import once_in_step
 from .._core.node_index import nodes_of
 from .._core.shared_helpers import ASSIGNMENTS, annotated_class, assigned_names
+from .._core.visit_state import AskedNames
 from ._base import walk_nodes
 
 
@@ -36,36 +39,42 @@ FOREIGN_BASES: "dict[str, frozenset[str]]" = {
 COMPUTED = "?"
 
 
-def modules_of(root: Path, exclude_dirs: "frozenset[str]") -> "frozenset[str]":
+def modules_of(root: Path, exclude_dirs: "frozenset[str]") -> AskedNames:
     """Every dotted name under which a file of the tree can be imported: each tail of its path, with the name of *root* in front."""
+    key = "modules_of", os.fspath(root), exclude_dirs
+    return AskedNames("modules", once_in_step(key, lambda: _module_names(root, exclude_dirs)))
+
+
+def _module_names(root: Path, exclude_dirs: "frozenset[str]") -> "set[str]":
     names: set[str] = set()
+    top = root.resolve().name
     for file in iter_files_pruned(root, (".py",)):
-        if exclude_dirs.intersection(file.relative_to(root).parts[:-1]):
+        *folders, name = relative_posix(file, root).split("/")
+        if not exclude_dirs.isdisjoint(folders):
             continue
-        parts = (root.resolve().name, *file.relative_to(root).with_suffix("").parts)
-        parts = parts[:-1] if parts[-1] == "__init__" else parts
-        names.update(".".join(parts[start:end]) for start in range(len(parts)) for end in range(start + 1, len(parts) + 1))
-    return frozenset(names)
+        parts = [top, *folders] if name == "__init__.py" else [top, *folders, name[: -len(".py")]]
+        names.update([".".join(parts[start:end]) for start in range(len(parts)) for end in range(start + 1, len(parts) + 1)])
+    return names
 
 
-def is_foreign(qualified: str, modules: "frozenset[str]") -> bool:
+def is_foreign(qualified: str, modules: "Container[str]") -> bool:
     """Whether *qualified* comes from a module that the tree does not have, so that a class of the same last name in the tree is another class."""
     module = qualified.rpartition(".")[0]
     return bool(module) and not module.startswith(".") and module not in modules
 
 
-def own_class_called(node: ast.AST, aliases: ImportAliases, modules: "frozenset[str]") -> Optional[str]:
+def own_class_called(node: ast.AST, aliases: ImportAliases, modules: "Container[str]") -> Optional[str]:
     """The last name of what *node* calls or names, when it is not from outside the tree."""
     qualified = aliases.qualified_name(node)
     return None if qualified is None or is_foreign(qualified, modules) else qualified.rpartition(".")[2]
 
 
-def own_annotated(annotation: "Optional[ast.expr]", aliases: ImportAliases, modules: "frozenset[str]") -> Optional[str]:
+def own_annotated(annotation: "Optional[ast.expr]", aliases: ImportAliases, modules: "Container[str]") -> Optional[str]:
     """:func:`annotated_class` for a class that is not from outside the tree."""
     return annotated_class(annotation, aliases, lambda name: is_foreign(name, modules))
 
 
-def base_names(node: ast.ClassDef, aliases: ImportAliases, modules: "frozenset[str]") -> "set[str]":
+def base_names(node: ast.ClassDef, aliases: ImportAliases, modules: "Container[str]") -> "set[str]":
     """The last name of each base of *node*: ``Generic`` for ``Generic[T]``, ``object`` when it has none. A base from another package that only shares its last
     name with something keeps its full name, unless every reader knows what it gives."""
     names: set[str] = set()
@@ -82,13 +91,13 @@ def base_names(node: ast.ClassDef, aliases: ImportAliases, modules: "frozenset[s
 
 def rebound_parameters(func: ast.AST, typed: "Mapping[str, str]", aliases: ImportAliases) -> "set[str]":
     """The parameters in *typed* (name to class) that the function binds again to something else than a new object of that class: ``p = wrap(p)``."""
-    plain = (node for node in walk_nodes(func) if isinstance(node, ast.Assign))
+    plain = (node for node in nodes_of(func, ast.Assign))
     bound = (pair for node in plain for pair in assigned_names(node))
     return {name for name, value in bound if name in typed and not (isinstance(value, ast.Call) and aliases.called(value) == typed[name])}
 
 
 def _local_classes(
-    func: "ast.FunctionDef | ast.AsyncFunctionDef", wanted: "set[str]", aliases: ImportAliases, modules: "frozenset[str]"
+    func: "ast.FunctionDef | ast.AsyncFunctionDef", wanted: "set[str]", aliases: ImportAliases, modules: "Container[str]"
 ) -> "dict[str, list[str]]":
     """``{local variable name -> classes}`` for the *wanted* names, inferred within ONE function: a parameter annotated with a class, and an assignment
     that annotates a class or calls its constructor directly.
@@ -103,7 +112,7 @@ def _local_classes(
             classes[arg.arg] = [cls]
     for name in rebound_parameters(func, {name: options[0] for name, options in classes.items()}, aliases) if classes else ():
         del classes[name]
-    for node in walk_nodes(func):
+    for node in nodes_of(func, *ASSIGNMENTS):
         if not isinstance(node, ASSIGNMENTS):
             continue
         bound = [(name, own_class_called(value, aliases, modules)) for name, value in assigned_names(node) if name in wanted and isinstance(value, ast.Call)]
@@ -115,7 +124,7 @@ def _local_classes(
     return classes
 
 
-def receiver_classes(tree: ast.Module, receivers: "Iterable[ast.AST]", aliases: ImportAliases, modules: "frozenset[str]") -> "dict[int, list[str]]":
+def receiver_classes(tree: ast.Module, receivers: "Iterable[ast.AST]", aliases: ImportAliases, modules: "Container[str]") -> "dict[int, list[str]]":
     """``{id(node) -> classes}`` for each of *receivers* that is visibly an object of a class: a constructor call, or a local that a function around it types.
 
     The classes come in the order of the code, those of the innermost function last. Which of them the tree defines is for the caller to say, once it

@@ -44,7 +44,7 @@ from pathlib import Path
 from ._core.paths import display_root
 from ._core.console import capped
 from ._core import iter_files
-from ._toml_compat import tomllib
+from ._core.documents import toml_of
 
 __all__ = ["assert_timezone_honest", "dtz_findings", "excluded_code_dirs", "timezone_problems"]
 
@@ -73,7 +73,7 @@ def _ruff_excludes(root: Path) -> list[str]:
     for path, nested in sources:
         if not path.is_file():
             continue
-        data = tomllib.loads(path.read_text(encoding="utf-8-sig"))
+        data = toml_of(path.read_text(encoding="utf-8-sig"))
         table = data.get("tool", {}).get("ruff", {}) if nested else data
         names += [*table.get("exclude", []), *table.get("extend-exclude", [])]
     return names

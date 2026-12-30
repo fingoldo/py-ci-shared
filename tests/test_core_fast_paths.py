@@ -109,3 +109,29 @@ def test_resolve_cached_anchors_a_relative_path_before_resolving(tmp_path, monke
     monkeypatch.setattr(Path, "resolve", lambda self, strict=False: self if not self.is_absolute() else real_resolve(self, strict=strict))
     monkeypatch.chdir(tmp_path)
     assert src.resolve_cached("missing.py").is_absolute()
+
+
+def test_many_paths_of_one_folder_are_resolved_from_one_listing(tmp_path, monkeypatch):
+    """Resolving opens the file, which a virus scanner looks at each time: hundreds of files of one folder must not be opened one by one."""
+    from pathlib import Path
+
+    src.clear_parse_cache()
+    folder = tmp_path / "pkg"
+    folder.mkdir()
+    files = [folder / f"m{i}.py" for i in range(20)]
+    for file in files:
+        file.write_text("", encoding="utf-8")
+    others = [folder / "missing.py", folder / "M7.py", folder / "sub" / ".." / "m3.py", tmp_path]
+    try:
+        (folder / "link.py").symlink_to(files[5])
+        others.append(folder / "link.py")
+    except OSError:  # Windows lets only some accounts make links
+        pass
+    expected = {path: path.resolve() for path in [*files, *others]}
+    asked = []
+    real_resolve = Path.resolve
+    monkeypatch.setattr(Path, "resolve", lambda self, strict=False: asked.append(self) or real_resolve(self, strict=strict))
+    assert {path: src.resolve_cached(path) for path in [*files, *others]} == expected
+    assert [str(src.resolve_cached(path)) for path in others] == [str(expected[path]) for path in others]
+    names = {str(path) for path in files}
+    assert len([path for path in asked if str(path) in names]) <= src._ASKED_BEFORE_LISTING

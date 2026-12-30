@@ -49,7 +49,6 @@ guarded import the static reader misjudged (or a lazy path executed at import) s
 
 from __future__ import annotations
 
-import ast
 import concurrent.futures
 import functools
 import logging
@@ -63,17 +62,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, NamedTuple, Optional, Union
 
-from ._ci_install_parts import Repo
+from ._ci_install_parts import Provided, Repo
 from ._ci_jobs import Job, Started, read_jobs, rows_text
 from ._ci_markers import Version, ever_stdlib
 from ._core import Baseline, EmptyScanError, Finding, UnparsedFilesError
 from ._core.folders import Folders
 from ._core.outcome import add_note
-from ._core.perfile import FileCheck, checked_per_file
+from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.scan import ParsedFile, ScanResult
-from ._import_graph import Declared, Loader, ModuleIndex, Needed, Sources, chain, read_declared
+from ._import_graph import Declared, Loader, ModuleIndex, Needed, Places, Sources, chain, packed_loads, read_declared
 from ._import_guards import Env, ModuleImport
 from ._import_names import BUILTIN_ALIASES, MORE_ALIASES, distributions, imports_of, installed_top_levels
+from ._pytest_config import Collection as PytestRun
 from ._pytest_config import PytestReader
 from ._shell_words import is_known
 
@@ -200,6 +200,7 @@ class _Entry:
     plugins: frozenset[Path] = frozenset()
     imports: tuple[ModuleImport, ...] = ()  # of code that stands in the workflow, or of the package from outside that is started
     place: Path = Path()  # where that code would lie
+    of: Optional[PytestRun] = None  # the pytest run that it is, which tells it apart from any other one
 
 
 @dataclass
@@ -218,15 +219,19 @@ class _Run:
         self._folders = Folders()
         self._declared_names = _Packages(self.declared, self.name_map, frozenset())
         self._indexes: dict[tuple[Path, ...], ModuleIndex] = {}
-        self._everywhere = ModuleIndex([], self._declared_names.is_declared, self._folders)  # in which a flag of another file is looked up
+        self._places = Places(self._declared_names.is_declared, self._folders)
+        self._everywhere = ModuleIndex([], places=self._places)  # in which a flag of another file is looked up
         # The callbacks below hold what they need and not the run: a run that holds itself stays in memory, with the import graph, after the scan.
         self._sources = sources = Sources(self._everywhere, self.repo.unreadable)
         self._packages: dict[frozenset[str], _Packages] = {}
+        self._installs: dict[tuple[int, Version, Optional[str]], tuple[Provided, _Packages]] = {}  # the first is held, or another one could get its ``id``
         self._loaders: dict[tuple[tuple[Path, ...], Version, Optional[str], frozenset[str]], Loader] = {}
+        self._pytest_entries: "dict[tuple[int, int], _Entry]" = {}
+        self._lacking: "dict[tuple[Any, ...], list[tuple[Needed, Callable[[], str]]]]" = {}
         self._pytest = PytestReader(self.repo, lambda path: sources.reader(path, pytest_file=True))
 
-    def take(self, path: Path, source: str, tree: ast.Module) -> None:
-        self._sources.take(path, source, tree)
+    def seed(self, path: Path, loads: bytes) -> None:
+        self._sources.seed(path, loads)
 
     # -- environments ---------------------------------------------------------------------------------------------------
 
@@ -234,7 +239,7 @@ class _Run:
         """One :class:`ModuleIndex` per distinct root list for the whole scan: resolving the roots and probing the file system for the same modules is slow."""
         key = tuple(dict.fromkeys(roots))
         if key not in self._indexes:
-            self._indexes[key] = ModuleIndex(key, self._declared_names.is_declared, self._folders)
+            self._indexes[key] = ModuleIndex(key, places=self._places)
             self._everywhere.extend(self._indexes[key].roots)
         return self._indexes[key]
 
@@ -243,10 +248,11 @@ class _Run:
         return self.module_index([*first, *started.search_path(), *(base for one in (started.cwd, self.repo.root) for base in (one, one / "src"))])
 
     def _installed(self, started: Started) -> _Packages:
-        names = frozenset(started.provided.available(started.python, started.system))
-        if names not in self._packages:
-            self._packages[names] = _Packages(self.declared, self.name_map, names)
-        return self._packages[names]
+        key = id(started.provided), started.python, started.system
+        if key not in self._installs:
+            names = frozenset(started.provided.available(started.python, started.system))
+            self._installs[key] = started.provided, self._packages.setdefault(names, _Packages(self.declared, self.name_map, names))
+        return self._installs[key][1]
 
     def _loader(self, index: ModuleIndex, started: Started) -> Loader:
         packages = self._installed(started)
@@ -356,16 +362,28 @@ class _Run:
             self.found.skip(job.key, started.line, started.command, why)
         homes = [self._folders.package_root(conftest) for conftest in found.conftests]
         index = self._index(started, *found.paths, *homes, started.cwd)
+        key = id(found), id(index)  # both are kept by who made them
+        if key not in self._pytest_entries:
+            self._pytest_entries[key] = self._entry_of(found, index)
+        return self._pytest_entries[key]
+
+    def _entry_of(self, found: PytestRun, index: ModuleIndex) -> _Entry:
         plugins = [path for name in found.plugins for path in index.resolve(name)]
-        files = [path for one in [*found.conftests, *found.files] for path in (*self._folders.package_files(one), one)]
-        return _Entry(index, list(dict.fromkeys([*plugins, *files])), conftests=frozenset(found.conftests), plugins=frozenset(plugins))
+        files: list[Path] = []
+        folders: set[str] = set()  # one package around thousands of test files is asked for once
+        for one in [*found.conftests, *found.files]:
+            folder = os.fspath(one).rpartition(os.sep)[0]
+            if folder not in folders:
+                folders.add(folder)
+                files += self._folders.package_files(one)
+            files.append(one)
+        return _Entry(index, list(dict.fromkeys([*plugins, *files])), conftests=frozenset(found.conftests), plugins=frozenset(plugins), of=found)
 
     # -- imports --------------------------------------------------------------------------------------------------------
 
     def _load(self, job: Job, started: Started, entry: _Entry) -> None:
         loader = self._loader(entry.index, started)
         own, files = loader.steps_of(entry.place, entry.imports, main=True)
-        loading = loader.load([*files, *entry.files], main=entry.main, pytest_files=entry.conftests | entry.plugins)
         judged = job.key, started.line, started.command
         if judged not in self.found.judged:
             self.found.judged.append(judged)
@@ -373,9 +391,21 @@ class _Run:
         for need in own:
             if not packages.has(need.module):
                 self._need(job, started, need, job.workflow, lambda: "")
-        for need in loading.needs:
-            if not packages.has(need.module) and need.path not in entry.conftests:  # what a conftest itself imports is judged by the conftest gate
-                self._need(job, started, need, self.repo.rel(need.path), functools.partial(chain, loading.parents, need.path, entry.index))
+        for need, way in self._missing(loader, packages, (*files, *entry.files), entry):
+            self._need(job, started, need, self.repo.rel(need.path), way)
+
+    def _missing(self, loader: Loader, packages: _Packages, starts: "tuple[Path, ...]", entry: _Entry) -> "list[tuple[Needed, Callable[[], str]]]":
+        """What an entry needs and *packages* lack, each with the way to the file that asks. The shards of a matrix start the same files with the same packages,
+        and a loader is for one set of packages: the answer is worked out once."""
+        read_by_pytest = entry.conftests | entry.plugins
+        named = id(entry.of) if entry.of is not None else loader.index.numbers(starts)
+        key = loader, named, entry.main, read_by_pytest, entry.conftests
+        if key not in self._lacking:
+            loading = loader.load(starts, main=entry.main, pytest_files=read_by_pytest)
+            # what a conftest itself imports is judged by the conftest gate
+            lacking = [need for need in loading.needs if not packages.has(need.module) and need.path not in entry.conftests]
+            self._lacking[key] = [(need, functools.partial(chain, loading.parents, need.path, entry.index)) for need in lacking]
+        return self._lacking[key]
 
     def _need(self, job: Job, started: Started, need: Needed, file: str, way: Callable[[], str]) -> None:
         """Note *need*, for which the job has no package. *way* tells how the entry reaches the file, which only a new finding asks."""
@@ -495,11 +525,16 @@ def _assert_check(
 
     A file that does not parse is no matter of its own here: it is reported when an entry reaches it, like a file outside the pass."""
     run = _new_run(root, name_map, include_pytest)
+    taken: "dict[Path, bytes]" = {}
 
     def visit(parsed: ParsedFile) -> None:
-        run.take(parsed.path, parsed.source, parsed.tree)
+        loads = packed_loads(parsed.path, parsed.source, parsed.tree)
+        if loads is not None:
+            taken[parsed.path] = loads
 
     def finish(_: ScanResult) -> None:
+        for path, loads in taken.items():
+            run.seed(path, loads)
         _enforce(_judged(run, exclude, acknowledge), root, baseline_path, refresh, min_files, allow_unparsed)
 
     return FileCheck(run.repo.root, visit, finish, rel_root=run.repo.root, min_files=0)
@@ -521,8 +556,19 @@ def assert_ci_install_covers_entry_imports(
     """Fail on a job whose entry imports an extra the job does not install; with *baseline_path*, only on new ones.
 
     A green run says how many entries it judged, and which it did not, in its note and in the log."""
-    scan = scan_ci_entries(root, name_map=name_map, exclude=exclude, include_pytest=include_pytest, acknowledge=acknowledge)
-    _enforce(scan, root, baseline_path, refresh, min_files, allow_unparsed)
+    run_check(
+        _assert_check(
+            root,
+            name_map=name_map,
+            exclude=exclude,
+            include_pytest=include_pytest,
+            acknowledge=acknowledge,
+            baseline_path=baseline_path,
+            refresh=refresh,
+            min_files=min_files,
+            allow_unparsed=allow_unparsed,
+        )
+    )
 
 
 def _enforce(scan: EntryScan, root: Union[str, Path], baseline_path: Optional[Union[str, Path]], refresh: bool, min_files: int, allow_unparsed: bool) -> None:

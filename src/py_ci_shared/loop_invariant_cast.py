@@ -62,6 +62,7 @@ from ._core.scan import ParsedFile
 from ._core import nodes_of, walk as shared_walk
 from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import ASSIGNMENTS, assigned_names
+from ._core.scopes import functions_around
 
 __all__ = ["DEFAULT_HEAVY_FUNCS", "HEAVY_RULE", "RULE", "assert_loop_invariant_cast", "find_loop_invariant_cast"]
 
@@ -79,7 +80,6 @@ _CAST_FUNCS = frozenset(
 )
 _CAST_METHODS = frozenset({"astype", "copy"})
 _LOOPS = (ast.For, ast.AsyncFor, ast.While)
-_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 
 def _targets_of(node: ast.AST) -> Iterator[str]:
@@ -112,6 +112,10 @@ def _bound_names_of_node(node: ast.AST) -> Iterator[str]:
             yield from _targets_of(gen.target)
 
 
+#: The nodes that :func:`_bound_names_of_node` finds a name in.
+_BINDING = (*ASSIGNMENTS, ast.AugAssign, ast.For, ast.AsyncFor, ast.With, ast.AsyncWith, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+
+
 def _reassigned_names(scope: ast.AST) -> set[str]:
     """Every name bound anywhere inside *scope* (a function) by ``=``, ``+=``, ``for``, ``with`` or a comprehension.
 
@@ -119,10 +123,7 @@ def _reassigned_names(scope: ast.AST) -> set[str]:
     make the OUTER occurrence loop-variant; nested defs are rare for the cast-call shape this gate targets and
     excluding them keeps the walk a single pass without a separate scope stack.
     """
-    out: set[str] = set()
-    for node in shared_walk(scope):
-        out.update(_bound_names_of_node(node))
-    return out
+    return {name for node in nodes_of(scope, *_BINDING) for name in _bound_names_of_node(node)}
 
 
 def _cast_argument(call: ast.Call, aliases: ImportAliases) -> Optional[ast.Name]:
@@ -180,7 +181,7 @@ def _mutated_in_loop(name: str, loop: ast.AST) -> bool:
     hoisting that copy out of the loop would share one mutable array across iterations and corrupt the parallel
     shuffle, not just fail to speed anything up.
     """
-    for node in shared_walk(loop):
+    for node in nodes_of(loop, ast.Assign, ast.AugAssign, ast.Call):
         target = None
         if isinstance(node, (ast.Assign,)):
             for t in node.targets:
@@ -214,7 +215,7 @@ def _function_findings(func: Union[ast.FunctionDef, ast.AsyncFunctionDef], rel: 
     parents: Optional[dict[int, ast.AST]] = None  # built for the first recognised cast: most functions have none
     reassigned: set[str] = set()
     out: list[Finding] = []
-    for node in shared_walk(func):
+    for node in nodes_of(func, *ASSIGNMENTS):
         if not isinstance(node, ASSIGNMENTS):
             continue
         name, call = next(iter(assigned_names(node)), ("", None))
@@ -346,7 +347,7 @@ def _heavy_function_findings(
     parents: Optional[dict[int, ast.AST]] = None  # built for the first call that names a heavy function
     out: list[Finding] = []
     variant_cache: dict[int, set[str]] = {}
-    for call in (n for n in shared_walk(func) if isinstance(n, ast.Call)):
+    for call in (n for n in nodes_of(func, ast.Call)):
         operands = _heavy_operands(call, funcs, aliases)
         if operands is not None and parents is None:
             parents = _parent_table(func)
@@ -370,11 +371,7 @@ def _findings_in(
 ) -> list[Finding]:
     out: list[Finding] = []
     seen: set[tuple[int, str]] = set()
-    if not nodes_of(tree, *_LOOPS):
-        return out  # both rules need an enclosing loop: a module without one has no finding
-    for func in nodes_of(tree, *_FUNCTIONS):
-        if not any(isinstance(n, _LOOPS) for n in shared_walk(func)):
-            continue  # no loop below this function: its parent map and name tables would only be built to find nothing
+    for func in functions_around(tree, nodes_of(tree, *_LOOPS)):  # both rules need a loop around the call
         out.extend(_function_findings(func, rel, aliases, lines))
         if heavy:
             # a call in a function nested inside another is walked from both; one finding per source line

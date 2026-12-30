@@ -10,22 +10,21 @@ import re
 
 import ast
 from .._core.aliases import ImportAliases
-from .._core.node_index import _FIELDS, nodes_of
+from .._core.node_index import nodes_of, parent_of
 from .._core.shared_helpers import constant_of, name_bindings, union_members, value_behind
 from .._core.unparse import unparse_stable
 from pathlib import Path
 from typing import NamedTuple
 
 from ._base import (
+    _rel,
     Finding,
     _DEFAULT_EXCLUDE_DIRS,
-    _iter_py_files,
+    each_py_file,
     _line_text,
     _read_src_lines,
     _safe_parse,
     is_line_exempt,
-    walk_nodes,
-    child_nodes,
 )
 
 __all__ = ["scan_default_via_or_trap"]
@@ -161,31 +160,6 @@ def _classify(lhs: ast.AST, rhs: ast.AST, aliases: ImportAliases, symbol: str = 
             "(empty list/df/array). Confirm semantics."
         )
     return sev, detail
-
-
-def _enclosing_symbols(tree: ast.AST) -> dict[int, str]:
-    """`id(node) -> "Class.func"` for every node inside a def/class, so a detail can name its own symbol.
-
-    A baseline key is `check::file::detail`, and the downstream specificity guard treats a detail that
-    recurs across three or more FILES as carrying no per-site information. A bare expression is not enough
-    for that: `cache_dir or CACHE_DIR` is a genuinely common idiom that appears in many modules, so naming
-    the enclosing symbol as well is what makes the key identify one site rather than one idiom.
-    """
-    out: dict[int, str] = {}
-
-    def walk(node: ast.AST, prefix: str) -> None:
-        """Descend, carrying the dotted name of the nearest enclosing def/class."""
-        for child in child_nodes(node):
-            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                name = f"{prefix}.{child.name}" if prefix else child.name
-                for inner in walk_nodes(child):
-                    out.setdefault(id(inner), name)
-                walk(child, name)
-            else:
-                walk(child, prefix)
-
-    walk(tree, "")
-    return out
 
 
 def _site(lhs: ast.AST, rhs: ast.AST, symbol: str = "") -> str:
@@ -384,27 +358,21 @@ _BOOLEAN_CONTEXT_FIELDS: frozenset[tuple[type, str]] = frozenset(
 )
 
 
-def _build_parent_field_map(tree: ast.AST) -> dict[int, tuple[ast.AST, str]]:
-    """Map ``id(child) -> (parent_node, field_name)`` for every AST node,
-    so a BoolOp can look up which field of which parent it occupies."""
-    parent_map: dict[int, tuple[ast.AST, str]] = {}
-    for node in walk_nodes(tree):  # the shared node list itself, not a copy; the field names are read from the per-type table (what ``ast.iter_fields`` yields, without its generator)
-        for field_name in _FIELDS.get(type(node)) or node._fields:
-            value = getattr(node, field_name, None)
-            if isinstance(value, ast.AST):
-                parent_map[id(value)] = (node, field_name)
-            elif isinstance(value, list):
-                for item in value:
-                    if isinstance(item, ast.AST):
-                        parent_map[id(item)] = (node, field_name)
-    return parent_map
+def _place_of(node: ast.AST, tree: ast.Module) -> "tuple[ast.AST, str] | None":
+    """The parent of *node* and the field of it that *node* stands in."""
+    parent = parent_of(tree, node)
+    for field in parent._fields if parent is not None else ():
+        value = getattr(parent, field, None)
+        if value is node or (isinstance(value, list) and any(item is node for item in value)):
+            return parent, field  # type: ignore[return-value]
+    return None
 
 
-def _is_unit_divisor_guard(node: ast.AST, parent_map: dict[int, tuple[ast.AST, str]]) -> bool:
+def _is_unit_divisor_guard(node: ast.AST, tree: ast.Module) -> bool:
     """True for ``n / (total or 1)``: a zero denominator is replaced by 1 on purpose, so the ratio is
     zero rather than a ZeroDivisionError. Only the unit default qualifies; ``n / (d or 5)`` changes the
     answer and stays a finding."""
-    parent = parent_map.get(id(node))
+    parent = _place_of(node, tree)
     if parent is None:
         return False
     owner, field = parent
@@ -446,13 +414,13 @@ def _is_non_default_idiom(node: ast.BoolOp) -> bool:
     )
 
 
-def _is_in_boolean_context(node: ast.AST, parent_map: dict[int, tuple[ast.AST, str]]) -> bool:
+def _is_in_boolean_context(node: ast.AST, tree: ast.Module) -> bool:
     """Walk up through nested BoolOp/``not`` wrappers (e.g. ``(a or b) and
     c``, ``not (a or b)``) to the first "real" parent field, and check
     whether that field is a pure boolean-test position."""
     current: ast.AST = node
     while True:
-        entry = parent_map.get(id(current))
+        entry = _place_of(current, tree)
         if entry is None:
             return False
         parent, field = entry
@@ -546,7 +514,7 @@ def _assigned_names_and_values(node: ast.AST) -> list[tuple[str, ast.AST]]:
     if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
         return [(node.target.id, node)]  # an augmented assign is never a bool
     if isinstance(node, (ast.For, ast.comprehension)):
-        return [(t.id, node) for t in walk_nodes(node.target) if isinstance(t, ast.Name)]
+        return [(t.id, node) for t in nodes_of(node.target, ast.Name) if isinstance(t, ast.Name)]
     return []
 
 
@@ -724,7 +692,7 @@ def _is_getattr_alias_fallback(lhs: ast.AST, rhs: ast.AST, tree: ast.AST) -> boo
     return lhs_repr is not None and lhs_repr == rhs_repr
 
 
-def _is_wrapped_in_bool_call(node: ast.AST, parent_map: dict[int, tuple[ast.AST, str]]) -> bool:
+def _is_wrapped_in_bool_call(node: ast.AST, tree: ast.Module) -> bool:
     """True when ``node`` is the sole argument of a ``bool(...)`` call. ``bool(x or D)`` coerces
     its result to a real ``bool`` regardless of what ``x or D`` evaluates to -- a caller's
     falsy-but-meaningful 0/""/[] would already be coerced to ``False`` by ``bool()`` even without
@@ -732,7 +700,7 @@ def _is_wrapped_in_bool_call(node: ast.AST, parent_map: dict[int, tuple[ast.AST,
     bool(a.size == 0 or np.isfinite(a).all())`` and ``return bool(is_numeric_dtype(s) or
     is_bool_dtype(s))`` were both flagged despite the outer ``bool()`` making the OR's intermediate
     value unobservable."""
-    entry = parent_map.get(id(node))
+    entry = _place_of(node, tree)
     if entry is None:
         return False
     parent, field = entry
@@ -865,11 +833,18 @@ def _pair_is_exempt(lhs: ast.expr, rhs: ast.expr, known: _Known) -> bool:
     return _is_getattr_alias_fallback(lhs, rhs, known.tree) or _lhs_default_is_also_the_or_fallback(lhs, rhs)
 
 
-def _symbol_at(tree: ast.AST, memo: dict[str, dict[int, str]], node: ast.AST) -> str:
-    """The dotted name of the symbol enclosing *node*; the module's map is built on the first ask, as only a reported site needs it."""
-    if "map" not in memo:
-        memo["map"] = _enclosing_symbols(tree)
-    return memo["map"].get(id(node), "")
+def _symbol_at(tree: ast.Module, node: ast.AST) -> str:
+    """The name of the top-level def or class that holds *node*, empty at module level.
+
+    A baseline key is ``check::file::detail``, and a detail that recurs in many files says nothing about its site: ``cache_dir or CACHE_DIR`` is an idiom
+    that stands in many modules, and with this name the key is that of one of them."""
+    name = ""
+    above = parent_of(tree, node)
+    while above is not None:
+        if isinstance(above, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            name = above.name
+        above = parent_of(tree, above)
+    return name
 
 
 def _or_nodes_of(tree: ast.AST) -> list[ast.BoolOp]:
@@ -896,31 +871,26 @@ def scan_default_via_or_trap(
     removed 10 of the 11 findings a 2026-09-03 downstream scan measured as false.
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
-        or_nodes = _or_nodes_of(tree)
+        rel = _rel(py, root)
+        # The result of an ordinary logical ``or`` (an if/while/assert/ternary test, a comprehension filter) is only ever a truth value, never a default.
+        or_nodes = [node for node in _or_nodes_of(tree) if not _is_in_boolean_context(node, tree) and not _is_boolean_valued(node)]
         if not or_nodes:
-            continue  # the per-module maps below exist only to judge an ``or``
-        parent_map = _build_parent_field_map(tree)
+            return  # the per-module maps below exist only to judge an ``or``
         bool_names = _module_boolean_names(tree)
         aliases = ImportAliases.from_tree(tree)
         known = _Known(tree, aliases, _module_path_names(tree, aliases), _module_pattern_names(tree, aliases))
-        symbol_memo: dict[str, dict[int, str]] = {}
         for node in or_nodes:
-            # Skip ordinary logical-OR control flow (if/while/assert/ternary
-            # tests, comprehension filters) -- the result is consumed only
-            # as a bool, never assigned/returned/passed as a "default value".
-            if _is_in_boolean_context(node, parent_map):
-                continue
             if _is_boolean_valued(node, bool_names):
                 continue
             # Skip when the whole BoolOp is immediately coerced by bool(...) -- the OR's
             # intermediate value is unobservable regardless of what either side evaluates to.
-            if _is_wrapped_in_bool_call(node, parent_map) or _is_unit_divisor_guard(node, parent_map) or _is_non_default_idiom(node):
+            if _is_wrapped_in_bool_call(node, tree) or _is_unit_divisor_guard(node, tree) or _is_non_default_idiom(node):
                 continue
             # Adjacent operand pairs, so a chain of any length is covered: `arg or fallback or 5`
             # carries the flagged trap on its FIRST pair (a falsy-but-valid `arg` silently becomes
@@ -939,7 +909,7 @@ def scan_default_via_or_trap(
                 # `max(1, os.cpu_count() or 1)`). The BoolOp here is the `or`
                 # node, so check whether its left operand is wrapped in such a
                 # call-chain back up the tree.
-                sev, detail = _classify(lhs, rhs, aliases, _symbol_at(tree, symbol_memo, node))
+                sev, detail = _classify(lhs, rhs, aliases, _symbol_at(tree, node))
                 findings.append(
                     Finding(
                         check="default_via_or",
@@ -950,4 +920,6 @@ def scan_default_via_or_trap(
                         detail=detail,
                     )
                 )
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

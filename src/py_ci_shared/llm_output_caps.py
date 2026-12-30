@@ -46,6 +46,7 @@ from ._core import walk as shared_walk
 from ._core.corpus import iter_files_pruned
 from ._core.errors import SourceParseError, SourceReadError, UnparsedFilesError
 from ._core.source import parse_file
+from ._core.visit_cache import facts_of_files
 
 __all__ = [
     "Cap",
@@ -94,16 +95,17 @@ def _parameter_defaults(node: ast.AST) -> Iterator[tuple[str, ast.expr]]:
             yield kwarg.arg, kw_default
 
 
-def _caps_in(tree: ast.Module, rel: str, name_hints: Sequence[str], default_hints: Sequence[str]) -> Iterator[Cap]:
+def _caps_in(tree: ast.Module, name_hints: Sequence[str], default_hints: Sequence[str]) -> Iterator[tuple[str, int]]:
+    """``(name, value)`` of each cap in one file."""
     for node in shared_walk(tree):
         for name, value in _assigned_names(node):
             literal = _positive_int(value)
             if literal is not None and any(hint in name for hint in name_hints):
-                yield rel, name, literal
+                yield name, literal
         for name, default in _parameter_defaults(node):
             literal = _positive_int(default)
             if literal is not None and name in default_hints:
-                yield rel, name, literal
+                yield name, literal
 
 
 def numeric_output_caps(
@@ -119,18 +121,21 @@ def numeric_output_caps(
     *name_hints* match a substring of an assigned name (``CAP_TOKENS`` matches ``PER_ITEM_CAP_TOKENS``); *default_hints*
     must equal a parameter name. Only ``.py`` files are read, and ``__pycache__`` is skipped.
     """
-    repo = Path(repo_root)
+    repo, names, defaults = Path(repo_root), tuple(name_hints), tuple(default_hints)
+    rels = {path: path.relative_to(repo).as_posix() for root in roots for path in iter_files_pruned(Path(root), (".py",))}
+
+    def of_file(path: Path) -> tuple[list[tuple[str, int]], Optional[str]]:
+        try:
+            return list(_caps_in(parse_file(path), names, defaults)), None
+        except (SourceParseError, SourceReadError) as exc:  # unparsed files are listed, as every scanning gate does (audit 41-T2)
+            return [], str(exc)
+
     found: set[Cap] = set()
     unparsed: list[str] = []
-    for root in roots:
-        for path in iter_files_pruned(Path(root), (".py",)):
-            rel = path.relative_to(repo).as_posix()
-            try:
-                tree = parse_file(path)
-            except (SourceParseError, SourceReadError) as exc:  # unparsed files are listed, as every scanning gate does (audit 41-T2)
-                unparsed.append(f"{rel}: {exc}")
-                continue
-            found.update(_caps_in(tree, rel, tuple(name_hints), tuple(default_hints)))
+    for rel, (caps, problem) in zip(rels.values(), facts_of_files(list(rels), of_file, repo)):
+        found.update((rel, name, value) for name, value in caps)
+        if problem is not None:
+            unparsed.append(f"{rel}: {problem}")
     if unparsed and not allow_unparsed:
         listing = "\n  ".join(unparsed)
         raise UnparsedFilesError(f"{len(unparsed)} file(s) could not be parsed (pass allow_unparsed=True to skip them):\n  {listing}")

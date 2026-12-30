@@ -64,6 +64,7 @@ Usage in a consumer's meta test::
 from __future__ import annotations
 
 import ast
+from ._core.scopes import body_nodes
 from ._core.node_index import nodes_of
 from ._core.ast_try import TRY_NODES
 from collections.abc import Callable
@@ -71,9 +72,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple, Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, child_nodes, scan_python
+from ._core import Baseline, Finding, ImportAliases, ParsedFile, child_nodes
 from ._core.assignments import assigned, assigned_names
 from ._core.markers import has_marker, own_lines
+from ._core.perfile import collected_over
 from ._core.unparse import unparse_stable
 
 __all__ = [
@@ -114,19 +116,6 @@ _Function = Union[ast.FunctionDef, ast.AsyncFunctionDef]
 
 def _is(q: Optional[str], prefixes: "tuple[str, ...]") -> bool:
     return q is not None and any(q == p or q.startswith(p + ".") for p in prefixes)
-
-
-def _own_nodes(fn: _Function) -> "list[ast.AST]":
-    """Every node of the function's own body (nested function, class and lambda bodies are other scopes; the nested definition node itself is included)."""
-    out: "list[ast.AST]" = []
-    stack: "list[ast.AST]" = list(reversed(fn.body))
-    while stack:
-        node = stack.pop()
-        out.append(node)
-        if isinstance(node, _SCOPES):
-            continue
-        stack.extend(reversed(list(child_nodes(node))))
-    return out
 
 
 def _walk_expr(node: ast.AST, closed: "Callable[[ast.AST], bool]" = lambda _node: False) -> "list[ast.AST]":
@@ -195,6 +184,15 @@ class _Parts(NamedTuple):
     unbounded: bool  # a global index that no ``min(i, n - 1)`` and no ``i % n`` keeps within bounds
 
 
+class _Said(NamedTuple):
+    """An expression taken apart: what it says does not change while the names in it are followed."""
+
+    expr: ast.AST  # held, or another node could get its id
+    nodes: "list[ast.AST]"
+    names: "frozenset[str]"
+    origins: "tuple[str, ...]"  # the qualified names in it
+
+
 @dataclass
 class _Taint:
     index: "set[str]"  # names that are index arithmetic, see _names_made_of
@@ -203,26 +201,44 @@ class _Taint:
     size: "set[str]" = field(default_factory=set)  # derived from blockDim or gridDim
     glob: "set[str]" = field(default_factory=set)  # a global thread index (cuda.grid, or the sum that _is_grid_sum knows)
     unbounded: "set[str]" = field(default_factory=set)
+    said: "dict[tuple[int, bool], _Said]" = field(default_factory=dict)  # by (expression, without what is kept within bounds)
+    settled: "Optional[dict[int, _Parts]]" = None  # what each expression holds, once the sets above do not grow any more
 
 
-def _holds(nodes: "list[ast.AST]", sources: "tuple[str, ...]", derived: "set[str]", aliases: ImportAliases) -> bool:
-    """Whether one of *nodes* is a name of *derived* or comes from *sources*."""
-    if any(isinstance(n, ast.Name) and n.id in derived for n in nodes):
-        return True
-    return any(_is(aliases.qualified_name(n), sources) for n in nodes if isinstance(n, (ast.Name, ast.Attribute)))
+def _take_apart(expr: ast.AST, nodes: "list[ast.AST]", aliases: ImportAliases) -> _Said:
+    origins = dict.fromkeys(aliases.qualified_name(n) for n in nodes if isinstance(n, (ast.Name, ast.Attribute)))
+    return _Said(expr, nodes, frozenset(n.id for n in nodes if isinstance(n, ast.Name)), tuple(name for name in origins if name is not None))
+
+
+def _said(expr: ast.AST, taint: _Taint, aliases: ImportAliases, unbounded: bool = False) -> _Said:
+    key = id(expr), unbounded
+    if key not in taint.said:
+        nodes = _walk_expr(expr, lambda n: _is_bounding(n, aliases)) if unbounded else _walk_expr(expr)
+        taint.said[key] = _take_apart(expr, nodes, aliases)
+    return taint.said[key]
+
+
+def _holds(said: _Said, sources: "tuple[str, ...]", derived: "set[str]") -> bool:
+    """Whether a name in the expression is one of *derived* or comes from *sources*."""
+    return not said.names.isdisjoint(derived) or any(_is(name, sources) for name in said.origins)
 
 
 def _parts(expr: ast.AST, taint: _Taint, aliases: ImportAliases) -> _Parts:
-    nodes = _walk_expr(expr)
-    thread = _holds(nodes, _THREAD_SOURCES, taint.thread, aliases)
-    block = _holds(nodes, _BLOCK_SOURCES, taint.block, aliases)
-    size = _holds(nodes, _SIZE_SOURCES, taint.size, aliases)
+    if taint.settled is not None and id(expr) in taint.settled:
+        return taint.settled[id(expr)]
+    said = _said(expr, taint, aliases)
+    thread = _holds(said, _THREAD_SOURCES, taint.thread)
+    block = _holds(said, _BLOCK_SOURCES, taint.block)
+    size = _holds(said, _SIZE_SOURCES, taint.size)
 
-    def is_global(parts: "list[ast.AST]", derived: "set[str]") -> bool:
-        return _holds(parts, _GRID_SOURCES, derived, aliases) or (thread and block and size and any(_is_grid_sum(n, taint, aliases) for n in parts))
+    def is_global(part: _Said, derived: "set[str]") -> bool:
+        return _holds(part, _GRID_SOURCES, derived) or (thread and block and size and any(_is_grid_sum(n, taint, aliases) for n in part.nodes))
 
-    glob = is_global(nodes, taint.glob)
-    return _Parts(thread, block, size, glob, glob and is_global(_walk_expr(expr, lambda n: _is_bounding(n, aliases)), taint.unbounded))
+    glob = is_global(said, taint.glob)
+    parts = _Parts(thread, block, size, glob, glob and is_global(_said(expr, taint, aliases, unbounded=True), taint.unbounded))
+    if taint.settled is not None:
+        taint.settled[id(expr)] = parts  # the expression lives in taint.said
+    return parts
 
 
 def _is_bounding(node: ast.AST, aliases: ImportAliases) -> bool:
@@ -263,9 +279,9 @@ def _values_given(node: ast.AST) -> "list[tuple[list[str], ast.AST]]":
 def _taint_of(nodes: "list[ast.AST]", aliases: ImportAliases, index: "set[str]") -> _Taint:
     sites = [(names, value, False) for n in nodes for names, value in _values_given(n)]  # (names, value, is_loop_target)
     sites += [(_target_names(n.target), n.iter, True) for n in nodes if isinstance(n, ast.For)]
-    # ``i = min(i, n - 1)`` and ``i %= n`` bound what the name held before
-    bounded = {name for names, value, _loop in sites if _is_bounding(value, aliases) for name in names if _holds(_walk_expr(value), (), {name}, aliases)}
     taint = _Taint(index)
+    # ``i = min(i, n - 1)`` and ``i %= n`` bound what the name held before
+    bounded = {name for names, value, _loop in sites if _is_bounding(value, aliases) for name in names if name in _said(value, taint, aliases).names}
     changed = True
     while changed:
         changed = False
@@ -277,6 +293,7 @@ def _taint_of(nodes: "list[ast.AST]", aliases: ImportAliases, index: "set[str]")
                 if flag and new:
                     bag.update(new)
                     changed = True
+    taint.settled = {}
     return taint
 
 
@@ -577,7 +594,7 @@ def _rmw_findings(info: _KernelInfo, stmt: ast.stmt, ctx: _Ctx) -> "list[Finding
 
 def _kernel_findings(k: _Kernel, aliases: ImportAliases, rel: str) -> "list[Finding]":
     fn = k.node
-    nodes = _own_nodes(fn)
+    nodes = body_nodes(fn)
     arrays = [(name, value) for n in nodes for name, value in assigned_names(n) if isinstance(value, ast.Call)]
     shared = {name for name, call in arrays if aliases.qualified_name(call) == "numba.cuda.shared.array"}
     uniform = _names_made_of(_UNIFORM_SOURCES, fn, nodes, aliases, once=True)
@@ -607,7 +624,14 @@ def _short(node: ast.AST) -> str:
 def _float_findings(k: _Kernel, aliases: ImportAliases, rel: str, nodes: "list[ast.AST]") -> "list[Finding]":
     f32 = False
     f64: "list[ast.AST]" = []
-    for n in (m for root in nodes for m in _walk_expr(root)):
+    reached: "set[int]" = set()
+
+    def is_known(node: ast.AST) -> bool:  # what lies below a node of the body is in the body too
+        known = id(node) in reached
+        reached.add(id(node))
+        return known
+
+    for n in (m for root in nodes for m in _walk_expr(root, is_known)):
         if isinstance(n, (ast.Name, ast.Attribute)):
             q = aliases.qualified_name(n)
             if q in _F32:
@@ -638,6 +662,15 @@ def _float_findings(k: _Kernel, aliases: ImportAliases, rel: str, nodes: "list[a
     return out
 
 
+def _file_findings(parsed: ParsedFile) -> "list[Finding]":
+    aliases, lines = ImportAliases.from_tree(parsed.tree), parsed.lines
+    out: "list[Finding]" = []
+    for k in kernel_functions(parsed.tree, aliases):
+        if not has_marker(lines, MARKER, *own_lines(k.node)):
+            out.extend(f for f in _kernel_findings(k, aliases, parsed.rel) if not has_marker(lines, MARKER, f.line))
+    return out
+
+
 def find_numba_cuda_kernels(
     root: Union[str, Path],
     *,
@@ -650,15 +683,8 @@ def find_numba_cuda_kernels(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read
     the code must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
+    out, scan = collected_over(root, _file_findings, min_files=min_files, use_git=use_git)
     scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: "list[Finding]" = []
-    for parsed in scan:
-        aliases = ImportAliases.from_tree(parsed.tree)
-        lines = parsed.lines
-        for k in kernel_functions(parsed.tree, aliases):
-            if not has_marker(lines, MARKER, *own_lines(k.node)):
-                out.extend(f for f in _kernel_findings(k, aliases, parsed.rel) if not has_marker(lines, MARKER, f.line))
     return sorted(out, key=lambda f: (f.path, f.line, f.rule))
 
 

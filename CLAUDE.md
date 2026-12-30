@@ -14,6 +14,24 @@
 - An opt-out comment is read with `_core.markers` (`has_marker`, or `marker_reason` with `marker_hint` in the message), never with a pattern of its own,
   and the text of the failure names it; `tests/test_marker_contract.py` holds every gate that has a canary to that one rule. Take lines from
   `ParsedFile.lines` or `_core.source.text_lines`: `str.splitlines()` counts some files differently from `ast`.
+- A gate runs in many repositories on every commit, so its cost is part of its contract. A test holds each of these rules:
+  - Judge a file in the `visit` of a `FileCheck` (`listed_check`, `collected_over`, `findings_under`), or take facts from texts with `text_facts`/`facts_of_texts`.
+    Do not read or parse files in a loop of your own (`tests/test_gates_use_shared_traversal.py`).
+  - Ask the disk once: `iter_files` has listed the tree already. For "does it exist" take a `Listing()` or `files_there`, not `Path.exists` per name, and never
+    `resolve()` per file (`tests/test_gates_stay_fast.py` counts the questions for one file more).
+  - Let the visit give back small facts, and compare files in `finish`. A visit that reads another file, lists a folder, starts a program or collects into a
+    container outside itself is not remembered, so the second run is as slow as the first (same test).
+  - Hand constants to the visit as a tuple or a frozenset: an empty list, dict or set is taken for something that is collected into.
+  - Keep a setting that changes often out of the visit and filter in `finish`. It is part of the identity of the check, and a new value reads every file again.
+  - A setting that names every file (a list of files, a set of all modules) does that with each new file. Work it out per file, sort in `finish`, or pass
+    `visit_state.AskedNames`, of which only the asked names count. For an answer that hangs on several files take `visit_cache.remembered_over`.
+  - Parse TOML and YAML with `toml_of` and `yaml_of` of `_core/documents.py` (`tests/test_documents.py`).
+  - Do no work twice. A question that comes back with the same arguments (which files a module imports, what a folder holds, how a requirement splits)
+    keeps its answer for the run: `once_in_step`, a dict of the run, or `lru_cache` for a pure function of short texts. The answer belongs to the run and not
+    to one object, because the next object works it out again. `tests/test_gates_do_work_once.py` runs each gate and names the function that repeats itself.
+  - What can be read off the source of a gate stands in `gate_rules.RULES`, and the pytest plugin holds the gates of every repository to the same list. Put a new rule
+    there, not into a test of this package alone (`tests/test_gate_rules.py`).
+  - Look only at the nodes you judge: `nodes_of(tree, ast.Call)`, not `ast.walk`, and test `parsed.words` before any work on the tree.
 - Run git only through `_core.git.run_git`/`git_output` (UTF-8 output, a timeout, hook-safe `GIT_*` env);
   `tests/test_core_git.py` fails a direct `subprocess` git call and `text=True` without `encoding=`.
 - Register every public module in `src/py_ci_shared/registry.toml` (sorted by name; `since` = the version in

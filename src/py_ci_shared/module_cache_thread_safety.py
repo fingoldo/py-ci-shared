@@ -87,7 +87,7 @@ def _constructs_lock(tree: ast.Module, aliases: ImportAliases) -> bool:
 
 def _locally_bound(func: Union[ast.FunctionDef, ast.AsyncFunctionDef]) -> set[str]:
     """Names the function binds locally (parameters and plain assignments) that are not declared ``global``."""
-    declared_global = {n for node in _fast_walk(func) if isinstance(node, ast.Global) for n in node.names}
+    declared_global = {n for node in nodes_of(func, ast.Global) if isinstance(node, ast.Global) for n in node.names}
     args = func.args
     params = {a.arg for a in [*args.posonlyargs, *args.args, *args.kwonlyargs]}
     params |= {a.arg for a in (args.vararg, args.kwarg) if a is not None}
@@ -172,7 +172,7 @@ def _writers(tree: ast.Module, caches: dict[str, int], strict: bool) -> dict[str
     for func in function_nodes(tree):
         if isinstance(func, ast.AsyncFunctionDef):
             continue
-        declared_global = {n for node in _fast_walk(func) if isinstance(node, ast.Global) for n in node.names}
+        declared_global = {n for node in nodes_of(func, ast.Global) if isinstance(node, ast.Global) for n in node.names}
         shadowed = _locally_bound(func)
         live = {name: line for name, line in caches.items() if name not in shadowed or name in declared_global}
         for name, kinds in _operations(func, live, declared_global).items():
@@ -196,7 +196,7 @@ def _cache_findings(parsed: ParsedFile, aliases: ImportAliases, name_re: re.Patt
 
 def _delayed_callees(tree: ast.Module, aliases: ImportAliases) -> set[str]:
     out: set[str] = set()
-    for node in _fast_walk(tree):
+    for node in nodes_of(tree, ast.Call):
         if not isinstance(node, ast.Call) or not node.args:
             continue
         qualified = aliases.qualified_name(node) or ""
@@ -220,7 +220,7 @@ def _import_findings(parsed: ParsedFile, aliases: ImportAliases) -> list[Finding
     for func in function_nodes(parsed.tree):
         if func.name not in callees:
             continue
-        for node in _fast_walk(func):
+        for node in nodes_of(func, ast.ImportFrom):
             if not isinstance(node, ast.ImportFrom) or node.module == "__future__" or id(node) in seen:
                 continue
             seen.add(id(node))

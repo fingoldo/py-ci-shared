@@ -246,6 +246,16 @@ class TestGeneratedPatternsMatchComponents:
     def test_matches_generated_pattern(self, rel, pattern, expected):
         assert repo_hygiene.matches_generated_pattern(rel, pattern) is expected
 
+    @pytest.mark.parametrize("pattern", ["*.pyc", "x.*", "x.p[!z]c", "[]x]*.pyc", "x.py?", "__pycache__/", "/tool/", "/tool/__pycache__/x.pyc", "yc"])
+    def test_the_quick_search_loses_no_match(self, tmp_path, pattern):
+        """Each path is looked through for one piece of the pattern before the pattern itself is asked."""
+        repo = _git_repo(tmp_path, "tool/__pycache__/x.pyc", "docs/plain.md")
+        assert repo_hygiene.matches_generated_pattern("tool/__pycache__/x.pyc", pattern)
+        assert find_tracked_generated_files(repo, ["never/seen", pattern]) == [f"tool/__pycache__/x.pyc (matches {pattern!r})"]
+
+    def test_no_pattern_matches_nothing(self, tmp_path):
+        assert find_tracked_generated_files(_git_repo(tmp_path, "x.pyc"), []) == []
+
     def test_a_non_ascii_path_is_matched_and_reported_verbatim(self, tmp_path):
         repo = _git_repo(tmp_path, "audits/проба.py", "tool/кэш/__pycache__/x.pyc")
         assert repo_hygiene.find_scripts_in_audit_folders(repo) == ["audits/проба.py"]

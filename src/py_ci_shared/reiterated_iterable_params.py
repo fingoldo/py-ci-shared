@@ -234,6 +234,7 @@ def _assert_check(
     refresh: Optional[bool] = None,
     request: Optional[Any] = None,
     use_git: Optional[bool] = None,
+    allow_unparsed: bool = False,
 ) -> FileCheck:
     def verdict(result: Any) -> "None":
         findings, scan = result
@@ -249,6 +250,7 @@ def _assert_check(
             baseline_path=baseline_path,
             refresh=refresh,
             request=request,
+            allow_unparsed=allow_unparsed,
         )
 
     return collect_check(root, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git, file_findings=_file_findings).then(verdict)
@@ -265,9 +267,10 @@ def assert_no_reiterated_iterable_params(
     refresh: Optional[bool] = None,
     request: Optional[Any] = None,
     use_git: Optional[bool] = None,
+    allow_unparsed: bool = False,
 ) -> None:
     """Fail on a re-consumed one-shot parameter (new against *baseline_path* when given), on fewer than *min_files*
-    parsed files, and on any unparsable file. Refresh with ``--refresh-reiterated-iterables-baseline``."""
+    parsed files, and on any unparsable file unless *allow_unparsed*. Refresh with ``--refresh-reiterated-iterables-baseline``."""
     run_check(
         _assert_check(
             root,
@@ -278,5 +281,6 @@ def assert_no_reiterated_iterable_params(
             refresh=refresh,
             request=request,
             use_git=use_git,
+            allow_unparsed=allow_unparsed,
         )
     )

@@ -23,7 +23,8 @@ from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
 from ._core.node_index import nodes_of
-from ._core import ImportAliases, ScanResult, scan_python
+from ._core import ImportAliases, ParsedFile, ScanResult
+from ._core.perfile import collected_over
 
 __all__ = ["assert_every_dataclass_has_a_case", "find_dataclass_sites", "find_dataclasses"]
 
@@ -38,26 +39,23 @@ def _is_dataclass_decorator(node: ast.expr, aliases: ImportAliases | None = None
     return qualified == "dataclass" or qualified.endswith(".dataclass")
 
 
-def _scan(paths: Iterable[Path]) -> ScanResult:
-    return scan_python([Path(p) for p in paths])
-
-
-def _sites(scan: ScanResult, name_pattern: str) -> list[tuple[str, Path, int]]:
+def _sites(paths: Iterable[Path], name_pattern: str) -> tuple[list[tuple[str, Path, int]], ScanResult]:
     rx = re.compile(name_pattern)
-    out: list[tuple[str, Path, int]] = []
-    for parsed in scan:
+
+    def of_file(parsed: ParsedFile) -> list[tuple[str, Path, int]]:
         aliases = ImportAliases.from_tree(parsed.tree)
-        out.extend(
+        return [
             (node.name, parsed.path, node.lineno)
             for node in nodes_of(parsed.tree, ast.ClassDef)
             if rx.fullmatch(node.name) and any(_is_dataclass_decorator(d, aliases) for d in node.decorator_list)
-        )
-    return out
+        ]
+
+    return collected_over([Path(p) for p in paths], of_file)
 
 
 def find_dataclass_sites(paths: Iterable[Path], name_pattern: str = r".*") -> list[tuple[str, str]]:
     """``[(class name, "path:line")]`` for every matching ``@dataclass`` class, same-named classes kept apart."""
-    return [(name, f"{path.as_posix()}:{line}") for name, path, line in _sites(_scan(paths), name_pattern)]
+    return [(name, f"{path.as_posix()}:{line}") for name, path, line in _sites(paths, name_pattern)[0]]
 
 
 def find_dataclasses(paths: Iterable[Path], name_pattern: str = r".*") -> dict[str, str]:
@@ -120,7 +118,7 @@ def assert_every_dataclass_has_a_case(
     that name: a bare name is then ambiguous and fails. Also fails when fewer than *min_files* files parsed and when
     any file could not be parsed.
     """
-    scan = _scan(paths)
+    sites, scan = _sites(paths, name_pattern)
     scan.min_files = min_files
     messages: list[str] = []
     try:
@@ -130,7 +128,7 @@ def assert_every_dataclass_has_a_case(
     if scan.unparsed and not allow_unparsed:
         messages.append("these files could not be parsed, so their dataclasses were not checked: " + "; ".join(p.render() for p in scan.unparsed))
     entries = list(covered) + list(exempt)
-    missing, ambiguous, used = _match_sites(_sites(scan, name_pattern), entries)
+    missing, ambiguous, used = _match_sites(sites, entries)
     blank = [name for name, reason in exempt.items() if not reason.strip()]
     stale = sorted(set(entries) - used)
     if missing:

@@ -34,11 +34,12 @@ from typing import Any, Optional, Union
 
 from ._core.node_index import nodes_of
 from ._core import Baseline, Finding, walk
-from ._core.scopes import scope_nodes
+from ._core.scopes import functions_around, scope_nodes
 from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import final_name as _final
 from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.scan import ParsedFile, ScanResult
+from ._core.source import text_lines
 
 __all__ = ["DEFAULT_SINK_NAMES", "DEFAULT_VERIFY_REGEX", "RULE", "assert_verified_then_reopened", "find_reopened_after_verify"]
 
@@ -96,13 +97,21 @@ def _sink_path(call: ast.Call, sinks: frozenset) -> Optional[str]:
     return None
 
 
-def _findings_in(tree: ast.Module, rel: str, verify: "re.Pattern[str]", sinks: frozenset, lines: list) -> list:
+def _verifies(call: ast.Call, verify: "re.Pattern[str]") -> bool:
+    """Whether *call* checks more than the size of what its first argument names."""
+    name = _final(call.func) if call.args else None
+    return name is not None and verify.search(name) is not None and not _SIZE_CHECK.search(name)
+
+
+def _findings_in(tree: ast.Module, rel: str, verify: "re.Pattern[str]", sinks: frozenset, source: str) -> list:
     out: list = []
-    for fn in _functions(tree):
+    verifying = [call for call in nodes_of(tree, ast.Call) if _verifies(call, verify)]
+    lines = text_lines(source) if verifying else []
+    for fn in functions_around(tree, verifying):
         calls = _own_calls(fn)
         for i, vcall in enumerate(calls):
             name = _final(vcall.func)
-            if name is None or not verify.search(name) or _SIZE_CHECK.search(name) or not vcall.args:
+            if not _verifies(vcall, verify):
                 continue
             key = _expr_key(vcall.args[0])
             if key is None:
@@ -140,7 +149,7 @@ def _find_check(
     out: list[Finding] = []
 
     def visit(parsed: ParsedFile) -> None:
-        out.extend(_findings_in(parsed.tree, parsed.rel, pattern, sinks, parsed.lines))
+        out.extend(_findings_in(parsed.tree, parsed.rel, pattern, sinks, parsed.source))
 
     def finish(scan: ScanResult) -> "list[Finding]":
         scan.assert_ok(allow_unparsed=allow_unparsed)

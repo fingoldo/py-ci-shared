@@ -40,7 +40,7 @@ from typing import Any
 
 from ._core.errors import CoreError
 from ._core.git import GitError, git_text, run_git
-from ._toml_compat import tomllib
+from ._core.documents import toml_of, yaml_of
 
 __all__ = [
     "VersionCheckError",
@@ -100,12 +100,11 @@ def declared_version(repo: Path, manifest: str) -> "str | None":
     text = path.read_text(encoding="utf-8-sig")
     value: Any
     if path.suffix == ".toml":
-        data = tomllib.loads(text)
+        data = toml_of(text)
         value = data.get("project", {}).get("version") or data.get("tool", {}).get("poetry", {}).get("version")
     else:
-        import yaml
 
-        data = yaml.safe_load(text) or {}
+        data = yaml_of(text) or {}
         value = data.get("version") if isinstance(data, dict) else None
     if value is None:
         return None
@@ -187,9 +186,8 @@ def pinned_ref(consumer_manifest: Path, package_name: str) -> "str | None":
     """The git ``ref`` *consumer_manifest* (a ``pubspec.yaml``) pins *package_name* to, read from its dependency maps
     (``dependencies``, ``dev_dependencies``, ``dependency_overrides``, the override winning). A path or hosted
     dependency has no ref. Quoted refs are read like any other YAML scalar."""
-    import yaml
 
-    data = yaml.safe_load(consumer_manifest.read_text(encoding="utf-8-sig")) or {}
+    data = yaml_of(consumer_manifest.read_text(encoding="utf-8-sig")) or {}
     if not isinstance(data, dict):
         return None
     ref = None
@@ -241,9 +239,8 @@ def assert_version_is_tagged(repo: Path, manifest: str = "pubspec.yaml") -> None
 
 def _lock_git_entry(lock: Path, package_name: str) -> "dict[str, Any] | None":
     """``packages.<name>.description`` of a ``pubspec.lock`` when the package resolved from git, else None."""
-    import yaml
 
-    data = yaml.safe_load(lock.read_text(encoding="utf-8-sig")) or {}
+    data = yaml_of(lock.read_text(encoding="utf-8-sig")) or {}
     entry = (data.get("packages") or {}).get(package_name) if isinstance(data, dict) else None
     if not isinstance(entry, dict) or entry.get("source") != "git" or not isinstance(entry.get("description"), dict):
         return None

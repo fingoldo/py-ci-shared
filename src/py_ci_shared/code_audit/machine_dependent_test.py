@@ -10,17 +10,20 @@ import ast
 from .._core.aliases import ImportAliases
 from .._core.ast_try import TRY_NODES
 from .._core.node_index import nodes_of
+from .._core.scopes import functions_around
 from .._core.shared_helpers import argument, constant_of, final_name, name_bindings, stored_targets
 from pathlib import Path
 from typing import Optional, Union
 
 from ._base import (
+    _words,
+    _rel,
     Finding,
     file_in_tree,
     is_line_exempt,
     is_test_file,
     _DEFAULT_EXCLUDE_DIRS,
-    _iter_py_files,
+    each_py_file,
     _line_text,
     _read_src_lines,
     _safe_parse,
@@ -129,7 +132,7 @@ def _wall_clock_findings_in_fn(fn: _FunctionDef, rel: str, src_lines: list[str],
     for node in body:
         if not isinstance(node, ast.Assert):
             continue
-        compared = [side for part in walk_nodes(node.test) if isinstance(part, ast.Compare) for side in (part.left, *part.comparators)]
+        compared = [side for part in nodes_of(node.test, ast.Compare) if isinstance(part, ast.Compare) for side in (part.left, *part.comparators)]
         if not any(id(side) in durations for side in compared) or is_line_exempt(src_lines, node.lineno, "wall_clock_assertion"):
             continue
         findings.append(
@@ -170,19 +173,27 @@ def scan_wall_clock_assertion(
     Severity: P2. The test is real and its subject is real; only its verdict is the runner's.
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         if not is_test_file(py, root):
-            continue
+            return
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
+        if _TIMER_FUNCS.isdisjoint(_words(py, tree)):
+            return
         aliases = ImportAliases.from_tree(tree)
-        if not any(_is_timer_call(call, aliases) for call in nodes_of(tree, ast.Call)):
-            continue  # most of a test tree: nothing to look at function by function
+        clocks = [call for call in nodes_of(tree, ast.Call) if _is_timer_call(call, aliases)]
+        if not clocks:
+            return  # most of a test tree: nothing to look at function by function
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
-        for fn in _test_functions(tree):
+        rel = _rel(py, root)
+        for fn in functions_around(tree, clocks):
+            if not fn.name.startswith("test_"):
+                continue
             findings.extend(_wall_clock_findings_in_fn(fn, rel, src_lines, aliases))
+
+    each_py_file(root, exclude_dirs, visit)
     return findings
 
 
@@ -215,17 +226,20 @@ def scan_sleep_then_assert(
     Severity: P2. It can fail on a slow runner and, worse, pass vacuously on a fast one.
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         if not is_test_file(py, root):
-            continue
+            return
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
+        if "sleep" not in _words(py, tree):
+            return
         in_file = {id(call) for call in nodes_of(tree, ast.Call) if _is_wall_clock_sleep(call, tree)}
         if not in_file:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         for fn in _test_functions(tree):
             own = _own_body_nodes(fn)
             sleeps = [node for node in own if isinstance(node, ast.Call) and id(node) in in_file]
@@ -246,6 +260,8 @@ def scan_sleep_then_assert(
                     ),
                 )
             )
+
+    each_py_file(root, exclude_dirs, visit)
     return findings
 
 
@@ -288,7 +304,7 @@ def _is_always_there(owner: ast.AST, attr: str, aliases: ImportAliases, root: Pa
 def _guarded_lines(fn: ast.AST) -> set[int]:
     """Line numbers inside a ``try`` or an ``if``/``else`` within ``fn`` - i.e. conditionally executed."""
     guarded: set[int] = set()
-    for node in walk_nodes(fn):
+    for node in nodes_of(fn, *TRY_NODES, ast.If):
         if not isinstance(node, (*TRY_NODES, ast.If)):
             continue
         for inner in walk_nodes(node):
@@ -331,16 +347,19 @@ def scan_deleted_attribute_read_unconditionally(
     Severity: P1. The test errors, rather than failing, on the one environment it was written for.
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         if not is_test_file(py, root):
-            continue
+            return
         tree = _safe_parse(py)
         if tree is None:
-            continue
-        if not any(_deleted_attributes(node, tree) for node in nodes_of(tree, ast.Delete, ast.Call)):
-            continue
+            return
+        # Most test files have neither spelling, and their calls need no look.
+        spellings = (ast.Delete, ast.Call) if "delattr" in _words(py, tree) else (ast.Delete,)
+        if not any(_deleted_attributes(node, tree) for node in nodes_of(tree, *spellings)):
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         aliases = ImportAliases.from_tree(tree)
         for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
             body = list(walk_nodes(fn))
@@ -362,4 +381,6 @@ def scan_deleted_attribute_read_unconditionally(
                             ),
                         )
                     )
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

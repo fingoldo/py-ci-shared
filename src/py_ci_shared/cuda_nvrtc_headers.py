@@ -29,7 +29,8 @@ import re
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, scan_python
+from ._core import Baseline, Finding, ImportAliases, ParsedFile
+from ._core.gate_scan import findings_under
 from ._cuda_units import KernelUnit, strip_comments, kernel_units, kernel_marked
 
 __all__ = ["FIXES", "MARKER", "RULE_MACRO", "assert_cuda_nvrtc_headers", "find_cuda_nvrtc_headers"]
@@ -86,6 +87,11 @@ def _unit_findings(unit: KernelUnit, rel: str, py_lines: list[str]) -> list[Find
     return [] if out and kernel_marked(unit, py_lines, MARKER) else out
 
 
+def _file_findings(parsed: ParsedFile) -> list[Finding]:
+    units = kernel_units(parsed.tree, ImportAliases.from_tree(parsed.tree))
+    return [finding for unit in units for finding in _unit_findings(unit, parsed.rel, parsed.lines)]
+
+
 def find_cuda_nvrtc_headers(
     root: Union[str, Path],
     *,
@@ -98,15 +104,7 @@ def find_cuda_nvrtc_headers(
     Sorted by path and line. Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that cannot be read or parsed
     (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        py_lines = parsed.lines
-        aliases = ImportAliases.from_tree(parsed.tree)
-        for unit in kernel_units(parsed.tree, aliases):
-            out.extend(_unit_findings(unit, parsed.rel, py_lines))
-    return sorted(out, key=lambda f: (f.path, f.line, f.rule))
+    return findings_under(root, _file_findings, order=lambda f: (f.path, f.line, f.rule), min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
 
 
 def assert_cuda_nvrtc_headers(

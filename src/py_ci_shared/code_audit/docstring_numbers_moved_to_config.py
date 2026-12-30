@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_docstring_numbers_moved_to_config"]
 
@@ -41,6 +41,7 @@ _THRESHOLD_PROSE_RE = re.compile(
 )
 
 # Numbers that are never tunables, however they are phrased.
+_DIGIT_RE = re.compile(r"\d")
 _YEAR_RE = re.compile(r"\b(19|20)\d{2}\b")
 _NUMBER_RE = re.compile(r"(?<![\w.])\d+(?:\.\d+)?(?![\w])")
 
@@ -76,6 +77,8 @@ def _docstring_numbers(doc: str) -> list[str]:
     """
     found: list[str] = []
     for line in doc.splitlines():
+        if not _DIGIT_RE.search(line):
+            continue
         if _NAMES_A_SOURCE_RE.search(_FILENAME_RE.sub(" ", _ABBREVIATION_RE.sub(" ", line))):
             continue
         cleaned = _REFERENCE_RE.sub(" ", _YEAR_RE.sub(" ", line))
@@ -92,7 +95,7 @@ def _docstring_numbers(doc: str) -> list[str]:
 def _body_numbers(func: ast.AST) -> set[str]:
     """Every numeric literal in the function body, as text, so "5" matches 5 and 5.0 matches 5.0."""
     numbers: set[str] = set()
-    for node in walk_nodes(func):
+    for node in nodes_of(func, ast.Constant):
         if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
             numbers.add(str(node.value))
             if isinstance(node.value, float) and node.value.is_integer():
@@ -144,12 +147,13 @@ def scan_docstring_numbers_moved_to_config(
     be checked against them by reading.
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         aliases = ImportAliases.from_tree(tree)
         for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
             doc = ast.get_docstring(node)
@@ -177,4 +181,6 @@ def scan_docstring_numbers_moved_to_config(
                     ),
                 )
             )
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

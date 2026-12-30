@@ -5,7 +5,7 @@ import ast
 from pathlib import Path
 
 from .._core.node_index import nodes_of
-from ._base import Finding, is_test_file, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import _rel, Finding, is_test_file, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_tautological_is_not_none_only_tests", "scan_vacuous_assertions"]
 
@@ -138,14 +138,15 @@ def scan_tautological_is_not_none_only_tests(
     Severity: P2, same tier as ``scan_vacuous_assertions``'s other tautology shapes.
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         if not py.name.startswith("test_"):
-            continue
+            return
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
             if not (node.name.startswith("test_")):
                 continue
@@ -165,6 +166,8 @@ def scan_tautological_is_not_none_only_tests(
                         f"it's the RIGHT thing. A regression returning a different wrong value passes."
                     ),
                 ))
+
+    each_py_file(root, exclude_dirs, visit)
     return findings
 
 
@@ -182,17 +185,18 @@ def scan_vacuous_assertions(
     a real regression in that code path goes undetected).
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         # `test_glob` is a GLOB, matched with fnmatch. It used to be compared for equality against
         # its own default, so any other value (`"check_*.py"`) scanned every .py file in the tree,
         # production modules included -- the exact inverse of what the parameter name promises.
         if not is_test_file(py, root, (test_glob,)):
-            continue
+            return
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         for node in nodes_of(tree, ast.Assert):
             test = node.test
             if isinstance(test, ast.Constant) and test.value is True:
@@ -228,4 +232,6 @@ def scan_vacuous_assertions(
                         "expected value instead."
                     ),
                 ))
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

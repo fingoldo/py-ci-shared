@@ -31,7 +31,7 @@ from typing import Any, Optional, Union
 
 from ._core.packed import FactLog
 from ._core.node_index import nodes_of
-from ._core import Baseline, Finding, walk
+from ._core import Baseline, Finding
 from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import is_test_path as _is_test_path
 from ._core.perfile import FileCheck, checked_per_file, run_check
@@ -80,6 +80,8 @@ def _is_not_none(value: ast.expr) -> bool:
 
 
 def _passed_by(call: ast.Call) -> "_Passed":
+    if not call.args and not call.keywords:
+        return (), ()
     if any(isinstance(a, ast.Starred) for a in call.args) or any(kw.arg is None for kw in call.keywords):
         return None
     return tuple((str(kw.arg), _is_not_none(kw.value)) for kw in call.keywords), tuple(_is_not_none(a) for a in call.args)
@@ -101,19 +103,17 @@ _Definition = tuple[str, str, int, "dict[str, Optional[int]]", bool]
 
 
 def _index(
-    parsed: ParsedFile, regex: "re.Pattern[str]", defs: "dict[str, list[_Definition]]", seen: "dict[_Passed, _Passed]", calls: "dict[str, Counter[_Passed]]") -> None:
+    parsed: ParsedFile, regex: "re.Pattern[str]", defs: "dict[str, list[_Definition]]", seen: "dict[_Passed, _Passed]", calls: "Counter[tuple[str, _Passed]]") -> None:
     """Add the functions and calls of one file to *defs* and *calls*, each keyed by final name. Calls that pass the same are counted, and *seen* is the one
     copy of each spelling: a repository has a few thousand of them for hundreds of thousands of calls."""
     classes = {id(m) for c in nodes_of(parsed.tree, ast.ClassDef) for m in c.body}
     lines = parsed.lines
-    for node in walk(parsed.tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            params = _none_default_params(node, regex, id(node) in classes)
-            marked = bool(params) and has_marker(lines, MARKER, *own_lines(node))
-            defs.setdefault(node.name, []).append((parsed.rel, node.name, node.lineno, params, marked))
-        elif isinstance(node, ast.Call) and (name := _callee(node.func)) is not None:
-            passed = _passed_by(node)
-            calls.setdefault(name, Counter())[seen.setdefault(passed, passed)] += 1
+    for node in nodes_of(parsed.tree, ast.FunctionDef, ast.AsyncFunctionDef):
+        params = _none_default_params(node, regex, id(node) in classes)
+        marked = bool(params) and has_marker(lines, MARKER, *own_lines(node))
+        defs.setdefault(node.name, []).append((parsed.rel, node.name, node.lineno, params, marked))
+    passed = [(name, _passed_by(call)) for call in nodes_of(parsed.tree, ast.Call) if (name := _callee(call.func)) is not None]
+    calls.update([(name, seen.setdefault(what, what)) for name, what in passed])
 
 
 def _find_check(
@@ -126,26 +126,30 @@ def _find_check(
     use_git: Optional[bool] = None,
 ) -> FileCheck:
     regex = re.compile(param_regex)
-    facts: "FactLog[tuple[dict[str, list[_Definition]], dict[str, Counter[_Passed]]]]" = FactLog()
+    defined: "FactLog[dict[str, list[_Definition]]]" = FactLog()
+    called: "FactLog[Counter[tuple[str, _Passed]]]" = FactLog()
 
     def visit(parsed: ParsedFile) -> None:
         if include_tests or not _is_test_path(parsed.rel):
             defs: "dict[str, list[_Definition]]" = {}
-            calls: "dict[str, Counter[_Passed]]" = {}
+            calls: "Counter[tuple[str, _Passed]]" = Counter()
             _index(parsed, regex, defs, {}, calls)
-            facts.append((defs, calls))
+            defined.append(defs)
+            called.append(calls)
 
     def finish(scan: ScanResult) -> "list[Finding]":
         scan.assert_ok(allow_unparsed=allow_unparsed)
         defs: "dict[str, list[_Definition]]" = {}
-        for of_file, _ in facts:
+        for of_file in defined:
             for name, entries in of_file.items():
                 defs.setdefault(name, []).extend(entries)
+        # the calls of a function without such a parameter say nothing
+        asked = {name for name, entries in defs.items() if any(params and not marked for *_, params, marked in entries)}
         calls: "dict[str, Counter[_Passed]]" = {}
-        for _, by_name in facts:
-            for name, counted in by_name.items():
-                if any(params and not marked for *_, params, marked in defs.get(name, ())):  # the calls of a function without such a parameter say nothing
-                    calls.setdefault(name, Counter()).update(counted)
+        for counted in called:
+            for (name, passed), count in counted.items():
+                if name in asked:
+                    calls.setdefault(name, Counter())[passed] += count
         return _unwired(defs, calls)
 
     return FileCheck(root, visit, finish, min_files=min_files, use_git=use_git)

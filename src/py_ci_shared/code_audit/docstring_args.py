@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .._core.node_index import nodes_of
 from .._core.source import indent_width
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _arg_names, _iter_py_files, _line_text, _read_src_lines, _safe_parse
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, _arg_names, each_py_file, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["scan_docstring_args_completeness"]
 
@@ -75,12 +75,13 @@ def scan_docstring_args_completeness(
     that leaves a caller unaware a parameter exists at all).
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
             docstring = ast.get_docstring(node)
             if not docstring:
@@ -103,4 +104,6 @@ def scan_docstring_args_completeness(
                     f"{missing} -- a caller reading the docstring has no idea these exist."
                 ),
             ))
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

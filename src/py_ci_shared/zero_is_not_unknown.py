@@ -21,9 +21,10 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import Finding, ParsedFile, ScanResult, scan_python
+from ._core import Finding, ParsedFile, ScanResult
 from ._core.aliases import ImportAliases
 from ._core.node_index import nodes_of
+from ._core.perfile import FileCheck, run_check
 from ._gate_run import enforce_findings
 
 __all__ = ["REFRESH_FLAG", "assert_zero_is_not_unknown", "find_zeros_for_unknown"]
@@ -113,13 +114,15 @@ def _of_file(file: ParsedFile) -> Iterator[Finding]:
             yield Finding(file.rel, line, RULE_MEANING, f"a zero with a second meaning: {text.lstrip('# ')[:90]}")
 
 
-def _find(scan: ScanResult) -> list[Finding]:
-    return [finding for file in scan.files for finding in _of_file(file)]
+def _find(root: Union[str, Path], use_git: Optional[bool]) -> tuple[list[Finding], ScanResult]:
+    found: list[Finding] = []
+    # the scan goes to the caller, who counts its files
+    return run_check(FileCheck(root, lambda file: found.extend(_of_file(file)), lambda scan: (found, scan), min_files=0, use_git=use_git, keep_files=True))
 
 
 def find_zeros_for_unknown(root: Union[str, Path], *, use_git: Optional[bool] = None) -> list[Finding]:
     """Every place under *root* where a missing number is printed as 0 or a 0 is said to mean something else."""
-    return _find(scan_python(root, min_files=0, use_git=use_git))
+    return _find(root, use_git)[0]
 
 
 def assert_zero_is_not_unknown(
@@ -133,11 +136,11 @@ def assert_zero_is_not_unknown(
     request: Optional[Any] = None,
 ) -> None:
     """Fail on a missing number that is printed as 0, and on a 0 that stands for "unknown"."""
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
+    findings, scan = _find(root, use_git)
     if allow_unparsed:
         scan.unparsed.clear()
     enforce_findings(
-        _find(scan),
+        findings,
         scan,
         gate=GATE,
         flag=REFRESH_FLAG,

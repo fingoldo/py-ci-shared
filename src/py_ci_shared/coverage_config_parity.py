@@ -42,6 +42,8 @@ from typing import Any, Optional, Union
 from ._core import Finding, SourceError, SourceProblem, iter_files, read_source, relative_posix
 from ._gate_report import report, skip_set
 from ._core.shared_helpers import shell_tokens as _tokens
+from ._core.documents import yaml_of
+from ._core.documents import toml_of
 
 logger = logging.getLogger(__name__)
 
@@ -60,11 +62,10 @@ _TRUTHY = re.compile(r"^\s*['\"]?(?:1|true|yes|on)['\"]?\s*$", re.IGNORECASE)
 
 def coverage_fail_under(repo_root: Path) -> float:
     """``fail_under`` from ``pyproject.toml``, ``.coveragerc``, ``setup.cfg`` or ``tox.ini`` (first found), else 0."""
-    from ._toml_compat import tomllib
 
     pyproject = repo_root / "pyproject.toml"
     if pyproject.is_file():
-        data = tomllib.loads(read_source(pyproject))
+        data = toml_of(read_source(pyproject))
         value = data.get("tool", {}).get("coverage", {}).get("report", {}).get("fail_under")
         if value is not None:
             return float(value)
@@ -79,12 +80,11 @@ def coverage_fail_under(repo_root: Path) -> float:
 
 
 def _testpaths(repo_root: Path) -> set[str]:
-    from ._toml_compat import tomllib
 
     pyproject = repo_root / "pyproject.toml"
     paths: set[str] = set()
     if pyproject.is_file():
-        options = tomllib.loads(read_source(pyproject)).get("tool", {}).get("pytest", {}).get("ini_options", {})
+        options = toml_of(read_source(pyproject)).get("tool", {}).get("pytest", {}).get("ini_options", {})
         raw = options.get("testpaths", [])
         paths = {str(p).strip("/") for p in ([raw] if isinstance(raw, str) else raw)}
     return paths or {"tests", "test"}
@@ -219,10 +219,9 @@ def _line_of_first_row(text: str, needle: str) -> int:
 
 
 def _steps(workflow: Path, rel: str) -> list[_Step]:
-    import yaml
 
     text = read_source(workflow)
-    data = yaml.safe_load(text) or {}
+    data = yaml_of(text) or {}
     top_env = dict(data.get("env") or {}) if isinstance(data, dict) else {}
     out: list[_Step] = []
     for job_id, job in ((data.get("jobs") or {}) if isinstance(data, dict) else {}).items():

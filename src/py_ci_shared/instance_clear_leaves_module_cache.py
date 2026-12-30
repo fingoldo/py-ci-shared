@@ -27,11 +27,12 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core.node_index import nodes_of
-from ._core import Baseline, Finding, walk
+from ._core import Baseline, Finding
 from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import assigned_names
 from ._core.vocabulary import CONTAINER_CONSTRUCTORS
-from ._core.scan import by_rule, findings_under
+from ._core.gate_scan import findings_under
+from ._core.scan import by_rule
 from ._core import ParsedFile
 
 __all__ = [
@@ -74,13 +75,13 @@ def _verb_rule(name: str) -> Optional[str]:
 
 
 def _names(fn: ast.AST) -> "set[str]":
-    return {n.id for n in walk(fn) if isinstance(n, ast.Name)}
+    return {n.id for n in nodes_of(fn, ast.Name) if isinstance(n, ast.Name)}
 
 
 def _self_calls(fn: ast.AST) -> "set[str]":
     return {
         c.func.attr
-        for c in walk(fn)
+        for c in nodes_of(fn, ast.Call)
         if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute) and isinstance(c.func.value, ast.Name) and c.func.value.id in ("self", "cls")
     }
 

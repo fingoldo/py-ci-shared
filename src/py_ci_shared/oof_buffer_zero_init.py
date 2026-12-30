@@ -33,7 +33,7 @@ from typing import Any, Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases
 from ._core import nodes_of, walk as shared_walk
-from ._core.scopes import scope_nodes
+from ._core.scopes import functions_around, scope_nodes
 from ._core.source import code_text
 from ._core.call_names import call_name_or_none as _call_name
 from ._core.markers import has_marker
@@ -52,7 +52,6 @@ _UNWRAP = frozenset({"enumerate", "list", "tuple", "iter"})
 _SPLITTERISH = re.compile(r"cv|split|fold", re.IGNORECASE)
 _OOF_NAME = re.compile(r"oof|out_of_fold|holdout|hold_out", re.IGNORECASE)
 _COVERAGE = re.compile(r"isnan|isfinite|coverage|covered|\.fill\(", re.IGNORECASE)
-_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 
 def _own_nodes(func: ast.AST, kinds: "tuple[type, ...]") -> "list[Any]":
@@ -165,7 +164,7 @@ def _findings_in(tree: ast.Module, rel: str, source: str, lines: list[str]) -> l
     out: list[Finding] = []
     seen: set[int] = set()
     aliases = ImportAliases.from_tree(tree)
-    for func in nodes_of(tree, *_FUNCTIONS):
+    for func in functions_around(tree, nodes_of(tree, ast.For, ast.AsyncFor)):
         params = {a.arg for a in (*func.args.posonlyargs, *func.args.args, *func.args.kwonlyargs)}
         loops = [loop for loop in _own_nodes(func, (ast.For, ast.AsyncFor)) if _is_fold_loop(loop, params)]
         buffers = _buffers(func, aliases) if loops else {}
@@ -207,7 +206,8 @@ def _find_check(
     out: list[Finding] = []
 
     def visit(parsed: ParsedFile) -> None:
-        out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source, parsed.lines))
+        if not _BUFFER_CTORS.isdisjoint(parsed.words):
+            out.extend(_findings_in(parsed.tree, parsed.rel, parsed.source, parsed.lines))
 
     def finish(scan: ScanResult) -> "list[Finding]":
         scan.assert_ok(allow_unparsed=allow_unparsed)

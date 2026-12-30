@@ -27,7 +27,7 @@ import re
 from pathlib import Path
 from typing import Optional, Union
 
-from ._text_ratchet import DEFAULT_BASELINE_DIR, enforce_findings, require_text_floor, text_scan
+from ._text_ratchet import DEFAULT_BASELINE_DIR, enforce_findings, require_text_floor, text_facts_scan
 
 __all__ = ["GUARD_GLOBS", "find_guards_never_seen_failing", "find_guards_without_fixture", "assert_every_guard_named_by_a_test"]
 
@@ -44,22 +44,38 @@ def find_guards_without_fixture(root: Union[str, Path], *, min_files: int = 1) -
     """``{path: description}`` for each ``tool/check*`` guard that no test file, CI workflow or git hook names.
 
     Raises ``CorpusError`` when fewer than *min_files* guards are found (see :func:`require_text_floor`)."""
-    guard_files, guard_bad = text_scan(root, GUARD_GLOBS, under=("tool",))
-    guards = [f for f in guard_files if _is_direct_tool_guard(f.rel)]
+    guard_files, guard_bad = text_facts_scan(root, GUARD_GLOBS, _nothing, under=("tool",))
+    guards = [rel for rel, _ in guard_files if _is_direct_tool_guard(rel)]
     require_text_floor("guard_without_fixture", len(guards), min_files=min_files, root=root)
-    tests, bad = text_scan(root, ("*.py", "*.dart"), under=_TEST_ROOTS)
-    for patterns, under in ((("*.yml", "*.yaml"), (".github",)), (("*",), (".githooks",))):
-        more, more_bad = text_scan(root, patterns, under=under)
-        tests += more
-        bad.update(more_bad)
+    names = tuple(sorted({rel.rsplit("/", 1)[1] for rel in guards}))
+    named: "set[str]" = set()
+    bad: "dict[str, str]" = {}
+    for patterns, under in ((("*.py", "*.dart"), _TEST_ROOTS), (("*.yml", "*.yaml"), (".github",)), (("*",), (".githooks",))):
+        files, unreadable = text_facts_scan(root, patterns, lambda rel, text: _named_in(text, names), under=under)
+        named.update(*(facts for _, facts in files))
+        bad.update(unreadable)
     found = {k: v for k, v in guard_bad.items() if _is_direct_tool_guard(k.rsplit(": ", 1)[0])}
     found.update(bad)  # an unreadable test file may be the one that names a guard: say so rather than call the guard unnamed
     for guard in guards:
-        name = guard.rel.rsplit("/", 1)[1]
-        named = re.compile(rf"(?<![\w.-]){re.escape(name)}(?![\w-])")
-        if not any(named.search(test.text) for test in tests):
-            found[guard.rel] = f"no test file, CI workflow or git hook names {name}"
+        name = guard.rsplit("/", 1)[1]
+        if name not in named:
+            found[guard] = f"no test file, CI workflow or git hook names {name}"
     return found
+
+
+def _nothing(rel: str, text: str) -> None:
+    """For files of which only the names count."""
+
+
+def _named_in(text: str, names: "tuple[str, ...]") -> "tuple[str, ...]":
+    """Those of *names* that *text* holds as a word of their own."""
+    return tuple(name for name in names if name in text and re.search(rf"(?<![\w.-]){re.escape(name)}(?![\w-])", text))
+
+
+def _proved_in(text: str, names: "tuple[str, ...]") -> "tuple[str, ...]":
+    """Those of *names* in a test that starts something and expects it to pass and to fail."""
+    code = re.sub(r"(?m)^\s*(?://|#).*$", "", text)
+    return _named_in(code, names) if _STARTS.search(code) and _EXPECTS_PASS.search(code) and _EXPECTS_FAILURE.search(code) else ()
 
 
 _STARTS = re.compile(r"\bProcess\.(?:run|runSync|start)\b|\bsubprocess\.\w+|\brun(?:Script|Bash|Sh|Python|Guard|Tool)\w*\(")
@@ -76,16 +92,14 @@ def _only_calls_shared_gates(text: str) -> bool:
 
 def find_guards_never_seen_failing(root: Union[str, Path], *, min_files: int = 1) -> dict[str, str]:
     """``{path: description}`` for each ``tool/check*`` guard that no test file both starts and expects to pass and to fail."""
-    guards = [f for f in text_scan(root, GUARD_GLOBS, under=("tool",))[0] if _is_direct_tool_guard(f.rel)]
+    facts = text_facts_scan(root, GUARD_GLOBS, lambda rel, text: _only_calls_shared_gates(text), under=("tool",))[0]
+    guards = [(rel, only_shared) for rel, only_shared in facts if _is_direct_tool_guard(rel)]
     require_text_floor("guard_without_fixture", len(guards), min_files=min_files, root=root)
-    tests = [re.sub(r"(?m)^\s*(?://|#).*$", "", t.text) for t in text_scan(root, ("*.py", "*.dart"), under=_TEST_ROOTS)[0]]
-    proving = [t for t in tests if _STARTS.search(t) and _EXPECTS_PASS.search(t) and _EXPECTS_FAILURE.search(t)]
-    found = {}
-    for guard in guards:
-        name = re.compile(rf"(?<![\w.-]){re.escape(guard.rel.rsplit('/', 1)[1])}(?![\w-])")
-        if not _only_calls_shared_gates(guard.text) and not any(name.search(t) for t in proving):
-            found[guard.rel] = "no test starts it on a good and on a bad sample"
-    return found
+    names = tuple(sorted({rel.rsplit("/", 1)[1] for rel, only_shared in guards if not only_shared}))
+    tests = text_facts_scan(root, ("*.py", "*.dart"), lambda rel, text: _proved_in(text, names), under=_TEST_ROOTS)[0]
+    proved = {name for _, facts in tests for name in facts}
+    unproved = [rel for rel, only_shared in guards if not only_shared and rel.rsplit("/", 1)[1] not in proved]
+    return dict.fromkeys(unproved, "no test starts it on a good and on a bad sample")
 
 
 def assert_every_guard_named_by_a_test(repo_root: Union[str, Path], *, baseline_dir: Optional[str] = None, min_files: int = 1) -> None:

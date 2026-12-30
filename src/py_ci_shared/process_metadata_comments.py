@@ -43,11 +43,12 @@ from ._core import (
     SourceError,
     SourceProblem,
     iter_files,
-    parse_source,
     read_text_if_not_binary,
     relative_posix,
 )
+from ._core.perfile import collected_over
 from ._core.source import read_named_text, text_lines
+from ._core.visit_cache import facts_of_files
 from ._gate_run import enforce_findings
 from .comment_repo_paths import _EMPTY_TREE, _EXCLUDE, _PATTERNS, DEFAULT_ROOTS, _markers
 from .phantom_code_references import python_comment_lines
@@ -80,11 +81,9 @@ _DESCRIPTION = re.compile(r'"description"\s*:\s*("(?:[^"\\]|\\.)*")')
 
 def _declared_ids(repo_root: Path, use_git: Optional[bool]) -> frozenset[str]:
     """The numbers of the findings that the audit reports of this repository declare."""
-    out: set[str] = set()
-    for path in iter_files(repo_root, ("*.md",), exclude=_EXCLUDE, use_git=use_git):
-        if "audits" in Path(relative_posix(path, repo_root)).parts[:-1]:
-            out.update(_DECLARED_ID.findall(read_text_if_not_binary(path) or ""))
-    return frozenset(i for i in out if not _NOT_A_FINDING.match(i))
+    reports = [path for path in iter_files(repo_root, ("*.md",), exclude=_EXCLUDE, use_git=use_git) if "audits" in Path(relative_posix(path, repo_root)).parts[:-1]]
+    declared = facts_of_files(reports, lambda path: tuple(sorted(set(_DECLARED_ID.findall(read_text_if_not_binary(path) or "")))), repo_root)
+    return frozenset(i for own in declared for i in own if not _NOT_A_FINDING.match(i))
 
 
 def _behind_code(line: str, marker: str) -> str:
@@ -114,48 +113,68 @@ def _comments(path: Path, rel: str, source: str) -> list[tuple[int, str]]:
     return out
 
 
-def _notes_in(text: str, ids: frozenset[str]) -> list[tuple[str, str]]:
-    """``(token, what it is)`` of every process note in one comment line."""
+def _notes_in(text: str) -> list[tuple[str, str, bool]]:
+    """``(token, what it is, whether it counts only as a declared number of a finding)`` of every process note in one comment line."""
     bare = _DATA.sub(lambda m: " " * len(m.group(0)), _DOCSTRING_QUOTES.sub("   ", text))
-    out = [(m.group(0), "the date {} (a date that is data stands in backticks)") for m in _DATE.finditer(bare)]
-    out += [(m.group(0), "{}, a finding of this repository's audits") for m in _ANY_ID.finditer(bare) if m.group(0) in ids]
-    out += [(" ".join(m.group(0).split()), "{!r}") for m in _WHO.finditer(bare)]
-    return [(token, what.format(token)) for token, what in out]
+    out = [(m.group(0), "the date {} (a date that is data stands in backticks)", False) for m in _DATE.finditer(bare)]
+    out += [(m.group(0), "{}, a finding of this repository's audits", True) for m in _ANY_ID.finditer(bare)]
+    out += [(" ".join(m.group(0).split()), "{!r}", False) for m in _WHO.finditer(bare)]
+    return [(token, what.format(token), is_id) for token, what, is_id in out]
 
 
 def _scan(repo_root: Path, files: Optional[Iterable[Path]], skip: Sequence[str], use_git: Optional[bool]) -> tuple[list[Finding], ScanResult]:
     patterns = (*_PATTERNS, "*.arb", *(f"{r}/*" for r in DEFAULT_ROOTS))
     paths = [one_path(p) for p in files] if files is not None else iter_files(repo_root, patterns, exclude=_EXCLUDE, use_git=use_git)
     ids = _declared_ids(repo_root, use_git)
-    scan = ScanResult(root=repo_root, min_files=0)
-    findings: list[Finding] = []
-    for path in paths:
-        rel = relative_posix(path, repo_root)
-        if _GENERATED.search(rel) or "audits" in Path(rel).parts[:-1] or rel.startswith(tuple(skip)):
-            continue
-        try:
-            if path.suffix == ".py":
-                source, tree = parse_source(path)
-                lines = python_comment_lines(source, tree)
-            else:
-                text = read_text_if_not_binary(path)
-                if text is None:
-                    # Under the folders of the tools every name is taken, so an image may be among them.
-                    if any(fnmatch.fnmatchcase(path.name, pattern) for pattern in (*_PATTERNS, "*.arb")):
-                        read_named_text(path)
-                    continue
-                lines = _comments(path, rel, text)
-        except SourceError as exc:
-            scan.unparsed.append(SourceProblem(path, rel, (exc.line if exc.line is not None else 1), exc.kind, exc.message))
-            continue
-        scan.files.append(ParsedFile(path, rel, _EMPTY_TREE, ""))
-        seen: set[tuple[int, str]] = set()
-        for lineno, comment in lines:
-            for token, what in _notes_in(comment, ids):
-                if (lineno, token) not in seen:
-                    seen.add((lineno, token))
-                    findings.append(Finding(rel, lineno, RULE, f"the comment holds {what}", key=f"{RULE}::{rel}::{token.lower()}"))
+    out_of_scope = tuple(skip)
+    named = ((path, relative_posix(path, repo_root)) for path in paths)
+    wanted = [path for path, rel in named if not (_GENERATED.search(rel) or "audits" in Path(rel).parts[:-1] or rel.startswith(out_of_scope))]
+    python = [path for path in wanted if path.suffix == ".py"]
+    # What a file holds is remembered, so it may not depend on *ids*: one more finding in a report would have every file read again.
+    notes, parsed = collected_over(
+        python, lambda parsed: _findings_of(parsed.rel, python_comment_lines(parsed.source, parsed.tree)), root=repo_root, min_files=0
+    )
+    broken = {problem.path for problem in parsed.unparsed}
+    scan = ScanResult(root=repo_root, unparsed=list(parsed.unparsed), min_files=0)
+    scan.files = [_judged(path, repo_root) for path in python if path not in broken]
+    others = [path for path in wanted if path.suffix != ".py"]
+    for path, facts in zip(others, facts_of_files(others, lambda path: _text_findings(path, relative_posix(path, repo_root)), repo_root)):
+        if isinstance(facts, tuple):
+            scan.unparsed.append(SourceProblem(path, relative_posix(path, repo_root), *facts))
+        elif facts is not None:
+            scan.files.append(_judged(path, repo_root))
+            notes += facts
+    findings = [finding for finding, number in notes if not number or number in ids]
     return sorted(findings, key=lambda f: (f.path, f.line, f.message)), scan
+
+
+def _judged(path: Path, repo_root: Path) -> ParsedFile:
+    """A file that was read, which is all that its place in the scan says."""
+    return ParsedFile(path, relative_posix(path, repo_root), _EMPTY_TREE, "")
+
+
+def _text_findings(path: Path, rel: str) -> "Union[list[tuple[Finding, str]], tuple[int, str, str], None]":
+    """The findings in a file that is not Python, ``(line, kind, message)`` for one that cannot be read, None for a binary one."""
+    try:
+        text = read_text_if_not_binary(path)
+        if text is not None:
+            return _findings_of(rel, _comments(path, rel, text))
+        # Under the folders of the tools every name is taken, so an image may be among them.
+        if any(fnmatch.fnmatchcase(path.name, pattern) for pattern in (*_PATTERNS, "*.arb")):
+            read_named_text(path)
+    except SourceError as exc:
+        return (exc.line if exc.line is not None else 1), exc.kind, exc.message
+    return None
+
+
+def _findings_of(rel: str, lines: "Iterable[tuple[int, str]]") -> "list[tuple[Finding, str]]":
+    """Each finding with the number that has to be declared for it to count, or ``""``."""
+    findings: "dict[tuple[int, str], tuple[Finding, str]]" = {}
+    for lineno, comment in lines:
+        for token, what, is_id in _notes_in(comment):
+            found = Finding(rel, lineno, RULE, f"the comment holds {what}", key=f"{RULE}::{rel}::{token.lower()}")
+            findings.setdefault((lineno, token), (found, token if is_id else ""))
+    return list(findings.values())
 
 
 def find_process_metadata_comments(

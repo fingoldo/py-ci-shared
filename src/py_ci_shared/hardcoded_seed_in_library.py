@@ -33,6 +33,7 @@ Usage in a consumer's meta test::
 from __future__ import annotations
 
 import ast
+from ._core.assignments import ASSIGNMENTS
 from ._core.unparse import unparse_stable
 import re
 from collections.abc import Iterable, Iterator
@@ -48,6 +49,7 @@ from ._core.vocabulary import SEED_KEYWORDS
 from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.scan import ParsedFile
 from ._core.scan import ScanResult
+from ._core.scopes import scope_nodes
 from typing import Any
 
 __all__ = ["DEFAULT_EXCLUDE_FRAGMENTS", "RULE", "assert_hardcoded_seed_in_library", "find_hardcoded_seed_in_library"]
@@ -243,12 +245,20 @@ def _seed_description(call: ast.Call, aliases: ImportAliases, consts: "Optional[
             for key, val in zip(keyword.value.keys, keyword.value.values):
                 if isinstance(key, ast.Constant) and key.value in _SEED_KEYWORDS and _int_value(val, known) is not None:
                     what = f"{key.value}={unparse_stable(val)}"
-    seeds_by_call = not _SEEDERS.isdisjoint(aliases.qualified_names(call)) or (isinstance(call.func, ast.Attribute) and call.func.attr in _SEED_METHODS)
-    if not what and seeds_by_call and call.args and _int_value(call.args[0], known) is not None:
-        what = f"{unparse_stable(call.func)}({unparse_stable(call.args[0])})"
-    elif not what and seeds_by_call and call.args and isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, str):
-        what = f"{unparse_stable(call.func)}({unparse_stable(call.args[0])})"  # random.Random("abc"): a string seed is a fixed seed
-    return what
+    if what or not call.args:
+        return what
+    first = call.args[0]
+    fixed = _int_value(first, known) is not None or (isinstance(first, ast.Constant) and isinstance(first.value, str))  # Random("abc") has a fixed seed too
+    return f"{unparse_stable(call.func)}({unparse_stable(first)})" if fixed and _seeds_by_call(call, aliases) else ""
+
+
+def _seeds_by_call(call: ast.Call, aliases: ImportAliases) -> bool:
+    """Whether the first argument of *call* is a seed."""
+    return (isinstance(call.func, ast.Attribute) and call.func.attr in _SEED_METHODS) or not _SEEDERS.isdisjoint(aliases.qualified_names(call))
+
+
+#: The nodes that give a name a value.
+_BINDING = frozenset((*ASSIGNMENTS, ast.AugAssign, ast.For, ast.AsyncFor, ast.With, ast.AsyncWith))
 
 
 def _rebound(node: ast.AST) -> "list[ast.AST]":
@@ -264,17 +274,14 @@ def _scan_local_bindings(func: ast.AST) -> "tuple[dict[str, int], dict[str, ast.
     """``(rebind counts, single-assignment values)`` of the names *func* binds outside nested scopes; a rebind by anything but a plain assignment counts double."""
     counts: dict[str, int] = {}
     values: dict[str, ast.expr] = {}
-    stack = list(child_nodes(func))
-    while stack:
-        node = stack.pop()
-        if isinstance(node, (*_FUNCTIONS, ast.ClassDef, ast.Lambda)):
+    for node in scope_nodes(func):
+        if node.__class__ not in _BINDING:
             continue
         for name, value in assigned_names(node):
             counts[name] = counts.get(name, 0) + 1
             values[name] = value
         for sub in (n for target in _rebound(node) for n in nodes_of(target, ast.Name) if isinstance(n.ctx, ast.Store)):
             counts[sub.id] = counts.get(sub.id, 0) + 2  # rebound by something we do not fold: never constant
-        stack.extend(child_nodes(node))
     return counts, values
 
 
@@ -329,14 +336,12 @@ def _check_seeds(
     consts = _local_int_constants(func, consts)
     replaced = _replaced_params(func, consts)
     for node, parents in _own_calls(func):
-        if _is_default_for_missing_seed(node, parents, set(params)):
-            continue
         what = _seed_description(node, aliases, consts)
         gone = {name: value for name, (line, value) in replaced.items() if line < node.lineno}
         if not what and gone:
             what = _seed_description(node, aliases, {**consts, **gone})
             what += f" (after {', '.join(f'{name} = {value}' for name, value in sorted(gone.items()))})" if what else ""
-        if what and not has_marker(lines, SUPPRESSION, *own_lines(node)):
+        if what and not has_marker(lines, SUPPRESSION, *own_lines(node)) and not _is_default_for_missing_seed(node, parents, set(params)):
             out.append(Finding(rel, node.lineno, RULE, f"{qualname}: {what} hard-codes a seed in a function that takes its own {'/'.join(params)}"))
     return out
 
@@ -383,7 +388,8 @@ def _find_check(
     def visit(parsed: ParsedFile) -> None:
         if any(f"/{fragment}" in f"/{parsed.rel}" for fragment in skipped) or not _SEED_WORD.search(spelled_out(parsed.source)):
             return  # a finding is inside a function with its own seed-like parameter, and that parameter's name is in the text
-        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree, scoped=True), parsed.lines))
+        if any(map(_own_params, nodes_of(parsed.tree, *_FUNCTIONS))):
+            out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree, scoped=True), parsed.lines))
 
     def finish(scan: ScanResult) -> "list[Finding]":
         scan.assert_ok(allow_unparsed=allow_unparsed)

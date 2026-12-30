@@ -42,6 +42,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
 from ._core import DEFAULT_EXCLUDE, SourceError, SourceParseError, iter_files, read_source
+from ._core.documents import yaml_of
 
 __all__ = [
     "assert_partitions_reachable",
@@ -119,7 +120,7 @@ def declared_tags(declared_tags_file: Path) -> list[str]:
     import yaml
 
     try:
-        data = yaml.safe_load(read_source(declared_tags_file)) or {}
+        data = yaml_of(read_source(declared_tags_file)) or {}
     except yaml.YAMLError as exc:
         mark = getattr(exc, "problem_mark", None)
         raise SourceParseError(declared_tags_file, f"not valid YAML: {exc}", mark.line + 1 if mark is not None else None) from exc

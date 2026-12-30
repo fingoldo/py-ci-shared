@@ -4,7 +4,7 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["scan_duplicate_module_docstring"]
 
@@ -28,10 +28,11 @@ def scan_duplicate_module_docstring(
     more complete/accurate one, per the confirmed example above).
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None or len(tree.body) < 2:
-            continue
+            return
         first, second = tree.body[0], tree.body[1]
         if not (
             isinstance(first, ast.Expr)
@@ -41,9 +42,9 @@ def scan_duplicate_module_docstring(
             and isinstance(second.value, ast.Constant)
             and isinstance(second.value.value, str)
         ):
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         findings.append(Finding(
             check="duplicate_module_docstring",
             severity="Low",
@@ -56,4 +57,6 @@ def scan_duplicate_module_docstring(
                 "statement. Delete one (or merge them)."
             ),
         ))
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

@@ -56,7 +56,7 @@ def enforce_findings(
     problems = list(extra_problems)
     for scan in scan_list:
         problems.extend(scan_problems(scan, min_files=min_files))
-    files_read = sum(len(scan.files) for scan in scan_list)
+    files_read = sum(scan.parsed_count for scan in scan_list)
     unparsed_allowed = sum(len(scan.unparsed) for scan in scan_list)
     if baseline_path is None:
         if findings:

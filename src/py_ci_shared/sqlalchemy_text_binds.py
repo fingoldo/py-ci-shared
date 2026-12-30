@@ -34,6 +34,7 @@ from typing import Union
 
 from ._core.node_index import nodes_of
 from ._core import DEFAULT_EXCLUDE, CorpusError, SourceError, iter_files, parse_source, parse_text, read_source, relative_posix, shown_path
+from ._core.visit_cache import call_gate, visit_files
 
 __all__ = ["COLON_CAST_RE", "assert_no_colon_cast_binds", "colon_cast_binds", "find_colon_cast_binds", "python_colon_cast_binds"]
 
@@ -81,9 +82,33 @@ def find_colon_cast_binds(
 ) -> "tuple[list[str], int]":
     """(``path:line: match`` problems, number of files scanned) under the given roots. A missing root and a ``.py``
     file that cannot be parsed are problems too; neither counts as scanned."""
-    patterns = tuple(f"*{s}" for s in suffixes)
+    patterns, all_roots = tuple(f"*{s}" for s in suffixes), list(roots)
+    return call_gate(lambda: _binds_under(repo_root, all_roots, patterns, allow_unparsed))
+
+
+def _binds_in(path: Path) -> list[tuple[int, str]]:
+    if path.suffix != ".py":
+        return colon_cast_binds(read_source(path))
+    source, tree = parse_source(path)
+    return python_colon_cast_binds(source, tree)
+
+
+def _binds_under(repo_root: Path, roots: Iterable[Union[str, Path]], patterns: tuple[str, ...], allow_unparsed: bool) -> "tuple[list[str], int]":
     problems: list[str] = []
     scanned = 0
+
+    def visit(path: Path) -> None:
+        nonlocal scanned
+        rel = relative_posix(path, repo_root)
+        try:
+            found = _binds_in(path)
+        except SourceError as exc:
+            if not allow_unparsed:
+                problems.append(f"{rel}:{(exc.line if exc.line is not None else 1)}: {exc.kind}: {exc.message} - not checked")
+            return
+        scanned += 1
+        problems.extend(f"{rel}:{number}: {match}" for number, match in found)
+
     for root in roots:
         base = Path(repo_root) / root
         try:
@@ -91,20 +116,7 @@ def find_colon_cast_binds(
         except CorpusError as exc:
             problems.append(f"{shown_path(root, repo_root)}: {exc} - nothing under it was checked")
             continue
-        for path in files:
-            rel = relative_posix(path, repo_root)
-            try:
-                if path.suffix == ".py":
-                    source, tree = parse_source(path)
-                    found = python_colon_cast_binds(source, tree)
-                else:
-                    found = colon_cast_binds(read_source(path))
-            except SourceError as exc:
-                if not allow_unparsed:
-                    problems.append(f"{rel}:{(exc.line if exc.line is not None else 1)}: {exc.kind}: {exc.message} - not checked")
-                continue
-            scanned += 1
-            problems.extend(f"{rel}:{number}: {match}" for number, match in found)
+        visit_files(list(files), visit, repo_root)
     return problems, scanned
 
 

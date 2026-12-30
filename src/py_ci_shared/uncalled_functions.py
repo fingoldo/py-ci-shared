@@ -56,15 +56,15 @@ from typing import Any, Optional, Union
 
 from ._core.corpus import one_path
 from ._core.outcome import refreshed_skip
-from ._core import Baseline, ScanResult, UnparsedFilesError, child_nodes, nodes_of, refresh_requested, relative_posix, scan_python
+from ._core import Baseline, ScanResult, UnparsedFilesError, child_nodes, nodes_of, refresh_requested, relative_posix
 from ._core import walk as shared_walk
-from ._core.scopes import iter_scopes, scope_bodies
+from ._core.scopes import body_nodes, iter_scopes, scope_bodies
 from ._core.node_index import docstring_ids, tree_memo
 from ._core.shared_helpers import assigned_names, exported_by, module_statements
-from ._core.source import parse_expression
+from ._core.source import parse_expression, resolve_cached
 from ._core.shared_helpers import is_private_name
 from ._core.refresh import refresh_option_registrar
-from ._core.perfile import FileCheck, checked_per_file, listed_check, run_check
+from ._core.perfile import FileCheck, checked_per_file, collected_over, listed_check, run_check
 from ._core import ParsedFile
 
 logger = logging.getLogger(__name__)
@@ -165,14 +165,7 @@ def _header_ids(fn: _FuncDef) -> set[int]:
 
 def _body_nodes_by_walk(fn: "Union[_FuncDef, ast.Lambda]") -> list[ast.AST]:
     """The body's nodes outside nested scopes, by walking (a lambda, or a def the index does not hold)."""
-    out: list[ast.AST] = []
-    stack: list[ast.AST] = list(fn.body) if isinstance(fn.body, list) else [fn.body]
-    while stack:
-        node = stack.pop()
-        out.append(node)
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-            stack.extend(child_nodes(node))
-    return out
+    return body_nodes(fn)
 
 
 _BINDING_TYPES = (ast.Global, ast.Nonlocal, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Import, ast.ImportFrom, ast.ExceptHandler)
@@ -193,7 +186,8 @@ def _local_bindings(fn: "Union[_FuncDef, ast.Lambda]") -> set[str]:
     imported: set[str] = set()
     if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and fn in _OWN_NODES:
         header = _header_ids(fn)
-        nodes = [node for node in _OWN_NODES[fn] if id(node) not in header]
+        nodes = [node for node in _OWN_NODES[fn] if node.__class__ not in _NOT_BINDING and not (node.__class__ is ast.Name and node.ctx.__class__ is ast.Load)]
+        nodes = [node for node in nodes if id(node) not in header]
     else:
         nodes = _body_nodes_by_walk(fn)
     for node in nodes:
@@ -251,22 +245,33 @@ def _visit_def_parts(node: _FuncDef, shadowed: "frozenset[str]", own: "frozenset
     parts: list[ast.AST] = [*node.decorator_list, *node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)]
     parts += [param.annotation for param in [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs] if param.annotation is not None]
     for part in parts:
-        _visit_references(part, shadowed, own, seen)
+        if part.__class__ is not ast.Constant:
+            _visit_references(part, shadowed, own, seen)
 
 
-_REFERENCE_KINDS = (ast.Name, ast.Attribute, ast.Import, ast.ImportFrom, ast.Call)
+_ASK_BY_NAME = frozenset(("getattr", "hasattr", "setattr"))  # they take the name of an attribute as a text
+_REFERENCE_KINDS = (ast.Import, ast.ImportFrom, ast.Call)
+_READ_KINDS = frozenset((*_REFERENCE_KINDS, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
+_VISITED_KINDS = _READ_KINDS | {ast.Name, ast.Attribute}
 
 
 def _visit_context(nodes: "list[ast.AST]", bodies: "dict[int, list[ast.AST]]", shadowed: "frozenset[str]", own: "frozenset[str]", seen: _Loads) -> None:
     """Visit the nodes of one scope (:func:`scope_bodies`) with its shadowing and own-name context. A def's body is that def's own
     scope with its header and return annotation left out (the original recursion never read them); a lambda keeps the old path."""
+    seen.names.update(node.id for node in nodes if node.__class__ is ast.Name and node.ctx.__class__ is ast.Load and node.id not in shadowed and node.id not in own)  # type: ignore[attr-defined]
+    seen.attributes.update([node.attr for node in nodes if node.__class__ is ast.Attribute])  # type: ignore[attr-defined]
     for node in nodes:
-        if isinstance(node, _REFERENCE_KINDS):  # _record_reference records nothing for any other node type: skip the call
+        if node.__class__ not in _READ_KINDS:
+            continue
+        if node.__class__ is ast.Call:
+            if node.func.__class__ is ast.Name and node.func.id in _ASK_BY_NAME:  # type: ignore[attr-defined]
+                _record_reference(node, shadowed, own, seen)
+        elif isinstance(node, _REFERENCE_KINDS):
             _record_reference(node, shadowed, own, seen)
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             _visit_def_parts(node, shadowed, own, seen)
             header = _header_ids(node)
-            body = [child for child in bodies[id(node)] if id(child) not in header]
+            body = [child for child in bodies[id(node)] if child.__class__ in _VISITED_KINDS and id(child) not in header]
             _visit_context(body, bodies, frozenset(shadowed | _local_bindings(node)), frozenset(own | {node.name}), seen)
         elif isinstance(node, ast.Lambda):
             _visit_function_scope(node, shadowed, own, seen)
@@ -281,7 +286,7 @@ def _record_reference(node: ast.AST, shadowed: "frozenset[str]", own: "frozenset
         seen.attributes.add(node.attr)
     elif isinstance(node, (ast.Import, ast.ImportFrom)):
         seen.aliases.update({alias.asname: alias.name.rsplit(".", 1)[-1] for alias in node.names if alias.asname})
-    elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {"getattr", "hasattr", "setattr"}:
+    elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _ASK_BY_NAME:
         seen.attributes.update(arg.value for arg in node.args[1:2] if isinstance(arg, ast.Constant) and isinstance(arg.value, str))
 
 
@@ -314,12 +319,13 @@ def reexported_public_api(files: Iterable[Path], root: Path) -> dict[str, Exempt
     they are the package facade a downstream user imports from.
     """
     out: dict[str, Exemption] = {}
-    for parsed in scan_python([Path(p) for p in files], min_files=0, root=root):
-        if parsed.path.name != "__init__.py":
-            continue
-        module = relative_posix(parsed.path, root).removesuffix("/__init__.py").replace("/", ".")
-        for name, source in _facade_exports(parsed.tree, module):
-            out.setdefault(name, Exemption("PUBLIC_API", source))
+    facades = [path for path in map(Path, files) if path.name == "__init__.py"]
+
+    def of_file(parsed: ParsedFile) -> Iterator[tuple[str, str]]:
+        return _facade_exports(parsed.tree, parsed.rel.removesuffix("/__init__.py").replace("/", "."))
+
+    for name, source in collected_over(facades, of_file, min_files=0, root=root)[0]:
+        out.setdefault(name, Exemption("PUBLIC_API", source))
     return out
 
 
@@ -438,7 +444,7 @@ def _uncalled(facts: "list[_FileFacts]", judged: "Optional[set[Path]]", private_
     uses = _Uses(facts)
     unused: dict[str, str] = {}
     for one in facts:
-        if judged is not None and one.path.resolve() not in judged:
+        if judged is not None and resolve_cached(one.path) not in judged:
             continue
         for name, key in one.definitions.items():
             if (not private_only or is_private_name(name)) and not uses.reach(name, one.path):
@@ -452,8 +458,8 @@ def _uncalled(facts: "list[_FileFacts]", judged: "Optional[set[Path]]", private_
 
 
 def _judged_files(paths: "list[Path]", defined_in: "Optional[Iterable[Path]]") -> "Optional[set[Path]]":
-    judged = None if defined_in is None else {Path(p).resolve() for p in defined_in}
-    if judged is not None and not judged <= {p.resolve() for p in paths}:
+    judged = None if defined_in is None else {resolve_cached(p) for p in defined_in}
+    if judged is not None and not judged <= {resolve_cached(p) for p in paths}:
         raise ValueError("defined_in names files that are not among files, so nobody looks at them")
     return judged
 

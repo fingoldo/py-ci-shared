@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from py_ci_shared import marker_runner_coverage
 from py_ci_shared.marker_runner_coverage import (
     assert_every_marked_test_is_selected,
     expression_selects,
@@ -296,3 +297,12 @@ class TestShellAndActionsWords:
         assert find_unselected_marked_tests(tests, tmp_path, marker="slow", commands=sharded) == []
         deselecting = [("ci", 'pytest -m "not slow" --splits "$S" --group "$G" $ARGS')]
         assert len(find_unselected_marked_tests(tests, tmp_path, marker="slow", commands=deselecting)) == 1
+
+
+def test_an_expression_is_parsed_once_for_all_the_tests_it_is_asked_about(monkeypatch):
+    parsed: "list[str]" = []
+    real = marker_runner_coverage._BoolExpr.parse
+    monkeypatch.setattr(marker_runner_coverage._BoolExpr, "parse", lambda self: (parsed.append(self.text), real(self))[1])
+    marker_runner_coverage._parsed.cache_clear()
+    assert [expression_selects("slow and not gpu", held) for held in (["slow"], ["slow", "gpu"], [])] == [True, False, False]
+    assert parsed == ["slow and not gpu"]

@@ -29,6 +29,7 @@ import ast
 import configparser
 import posixpath
 import re
+from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,9 +39,10 @@ from ._core.packed import FactLog, LateDict
 from ._core import Finding, SourceProblem, read_source, relative_posix
 from ._gate_report import report
 from .marker_runner_coverage import Runner, expression_selects, keyword_selects, runners
-from .marker_runner_coverage import FileMarks, file_marks_of, marked_in
+from .marker_runner_coverage import FileMarks, file_marks_of
 from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.scan import ParsedFile, ScanResult
+from ._core.documents import toml_of
 
 __all__ = ["RULE", "REFRESH_FLAG", "read_addopts", "find_path_runs_selecting_nothing", "assert_path_runs_select_tests"]
 
@@ -52,12 +54,11 @@ _IDENT = re.compile(r"[A-Za-z_][\w.\-\[\]]*")
 
 def read_addopts(package_root: Union[str, Path]) -> str:
     """``addopts`` from the package's ``pyproject.toml`` (string or list), ``pytest.ini``, ``tox.ini`` or ``setup.cfg``."""
-    from ._toml_compat import tomllib
 
     root = Path(package_root)
     pyproject = root / "pyproject.toml"
     if pyproject.is_file():
-        options = tomllib.loads(read_source(pyproject)).get("tool", {}).get("pytest", {}).get("ini_options", {})
+        options = toml_of(read_source(pyproject)).get("tool", {}).get("pytest", {}).get("ini_options", {})
         if "addopts" in options:
             raw = options["addopts"]
             return " ".join(raw) if isinstance(raw, list) else str(raw)
@@ -89,11 +90,12 @@ def _test_names(body: Sequence[ast.stmt], prefix: str = "") -> list[str]:
 
 
 def _add_markers(names: "MutableMapping[tuple[str, str], set[str]]", marks: "Iterable[FileMarks]", package_root: Path, identifiers: Iterable[str]) -> None:
-    for marker in identifiers:
-        for marked in marked_in(marks, package_root, marker):
-            for member in marked.members or (marked.name,):
-                if (marked.file, member) in names:
-                    names[(marked.file, member)].add(marker)
+    wanted = frozenset(identifiers)
+    for path, _, tests in marks:  # the markers of a test hold those of its module
+        rel = relative_posix(path, package_root)
+        for name, markers in tests:
+            if not wanted.isdisjoint(markers) and (rel, name) in names:
+                names[(rel, name)] |= wanted & markers
 
 
 def _collect_tests_check(package_root: Path, tests_dirs: Sequence[str], identifiers: Iterable[str]) -> FileCheck:
@@ -132,11 +134,23 @@ def _collect_tests_check(package_root: Path, tests_dirs: Sequence[str], identifi
     return FileCheck([], lambda parsed: None, finish, min_files=0, also=corpora)
 
 
-def _reaches(path: str, test: _Test) -> bool:
-    if "::" in path:
-        node_file, node = path.split("::", 1)
-        return node_file == test.file and (test.name == node or test.name.startswith(node + "::"))
-    return path in (".", "") or test.file == path or test.file.startswith(path + "/")
+class _Tests:
+    """All tests by file, to find those that a path reaches without asking each of them."""
+
+    def __init__(self, tests: Iterable[_Test]) -> None:
+        self._tests = sorted(tests, key=lambda test: test.file)
+        self._files = [test.file for test in self._tests]
+
+    def reached_by(self, path: str) -> list[_Test]:
+        """The tests that pytest collects for *path*: a node id, a file or a folder."""
+        if path in (".", ""):
+            return self._tests
+        file, _, node = path.partition("::")
+        found = self._tests[bisect_left(self._files, file) : bisect_right(self._files, file)]
+        if "::" in path:
+            return [test for test in found if test.name == node or test.name.startswith(node + "::")]
+        below = self._tests[bisect_left(self._files, file + "/") : bisect_left(self._files, file + chr(ord("/") + 1))]
+        return found + below
 
 
 def _package_relative(path: str, cwd: str, package_rel: str) -> Optional[str]:
@@ -172,21 +186,20 @@ def _source_of(label: str) -> str:
 
 def _findings(tests: list[_Test], pairs: list[tuple[Runner, bool]], package_rel: str, addopts_expr: Optional[str]) -> list[Finding]:
     out: list[Finding] = []
+    by_file = _Tests(tests)
     for runner, inherits in pairs:
         for raw in runner.paths:
             path = _package_relative(raw, runner.cwd, package_rel)
             if path is None:
                 continue
-            reached = [t for t in tests if _reaches(path, t)]
+            reached = by_file.reached_by(path)
             if not reached:
                 continue
             try:
-                selected = [
-                    t
+                selected = any(
+                    expression_selects(runner.expression, t.markers) and keyword_selects(runner.keyword, [*t.file.split("/"), *t.name.split("::"), *t.markers])
                     for t in reached
-                    if expression_selects(runner.expression, t.markers)
-                    and keyword_selects(runner.keyword, [*t.file.split("/"), *t.name.split("::"), *t.markers])
-                ]
+                )
             except ValueError:
                 continue  # an expression pytest rejects is reported by marker_runner_coverage
             if selected:

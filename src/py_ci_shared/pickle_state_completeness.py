@@ -201,8 +201,8 @@ def _string_collections(body: Iterable[ast.stmt]) -> dict[str, set[str]]:
     out: dict[str, set[str]] = {}
     for stmt in body:
         for name, value in assigned_names(stmt):
-            strings = {n.value for n in _fast_walk(value) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
-            for ref in _fast_walk(value):
+            strings = {n.value for n in nodes_of(value, ast.Constant) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+            for ref in nodes_of(value, ast.Name):
                 if isinstance(ref, ast.Name) and ref.id in out:
                     strings |= out[ref.id]
             if strings:
@@ -213,7 +213,7 @@ def _string_collections(body: Iterable[ast.stmt]) -> dict[str, set[str]]:
 def _names_in(getstate: ast.FunctionDef, collections: Mapping[str, set[str]]) -> set[str]:
     """Every name ``__getstate__`` mentions, with a referenced constant collection expanded to its strings."""
     out: set[str] = set()
-    for n in _fast_walk(getstate):
+    for n in nodes_of(getstate, ast.Constant, ast.Attribute, ast.Name):
         if isinstance(n, ast.Constant) and isinstance(n.value, str):
             out.add(n.value)
         elif isinstance(n, (ast.Attribute, ast.Name)):
@@ -232,7 +232,7 @@ def _counter_names(cls: ast.ClassDef) -> set[str]:
     """Attributes a method grows with ``self.x += n`` or ``self.x -= n``: a counter, not a cache."""
     return {
         n.target.attr
-        for n in _fast_walk(cls)
+        for n in nodes_of(cls, ast.AugAssign)
         if isinstance(n, ast.AugAssign)
         and isinstance(n.op, (ast.Add, ast.Sub))
         and isinstance(n.target, ast.Attribute)

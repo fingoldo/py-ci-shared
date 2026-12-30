@@ -160,10 +160,10 @@ def _globals_assigned_in_functions(tree: ast.AST) -> "set[str]":
     if not nodes_of(tree, ast.Global):
         return out  # the common case: no function in this module declares anything global
     for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
-        declared = {n for node in _fast_walk(fn) if isinstance(node, ast.Global) for n in node.names}
+        declared = {n for node in nodes_of(fn, ast.Global) if isinstance(node, ast.Global) for n in node.names}
         if not declared:
             continue
-        for node in _fast_walk(fn):
+        for node in nodes_of(fn, ast.Name):
             if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id in declared:
                 out.add(node.id)
     return out
@@ -185,7 +185,7 @@ def _record_bindings(node: ast.stmt, bound: set[str], imported: set[str]) -> Non
     if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
         for sub in child_nodes(node):
             if not isinstance(sub, ast.stmt):
-                bound.update(n.target.id for n in _fast_walk(sub) if isinstance(n, ast.NamedExpr) and isinstance(n.target, ast.Name))
+                bound.update(n.target.id for n in nodes_of(sub, ast.NamedExpr) if isinstance(n.target, ast.Name))
 
 
 def _record_target_bindings(node: ast.stmt, bound: set[str]) -> None:
@@ -307,7 +307,7 @@ def _aliases_in(body: "list[ast.stmt]", known: "set[str]", inherited: "dict[str,
                 if candidate in known:
                     aliases[alias.asname or alias.name] = candidate
         elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.For, ast.With)):
-            for sub in _fast_walk(node):
+            for sub in nodes_of(node, ast.Name):
                 if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
                     aliases.pop(sub.id, None)
     return aliases

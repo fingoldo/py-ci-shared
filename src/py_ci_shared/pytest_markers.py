@@ -30,17 +30,19 @@ from ._core.scan import unparsed_listing
 
 import ast
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import Union
+from typing import Union, Optional
 
 from ._core import DEFAULT_EXCLUDE, SourceError, UnparsedFilesError, iter_files, read_source, relative_posix
-from ._core.node_index import walk as _fast_walk
 from ._core.shared_helpers import assigned_names
-from ._core.source import spelled_out
-from ._toml_compat import tomllib
+from ._core.lockstep import in_step
+from ._core.packed import LateDict
+from ._core.source import resolve_cached, spelled_out
+from ._core.visit_cache import facts_of_files
 from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.scan import ParsedFile, ScanResult
+from ._core.documents import toml_of
 
 __all__ = [
     "BUILTIN_MARKERS",
@@ -73,6 +75,7 @@ BUILTIN_MARKERS: frozenset[str] = frozenset(
     }
 )
 
+_UNREAD = "test file(s) could not be read, so their markers are unknown:\n  "
 _MARK_RE = re.compile(r"pytest\.mark\.([A-Za-z_][A-Za-z0-9_]*)")
 
 
@@ -91,7 +94,7 @@ def pyproject_markers(pyproject: Path) -> set[str]:
     empty if the file is absent."""
     if not pyproject.is_file():
         return set()
-    data = tomllib.loads(read_source(pyproject))
+    data = toml_of(read_source(pyproject))
     table = data.get("tool", {}).get("pytest", {})
     return _names(table.get("ini_options", {}).get("markers", [])) | _names(table.get("markers", []))
 
@@ -102,7 +105,7 @@ def toml_markers(repo_root: Path) -> set[str]:
     for filename in ("pytest.toml", ".pytest.toml"):
         path = repo_root / filename
         if path.is_file():
-            out |= _names(tomllib.loads(read_source(path)).get("pytest", {}).get("markers", []))
+            out |= _names(toml_of(read_source(path)).get("pytest", {}).get("markers", []))
     return out
 
 
@@ -175,7 +178,7 @@ def conftest_registrations(tree: ast.Module) -> "tuple[set[str], list[int]]":
     loops = _literal_loop_variables(tree, constants)
     names: set[str] = set()
     unresolved: list[int] = []
-    for node in _fast_walk(tree):
+    for node in nodes_of(tree, ast.Call):
         if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "addinivalue_line"):
             continue
         if len(node.args) < 2:
@@ -229,7 +232,7 @@ def _conftests(tests_dir: Path, repo_root: "Path | None") -> list[Path]:
     found = list(iter_files(tests_dir, ("conftest.py",), exclude=DEFAULT_EXCLUDE)) if tests_dir.is_dir() else []
     if repo_root is not None and (repo_root / "conftest.py").is_file():
         found.append(repo_root / "conftest.py")
-    return sorted({p.resolve(): p for p in found}.values())
+    return sorted({resolve_cached(p): p for p in found}.values())
 
 
 #: What one conftest.py registers: ``(names, lines of the registrations that cannot be read statically)``, or why the file could not be read.
@@ -276,23 +279,63 @@ def conftest_markers(tests_dir: Path, *, repo_root: "Path | None" = None, unreso
     return _markers_of(run_check(_conftest_check(tests_dir, repo_root)), unresolved, allow_unparsed)
 
 
+def _marks_in(text: str) -> list[str]:
+    return sorted(set(_MARK_RE.findall(spelled_out(text))))
+
+
+def _text_or_problem(path: Path, problems: list[str]) -> Optional[str]:
+    """The text of the file, or None when it cannot be read, which *problems* then says."""
+    try:
+        return read_source(path)
+    except SourceError as exc:
+        problems.append(str(exc))
+        return None
+
+
+def _marks_or_problems(path: Path) -> "tuple[list[str], list[str]]":
+    problems: "list[str]" = []
+    text = _text_or_problem(path, problems)
+    return (_marks_in(text) if text is not None else []), problems
+
+
+def _used_check(files: list[Path], repo_root: Path, *, allow_unparsed: bool, give: "Callable[[dict[str, list[str]]], None]") -> FileCheck:
+    """:func:`used_markers` over the files that a shared pass is at anyway; *give* gets the answer."""
+    marks: "LateDict[Path, list[str]]" = LateDict()
+
+    def visit(parsed: ParsedFile) -> None:
+        found = _marks_in(parsed.source)
+        if found:
+            marks[parsed.path] = found
+
+    def finish(scan: ScanResult) -> None:
+        problems: list[str] = []
+        for unparsed in scan.unparsed:  # the names are read off the text, which a file with a syntax error has too
+            text = _text_or_problem(unparsed.path, problems)
+            if text is not None:
+                marks[unparsed.path] = _marks_in(text)
+        if problems and not allow_unparsed:
+            raise UnparsedFilesError(_UNREAD + "\n  ".join(problems))
+        used: dict[str, list[str]] = {}
+        for path in files:
+            for name in marks.get(path, ()):
+                used.setdefault(name, []).append(relative_posix(path, repo_root))
+        give(used)
+
+    return FileCheck(files, visit, finish, min_files=0)
+
+
 def used_markers(tests_dir: Path, repo_root: Path, *, exclude: Iterable[Path] = (), allow_unparsed: bool = False) -> dict[str, list[str]]:
     """``{marker: [files that name it]}`` for every ``pytest.mark.<name>`` under *tests_dir*."""
-    skip = {p.resolve() for p in exclude}
+    skip = {resolve_cached(p) for p in exclude}
     seen: dict[str, list[str]] = {}
     problems: list[str] = []
-    for path in iter_files(tests_dir, ("*.py",), exclude=DEFAULT_EXCLUDE):
-        if path.resolve() in skip:
-            continue
-        try:
-            text = read_source(path)
-        except SourceError as exc:
-            problems.append(str(exc))
-            continue
-        for name in sorted(set(_MARK_RE.findall(spelled_out(text)))):
+    files = [path for path in iter_files(tests_dir, ("*.py",), exclude=DEFAULT_EXCLUDE) if resolve_cached(path) not in skip]
+    for path, (names, unread) in zip(files, facts_of_files(files, _marks_or_problems, repo_root)):
+        problems.extend(unread)
+        for name in names:
             seen.setdefault(name, []).append(relative_posix(path, repo_root))
     if problems and not allow_unparsed:
-        raise UnparsedFilesError("test file(s) could not be read, so their markers are unknown:\n  " + "\n  ".join(problems))
+        raise UnparsedFilesError(_UNREAD + "\n  ".join(problems))
     return seen
 
 
@@ -307,11 +350,8 @@ def registered_markers(repo_root: Path, *, tests_dir: "Path | None" = None, unre
     return _registered(repo_root, run_check(_conftest_check(tests, repo_root)), unresolved=unresolved, allow_unparsed=allow_unparsed)
 
 
-def _unregistered(
-    tests: Path, repo_root: Path, registered: set[str], extra_registered: Iterable[str], exclude: Iterable[Path], allow_unparsed: bool
-) -> dict[str, list[str]]:
+def _unregistered(used: dict[str, list[str]], registered: set[str], extra_registered: Iterable[str]) -> dict[str, list[str]]:
     registered = registered | BUILTIN_MARKERS | set(extra_registered)
-    used = used_markers(tests, repo_root, exclude=exclude, allow_unparsed=allow_unparsed)
     return {name: files for name, files in used.items() if name not in registered}
 
 
@@ -326,7 +366,7 @@ def find_unregistered_markers(
     """Markers used under the tests directory that nothing registers, with the files naming each."""
     tests = tests_dir or repo_root / "tests"
     registered = registered_markers(repo_root, tests_dir=tests, allow_unparsed=allow_unparsed)
-    return _unregistered(tests, repo_root, registered, extra_registered, exclude, allow_unparsed)
+    return _unregistered(used_markers(tests, repo_root, exclude=exclude, allow_unparsed=allow_unparsed), registered, extra_registered)
 
 
 def _assert_check(
@@ -343,10 +383,13 @@ def _assert_check(
 
     tests = tests_dir or repo_root / "tests"
     exclude = list(exclude)
-    skip = {p.resolve() for p in exclude}
-    scanned = len([p for p in iter_files(tests, ("*.py",), exclude=DEFAULT_EXCLUDE) if p.resolve() not in skip])
-    if scanned < min_files:
-        pytest.fail(f"only {scanned} test file(s) found under {tests}; expected at least {min_files}. The scan lost its subject.")
+    skip = {resolve_cached(p) for p in exclude}
+    files = [p for p in iter_files(tests, ("*.py",), exclude=DEFAULT_EXCLUDE) if resolve_cached(p) not in skip]
+    if len(files) < min_files:
+        pytest.fail(f"only {len(files)} test file(s) found under {tests}; expected at least {min_files}. The scan lost its subject.")
+
+    noted: "list[dict[str, list[str]]]" = []
+    check = _conftest_check(tests, repo_root)
 
     def report(read: "list[tuple[Path, _Registrations]]") -> None:
         unresolved: list[str] = []
@@ -355,7 +398,8 @@ def _assert_check(
         if missing:
             pytest.fail(f"expected registered marker(s) not found by the parser: {missing} -- pyproject or conftest moved, or the parser broke")
         every = _registered(repo_root, read, unresolved=None, allow_unparsed=allow_unparsed)
-        unregistered = _unregistered(tests, repo_root, every, extra_registered, exclude, allow_unparsed)
+        used = noted[0] if noted else used_markers(tests, repo_root, exclude=exclude, allow_unparsed=allow_unparsed)
+        unregistered = _unregistered(used, every, extra_registered)
         if unregistered:
             pytest.fail(
                 "Unregistered pytest markers (an error under --strict-markers, a silent no-op without it):\n"
@@ -369,7 +413,9 @@ def _assert_check(
                 )
             )
 
-    return _conftest_check(tests, repo_root).then(report)
+    if in_step():  # the pass reads these files anyway; alone, reading their text is cheaper than parsing them
+        check.also = (*check.also, _used_check(files, repo_root, allow_unparsed=allow_unparsed, give=noted.append))
+    return check.then(report)
 
 
 @checked_per_file(_assert_check)

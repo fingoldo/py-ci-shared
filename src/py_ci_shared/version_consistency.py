@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import shown_path
-from ._toml_compat import tomllib
+from ._core.documents import toml_of
 
 __all__ = ["assert_versions_agree", "version_sources"]
 
@@ -38,7 +38,7 @@ def _pyproject_version(toml: Path, out: dict[str, str], missing: list[str]) -> N
     if not toml.is_file():
         missing.append("pyproject.toml: file does not exist")
         return
-    data = tomllib.loads(toml.read_text(encoding="utf-8-sig"))
+    data = toml_of(toml.read_text(encoding="utf-8-sig"))
     v = data.get("project", {}).get("version")
     if isinstance(v, str):
         out["pyproject.toml [project].version"] = v

@@ -11,11 +11,13 @@ from collections.abc import Iterable
 import logging
 
 from . import _scan_cache
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, require_folder, severity_rank
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, _walk_py_files, each_py_file, require_folder, severity_rank
 from .._core.env_values import env_number
+from .._core.folders import Listing
 from .._core.lockstep import in_step, run_in_step
 from .._core.scan import _collection_paused
 from .._core.source import SourceParseError, SourceReadError, check_parses, parse_file
+from .._core.visit_cache import call_gate
 from .mutable_defaults import scan_mutable_defaults, scan_parameter_aliasing_mutation
 from .closures import scan_late_binding_closures
 from .default_via_or import scan_default_via_or_trap
@@ -478,7 +480,7 @@ def _run_scanner(
     :func:`run_all_checked` tell the caller that the check never ran, which an empty list alone cannot say.
     """
     try:
-        return fn(root, exclude_dirs=exclude_dirs, **(extra or {})), None
+        return call_gate(lambda: fn(root, exclude_dirs=exclude_dirs, **(extra or {}))), None
     except MemoryError:
         if reraise_memory_error:
             raise
@@ -621,22 +623,16 @@ def _select_scanners(checks: Optional[Iterable[str]]) -> list[str]:
     return selected
 
 
-def _size_or_zero(path: Path) -> int:
-    """Size of *path* in bytes; 0 for a file that vanished or cannot be read, which the scanners skip as well."""
-    try:
-        return path.stat().st_size
-    except OSError:  # best-effort: a size estimate for the worker count; a file that vanished contributes nothing, and the scanners skip it too
-        return 0
-
-
 def python_files(root: Path, exclude_dirs: frozenset[str] = _DEFAULT_EXCLUDE_DIRS) -> list[Path]:
     """The files under *root* that the scanners read, in the order in which they read them."""
-    return list(_iter_py_files(root, exclude_dirs))
+    return list(_walk_py_files(root, exclude_dirs))
 
 
 def _corpus_source_bytes(root: Path, exclude_dirs: frozenset[str]) -> int:
     """Bytes of Python source under *root* that a scanner would parse (what one worker holds, 55 times over, once it has scanned)."""
-    return sum(_size_or_zero(path) for path in _iter_py_files(root, exclude_dirs))
+    listing = Listing()
+    signatures = (listing.signature(str(path)) for path in _walk_py_files(root, exclude_dirs))
+    return sum(signature[1] for signature in signatures if signature is not None)  # the scanners skip a file that vanished as well
 
 
 def _workers_for_memory(max_workers: int, root: Path, exclude_dirs: frozenset[str]) -> int:
@@ -797,13 +793,15 @@ def _unparsable_findings(root: Path, exclude_dirs: frozenset[str]) -> list[Findi
     parent process, because the scanners' parse results live in worker processes when the run is parallel."""
     out: list[Finding] = []
     read = parse_file if in_step() else check_parses  # beside the scanners the tree is kept for them; alone it would only fill the cache
+
+    def visit(path: Path) -> None:
+        try:
+            read(path)
+        except (SourceReadError, SourceParseError, RecursionError, MemoryError) as exc:
+            out.append(Finding("unparsable", "P2", _rel(path, root), 1, "", f"skipped by every check: {exc}"))
+
     with _collection_paused():  # a tree is acyclic: the collector would only walk the ones just built
-        for path in _iter_py_files(root, exclude_dirs):
-            try:
-                read(path)
-            except (SourceReadError, SourceParseError, RecursionError, MemoryError) as exc:  # noqa: PERF203 - one bad file must not stop the others
-                rel = path.relative_to(root).as_posix()
-                out.append(Finding("unparsable", "P2", rel, 1, "", f"skipped by every check: {exc}"))
+        each_py_file(root, exclude_dirs, visit)
     return out
 
 

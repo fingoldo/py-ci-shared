@@ -266,7 +266,7 @@ def _find_check(
     out: list[Finding] = []
 
     def visit(parsed: ParsedFile) -> None:
-        if _ID_CALL.search(spelled_out(parsed.source)) is None:
+        if "id" not in parsed.words or _ID_CALL.search(spelled_out(parsed.source)) is None:
             return  # every key the gate judges holds a call of the builtin id
         out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.source))
 

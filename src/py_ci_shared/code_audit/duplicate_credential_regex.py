@@ -6,10 +6,11 @@ import re
 from pathlib import Path
 
 from .._core.node_index import nodes_of
+from .._core.source import resolve_cached
 from .._core.aliases import ImportAliases
 from .._core.shared_helpers import argument, constant_of
 
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["DEFAULT_CREDENTIAL_KEYWORDS_RE", "scan_duplicate_credential_regex"]
 
@@ -63,17 +64,18 @@ def scan_duplicate_credential_regex(
     """
     canonical_paths = {(root / rel).resolve() for rel in canonical_module_rel_paths}
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
-        if py.resolve() in canonical_paths:
-            continue
+
+    def visit(py: Path) -> None:
+        if canonical_paths and resolve_cached(py) in canonical_paths:
+            return
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         aliases = ImportAliases.from_tree(tree)
         for node in nodes_of(tree, ast.Call):
-            if not (aliases.qualified_name(node.func) == "re.compile"):
+            if (isinstance(node.func, ast.Attribute) and node.func.attr != "compile") or aliases.qualified_name(node.func) != "re.compile":
                 continue
             given = argument(node, 0, "pattern")
             text = constant_of(given, tree) if given is not None else None
@@ -96,4 +98,6 @@ def scan_duplicate_credential_regex(
                     "different-purpose regex that happens to match a credential-shaped keyword)."
                 ),
             ))
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

@@ -9,8 +9,8 @@ from collections.abc import Iterator
 
 from .._core.aliases import ImportAliases
 from .._core.node_index import nodes_of
-from .._core.scopes import own_nodes
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, child_nodes, file_in_tree, module_level_names, walk_nodes
+from .._core.scopes import functions_around, own_nodes
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, child_nodes, file_in_tree, module_level_names, walk_nodes
 
 __all__ = ["scan_unreachable_import_fallback"]
 
@@ -93,8 +93,11 @@ def _guarded_again(tree: ast.Module, package: str) -> "Iterator[tuple[ast.Try, s
 
     An import further down makes no handler dead: ``try: import numpy / except ImportError: sys.exit("...")`` above
     ``import numpy as np`` is what prints the message. A function runs after the module body, so all of that counts there."""
+    guards = [node for node in nodes_of(tree, *TRY_NODES) if _catches_import_error(node)]
+    if not guards:
+        return
     at_module_level = _unconditional_imports(tree.body, package)
-    for scope in (tree, *nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef)):
+    for scope in (tree, *functions_around(tree, guards)):
         own = at_module_level if scope is tree else _unconditional_imports(scope.body, package)
         always = set() if scope is tree else {imported for imported, _ in at_module_level}
         if not own and not always:
@@ -169,15 +172,16 @@ def scan_unreachable_import_fallback(
     import of the guarded block has to be certain, because one of them is enough to need the handler.
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
-        rel = py.relative_to(root).as_posix()
+            return
+        rel = _rel(py, root)
         package = _package_of(rel)
         guards = list(_guarded_again(tree, package))
         if not guards:
-            continue
+            return
         src_lines = _read_src_lines(py)
         aliases = ImportAliases.from_tree(tree)
 
@@ -212,4 +216,6 @@ def scan_unreachable_import_fallback(
                         ),
                     )
                 )
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

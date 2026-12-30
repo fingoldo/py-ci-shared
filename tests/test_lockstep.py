@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import gc
 import os
 from pathlib import Path
@@ -9,7 +10,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from py_ci_shared._core import lockstep, scan_python
+from py_ci_shared._core import lockstep, perfile, scan_python, source
 from py_ci_shared.code_audit._base import _iter_py_files
 
 pytest_plugins = ["pytester"]
@@ -197,7 +198,7 @@ from py_ci_shared._core.lockstep import SharedPass
 
 gates = SharedPass()
 
-def check(name):
+def check(name):  # gate-rule-ok: it judges nothing, it notes that it ran
     with open(pathlib.Path(__file__).with_name(f"ran-{os.getpid()}.txt"), "a") as out:
         out.write(f"{name}\\n")
     return name
@@ -232,7 +233,7 @@ def test_xdist_workers_split_the_pass_and_run_each_check_once(pytester):
     pytester.makeini("[pytest]\npythonpath = .\n")
     pytester.makepyfile(test_split=_SPLIT_SUITE)
     result = pytester.runpytest_subprocess("-n", "2", "--dist", "loadgroup", "-k", "not not_selected", "-p", "no:randomly", "--no-cov")
-    result.assert_outcomes(passed=7)
+    result.assert_outcomes(passed=7 + 1)  # and the rules for gates, which the plugin adds
     ran = [path.read_text().split() for path in pytester.path.glob("ran-*.txt")]
     assert len(ran) == 2
     assert sorted(name for names in ran for name in names) == [f"c{n}" for n in range(7)]  # c7 belongs to no selected test
@@ -249,12 +250,12 @@ def test_a_part_that_a_later_hook_splits_over_groups_is_reported(pytester):
     pytester.makeini("[pytest]\npythonpath = .\n")
     pytester.makepyfile(test_split=_SPLIT_SUITE)
     result = pytester.runpytest_subprocess("-n", "2", "--dist", "loadgroup", "-p", "no:randomly", "--no-cov")
-    result.assert_outcomes(passed=8, warnings=2)  # one from each worker
+    result.assert_outcomes(passed=8 + 1, warnings=2)  # the rules for gates are one more test; a warning comes from each worker
     result.stdout.fnmatch_lines(["*several xdist groups*late*test_two*"])
 
 
 def test_the_parts_are_even_and_keep_the_checks_of_a_test_together():
-    parts = lockstep._parts([{"a", "b"}, {"b", "c"}, {"d"}, {"e"}, {"f"}], 2, {})
+    parts = lockstep._parts([{"a", "b"}, {"b", "c"}, {"d"}, {"e"}, {"f"}], 2, {}, {})
     assert parts["a"] == parts["b"] == parts["c"] != parts["d"]
     assert sorted(parts.values()) == [0, 0, 0, 1, 1, 1]
 
@@ -268,8 +269,34 @@ def test_a_gate_of_many_checks_does_not_get_a_worker_as_full_as_the_others():
     gates.add(assert_no_new_code_audit_findings, "tests", "baseline.json", checks=["bare_except", "sleep_then_assert"])
     gates.add(len, "abc")
     assert gates._weight["0"] > 50 and (gates._weight["1"], gates._weight["2"]) == (2, 1)
-    parts = lockstep._parts([{"audit"}, *({f"c{n}"} for n in range(5))], 2, {"audit": 5})
+    parts = lockstep._parts([{"audit"}, *({f"c{n}"} for n in range(5))], 2, {"audit": 5}, {})
     assert [name for name, part in parts.items() if part == parts["audit"]] == ["audit"]
+
+
+def test_checks_that_read_the_same_folder_share_a_part():
+    src, tests, repo = Path("repo/src"), Path("repo/tests"), Path("repo")
+    names = {**{f"s{n}": src for n in range(12)}, **{f"t{n}": tests for n in range(4)}, "all": repo}
+    parts = lockstep._parts([{name} for name in names], 2, {}, {name: frozenset({folder}) for name, folder in names.items()})
+    assert {names[name] for name, part in parts.items() if part != parts["all"]} == {src}  # nothing makes this part parse the tests
+    assert sorted(parts.values()).count(0) in (8, 9)  # and still both have the same to do
+
+
+def test_the_folders_of_a_check_are_seen_in_its_arguments_closure_and_globals(tmp_path):
+    for name in ("a", "b", "c"):
+        (tmp_path / name).mkdir()
+    (tmp_path / "file.json").write_text("{}", encoding="utf-8")
+    inner = tmp_path / "b"
+
+    def gate(*_: object) -> object:
+        return inner
+
+    home = SimpleNamespace(ROOT=tmp_path, C=tmp_path / "c")
+    exec("def by_global():\n    return C.relative_to(ROOT)\n", vars(home))
+    given = lockstep._folders_named
+    assert given((gate, (str(tmp_path), tmp_path / "file.json", [tmp_path / "a"]), ())) == {tmp_path / "a", inner}
+    assert given((home.by_global, (), ())) == {tmp_path / "c"}  # and not the root around it
+    assert given((functools.partial(len, tmp_path / "a"), (), ())) == {tmp_path / "a"}
+    assert given((len, ("abc",), ())) == frozenset()
 
 
 @pytest.fixture
@@ -332,4 +359,79 @@ def test_a_gate_that_says_it_is_heavy_weighs_that_much_in_the_pass() -> None:
         gates.add(assert_stub_signature_parity, root="tests"),
         gates.add(assert_no_new_code_audit_findings, "src", "baseline.json", checks=[f"scanner_{n}" for n in range(10)]),
     ]
-    assert [gates._weight[handle.check_name] for handle in handles] == [1, 10, 8]
+    assert [gates._weight[handle.check_name] for handle in handles] == [1, 3, 8]
+
+
+def test_the_gates_of_a_pass_ask_the_disk_about_a_file_once(tmp_path, monkeypatch):
+    files = [tmp_path / f"m{number}.py" for number in range(3)]
+    for file in files:
+        file.write_text("x = 1\n", encoding="utf-8")
+    asked = []
+    real = os.stat
+    monkeypatch.setattr(source.os, "stat", lambda path, *args, **kwargs: (asked.append(os.path.basename(path)), real(path, *args, **kwargs))[1])
+
+    def gate():
+        return [len(source.parse_file(file).body) for file in lockstep.paced(files, lambda file: file)]
+
+    found = lockstep.run_in_step({f"gate {number}": gate for number in range(5)})
+    assert {outcome.result()[0] for outcome in found.values()} == {1}
+    assert max(asked.count(file.name) for file in files) <= 2  # the first parse resolves the path too; five gates asked five times
+
+
+def test_the_next_pass_sees_a_file_that_was_changed_after_the_last_one(tmp_path):
+    file = tmp_path / "m.py"
+    file.write_text("x = 1\n", encoding="utf-8")
+
+    def size():
+        return next(len(source.parse_file(path).body) for path in lockstep.paced([file], lambda path: path))
+
+    assert lockstep.run_in_step({"gate": size})["gate"].result() == 1
+    file.write_text("x = 1\ny = 2\n", encoding="utf-8")
+    assert lockstep.run_in_step({"gate": size})["gate"].result() == 2
+
+
+def test_garbage_is_collected_seldom_during_a_pass_and_as_before_after_it():
+    before, seen = gc.get_threshold(), []
+    checks = lockstep.SharedPass()
+    fine = checks.add(lambda: seen.append(gc.get_threshold()))
+    fails = checks.add(lambda: 1 / 0)
+    fine()
+    with pytest.raises(ZeroDivisionError):
+        fails()
+    assert seen[0][0] >= 50_000 and seen[0][1:] == before[1:]
+    assert gc.get_threshold() == before
+
+
+def test_a_pass_leaves_a_collector_alone_that_is_turned_off():
+    before, seen = gc.get_threshold(), []
+    gc.set_threshold(0)
+    try:
+        lockstep.SharedPass().add(lambda: seen.append(gc.get_threshold()[0]))()
+        assert seen == [0] and gc.get_threshold()[0] == 0
+    finally:
+        gc.set_threshold(*before)
+
+
+def test_files_that_a_check_reads_while_it_is_made_do_not_put_the_walk_behind_the_other_gates(tmp_path):
+    files = [tmp_path / f"m{number}.py" for number in range(4)]
+    for path in files:
+        path.write_text("x = 1\n", encoding="utf-8")
+    turns: "list[tuple[str, str]]" = []
+
+    def factory() -> perfile.FileCheck:
+        assert [path.name for path in lockstep.paced(files, lambda path: path)] == [path.name for path in files]
+        return perfile.FileCheck(files, lambda parsed: turns.append(("walk", parsed.path.name)), lambda scan: None)
+
+    @perfile.checked_per_file(factory)
+    def check() -> None:
+        perfile.run_check(factory())
+
+    def alone() -> None:
+        turns.extend(("alone", path.name) for path in lockstep.paced(files, lambda path: path))
+
+    gates = lockstep.SharedPass()
+    handles = [gates.add(check), gates.add(alone)]
+    for handle in handles:
+        handle()
+    assert [name for _, name in turns] == sorted(name for _, name in turns)  # both are done with a file before one of them goes on to the next
+    assert len(turns) == 8

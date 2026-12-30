@@ -34,15 +34,18 @@ from __future__ import annotations
 import ast
 import builtins
 from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import DEFAULT_EXCLUDE, Baseline, CorpusError, Finding, ImportAliases, ParsedFile, ScanResult, nodes_of, read_source, relative_posix, scan_python, walk
+from ._core import DEFAULT_EXCLUDE, Baseline, CorpusError, Finding, ImportAliases, ParsedFile, nodes_of, read_source, relative_posix
 from ._core.aliases import file_in_tree, package_of
 from ._core.markers import marker_hint, marker_reason
+from ._core.perfile import collected_over
+from ._core.scan import record_files_read
 from ._core.shared_helpers import ASSIGNMENTS, argument, assigned, final_name, head_name, is_main_guard, true_when_none
 from ._core.source import spelled_out
-from ._toml_compat import tomllib
+from ._core.documents import toml_of
 
 __all__ = ["MARKER", "RULE", "assert_entry_points_read_argv", "find_entry_points_read_argv"]
 
@@ -78,58 +81,71 @@ def _started(parsed: ParsedFile) -> "Iterator[ast.Call]":
     whole = parsed.path.name == "__main__.py"
     for stmt in parsed.tree.body:
         if is_main_guard(stmt) or (whole and not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))):
-            yield from (c for c in walk(stmt) if isinstance(c, ast.Call) and all(map(_is_none, [*c.args, *(k.value for k in c.keywords)])))
+            yield from (c for c in nodes_of(stmt, ast.Call) if all(map(_is_none, [*c.args, *(k.value for k in c.keywords)])))
 
 
 def _functions(tree: ast.Module) -> "dict[str, _Function]":
     return {stmt.name: stmt for stmt in tree.body if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))}
 
 
+@dataclass(frozen=True)
+class _File:
+    """What one file says about entry points."""
+
+    path: Path
+    rel: str
+    imports: "dict[str, str]"  # local name -> what it stands for
+    starts_own: "list[str]"  # its own functions that run when it is started as a script
+    starts_other: "list[tuple[str, str]]"  # (module, function) of the others
+
+
+def _file_of(parsed: ParsedFile, root: Path) -> _File:
+    aliases = ImportAliases.from_tree(parsed.tree, package=package_of(parsed.path, root, root.name))
+    file = _File(parsed.path, parsed.rel, dict(aliases.mapping), [], [])
+    if parsed.path.name != "__main__.py" and "__name__" not in spelled_out(parsed.source):
+        return file
+    for call in _started(parsed):
+        if isinstance(call.func, ast.Name) and not aliases.is_imported(call.func.id):
+            file.starts_own.append(call.func.id)
+        else:
+            module, _, function = (aliases.qualified_name(call.func) or "").rpartition(".")
+            file.starts_other.append((module, function))
+    return file
+
+
 class _Entries:
     """The entry points of a tree: the path of a file -> the names of its functions that are started without an argument."""
 
-    def __init__(self, root: Path, scan: ScanResult, pyproject: Optional[Path]) -> None:
+    def __init__(self, root: Path, files: "list[_File]", pyproject: Optional[Path]) -> None:
         self.root = root
         self.names: "dict[str, set[str]]" = {}
         for spec in _scripts(pyproject) if pyproject is not None else ():
             self._add(*spec)
-        for parsed in scan:
-            if parsed.path.name == "__main__.py" or "__name__" in spelled_out(parsed.source):
-                self._read(parsed)
-        for parsed in scan:
-            if parsed.rel in self.names:
-                self._follow_imports(parsed)
+        for file in files:
+            if file.starts_own:
+                self.names.setdefault(file.rel, set()).update(file.starts_own)
+            for spec in file.starts_other:
+                self._add(*spec)
+        for file in files:
+            if file.rel in self.names:
+                self._follow_imports(file)
 
     def _add(self, module: str, function: str) -> None:
         file = file_in_tree(module, self.root) if module else None
         if file is not None:
             self.names.setdefault(relative_posix(file, self.root), set()).add(function)
 
-    def _aliases(self, parsed: ParsedFile) -> ImportAliases:
-        return ImportAliases.from_tree(parsed.tree, package=package_of(parsed.path, self.root, self.root.name))
-
-    def _read(self, parsed: ParsedFile) -> None:
-        """Note what *parsed* starts when it runs as a script."""
-        aliases = self._aliases(parsed)
-        for call in _started(parsed):
-            if isinstance(call.func, ast.Name) and not aliases.is_imported(call.func.id):
-                self.names.setdefault(parsed.rel, set()).add(call.func.id)
-            else:
-                module, _, function = (aliases.qualified_name(call.func) or "").rpartition(".")
-                self._add(module, function)
-
-    def _follow_imports(self, parsed: ParsedFile) -> None:
+    def _follow_imports(self, file: _File) -> None:
         """A console script may name ``pkg:main`` where ``pkg/__init__.py`` only imports ``main``."""
-        aliases = self._aliases(parsed)
-        for name in sorted(filter(aliases.is_imported, self.names[parsed.rel])):
-            module, _, function = aliases.mapping[name].rpartition(".")
+        for name in sorted(self.names[file.rel] & set(file.imports)):
+            module, _, function = file.imports[name].rpartition(".")
             self._add(module, function)
 
 
 def _scripts(pyproject: Path) -> "Iterator[tuple[str, str]]":
     """``(module, function)`` of every console script that *pyproject* declares."""
     try:
-        project = tomllib.loads(read_source(pyproject)).get("project", {})
+        project = toml_of(read_source(pyproject)).get("project", {})
     except ValueError as exc:
         raise CorpusError(f"{pyproject}: {exc}") from exc
     for table in ("scripts", "gui-scripts"):
@@ -181,7 +197,7 @@ class _Reader:
                 same.add(target)
         for branch in nodes_of(function, ast.If):  # a store that happens only for a value that was given
             if _only_for_a_value(branch.test, parameter):
-                same.update(node for stmt in branch.body for node in walk(stmt) if isinstance(node, ast.Name))
+                same.update(node for stmt in branch.body for node in nodes_of(stmt, ast.Name))
         stored = [node.lineno for node in nodes_of(function, ast.Name) if node.id == parameter and isinstance(node.ctx, ast.Store) and node not in same]
         for call in nodes_of(function, ast.Call):
             given = [arg for arg in [*call.args, *(k.value for k in call.keywords)] if _stays_none(arg, names)]
@@ -192,7 +208,7 @@ class _Reader:
         """``args = get_args()`` with a function of another module and nothing handed to it: that function reads the command line."""
         for target, value in (pair for node in nodes_of(function, *ASSIGNMENTS) for pair in assigned(node)):
             if isinstance(target, ast.Name) and target.id == parameter:
-                for call in (n for n in walk(value) if isinstance(n, ast.Call) and not n.args and not n.keywords):
+                for call in (n for n in nodes_of(value, ast.Call) if not n.args and not n.keywords):
                     head = head_name(call.func)
                     if head is not None and self.names.is_imported(head):
                         return True
@@ -245,11 +261,15 @@ def find_entry_points_read_argv(
     cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
     base = Path(root).resolve()
-    scan = scan_python(base, min_files=min_files, exclude=set(DEFAULT_EXCLUDE) | set(exclude), use_git=use_git)
+    files, scan = collected_over(
+        base, lambda parsed: [_file_of(parsed, base)], min_files=min_files, exclude=set(DEFAULT_EXCLUDE) | set(exclude), use_git=use_git
+    )
     scan.assert_ok(allow_unparsed=allow_unparsed)
     near = (folder / "pyproject.toml" for folder in (base, base.parent))
-    names = _Entries(base, scan, Path(pyproject) if pyproject is not None else next(filter(Path.is_file, near), None)).names
-    out = [finding for parsed in scan if parsed.rel in names for finding in _findings_in(parsed, names[parsed.rel])]
+    names = _Entries(base, files, Path(pyproject) if pyproject is not None else next(filter(Path.is_file, near), None)).names
+    # The few files that hold an entry point are looked at again, now that the entry points are known.
+    out, _ = collected_over([file.path for file in files if file.rel in names], lambda parsed: _findings_in(parsed, names[parsed.rel]), root=base)
+    record_files_read(scan.parsed_count + len(scan.unparsed))  # the note of a pass counts the whole corpus
     return sorted(out, key=lambda f: (f.path, f.line))
 
 

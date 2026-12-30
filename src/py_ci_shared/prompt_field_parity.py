@@ -44,8 +44,7 @@ from re import Pattern
 from typing import Any
 
 from ._core import DEFAULT_EXCLUDE, SourceError, UnparsedFilesError, iter_files, parse_source, parse_text, read_source
-from ._core.node_index import walk as _fast_walk
-from ._core.source import parse_expression
+from ._core.source import parse_expression, resolve_cached
 from ._core.vocabulary import CONTAINER_TYPE_NAMES
 
 logger = logging.getLogger(__name__)
@@ -252,19 +251,19 @@ def consumed_names(
     ``exclude_parts`` / ``exclude_name_fragments`` drop benchmark and gold modules, which read raw output to
     score it rather than consume it.
     """
-    excluded = {Path(p).resolve() for p in exclude}
+    excluded = {resolve_cached(p) for p in exclude}
     parts, fragments = set(exclude_parts), tuple(exclude_name_fragments)
     names: set[str] = set()
     kept = []
     for path in _py_files(source_roots):
-        resolved = path.resolve()
+        resolved = resolve_cached(path)
         if resolved in excluded or any(e in resolved.parents for e in excluded):
             continue
         if parts & set(path.parts) or (fragments and any(f in path.name for f in fragments)):
             continue
         kept.append(path)
     for _path, _source, tree in _parsed(kept):
-        for node in _fast_walk(tree):
+        for node in nodes_of(tree, ast.AnnAssign, ast.Attribute, ast.Constant):
             if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
                 names.add(node.target.id)
             elif isinstance(node, ast.Attribute):

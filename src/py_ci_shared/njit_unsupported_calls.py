@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases
-from ._core import walk as shared_walk
+from ._core import nodes_of
 from ._core.markers import has_marker, own_lines
 from ._numba_compiled import compiled_functions
 from ._core.perfile import FileCheck, checked_per_file, run_check
@@ -61,7 +61,7 @@ def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, lines: list
     out: list[Finding] = []
     seen: set[int] = set()
     for func, _, _ in compiled_functions(tree):
-        for call in (n for n in shared_walk(func) if isinstance(n, ast.Call)):
+        for call in nodes_of(func, ast.Call):
             names = aliases.qualified_names(call)
             name = next((n for n in reversed(names) if n in table), names[-1] if names else "")
             reason = table.get(name) or ("logging inside a compiled kernel is unavailable" if _is_logger_call(call) else None)

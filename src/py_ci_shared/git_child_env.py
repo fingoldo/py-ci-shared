@@ -41,7 +41,7 @@ from ._core.node_index import nodes_of
 from ._core import DEFAULT_EXCLUDE, ImportAliases, iter_files, relative_posix
 from ._core.shared_helpers import argument, name_bindings, text_of, value_behind
 from ._core.source import code_text, spelled_out, text_lines
-from ._text_ratchet import DEFAULT_BASELINE_DIR, enforce_findings, is_test_path, normalize_line, record_finding, require_text_floor, text_scan
+from ._text_ratchet import DEFAULT_BASELINE_DIR, enforce_findings, is_test_path, normalize_line, record_finding, require_text_floor, text_facts_scan
 from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.scan import record_files_read
 from ._core.scan import ParsedFile, ScanResult
@@ -128,40 +128,47 @@ def _dart_spawns(rel: str, text: str, found: dict[str, str]) -> None:
         record_finding(found, f"{rel}: {normalize_line(line)}", f"line {number} spawns git and {why}")
 
 
+def _dart_spawns_of(rel: str, text: str) -> "dict[str, str]":
+    found: "dict[str, str]" = {}
+    if is_test_path(rel):
+        _dart_spawns(rel, text, found)
+    return found
+
+
 def _find_check(root: Union[str, Path], *, min_files: int = 1, allow_unparsed: bool = False) -> FileCheck:
     root = Path(root)
-    dart, unreadable = text_scan(root, ("*.dart",))
+    dart, unreadable = text_facts_scan(root, ("*.dart",), _dart_spawns_of)
     # Python files are only listed: the walk reads them, and reading the whole tree here as well would leave all its bytes in the cache.
     python = [(path, relative_posix(path, root)) for path in iter_files(root, ("*.py",), exclude=DEFAULT_EXCLUDE)]
-    tests = [(path, rel, None) for path, rel in python if is_test_path(rel)] + [(f.path, f.rel, f.text) for f in dart if is_test_path(f.rel)]
+    tests = [(path, rel, None) for path, rel in python if is_test_path(rel)] + [(root / rel, rel, own) for rel, own in dart if is_test_path(rel)]
     tests.sort(key=lambda test: test[1])
     # An unreadable file is in the corpus too: the gate reached it and reports it, so it counts toward the floor.
     require_text_floor("git_child_env", len(tests) + sum(is_test_path(k.rsplit(": ", 1)[0]) for k in unreadable), min_files=min_files, root=root)
     count = len(python) + len(dart)
     spawns: "dict[Path, dict[str, str]]" = {}
-    rels = {path: rel for path, rel, text in tests if text is None}
 
     def visit(parsed: ParsedFile) -> None:
-        _python_spawns(rels[parsed.path], parsed.source, parsed.tree, spawns.setdefault(parsed.path, {}))
+        own: "dict[str, str]" = {}
+        _python_spawns(relative_posix(parsed.path, root), parsed.source, parsed.tree, own)
+        if own:
+            spawns[parsed.path] = own
 
     def finish(scan: ScanResult) -> "dict[str, str]":
         found = {} if allow_unparsed else {k: v for k, v in unreadable.items() if is_test_path(k.rsplit(": ", 1)[0])}
         unparsed = {p.path: p for p in scan.unparsed}
-        for path, rel, text in tests:
+        for path, rel, own in tests:
             problem = unparsed.get(path)
             if problem is not None and allow_unparsed:
                 continue
             if problem is not None:  # a file the gate cannot read is a finding, not a traceback (audit 41-T2)
                 why = f"{problem.path}:{problem.line}: {problem.kind}: {problem.message}"
                 record_finding(found, f"{rel}: {problem.kind}", f"cannot be {'parsed' if problem.kind == 'unparsable' else 'read'}, so its git spawns cannot be checked: {why}")
-            elif text is None:
-                found.update(spawns.get(path, {}))
             else:
-                _dart_spawns(rel, text, found)
+                found.update(spawns.get(path, {}) if own is None else own)
         record_files_read(count)
         return found
 
-    return FileCheck(list(rels), visit, finish, min_files=0)
+    return FileCheck([path for path, _, own in tests if own is None], visit, finish, min_files=0)
 
 
 def find_unscrubbed_git_spawns(root: Union[str, Path], *, min_files: int = 1, allow_unparsed: bool = False) -> dict[str, str]:
@@ -186,7 +193,7 @@ def _assert_check(repo_root: Union[str, Path], *, baseline_dir: Optional[str] = 
     return _find_check(repo_root, min_files=min_files, allow_unparsed=allow_unparsed).then(report)
 
 
-@checked_per_file(_assert_check, weight=4)
+@checked_per_file(_assert_check)
 def assert_no_new_unscrubbed_git_spawns(repo_root: Union[str, Path], *, baseline_dir: Optional[str] = None, min_files: int = 1, allow_unparsed: bool = False) -> None:
     """Fail on a git spawn in a test that does not scrub ``GIT_*`` and the baseline does not accept (``tool/meta/baselines/git_child_env.json``)."""
     run_check(_assert_check(repo_root, baseline_dir=baseline_dir, min_files=min_files, allow_unparsed=allow_unparsed))

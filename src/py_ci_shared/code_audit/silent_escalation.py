@@ -9,7 +9,7 @@ from .._core.ast_try import TRY_NODES
 from .._core.shared_helpers import ASSIGNMENTS, assigned
 from pathlib import Path
 
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _safe_parse, split_src_lines, walk_nodes
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _safe_parse, _words, split_src_lines, walk_nodes
 from .broad_except import _has_log_call, _has_raise, _is_broad_except, _is_log_call, _handler_has_documented_rationale
 
 __all__ = ["DEFAULT_ESCALATION_ATTRS", "scan_log_only_except"]
@@ -209,15 +209,17 @@ def scan_log_only_except(
     return value / persisted flag does not).
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+    named = all(map(str.isidentifier, escalation_attrs))  # then each is a word of a file that uses it
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
-        if not _file_uses_escalation_convention(tree, escalation_attrs):
-            continue
+            return
+        if (named and _words(py, tree).isdisjoint(escalation_attrs)) or not _file_uses_escalation_convention(tree, escalation_attrs):
+            return
         src_lines = py.read_text(encoding="utf-8", errors="replace")
         lines = split_src_lines(src_lines)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         aliases = ImportAliases.from_tree(tree)
         for node in nodes_of(tree, *TRY_NODES):
             for handler in node.handlers:
@@ -240,4 +242,6 @@ def scan_log_only_except(
                         ),
                     )
                 )
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

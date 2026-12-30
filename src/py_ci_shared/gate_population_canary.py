@@ -49,10 +49,12 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+from ._core.paths import display_root
+from ._core.node_index import nodes_of
 from ._core.ast_try import TRY_NODES
 from ._core import parse_file
 from ._core.corpus import one_path
-from ._core.node_index import walk as _fast_walk
+from ._core.folders import files_there
 from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.scan import ParsedFile, ScanResult
 from ._core.source import read_bytes_cached
@@ -93,7 +95,7 @@ def _names_bound_in(tree: ast.Module) -> set[str]:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             names.add(node.name)
         elif isinstance(node, ast.Assign):
-            names |= {n.id for t in node.targets for n in _fast_walk(t) if isinstance(n, ast.Name)}
+            names |= {n.id for t in node.targets for n in nodes_of(t, ast.Name) if isinstance(n, ast.Name)}
         elif isinstance(node, (ast.AnnAssign, ast.AugAssign)) and isinstance(node.target, ast.Name):
             names.add(node.target.id)
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -123,7 +125,7 @@ def _module_level_names(path: Path) -> set[str]:
 
 def gate_modules(tests_dir: Path) -> list[Path]:
     """The ``test_*.py`` files of *tests_dir*, sorted: the gates a consumer parametrizes over."""
-    return sorted(p for p in tests_dir.glob("test_*.py") if p.is_file())
+    return files_there(sorted(tests_dir.glob("test_*.py")))
 
 
 def _find_check(tests_dir: Path, exempt: frozenset[str] = frozenset()) -> FileCheck:
@@ -220,8 +222,12 @@ def canary_problem(path: Path, canary: str) -> str | None:
     return f"{path.name}: no pattern of {sorted(patterns)} matches its own canary {canary!r}; the gate no longer sees what it was written for"
 
 
-def _assert_check(tests_dir: Path, exempt: frozenset[str] = frozenset()) -> FileCheck:
+def _assert_check(tests_dir: Path, exempt: frozenset[str] = frozenset(), *, min_files: int = 1) -> FileCheck:
     import pytest
+
+    there = len(gate_modules(tests_dir))
+    if there < min_files:
+        pytest.fail(f"only {there} test_*.py file(s) in {display_root(tests_dir)}; expected at least {min_files} -- this would check nothing")
 
     def report(missing: "list[str]") -> None:
         if missing:
@@ -235,9 +241,9 @@ def _assert_check(tests_dir: Path, exempt: frozenset[str] = frozenset()) -> File
 
 
 @checked_per_file(_assert_check)
-def assert_every_gate_declares_its_population(tests_dir: Path, exempt: frozenset[str] = frozenset()) -> None:
-    """Fail on a gate that builds an offending set without saying which files it built it from."""
-    run_check(_assert_check(tests_dir, exempt))
+def assert_every_gate_declares_its_population(tests_dir: Path, exempt: frozenset[str] = frozenset(), *, min_files: int = 1) -> None:
+    """Fail on a gate that builds an offending set without saying which files it built it from, and on fewer than *min_files* gates in *tests_dir*."""
+    run_check(_assert_check(tests_dir, exempt, min_files=min_files))
 
 
 def assert_population_is_not_empty(path: Path) -> None:

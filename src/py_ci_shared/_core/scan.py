@@ -19,14 +19,15 @@ from array import array
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Optional, TypeVar, Union
+from typing import Any, Optional, Union
 
-from .corpus import DEFAULT_EXCLUDE, is_listed, iter_files, listings_shared, one_path, relative_posix
+from .corpus import DEFAULT_EXCLUDE, identity_and_order, is_listed, iter_files, listings_shared, one_path, relative_posix
+from .folders import Listing as FolderListing
 from .errors import CorpusError, EmptyScanError, SourceError, UnparsedFilesError
 from .findings import UNPARSED_RULE, Finding
-from .lockstep import in_step, paced, shared_path
+from .lockstep import in_step, once_in_step, paced, shared_path
 from .memory import TREE_BYTES_PER_SOURCE_BYTE, parse_cache_budget_bytes
-from .source import parse_source, read_named_text, resolve_cached, text_lines
+from .source import parse_source, read_named_text, text_lines, words_of
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +48,12 @@ class ParsedFile:
     def lines(self) -> list[str]:
         """The lines of the source as the tree numbers them (``lines[node.lineno - 1]``); ``source.splitlines()`` counts some files differently."""
         return text_lines(self.source)
+
+    @property
+    def words(self) -> "frozenset[str]":
+        """Every name and every word of a literal, a comment or a docstring in the file, once for all gates that ask. A gate that needs a word which is not
+        there is done with the file; one that is there says nothing yet."""
+        return words_of(self.tree, self.source)
 
 
 class _LastRead:
@@ -248,10 +255,15 @@ class _SharedCorpora:
 _shared_corpora: "contextvars.ContextVar[Optional[_SharedCorpora]]" = contextvars.ContextVar("py_ci_shared_corpora", default=None)
 
 
+def _corpora() -> "Optional[_SharedCorpora]":
+    """The lists of the running block, or of the running shared pass."""
+    return _shared_corpora.get() or (once_in_step(_SharedCorpora, _SharedCorpora) if in_step() else None)
+
+
 @contextlib.contextmanager
 def corpora_shared() -> Iterator[None]:
     """Within the block :func:`corpus_pairs` returns the SAME list for the same corpus: the callers read it and must not change it."""
-    token = _shared_corpora.set(_shared_corpora.get() or _SharedCorpora())
+    token = _shared_corpora.set(_corpora() or _SharedCorpora())
     try:
         with listings_shared():
             yield
@@ -278,7 +290,7 @@ def corpus_pairs(
         "use_git": use_git,
         "include_stubs": include_stubs,
     }
-    shared = _shared_corpora.get()
+    shared = _corpora()
     if shared is None:
         return _list_corpus(files_or_root, **options)
     single = isinstance(files_or_root, (str, os.PathLike))
@@ -289,8 +301,9 @@ def corpus_pairs(
     key = hashlib.blake2b(described.encode("utf-8", "surrogatepass"), digest_size=16).digest()
     known = shared.listed.get(key)
     if known is None:
-        pairs, base = _list_corpus(entries, **options)
-        known = shared.listed[key] = (Listing(pairs, shared.table, shared.number_of), base)
+        with listings_shared():
+            pairs, base = _list_corpus(entries, **options)
+            known = shared.listed[key] = (Listing(pairs, shared.table, shared.number_of), base)
     return known
 
 
@@ -318,11 +331,13 @@ def _list_corpus(
         # Deduped on the RESOLVED path: one file reached as "pkg" and as "/abs/pkg/m.py" is scanned once, under the
         # first spelling (audit 2026-10-03 K-8: twice before, so every finding counted double in a baseline).
         seen: set[str] = set()
+        folders = FolderListing()  # what a list of thousands of files names, asked of their folders
         for entry in (e if isinstance(e, Path) else Path(e) for e in files_or_root):
             new_pairs: list[tuple[Path, Optional[Path]]]
-            if is_listed(entry):  # a list of a few thousand files that a gate was handed: each one cost two stats per gate
+            kind = "file" if is_listed(entry) else folders.kind(os.fspath(entry))
+            if kind == "file":
                 new_pairs = [(entry, rel_root)]
-            elif entry.is_dir():
+            elif kind == "folder":
                 entry_root = rel_root if rel_root is not None else entry
                 found = iter_files(entry, patterns, exclude=exclude, include_untracked=include_untracked, use_git=use_git, include_stubs=include_stubs)
                 new_pairs = [(p, entry_root) for p in found]
@@ -331,12 +346,11 @@ def _list_corpus(
             else:
                 raise CorpusError(f"corpus entry does not exist: {entry}")
             for found_path, found_base in new_pairs:
-                identity = os.path.normcase(os.fspath(_identity(found_path)))
+                identity = identity_and_order(found_path)[0]
                 if identity not in seen:
                     seen.add(identity)
                     pairs.append((found_path, found_base))
-        # The order of ``Path`` itself, whose comparison leaves a list of the lower-cased parts in every path: 1 KB for each file.
-        pairs.sort(key=lambda pr: os.path.normcase(os.fspath(pr[0])).split(os.sep))
+        pairs.sort(key=lambda pair: identity_and_order(pair[0])[1])
     return pairs, rel_root
 
 
@@ -398,14 +412,6 @@ def _corpus_exceeds_parse_budget(paths: Iterable[Path]) -> bool:
     return total * TREE_BYTES_PER_SOURCE_BYTE > budget
 
 
-def _identity(path: Path) -> Path:
-    try:
-        return resolve_cached(path)
-    except (OSError, RuntimeError) as exc:  # a symlink loop: keep the spelling
-        logger.debug("could not resolve path, using absolute path: %s", type(exc).__name__)
-        return path.absolute()
-
-
 def _parse_one(path: Path, rel: str) -> Union[ParsedFile, SourceProblem]:
     try:
         source, tree = parse_source(path)
@@ -443,9 +449,6 @@ def unparsed_listing(unparsed, newline: str = "\n  ", consequence: str = "so the
     )
 
 
-_F = TypeVar("_F")
-
-
 def by_line(finding: Any) -> "tuple[str, int]":
     return (finding.path, finding.line)
 
@@ -456,25 +459,3 @@ def by_rule(finding: Any) -> "tuple[str, int, str]":
 
 def by_message(finding: Any) -> "tuple[str, int, str, str]":
     return (finding.path, finding.line, finding.rule, finding.message)
-
-
-def findings_under(
-    target: Any,
-    of_file: "Callable[[ParsedFile], Iterable[_F]]",
-    *,
-    order: "Callable[[Any], Any]",
-    min_files: int,
-    allow_unparsed: bool,
-    use_git: Optional[bool],
-    exclude: "Iterable[str]" = (),
-    unique: bool = False,
-) -> "list[_F]":
-    """What *of_file* reports for every Python file under *target*, sorted by *order*.
-
-    *exclude* holds path fragments (matched against the POSIX relative path) of files to skip. A file that cannot be read or parsed raises, unless
-    *allow_unparsed*, and so does a scan of fewer than *min_files* files: a gate that cannot read the code must not pass it."""
-    skipped = tuple(exclude)
-    scan = scan_python(target, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out = [finding for parsed in scan if not any(fragment in parsed.rel for fragment in skipped) for finding in of_file(parsed)]
-    return sorted(set(out) if unique else out, key=order)

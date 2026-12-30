@@ -9,18 +9,26 @@ time and it is switched only between files. Nothing depends on the order for cor
 
 from __future__ import annotations
 
+import contextlib
 import functools
+import gc
 import heapq
 import inspect
 import itertools
 import logging
 import os
+import sys
+import time
 import traceback
 import types
 import warnings
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Optional, TypeVar, cast
+
+from .env_values import env_flag
 
 try:
     import greenlet
@@ -54,12 +62,17 @@ def shared_path(path: "_T") -> "_T":
     return _shared_paths.setdefault(str(path), path) if in_step() else path
 
 
+def known_path(name: str) -> Any:
+    """The path that :func:`shared_path` gave out for the spelling *name* in the running pass, None when there is none."""
+    return _shared_paths.get(name)
+
+
 # What the gates of the running pass would each work out for themselves, such as the files below a folder.
 _shared_answers: "dict[Any, Any]" = {}
 
 
 def once_in_step(key: Any, compute: "Callable[[], _T]") -> "_T":
-    """``compute()``, asked once for all gates of the running pass, which must not change it; asked every time outside a pass, where files come and go."""
+    """``compute()``, asked once for all gates of the running pass, which must not change it and closes it at its end if it can be closed; asked every time outside a pass, where files come and go."""
     if not in_step():
         return compute()
     if key not in _shared_answers:
@@ -82,6 +95,24 @@ def paced(files: "Iterable[_T]", path_of: "Callable[[_T], Any]" = lambda item: i
         yield item
 
 
+@contextlib.contextmanager
+def out_of_step() -> "Iterator[None]":
+    """What the gate reads in here is no file loop of it: it waits for nobody and nobody waits for it.
+
+    For what comes before the walk. The gates still in their first loop go first, so a check that read some files while it was made put the walk of all
+    checks behind every other gate, each of which then read the whole corpus from the disk alone."""
+    gate = None if greenlet is None else greenlet.getcurrent()
+    enter = getattr(gate, "enter_loop", None)
+    if gate is None or enter is None:
+        yield
+        return
+    gate.enter_loop = lambda: None
+    try:
+        yield
+    finally:
+        gate.enter_loop = enter
+
+
 def _run_one(call: Callable[[], Any]) -> Outcome:
     try:
         return Outcome(value=call())
@@ -95,15 +126,16 @@ def _run_one(call: Callable[[], Any]) -> Outcome:
 class _Steps:
     """The gates of one pass that wait for their turn; the one furthest behind goes first."""
 
-    def __init__(self) -> None:
+    def __init__(self, costs: "Optional[dict[str, float]]" = None) -> None:
+        self._costs = costs
         # (position waited for, arrival, gate). A position is (number of the gate's file loop, path parts), so a gate that starts its second loop waits for the gates
         # still in their first one instead of running the whole corpus alone.
         self._queue: "list[tuple[tuple[int, list[str]], int, Any]]" = []
         self._arrival = itertools.count()
         self._hub = greenlet.getcurrent()
 
-    def start(self, call: "Callable[[], Any]", done: "Callable[[Outcome], None]") -> None:
-        """Make *call* a gate of the pass; *done* gets its outcome."""
+    def start(self, call: "Callable[[], Any]", done: "Callable[[Outcome], None]", owner: "Optional[str]") -> None:
+        """Make *call* a gate of the pass; *done* gets its outcome, and *owner* pays for its time."""
         gate = greenlet.greenlet(lambda: done(_run_one(call)), parent=self._hub)
         loops = itertools.count(1)
 
@@ -118,7 +150,7 @@ class _Steps:
 
             return wait_for
 
-        gate.enter_loop, gate.steps = enter_loop, self
+        gate.enter_loop, gate.steps, gate.owner = enter_loop, self, owner
         self._wait((0, []), gate)
 
     def _wait(self, position: "tuple[int, list[str]]", gate: Any) -> None:
@@ -127,7 +159,11 @@ class _Steps:
     def run(self) -> None:
         """Give the gates their turns until every one is over."""
         while self._queue:
-            heapq.heappop(self._queue)[2].switch()
+            gate = heapq.heappop(self._queue)[2]
+            started = time.perf_counter() - visiting[0]
+            gate.switch()
+            if self._costs is not None and gate.owner is not None:
+                self._costs[gate.owner] = self._costs.get(gate.owner, 0.0) + time.perf_counter() - visiting[0] - started
 
     def join(self, calls: "Mapping[str, Callable[[], Any]]") -> "dict[str, Outcome]":
         """Run *calls* as more gates of this pass, for the gate that asks for it, which goes on when all of them are over."""
@@ -139,43 +175,66 @@ class _Steps:
                 self._wait((0, []), gate)
 
         for name, call in calls.items():
-            self.start(call, functools.partial(keep, name))
+            self.start(call, functools.partial(keep, name), gate.owner)
         if calls:
             self._hub.switch()
         return outcomes
 
 
-def run_in_step(calls: Mapping[str, Callable[[], Any]]) -> dict[str, Outcome]:
+def run_in_step(calls: Mapping[str, Callable[[], Any]], costs: "Optional[dict[str, float]]" = None) -> dict[str, Outcome]:
     """Run every call of *calls* to its end, keeping their file loops in step, and return each one's :class:`Outcome` under its name.
 
-    Called by a gate of a running pass, it adds the calls to that pass."""
+    Called by a gate of a running pass, it adds the calls to that pass. *costs* gets the seconds that each call took apart from the visits of files."""
     if greenlet is None:
         return {name: _run_one(call) for name, call in calls.items()}
     if in_step():
         outcomes = greenlet.getcurrent().steps.join(calls)
         return {name: outcomes[name] for name in calls}
     outcomes = {}
-    steps = _Steps()
+    steps = _Steps(costs)
     for name, call in calls.items():
-        steps.start(call, functools.partial(outcomes.__setitem__, name))
+        steps.start(call, functools.partial(outcomes.__setitem__, name), name)
     try:
         steps.run()
     finally:
         _shared_paths.clear()
+        for answer in _shared_answers.values():
+            if hasattr(answer, "close"):
+                answer.close()
         _shared_answers.clear()
     return {name: outcomes[name] for name in calls}
 
 
-def _run_batch(batch: "Mapping[str, Callable[[], Any]]", per_file: "Mapping[str, Callable[[], Any]]") -> "dict[str, Outcome]":
-    """Run the calls that have a per-file form over one walk of their files, in step with the others."""
+#: The seconds that this process has spent in visits which the cache spares the next run.
+visiting = [0.0]
+
+#: New objects between two collections of the youngest generation during a pass; Python's own 700 or 2000 fit programs that make fewer.
+_OBJECTS_BETWEEN_COLLECTIONS = 50_000
+
+
+@contextlib.contextmanager
+def _rare_collections() -> "Iterator[None]":
+    """Let the cyclic garbage collector run seldom: trees and what the gates make from them hold no cycles, and looking for some took a fifth of the time of a pass."""
+    before = gc.get_threshold()
+    if 0 < before[0] < _OBJECTS_BETWEEN_COLLECTIONS:  # 0: the caller has turned it off
+        gc.set_threshold(_OBJECTS_BETWEEN_COLLECTIONS, *before[1:])
+    try:
+        yield
+    finally:
+        gc.set_threshold(*before)
+
+
+def _run_batch(batch: "Mapping[str, Callable[[], Any]]", per_file: "Mapping[str, Callable[[], Any]]", costs: "dict[str, float]") -> "dict[str, Outcome]":
+    """Run the calls that have a per-file form over one walk of their files, in step with the others. *costs* gets the seconds of each, see :func:`run_in_step`."""
     from .perfile import run_checks  # perfile reads scan, which imports this module
 
     checks = {name: per_file[name] for name in batch if name in per_file}
     others = {name: call for name, call in batch.items() if name not in per_file}
     if not others:
-        return run_checks(checks)
+        return run_checks(checks, costs)
     walk = "the per-file checks"  # no check has this name: they are numbers
-    outcomes = run_in_step({walk: lambda: run_checks(checks), **others})
+    outcomes = run_in_step({walk: lambda: run_checks(checks, costs), **others}, costs)
+    costs.pop(walk, None)
     return {**outcomes.pop(walk).result(), **outcomes}
 
 
@@ -193,6 +252,33 @@ _running = [False]
 def pass_is_running() -> bool:
     """Whether a shared pass is walking its files now."""
     return _running[0]
+
+
+#: In the environment of a pytest run that another one starts to judge a mutant or an example: the rules for gates hold in the outer run.
+NESTED_RUN = "PY_CI_SHARED_NESTED_RUN"
+_rules_hold = [False]
+
+
+def rules_hold() -> None:
+    """The pytest plugin of this package tells here that it is there, and with it the rules for the gates of a repository."""
+    _rules_hold[0] = True
+
+
+def _called_by_pytest() -> bool:
+    """Whether a test of this process asks. A program that a test starts inherits PYTEST_CURRENT_TEST, and it may import pytest for a gate."""
+    frame: "Optional[types.FrameType]" = sys._getframe(1)
+    while frame is not None and frame.f_globals.get("__name__") != "_pytest.runner":
+        frame = frame.f_back
+    return frame is not None
+
+
+def _demand_the_plugin() -> None:
+    """A gate that runs under pytest without the plugin would be held to no rule and no budget, and nobody would see it."""
+    if not _rules_hold[0] and not env_flag(NESTED_RUN) and _called_by_pytest():
+        raise AssertionError(
+            "this pytest run has switched off the plugin of py-ci-shared, which holds the gates of a repository to their rules and budgets: take `-p no:py_ci_shared` away, "
+            "and with PYTEST_DISABLE_PLUGIN_AUTOLOAD load it by `-p py_ci_shared.pytest_plugin`"
+        )
 
 
 class SharedPass:
@@ -214,6 +300,8 @@ class SharedPass:
         self._names = itertools.count()
         self._wanted: "Optional[set[str]]" = None
         self._weight: "dict[str, int]" = {}
+        self._given: "dict[str, Any]" = {}  # check -> what it was registered with, in which :meth:`share_out` looks for the folders that it reads
+        self._home = ""  # the root of the repository, once pytest has told it
         self._part: "dict[str, int]" = {}  # check -> the part of the pass that runs it, when pytest-xdist splits the pass over its workers
 
     def add(self, call: "Callable[..., _T]", *args: Any, **kwargs: Any) -> "Callable[[], _T]":
@@ -223,6 +311,7 @@ class SharedPass:
         name = str(next(self._names))
         weigh = getattr(call, "pass_weight", None)
         self._weight[name] = weigh(*args, **kwargs) if weigh is not None else 1
+        self._given[name] = (call, args, tuple(kwargs.values()))
         self._pending[name] = lambda: call(*args, **kwargs)
         factory = getattr(call, "per_file", None)
         if factory is not None:
@@ -230,6 +319,7 @@ class SharedPass:
 
         def result() -> "_T":
             if name not in self._done:
+                _demand_the_plugin()
                 wanted = self._wanted
                 if wanted is not None and name not in wanted:
                     logger.warning("no selected test is seen to use this check of the shared pass, so it walks its files alone: %s", getattr(call, "__qualname__", call))
@@ -241,14 +331,34 @@ class SharedPass:
                 }
                 _passes[0] += 1
                 _running[0] = wanted is None or name in wanted  # a check that walks alone is no shared pass
+                costs: "dict[str, float]" = {}
                 try:
-                    self._done.update(_run_batch(batch, self._per_file))
+                    with _rare_collections():
+                        self._done.update(_run_batch(batch, self._per_file, costs))
+                    self._keep_costs(costs)
                 finally:
                     _running[0] = False
             return cast("_T", self._done[name].result())
 
         result.shared_pass, result.check_name = self, name  # type: ignore[attr-defined]
         return result
+
+    def _spelled(self) -> "dict[str, str]":
+        """For each check a name that the next run gives it too: its function, and which of the checks with this function it is."""
+        seen: "Counter[str]" = Counter()
+        found = {}
+        for name, (call, *_) in self._given.items():
+            spelled = f"{getattr(call, '__module__', '')}.{getattr(call, '__qualname__', type(call).__name__)}"
+            seen[spelled] += 1
+            found[name] = f"{spelled} {seen[spelled]}"
+        return found
+
+    def _keep_costs(self, costs: "dict[str, float]") -> None:
+        if self._home:
+            from .pass_costs import keep_costs  # it reads the visit cache, which imports this module
+
+            spelled = self._spelled()
+            keep_costs(self._home, {spelled[name]: cost for name, cost in costs.items()})
 
     def keep_selected(self, items: "Iterable[Any]") -> None:
         """Run together only the checks that the selected tests use: call it from ``pytest_collection_modifyitems`` with the items left after selection.
@@ -289,10 +399,27 @@ class SharedPass:
                 yield
                 gates.keep_selected(items)
         """
+        items = list(items)
+        self._home = str(items[0].config.rootpath) if items else ""
         workers = int(os.environ.get("PYTEST_XDIST_WORKER_COUNT", "1"))
         uses = self._uses(items) if workers > 1 else []
         if uses and getattr(uses[0][0].config.option, "loadgroup", False):
-            self._part = _parts([names for _, names in uses], workers, self._weight)
+            from .pass_costs import agreed_parts  # as in _keep_costs
+
+            together = [names for _, names in uses]
+            spelled = {name: spelled for name, spelled in self._spelled().items() if any(name in names for names in together)}
+
+            def cut(costs: "Optional[dict[str, float]]") -> "dict[str, int]":
+                if costs is None:
+                    folders = {name: _folders_named(self._given[name]) for name in spelled}
+                    parts = _parts(together, workers, self._weight, folders)
+                else:  # nothing is parsed, so it does not matter who reads what
+                    usual = sorted(costs.values())[len(costs) // 2]
+                    parts = _parts(together, workers, {name: 1 + int(1000 * costs.get(key, usual)) for name, key in spelled.items()}, {})
+                return {spelled[name]: part for name, part in parts.items()}
+
+            agreed = agreed_parts(self._home, os.environ.get("PYTEST_XDIST_TESTRUNUID", ""), sorted(spelled.values()), cut)
+            self._part = {name: agreed[key] for name, key in spelled.items()}
             _keep_together([(item, self._part[min(names)]) for item, names in uses])
 
     def _uses(self, items: "Iterable[Any]") -> "list[tuple[Any, set[str]]]":
@@ -331,8 +458,39 @@ def _globals_reached(function: Any, module: Any) -> "Iterator[Any]":
                     pending.append(value)
 
 
-def _parts(together: "list[set[str]]", count: int, weight: "Mapping[str, int]") -> "dict[str, int]":
-    """The number of a part, below *count*, for every check: about the same weight (1 when it is not in *weight*) in each, and the checks of one test (an entry of *together*) in the same one."""
+def _folders_named(given: Any) -> "frozenset[Path]":
+    """The folders that a check names in what it was registered with (*given*), in its closure and in the globals that it reaches in its own folder of modules.
+
+    A guess at what it reads, for which nothing is listed: a check that names one folder too many is only put where more files are parsed than it needs."""
+    found: "set[Path]" = set()
+    pending, seen = [given], set()
+    while pending:
+        value = pending.pop()
+        if id(value) in seen:
+            continue
+        seen.add(id(value))
+        if isinstance(value, Path):
+            if not value.suffix and value.is_dir():
+                found.add(value)
+        elif isinstance(value, (tuple, list, set, frozenset)):
+            pending.extend(value if len(value) <= _FEW else ())
+        elif isinstance(value, functools.partial):
+            pending.extend((value.func, value.args, tuple(value.keywords.values())))
+        elif isinstance(value, types.FunctionType):
+            pending.append(getattr(value, "per_file", None))
+            for function in {inspect.unwrap(value), value}:
+                pending.extend(inspect.getclosurevars(function).nonlocals.values())
+                pending.extend(_globals_reached(function, sys.modules.get(function.__module__)))
+    # the innermost ones: many a check knows the root of the repository only to shorten the paths in its findings
+    return frozenset(folder for folder in found if not any(folder in other.parents for other in found))
+
+
+_FEW = 50  # a longer list is one of files
+
+
+def _parts(together: "list[set[str]]", count: int, weight: "Mapping[str, int]", folders: "Mapping[str, frozenset[Path]]") -> "dict[str, int]":
+    """The number of a part, below *count*, for every check: about the same weight (1 when it is not in *weight*) in each, and the checks of one test (an entry of
+    *together*) in the same one. Checks that read the same *folders* go together as far as the weights allow, because each part parses all that its checks read."""
     clusters: "list[set[str]]" = []
     for names in together:
         joined = set(names).union(*(cluster for cluster in clusters if cluster & names))
@@ -342,9 +500,37 @@ def _parts(together: "list[set[str]]", count: int, weight: "Mapping[str, int]") 
     def heavy(names: "set[str]") -> int:
         return sum(weight.get(name, 1) for name in names)
 
-    for cluster in sorted(clusters, key=lambda cluster: (-heavy(cluster), min(cluster))):
-        min(parts, key=heavy).update(cluster)
+    def read(names: "set[str]") -> "set[Path]":
+        return set().union(*(folders.get(name, frozenset()) for name in names))
+
+    fair = -(-sum(map(heavy, clusters)) // count)
+    known = {id(cluster): (heavy(cluster), frozenset(read(cluster))) for cluster in clusters}
+    readers: "Counter[frozenset[Path]]" = Counter()
+    for own, reads in known.values():
+        readers[reads] += own
+    most = max(readers, key=lambda reads: (readers[reads], sorted(map(str, reads))), default=frozenset())  # what most checks read
+    near = {reads: bool(most) and all(any(folder in (one, *one.parents) or one in folder.parents for one in most) for folder in reads) for reads in readers}
+    around = {reads: sum(1 for other in readers if not near[other] and any(reads & set(folder.parents) for folder in other)) for reads in readers}
+
+    def order(cluster: "set[str]") -> "tuple[Any, ...]":
+        """The heavy ones first, which are hard to place, and those that read *most* or a folder in or around it and nothing else last: they fill the parts in which nothing else is read. Before
+        them the ones that read the most, so that a part that reads everything anyway is there for the others."""
+        own, reads = known[id(cluster)]
+        return (-own if own * _HARD_TO_PLACE > fair else 0, near[reads] and not around[reads], -around[reads], -len(reads), sorted(map(str, reads)), -own, min(cluster))
+
+    for cluster in sorted(clusters, key=order):
+        own, reads = known[id(cluster)]
+
+        def cost(part: "set[str]") -> "tuple[int, int, int]":
+            there = read(part)
+            more = sum(1 for folder in reads if there.isdisjoint((folder, *folder.parents)))  # noqa: B023 -- called at once
+            return max(0, heavy(part) + own - fair), more, heavy(part)  # noqa: B023 -- called at once
+
+        min(parts, key=cost).update(cluster)
     return {name: number for number, part in enumerate(parts) for name in part}
+
+
+_HARD_TO_PLACE = 10  # one that takes more than a tenth of a part
 
 
 def _keep_together(items: "list[tuple[Any, int]]") -> None:

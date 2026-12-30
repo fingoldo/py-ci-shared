@@ -3,7 +3,7 @@ agree on is written once and where they differ is visible."""
 
 from __future__ import annotations
 
-__all__ = ["BENCHMARK_AND_LEGACY_DIRS", "BROAD_EXCEPTIONS", "COLLECTION_ADDERS", "CONTAINER_CONSTRUCTORS", "CONTAINER_TYPE_NAMES", "CUPY_NAMES", "EXIT_BUILTINS", "HASH_COMMENT_SUFFIXES", "IMPORT_ERRORS", "MAPPING_CONSTRUCTORS", "MAPPING_MUTATORS", "NUMBA_JIT_NAMES", "OPEN_SPELLINGS", "OUTPUT_STREAMS", "SEED_KEYWORDS", "SERIOUS_LOG_METHODS", "TEST_DIR_NAMES", "VCS_AND_ENVIRONMENT_DIRS"]
+__all__ = ["BENCHMARK_AND_LEGACY_DIRS", "BROAD_EXCEPTIONS", "COLLECTION_ADDERS", "CONTAINER_CONSTRUCTORS", "CONTAINER_TYPE_NAMES", "CUPY_NAMES", "EXIT_BUILTINS", "FILE_LISTERS", "HASH_COMMENT_SUFFIXES", "IMPORT_ERRORS", "MAPPING_CONSTRUCTORS", "MAPPING_MUTATORS", "NUMBA_JIT_NAMES", "OPEN_SPELLINGS", "OUTPUT_STREAMS", "SEED_KEYWORDS", "SERIOUS_LOG_METHODS", "TEST_DIR_NAMES", "VCS_AND_ENVIRONMENT_DIRS"]
 
 BENCHMARK_AND_LEGACY_DIRS: frozenset[str] = frozenset({"_benchmarks", "benchmarks", "legacy", "profiling"})
 BROAD_EXCEPTIONS: frozenset[str] = frozenset({"BaseException", "Exception"})
@@ -12,6 +12,9 @@ CONTAINER_CONSTRUCTORS: frozenset[str] = frozenset({"Counter", "OrderedDict", "d
 CONTAINER_TYPE_NAMES: frozenset[str] = frozenset({"Dict", "FrozenSet", "List", "Mapping", "Sequence", "Set", "Tuple", "dict", "frozenset", "list", "set", "tuple"})
 CUPY_NAMES: frozenset[str] = frozenset({"cp", "cupy"})
 EXIT_BUILTINS: frozenset[str] = frozenset({"exit", "quit"})
+FILE_LISTERS: frozenset[str] = frozenset(
+    {"git_listing", "glob", "iter_files", "iter_files_pruned", "iter_test_modules", "rglob", "scandir", "tracked_markdown_files"}
+)
 HASH_COMMENT_SUFFIXES: frozenset[str] = frozenset({".sh", ".yaml", ".yml"})
 IMPORT_ERRORS: frozenset[str] = frozenset({"ImportError", "ModuleNotFoundError"})
 MAPPING_CONSTRUCTORS: frozenset[str] = frozenset({"OrderedDict", "WeakKeyDictionary", "WeakValueDictionary", "defaultdict", "dict"})

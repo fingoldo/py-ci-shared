@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .._core.node_index import nodes_of
 from .._core.shared_helpers import name_bindings
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt, walk_nodes
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, is_line_exempt
 
 __all__ = ["DEFAULT_EPSILON_MAX", "scan_additive_epsilon_denominator"]
 
@@ -71,12 +71,13 @@ def scan_additive_epsilon_denominator(
     where the pad is comparable to the true denominator.
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
-        if tree is None:
-            continue
+        if tree is None or not any(_is_epsilon_sum(node, epsilon_max) for node in nodes_of(tree, ast.BinOp)):
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         functions: list[ast.AST] = [n for n in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef)]
         # A module with no functions still has module-level divisions worth scanning, so fall back to the
         # whole tree as a single scope. Written as an explicit emptiness test rather than `... or [tree]`,
@@ -88,7 +89,7 @@ def scan_additive_epsilon_denominator(
         seen: set[tuple[int, int]] = set()
         for scope in scopes:
             padded = _epsilon_padded_names(scope, epsilon_max)
-            for node in walk_nodes(scope):
+            for node in nodes_of(scope, ast.BinOp):
                 if not isinstance(node, ast.BinOp) or not isinstance(node.op, ast.Div):
                     continue
                 # Keyed on (line, column): two padded divisions can share one line.
@@ -122,4 +123,6 @@ def scan_additive_epsilon_denominator(
                         ),
                     )
                 )
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

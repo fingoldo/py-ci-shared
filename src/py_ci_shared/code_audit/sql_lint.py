@@ -6,17 +6,18 @@ import ast
 import re
 from pathlib import Path
 
-from .._core.node_index import nodes_of
+from .._core.node_index import nodes_of, tree_memo
 from .._core.sql_text import sql_text
 from ._base import (
+    _rel,
     Finding,
     _DEFAULT_EXCLUDE_DIRS,
-    _iter_py_files,
+    each_py_file,
+    _holds_all,
     _line_text,
     _read_src_lines,
     _safe_parse,
     is_line_exempt,
-    walk_nodes,
 )
 
 __all__ = ["scan_sql_aggregate_before_cast", "scan_sql_limit_without_order_by", "scan_sql_offset_pagination"]
@@ -81,12 +82,13 @@ def scan_sql_aggregate_before_cast(
     assumption that isn't enforced anywhere, not an immediate crash).
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
-        if tree is None:
-            continue
+        if tree is None or not _holds_all(py, "->"):
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         for node, sql in _string_constants(tree):
             for m in _MIN_MAX_CALL_RE.finditer(sql):
                 open_idx = m.end() - 1
@@ -115,6 +117,8 @@ def scan_sql_aggregate_before_cast(
                         ),
                     )
                 )
+
+    each_py_file(root, exclude_dirs, visit)
     return findings
 
 
@@ -147,6 +151,10 @@ def _string_constants(tree: ast.Module) -> list[tuple[ast.expr, str]]:
     inside a comprehension, so the str is captured alongside the node) -- module/class/function
     docstrings are excluded (see ``_docstring_constant_ids``), since prose documentation can never
     be an executed SQL literal."""
+    return tree_memo(tree, "sql_lint.string_constants", lambda: _read_string_constants(tree))
+
+
+def _read_string_constants(tree: ast.Module) -> list[tuple[ast.expr, str]]:
     docstring_ids = _docstring_constant_ids(tree)
     # An f-string is a JoinedStr whose literal pieces are SPLIT at every interpolation, so
     # `SELECT` and `LIMIT` land in different Constant nodes and no single node passes both gates.
@@ -156,7 +164,7 @@ def _string_constants(tree: ast.Module) -> list[tuple[ast.expr, str]]:
     inside_fstring: set[int] = set()
     joined: list[tuple[ast.expr, str]] = []
     for fstring in nodes_of(tree, ast.JoinedStr):
-        for part in walk_nodes(fstring):
+        for part in nodes_of(fstring, ast.Constant):
             if isinstance(part, ast.Constant):
                 inside_fstring.add(id(part))
         joined.append((fstring, sql_text(fstring, tree)))
@@ -184,12 +192,13 @@ def scan_sql_limit_without_order_by(
     Severity: P2 (silently non-deterministic results, not a crash).
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
-        if tree is None:
-            continue
+        if tree is None or not _holds_all(py, "select", "limit"):
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         for node, sql in _string_constants(tree):
             if not _SELECT_RE.search(sql):
                 continue
@@ -218,6 +227,8 @@ def scan_sql_limit_without_order_by(
                     ),
                 )
             )
+
+    each_py_file(root, exclude_dirs, visit)
     return findings
 
 
@@ -241,12 +252,13 @@ def scan_sql_offset_pagination(
     Severity: Low.
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
-        if tree is None:
-            continue
+        if tree is None or not _holds_all(py, "select", "offset"):
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         for node, sql in _string_constants(tree):
             if not _SELECT_RE.search(sql):
                 continue
@@ -269,4 +281,6 @@ def scan_sql_offset_pagination(
                     ),
                 )
             )
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

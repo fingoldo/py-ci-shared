@@ -26,14 +26,15 @@ and also fails for an allowed entry that no longer matches anything, so an exemp
 
 from __future__ import annotations
 from ._core.node_index import nodes_of
-from ._core.scan import unparsed_listing
+from ._core.perfile import collected_over
+from ._core.scan import ParsedFile, ScanResult, unparsed_listing
 
 import ast
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
-from ._core import DEFAULT_EXCLUDE, CorpusError, ImportAliases, SourceError, UnparsedFilesError, iter_files, parse_source, parse_text, relative_posix
+from ._core import DEFAULT_EXCLUDE, CorpusError, ImportAliases, UnparsedFilesError, iter_files, parse_text, relative_posix
 from ._core.node_index import walk as _fast_walk
 from ._core.source import spelled_out
 
@@ -85,30 +86,39 @@ def _rel(path: Path, repo_root: Path) -> str:
     return relative_posix(path, repo_root)
 
 
-def _parsed(
-    repo_root: Path, scanned: Sequence[str], unparsed: Optional[list[str]] = None, *, allow_unparsed: bool = False
-) -> list[tuple[Path, str, ast.Module]]:
-    """``(path, source, tree)`` for every scanned file, parsed once through the shared ``_core`` cache (BOM-safe).
-    A file that cannot be parsed is appended to *unparsed* (``rel:line: why``); without that list the files are
-    reported by raising ``UnparsedFilesError``, since an unparsed file would otherwise read as one with no LLM calls.
-    *allow_unparsed* leaves such files out instead of raising."""
-    out: list[tuple[Path, str, ast.Module]] = []
-    problems: list[str] = []
-    for path in python_files(repo_root, scanned):
-        try:
-            source, tree = parse_source(path)
-        except SourceError as exc:
-            problems.append(f"{_rel(path, repo_root)}:{(exc.line if exc.line is not None else 1)}: {exc.kind}: {exc.message}")
-            continue
-        out.append((path, source, tree))
-    if unparsed is not None:
-        unparsed.extend(problems)
-    elif problems and not allow_unparsed:
-        raise UnparsedFilesError(unparsed_listing(problems, consequence="so their LLM calls are unknown"))
-    return out
-
-
 _Parsed = list[tuple[Path, str, ast.Module]]
+#: Gives the lines of one file, known by its name, source and tree, that hold a call of one kind.
+_LinesOf = Callable[[str, str, ast.Module], list[int]]
+
+
+def _asked(repo_root: Path, scanned: Sequence[str], questions: Sequence[_LinesOf]) -> tuple[list[dict[str, list[int]]], ScanResult]:
+    """``{file: [lines]}`` for each of *questions*, from one walk of the scanned files, and the scan with those that cannot be parsed."""
+    asked = tuple(questions)
+
+    def of_file(parsed: ParsedFile) -> list[tuple[int, str, list[int]]]:
+        answers = ((number, lines_of(parsed.rel, parsed.source, parsed.tree)) for number, lines_of in enumerate(asked))
+        return [(number, parsed.rel, lines) for number, lines in answers if lines]
+
+    answers, scan = collected_over(python_files(repo_root, scanned), of_file, root=repo_root, min_files=0)
+    found: list[dict[str, list[int]]] = [{} for _ in asked]
+    for number, rel, lines in answers:
+        found[number][rel] = lines
+    return found, scan
+
+
+def _listing(scan: ScanResult) -> str:
+    return unparsed_listing([problem.render() for problem in scan.unparsed], consequence="so their LLM calls are unknown")
+
+
+def _found(lines_of: _LinesOf, repo_root: Path, scanned: Sequence[str], allow_unparsed: bool, parsed: Optional[_Parsed]) -> dict[str, list[int]]:
+    """``{file: [lines]}`` for one question. A file that cannot be parsed raises unless *allow_unparsed*: it would read as one with no LLM calls."""
+    if parsed is not None:
+        answers = ((rel, lines_of(rel, source, tree)) for rel, source, tree in ((_rel(path, repo_root), source, tree) for path, source, tree in parsed))
+        return {rel: lines for rel, lines in answers if lines}
+    found, scan = _asked(repo_root, scanned, [lines_of])
+    if scan.unparsed and not allow_unparsed:
+        raise UnparsedFilesError(_listing(scan))
+    return found[0]
 
 
 def _mentions(source: str, words: Iterable[str]) -> bool:
@@ -132,6 +142,12 @@ def _sdk_call_lines(source: "str | ast.Module", sdk_methods: frozenset[tuple[str
     return sorted(lines)
 
 
+def _direct_sdk_calls(sdk_methods: Iterable[tuple[str | None, str]]) -> _LinesOf:
+    methods = frozenset(sdk_methods)
+    words = frozenset(method for _owner, method in methods)
+    return lambda _rel, source, tree: _sdk_call_lines(tree, methods) if _mentions(source, words) else []
+
+
 def find_direct_sdk_calls(
     repo_root: Path,
     scanned: Sequence[str],
@@ -140,15 +156,8 @@ def find_direct_sdk_calls(
     allow_unparsed: bool = False,
     parsed: Optional[_Parsed] = None,
 ) -> dict[str, list[int]]:
-    """``{file: [lines]}`` of direct model-SDK payload calls. *parsed* is the scan ``assert_every_llm_call_is_archived`` already made."""
-    found = {}
-    words = {method for _owner, method in sdk_methods}
-    for path, source, tree in parsed if parsed is not None else _parsed(repo_root, scanned, allow_unparsed=allow_unparsed):
-        if not _mentions(source, words):
-            continue
-        if lines := _sdk_call_lines(tree, sdk_methods):
-            found[_rel(path, repo_root)] = lines
-    return found
+    """``{file: [lines]}`` of direct model-SDK payload calls. *parsed* holds the path, source and tree of files that the caller has parsed already."""
+    return _found(_direct_sdk_calls(sdk_methods), repo_root, scanned, allow_unparsed, parsed)
 
 
 def _unwrapped_provider_lines(
@@ -171,6 +180,15 @@ def _unwrapped_provider_lines(
     return sorted(lines)
 
 
+def _unwrapped_providers(
+    provider_classes: Iterable[str], wrapping_factories: Iterable[str], unwrapping_factory_modules: Sequence[str], factory_names: Sequence[str]
+) -> _LinesOf:
+    classes, factories = frozenset(provider_classes), frozenset(wrapping_factories)
+    modules, names = tuple(unwrapping_factory_modules), tuple(factory_names)
+    words = classes | frozenset(names)
+    return lambda rel, source, tree: (_unwrapped_provider_lines(tree, classes, modules, names) if rel not in factories and _mentions(source, words) else [])
+
+
 def find_unwrapped_providers(
     repo_root: Path,
     scanned: Sequence[str],
@@ -187,16 +205,8 @@ def find_unwrapped_providers(
     A provider class called by name counts, and so does a factory imported from a module that returns
     providers unwrapped (``pyutilz.llm.factory.get_llm_provider``, by default), under any alias.
     """
-    classes, factories = frozenset(provider_classes), set(wrapping_factories)
-    found = {}
-    words = {*classes, *factory_names}
-    for path, source, tree in parsed if parsed is not None else _parsed(repo_root, scanned, allow_unparsed=allow_unparsed):
-        rel = _rel(path, repo_root)
-        if rel in factories or not _mentions(source, words):
-            continue
-        if lines := _unwrapped_provider_lines(tree, classes, unwrapping_factory_modules, factory_names):
-            found[rel] = lines
-    return found
+    lines_of = _unwrapped_providers(provider_classes, wrapping_factories, unwrapping_factory_modules, factory_names)
+    return _found(lines_of, repo_root, scanned, allow_unparsed, parsed)
 
 
 def _generate_call_lines(source: "str | ast.Module", methods: frozenset[str]) -> list[int]:
@@ -220,6 +230,16 @@ def _names_and_imports_in(source: "str | ast.Module") -> set[str]:
     return names
 
 
+def _generate_calls_without_archive(archive_names: Iterable[str], generate_methods: Iterable[str]) -> _LinesOf:
+    markers, methods = frozenset(archive_names), frozenset(generate_methods)
+
+    def lines_of(_rel: str, source: str, tree: ast.Module) -> list[int]:
+        lines = _generate_call_lines(tree, methods) if _mentions(source, methods) else []
+        return lines if lines and not markers & _names_and_imports_in(tree) else []
+
+    return lines_of
+
+
 def find_generate_calls_without_archive(
     repo_root: Path,
     scanned: Sequence[str],
@@ -236,15 +256,7 @@ def find_generate_calls_without_archive(
     provider it received from the wrapping factory names the factory; one that received it as a parameter
     belongs in ``allowed`` with the reason its caller wraps it.
     """
-    markers = set(archive_names)
-    found = {}
-    for path, source, tree in parsed if parsed is not None else _parsed(repo_root, scanned, allow_unparsed=allow_unparsed):
-        if not _mentions(source, generate_methods):
-            continue
-        lines = _generate_call_lines(tree, generate_methods)
-        if lines and not (markers & _names_and_imports_in(tree)):
-            found[_rel(path, repo_root)] = lines
-    return found
+    return _found(_generate_calls_without_archive(archive_names, generate_methods), repo_root, scanned, allow_unparsed, parsed)
 
 
 def assert_every_llm_call_is_archived(
@@ -271,32 +283,21 @@ def assert_every_llm_call_is_archived(
     blank = [f for f, reason in allowed.items() if not reason.strip()]
     if blank:
         raise AssertionError(f"every allowed entry needs a reason: {blank}")
-    unparsed: list[str] = []
-    try:
-        parsed = _parsed(repo_root, scanned, unparsed, allow_unparsed=allow_unparsed)
-    except CorpusError as exc:
-        raise AssertionError(f"a scanned path does not exist, so nothing under it was checked: {exc}") from exc
-    if len(parsed) < min_files:
-        raise AssertionError(f"only {len(parsed)} file(s) parsed under {list(scanned)}; expected at least {min_files} -- the scan examined nothing")
-    if unparsed and not allow_unparsed:
-        raise AssertionError(unparsed_listing(unparsed, consequence="so their LLM calls are unknown"))
-    problems: dict[str, dict[str, list[int]]] = {
-        "direct model-SDK call": find_direct_sdk_calls(repo_root, scanned, sdk_methods=sdk_methods, allow_unparsed=allow_unparsed, parsed=parsed),
-        "provider built outside the wrapping factory": find_unwrapped_providers(
-            repo_root,
-            scanned,
-            provider_classes=provider_classes,
-            wrapping_factories=wrapping_factories,
-            unwrapping_factory_modules=unwrapping_factory_modules,
-            factory_names=factory_names,
-            allow_unparsed=allow_unparsed,
-            parsed=parsed,
-        ),
+    questions: dict[str, _LinesOf] = {
+        "direct model-SDK call": _direct_sdk_calls(sdk_methods),
+        "provider built outside the wrapping factory": _unwrapped_providers(provider_classes, wrapping_factories, unwrapping_factory_modules, factory_names),
     }
     if archive_names is not None:
-        problems["generate* call in a module that never names the archive"] = find_generate_calls_without_archive(
-            repo_root, scanned, archive_names=archive_names, allow_unparsed=allow_unparsed, parsed=parsed
-        )
+        questions["generate* call in a module that never names the archive"] = _generate_calls_without_archive(archive_names, DEFAULT_GENERATE_METHODS)
+    try:
+        answers, scan = _asked(repo_root, scanned, list(questions.values()))
+    except CorpusError as exc:
+        raise AssertionError(f"a scanned path does not exist, so nothing under it was checked: {exc}") from exc
+    if scan.parsed_count < min_files:
+        raise AssertionError(f"only {scan.parsed_count} file(s) parsed under {list(scanned)}; expected at least {min_files} -- the scan examined nothing")
+    if scan.unparsed and not allow_unparsed:
+        raise AssertionError(_listing(scan))
+    problems = dict(zip(questions, answers))
     matched = {f for found in problems.values() for f in found}
     offenders = {kind: {f: lines for f, lines in found.items() if f not in allowed} for kind, found in problems.items()}
     offenders = {kind: found for kind, found in offenders.items() if found}

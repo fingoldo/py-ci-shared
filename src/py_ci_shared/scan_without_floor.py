@@ -24,12 +24,15 @@ Usage::
 from __future__ import annotations
 
 import ast
+import os
 from collections.abc import Sized
 from pathlib import Path
-from typing import Optional, Union
+from typing import NamedTuple, Optional, Union
 
-from ._core import Finding, ImportAliases, ParsedFile, nodes_of, scan_python
+from ._core import Finding, ImportAliases, ParsedFile, nodes_of
 from ._core import walk as shared_walk
+from ._core.folders import Listing
+from ._core.perfile import collected_over
 from ._core.markers import marker_hint, marker_reason
 from ._core.shared_helpers import assigned_names, final_name
 
@@ -120,11 +123,22 @@ def _has_floor(func: ast.AST) -> bool:
     return False
 
 
-def _findings_in(parsed: ParsedFile, root: Path) -> "list[Finding]":
+class _Walk(NamedTuple):
+    """A folder scan in a test, with what it is when the folder is missing and what it is otherwise."""
+
+    folder: str
+    missing: Finding
+    present: Optional[Finding]
+
+
+def _walks_in(parsed: ParsedFile, root: Path) -> "list[_Walk]":
+    name = Path(parsed.rel).name
+    if not (name.startswith("test_") or name.endswith("_test.py")):
+        return []
     file = root / parsed.rel
     aliases = ImportAliases.from_tree(parsed.tree)
     module = _constants(parsed.tree.body, file, {}, aliases)
-    out: list[Finding] = []
+    out: list[_Walk] = []
     for func in nodes_of(parsed.tree, ast.FunctionDef, ast.AsyncFunctionDef):
         if not func.name.startswith("test"):
             continue
@@ -136,26 +150,24 @@ def _findings_in(parsed: ParsedFile, root: Path) -> "list[Finding]":
             reason = marker_reason(parsed.lines, MARKER, call.lineno)
             if reason:
                 continue
-            if not path.is_dir():
-                message = f"{func.name}() walks {path.as_posix()}, which does not exist, so it checks nothing"
-                out.append(Finding(parsed.rel, call.lineno, RULE_MISSING, message + marker_hint(MARKER, reason)))
-            elif judged and not floor and path not in file.parents:
+            hint = marker_hint(MARKER, reason)
+            message = f"{func.name}() walks {path.as_posix()}, which does not exist, so it checks nothing"
+            missing, present = Finding(parsed.rel, call.lineno, RULE_MISSING, message + hint), None
+            if judged and not floor and path not in file.parents:
                 message = f"{func.name}() passes when the walk of {path.name}/ finds nothing; add require_scanned(count, what) or assert the folder exists"
-                out.append(Finding(parsed.rel, call.lineno, RULE_NO_FLOOR, message + marker_hint(MARKER, reason)))
+                present = Finding(parsed.rel, call.lineno, RULE_NO_FLOOR, message + hint)
+            out.append(_Walk(os.fspath(path), missing, present))
     return out
 
 
 def find_scans_without_floor(root: Union[str, Path], *, min_files: int = 1, allow_unparsed: bool = False, use_git: Optional[bool] = None) -> "list[Finding]":
     """Both rules over the test files under *root*, sorted by path and line."""
     base = Path(root).resolve()
-    scan = scan_python(base, min_files=min_files, use_git=use_git)
+    walks, scan = collected_over(base, lambda parsed: _walks_in(parsed, base), min_files=min_files, use_git=use_git)
     scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        name = Path(parsed.rel).name
-        if name.startswith("test_") or name.endswith("_test.py"):
-            out += _findings_in(parsed, base)
-    return sorted(out, key=lambda f: (f.path, f.line))
+    disk = Listing()  # whether a folder is there is no property of the test file: asked in every run
+    found = (walk.present if disk.kind(walk.folder) == "folder" else walk.missing for walk in walks)
+    return sorted(filter(None, found), key=lambda f: (f.path, f.line))
 
 
 def assert_scan_without_floor(root: Union[str, Path], *, min_files: int = 1, allow_unparsed: bool = False, use_git: Optional[bool] = None) -> None:

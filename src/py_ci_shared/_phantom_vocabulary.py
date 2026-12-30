@@ -13,8 +13,11 @@ Four sources, each with its own red test in ``tests/test_phantom_code_references
 from __future__ import annotations
 
 import builtins
+import functools
 import sys
 from pathlib import Path
+
+from ._core.folders import Folders
 
 _SQL_KEYWORDS = frozenset(
     {
@@ -51,6 +54,7 @@ def _stdlib_top_level() -> frozenset[str]:
     return frozenset(found)
 
 
+@functools.lru_cache(maxsize=1)
 def stdlib_names() -> frozenset[str]:
     """The standard library's top-level module names and every builtin."""
     return _stdlib_top_level() | frozenset(dir(builtins))
@@ -71,10 +75,7 @@ def local_package_prefixes(repo_root: Path) -> tuple[str, ...]:
     """The repo's own package names: each ``src/<pkg>`` directory and each top-level directory holding an ``__init__.py``,
     sorted. A reference whose head starts with one of these is a claim about this repo."""
     found: set[str] = set()
+    folders = Folders()
     for base in (repo_root / "src", repo_root):
-        if not base.is_dir():
-            continue
-        for child in base.iterdir():
-            if child.is_dir() and child.name not in ("tests", "test") and (child / "__init__.py").is_file():
-                found.add(child.name)
+        found.update(name for name in folders.listed(base).folders if name not in ("tests", "test") and folders.is_package(base / name))
     return tuple(sorted(found))

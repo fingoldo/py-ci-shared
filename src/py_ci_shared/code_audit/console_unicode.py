@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import ast
 import logging
+import re
 from pathlib import Path
 from typing import Optional
 
 from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
 from .._core.shared_helpers import bindings, final_name, value_behind
-from .._core.source import parse_text
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from .._core.source import parse_source, parse_text
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_console_unicode"]
 
@@ -143,6 +144,10 @@ def _live_reconfigured_streams(tree: ast.AST) -> frozenset[str]:
     so it does not count either. Calls at module level, under ``if __name__ == "__main__":``, or inside a
     called ``main()`` do count: they run before the print/log calls that follow them.
     """
+    calls = [node for node in nodes_of(tree, ast.Call) if isinstance(node.func, ast.Attribute) and node.func.attr == "reconfigure" and _cannot_raise(node)]
+    bound = [(target, value) for target, value in bindings(tree) if isinstance(value, ast.Call) and _cannot_raise(value)]
+    if not calls and not bound:
+        return frozenset()
     referenced = {n.id for n in nodes_of(tree, ast.Name)} | {n.attr for n in nodes_of(tree, ast.Attribute)}
     dead: set[int] = set()
     for function in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
@@ -151,15 +156,13 @@ def _live_reconfigured_streams(tree: ast.AST) -> frozenset[str]:
     aliases = ImportAliases.from_tree(tree)
     loops = _loop_streams(tree, aliases)
     forced: set[str] = set()
-    for node in walk_nodes(tree):
-        if id(node) in dead:
-            continue
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "reconfigure" and _cannot_raise(node):
+    for node in calls:
+        if id(node) not in dead and isinstance(node.func, ast.Attribute):
             receiver = node.func.value
             looped = loops.get(receiver.id) if isinstance(receiver, ast.Name) else None
             forced.update(looped or [aliases.qualified_name(receiver) or ""])
-    for target, value in bindings(tree):
-        if id(value) not in dead and isinstance(value, ast.Call) and _cannot_raise(value):
+    for target, value in bound:
+        if id(value) not in dead:
             forced.add(aliases.qualified_name(target) or "")
     return frozenset(stream for stream in ("stdout", "stderr") if f"sys.{stream}" in forced)
 
@@ -224,6 +227,16 @@ def _ancestor_package_has_stdio_utf8_reconfigure(py: Path, root: Path, memo: Opt
     return result
 
 
+#: The escapes that can write a character beyond ASCII into a literal; octal ones count too.
+_ESCAPE = re.compile(r"\\[xuUN0-7]")
+
+
+def _all_ascii(py: Path) -> bool:
+    """Whether no literal of the file can hold a character beyond ASCII."""
+    source = parse_source(py)[0]
+    return source.isascii() and _ESCAPE.search(source) is None
+
+
 def scan_console_unicode(
     root: Path,
     exclude_dirs: frozenset[str] = _DEFAULT_EXCLUDE_DIRS,
@@ -241,36 +254,36 @@ def scan_console_unicode(
     package is exactly as protected as a script with its own top-level call, just via the
     package's own import-time guard instead of a per-file one.
     """
-    findings: list[Finding] = []
-    memo: dict[Path, bool] = {}
-    for py in _iter_py_files(root, exclude_dirs):
+    found: "list[tuple[Path, Finding]]" = []
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
-        if tree is None:
-            continue
+        if tree is None or _all_ascii(py):
+            return
         src_lines = _read_src_lines(py)
-        if _ancestor_package_has_stdio_utf8_reconfigure(py, root, memo):
-            continue
         own_streams = _live_reconfigured_streams(tree)
         aliases = ImportAliases.from_tree(tree)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         for node in nodes_of(tree, ast.Call):
             stream = _console_stream(node, aliases)
             if stream is None or stream in own_streams:
                 continue  # not a console write, or this module already forces UTF-8 on the stream it writes to
             if not any(_has_non_ascii(literal) for literal in _str_arg_values(node, aliases, tree)):
                 continue
-            findings.append(
-                Finding(
-                    check="console_unicode",
-                    severity="P2",
-                    file=rel,
-                    line=node.lineno,
-                    snippet=_line_text(src_lines, node.lineno),
-                    detail=(
-                        "print()/logger.*() call emits a non-ASCII string literal; crashes with "
-                        "UnicodeEncodeError on Windows cp1251/cp1252 stdout. Replace fancy characters "
-                        "(arrows, checkmarks, em-dash) with ASCII equivalents."
-                    ),
-                )
+            finding = Finding(
+                check="console_unicode",
+                severity="P2",
+                file=rel,
+                line=node.lineno,
+                snippet=_line_text(src_lines, node.lineno),
+                detail=(
+                    "print()/logger.*() call emits a non-ASCII string literal; crashes with "
+                    "UnicodeEncodeError on Windows cp1251/cp1252 stdout. Replace fancy characters "
+                    "(arrows, checkmarks, em-dash) with ASCII equivalents."
+                ),
             )
-    return findings
+            found.append((py, finding))
+
+    each_py_file(root, exclude_dirs, visit)
+    memo: dict[Path, bool] = {}
+    return [finding for py, finding in found if not _ancestor_package_has_stdio_utf8_reconfigure(py, root, memo)]

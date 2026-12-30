@@ -28,6 +28,8 @@ from typing import Any, Optional, Union
 
 from ._core.corpus import iter_files_pruned
 from ._core.git import git_env
+from ._core.lockstep import NESTED_RUN
+from ._core.documents import toml_of
 from ._mutation_model import MutationHarnessError
 from ._mutation_worker import is_crash_message
 
@@ -97,6 +99,7 @@ def _pytest_env(pycache: Optional[Path] = None, *, sandbox: Optional[Path] = Non
         env.pop("PYTHONDONTWRITEBYTECODE", None)
         env["PYTHONPYCACHEPREFIX"] = str(pycache)
     env["PYTEST_ADDOPTS"] = ""
+    env[NESTED_RUN] = "1"
     return env
 
 
@@ -313,7 +316,7 @@ def _declares_gates(pyproject: Path) -> bool:
     from .toml_compat import tomllib
 
     try:
-        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        data = toml_of(pyproject.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         logger.warning("%s is unreadable (%s: %s); the py_ci_shared plugin stays on for this nested run", pyproject, type(exc).__name__, exc)
         data = {"tool": {"py_ci_shared": {}}}  # the substitution: read as declaring gates, so the plugin stays on

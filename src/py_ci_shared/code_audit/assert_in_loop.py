@@ -9,7 +9,7 @@ from .._core.shared_helpers import final_name, head_name
 from .._core.unparse import unparse_stable
 from pathlib import Path
 
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_assert_in_loop_reports_only_the_first"]
 
@@ -73,7 +73,7 @@ def _asserts_that_do_not_stop(body: ast.Module) -> "set[int]":
             if any(final_name(call.func) == "subTest" or head_name(call.func) == "subtests" for call in calls):
                 inside = node.body
         elif isinstance(node, TRY_NODES):
-            caught = {final_name(one) for handler in node.handlers if handler.type is not None for one in walk_nodes(handler.type) if isinstance(one, ast.expr)}
+            caught = {final_name(one) for handler in node.handlers if handler.type is not None for one in nodes_of(handler.type, ast.expr)}
             if caught & {"AssertionError", "Exception", "BaseException"} or any(handler.type is None for handler in node.handlers):
                 inside = node.body
         kept.update(id(inner) for statement in inside for inner in walk_nodes(statement))
@@ -103,18 +103,19 @@ def scan_assert_in_loop_reports_only_the_first(
     """
     root = Path(root)
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         for node in nodes_of(tree, ast.For, ast.AsyncFor):
             if not _is_data_sweep(node.iter) or _body_accumulates(node.body):
                 continue
             body = ast.Module(body=node.body, type_ignores=[])
             goes_on = _asserts_that_do_not_stop(body)
-            for stmt in walk_nodes(body):
+            for stmt in nodes_of(body, ast.Assert):
                 if not isinstance(stmt, ast.Assert) or id(stmt) in goes_on:
                     continue
                 # The iterated source and the loop variable go in `detail`, not just the line number: a
@@ -143,4 +144,6 @@ def scan_assert_in_loop_reports_only_the_first(
                     )
                 )
                 break
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

@@ -31,11 +31,11 @@ from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Finding, ImportAliases
+from ._core import Finding, ImportAliases, ParsedFile
 from ._core.gate_contract import check_scan
 from ._core.markers import marker_hint, marker_reason, own_lines
 from ._core.scopes import own_nodes
-from ._gate_report import scan_tree, skip_set
+from ._gate_report import collect_findings
 
 __all__ = ["MARKER", "RULE", "assert_deprecated_docstrings_warn", "find_deprecated_docstrings_without_warn"]
 
@@ -97,6 +97,27 @@ def _is_warner(qualified: str) -> bool:
     return ".".join(qualified.split(".")[-2:]) in _WARNERS
 
 
+def _file_findings(parsed: ParsedFile) -> list[Finding]:
+    aliases = ImportAliases.from_tree(parsed.tree)
+    out: list[Finding] = []
+    for fn, name, public in _functions(parsed.tree.body, True):
+        if not public or not _claims_deprecation(fn) or _signals_deprecation(fn, aliases):
+            continue
+        reason = marker_reason(parsed.lines, MARKER, *own_lines(fn))
+        if reason:
+            continue
+        out.append(
+            Finding(
+                parsed.rel,
+                fn.lineno,
+                RULE,
+                f"`{name}` is documented as deprecated but neither calls warnings.warn nor carries a deprecated decorator, "
+                f"so callers get no warning; add one{marker_hint(MARKER, reason)}",
+            )
+        )
+    return out
+
+
 def find_deprecated_docstrings_without_warn(
     root: Union[str, Path],
     *,
@@ -109,27 +130,9 @@ def find_deprecated_docstrings_without_warn(
     """Every public function under *root* whose docstring calls it deprecated but that neither warns nor is decorated,
     sorted by path and line. Raises ``EmptyScanError`` below *min_files* parsed files and ``UnparsedFilesError`` for a file
     that cannot be read or parsed (unless *allow_unparsed*)."""
-    scan = scan_tree(root, skip=skip_set(skip_dir_names, include_tests=include_tests), use_git=use_git)
+    found, scan = collect_findings(root, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git, file_findings=_file_findings)
     check_scan(scan, min_files=min_files, allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        aliases = ImportAliases.from_tree(parsed.tree)
-        for fn, name, public in _functions(parsed.tree.body, True):
-            if not public or not _claims_deprecation(fn) or _signals_deprecation(fn, aliases):
-                continue
-            reason = marker_reason(parsed.lines, MARKER, *own_lines(fn))
-            if reason:
-                continue
-            out.append(
-                Finding(
-                    parsed.rel,
-                    fn.lineno,
-                    RULE,
-                    f"`{name}` is documented as deprecated but neither calls warnings.warn nor carries a deprecated decorator, "
-                    f"so callers get no warning; add one{marker_hint(MARKER, reason)}",
-                )
-            )
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return found
 
 
 def assert_deprecated_docstrings_warn(

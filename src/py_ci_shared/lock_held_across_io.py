@@ -201,6 +201,8 @@ def _asyncio_bound_names(tree: ast.Module, aliases: ImportAliases) -> frozenset[
 
 
 def _findings_in(parsed: ParsedFile) -> list[Finding]:
+    if not nodes_of(parsed.tree, ast.With, ast.AsyncWith):
+        return []
     aliases = ImportAliases.from_tree(parsed.tree)
     source_lines = parsed.lines
     lock_names = module_lock_names(parsed.tree)

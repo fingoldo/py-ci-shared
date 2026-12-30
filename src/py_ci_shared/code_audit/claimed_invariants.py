@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Callable, Optional, Union
 
 from .._core.node_index import nodes_of
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, each_py_file, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["scan_unenforced_docstring_invariants"]
 
@@ -40,7 +40,7 @@ def _callers_within(tree: ast.AST) -> dict[str, set[str]]:
     transitive-enforcement check below for why one hop is the deliberate stopping point)."""
     callers: dict[str, set[str]] = {}
     for outer in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
-        for inner in walk_nodes(outer):
+        for inner in nodes_of(outer, ast.Call):
             if isinstance(inner, ast.Call) and isinstance(inner.func, ast.Name):
                 callers.setdefault(inner.func.id, set()).add(outer.name)
     return callers
@@ -127,12 +127,13 @@ def scan_unenforced_docstring_invariants(
     test_corpus = _CorpusIndex(_test_corpus(test_roots, exclude_dirs))
 
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         callers_cache: dict[str, dict[str, set[str]]] = {}
 
         def callers_of(tree: ast.AST = tree, cache: dict[str, dict[str, set[str]]] = callers_cache) -> dict[str, set[str]]:
@@ -158,4 +159,6 @@ def scan_unenforced_docstring_invariants(
                     ),
                 )
             )
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

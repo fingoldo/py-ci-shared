@@ -17,8 +17,8 @@ from typing import NamedTuple
 
 from .._core.node_index import nodes_of
 from .._core.corpus import git_ignored, relative_posix
-from .._core.source import parse_text
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines
+from .._core.source import parse_text, read_bytes_cached
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines
 import logging
 
 __all__ = ["scan_stale_source_citations"]
@@ -30,6 +30,9 @@ logger = logging.getLogger(__name__)
 # A path with a known extension, a colon, a line number and an optional "-end" range, not preceded by a path
 # character (so a URL's tail never matches).
 _CITATION = re.compile(r"(?<![\w/\\.-])([\w./\\-]+\.(?:py|pyi|sql|yaml|yml|toml|md|cfg|ini|json)):(\d+)(?:-(\d+))?")
+
+#: A part of every citation that begins with a fixed character, which makes the search for it many times faster.
+_SUFFIX_AND_LINE = re.compile(r"\.(?:py|pyi|sql|yaml|yml|toml|md|cfg|ini|json):\d")
 
 
 def _docstring_lines(src: str) -> set[int]:
@@ -124,15 +127,15 @@ def _resolve(ref: str, citing: Path, root: Path, index: _Index) -> tuple[Path | 
     return None, True
 
 
-def _citation_problem(m: re.Match, py: Path, root: Path, index: _Index) -> str | None:
-    """Why citation ``m`` is demonstrably wrong now, or None when it resolves or cannot be decided."""
-    ref = m.group(1).replace("\\", "/")
-    cited_line = int(m.group(3) or m.group(2))
+def _citation_problem(cited: str, first: str, last: str, py: Path, root: Path, index: _Index) -> str | None:
+    """Why the citation of the lines *first* to *last* is demonstrably wrong now, or None when it resolves or cannot be decided."""
+    ref = cited.replace("\\", "/")
+    cited_line = int(last)
     target, decidable = _resolve(ref, py, root, index)
     if not decidable:
         return None
     if target is None:
-        return f"cites `{ref}:{m.group(2)}`, and no file in the tree resolves to `{ref}`"
+        return f"cites `{ref}:{first}`, and no file in the tree resolves to `{ref}`"
     with target.open(encoding="utf-8", errors="replace") as handle:
         length = sum(1 for _ in handle)
     if cited_line <= length:
@@ -168,38 +171,43 @@ def scan_stale_source_citations(
 
     Severity: P2.
     """
-    findings: list[Finding] = []
-    index: _Index | None = None
+    citations: "list[tuple[Path, int, str, tuple[str, str, str]]]" = []
     unreadable: list[str] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         try:
-            src = py.read_text(encoding="utf-8", errors="replace")
+            src = read_bytes_cached(py).decode("utf-8", errors="replace")
         except OSError as exc:
             unreadable.append(f"{py}: {exc}")
-            continue
+            return
         # A citation in a comment is a citation in the raw text too, so a file with none skips the tokenizer, which
         # is the whole cost of this scan (8 of 9 s on a 1,500-file tree; most files cite nothing).
-        if not _CITATION.search(src):
-            continue
+        if not _SUFFIX_AND_LINE.search(src) or not _CITATION.search(src):
+            return
+        src = src.replace("\r\n", "\n").replace("\r", "\n")
         # Read once per file rather than lazily: _read_src_lines returns an empty list on a read failure, not
         # None, so a "have I read it yet" guard could not tell the two apart.
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
         for lineno, text in _comment_and_docstring_tokens(src):
             for m in _CITATION.finditer(text):
-                if index is None:
-                    index = _index_tree(root, exclude_dirs)  # built only once a citation needs it
-                problem = _citation_problem(m, py, root, index)
-                if problem is None:
-                    continue
-                findings.append(Finding(
+                citations.append((py, lineno, _line_text(src_lines, lineno), (m.group(1), m.group(2), m.group(3) or m.group(2))))
+
+    each_py_file(root, exclude_dirs, visit)
+    findings: list[Finding] = []
+    index = _index_tree(root, exclude_dirs) if citations else None
+    for py, lineno, snippet, cited in citations:
+        problem = None if index is None else _citation_problem(*cited, py, root, index)
+        if problem is not None:
+            findings.append(
+                Finding(
                     check="stale_source_citation",
                     severity="P2",
-                    file=rel,
+                    file=_rel(py, root),
                     line=lineno,
-                    snippet=_line_text(src_lines, lineno),
+                    snippet=snippet,
                     detail=f"{problem}. A location citation that no longer resolves reads as a precise pointer; point it at the current place, or drop the line number.",
-                ))
+                )
+            )
     if unreadable:
         logger.warning("%d file(s) could not be read and were not scanned: %s", len(unreadable), "; ".join(unreadable))
     return findings

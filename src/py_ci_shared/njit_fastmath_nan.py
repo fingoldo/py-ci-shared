@@ -128,7 +128,8 @@ def _find_check(
     out: list[Finding] = []
 
     def visit(parsed: ParsedFile) -> None:
-        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.lines))
+        if "fastmath" in parsed.words:
+            out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.lines))
 
     def finish(scan: ScanResult) -> "list[Finding]":
         scan.assert_ok(allow_unparsed=allow_unparsed)

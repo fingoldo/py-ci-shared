@@ -10,13 +10,15 @@ from typing import NamedTuple
 
 from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
+from .._core.scopes import functions_around
 from .._core.shared_helpers import leaves, value_behind
 from .._core.sql_text import INTERPOLATION, executed_sql
 from .._core.unparse import unparse_stable
 from ._base import (
+    _rel,
     Finding,
     _DEFAULT_EXCLUDE_DIRS,
-    _iter_py_files,
+    each_py_file,
     _line_text,
     _read_src_lines,
     _safe_parse,
@@ -140,7 +142,7 @@ def _query(call: ast.Call, tree: ast.Module) -> "_Query | None":
 
 def _method_calls(func: ast.AST) -> "list[tuple[ast.expr, str, ast.Call]]":
     """(receiver, method, call) of every method call in *func*, in the order in which the calls end: ``a.execute(q)`` stands before its ``.fetchone()``."""
-    calls = [(node.func.value, node.func.attr, node) for node in walk_nodes(func) if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)]
+    calls = [(node.func.value, node.func.attr, node) for node in nodes_of(func, ast.Call) if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)]
     return sorted(calls, key=lambda found: (found[2].end_lineno or 0, found[2].end_col_offset or 0))
 
 
@@ -165,14 +167,14 @@ def _takes_one_row(query: ast.Call, calls: "list[tuple[ast.expr, str, ast.Call]]
     name = unparse_stable(cursor)
     later = (attr for receiver, attr, _ in calls[place + 1 :] if _answer_of(receiver, tree) is query or unparse_stable(receiver) == name)
     following = next((attr for attr in later if attr not in _SAME_ANSWER), "")
-    nexts = (node for node in walk_nodes(func) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "next")
+    nexts = (node for node in nodes_of(func, ast.Call) if isinstance(node.func, ast.Name) and node.func.id == "next")
     firsts = (node.args[0] for node in nexts if node.args)
     return method in _TAKES_ONE_ROW or following in _TAKES_ONE_ROW or any(_answer_of(first, tree) is query for first in firsts)
 
 
 def _never_both(first: ast.Call, second: ast.Call, func: ast.AST, aliases: ImportAliases) -> bool:
     """Whether one run of *func* does not reach both calls: they stand in two arms of one ``if``, or one stands in an arm that leaves."""
-    for node in walk_nodes(func):
+    for node in nodes_of(func, ast.If):
         if not isinstance(node, ast.If):
             continue
         body, orelse = ({id(inner) for statement in arm for inner in walk_nodes(statement)} for arm in (node.body, node.orelse))
@@ -199,6 +201,8 @@ def _redundant_counts(func: ast.AST, tree: ast.Module, aliases: ImportAliases) -
     """
     calls = _method_calls(func)
     queries = [query for query in (_query(call, tree) for _, method, call in calls if method in _EXECUTORS) if query is not None]
+    if len(queries) < 2:
+        return
     receivers = {id(call): unparse_stable(receiver) for receiver, _, call in calls}
     for count in queries:
         same = (query.call for query in queries if count.counts and query.counts is False and query.rows == count.rows)
@@ -245,22 +249,28 @@ def scan_count_then_fetch_same_table(
     it stands beside a GROUP BY or another value, whose answer the rows do not contain.
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
+        executed = [call for call in nodes_of(tree, ast.Call) if isinstance(call.func, ast.Attribute) and call.func.attr in _EXECUTORS]
+        if len(executed) < 2:
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         aliases = ImportAliases.from_tree(tree)
 
         # Nested functions are walked as part of their parent too, so the same site is visited
         # more than once; one finding per (file, count line, fetch line, table).
         reported: set[tuple[str, int, int, str]] = set()
-        for func in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
+        for func in functions_around(tree, executed):
             for line, table, other_line in _redundant_counts(func, tree, aliases):
                 key = (rel, line, other_line, table)
                 if key in reported:
                     continue
                 reported.add(key)
                 findings.append(_count_fetch_finding(rel, src_lines, line, table, other_line))
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

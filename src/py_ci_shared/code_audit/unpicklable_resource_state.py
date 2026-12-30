@@ -12,7 +12,7 @@ from pathlib import Path
 from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
 from .._core.shared_helpers import assigned
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, is_line_exempt
 from .._core.vocabulary import OPEN_SPELLINGS
 
 __all__ = ["scan_unpicklable_resource_state"]
@@ -112,12 +112,13 @@ def scan_unpicklable_resource_state(
     flagged. Severity P2: real but usually latent until something actually pickles the instance.
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         aliases = ImportAliases.from_tree(tree)
         for node in nodes_of(tree, ast.ClassDef):
             init_fn = next(
@@ -146,4 +147,6 @@ def scan_unpicklable_resource_state(
                         f"will raise TypeError the first time anything caches/ships this instance."
                     ),
                 ))
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

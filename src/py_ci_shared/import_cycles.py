@@ -26,6 +26,7 @@ Usage from a repository's meta tests::
 """
 
 from __future__ import annotations
+from ._core.node_index import nodes_of
 from ._core.packed import FactLog
 from ._core.console import write_text
 
@@ -33,7 +34,7 @@ import ast
 from ._core.ast_try import TRY_NODES
 import re
 import sys
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Union
@@ -110,7 +111,7 @@ def _catches_import_error(handler: ast.ExceptHandler) -> bool:
 def _guarded_lines(tree: ast.Module) -> set[int]:
     """Lines of statements inside a ``try`` whose handler catches ImportError: a failed import there is survived."""
     out: set[int] = set()
-    for node in _fast_walk(tree):
+    for node in nodes_of(tree, *TRY_NODES):
         if isinstance(node, TRY_NODES) and any(_catches_import_error(h) for h in node.handlers):
             for stmt in node.body:
                 out.update(getattr(n, "lineno", 0) for n in _fast_walk(stmt))
@@ -118,7 +119,7 @@ def _guarded_lines(tree: ast.Module) -> set[int]:
 
 
 def _target_names(target: ast.expr) -> Iterable[str]:
-    for node in _fast_walk(target):
+    for node in nodes_of(target, ast.Name):
         if isinstance(node, ast.Name):
             yield node.id
 
@@ -132,6 +133,8 @@ def _import_bindings(stmt: ast.stmt) -> Iterable[str]:
 
 
 def _bindings(stmt: ast.stmt) -> Iterable[str]:
+    if stmt.__class__ in (ast.Expr, ast.If, ast.Return):
+        return []  # the statements of its blocks come on their own
     if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
         return [stmt.name]
     targets: list[ast.expr] = []
@@ -186,17 +189,30 @@ def _file_facts(parsed: ParsedFile) -> _FileFacts:
     return _FileFacts(parsed.path, parsed.rel, next(iter(parsed.lines), ""), statements, bindings, has_getattr)
 
 
-def _events(statements: "list[_Statement]", package: str, known: Mapping[str, Any]) -> list[ImportEvent]:
+class _Chains(dict[str, "list[str]"]):
+    """For each dotted name the modules of the corpus *known* on the way down to it, worked out once: most files import the same ones."""
+
+    def __init__(self, known: Mapping[str, Any]) -> None:
+        super().__init__()
+        self.known = known
+
+    def __missing__(self, dotted: str) -> "list[str]":
+        found = self[dotted] = [m for m in _chain(dotted) if m in self.known]
+        return found
+
+
+def _events(statements: "list[_Statement]", package: str, chains: _Chains) -> list[ImportEvent]:
+    known = chains.known
     out: list[ImportEvent] = []
     for line, g, plain, module, level, imported in statements:
         if plain:
             for alias in imported:
-                out.extend(ImportEvent(line, m, None, g) for m in _chain(alias) if m in known)
+                out.extend([ImportEvent(line, m, None, g) for m in chains[alias]])
             continue
         base = resolve_relative(module, level, package)
         if base is None:
             continue
-        out.extend(ImportEvent(line, m, None, g) for m in _chain(base)[:-1] if m in known)
+        out.extend([ImportEvent(line, m, None, g) for m in chains[base] if m != base])
         if base not in known:
             continue
         names: list[str] = []
@@ -222,10 +238,11 @@ def _graph_of(files: "Iterable[_FileFacts]", src_root: Path, package: str) -> di
     for f in files:
         known[module_of(f.path, src_root, package)] = (f, package_of(f.path, src_root, package))
     graph: dict[str, _Module] = {}
+    chains = _Chains(known)
     for name, (f, pkg) in known.items():
         mod = _Module(name, f.rel, f.path.name == "__init__.py")
         mod_pkg = name if mod.is_package else pkg
-        mod.events = _events(f.statements, mod_pkg, known)
+        mod.events = _events(f.statements, mod_pkg, chains)
         mod.bindings.extend(f.bindings)
         if f.has_getattr:
             mod.has_getattr = True
@@ -390,7 +407,14 @@ def _find_check(
         files.append(_file_facts(parsed))
 
     def finish(scan: ScanResult) -> "tuple[list[Finding], ScanResult]":
-        return _cycle_findings(_graph_of(files, root, package), {f.rel: f.first_line for f in files}), scan
+        first_lines: "dict[str, str]" = {}
+
+        def noted() -> "Iterator[_FileFacts]":
+            for file in files:
+                first_lines[file.rel] = file.first_line
+                yield file
+
+        return _cycle_findings(_graph_of(noted(), root, package), first_lines), scan
 
     return FileCheck(root, visit, finish, keep_files=True, exclude=DEFAULT_EXCLUDE | frozenset(exclude_parts), use_git=use_git)
 

@@ -70,7 +70,7 @@ from ._ci_markers import Version, ever_stdlib
 from ._core import Baseline, Finding, refresh_requested
 from ._core.folders import Folders
 from ._core.outcome import refreshed_skip
-from ._import_graph import Loader, ModuleIndex, Needed, Sources
+from ._import_graph import Loader, ModuleIndex, Needed, Places, Sources
 from ._import_guards import Env, ModuleImport, ModuleReader
 from ._import_names import BUILTIN_ALIASES, MORE_ALIASES, distributions, table_hit
 from ._pytest_config import PytestReader
@@ -204,7 +204,7 @@ class _Checker:
         self._first_party = frozenset(first_party)
         self._acknowledged = acknowledged
         self._known = _declared(repo).union(*(names for run in runs for names in (run.provided.dists, run.provided.synced, run.provided.locked)))
-        self._folders = Folders()
+        self._shared = Places(self._is_known, Folders())
         self._places: dict[tuple[Path, ...], tuple[ModuleIndex, Sources]] = {}
         self._loaders: dict[tuple[tuple[Path, ...], _Installed], Loader] = {}
         self._names: dict[str, tuple[list[str], bool, frozenset[str]]] = {}
@@ -235,7 +235,7 @@ class _Checker:
         """What a file in *folder* can import from the checkout: from *paths*, its own folder, every folder above it and their ``src``."""
         roots = tuple(dict.fromkeys([*paths, *(one for level in self.repo.upwards(folder) for one in (level, level / "src"))]))
         if roots not in self._places:
-            index = ModuleIndex(roots, self._is_known, self._folders)
+            index = ModuleIndex(roots, places=self._shared)
             self._places[roots] = index, Sources(index, self.repo.unreadable)
         return (roots, *self._places[roots])
 

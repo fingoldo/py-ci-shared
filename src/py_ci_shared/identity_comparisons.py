@@ -25,11 +25,11 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Optional
 
-from ._core import ImportAliases, ParsedFile, ScanResult, relative_posix, scan_python
+from ._core import ImportAliases, ParsedFile, ScanResult, relative_posix
 from ._core.node_index import binop_operands, nodes_of
-from ._core.node_index import walk as _fast_walk
+from ._core.source import resolve_cached
 from ._core.shared_helpers import module_statements
-from ._core.perfile import FileCheck, checked_per_file, listed_check, run_check
+from ._core.perfile import FileCheck, checked_per_file, collected_over, listed_check, run_check
 from dataclasses import dataclass
 
 __all__ = ["assert_no_identity_comparisons", "find_identity_comparisons", "string_constant_names"]
@@ -66,11 +66,11 @@ def _bound_strings(body: list[ast.stmt]) -> set[str]:
             for target in node.targets:
                 found = _pairs(target, node.value, names)
                 names |= found
-                rebound |= {n.id for n in _fast_walk(target) if isinstance(n, ast.Name)} - found
+                rebound |= {n.id for n in nodes_of(target, ast.Name) if isinstance(n, ast.Name)} - found
         elif isinstance(node, ast.AnnAssign) and node.value is not None:
             found = _pairs(node.target, node.value, names)
             names |= found
-            rebound |= {n.id for n in _fast_walk(node.target) if isinstance(n, ast.Name)} - found
+            rebound |= {n.id for n in nodes_of(node.target, ast.Name) if isinstance(n, ast.Name)} - found
     return names - rebound
 
 
@@ -118,11 +118,12 @@ class _ModuleConstants:
 def string_constant_names(files: Iterable[Path]) -> set[str]:
     """Names bound at module level (including under a module-level ``if``/``try``, and tuple targets) or at class level
     to a string or bytes value in any of *files*."""
-    names: set[str] = set()
-    for parsed in scan_python([Path(p) for p in files]):
-        consts = _ModuleConstants(parsed.tree)
-        names |= consts.module | consts.class_names
-    return names
+
+    def of_file(parsed: ParsedFile) -> set[str]:
+        constants = _ModuleConstants(parsed.tree)
+        return constants.module | constants.class_names
+
+    return set(collected_over(files, of_file)[0])
 
 
 def _name(node: ast.AST) -> "str | None":
@@ -145,7 +146,7 @@ def _common_root(paths: list[Path]) -> Optional[Path]:
     if not paths:
         return None
     try:
-        return Path(os.path.commonpath([str(p.resolve().parent) for p in paths]))
+        return Path(os.path.commonpath([str(resolve_cached(p).parent) for p in paths]))
     except ValueError as exc:
         logger.debug("paths share no common root: %s", type(exc).__name__)
         return None
@@ -212,7 +213,7 @@ class _Index:
         self.by_module: dict[str, _ModuleConstants] = {}
         for one in files:
             self.by_file[one.path] = one.constants
-            for name in _module_names(relative_posix(one.path.resolve(), base.resolve()) if base is not None else one.path.name):
+            for name in _module_names(relative_posix(resolve_cached(one.path), resolve_cached(base)) if base is not None else one.path.name):
                 self.by_module.setdefault(name, one.constants)
         self.all_class_names: set[str] = set().union(*(c.class_names for c in self.by_file.values())) if self.by_file else set()
         self.enum_names: set[str] = set().union(*(c.enum_classes for c in self.by_file.values())) if self.by_file else set()

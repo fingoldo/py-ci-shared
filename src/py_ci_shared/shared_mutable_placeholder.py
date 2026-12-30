@@ -39,7 +39,7 @@ from ._core import Finding, ParsedFile
 from ._core.markers import has_marker, own_lines
 from ._core.node_index import nodes_of
 from ._core.scopes import iter_scopes
-from ._core.shared_helpers import assigned_names
+from ._core.shared_helpers import ASSIGNMENTS, assigned_names
 from ._core.scan import by_line
 from ._core.perfile import FileCheck, checked_per_file, run_check, under_check
 from typing import Any
@@ -79,13 +79,20 @@ def is_placeholder_value(value: ast.AST) -> bool:
     return bool(name) and name[0].isupper() and name not in _IMMUTABLE_CONSTRUCTORS and not name.endswith(_SINGLETON_SUFFIXES)
 
 
-def _placeholders_in(direct: list[ast.AST], lines: list[str]) -> frozenset[str]:
+_ASSIGNING = frozenset(ASSIGNMENTS)
+
+
+def _placeholders_in(direct: list[ast.AST], lines: list[str], wanted: set[str]) -> frozenset[str]:
+    """The names among *wanted* that get a placeholder in the scope with the nodes *direct*."""
     names: set[str] = set()
-    for node in direct:
-        found = [name for name, value in assigned_names(node) if is_placeholder_value(value)]
+    for node in [node for node in direct if node.__class__ in _ASSIGNING]:
+        found = [name for name, value in assigned_names(node) if name in wanted and is_placeholder_value(value)]
         if found and not has_marker(lines, MARKER, *own_lines(node)):
             names.update(found)
     return frozenset(names)
+
+
+_BINDING = frozenset((ast.Name, *_FUNCTIONS, ast.ClassDef, ast.Global))
 
 
 def _bound_in(fn: _Scope, direct: list[ast.AST]) -> frozenset[str]:
@@ -95,9 +102,10 @@ def _bound_in(fn: _Scope, direct: list[ast.AST]) -> frozenset[str]:
     params += [a.arg for a in (args.vararg, args.kwarg) if a is not None]
     bound: set[str] = set(params)
     declared_global: set[str] = set()
-    for node in direct:
-        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            bound.add(node.id)
+    for node in [node for node in direct if node.__class__ in _BINDING]:
+        if isinstance(node, ast.Name):
+            if not isinstance(node.ctx, ast.Load):
+                bound.add(node.id)
         elif isinstance(node, (*_FUNCTIONS, ast.ClassDef)):
             bound.add(node.name)
         elif isinstance(node, ast.Global):
@@ -121,15 +129,18 @@ def _returns_in(fn: _Scope, direct: list[ast.AST], rel: str, visible: frozenset[
 
 def _findings_in(parsed: ParsedFile) -> list[Finding]:
     """Each scope's own nodes come from the shared per-tree scope index, so the placeholder, binding and return checks share one collection."""
-    if not any(isinstance(r.value, ast.Name) for r in nodes_of(parsed.tree, ast.Return)):
-        return []  # a finding is a ``return NAME``; a module with none has nothing to judge
+    returned = {r.value.id for r in nodes_of(parsed.tree, ast.Return) if isinstance(r.value, ast.Name)}
+    given = (pair for node in nodes_of(parsed.tree, *ASSIGNMENTS) for pair in assigned_names(node)) if returned else ()
+    wanted = {name for name, value in given if name in returned and is_placeholder_value(value)}
+    if not wanted:
+        return []  # a finding is a ``return NAME`` of a name that was given a placeholder
     out: list[Finding] = []
     lines = parsed.lines
     # per scope: names an inner function can see, and the name findings in its functions are reported against
     context: dict[int, tuple[frozenset[str], str]] = {}
     for scope in iter_scopes(parsed.tree):
         if scope.parent is None:
-            enclosing, scope_name = _placeholders_in(scope.nodes, lines), "the module"
+            enclosing, scope_name = _placeholders_in(scope.nodes, lines, wanted), "the module"
         else:
             parent_enclosing, parent_name = context[id(scope.parent)]
             node = scope.node
@@ -141,7 +152,7 @@ def _findings_in(parsed: ParsedFile) -> list[Finding]:
                 visible = parent_enclosing - _bound_in(node, scope.nodes) if parent_enclosing else frozenset()
                 if visible:
                     out.extend(_returns_in(node, scope.nodes, parsed.rel, visible, parent_name, lines))
-                enclosing, scope_name = visible | _placeholders_in(scope.nodes, lines), node.name
+                enclosing, scope_name = visible | _placeholders_in(scope.nodes, lines, wanted), node.name
         context[id(scope)] = (enclosing, scope_name)
     return out
 

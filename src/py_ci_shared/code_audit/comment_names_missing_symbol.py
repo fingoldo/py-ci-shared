@@ -19,7 +19,7 @@ from typing import Optional
 from .._core.node_index import nodes_of
 from .._core.lockstep import in_step
 from .._core.source import comment_tokens
-from ._base import _CACHED_FILES_IN_STEP, walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt
+from ._base import _rel, _CACHED_FILES_IN_STEP, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, is_line_exempt
 
 __all__ = ["scan_comment_cites_absolute_line", "scan_comment_names_missing_symbol"]
 
@@ -47,6 +47,7 @@ __all__ = ["scan_comment_cites_absolute_line", "scan_comment_names_missing_symbo
 # canonical case, a renamed private helper cited by its old private name, still matches.
 _BACKTICKED_CALL = re.compile(r"`(_[A-Za-z0-9_]+)\(\)`")
 _LINE_CITATION = re.compile(r"\b(?:at |on )?line[s]? (\d+)\b", re.IGNORECASE)
+_MAY_CITE_A_LINE = re.compile(r"lines? \d")  # its first letters are fixed, so it is searched for many times faster
 
 # No builtin allowlist is needed: `_BACKTICKED_CALL` matches only `_`-prefixed names, and no
 # builtin has one. A list of bare builtin names was carried here and unioned into `known`, where it
@@ -58,20 +59,12 @@ logger = logging.getLogger(__name__)
 
 def _defined_names(tree: ast.Module) -> set[str]:
     """Every function, class, and method name defined in one file, plus imported names and assigned variables."""
-    names: set[str] = set()
-    for node in walk_tree(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            names.add(node.name)
-        elif isinstance(node, ast.ImportFrom):
-            names.update(a.asname or a.name for a in node.names)
-        elif isinstance(node, ast.Import):
-            names.update((a.asname or a.name).split(".")[-1] for a in node.names)
-        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-            names.add(node.id)
-        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):
-            names.add(node.attr)  # a callable that an object holds
-        elif isinstance(node, ast.arg):
-            names.add(node.arg)
+    names = {node.name for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)}
+    names.update(a.asname or a.name for node in nodes_of(tree, ast.ImportFrom) for a in node.names)
+    names.update((a.asname or a.name).split(".")[-1] for node in nodes_of(tree, ast.Import) for a in node.names)
+    names.update({node.id for node in nodes_of(tree, ast.Name) if isinstance(node.ctx, ast.Store)})
+    names.update({node.attr for node in nodes_of(tree, ast.Attribute) if isinstance(node.ctx, ast.Store)})  # a callable that an object holds
+    names.update({node.arg for node in nodes_of(tree, ast.arg)})
     return names
 
 
@@ -160,12 +153,15 @@ def scan_comment_names_missing_symbol(
     """
     known: set[str] = set()
     cited: "list[tuple[str, str, int, str]]" = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is not None:
-            known |= _defined_names(tree)
-        rel = py.relative_to(root).as_posix()
+            known.update(_defined_names(tree))
+        rel = _rel(py, root)
         cited.extend((name, rel, line, snippet) for name, line, snippet in _cited_calls(py))
+
+    each_py_file(root, exclude_dirs, visit)
     if not known:
         return []
     return [
@@ -194,7 +190,7 @@ def _cited_calls(py: Path) -> "Iterator[tuple[str, int, str]]":
     # backticked citation anywhere cannot produce a finding -- and skipping it skips the
     # tokenize pass, by far the most expensive phase here. Only 11 of src/pyutilz's 242 files
     # contain one, and the gate took this scanner from 1.84 s to 0.57 s for the same findings.
-    if not any(_BACKTICKED_CALL.search(text) for text in src_lines):
+    if _BACKTICKED_CALL.search("\n".join(src_lines)) is None:
         return
     for text, line in _comment_texts(py):
         reported: set[str] = set()
@@ -220,13 +216,15 @@ def scan_comment_cites_absolute_line(
     `comment_names_missing_symbol`.
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
-        rel = py.relative_to(root).as_posix()
+
+    def visit(py: Path) -> None:
+        rel = _rel(py, root)
         src_lines = _read_src_lines(py)
         # A comment is a substring of the source, so a file with no "line N" anywhere cannot produce a finding; skipping it
         # skips the tokenize pass (audit 2026-11-16 48-T3: pyutilz 3.6 s -> 1.2 s, mlframe 75 s -> 21 s, same 60 findings).
-        if not _LINE_CITATION.search("\n".join(src_lines)):
-            continue
+        text = "\n".join(src_lines)
+        if (text.isascii() and _MAY_CITE_A_LINE.search(text.lower()) is None) or not _LINE_CITATION.search(text):
+            return
         for text, line in _comment_texts(py):
             # Every citation in the comment, not just the first: `# see line 42 and line 99` names
             # two rotting pointers and must report both.
@@ -251,4 +249,6 @@ def scan_comment_cites_absolute_line(
                         ),
                     )
                 )
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

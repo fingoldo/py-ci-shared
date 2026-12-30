@@ -8,10 +8,10 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from .._core.aliases import ImportAliases
-from .._core.node_index import nodes_of
+from .._core.node_index import nodes_of, parent_of
 from .._core.shared_helpers import final_name
 from .._core.unparse import unparse_stable
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_tree, is_line_exempt, child_nodes
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, is_line_exempt
 
 __all__ = ["scan_unread_declared_fields"]
 
@@ -53,6 +53,8 @@ def _declared_fields(cls: ast.ClassDef) -> list[tuple[str, ast.AnnAssign]]:
 
 def _is_generic_call(call: ast.Call, aliases: ImportAliases) -> bool:
     """Whether the call reads all the fields of an object at once. A method of the same name (``schema.fields()``) is another function."""
+    if aliases.called(call) not in _GENERIC_READERS:
+        return False
     module, _, name = (aliases.qualified_name(call.func) or "").rpartition(".")
     return name in _GENERIC_READERS and (isinstance(call.func, ast.Name) or module == "dataclasses")
 
@@ -60,10 +62,8 @@ def _is_generic_call(call: ast.Call, aliases: ImportAliases) -> bool:
 def _keyed_own_dicts(tree: ast.Module) -> set[int]:
     """``self.__dict__`` nodes that are read by one key (``[...]``, ``.get``): that is no read of every field."""
     keyed: set[int] = set()
-    for node in walk_tree(tree):
-        if isinstance(node, ast.Subscript):
-            keyed.add(id(node.value))
-        elif isinstance(node, ast.Attribute) and node.attr in ("get", "setdefault", "pop"):
+    for node in nodes_of(tree, ast.Subscript, ast.Attribute):
+        if isinstance(node, ast.Subscript) or node.attr in ("get", "setdefault", "pop"):
             keyed.add(id(node.value))
     return keyed
 
@@ -112,34 +112,48 @@ def _generically_read(tree: ast.Module, aliases: ImportAliases) -> tuple[bool, s
     """``(anything, classes)``: the classes this file reads in bulk, and whether it reads in bulk an object whose class it does not say."""
     named: set[str] = set()
     anything = False
-    keyed = _keyed_own_dicts(tree)
-    pending: list[tuple[ast.AST, dict[str, set[str]], str | None]] = [(tree, {}, None)]
-    while pending:
-        node, annotated, owner = pending.pop()
-        if isinstance(node, ast.ClassDef):
-            owner = node.name
-        annotated = _annotated_inside(node, annotated)
+    dicts = [node for node in nodes_of(tree, ast.Attribute) if node.attr == "__dict__"]
+    keyed = _keyed_own_dicts(tree) if dicts else set()
+    for node in [*dicts, *nodes_of(tree, ast.Call)]:
         subject = _bulk_subject(node, aliases, keyed)
-        if subject is not None:
-            classes = _subject_classes(subject, annotated, owner)
-            anything = anything or classes is None
-            named.update(classes or ())
-        pending.extend((child, annotated, owner) for child in child_nodes(node))
+        if subject is None:
+            continue
+        annotated, owner = _known_at(node, tree)
+        classes = _subject_classes(subject, annotated, owner)
+        anything = anything or classes is None
+        named.update(classes or ())
     return anything, named
+
+
+def _known_at(node: ast.AST, tree: ast.Module) -> tuple[dict[str, set[str]], str | None]:
+    """The names with a known class at *node*, and the innermost class around it."""
+    around: list[ast.AST] = []
+    above = parent_of(tree, node)
+    while above is not None:
+        around.append(above)
+        above = parent_of(tree, above)
+    annotated: dict[str, set[str]] = {}
+    owner: str | None = None
+    for one in reversed(around):
+        owner = one.name if isinstance(one, ast.ClassDef) else owner
+        annotated = _annotated_inside(one, annotated)
+    return annotated, owner
 
 
 def _built_and_taken(tree: ast.Module) -> tuple[set[str], set[str]]:
     """The names that *tree* calls with arguments, and the class names its functions take as annotated arguments."""
     built: set[str] = set()
     taken: set[str] = set()
-    for node in walk_tree(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, (ast.Name, ast.Attribute)) and (node.args or node.keywords):
-            built.add(node.func.id if isinstance(node.func, ast.Name) else node.func.attr)
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            arguments = node.args
-            for argument in [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs]:
-                if argument.annotation is not None:
-                    taken.update(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", unparse_stable(argument.annotation)))
+    for call in nodes_of(tree, ast.Call):
+        if isinstance(call.func, (ast.Name, ast.Attribute)) and (call.args or call.keywords):
+            built.add(call.func.id if isinstance(call.func, ast.Name) else call.func.attr)
+    for function in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
+        arguments = function.args
+        for argument in [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs]:
+            if isinstance(argument.annotation, ast.Name):
+                taken.add(argument.annotation.id)
+            elif argument.annotation is not None:
+                taken.update(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", unparse_stable(argument.annotation)))
     return built, taken
 
 
@@ -182,23 +196,29 @@ def scan_unread_declared_fields(
     built: set[str] = set()
     taken: set[str] = set()
     in_bulk: set[str] = set()
-    for py in _iter_py_files(root, exclude_dirs):
+    read_somehow: "list[Path]" = []  # the files that read the fields of any class
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
             read.update(_ATTR_RE.findall("\n".join(_read_src_lines(py))))  # no tree: every word counts, so no field is reported because of this file
-            continue
+            return
         aliases = ImportAliases.from_tree(tree)
         anything, classes = _generically_read(tree, aliases)
         if anything:
-            return []
-        in_bulk |= classes
-        read |= _names_read(tree)
+            read_somehow.append(py)
+            return
+        in_bulk.update(classes)
+        read.update(_names_read(tree))
         built_here, taken_here = _built_and_taken(tree)
-        built |= built_here
-        taken |= taken_here
+        built.update(built_here)
+        taken.update(taken_here)
         for node in nodes_of(tree, ast.ClassDef):
             if _is_dataclass(node, aliases):
                 declared.extend((py, node.name, name, field.lineno) for name, field in _declared_fields(node))
+
+    each_py_file(root, exclude_dirs, visit)
+    if read_somehow:
+        return []
     in_bulk |= built - taken  # result types: classes the tree builds itself and takes nowhere as an argument, so what they hold is for the caller to read
 
     findings: list[Finding] = []
@@ -212,7 +232,7 @@ def scan_unread_declared_fields(
             Finding(
                 check=_CHECK,
                 severity="P2",
-                file=py.relative_to(root).as_posix(),
+                file=_rel(py, root),
                 line=lineno,
                 snippet=_line_text(src_lines, lineno),
                 detail=(

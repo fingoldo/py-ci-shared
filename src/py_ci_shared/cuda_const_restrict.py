@@ -30,8 +30,9 @@ import re
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, scan_python
+from ._core import Baseline, Finding, ImportAliases, ParsedFile
 from ._core.markers import has_marker
+from ._core.gate_scan import findings_under
 from .cuda_atomic_determinism import Func, functions, match, prepare
 from ._cuda_units import kernel_units
 
@@ -118,6 +119,18 @@ def _kernel_findings(code: str, raw_lines: "list[str]", func: Func, rel: str, ba
     return out
 
 
+def _file_findings(parsed: ParsedFile) -> "list[Finding]":
+    out: "list[Finding]" = []
+    for unit in kernel_units(parsed.tree, ImportAliases.from_tree(parsed.tree)):
+        if "__global__" not in unit.text:
+            continue
+        code = prepare(unit.text)
+        raw_lines = unit.text.split("\n")
+        for func in functions(code):
+            out.extend(_kernel_findings(code, raw_lines, func, parsed.rel, unit.line))
+    return out
+
+
 def find_cuda_const_restrict(
     root: Union[str, Path],
     *,
@@ -130,19 +143,9 @@ def find_cuda_const_restrict(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code
     must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: "list[Finding]" = []
-    for parsed in scan:
-        aliases = ImportAliases.from_tree(parsed.tree)
-        for unit in kernel_units(parsed.tree, aliases):
-            if "__global__" not in unit.text:
-                continue
-            code = prepare(unit.text)
-            raw_lines = unit.text.split("\n")
-            for func in functions(code):
-                out.extend(_kernel_findings(code, raw_lines, func, parsed.rel, unit.line))
-    return sorted(out, key=lambda f: (f.path, f.line, f.message))
+    return findings_under(
+        root, _file_findings, order=lambda f: (f.path, f.line, f.message), min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git
+    )
 
 
 def assert_cuda_const_restrict(

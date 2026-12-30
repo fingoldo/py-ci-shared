@@ -53,9 +53,10 @@ import re
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Union
 
 from ._core import CorpusError, SourceReadError, iter_files, read_source
+from ._core.visit_cache import facts_of_files
 
 __all__ = ["assert_definer_functions_are_locked_down", "find_unlocked_definer_functions"]
 
@@ -295,6 +296,10 @@ class _Function:
         return "public" in self.revoked or {"anon", "authenticated"} <= self.revoked
 
 
+#: The statements that change what :class:`_Replay` holds, in the order in which it tries them.
+_REPLAYED = (_SET_SEARCH_PATH_STMT_RE, _CREATE_FUNCTION_RE, _DROP_FUNCTION_RE, _ALTER_FUNCTION_RE, _DEFAULT_PRIVS_RE, _ON_ALL_RE, _ON_FUNCTION_RE)
+
+
 class _Replay:
     def __init__(self) -> None:
         self.functions: dict[tuple[str, str], _Function] = {}
@@ -307,15 +312,8 @@ class _Replay:
 
     def apply(self, stmt: _Statement, default_schema: str) -> str:
         """Apply one statement; returns the (possibly changed) default schema for unqualified names."""
-        for pattern, handler in (
-            (_SET_SEARCH_PATH_STMT_RE, self._on_set_search_path),
-            (_CREATE_FUNCTION_RE, self._on_create),
-            (_DROP_FUNCTION_RE, self._on_drop),
-            (_ALTER_FUNCTION_RE, self._on_alter),
-            (_DEFAULT_PRIVS_RE, self._on_default_privs),
-            (_ON_ALL_RE, self._on_all),
-            (_ON_FUNCTION_RE, self._on_function),
-        ):
+        handlers = (self._on_set_search_path, self._on_create, self._on_drop, self._on_alter, self._on_default_privs, self._on_all, self._on_function)
+        for pattern, handler in zip(_REPLAYED, handlers):
             m = pattern.match(stmt.text)
             if m:
                 return handler(stmt, m, default_schema)
@@ -406,19 +404,29 @@ def _migration_files(migrations_dir: Path) -> list[Path]:
     return iter_files(migrations_dir, ("*.sql",))
 
 
-def _read_migration(path: Path, allow_unparsed: bool, problems: list[str]) -> "str | None":
-    """The migration's text, or ``None`` after recording why it was not replayed (unless *allow_unparsed*)."""
+def _told_statements(path: Path) -> "Union[list[_Statement], str]":
+    """The statements of one migration that say something about a function, or why it cannot be replayed."""
     try:
         text = read_source(path)
     except SourceReadError as exc:
-        why = exc.message
-    else:
-        if "\0" not in text:
-            return text
-        why = "holds a NUL byte, which no SQL statement may"
-    if not allow_unparsed:
-        problems.append(f"{path.name}: {why} - its statements were not replayed, so no function in it was checked.")
-    return None
+        return exc.message
+    if "\0" in text:
+        return "holds a NUL byte, which no SQL statement may"
+    return [stmt for stmt in _statements(path, text) if any(pattern.match(stmt.text) for pattern in _REPLAYED)]
+
+
+def _replayed(files: list[Path], migrations_dir: Path) -> tuple[_Replay, list[str]]:
+    """What the migrations leave behind, and a problem for each one that cannot be replayed."""
+    problems: list[str] = []
+    replay = _Replay()
+    for path, told in zip(files, facts_of_files(files, _told_statements, migrations_dir)):
+        if isinstance(told, str):
+            problems.append(f"{path.name}: {told} - its statements were not replayed, so no function in it was checked.")
+            continue
+        schema = "public"
+        for stmt in told:
+            schema = replay.apply(stmt, schema)
+    return replay, problems
 
 
 def _allowed_key(name: str, fn: _Function) -> bool:
@@ -452,15 +460,8 @@ def find_unlocked_definer_functions(
             f"{migrations_dir}: {len(files)} .sql file(s) found, expected at least {min_files} - this check examined nothing, which reads as a pass. Point it at the migrations directory."
         ]
 
-    problems: list[str] = []
-    replay = _Replay()
-    for path in files:
-        sql = _read_migration(path, allow_unparsed, problems)
-        if sql is None:
-            continue
-        schema = "public"
-        for stmt in _statements(path, sql):
-            schema = replay.apply(stmt, schema)
+    replay, unread = _replayed(files, Path(migrations_dir))
+    problems = [] if allow_unparsed else unread
 
     definers = sorted((fn for fn in replay.functions.values() if fn.definer), key=lambda f: f.label)
     for fn in definers:

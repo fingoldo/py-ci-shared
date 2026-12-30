@@ -83,7 +83,7 @@ def test_a_gate_lands_in_every_place_with_since_from_pyproject(layout):
     teeth = (layout / "tests" / "_gate_teeth_canaries.py").read_text(encoding="utf-8")
     assert 'Canary("seeded_widgets", lambda d: _gate("seeded_widgets").assert_seeded_widgets(d, use_git=False)),' in teeth
     module = (layout / "src" / "py_ci_shared" / "seeded_widgets.py").read_text(encoding="utf-8")
-    for needle in ("from ._core import Baseline, Finding, ImportAliases, scan_python", "min_files", "allow_unparsed", "def find_seeded_widgets"):
+    for needle in ("from ._core import Baseline, Finding, ImportAliases, ParsedFile", "findings_over(root, _findings_in", "min_files", "allow_unparsed", "def find_seeded_widgets"):
         assert needle in module
     compile(module, "seeded_widgets.py", "exec")
     bom = layout / "tests" / "canary" / "seeded_widgets" / "bom" / "seed.py.canary"

@@ -294,6 +294,16 @@ def callee_name(node: ast.AST) -> Optional[str]:
     return final_name(node.func if isinstance(node, ast.Call) else node)
 
 
+def is_snippet(node: Optional[ast.expr], tree: ast.Module) -> bool:
+    """Whether the source to parse is written out where it is parsed, or in a name of the same scope."""
+    if node is None:
+        return False
+    node = value_behind(node, tree)
+    if isinstance(node, ast.Call) and node.args and final_name(node.func) == "dedent":
+        node = value_behind(node.args[0], tree)
+    return isinstance(node, ast.JoinedStr) or (isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)))
+
+
 def balanced_body(source: str, open_index: int, opener: str = "{", closer: str = "}") -> str:
     """The text between the *opener* at *open_index* and its matching *closer*; the rest of the text when there is none."""
     depth = 0

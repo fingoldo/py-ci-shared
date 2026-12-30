@@ -92,3 +92,15 @@ def test_package_and_module_of(tmp_path):
 def test_star_imports_bind_nothing():
     aliases = ImportAliases.from_tree(ast.parse("from os import *\n"))
     assert "*" not in aliases and aliases.mapping == {}
+
+
+def test_an_answer_that_is_asked_for_twice_is_the_same_also_for_names_that_stand_for_each_other():
+    code = "import pickle as p\ndef f(p):\n    return p.loads\na = b\nb = a\nq = p\nx = q.loads, a, b, p.dumps\n"
+    for order in (1, -1):
+        tree = ast.parse(code)
+        names = [node for node in ast.walk(tree) if isinstance(node, (ast.Name, ast.Attribute))][::order]
+        aliases = ImportAliases.from_tree(tree, scoped=True)
+        first = [aliases.qualified_names(node) for node in names]
+        assert [aliases.qualified_names(node) for node in names] == first
+        loads = {node.lineno: found for node, found in zip(names, first) if isinstance(node, ast.Attribute) and node.attr == "loads"}
+        assert loads == {3: (), 7: ("pickle.loads",)}

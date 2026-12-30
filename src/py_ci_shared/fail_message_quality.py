@@ -21,6 +21,8 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any, Optional
 
+from ._core.node_index import nodes_of
+from ._core.source import resolve_cached
 from ._core.corpus import one_path
 from ._core import ImportAliases
 from ._core.node_index import walk as _fast_walk
@@ -59,7 +61,7 @@ def _fail_calls(tree: ast.AST) -> Iterator[tuple[int, str, bool]]:
     """``(line, static text, has a runtime part)`` for every ``pytest.fail(...)`` call, however ``fail`` was imported
     (``from pytest import fail``, ``import pytest as pt``) and whether the message is positional or ``reason=``."""
     aliases = ImportAliases.from_tree(tree)
-    for node in _fast_walk(tree):
+    for node in nodes_of(tree, ast.Call):
         if not (isinstance(node, ast.Call) and aliases.qualified_name(node) in _FAIL_TARGETS):
             continue
         first = _message_node(node)
@@ -83,7 +85,7 @@ def _common_root(files: list[Path]) -> Optional[Path]:
     if not files:
         return None
     try:
-        return Path(os.path.commonpath([str(p.resolve().parent) for p in files]))
+        return Path(os.path.commonpath([str(resolve_cached(p).parent) for p in files]))
     except ValueError as exc:  # different drives
         logger.debug("paths share no common root: %s", type(exc).__name__)
         return None
@@ -113,7 +115,7 @@ def _fail_message_problems_check(
         return audited, unread + bad
 
     return FileCheck(
-        [p.resolve() for p in paths],
+        [resolve_cached(p) for p in paths],
         visit,
         finish,
         rel_root=None if base is None else base.resolve(),

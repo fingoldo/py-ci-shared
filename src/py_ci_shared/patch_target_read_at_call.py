@@ -50,15 +50,15 @@ from __future__ import annotations
 
 import ast
 from collections import Counter
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, Union
 
 from ._core.node_index import nodes_of
-from ._core import Baseline, Finding, ImportAliases, ParsedFile, ScanResult, child_nodes
-from ._core import walk as shared_walk
+from ._core import Baseline, Finding, ImportAliases, ParsedFile, ScanResult
 from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scopes import body_nodes
 from ._core.packed import PackedFacts, pack
 from ._core.shared_helpers import argument, text_of
 from ._core.shared_helpers import head_name as _head
@@ -110,15 +110,7 @@ def _is_package_init(rel: str) -> bool:
     return rel.endswith("__init__.py")
 
 
-def _module_scope(tree: ast.Module) -> Iterator[ast.AST]:
-    """Every node that executes at module scope: function, class and lambda bodies are other scopes and are not entered."""
-    stack: list[ast.AST] = list(tree.body)
-    while stack:
-        node = stack.pop()
-        yield node
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-            continue
-        stack.extend(child_nodes(node))
+_BINDING = frozenset((ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Name, ast.ExceptHandler, *_MATCH_BINDERS))
 
 
 def _names_bound(node: ast.AST) -> tuple[list[str], bool, list[str]]:
@@ -141,7 +133,9 @@ def _names_bound(node: ast.AST) -> tuple[list[str], bool, list[str]]:
 
 
 def _record_module_scope(facts: _Facts, tree: ast.Module) -> None:
-    for node in _module_scope(tree):
+    for node in body_nodes(tree):
+        if node.__class__ not in _BINDING:
+            continue
         by_import, star, otherwise = _names_bound(node)
         facts.star_import = facts.star_import or star
         for name in by_import:
@@ -162,17 +156,13 @@ def _record_getattr(facts: _Facts, module: _Module, node: ast.Call) -> None:
 
 
 def _record_function_reads(facts: _Facts, module: _Module, func: ast.AST) -> None:
-    loaded: set[str] = set()
-    bound: set[str] = set()
-    for node in shared_walk(func):
-        if isinstance(node, ast.Name):
-            if not isinstance(node.ctx, ast.Load):
-                bound.add(node.id)
-                continue
-            loaded.add(node.id)
-            facts.function_loads.add(node.id)
-            facts.dynamic_namespace = facts.dynamic_namespace or node.id in _DYNAMIC_NAMESPACE_CALLS
-        elif isinstance(node, ast.Attribute):
+    names = nodes_of(func, ast.Name)
+    loaded = {node.id for node in names if node.ctx.__class__ is ast.Load}
+    bound = {node.id for node in names if node.ctx.__class__ is not ast.Load}
+    facts.function_loads |= loaded
+    facts.dynamic_namespace = facts.dynamic_namespace or not loaded.isdisjoint(_DYNAMIC_NAMESPACE_CALLS)
+    for node in nodes_of(func, ast.Attribute, ast.Call, ast.Import, ast.ImportFrom):
+        if isinstance(node, ast.Attribute):
             facts.function_attrs.add(node.attr)
             qualified = module.aliases.qualified_name(node)
             if qualified is not None:
@@ -190,7 +180,7 @@ def _record_function_reads(facts: _Facts, module: _Module, func: ast.AST) -> Non
 def _facts_of(module: _Module) -> _Facts:
     facts = _Facts()
     _record_module_scope(facts, module.tree)
-    for node in shared_walk(module.tree):
+    for node in nodes_of(module.tree, ast.Global, ast.Call, *_FUNCTIONS):
         if isinstance(node, ast.Global):
             facts.global_names.update(node.names)
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):

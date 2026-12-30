@@ -10,12 +10,10 @@ from __future__ import annotations
 import ast
 import os
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any, Optional, TypeVar, Union
 
 from ._core.paths import display_root
-from ._core.lockstep import paced
 from ._core.perfile import FileCheck, run_check
 from ._core import (
     DEFAULT_EXCLUDE,
@@ -32,23 +30,24 @@ from ._core import (
     read_text_if_not_binary,
     refresh_requested,
     relative_posix,
-    scan_python,
     tree_cached,
 )
 from ._core.corpus import PYTHON_SUFFIXES
 from ._core.shared_helpers import is_test_path
+from ._core.source import read_named_text
+from ._core.visit_cache import facts_of_files
 from ._core.vocabulary import TEST_DIR_NAMES
 
 PathLike = Union[str, "os.PathLike[str]"]
+_NO_TREE = ast.Module(body=[], type_ignores=[])
 
 __all__ = [
-    "TextFile",
-    "TextCorpus",
     "collect_findings",
     "collect_check",
     "tree_check",
-    "scan_tree",
-    "read_text_corpus",
+    "text_facts",
+    "facts_of_texts",
+    "text_scan_result",
     "report",
     "enclosing_functions",
     "skip_set",
@@ -64,15 +63,7 @@ def skip_set(skip_dir_names: Iterable[str] = (), *, include_tests: bool = True) 
     return DEFAULT_EXCLUDE | extra | (frozenset() if include_tests else TEST_AND_TESTING_DIRS)
 
 
-def scan_tree(root: PathLike, *, skip: Iterable[str], use_git: Optional[bool] = None, patterns: Sequence[str] = ("*.py",)) -> ScanResult:
-    """``scan_python`` over *root*, skipping *skip* directory names, and also skipping ``test_*.py`` files when the
-    caller excluded the test directories (a test module living next to the code is still a test)."""
-    skip = frozenset(skip)
-    scan = scan_python(root, min_files=0, patterns=patterns, exclude=skip, use_git=use_git)
-    if TEST_AND_TESTING_DIRS <= skip:
-        scan.files = [f for f in scan.files if not is_test_path(f.rel)]
-        scan.unparsed = [p for p in scan.unparsed if not is_test_path(p.rel)]
-    return scan
+_T = TypeVar("_T")
 
 
 def tree_check(
@@ -84,7 +75,8 @@ def tree_check(
     use_git: Optional[bool] = None,
     patterns: Sequence[str] = ("*.py",),
 ) -> FileCheck:
-    """:func:`scan_tree` as a per-file check: *visit* gets each file it would list and *finish* a scan that counts only those."""
+    """A per-file check of *root* without the *skip* directory names, and without ``test_*.py`` files when the caller excluded the test directories (a test
+    module living next to the code is still a test). *visit* gets each file and *finish* a scan that counts only those."""
     skip = frozenset(skip)
     drop_tests = TEST_AND_TESTING_DIRS <= skip
 
@@ -132,22 +124,6 @@ def collect_findings(
     return run_check(collect_check(root, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git, file_findings=file_findings))
 
 
-@dataclass(frozen=True)
-class TextFile:
-    path: Path
-    rel: str
-    text: str
-
-
-@dataclass
-class TextCorpus:
-    """Non-Python files read as text: what was read, and what could not be."""
-
-    root: Path
-    files: list[TextFile] = field(default_factory=list)
-    unreadable: list[SourceProblem] = field(default_factory=list)
-
-
 def read_corpus_text(path: Path) -> Optional[str]:
     """The text of *path*, or None for a binary file. A Python file is never binary: one with a NUL byte or in UTF-16 is source the interpreter refuses,
     so it raises, and the gate reports a file it could not judge."""
@@ -159,27 +135,42 @@ def read_corpus_text(path: Path) -> Optional[str]:
     return text
 
 
-def read_text_corpus(root: PathLike, *, patterns: Sequence[str], skip: Iterable[str], use_git: Optional[bool] = None, under: Iterable[str] = ()) -> TextCorpus:
-    """Every file under *root* matching *patterns*, decoded with the BOM stripped; undecodable files are kept as problems.
+def text_facts(
+    root: PathLike, facts_of: "Callable[[str, str], _T]", *, patterns: Sequence[str], skip: Iterable[str], use_git: Optional[bool] = None, under: Iterable[str] = ()
+) -> "tuple[list[tuple[str, _T]], list[SourceProblem]]":
+    """``(relative path, facts_of(relative path, text))`` for every file under *root* matching *patterns*, and those that cannot be read
+    as text. A binary file is passed over. *under* names the top folders to stay in, all when empty.
 
-    *under* names the top folders to stay in, all when empty: a file outside them is not opened."""
-    base = Path(root)
-    corpus = TextCorpus(base)
-    tops = frozenset(under)
-    named = ((path, relative_posix(path, base)) for path in iter_files(base, patterns, exclude=frozenset(skip), use_git=use_git))
-    for path, rel in paced((one for one in named if not tops or one[1].split("/", 1)[0] in tops), lambda one: one[0]):
-        _read_into(corpus, path, rel)
-    return corpus
+    No text is kept, and a shared pass remembers the facts of a file that did not change: *facts_of* may depend on nothing but its arguments and settings."""
+    base, tops = Path(root), frozenset(under)
+    files = iter_files(base, patterns, exclude=frozenset(skip), use_git=use_git)
+    if tops:  # by the spelling: a gate asks for one folder after another, and each time about all files
+        within = tuple(str(base / top) + os.sep for top in tops)
+        files = [path for path in files if str(path).startswith(within)]
+    return facts_of_texts(list(files), facts_of, base, read=read_corpus_text)
 
 
-def _read_into(corpus: TextCorpus, path: Path, rel: str) -> None:
-    try:
-        text = read_corpus_text(path)
-    except SourceError as exc:
-        corpus.unreadable.append(SourceProblem(exc.path, rel, (exc.line if exc.line is not None else 1), exc.kind, exc.message))
-        return
-    if text is not None:  # a binary file (image, archive, profile) is not text: skipped, not reported
-        corpus.files.append(TextFile(path, rel, text))
+def facts_of_texts(
+    files: Sequence[Path], facts_of: "Callable[[str, str], _T]", base: Path, *, read: "Callable[[Path], Optional[str]]" = read_named_text
+) -> "tuple[list[tuple[str, _T]], list[SourceProblem]]":
+    """:func:`text_facts` for *files* that the gate chose itself. *read* gives the text of a file, or None for one to pass over."""
+
+    def of_file(path: Path) -> "tuple[str, Any, Optional[tuple[int, str, str]]]":
+        rel = relative_posix(path, base)
+        try:
+            text = read(path)
+        except SourceError as exc:
+            return rel, None, (exc.line if exc.line is not None else 1, exc.kind, exc.message)
+        return (rel, None, None) if text is None else (rel, (facts_of(rel, text),), None)
+
+    found = facts_of_files(files, of_file, base)
+    problems = [SourceProblem(path, rel, *problem) for path, (rel, _, problem) in zip(files, found) if problem is not None]
+    return [(rel, own[0]) for rel, own, _ in found if own is not None], problems
+
+
+def text_scan_result(base: Path, read: "Iterable[str]", problems: "list[SourceProblem]") -> ScanResult:
+    """The scan of a gate that reads text: a place for each file that was read, by its relative name, and the *problems*."""
+    return ScanResult(files=[ParsedFile(base / rel, rel, _NO_TREE, "") for rel in read], unparsed=problems, root=base, min_files=0)
 
 
 @tree_cached

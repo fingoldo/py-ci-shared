@@ -55,6 +55,7 @@ from ._core.git import GitError, run_git
 from ._shell_blocks import value_beside
 from ._toml_compat import tomllib
 from ._core.shared_helpers import normalize_distribution_name as _norm
+from ._core.documents import toml_of
 
 logger = logging.getLogger(__name__)
 
@@ -152,7 +153,7 @@ def _load_pyproject(path: Path) -> tuple[str, dict[str, Any]]:
     """The text and the parsed table; a file that is not TOML raises ``SourceError`` like an unparsable source."""
     text = read_source(path)
     try:
-        return text, tomllib.loads(text)
+        return text, toml_of(text)
     except tomllib.TOMLDecodeError as exc:
         from ._core import SourceParseError
 

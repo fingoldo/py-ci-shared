@@ -59,10 +59,11 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 from ._core import Baseline, CorpusError, Finding, ParsedFile, ScanResult, UnparsedFilesError
+from ._core.source import resolve_cached
 from ._core.gate_contract import check_scan
 from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.shared_helpers import normalize_distribution_name as norm
-from ._import_graph import Declared, Loader, ModuleIndex, Needed, Sources, read_declared
+from ._import_graph import Declared, Loader, ModuleIndex, Needed, Sources, packed_loads, read_declared
 from ._import_names import distributions, installed_top_levels
 
 __all__ = [
@@ -139,20 +140,23 @@ def _find_check(
     table = dict(name_map or {})
     namespaces = {fragment: frozenset(names) for fragment, names in (extra_namespaces or {}).items()}
     unread: list[str] = []
-    loader, sources = _core_only(base, pkgs, declared, table, unread)
+    taken: "dict[Path, bytes]" = {}
 
     def visit(parsed: ParsedFile) -> None:
-        path = parsed.path.resolve()
-        loads = sources.settled(path, parsed.source, parsed.tree, loader.env_with)
+        path = resolve_cached(parsed.path)
+        loads = packed_loads(path, parsed.source, parsed.tree)
         if loads is not None:
-            sources.seed(path, loads)
+            taken[path] = loads
 
     def finish(scan: ScanResult) -> list[Finding]:
         check_scan(scan, min_files=min_files, allow_unparsed=allow_unparsed)
+        loader, sources = _core_only(base, pkgs, declared, table, unread)
+        for path, loads in taken.items():
+            sources.seed(path, loads)
         reached = _reachable(base, loader, reachable_from) if reachable_from is not None else None
         findings: list[Finding] = []
         for parsed in scan.files:
-            path = parsed.path.resolve()
+            path = resolve_cached(parsed.path)
             if any(fragment in f"/{parsed.rel}" for fragment in skipped) or (reached is not None and path not in reached):
                 continue
             allowed = frozenset({declared.project.replace("-", "_")}).union(*(names for fragment, names in namespaces.items() if fragment in parsed.rel))

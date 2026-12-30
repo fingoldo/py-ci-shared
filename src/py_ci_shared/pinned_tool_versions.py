@@ -30,6 +30,8 @@ from typing import Callable, Optional
 
 from py_ci_shared._toml_compat import tomllib
 from py_ci_shared.tool_versions import RUFF_VERSION
+from ._core.documents import yaml_of
+from ._core.documents import toml_of
 
 __all__ = ["TOOLS", "find_problems", "installed_version", "main", "pinned_version", "precommit_ruff_revs"]
 
@@ -65,7 +67,7 @@ def pinned_version(pyproject_text: str, dist: str) -> Optional[str]:
     a pin mentioned in a comment does not. A fragment that is not valid TOML is read string by string instead.
     """
     try:
-        candidates: Iterable[str] = list(_strings(tomllib.loads(pyproject_text)))
+        candidates: Iterable[str] = list(_strings(toml_of(pyproject_text)))
     except tomllib.TOMLDecodeError:
         candidates = [a or b for a, b in re.findall(r'"([^"\n]*)"|\'([^\'\n]*)\'', pyproject_text)]
     for requirement in candidates:
@@ -106,7 +108,7 @@ def precommit_ruff_revs(precommit_text: str) -> list[str]:
     if not precommit_text.strip():
         return []
     try:
-        data = yaml.safe_load(precommit_text)
+        data = yaml_of(precommit_text)
     except yaml.YAMLError as exc:
         raise ValueError(f".pre-commit-config.yaml is not valid YAML: {exc}") from exc
     repos = data.get("repos", []) if isinstance(data, dict) else []

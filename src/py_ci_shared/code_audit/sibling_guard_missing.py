@@ -6,7 +6,7 @@ import ast
 from pathlib import Path
 
 from .._core.node_index import nodes_of
-from ._base import _DEFAULT_EXCLUDE_DIRS, Finding, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import _rel, _DEFAULT_EXCLUDE_DIRS, Finding, each_py_file, _line_text, _read_src_lines, _safe_parse, walk_nodes
 from .._core.shared_helpers import identifiers_in
 
 __all__ = ["scan_sibling_guard_missing"]
@@ -83,7 +83,7 @@ def _self_attributes(node: ast.AST) -> set[str]:
     object's state, so the object's state is what the link has to be made of.
     """
     found: set[str] = set()
-    for sub in walk_nodes(node):
+    for sub in nodes_of(node, ast.Attribute):
         if isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name) and sub.value.id in ("self", "cls"):
             found.add(sub.attr)
     return found
@@ -161,12 +161,13 @@ def scan_sibling_guard_missing(
     what the guard tests, and must not check that name anywhere itself.
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
 
         for klass in nodes_of(tree, ast.ClassDef):
             methods = [node for node in klass.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not node.name.startswith("__")]
@@ -183,4 +184,6 @@ def scan_sibling_guard_missing(
                 if len(occurrences) < _MIN_SIBLINGS:
                     continue
                 findings.extend(_guard_group_findings(klass, methods, occurrences, rel, src_lines))
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

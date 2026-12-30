@@ -1,0 +1,13 @@
+"""A gate of a repository that keeps the rules."""
+
+import ast
+
+from py_ci_shared._core import nodes_of
+
+
+def find_seeds(tree):
+    return [node.lineno for node in nodes_of(tree, ast.Assert)]
+
+
+def test_find_seeds():
+    assert find_seeds(ast.parse("assert True")) == [1]

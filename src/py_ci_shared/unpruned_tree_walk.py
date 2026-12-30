@@ -33,12 +33,12 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core.node_index import nodes_of
-from ._core import Finding, ImportAliases, walk
+from ._core import Finding, ImportAliases, ParsedFile, walk
 from ._core.gate_contract import check_scan
 from ._core.markers import marker_hint, marker_reason, own_lines
 from ._core.shared_helpers import argument, name_bindings, text_of
 from ._core.source import code_text
-from ._gate_report import scan_tree, skip_set
+from ._gate_report import collect_findings
 
 __all__ = ["MARKER", "RULE", "assert_unpruned_tree_walk", "find_unpruned_tree_walk"]
 
@@ -121,6 +121,23 @@ def _walks(fn: ast.AST, tree: ast.AST, roots: set[str], aliases: ImportAliases) 
             yield names[_named(walked, aliases)], node
 
 
+def _file_findings(parsed: ParsedFile) -> list[Finding]:
+    aliases = ImportAliases.from_tree(parsed.tree)
+    out: list[Finding] = []
+    for fn in nodes_of(parsed.tree, ast.FunctionDef, ast.AsyncFunctionDef):
+        roots = _documented_roots(fn)
+        walks = list(_walks(fn, parsed.tree, roots, aliases)) if roots else []
+        if not walks or any(token in code_text(parsed.source, fn) for token in _PRUNE_EVIDENCE):
+            continue
+        for name, call in walks:
+            reason = marker_reason(parsed.lines, MARKER, *own_lines(call))
+            if reason:
+                continue
+            message = f"`{fn.name}` walks the repository root `{name}` without pruning `.claude/worktrees`; filter those parts out or use iter_files_pruned"
+            out.append(Finding(parsed.rel, call.lineno, RULE, message + marker_hint(MARKER, reason)))
+    return out
+
+
 def find_unpruned_tree_walk(
     root: Union[str, Path],
     *,
@@ -131,29 +148,9 @@ def find_unpruned_tree_walk(
     use_git: Optional[bool] = None,
 ) -> list[Finding]:
     """Every walk of a documented repository-root parameter that does not prune worktrees, sorted by path and line."""
-    scan = scan_tree(root, skip=skip_set(skip_dir_names, include_tests=include_tests), use_git=use_git)
+    found, scan = collect_findings(root, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git, file_findings=_file_findings)
     check_scan(scan, min_files=min_files, allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        aliases = ImportAliases.from_tree(parsed.tree)
-        for fn in nodes_of(parsed.tree, ast.FunctionDef, ast.AsyncFunctionDef):
-            roots = _documented_roots(fn)
-            walks = list(_walks(fn, parsed.tree, roots, aliases)) if roots else []
-            if not walks or any(token in code_text(parsed.source, fn) for token in _PRUNE_EVIDENCE):
-                continue
-            for name, call in walks:
-                reason = marker_reason(parsed.lines, MARKER, *own_lines(call))
-                if reason:
-                    continue
-                out.append(
-                    Finding(
-                        parsed.rel,
-                        call.lineno,
-                        RULE,
-                        f"`{fn.name}` walks the repository root `{name}` without pruning `.claude/worktrees`; filter those parts out or use iter_files_pruned{marker_hint(MARKER, reason)}",
-                    )
-                )
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return found
 
 
 def assert_unpruned_tree_walk(

@@ -9,7 +9,7 @@ from .._core.aliases import ImportAliases
 from .._core.shared_helpers import ASSIGNMENTS, assigned_names, name_bindings, stored_targets
 from pathlib import Path
 
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_signature_gated_kwarg_drops"]
 
@@ -31,7 +31,7 @@ def _signature_parameter_names(node: ast.AST, aliases: ImportAliases) -> bool:
 def _parameter_set_names(fn: ast.AST, aliases: ImportAliases) -> set[str]:
     """Local names bound to a signature's parameter names inside *fn*."""
     out: set[str] = set()
-    for node in walk_nodes(fn):
+    for node in nodes_of(fn, *ASSIGNMENTS, *TRY_NODES):
         if isinstance(node, ASSIGNMENTS):
             out |= {name for name, value in assigned_names(node) if _signature_parameter_names(value, aliases)}
         elif isinstance(node, TRY_NODES):
@@ -98,16 +98,19 @@ def scan_signature_gated_kwarg_drops(
     Severity: P2 -- the call still runs, but it runs with different arguments than the caller asked for.
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
+        if not any(node.attr == "parameters" for node in nodes_of(tree, ast.Attribute)):
+            return  # nobody asks for the parameters of a signature
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
+        aliases = ImportAliases.from_tree(tree)
         for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
-            aliases = ImportAliases.from_tree(tree)
             parameter_sets = _parameter_set_names(fn, aliases)
-            for node in walk_nodes(fn):
+            for node in nodes_of(fn, ast.If):
                 # A gate whose negative branch reports the drop is the fix, not the defect; a silent else is still a drop.
                 if not isinstance(node, ast.If) or _says_something(node.orelse, aliases):
                     continue
@@ -129,4 +132,6 @@ def scan_signature_gated_kwarg_drops(
                         ),
                     )
                 )
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

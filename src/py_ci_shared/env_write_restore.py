@@ -46,6 +46,8 @@ from ._core.markers import has_marker
 from ._core.perfile import FileCheck, checked_per_file, run_check, findings_check
 from ._core.shared_helpers import assigned
 from ._core.source import spelled_out
+from ._core.node_index import nodes_of
+from ._core.scopes import body_nodes, functions_around
 from .import_side_effects import _ENV_WRITERS, _GLOBAL_STATE_WRITERS, _is_environ
 
 logger = logging.getLogger(__name__)
@@ -58,7 +60,6 @@ SUPPRESSION = "# env-write-ok:"
 DEFAULT_NOTE = "pre-existing when the gate was adopted; not yet triaged"
 REFRESH_FLAG = "--refresh-env-write-restore-baseline"
 
-_SCOPE_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
 _TEST_SETUP_NAMES = frozenset({"setUp", "setUpClass", "setup_method", "setup_class", "setup_function", "setup_module", "setup", "asyncSetUp"})
 _TEARDOWN_NAMES = frozenset(
     {"tearDown", "tearDownClass", "teardown_method", "teardown_class", "teardown_function", "teardown_module", "teardown", "asyncTearDown"}
@@ -69,17 +70,6 @@ _SCOPING_CALLS = ("patch.dict", "monkeypatch.context")
 _FINALIZER_ATTRS = frozenset({"addfinalizer", "addCleanup", "enterContext", "callback"})
 _MAX_TEXT = 120
 _WRITE_WORDS = ("environ", "putenv", "unsetenv")
-
-
-def _own_nodes(fn: ast.AST) -> Iterator[ast.AST]:
-    """Every node of *fn*'s body that belongs to *fn* itself: nested functions, classes and lambdas are their own scopes."""
-    stack: list[ast.AST] = list(getattr(fn, "body", []))
-    while stack:
-        node = stack.pop()
-        yield node
-        if isinstance(node, _SCOPE_NODES):
-            continue
-        stack.extend(child_nodes(node))
 
 
 def _env_write_text(node: ast.AST, aliases: ImportAliases) -> Optional[str]:
@@ -101,7 +91,7 @@ def _env_write_text(node: ast.AST, aliases: ImportAliases) -> Optional[str]:
 
 
 def _writes(fn: ast.AST, aliases: ImportAliases) -> list[tuple[int, str]]:
-    return sorted((getattr(n, "lineno", 0), t) for n in _own_nodes(fn) if (t := _env_write_text(n, aliases)) is not None)
+    return sorted((getattr(n, "lineno", 0), t) for n in body_nodes(fn) if (t := _env_write_text(n, aliases)) is not None)
 
 
 def _end(node: ast.AST) -> int:
@@ -129,7 +119,7 @@ def _protected_ranges(fn: ast.AST, aliases: ImportAliases, write_lines: list[int
     ``@contextmanager`` that sets, yields and puts back); a generator that only sets before the yield is not protected."""
     ranges: list[tuple[int, int]] = []
     first_yield: Optional[int] = None
-    for node in _own_nodes(fn):
+    for node in body_nodes(fn):
         if isinstance(node, (ast.With, ast.AsyncWith)) and any(_is_scoping_call(item.context_expr) for item in node.items):
             ranges.append((node.lineno, _end(node)))
         elif isinstance(node, TRY_NODES) and node.finalbody and any(_env_write_text(n, aliases) for s in node.finalbody for n in shared_walk(s)):
@@ -144,7 +134,7 @@ def _protected_ranges(fn: ast.AST, aliases: ImportAliases, write_lines: list[int
 
 
 def _registers_finalizer(fn: ast.AST) -> bool:
-    return any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in _FINALIZER_ATTRS for n in _own_nodes(fn))
+    return any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in _FINALIZER_ATTRS for n in body_nodes(fn))
 
 
 def _functions(tree: ast.AST) -> Iterator[tuple[str, ast.AST, Optional[ast.ClassDef]]]:
@@ -174,8 +164,14 @@ def _class_restores(cls: Optional[ast.ClassDef], aliases: ImportAliases) -> bool
 
 def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, lines: Sequence[str] = ()) -> list[Finding]:
     """The findings in one parsed file: each unrestored ``os.environ`` write inside a function, unless its line carries SUPPRESSION."""
+    found = [n for n in nodes_of(tree, ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Delete, ast.Call) if _env_write_text(n, aliases) is not None]
+    writing = {id(function) for function in functions_around(tree, found)}
+    if not writing:
+        return []
     out: list[Finding] = []
     for qual, fn, owner in _functions(tree):
+        if id(fn) not in writing:
+            continue
         name = getattr(fn, "name", "")
         writes = _writes(fn, aliases)
         if not writes or _RESTORER_NAME.search(name) or name in _TEARDOWN_NAMES or _registers_finalizer(fn):

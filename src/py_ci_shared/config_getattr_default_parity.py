@@ -35,8 +35,8 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
+from ._core.node_index import nodes_of
 from ._core import ScanResult, UnparsedFilesError
-from ._core.node_index import walk as _fast_walk
 from ._core.perfile import FileCheck, checked_per_file, listed_check, run_check
 from ._core import ParsedFile
 
@@ -178,12 +178,7 @@ def _mismatch_check(
     finish: "Callable[[list[GetattrDefault], ScanResult], Any]",
 ) -> FileCheck:
     """The check of *files* whose *finish* gets the mismatches, sorted, with the scan."""
-    per_file: "list[Callable[[ParsedFile], list[GetattrDefault]]]" = []
-
-    def of_file(parsed: ParsedFile) -> "list[GetattrDefault]":
-        if not per_file:
-            per_file.append(_judge(schema_classes, receiver_names, receiver_suffixes, dataclass_field_names(dataclass_classes)))
-        return per_file[0](parsed)
+    of_file = _judge(schema_classes, receiver_names, receiver_suffixes, dataclass_field_names(dataclass_classes))
 
     def done(found: "list[GetattrDefault]", scan: ScanResult) -> Any:
         return finish(sorted(found, key=lambda g: (g.path, g.lineno, g.field)), scan)
@@ -221,7 +216,7 @@ def _judge(
 
 def _config_getattrs(tree: ast.AST, receiver_names: frozenset[str], receiver_suffixes: Sequence[str]) -> Iterator[tuple[ast.Call, str, ast.expr]]:
     """``(call, field, default)`` for every three-argument ``getattr(<config>, "field", default)`` in *tree*."""
-    for node in _fast_walk(tree):
+    for node in nodes_of(tree, ast.Call):
         if not (isinstance(node, ast.Call) and getattr(node.func, "id", None) == "getattr" and len(node.args) == 3):
             continue
         receiver, name_node, default_node = node.args

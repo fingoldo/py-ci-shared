@@ -28,7 +28,9 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import Finding, ParsedFile, ScanResult, SourceProblem
+from ._core import Finding, ParsedFile, ScanResult, SourceProblem, relative_posix
+from ._core.folders import files_there
+from ._core.visit_cache import call_gate, visit_files
 from ._gate_run import enforce_findings
 from .comment_repo_paths import _EMPTY_TREE
 from .committed_line_endings import _git, _records
@@ -45,18 +47,25 @@ _SHELL = re.compile(rb"^#!.*\b(?:ba|da|k|z)?sh\b")
 
 def _shebangs(root: Path) -> dict[str, tuple[str, bytes]]:
     """``path -> (mode in the index, first line)`` of every tracked file that begins with ``#!``, also behind or between NUL bytes: a shell cannot start such a file."""
-    out: dict[str, tuple[str, bytes]] = {}
-    for head, path in _records(_git(root, "ls-files", "-s", "-z")):
-        mode = head.split()[0]
-        file = root / path
-        # A corpus of a test keeps its scripts as `*.canary`: nothing starts them.
-        if mode not in _REGULAR or path.endswith(".canary") or not file.is_file():
-            continue
+    modes = {path: head.split()[0] for head, path in _records(_git(root, "ls-files", "-s", "-z"))}
+    # A corpus of a test keeps its scripts as `*.canary`: nothing starts them.
+    files = files_there(root / path for path, mode in modes.items() if mode in _REGULAR and not path.endswith(".canary"))
+    first_lines = call_gate(lambda: _first_lines(files, root))
+    return {path: (modes[path], first) for path, first in first_lines.items()}
+
+
+def _first_lines(files: Sequence[Path], root: Path) -> dict[str, bytes]:
+    """``path -> first line`` of those of *files* that begin with ``#!``."""
+    out: dict[str, bytes] = {}
+
+    def visit(file: Path) -> None:
         with file.open("rb") as handle:
             first = handle.readline(200)
         first = first[3:] if first.startswith(b"\xef\xbb\xbf") else first
         if first.replace(b"\0", b"").lstrip(b"\xff\xfe").startswith(b"#!"):
-            out[path] = (mode, first)
+            out[relative_posix(file, root)] = first
+
+    visit_files(files, visit, root)
     return out
 
 

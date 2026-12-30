@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ._core.baseline import replace_file
+from ._core.documents import yaml_of
 
 __all__ = ["OLD_STAGES", "hook_types_in_use", "main", "missing_hooks_problem"]
 
@@ -137,7 +138,7 @@ def _hooks_needed(config: Path) -> list[str]:
     import yaml
 
     try:
-        data = yaml.safe_load(config.read_text(encoding="utf-8"))
+        data = yaml_of(config.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:  # pre-commit itself refuses to run any hook with it
         logger.warning("%s cannot be read, so the hooks it needs are unknown: %s", config, exc)
         return []

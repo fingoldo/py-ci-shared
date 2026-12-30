@@ -40,12 +40,14 @@ Usage::
 
 from __future__ import annotations
 
+import functools
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from pathlib import Path
 from typing import NamedTuple, Optional, Union
 
-from ._core import Baseline, EmptyScanError, Finding, SourceReadError, UnparsedFilesError, iter_files, read_source, relative_posix
+from ._core import Baseline, EmptyScanError, Finding, UnparsedFilesError, iter_files, read_source, relative_posix
+from ._gate_report import facts_of_texts
 
 __all__ = ["RULE", "assert_ddl_files_lock_safe", "find_ddl_lock_findings"]
 
@@ -135,6 +137,7 @@ def _end_quoted(src: str, i: int, quote: str, escapes: bool = False) -> int:
     return len(src)
 
 
+@functools.lru_cache(maxsize=4)  # a file without psql commands is asked about twice
 def _mask(src: str) -> str:
     """*src* with comments, string-literal contents and dollar-quoted bodies blanked; same length, newlines kept (so offsets map to lines)."""
     out = list(src)
@@ -241,7 +244,7 @@ def _line(src: str, offset: int) -> int:
     return src.count("\n", 0, offset) + 1
 
 
-def _tiny(table: str, tiny: Mapping[str, str]) -> bool:
+def _tiny(table: str, tiny: Collection[str]) -> bool:
     bare = table.rsplit(".", 1)[-1]
     return table in tiny or bare in tiny
 
@@ -286,7 +289,7 @@ def _lock_timeout_findings(rel: str, src: str, live: list[_Stmt], cmd: list[_Stm
     ]
 
 
-def _constraint_findings(rel: str, cmd: list[_Stmt], cmd_src: str, created: set[str], tiny: Mapping[str, str]) -> list[Finding]:
+def _constraint_findings(rel: str, cmd: list[_Stmt], cmd_src: str, created: set[str], tiny: Collection[str]) -> list[Finding]:
     out: list[Finding] = []
     for s in cmd:
         am = _ALTER_TABLE.match(s.flat)
@@ -356,7 +359,7 @@ def _begin_block_findings(rel: str, src: str, live: list[_Stmt]) -> list[Finding
     return out
 
 
-def _plain_index_findings(rel: str, cmd: list[_Stmt], cmd_src: str, created: set[str], tiny: Mapping[str, str]) -> list[Finding]:
+def _plain_index_findings(rel: str, cmd: list[_Stmt], cmd_src: str, created: set[str], tiny: Collection[str]) -> list[Finding]:
     out: list[Finding] = []
     for s in cmd:
         im = _CREATE_INDEX.match(s.flat)
@@ -378,7 +381,7 @@ def _plain_index_findings(rel: str, cmd: list[_Stmt], cmd_src: str, created: set
     return out
 
 
-def _file_findings(rel: str, src: str, tiny: Mapping[str, str], rewrites: bool, volatile: tuple[str, ...]) -> list[Finding]:
+def _file_findings(rel: str, src: str, tiny: Collection[str], rewrites: bool, volatile: tuple[str, ...]) -> list[Finding]:
     live_masked = _blank_meta_commands(_mask(src))
     cmd_src = _with_pasteable_commands(src)
     cmd_masked = _blank_meta_commands(_mask(cmd_src))
@@ -412,7 +415,7 @@ def _rewrite_reason(clause: str, call: "Optional[re.Pattern[str]]") -> Optional[
     return None
 
 
-def _rewrite_findings(rel: str, src: str, live: list[_Stmt], tiny: Mapping[str, str], volatile: tuple[str, ...]) -> list[Finding]:
+def _rewrite_findings(rel: str, src: str, live: list[_Stmt], tiny: Collection[str], volatile: tuple[str, ...]) -> list[Finding]:
     call = re.compile(r"(?i)\b(" + "|".join(re.escape(f) for f in volatile) + r")\s*\(") if volatile else None
     out: list[Finding] = []
     for s in live:
@@ -493,20 +496,13 @@ def find_ddl_lock_findings(
     files: list[Path] = []
     for d in sql_dirs:
         files.extend(iter_files(base / d, ("*.sql",), use_git=use_git))
-    out: list[Finding] = []
-    problems: list[str] = []
-    read = 0
-    scanned: set[str] = set()
-    for path in sorted(set(files)):
-        rel = relative_posix(path, base)
-        scanned.add(rel)
-        try:
-            src = read_source(path)
-        except SourceReadError as exc:
-            problems.append(f"{rel}:{(exc.line if exc.line is not None else 1)}: {exc.kind}: {exc.message}")
-            continue
-        read += 1
-        out.extend(_file_findings(rel, src, tiny, check_rewrites, volatile))
+    files = sorted(set(files))
+    tiny_names = frozenset(tiny)
+    found, unread = facts_of_texts(files, lambda rel, src: list(_file_findings(rel, src, tiny_names, check_rewrites, volatile)), base, read=read_source)
+    out = [finding for _, own in found for finding in own]
+    problems = [f"{p.rel}:{p.line}: {p.kind}: {p.message}" for p in unread]
+    read = len(found)
+    scanned = {relative_posix(path, base) for path in files}
     if read < min_files:
         extra = f" ({len(problems)} more could not be read)" if problems else ""
         raise EmptyScanError(

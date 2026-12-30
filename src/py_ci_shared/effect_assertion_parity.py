@@ -44,18 +44,22 @@ from ._core.outcome import entries_word
 
 import ast
 import logging
+import os
 import re
 from collections.abc import Collection, Iterable, Iterator, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Optional, cast
 
 from ._core import DEFAULT_EXCLUDE, ImportAliases, SourceError, iter_files, nodes_of, parse_file, read_source, relative_posix, resolve_relative
+from ._core.lockstep import in_step, once_in_step
 from ._core.node_index import child_nodes, import_statements
 from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.scan import ParsedFile, ScanResult, _collection_paused
 from ._core.shared_helpers import final_name, is_test_path, text_of, value_behind
 from ._core.sql_text import sql_text
+from ._core.visit_cache import cache_enabled, remembered_over
+from ._effect_helpers import Known, Told, add_to, helpers_of, told_by
 from ._effect_inspections import BEFORE_ANY_CALL, DRIVERS, Helpers, SuiteFile, opens_a_database
 
 logger = logging.getLogger(__name__)
@@ -320,6 +324,14 @@ def _own_code(cls: ast.ClassDef) -> "Iterator[ast.AST]":
             stack.extend(child_nodes(node))
 
 
+def _spelled_in_code(tree: ast.Module) -> "set[str]":
+    """The names by which a call of the file can reach a function: a comment or a docstring that says ``commit`` has none."""
+    spelled = {node.attr for node in nodes_of(tree, ast.Attribute)} | {node.id for node in nodes_of(tree, ast.Name)}
+    spelled.update(alias.name.rpartition(".")[2] for node in import_statements(tree) for alias in node.names)
+    spelled.update(node.value for node in nodes_of(tree, ast.Constant) if isinstance(node.value, str))
+    return spelled
+
+
 def _performs(path: Path, effects: Sequence[str], *, repo_root: Optional[Path] = None, tree: Optional[ast.Module] = None) -> set[str]:
     """Effects this module performs, as method calls: ``conn.commit()``, ``cur.execute(sql)``.
 
@@ -344,6 +356,8 @@ def _performs(path: Path, effects: Sequence[str], *, repo_root: Optional[Path] =
         tree = _tree(path)
         if tree is None:
             return set()
+    if _spelled_in_code(tree).isdisjoint(effects):
+        return set()
     performed = _Performed(tree, path, effects, repo_root)
     return {effect for node in nodes_of(tree, ast.Call) for effect in performed.of(node)}
 
@@ -391,7 +405,7 @@ def _pytest_collects(path: Path, tree: Optional[ast.Module] = None) -> bool:
 _LOOKS = ("assert_", *BEFORE_ANY_CALL)
 
 
-def _helpers(repo_root: Path, effects: Sequence[str], parse: _Parser, seen: "Optional[_Seen]" = None) -> Helpers:
+def _helpers(repo_root: Path, effects: Sequence[str], parse: _Parser) -> Helpers:
     """What the modules that are no tests look at for the tests that call them, and which of their functions open a real database.
 
     A suite that grows past a handful of effect tests extracts its session doubles and its statement
@@ -408,9 +422,8 @@ def _helpers(repo_root: Path, effects: Sequence[str], parse: _Parser, seen: "Opt
     The test files are parsed here too: build_import_map drops a test it cannot parse
     without a word (no imports, no edge), so a broken test would vanish from the map instead of failing.
     """
-    helpers = Helpers()
-    files: "list[tuple[Path, str, bool]]" = [] if seen is None else seen.helper_files
-    for path in _py_files(repo_root) if seen is None else ():
+    files: "list[tuple[Path, str, bool]]" = []
+    for path in _py_files(repo_root):
         tree = parse(path)
         if tree is None or _pytest_collects(path, tree):
             continue
@@ -418,6 +431,11 @@ def _helpers(repo_root: Path, effects: Sequence[str], parse: _Parser, seen: "Opt
         # an inspection is an attribute named assert_* or one of the records: a module whose text has neither has no helper (3,974 of mlframe's 3,983)
         if is_test_path(rel) or _spells(path, _LOOKS):
             files.append((path, rel, is_test_path(rel)))
+    return _looked_through(files, effects, parse)
+
+
+def _looked_through(files: "Sequence[tuple[Path, str, bool]]", effects: Sequence[str], parse: _Parser) -> Helpers:
+    helpers = Helpers()
     known = -1
     while known != helpers.facts():  # a conftest.py may call a helper of a file that comes after it
         known = helpers.facts()
@@ -497,18 +515,16 @@ def _detect_layout(repo_root: Path, package_name: str, src_dir: str) -> tuple[st
     return package_name, src_dir
 
 
-def _dotted_module_name(path: Path, repo_root: Path) -> str:
-    rel = path.relative_to(repo_root).with_suffix("")
-    parts = list(rel.parts)
-    if parts and parts[-1] == "__init__":
-        parts.pop()
-    return ".".join(parts)
+def _dotted_module_name(rel: str) -> str:
+    """The dotted name of a ``.py`` file at *rel* below the repository."""
+    parts = rel[: -len(".py")].split("/")
+    return ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
 
 
-def _modules_by_name(sources: Sequence[Path], repo_root: Path, package_name: str, src_dir: str) -> dict[str, Path]:
+def _modules_by_name(sources: Mapping[Path, str], package_name: str, src_dir: str) -> dict[str, Path]:
     by_module: dict[str, Path] = {}
-    for path in sources:
-        flat = _dotted_module_name(path, repo_root)
+    for path, rel in sources.items():
+        flat = _dotted_module_name(rel)
         by_module[flat] = path
         if package_name:
             by_module[f"{package_name}.{flat}" if flat else package_name] = path
@@ -546,23 +562,30 @@ def build_import_map(repo_root: Path, *, package_name: str = "", src_dir: str = 
     findings. Detection makes the default correct; an explicit argument still wins. A src directory holding several
     packages maps every one of them.
     """
+    seen = _seen_in_a_pass(repo_root, DEFAULT_EFFECTS)
     with _collection_paused():  # every module a test reaches is parsed and kept: the collector would only walk the trees just built (as scan_python and the code audit do)
-        return _import_map(repo_root, package_name, src_dir)
+        return _import_map(repo_root, package_name, src_dir, seen)
 
 
-def _package_of_test(test: Path, repo_root: Path, package_name: str) -> str:
+def _root_package(repo_root: Path, package_name: str) -> "tuple[str, ...]":
+    """What the dotted names of all files begin with: the name of the package when *repo_root* is one itself."""
+    return (package_name,) if (repo_root / "__init__.py").is_file() else ()
+
+
+def _package_of_test(test: Path, repo_root: Path, root_package: "tuple[str, ...]") -> str:
     """The package of a test file, which its relative imports start from: ``pkg.tests`` for ``pkg/tests/test_store.py``."""
-    parts = test.parent.relative_to(repo_root).parts
-    return ".".join([package_name, *parts] if (repo_root / "__init__.py").is_file() else parts)
+    return ".".join([*root_package, *test.parent.relative_to(repo_root).parts])
 
 
 def _import_map(repo_root: Path, package_name: str, src_dir: str, seen: "Optional[_Seen]" = None) -> _ImportMap:
     """*seen* is what a walk over the repository already read from its files; without it they are read here, as far as a test reaches them."""
     package_name, src_dir = _detect_layout(repo_root, package_name, src_dir)
     files = _py_files(repo_root) if seen is None else seen.files
-    sources = [p for p in files if "tests" not in p.relative_to(repo_root).parts]
+    # the text of each file below the repository, once: ``relative_to`` takes 40 us, and every file is asked for its place several times
+    rels = {path: relative_posix(path, repo_root) for path in files}
+    sources = [path for path, rel in rels.items() if "tests" not in rel.split("/")]
     tests = [p for p in files if (_pytest_collects(p) if seen is None else p in seen.collected)]
-    by_module = _modules_by_name(sources, repo_root, package_name, src_dir)
+    by_module = _modules_by_name({path: rels[path] for path in sources}, package_name, src_dir)
 
     records: "MutableMapping[Path, list[_ImportRecord]]" = {} if seen is None else seen.records
 
@@ -584,25 +607,19 @@ def _import_map(repo_root: Path, package_name: str, src_dir: str, seen: "Optiona
             found = own_edges[name] = {i for i in _names_from_records(records_of(path), package_of(name, path)) if i in by_module}
         return found
 
-    rel_posix: dict[Path, str] = {}  # a path's repo-relative text, computed once: a test reaches hundreds of modules, and relative_to is 20 us a call
-
-    def rel_of(path: Path) -> str:
-        text = rel_posix.get(path)
-        if text is None:
-            text = rel_posix[path] = path.relative_to(repo_root).as_posix()
-        return text
-
     hits: dict[str, set[str]] = {}
+    root_package = _root_package(repo_root, package_name)
+    place_of = {name: rels[path] for name, path in by_module.items()}
     for test in tests:
-        package = _package_of_test(test, repo_root, package_name)
+        package = ".".join([*root_package, *rels[test].split("/")[:-1]])
         reached = {i for i in _names_from_records(records_of(test), package) if i in by_module}
         reached |= {n for m in list(reached) for n in own_edges_of(m)}
-        test_rel = rel_of(test)
+        test_rel = rels[test]
         for name in reached:
-            hits.setdefault(rel_of(by_module[name]), set()).add(test_rel)
+            hits.setdefault(place_of[name], set()).add(test_rel)
     import_map = _ImportMap({source: sorted(found) for source, found in sorted(hits.items())})
     collected = set(tests)
-    import_map.unreached = tuple(rel_of(p) for p in sources if p not in collected and rel_of(p) not in hits and _is_production(rel_of(p)))
+    import_map.unreached = tuple(rels[p] for p in sources if p not in collected and rels[p] not in hits and _is_production(rels[p]))
     return import_map
 
 
@@ -651,20 +668,22 @@ def find_unasserted_effects(
     *repo_root* that cannot be parsed is reported as ``"<path>::<unparsable>"``, whether or not the map names it:
     nothing about it can be vouched for. A module of the map that does not exist below *repo_root* is reported as ``"<path>::<missing>"``.
     """
+    seen = _seen_in_a_pass(repo_root, effects)
     with _collection_paused():  # the modules and tests are parsed once and kept (a cached tree is acyclic): the collector would only walk the trees just built
-        return _unasserted_effects(repo_root, import_map, effects, allow_unparsed)
+        return _unasserted_effects(repo_root, import_map, effects, allow_unparsed, seen)
 
 
-def _suite_reader(repo_root: Path, effects: Sequence[str], parse: _Parser, seen: "Optional[_Seen]" = None) -> "Callable[[str], Optional[SuiteFile]]":
+def _suite_reader(repo_root: Path, effects: Sequence[str], parse: _Parser, known: Optional[Known] = None) -> "Callable[[str], Optional[SuiteFile]]":
     """Reads the test file at a repo-relative path, once; ``None`` for one that is not there or cannot be parsed."""
-    helpers = _helpers(repo_root, effects, parse, seen)
+    helpers = _helpers(repo_root, effects, parse) if known is None else add_to(Helpers(), known)
     suites: "dict[str, Optional[SuiteFile]]" = {}
+    root_package = _root_package(repo_root, repo_root.name)
 
     def suite_of(test: str) -> Optional[SuiteFile]:
         if test not in suites:
             path = repo_root / test
             tree = parse(path) if path.is_file() else None
-            suites[test] = None if tree is None else SuiteFile(tree, effects, helpers, _package_of_test(path, repo_root, repo_root.name) or None)
+            suites[test] = None if tree is None else SuiteFile(tree, effects, helpers, _package_of_test(path, repo_root, root_package) or None)
         return suites[test]
 
     return suite_of
@@ -673,15 +692,35 @@ def _suite_reader(repo_root: Path, effects: Sequence[str], parse: _Parser, seen:
 def _unasserted_effects(
     repo_root: Path, import_map: Mapping[str, Sequence[str]], effects: Sequence[str], allow_unparsed: bool, seen: "Optional[_Seen]" = None
 ) -> dict[str, str]:
+    unreached = getattr(import_map, "unreached", ())
+    if seen is None:
+        modules: "dict[str, Sequence[str]]" = {**{module: () for module in unreached if _spells(repo_root / module, effects)}, **import_map}
+        return _problems(repo_root, tuple(sorted(modules.items())), effects, allow_unparsed)
+    # the walk judged every module: only those with an effect, and the tests that import them, are read again, and that only when one of them has changed
+    there = {relative_posix(path, repo_root): path for path in seen.files}
+    modules = {module: () for module in unreached if module in seen.effectful}
+    modules.update((module, tuple(tests)) for module, tests in import_map.items() if module in seen.effectful or module not in there)
+    judged, wanted, broken = tuple(sorted(modules.items())), tuple(effects), tuple(sorted(seen.unparsed.items()))
+    helpers = helpers_of(seen.helper_files, wanted, repo_root) if judged else Known()
+    read = dict.fromkeys(there[rel] for module, tests in judged for rel in (module, *tests) if rel in there)
+    return remembered_over(list(read), lambda: _problems(repo_root, judged, wanted, allow_unparsed, helpers, broken), repo_root)
+
+
+def _problems(
+    repo_root: Path,
+    modules: "Sequence[tuple[str, Sequence[str]]]",
+    effects: Sequence[str],
+    allow_unparsed: bool,
+    helpers: Optional[Known] = None,
+    unparsed: "Iterable[tuple[str, str]]" = (),
+) -> dict[str, str]:
+    """What is wrong with *modules*, each with the tests that import it. *helpers* and *unparsed* are what a walk over the repository found."""
     parse = _Parser(repo_root)
-    unreached = {module: () for module in getattr(import_map, "unreached", ()) if (_spells(repo_root / module, effects) if seen is None else module in seen.effectful)}
-    if seen is not None:  # the walk judged every module: only those with an effect, and the tests that import them, are read again
-        parse.unparsed.update(seen.unparsed)
-        import_map = {module: tests for module, tests in import_map.items() if module in seen.effectful}
-    suite_of = _suite_reader(repo_root, effects, parse, seen) if seen is None or unreached or import_map else lambda _test: None
+    parse.unparsed.update(unparsed)
+    suite_of = _suite_reader(repo_root, effects, parse, helpers)
     problems: dict[str, str] = {}
 
-    for module, tests in sorted({**unreached, **import_map}.items()):
+    for module, tests in modules:
         module_path = repo_root / module
         if not module_path.is_file():
             problems[f"{module}::<missing>"] = f"{module} is in the import map and is no file below {repo_root}, so nothing about it was checked"
@@ -758,12 +797,12 @@ def _fail_on_new(found: Mapping[str, str], accepted: Iterable[str]) -> None:
 class _Seen:
     """What one walk over a repository keeps of its files for :func:`assert_repo_effects_are_asserted`: no tree and no source."""
 
-    files: "list[Path]"
+    files: "list[Path]" = field(default_factory=list)
     collected: "set[Path]" = field(default_factory=set)
     records: "MutableMapping[Path, list[_ImportRecord]]" = field(default_factory=LateDict)
     #: The modules, relative to the repository, that perform an effect.
     effectful: "set[str]" = field(default_factory=set)
-    helper_files: "list[tuple[Path, str, bool]]" = field(default_factory=list)
+    helper_files: "list[Told]" = field(default_factory=list)
     unparsed: "dict[str, str]" = field(default_factory=dict)
 
 
@@ -778,7 +817,28 @@ def _repo_check(
     allow_unparsed: bool = False,
 ) -> FileCheck:
     repo_root = Path(repo_root)
-    seen = _Seen(_py_files(repo_root))
+
+    def judge(seen: _Seen) -> int:
+        import_map = _import_map(repo_root, package_name, src_dir, seen)
+        _check_floor(import_map, min_modules)
+        _fail_on_new(_unasserted_effects(repo_root, import_map, effects, allow_unparsed, seen), accepted)
+        return len(import_map)
+
+    return _look_check(repo_root, effects).then(judge)
+
+
+def _seen_in_a_pass(repo_root: Path, effects: Sequence[str]) -> "Optional[_Seen]":
+    """What the files of the repository say, which are remembered for the next run. None where they are not, for a call by itself: that reads only what a test reaches."""
+    if not (in_step() or cache_enabled()):
+        return None
+    effects = tuple(effects)
+    return once_in_step(("effect_assertion_parity.seen", os.fspath(repo_root), effects), lambda: cast(_Seen, run_check(_look_check(Path(repo_root), effects))))
+
+
+def _look_check(repo_root: Path, effects: Sequence[str]) -> FileCheck:
+    files = _py_files(repo_root)
+    seen = _Seen()  # it gets the list at the end: a visit that holds the names of all files is another one as soon as there is a new file
+    effects = tuple(effects)
 
     def visit(parsed: ParsedFile) -> None:
         path, tree, rel = parsed.path, parsed.tree, relative_posix(parsed.path, repo_root)
@@ -786,25 +846,23 @@ def _repo_check(
         if _pytest_collects(path, tree):
             seen.collected.add(path)
         elif is_test_path(rel) or any(word in parsed.source for word in _LOOKS):
-            seen.helper_files.append((path, rel, is_test_path(rel)))
-        if any(effect in parsed.source for effect in effects) and _performs(path, effects, repo_root=repo_root, tree=tree):
+            seen.helper_files.append(told_by(path, rel, tree, parsed.words, effects, beside_tests=is_test_path(rel)))
+        if not parsed.words.isdisjoint(effects) and _performs(path, effects, repo_root=repo_root, tree=tree):
             seen.effectful.add(rel)
 
-    def finish(scan: ScanResult) -> int:
+    def finish(scan: ScanResult) -> _Seen:
         for bad in scan.unparsed:
             path = Path(bad.path)
             seen.records[path] = []
             seen.unparsed[relative_posix(path, repo_root)] = f"{bad.kind} at line {bad.line or 1}: {bad.message}"
             if _pytest_collects(path):
                 seen.collected.add(path)
-        position = {path: number for number, path in enumerate(seen.files)}
-        seen.helper_files.sort(key=lambda helper: position[helper[0]])  # the listing order, whatever order the walk took
-        import_map = _import_map(repo_root, package_name, src_dir, seen)
-        _check_floor(import_map, min_modules)
-        _fail_on_new(_unasserted_effects(repo_root, import_map, effects, allow_unparsed, seen), accepted)
-        return len(import_map)
+        seen.files = files
+        position = {path: number for number, path in enumerate(files)}
+        seen.helper_files.sort(key=lambda helper: position[helper.path])  # the listing order, whatever order the walk took
+        return seen
 
-    return FileCheck(seen.files, visit, finish, rel_root=repo_root, min_files=0)
+    return FileCheck(files, visit, finish, rel_root=repo_root, min_files=0)
 
 
 @checked_per_file(_repo_check, weight=4)

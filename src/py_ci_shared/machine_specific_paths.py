@@ -36,12 +36,11 @@ from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core.node_index import docstring_ids
+from ._core.node_index import docstring_ids, nodes_of
 from ._core import Finding, ParsedFile, SourceProblem
-from ._core.node_index import walk as _fast_walk
 from ._core.source import source_lines, text_lines
 from ._core.markers import has_marker, own_lines
-from ._gate_report import TextFile, read_text_corpus, report, skip_set
+from ._gate_report import report, skip_set, text_facts
 from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.scan import ScanResult
 from ._gate_report import tree_check
@@ -119,7 +118,7 @@ def _literal_texts(tree: ast.AST) -> dict[int, str]:
     its own instead goes over every subtree again and is quadratic on a long chain.
     """
     out: dict[int, str] = {}
-    for node in reversed(list(_fast_walk(tree))):
+    for node in reversed(nodes_of(tree, ast.Constant, ast.BinOp)):
         if isinstance(node, ast.Constant):
             if isinstance(node.value, str):
                 out[id(node)] = node.value
@@ -138,9 +137,9 @@ def _python_findings(parsed: ParsedFile, allow: Sequence[re.Pattern[str]]) -> li
     out: list[Finding] = []
     seen: set[tuple[int, str, str]] = set()
     texts = _literal_texts(parsed.tree)
-    for node in _fast_walk(parsed.tree):
+    for node in nodes_of(parsed.tree, ast.Constant, ast.BinOp):
         text = texts.get(id(node))
-        if text is None or id(node) in docstrings or not isinstance(node, (ast.Constant, ast.BinOp)):
+        if text is None or id(node) in docstrings:
             continue
         for offset, rule, shown in _hits(text, allow):
             line = node.lineno + text.count("\n", 0, offset)
@@ -231,19 +230,19 @@ def _line_numbers_at(offsets: "list[int]", lines_with_ends: "Sequence[str]") -> 
     return sorted({bisect_right(starts, offset) for offset in offsets})
 
 
-def _config_findings(tf: TextFile, allow: Sequence[re.Pattern[str]]) -> list[Finding]:
+def _config_findings(rel: str, text: str, allow: Sequence[re.Pattern[str]]) -> list[Finding]:
     out: list[Finding] = []
-    offsets = _candidate_offsets(tf.text)
+    offsets = _candidate_offsets(text)
     if not offsets:
         return out  # nearly every file: the lines are cut only for a file that has a candidate
-    candidates = _line_numbers_at(offsets, source_lines(tf.text))
-    lines = text_lines(tf.text)
+    candidates = _line_numbers_at(offsets, source_lines(text))
+    lines = text_lines(text)
     for number in candidates:
         raw = lines[number - 1]
         if has_marker(lines, MARKER, number, bare=True):
             continue
-        for _, rule, shown in _hits(_strip_config_comment(raw), allow, workflow=tf.rel.startswith(_WORKFLOW_DIR)):
-            out.append(_finding(tf.rel, number, rule, shown))
+        for _, rule, shown in _hits(_strip_config_comment(raw), allow, workflow=rel.startswith(_WORKFLOW_DIR)):
+            out.append(_finding(rel, number, rule, shown))
     return out
 
 
@@ -257,7 +256,7 @@ def _collect_check(
     use_git: Optional[bool],
 ) -> FileCheck:
     skip = skip_set(skip_dir_names, include_tests=include_tests)
-    allowed = [re.compile(a) for a in allow]
+    allowed = tuple(re.compile(a) for a in allow)
     findings: list[Finding] = []
 
     def visit(parsed: ParsedFile) -> None:
@@ -268,10 +267,10 @@ def _collect_check(
         problems = list(scan.unparsed)
         count = scan.parsed_count
         if config_patterns:
-            corpus = read_text_corpus(root, patterns=config_patterns, skip=skip, use_git=use_git)
-            findings += [f for tf in corpus.files for f in _config_findings(tf, allowed)]
-            problems += corpus.unreadable
-            count += len(corpus.files)
+            files, unreadable = text_facts(root, lambda rel, text: _config_findings(rel, text, allowed), patterns=config_patterns, skip=skip, use_git=use_git)
+            findings += [finding for _, own in files for finding in own]
+            problems += unreadable
+            count += len(files)
         return sorted(findings, key=lambda f: (f.path, f.line, f.rule)), count, problems
 
     return tree_check(root, visit, finish, skip=skip, use_git=use_git)

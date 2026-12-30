@@ -39,6 +39,7 @@ import re
 from collections.abc import Iterable
 from typing import Optional
 
+from ._core.node_index import nodes_of
 from ._core import ImportAliases, child_nodes
 from ._core.node_index import walk as _fast_walk
 from ._core.call_names import call_name as _call_name
@@ -105,7 +106,7 @@ def _num(node: ast.AST) -> float | None:
 
 def _wide_literal_range(test: ast.AST) -> bool:
     """``lo < x < hi`` (or ``<=``) with literal ``lo``/``hi`` spanning a factor of 20, or from <= 0 to >= 10."""
-    for node in _fast_walk(test):
+    for node in nodes_of(test, ast.Compare):
         if not (isinstance(node, ast.Compare) and len(node.ops) == 2):
             continue
         if all(isinstance(o, (ast.Lt, ast.LtE)) for o in node.ops):
@@ -132,7 +133,7 @@ def _is_min_max_call(node: ast.AST) -> bool:
 
 def _envelope_assert(test: ast.AST) -> bool:
     """``a.min() > k * b.min()`` / ``a.max() < k * b.max()``: both sides a min/max, one scaled by a literal."""
-    for node in _fast_walk(test):
+    for node in nodes_of(test, ast.Compare):
         if not (isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], (ast.Gt, ast.GtE, ast.Lt, ast.LtE))):
             continue
         left, right = node.left, node.comparators[0]
@@ -160,11 +161,11 @@ def _median_is_the_only_check(func: ast.FunctionDef | ast.AsyncFunctionDef) -> b
     ``assert`` that is not itself a median) is a canary or precondition -- "this fixture does amplify" -- not the
     round-trip's pass/fail criterion; only a median that is the SOLE verdict passes while half the rows are wrong.
     """
-    median_asserts = [n for n in _fast_walk(func) if isinstance(n, ast.Assert) and _median_error(n.test)]
+    median_asserts = [n for n in nodes_of(func, ast.Assert) if isinstance(n, ast.Assert) and _median_error(n.test)]
     if not median_asserts:
         return False
-    other_asserts = [n for n in _fast_walk(func) if isinstance(n, ast.Assert) and not _median_error(n.test) and _checks_elements(n.test)]
-    assert_calls = [n for n in _fast_walk(func) if isinstance(n, ast.Call) and _call_name(n).startswith("assert_")]
+    other_asserts = [n for n in nodes_of(func, ast.Assert) if isinstance(n, ast.Assert) and not _median_error(n.test) and _checks_elements(n.test)]
+    assert_calls = [n for n in nodes_of(func, ast.Call) if isinstance(n, ast.Call) and _call_name(n).startswith("assert_")]
     return not other_asserts and not assert_calls
 
 
@@ -208,7 +209,7 @@ def _len_nonempty_target(test: ast.AST) -> Optional[ast.expr]:
 
 def _nonempty_only_assert(func: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     """The function's SOLE assertion is a non-emptiness check: true for any bad-but-present result too."""
-    asserts = [n for n in _fast_walk(func) if isinstance(n, ast.Assert)]
+    asserts = [n for n in nodes_of(func, ast.Assert) if isinstance(n, ast.Assert)]
     return len(asserts) == 1 and _len_nonempty_target(asserts[0].test) is not None
 
 
@@ -267,7 +268,7 @@ def _computed_names(computing: Iterable[ast.AST]) -> set[str]:
             targets.append(node.target)
         elif isinstance(node, (ast.With, ast.AsyncWith)):
             targets.extend(item.optional_vars for item in node.items if item.optional_vars is not None)
-    return {n.id for t in targets for n in _fast_walk(t) if isinstance(n, ast.Name)}
+    return {n.id for t in targets for n in nodes_of(t, ast.Name) if isinstance(n, ast.Name)}
 
 
 def _identifier_parts(test: ast.AST) -> set[str]:
@@ -319,7 +320,7 @@ def shape_reasons(func: ast.FunctionDef | ast.AsyncFunctionDef, *, aliases: Opti
     unknown = sorted(set(extra) - OPT_IN_SHAPES)
     if unknown:
         raise ValueError(f"unknown extra_shapes {unknown}; the opt-in shapes are {sorted(OPT_IN_SHAPES)}")
-    asserts = [n.test for n in _fast_walk(func) if isinstance(n, ast.Assert)]
+    asserts = [n.test for n in nodes_of(func, ast.Assert) if isinstance(n, ast.Assert)]
     out: list[str] = []
     if any(_wide_literal_range(t) for t in asserts):
         out.append("wide-literal-range")

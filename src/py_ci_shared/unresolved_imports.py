@@ -20,6 +20,8 @@ with the skip recorded so a reader can tell "checked and clean" from "not checke
 from __future__ import annotations
 
 import ast
+import functools
+from ._core.corpus import _prefix_relative
 from ._core.packed import LateDict
 from ._core.ast_try import TRY_NODES
 from ._core.unparse import unparse_stable
@@ -29,6 +31,7 @@ from typing import Any, NamedTuple, Optional, cast
 
 from ._core import DEFAULT_EXCLUDE, ImportAliases, ParsedFile, ScanResult, SourceError, child_nodes, iter_files, nodes_of, parse_source, tree_memo
 from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.node_index import tree_cached
 from ._core.node_index import walk as _fast_walk
 from ._core.shared_helpers import argument, stored_targets, value_behind
 from ._core.source import resolve_cached
@@ -70,6 +73,7 @@ def _module_scope_nodes(tree: ast.Module) -> "list[ast.AST]":
     return tree_memo(tree, "unresolved_imports.module_scope_nodes", lambda: list(_module_level_nodes(tree.body)))
 
 
+@tree_cached
 def _is_dynamic_module(tree: ast.Module) -> bool:
     """Does the module build names at import time in a way a parse cannot see? A module-level ``__getattr__`` (a ``def``, an import, or
     ``__getattr__, __dir__, __all__ = lazy.attach(...)``), a write into ``globals()``, ``vars()`` or ``locals()`` outside a function, an ``exec`` at import
@@ -77,8 +81,13 @@ def _is_dynamic_module(tree: ast.Module) -> bool:
     if "__getattr__" in _module_names(tree):
         return True
     for node in _module_scope_nodes(tree):
-        if _is_dynamic_call(node, tree) if isinstance(node, ast.Call) else any(_is_unseen_name(target, tree) for target in stored_targets(node)):
-            return True
+        if node.__class__ is ast.Call:
+            if _is_dynamic_call(node, tree):  # type: ignore[arg-type]
+                return True
+        else:
+            for target in stored_targets(node):
+                if target.__class__ is not ast.Name and _is_unseen_name(target, tree):
+                    return True
     return False
 
 
@@ -120,10 +129,17 @@ def _is_dynamic_call(node: ast.Call, tree: ast.Module) -> bool:
     return bool(name == "setattr" and node.args and ("sys.modules" in unparse_stable(node.args[0]) or _is_this_module(node.args[0], tree)))
 
 
-def _star_import_sources(tree: ast.Module, importing: str, *, is_package: bool) -> list[str | None]:
-    """The dotted module of every module-level ``from X import *`` (None when a relative import cannot be resolved)."""
+class _Star(NamedTuple):
+    """The source of one ``from X import *`` as it is written."""
+
+    level: int
+    module: "str | None"
+
+
+def _star_imports(tree: ast.Module) -> "list[_Star]":
+    """The source of every module-level ``from X import *``."""
     return [
-        _resolve_relative(importing, node, is_package=is_package)
+        _Star(node.level, node.module)
         for node in _module_scope_nodes(tree)
         if isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names)
     ]
@@ -154,15 +170,16 @@ class _FileNames(NamedTuple):
 
     dynamic: bool
     names: "set[str]"
-    stars: "list[str | None]"
+    stars: "list[_Star]"
     literal_all: "set[str] | None"
 
 
-def _file_names(tree: ast.Module, dotted: str, *, is_package: bool) -> _FileNames:
+def _file_names(tree: ast.Module) -> _FileNames:
+    """It does not ask what the module is called: that hangs on the list of all files, and one new file would have every file read again."""
     return _FileNames(
         _is_dynamic_module(tree),
         set(_module_names(tree)),  # a copy: the memoised set is shared by every reader of this unchanged tree
-        _star_import_sources(tree, dotted, is_package=is_package),
+        _star_imports(tree),
         _literal_dunder_all(tree),
     )
 
@@ -178,6 +195,7 @@ class ModuleIndex:
         self._star_sources: dict[str, list[str | None]] = {}
         self._literal_all: dict[str, set[str]] = {}
         self._package_roots = [Path(p) for p in (package_roots or roots)]
+        self._dotted_names: dict[Path, Optional[str]] = {}
         self._resolved_roots: Optional[list[Path]] = None  # resolved once, not once per file and root
         #: ``(path, "line: kind: message")`` for every file under the roots that could not be read or parsed. Its
         #: module is known to exist but its names are not, so imports from it are not judged.
@@ -212,7 +230,7 @@ class ModuleIndex:
         except SourceError as exc:
             self._add_unparsed(path, dotted, f"{(exc.line if exc.line is not None else 1)}: {exc.kind}: {exc.message}")
             return
-        self._add(path, dotted, _file_names(tree, dotted, is_package=path.name == "__init__.py"))
+        self._add(path, dotted, _file_names(tree))
 
     def _add_unparsed(self, path: Path, dotted: str, detail: str) -> None:
         if path.name == "__init__.py":
@@ -229,7 +247,8 @@ class ModuleIndex:
         # A COPY: the submodule pass of :meth:`_complete` adds to it.
         self._names[dotted] = set(found.names)
         if found.stars:
-            self._star_sources[dotted] = found.stars
+            is_package = path.name == "__init__.py"
+            self._star_sources[dotted] = [_resolve_relative(dotted, star, is_package=is_package) for star in found.stars]
         if found.literal_all is not None:
             self._literal_all[dotted] = found.literal_all
 
@@ -266,17 +285,21 @@ class ModuleIndex:
 
     def _dotted(self, path: Path) -> str | None:
         """The dotted module name for a file, relative to whichever package root contains it."""
+        if path not in self._dotted_names:
+            self._dotted_names[path] = self._name_below_a_root(path)
+        return self._dotted_names[path]
+
+    def _name_below_a_root(self, path: Path) -> str | None:
         if self._resolved_roots is None:
             self._resolved_roots = [Path(base).resolve() for base in self._package_roots]
         resolved: Optional[Path] = None
         for base in self._resolved_roots:
             if resolved is None:
                 resolved = resolve_cached(path)  # the file is resolved on first use, so a run with no roots makes no call
-            try:
-                rel = resolved.relative_to(base)
-            except ValueError:
+            quick = _prefix_relative(str(resolved), str(base))
+            if quick is None and not resolved.is_relative_to(base):
                 continue
-            parts = list(rel.parts)
+            parts = quick.split("/") if quick is not None else list(resolved.relative_to(base).parts)
             if parts[-1] == "__init__.py":
                 parts = parts[:-1]
             else:
@@ -382,7 +405,7 @@ def _bound_names(tree: ast.Module) -> set[str]:
     return out
 
 
-def _resolve_relative(importing: str, node: "ast.ImportFrom | _Import", *, is_package: bool) -> str | None:
+def _resolve_relative(importing: str, node: "ast.ImportFrom | _Import | _Star", *, is_package: bool) -> str | None:
     """The absolute dotted target of a possibly-relative ImportFrom, or None if it escapes the tree.
 
     `level=1` means "the package this module lives in". For a package's own ``__init__`` that IS the
@@ -405,7 +428,12 @@ def _resolve_relative(importing: str, node: "ast.ImportFrom | _Import", *, is_pa
 
 def _under_prefix(target: str, prefixes: "tuple[str, ...]") -> bool:
     """*target* is one of *prefixes* or a module below one: ``pkg`` covers ``pkg.a``, never ``pkg_other``."""
-    return any(target == p or target.startswith(p.rstrip(".") + ".") for p in prefixes)
+    return target in prefixes or target.startswith(_with_a_dot(prefixes))
+
+
+@functools.lru_cache(maxsize=64)
+def _with_a_dot(prefixes: "tuple[str, ...]") -> "tuple[str, ...]":
+    return tuple(prefix.rstrip(".") + "." for prefix in prefixes)
 
 
 class _Import(NamedTuple):
@@ -432,7 +460,7 @@ def _imports_of(parsed: ParsedFile) -> "list[_Import]":
 
 def _judge_import(path: Path, node: _Import, index: "ModuleIndex", importing: str, prefixes: "tuple[str, ...]") -> str | None:
     """One `from X import Y`, judged. Returns a problem line or None."""
-    target = _resolve_relative(importing, node, is_package=index.is_package(importing))
+    target = _resolve_relative(importing, node, is_package=index.is_package(importing)) if node.level else node.module
     if not target or not _under_prefix(target, prefixes):
         return None
     if node.guarded:
@@ -503,9 +531,7 @@ def _index_check(index: ModuleIndex, roots: Sequence[Path]) -> FileCheck:
     found: "LateDict[Path, _FileNames]" = LateDict()
 
     def visit(parsed: ParsedFile) -> None:
-        dotted = index._dotted(parsed.path)
-        if dotted is not None:
-            found[resolve_cached(parsed.path)] = _file_names(parsed.tree, dotted, is_package=parsed.path.name == "__init__.py")
+        found[resolve_cached(parsed.path)] = _file_names(parsed.tree)
 
     def finish(scan: ScanResult) -> None:
         unparsed = {resolve_cached(problem.path): problem for problem in scan.unparsed}
@@ -587,7 +613,7 @@ def _guarded_import_ids(tree: ast.Module) -> "set[int]":
     for node in nodes_of(tree, *_GUARD_TYPES):
         bodies = _guard_bodies(node, tree)
         if bodies is not None:
-            guarded.update(id(inner) for stmt in bodies for inner in _fast_walk(stmt) if isinstance(inner, ast.ImportFrom))
+            guarded.update(id(inner) for stmt in bodies for inner in nodes_of(stmt, ast.ImportFrom))
     return guarded
 
 

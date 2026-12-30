@@ -27,6 +27,7 @@ from typing import Any, Optional, Union
 
 from ._core import Finding, ParsedFile, ScanResult, iter_files, relative_posix
 from ._core.source import text_lines
+from ._gate_report import facts_of_texts
 from ._gate_run import enforce_findings
 from ._shell_blocks import parse_shell
 from .comment_repo_paths import _EMPTY_TREE
@@ -102,7 +103,7 @@ def _required(root: Path, scan: ScanResult, use_git: Optional[bool]) -> tuple[di
 _ASSIGNED = re.compile(r"\s*(?:[#;]\s*)?[A-Z][A-Z0-9_]*\s*=")
 
 
-def _claims(text: str, names: dict[str, str]) -> list[tuple[int, str, str]]:
+def _claims(text: str, names: frozenset[str]) -> list[tuple[int, str, str]]:
     out: list[tuple[int, str, str]] = []
     last: Optional[tuple[int, str]] = None
     pending: list[tuple[int, str]] = []
@@ -137,9 +138,11 @@ def _scan(root: Path, use_git: Optional[bool]) -> tuple[list[Finding], ScanResul
     names, read = _required(root, scan, use_git)
     scan.files.extend(ParsedFile(p, relative_posix(p, root), _EMPTY_TREE, "") for p in read)
     findings: list[Finding] = []
-    for path in iter_files(root, DOCUMENTS, use_git=use_git) if names else ():
-        rel = relative_posix(path, root)
-        for line, name, claim in _claims(scan.text_of(path, rel) or "", names):
+    demanded = frozenset(names)
+    claims, problems = facts_of_texts(iter_files(root, DOCUMENTS, use_git=use_git) if names else [], lambda _, text: _claims(text, demanded), root)
+    scan.unparsed.extend(problems)
+    for rel, own in claims:
+        for line, name, claim in own:
             message = f"says {claim!r} of {name}, without which {names[name]} does not start"
             findings.append(Finding(rel, line, RULE, message, key=f"{RULE}::{rel}::{name}"))
     return sorted(findings, key=lambda f: (f.path, f.line, f.message)), scan

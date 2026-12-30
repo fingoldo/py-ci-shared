@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS
 
 from ._todo_markers import ATTRIBUTION_RE, MARKER_LINE_RE, NOT_PRODUCTION, scan_todo_markers
 
@@ -29,7 +29,7 @@ def scan_todo_hygiene(
     for path, lineno, kw, line in scan_todo_markers(root, exclude_dirs=exclude_dirs | {".claude"}):
         if ATTRIBUTION_RE.search(line):
             continue
-        rel = path.relative_to(root).as_posix()
+        rel = _rel(path, root)
         findings.append(Finding(
             check="todo_hygiene",
             severity="Low",

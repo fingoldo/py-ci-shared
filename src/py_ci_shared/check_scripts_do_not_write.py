@@ -31,14 +31,16 @@ from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import Finding, ParsedFile, ScanResult, SourceError, SourceProblem, iter_files, parse_source, relative_posix
+from ._core import Finding, ScanResult, SourceError, SourceProblem, iter_files, parse_source, relative_posix
+from ._core.node_index import nodes_of
 from ._core.node_index import walk
 from ._core.unparse import unparse_stable
 from ._core.source import read_named_text, text_lines
 from ._core.outcome import add_note
 from ._gate_run import enforce_findings
 from ._shell_blocks import _Lexer, logical_lines
-from .comment_repo_paths import _EMPTY_TREE
+from ._core.visit_cache import facts_of_files
+from ._gate_report import text_scan_result
 
 __all__ = ["CHECK_FOLDERS", "REFRESH_FLAG", "RULE", "assert_check_scripts_do_not_write", "find_writing_checks"]
 
@@ -263,7 +265,7 @@ def _py_bindings(node: ast.AST) -> Iterator[tuple[str, Optional[ast.AST]]]:
     elif isinstance(node, ast.arg):
         yield node.arg, None
     elif isinstance(node, (ast.For, ast.comprehension)):
-        yield from ((n.id, None) for n in walk(node.target) if isinstance(n, ast.Name))
+        yield from ((n.id, None) for n in nodes_of(node.target, ast.Name))
 
 
 def _py_names(tree: ast.AST) -> dict[str, Optional[ast.AST]]:
@@ -328,27 +330,31 @@ def _py_writes(tree: ast.Module, rel: str) -> list[tuple[int, Optional[str], str
 # ------------------------------------------------------------------ the gate
 
 
+def _is_check(name: str) -> bool:
+    return name.startswith("check") and (name.endswith((".sh", ".py")) or "." not in name)
+
+
+def _writes_of(path: Path, rel: str) -> "Union[list[tuple[int, Optional[str], str]], tuple[int, str, str]]":
+    """What one check script writes, or ``(line, kind, message)`` when it cannot be read."""
+    try:
+        if rel.endswith(".py"):
+            return _py_writes(parse_source(path)[1], rel)
+        return list(_shell_writes(read_named_text(path), posixpath.dirname(rel)))
+    except SourceError as exc:
+        return (exc.line if exc.line is not None else 1), exc.kind, exc.message
+
+
 def _scan(root: Path, roots: Sequence[str], use_git: Optional[bool]) -> tuple[list[Finding], ScanResult, list[str]]:
     tracked = {relative_posix(p, root) for p in iter_files(root, ("*",), use_git=use_git)}
     folders = {posixpath.dirname(t) for t in tracked}
-    scan = ScanResult(root=root, min_files=0)
     findings: list[Finding] = []
     unreadable: list[str] = []
-    for rel in sorted(tracked):
-        name = posixpath.basename(rel)
-        if not name.startswith("check") or rel.split("/")[0] not in roots or not (name.endswith((".sh", ".py")) or "." not in name):
-            continue
-        path = root / rel
-        try:
-            if name.endswith(".py"):
-                _, tree = parse_source(path)
-                writes = _py_writes(tree, rel)
-            else:
-                writes = _shell_writes(read_named_text(path), posixpath.dirname(rel))
-        except SourceError as exc:
-            scan.unparsed.append(SourceProblem(path, rel, (exc.line if exc.line is not None else 1), exc.kind, exc.message))
-            continue
-        scan.files.append(ParsedFile(path, rel, _EMPTY_TREE, ""))
+    scripts = [rel for rel in sorted(tracked) if _is_check(posixpath.basename(rel)) and rel.split("/")[0] in roots]
+    read = dict(zip(scripts, facts_of_files([root / rel for rel in scripts], lambda path: _writes_of(path, relative_posix(path, root)), root)))
+    problems = [SourceProblem(root / rel, rel, *why) for rel, why in read.items() if isinstance(why, tuple)]
+    judged = {rel: writes for rel, writes in read.items() if isinstance(writes, list)}
+    scan = text_scan_result(root, judged, problems)
+    for rel, writes in judged.items():
         for line, target, written in writes:
             if target is None:
                 unreadable.append(f"{rel}:{line}: {written}")

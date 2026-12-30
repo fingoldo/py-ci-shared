@@ -39,6 +39,7 @@ import ast
 import dataclasses
 import importlib
 import inspect
+import os
 import re
 import types
 import typing
@@ -51,8 +52,10 @@ import logging
 
 from ._core.baseline import UNJUSTIFIED_MARKER, _parse_entries, is_unjustified, load_json
 from ._core.errors import BaselineError
+from ._core.folders import Listing
+from ._core.visit_cache import facts_of_files
 from ._core.git import GitError, run_git
-from ._core.source import parse_source
+from ._core.source import parse_source, resolve_cached
 from ._repo_symbol_scan import scan_symbols
 from ._core.corpus import DEFAULT_EXCLUDE, iter_files_pruned
 from .code_audit import DEFAULT_EXCLUDE_DIRS as _DEFAULT_EXCLUDE_DIRS
@@ -127,11 +130,11 @@ def consumer_corpus(
     means "no signal here", not "test broken".
     """
     excluded = NOT_PRODUCTION | frozenset(extra_excludes)
-    excluded_resolved = {p.resolve() for p in exclude_files}
+    excluded_resolved = {resolve_cached(p) for p in exclude_files}
     chunks: list[str] = []
     unreadable: list[str] = []
     for py in iter_files_pruned(package_dir, (".py",), DEFAULT_EXCLUDE | excluded):
-        if py.name in excluded or py.resolve() in excluded_resolved:
+        if py.name in excluded or resolve_cached(py) in excluded_resolved:
             continue
         try:
             chunks.append(py.read_text(encoding="utf-8"))
@@ -689,23 +692,29 @@ class _TestDefs:
     ``def X`` occurs in the text exactly when some word that follows a ``def `` starts with ``X``, so a citation made of word characters
     is a prefix lookup in the sorted words; any other citation (punctuation, spaces) keeps the substring test."""
 
-    def __init__(self, corpus: str) -> None:
-        self.corpus = corpus
-        self._words = sorted({m.group(1) for m in _DEF_WORD_RE.finditer(corpus)})
+    def __init__(self, files: "list[Path]", cites: "list[str]") -> None:
+        odd = tuple(sorted({cite for cite in cites if not re.fullmatch(r"\w+", cite)}))
+
+        def of_file(path: Path) -> "tuple[tuple[str, ...], tuple[str, ...]]":
+            text = path.read_text(encoding="utf-8", errors="replace")
+            return tuple(sorted(set(_DEF_WORD_RE.findall(text)))), tuple(cite for cite in odd if f"def {cite}" in text)
+
+        found = facts_of_files(files, of_file, "test functions")
+        self._words = sorted({word for words, _ in found for word in words})
+        self._others = frozenset(cite for _, cites in found for cite in cites)
 
     def defines(self, cite: str) -> bool:
         if re.fullmatch(r"\w+", cite):
             at = bisect_left(self._words, cite)
             return at < len(self._words) and self._words[at].startswith(cite)
-        return f"def {cite}" in self.corpus
+        return cite in self._others
 
 
-def _citation_is_backed(cite: str, repo_root: Path, test_name_prefix: str, test_corpus: _TestDefs, by_name: frozenset[str]) -> bool:
+def _citation_is_backed(cite: str, repo_root: Path, test_name_prefix: str, test_corpus: _TestDefs, by_name: frozenset[str], there: Listing) -> bool:
     """True when one backtick citation names an artefact that exists (test, path, filename, commit or repo symbol)."""
-    cite = cite.strip().split(":")[0].split("::")[0]
     if cite.startswith(test_name_prefix) and test_corpus.defines(cite):
         return True
-    if cite and (repo_root / cite).exists():
+    if cite and there.kind(os.fspath(repo_root / cite)):
         return True
     if cite and PurePosixPath(cite).name in by_name:
         return True
@@ -714,6 +723,23 @@ def _citation_is_backed(cite: str, repo_root: Path, test_name_prefix: str, test_
     if cite in _repo_symbols(repo_root):
         return True
     return _names_a_repo_symbol(cite, repo_root)
+
+
+def _artefact(cite: str) -> str:
+    """What a citation names, without the line or the member behind it."""
+    return cite.strip().split(":")[0]
+
+
+def _resolved_rows(doc: Path) -> "list[tuple[int, list[str]]]":
+    """``(line, citations)`` of every table row of one report that says RESOLVED and is no tally."""
+    rows: "list[tuple[int, list[str]]]" = []
+    for lineno, line in enumerate(doc.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+        if not line.lstrip().startswith("|") or not _DISPOSITION_RE.search(line):
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if not (len(cells) == 2 and _TALLY_VERDICT_RE.match(cells[0]) and _TALLY_COUNT_RE.match(cells[1])):
+            rows.append((lineno, _CITATION_RE.findall(line)))
+    return rows
 
 
 def unbacked_audit_dispositions(audit_dir: Path, repo_root: Path, test_name_prefix: str = "test_") -> list[str]:
@@ -738,19 +764,13 @@ def unbacked_audit_dispositions(audit_dir: Path, repo_root: Path, test_name_pref
     Returns one string per unbacked row.
     """
     unbacked: list[str] = []
-    test_corpus = _TestDefs("".join(py.read_text(encoding="utf-8", errors="replace") for py in sorted(iter_test_modules(repo_root, _DEFAULT_EXCLUDE_DIRS))))
-    by_name = _repo_filenames(repo_root)
-
-    for doc in iter_files_pruned(audit_dir, (".md",)):
-        for lineno, line in enumerate(doc.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-            if not line.lstrip().startswith("|") or not _DISPOSITION_RE.search(line):
-                continue
-            cells = [c.strip() for c in line.strip().strip("|").split("|")]
-            if len(cells) == 2 and _TALLY_VERDICT_RE.match(cells[0]) and _TALLY_COUNT_RE.match(cells[1]):
-                continue
-            citations = _CITATION_RE.findall(line)
-            backed = any(_citation_is_backed(cite, repo_root, test_name_prefix, test_corpus, by_name) for cite in citations)
-            if not backed:
-                cited = ", ".join(citations) if citations else "nothing"
-                unbacked.append(f"{doc.relative_to(repo_root).as_posix()}:{lineno} RESOLVED cites {cited}")
+    docs = iter_files_pruned(audit_dir, (".md",))
+    rows = [(doc, lineno, citations) for doc, own in zip(docs, facts_of_files(docs, _resolved_rows, audit_dir)) for lineno, citations in own]
+    tests = [_artefact(cite) for _, _, citations in rows for cite in citations if _artefact(cite).startswith(test_name_prefix)]
+    test_corpus = _TestDefs(sorted(iter_test_modules(repo_root, _DEFAULT_EXCLUDE_DIRS)) if tests else [], tests)
+    by_name, there = _repo_filenames(repo_root), Listing()
+    for doc, lineno, citations in rows:
+        if not any(_citation_is_backed(_artefact(cite), repo_root, test_name_prefix, test_corpus, by_name, there) for cite in citations):
+            cited = ", ".join(citations) if citations else "nothing"
+            unbacked.append(f"{doc.relative_to(repo_root).as_posix()}:{lineno} RESOLVED cites {cited}")
     return unbacked

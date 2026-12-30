@@ -8,7 +8,7 @@ from typing import NamedTuple
 from .._core.aliases import ImportAliases
 from .._core.node_index import nodes_of
 from .._core.shared_helpers import final_name, name_bindings
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["scan_unraised_exceptions"]
 
@@ -131,13 +131,16 @@ def scan_unraised_exceptions(
     """
     class_defs: list[_ClassDef] = []
     raised_names: set[str] = set()
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         aliases = ImportAliases.from_tree(tree)
         class_defs.extend(_class_defs(py, tree, aliases))
-        raised_names |= _raised_names(tree, aliases)
+        raised_names.update(_raised_names(tree, aliases))
+
+    each_py_file(root, exclude_dirs, visit)
     all_classes = _collect_exception_classes(class_defs, _resolve_exception_class_names(class_defs))
     covered_via_subclass = _covered_via_subclass(all_classes, class_defs, raised_names)
 
@@ -148,7 +151,7 @@ def scan_unraised_exceptions(
         findings.append(Finding(
             check="unraised_exception_class",
             severity="P2",
-            file=py.relative_to(root).as_posix(),
+            file=_rel(py, root),
             line=lineno,
             snippet=_line_text(_read_src_lines(py), lineno),
             detail=(

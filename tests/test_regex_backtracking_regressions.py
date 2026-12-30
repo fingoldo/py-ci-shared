@@ -60,6 +60,6 @@ def test_split_requirement_is_linear_on_a_long_space_run_in_the_specifier():
 
 
 def test_split_requirement_accepts_specifier_lists():
-    assert _ci_install_parts.split_requirement("pkg>=1.0,<2") == ("pkg", [], None)
-    assert _ci_install_parts.split_requirement("pkg >=1.0, <2") == ("pkg", [], None)
-    assert _ci_install_parts.split_requirement("pkg") == ("pkg", [], None)
+    assert _ci_install_parts.split_requirement("pkg>=1.0,<2") == ("pkg", (), None)
+    assert _ci_install_parts.split_requirement("pkg >=1.0, <2") == ("pkg", (), None)
+    assert _ci_install_parts.split_requirement("pkg") == ("pkg", (), None)

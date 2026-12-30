@@ -14,14 +14,15 @@ A header that the page does not need is *declined* with a reason.
 from __future__ import annotations
 
 import ast
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any, NamedTuple, Optional, Union
 
-from ._core import Finding, ParsedFile, ScanResult, scan_python
+from ._core import Finding, ParsedFile, ScanResult
 from ._core.assignments import ASSIGNMENTS, assigned, assigned_names
-from ._core.node_index import dotted_name, nodes_of, walk
+from ._core.node_index import dotted_name, nodes_of
 from ._core.outcome import add_note
+from ._core.perfile import FileCheck, run_check
 from ._gate_run import enforce_findings
 
 __all__ = ["REFRESH_FLAG", "assert_cors_headers_are_exposed", "find_unexposed_headers"]
@@ -44,25 +45,47 @@ _FOR_THE_BROWSER = {
 _PREFIXES = ("access-control-", "cross-origin-")
 
 
-def _constants(files: Sequence[ParsedFile]) -> dict[str, str]:
+class _Spelled(NamedTuple):
+    """A name of a header as the code has it: its text, or the constant that holds it, which may stand in another file."""
+
+    line: int
+    text: Optional[str]
+    constant: str = ""
+
+    def read(self, constants: Mapping[str, str]) -> Optional[str]:
+        return constants.get(self.constant) if self.text is None else self.text
+
+
+class _FileFacts(NamedTuple):
+    rel: str
+    uses_cors: bool
+    constants: list[tuple[str, str]]
+    exposed: list[_Spelled]
+    set: list[_Spelled]
+
+
+def _constants(files: Iterable[_FileFacts]) -> dict[str, str]:
     """``NAME -> text`` of the module constants of all files; a name with two values is left out."""
     values: dict[str, set[str]] = {}
     for file in files:
-        for node in file.tree.body:
-            for name, value in assigned_names(node):
-                if isinstance(value, ast.Constant) and isinstance(value.value, str):
-                    values.setdefault(name, set()).add(value.value)
+        for name, text in file.constants:
+            values.setdefault(name, set()).add(text)
     return {name: next(iter(texts)) for name, texts in values.items() if len(texts) == 1}
 
 
-def _text(node: Optional[ast.AST], constants: Mapping[str, str]) -> Optional[str]:
-    if isinstance(node, ast.Constant):
-        if isinstance(node.value, bytes):
-            return node.value.decode("latin-1")
-        return node.value if isinstance(node.value, str) else None
-    if isinstance(node, (ast.Name, ast.Attribute)):
-        return constants.get(dotted_name(node).rsplit(".", 1)[-1])
-    return None
+def _constants_in(tree: ast.Module) -> list[tuple[str, str]]:
+    pairs = (pair for node in tree.body for pair in assigned_names(node))
+    return [(name, value.value) for name, value in pairs if isinstance(value, ast.Constant) and isinstance(value.value, str)]
+
+
+def _spelled(nodes: Iterable[Optional[ast.AST]]) -> Iterator[_Spelled]:
+    for node in nodes:
+        line = getattr(node, "lineno", 1)
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, (bytes, str)):
+                yield _Spelled(line, node.value.decode("latin-1") if isinstance(node.value, bytes) else node.value)
+        elif isinstance(node, (ast.Name, ast.Attribute)):
+            yield _Spelled(line, None, dotted_name(node).rsplit(".", 1)[-1])
 
 
 def _keys(node: ast.AST) -> list[ast.AST]:
@@ -77,7 +100,7 @@ def _set_by_calls(tree: ast.Module) -> Iterator[ast.AST]:
     own_init = set()
     for cls in nodes_of(tree, ast.ClassDef):
         if any(_answers(dotted_name(base)) for base in cls.bases):
-            own_init |= {id(call) for call in walk(cls) if isinstance(call, ast.Call) and getattr(call.func, "attr", "") == "__init__"}
+            own_init |= {id(call) for call in nodes_of(cls, ast.Call) if isinstance(call, ast.Call) and getattr(call.func, "attr", "") == "__init__"}
     for call in nodes_of(tree, ast.Call):
         if _answers(dotted_name(call.func)) or id(call) in own_init:
             for keyword in call.keywords:
@@ -102,42 +125,51 @@ def _set_raw(tree: ast.Module) -> Iterator[ast.AST]:
                 yield node.elts[0]
 
 
-def _exposed(tree: ast.Module, constants: Mapping[str, str]) -> Iterator[str]:
+def _exposed(tree: ast.Module) -> Iterator[ast.AST]:
     lists: list[ast.AST] = [k.value for call in nodes_of(tree, ast.Call) for k in call.keywords if k.arg == "expose_headers"]
     for node in nodes_of(tree, ast.Dict):
-        lists += [value for key, value in zip(node.keys, node.values) if _text(key, {}) == "expose_headers"]
+        lists += [value for key, value in zip(node.keys, node.values) if [name.text for name in _spelled([key])] == ["expose_headers"]]
     for listed in lists:
-        for item in getattr(listed, "elts", []):
-            if text := _text(item, constants):
-                yield text.lower()
+        yield from getattr(listed, "elts", [])
 
 
 def _uses_cors(tree: ast.Module) -> bool:
     return any(_MIDDLEWARE in (dotted_name(part).rsplit(".", 1)[-1] for part in (call.func, *call.args)) for call in nodes_of(tree, ast.Call))
 
 
-def _find(scan: ScanResult, declined: Mapping[str, str]) -> Iterator[Finding]:
-    files = scan.files
-    if not any(_uses_cors(file.tree) for file in files):
+def _facts_in(file: ParsedFile) -> _FileFacts:
+    tree = file.tree
+    set_here = _spelled((*_set_by_assignment(tree), *_set_by_calls(tree), *_set_raw(tree)))
+    return _FileFacts(file.rel, _uses_cors(tree), _constants_in(tree), list(_spelled(_exposed(tree))), list(set_here))
+
+
+def _facts(root: Union[str, Path], use_git: Optional[bool]) -> tuple[list[_FileFacts], ScanResult]:
+    found: list[_FileFacts] = []
+    # the scan goes to the caller, who counts its files
+    return run_check(FileCheck(root, lambda file: found.append(_facts_in(file)), lambda scan: (found, scan), min_files=0, use_git=use_git, keep_files=True))
+
+
+def _find(files: list[_FileFacts], declined: Mapping[str, str]) -> Iterator[Finding]:
+    if not any(file.uses_cors for file in files):
         return
     constants = _constants(files)
     shown = _ALWAYS_SHOWN | _FOR_THE_BROWSER | {name.lower() for name, reason in declined.items() if reason.strip()}
     for file in files:
-        shown |= set(_exposed(file.tree, constants))
+        shown |= {text.lower() for text in (name.read(constants) for name in file.exposed) if text}
     if "*" in shown:
         return
     for file in files:
         seen: set[str] = set()
-        for node in (*_set_by_assignment(file.tree), *_set_by_calls(file.tree), *_set_raw(file.tree)):
-            name = (_text(node, constants) or "").lower()
+        for spelled in file.set:
+            name = (spelled.read(constants) or "").lower()
             if name and name not in shown and name not in seen and not name.startswith(_PREFIXES):
                 seen.add(name)
-                yield Finding(file.rel, getattr(node, "lineno", 1), RULE, f"{name} is set and not in expose_headers: a page on another origin cannot read it")
+                yield Finding(file.rel, spelled.line, RULE, f"{name} is set and not in expose_headers: a page on another origin cannot read it")
 
 
 def find_unexposed_headers(root: Union[str, Path], *, declined: Optional[Mapping[str, str]] = None, use_git: Optional[bool] = None) -> list[Finding]:
     """Every header that the package under *root* sets and that its CORS setting hides from a page. *declined*: ``{header: reason}``."""
-    return list(_find(scan_python(root, min_files=0, use_git=use_git), declined or {}))
+    return list(_find(_facts(root, use_git)[0], declined or {}))
 
 
 def assert_cors_headers_are_exposed(
@@ -152,11 +184,11 @@ def assert_cors_headers_are_exposed(
     request: Optional[Any] = None,
 ) -> None:
     """Fail on a header that is set, not exposed and not *declined*."""
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
+    files, scan = _facts(root, use_git)
     if allow_unparsed:
         scan.unparsed.clear()
     enforce_findings(
-        list(_find(scan, declined or {})),
+        list(_find(files, declined or {})),
         scan,
         gate=GATE,
         flag=REFRESH_FLAG,
@@ -166,5 +198,5 @@ def assert_cors_headers_are_exposed(
         request=request,
         guidance="add the header to expose_headers, or decline it with a reason",
     )
-    if not any(_uses_cors(file.tree) for file in scan.files):
+    if not any(file.uses_cors for file in files):
         add_note("no CORSMiddleware here: no header was compared")

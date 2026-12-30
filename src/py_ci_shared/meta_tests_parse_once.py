@@ -21,7 +21,7 @@ from ._core import Finding, ImportAliases, nodes_of
 from ._core.perfile import FileCheck, checked_per_file, findings_check, run_check
 from ._core.markers import has_marker
 from ._core.scan import ParsedFile
-from ._core.shared_helpers import argument, value_behind
+from ._core.shared_helpers import argument, is_snippet
 
 __all__ = ["RULE", "assert_meta_tests_parse_once", "find_meta_tests_parsing_by_themselves"]
 
@@ -30,27 +30,23 @@ _PARSERS = frozenset({"scan_python", "parse_source", "parse_file"})
 _MARKER = "one-parse-ok"
 
 
-def _is_snippet(node: Optional[ast.expr], tree: ast.Module) -> bool:
-    """Whether the source to parse is written out where it is parsed, or in a name of the same scope."""
-    if node is None:
-        return False
-    node = value_behind(node, tree)
-    if isinstance(node, ast.Call) and node.args and getattr(node.func, "attr", getattr(node.func, "id", "")) == "dedent":
-        node = value_behind(node.args[0], tree)
-    return isinstance(node, ast.JoinedStr) or (isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)))
-
-
 def _parser_of(call: ast.Call, tree: ast.Module, aliases: ImportAliases, parsers: "Collection[str]") -> Optional[str]:
     """The name of the parser *call* runs over something other than a snippet, else ``None``."""
     name = aliases.qualified_name(call) or ""
     last = name.rsplit(".", 1)[-1]
     if name == "ast.parse" or (name == "compile" and any("PyCF_ONLY_AST" in ast.dump(part) for part in [*call.args, *call.keywords])):
-        return None if _is_snippet(argument(call, 0, "source"), tree) else name
+        return None if is_snippet(argument(call, 0, "source"), tree) else name
     return last if last in parsers else None
 
 
 def _find_check(
-    tests_dir: Union[str, Path], *, parsers: Iterable[str] = (), exempt: Iterable[str] = (), min_files: int = 1, use_git: Optional[bool] = None
+    tests_dir: Union[str, Path],
+    *,
+    parsers: Iterable[str] = (),
+    exempt: Iterable[str] = (),
+    min_files: int = 1,
+    use_git: Optional[bool] = None,
+    allow_unparsed: bool = False,
 ) -> FileCheck:
     known = _PARSERS | frozenset(parsers)
     skipped = frozenset(exempt)
@@ -67,18 +63,30 @@ def _find_check(
                 found.append(Finding(parsed.rel, call.lineno, RULE, f"{parser}(...) parses on its own; make this a FileCheck of the shared pass"))
         return found
 
-    return findings_check(tests_dir, per_file, min_files=min_files, use_git=use_git)
+    return findings_check(tests_dir, per_file, min_files=min_files, use_git=use_git, allow_unparsed=allow_unparsed)
 
 
 def find_meta_tests_parsing_by_themselves(
-    tests_dir: Union[str, Path], *, parsers: Iterable[str] = (), exempt: Iterable[str] = (), min_files: int = 1, use_git: Optional[bool] = None
+    tests_dir: Union[str, Path],
+    *,
+    parsers: Iterable[str] = (),
+    exempt: Iterable[str] = (),
+    min_files: int = 1,
+    use_git: Optional[bool] = None,
+    allow_unparsed: bool = False,
 ) -> "list[Finding]":
     """Every parse of the modules under *tests_dir* that does not go through a shared pass; *exempt* holds relative paths of the modules that build the pass."""
-    return run_check(_find_check(tests_dir, parsers=parsers, exempt=exempt, min_files=min_files, use_git=use_git))
+    return run_check(_find_check(tests_dir, parsers=parsers, exempt=exempt, min_files=min_files, use_git=use_git, allow_unparsed=allow_unparsed))
 
 
 def _assert_check(
-    tests_dir: Union[str, Path], *, parsers: Iterable[str] = (), exempt: Iterable[str] = (), min_files: int = 1, use_git: Optional[bool] = None
+    tests_dir: Union[str, Path],
+    *,
+    parsers: Iterable[str] = (),
+    exempt: Iterable[str] = (),
+    min_files: int = 1,
+    use_git: Optional[bool] = None,
+    allow_unparsed: bool = False,
 ) -> FileCheck:
     def report(found: "list[Finding]") -> None:
         if found:
@@ -87,12 +95,18 @@ def _assert_check(
                 "or `# one-parse-ok: <reason>` when it is not the corpus:\n  " + "\n  ".join(f.render() for f in found)
             )
 
-    return _find_check(tests_dir, parsers=parsers, exempt=exempt, min_files=min_files, use_git=use_git).then(report)
+    return _find_check(tests_dir, parsers=parsers, exempt=exempt, min_files=min_files, use_git=use_git, allow_unparsed=allow_unparsed).then(report)
 
 
 @checked_per_file(_assert_check)
 def assert_meta_tests_parse_once(
-    tests_dir: Union[str, Path], *, parsers: Iterable[str] = (), exempt: Iterable[str] = (), min_files: int = 1, use_git: Optional[bool] = None
+    tests_dir: Union[str, Path],
+    *,
+    parsers: Iterable[str] = (),
+    exempt: Iterable[str] = (),
+    min_files: int = 1,
+    use_git: Optional[bool] = None,
+    allow_unparsed: bool = False,
 ) -> None:
-    """Fail on every meta-test that parses by itself."""
-    run_check(_assert_check(tests_dir, parsers=parsers, exempt=exempt, min_files=min_files, use_git=use_git))
+    """Fail on every meta-test that parses by itself, on fewer than *min_files* files, and on one that cannot be parsed unless *allow_unparsed*."""
+    run_check(_assert_check(tests_dir, parsers=parsers, exempt=exempt, min_files=min_files, use_git=use_git, allow_unparsed=allow_unparsed))

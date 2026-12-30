@@ -33,9 +33,9 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ._core.outcome import refresh_hint, refreshed_skip
-from ._core import BaselineError, ParsedFile, ScanResult, atomic_write_text, dump_json, refresh_requested, scan_python, write_ratchet
+from ._core import BaselineError, ParsedFile, ScanResult, atomic_write_text, dump_json, refresh_requested, write_ratchet
 from ._core.scopes import iter_scopes
-from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.perfile import FileCheck, checked_per_file, collected_over, run_check
 
 __all__ = [
     "DEFAULT_LIMIT",
@@ -75,9 +75,15 @@ def _try_complexity(stmt: Any) -> int:
     return total + sum(1 + _body_complexity(h.body) for h in stmt.handlers)
 
 
+#: The statements that hold no others: they add nothing, and nearly all statements are such.
+_SIMPLE = frozenset(kind for kind in ast.stmt.__subclasses__() if not {"body", "cases"}.intersection(kind._fields))
+
+
 def _body_complexity(stmts: Iterable[ast.stmt]) -> int:
     total = 0
     for stmt in stmts:
+        if stmt.__class__ in _SIMPLE:
+            continue
         if isinstance(stmt, ast.If):
             total += 1 + _body_complexity(stmt.body) + _body_complexity(stmt.orelse)
         elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
@@ -133,23 +139,27 @@ def _measure_tree(tree: ast.Module, rel: str, out: dict[str, int], lines: dict[t
         lines[(rel, node.lineno)] = value
 
 
-def _measure(scan: ScanResult) -> tuple[dict[str, int], dict[tuple[str, int], int]]:
+def _file_complexities(parsed: ParsedFile) -> "list[dict[str, int]]":
     out: dict[str, int] = {}
+    _measure_tree(parsed.tree, parsed.rel, out, {})
+    return [out]
+
+
+def _file_lines(parsed: ParsedFile) -> "list[dict[tuple[str, int], int]]":
     lines: dict[tuple[str, int], int] = {}
-    for parsed in scan:
-        _measure_tree(parsed.tree, parsed.rel, out, lines)
-    return out, lines
+    _measure_tree(parsed.tree, parsed.rel, {}, lines)
+    return [lines]
 
 
 def function_complexities(files: Iterable[Path], root: Path) -> dict[str, int]:
     """``{"path::Qual.name": complexity}`` for every function. Unparsable files are not measured here;
     :func:`assert_complexity_does_not_grow` fails on them."""
-    return _measure(scan_python([Path(f) for f in files], root=Path(root)))[0]
+    return {key: value for own in collected_over(files, _file_complexities, root=root)[0] for key, value in own.items()}
 
 
 def complexities_by_line(files: Iterable[Path], root: Path) -> dict[tuple[str, int], int]:
     """``{(path, def line): complexity}``, the shape ruff reports in, for comparing the two."""
-    return _measure(scan_python([Path(f) for f in files], root=Path(root)))[1]
+    return {key: value for own in collected_over(files, _file_lines, root=root)[0] for key, value in own.items()}
 
 
 def complexity_problems(values: dict[str, int], baseline: dict[str, int], *, limit: int = DEFAULT_LIMIT, fail_on_shrink: bool = True) -> list[str]:
@@ -257,7 +267,7 @@ def _growth_check(
     values: dict[str, int] = {}
 
     def visit(parsed: ParsedFile) -> None:
-        _measure_tree(parsed.tree, parsed.rel, values, {})
+        values.update(*_file_complexities(parsed))
 
     def finish(scan: ScanResult) -> None:
         import pytest

@@ -277,7 +277,7 @@ def test_a_file_that_the_parser_gives_up_on_is_named(tmp_path, monkeypatch, read
 
 
 def test_read_ahead_reads_every_file_once_and_never_further_than_asked(tmp_path, monkeypatch):
-    files = [tmp_path / f"m{n}.py" for n in range(12)]
+    files = [tmp_path / f"m{n}.py" for n in range(20)]
     for file in files[1:]:
         file.write_text("x = 1\n", encoding="utf-8")  # the first one is missing: the reader goes on, the walk is the one to report it
     read, arrived = [], threading.Semaphore(0)
@@ -289,12 +289,56 @@ def test_read_ahead_reads_every_file_once_and_never_further_than_asked(tmp_path,
 
     real = source._read_scanned
     monkeypatch.setattr(source, "_read_scanned", noted)
-    with source.read_ahead(files, ahead=3) as done_with_one:
+    with source.read_ahead(files, ahead=3) as done_with:
         for _ in range(3):
             assert arrived.acquire(timeout=10)
-        assert not arrived.acquire(timeout=0.1) and read == files[:3]
-        done_with_one()
+        assert not arrived.acquire(timeout=0.1) and sorted(read) == sorted(files[:3])
+        done_with(files[0])
         assert arrived.acquire(timeout=10)
-        assert not arrived.acquire(timeout=0.1) and read == files[:4]
-    assert not [thread for thread in threading.enumerate() if thread.name == "py-ci-shared-read-ahead"]
-    assert read == files[:4]
+        assert not arrived.acquire(timeout=0.1) and sorted(read) == sorted(files[:4])
+    assert not [thread for thread in threading.enumerate() if thread.name.startswith("py-ci-shared-read-ahead")]
+    assert sorted(read) == sorted(files[:4])
+
+
+def test_read_ahead_has_several_files_open_at_once(tmp_path, monkeypatch):
+    """One reader waits for each seek of a slow disk; several let the disk order them, which took a quarter of the time and less."""
+    together = threading.Barrier(8)
+    monkeypatch.setattr(source, "_read_scanned", lambda path: together.wait(timeout=10))
+    with source.read_ahead([tmp_path / f"m{n}.py" for n in range(16)]):
+        while any(thread.name.startswith("py-ci-shared-read-ahead") for thread in threading.enumerate()):
+            pass
+    assert not together.broken
+
+
+def test_read_ahead_leaves_out_a_file_whose_tree_is_in_memory(tmp_path, monkeypatch):
+    files = [tmp_path / name for name in ("parsed.py", *(f"new{n}.py" for n in range(10)))]
+    for file in files:
+        file.write_text("x = 1\n", encoding="utf-8")
+        os.utime(file, (1_000_000_000, 1_000_000_000))
+    source.clear_parse_cache()
+    source.parse_source(files[0])
+    read: list = []
+    monkeypatch.setattr(source, "_read_scanned", read.append)
+    with source.read_ahead(files):
+        while any(thread.name.startswith("py-ci-shared-read-ahead") for thread in threading.enumerate()):
+            pass
+    assert sorted(read) == sorted(files[1:])
+
+
+def test_the_walks_of_a_shared_pass_read_a_file_ahead_once(tmp_path, monkeypatch):
+    from py_ci_shared._core.lockstep import run_in_step
+
+    files = [tmp_path / f"m{n}.py" for n in range(30)]
+    read: list = []
+    monkeypatch.setattr(source, "_read_scanned", read.append)
+
+    def walk():
+        with source.read_ahead(files) as done_with:
+            for path in files:
+                done_with(path)
+            while any(thread.name.startswith("py-ci-shared-read-ahead") for thread in threading.enumerate()) and len(read) < len(files):
+                pass
+
+    for outcome in run_in_step({"a": walk, "b": walk, "c": walk}).values():
+        outcome.result()
+    assert sorted(read) == sorted(files)

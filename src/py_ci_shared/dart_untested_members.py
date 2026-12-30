@@ -18,9 +18,10 @@ from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any, NamedTuple, Optional, Union
 
-from ._core import Finding, ParsedFile, ScanResult, iter_files, read_text_if_not_binary, relative_posix
+from ._core import Finding, ScanResult, iter_files, read_text_if_not_binary, relative_posix
 from ._gate_run import enforce_findings
-from .comment_repo_paths import _EMPTY_TREE
+from ._core.visit_cache import facts_of_files
+from ._gate_report import text_scan_result
 
 __all__ = ["REFRESH_FLAG", "assert_dart_members_are_tested", "find_untested_dart_members"]
 
@@ -111,19 +112,16 @@ def _of_file(counts: Mapping[str, dict[int, int]], rel: str) -> Optional[dict[in
 
 
 def _scan(root: Path, report: Path, lib_dir: str, use_git: Optional[bool]) -> tuple[list[Finding], ScanResult, list[str]]:
-    scan = ScanResult(root=root, min_files=0)
     text = read_text_if_not_binary(report) if report.is_file() else None
     counts = _counts(text or "")
     if not counts:
-        return [], scan, [f"{report} has no coverage in it: run `flutter test --coverage` first"]
+        return [], text_scan_result(root, (), []), [f"{report} has no coverage in it: run `flutter test --coverage` first"]
     findings: list[Finding] = []
-    for path in iter_files(root / lib_dir, ("*.dart",), use_git=use_git):
-        rel = relative_posix(path, root)
-        source = read_text_if_not_binary(path)
-        if source is None or rel.endswith(_GENERATED):
-            continue
-        scan.files.append(ParsedFile(path, rel, _EMPTY_TREE, ""))
-        members = [m for m in _members(source) if not m.noted]
+    files = [path for path in iter_files(root / lib_dir, ("*.dart",), use_git=use_git) if not path.name.endswith(_GENERATED)]
+    read = facts_of_files(files, lambda path: None if (source := read_text_if_not_binary(path)) is None else list(_members(source)), root)
+    judged = [(relative_posix(path, root), own) for path, own in zip(files, read) if own is not None]
+    for rel, own_members in judged:
+        members = [m for m in own_members if not m.noted]
         lines = _of_file(counts, rel)
         if lines is None:
             if members:
@@ -134,7 +132,7 @@ def _scan(root: Path, report: Path, lib_dir: str, use_git: Optional[bool]) -> tu
             own = [count for number, count in lines.items() if member.first <= number <= member.last]
             if own and not any(own):
                 findings.append(Finding(rel, member.first, RULE_MEMBER, f"{member.name} is run by no test", key=f"{RULE_MEMBER}::{member.name}"))
-    return findings, scan, []
+    return findings, text_scan_result(root, (rel for rel, _ in judged), []), []
 
 
 def find_untested_dart_members(

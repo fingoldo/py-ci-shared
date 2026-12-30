@@ -24,14 +24,16 @@ Usage::
 from __future__ import annotations
 
 import ast
+from ._core.node_index import nodes_of
 from ._core.outcome import refreshed_skip
 from ._core.unparse import unparse_stable
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Optional
 
-from ._core import Baseline, Finding, ScanResult, child_nodes, refresh_requested, scan_python
+from ._core import Baseline, Finding, ParsedFile, ScanResult, child_nodes, refresh_requested
 from ._core.node_index import walk as _fast_walk
+from ._core.perfile import collected_over
 
 __all__ = [
     "REFRESH_FLAG",
@@ -91,7 +93,7 @@ def _string_bindings(tree: ast.AST) -> "dict[str, list[str]]":
             targets, value = [node.target], node.value
         if value is None:
             continue
-        texts = [n.value for n in _fast_walk(value) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+        texts = [n.value for n in nodes_of(value, ast.Constant) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
         for target in targets:
             if isinstance(target, ast.Name) and texts:
                 out.setdefault(target.id, []).extend(texts)
@@ -133,12 +135,14 @@ def unguarded_concurrently_lines(tree: ast.AST) -> list[int]:
     return [call.lineno for call in _unguarded_calls(tree)]
 
 
+def _findings_in(parsed: ParsedFile) -> "list[Finding]":
+    return [Finding(parsed.rel, call.lineno, RULE, unparse_stable(call)) for call in _unguarded_calls(parsed.tree)]
+
+
 def collect_unguarded_concurrently(versions_dir: Path) -> "tuple[list[Finding], ScanResult]":
     """``(findings, scan)``: one Finding per unguarded call (key: file name + normalised call), unparsed files in the scan."""
     versions_dir = Path(versions_dir)
-    scan = scan_python(sorted(versions_dir.glob("*.py")), root=versions_dir, min_files=1)
-    findings = [Finding(f.rel, call.lineno, RULE, unparse_stable(call)) for f in scan for call in _unguarded_calls(f.tree)]
-    return findings, scan
+    return collected_over(sorted(versions_dir.glob("*.py")), _findings_in, root=versions_dir, min_files=1)
 
 
 def find_unguarded_concurrently(versions_dir: Path) -> set[str]:

@@ -30,6 +30,7 @@ Usage in a consumer's meta test::
 
 from __future__ import annotations
 
+import functools
 import re
 from collections.abc import Iterable
 from pathlib import Path
@@ -108,6 +109,7 @@ def _unwrapped(expr: str) -> str:
     return expr
 
 
+@functools.lru_cache(maxsize=64)  # each rule asks for those of the kernel it reads
 def _assignments(body: str) -> "list[tuple[str, str]]":
     """``[(name, expression)]`` of every scalar declaration or initialisation, with a comma list (``const int lo = a[s], hi = a[s + 1];``) split at the top bracket level."""
     out: "list[tuple[str, str]]" = []

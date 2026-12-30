@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .._core.node_index import nodes_of
 from .._core.shared_helpers import argument, constant_of, text_of, value_behind
-from ._base import walk_tree, Finding, is_test_file, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import _rel, Finding, is_test_file, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["scan_lazy_log_assertion"]
 
@@ -109,7 +109,7 @@ def _touches_a_log_record(node: ast.AST) -> str | None:
     Requires BOTH a logger level and a call-record attribute in the same expression, so
     `log.warning.call_args` matches and a bare `mock.call_args` on some unrelated mock does not.
     """
-    attrs = {n.attr for n in walk_nodes(node) if isinstance(n, ast.Attribute)}
+    attrs = {n.attr for n in nodes_of(node, ast.Attribute) if isinstance(n, ast.Attribute)}
     record = attrs & _CALL_RECORD_ATTRS
     if record and (attrs & _LOG_LEVELS):
         return sorted(record)[0]
@@ -135,7 +135,7 @@ def _assertion_expression(node: ast.AST) -> ast.expr | None:
 def _asserted_literals(test: ast.AST, tree: ast.Module) -> list[str]:
     """String literals this assertion compares against something."""
     compared: list[ast.expr] = []
-    for node in walk_nodes(test):
+    for node in nodes_of(test, ast.Compare, ast.Call):
         if isinstance(node, ast.Compare):
             compared += [node.left, *node.comparators]
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in _UNITTEST_ASSERTIONS:
@@ -162,7 +162,7 @@ def _is_unrenderable_literal(literal: str, formats: set[str], eager: list[str]) 
 
 def _asserted_on_log_records(tree: ast.Module) -> "Iterator[tuple[str, str, int]]":
     """``(literal, call record, line)`` for each rendered message that a test file asserts to be in the call record of a mock logger."""
-    for node in walk_tree(tree):
+    for node in nodes_of(tree, ast.Assert, ast.Call):
         # `assert x in y` and the unittest spelling `self.assertIn(x, y)` state the same thing.
         expression = _assertion_expression(node)
         record = None if expression is None else _touches_a_log_record(expression)
@@ -190,16 +190,19 @@ def scan_lazy_log_assertion(
     formats: set[str] = set()
     eager: list[str] = []
     asserted: "list[tuple[str, str, str, int, str]]" = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         lazy_here, eager_here = _format_strings(tree)
-        formats |= lazy_here
-        eager += eager_here
+        formats.update(lazy_here)
+        eager.extend(eager_here)
         if is_test_file(py, root):
-            rel = py.relative_to(root).as_posix()
+            rel = _rel(py, root)
             asserted.extend((literal, record, rel, line, _line_text(_read_src_lines(py), line)) for literal, record, line in _asserted_on_log_records(tree))
+
+    each_py_file(root, exclude_dirs, visit)
 
     return [
         Finding(

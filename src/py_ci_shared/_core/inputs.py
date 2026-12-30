@@ -114,7 +114,23 @@ def interpreter_identity() -> str:
 
 _SETTINGS = "PY_CI_SHARED_"
 #: Settings that change how a run is started or worded, never what a gate finds.
-_NOT_A_VERDICT = frozenset({"PY_CI_SHARED_NO_CACHE", "PY_CI_SHARED_CLI"})
+_NOT_A_VERDICT = frozenset(
+    {
+        "PY_CI_SHARED_NO_CACHE",
+        "PY_CI_SHARED_CLI",
+        "PY_CI_SHARED_TRACEBACK",
+        "PY_CI_SHARED_WORKERS",
+        "PY_CI_SHARED_WORKER_GIB",
+        "PY_CI_SHARED_AUDIT_MAX_WORKERS",
+        "PY_CI_SHARED_AUDIT_POOL_MIN_BYTES",
+        "PY_CI_SHARED_PARSE_CACHE_MB",
+        "PY_CI_SHARED_GIT_TIMEOUT_S",
+    }
+)
+#: What a gate does with what it found: it finds the same with and without them.
+REFRESH_SETTINGS = frozenset({"PY_CI_SHARED_REFRESH", "PY_CI_SHARED_REFRESH_ALLOW_GROW"})
+#: Where the tools that a gate starts look for their settings. A visit that may be remembered starts none, and spelled in another way it is the same folder.
+TOOL_SETTINGS = frozenset({"PY_CI_SHARED_DIR"})
 
 
 def _changed_at(directory: str) -> int:
@@ -124,8 +140,8 @@ def _changed_at(directory: str) -> int:
         return 0
 
 
-def environment_identity() -> "dict[str, object]":
-    """The settings gates read from the environment, and when a package was last installed or removed (each changes its ``site-packages`` directory)."""
-    settings = {name: value for name, value in os.environ.items() if name == "CI" or (name.startswith(_SETTINGS) and name not in _NOT_A_VERDICT)}
+def environment_identity(without: "frozenset[str]" = frozenset()) -> "dict[str, object]":
+    """The settings gates read from the environment, but for those named in *without*, and when a package was last installed or removed (each changes its ``site-packages`` directory)."""
+    settings = {name: value for name, value in os.environ.items() if name == "CI" or (name.startswith(_SETTINGS) and name not in _NOT_A_VERDICT | without)}
     packages = {entry: _changed_at(entry) for entry in sys.path if os.path.basename(entry) in ("site-packages", "dist-packages")}
     return {"settings": settings, "packages": packages}

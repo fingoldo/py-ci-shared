@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import Union
 
+from .._core.visit_cache import facts_of_files
 from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, not_ignored, split_src_lines
 import logging
 
@@ -85,6 +87,54 @@ def _strip_sql_comments(text: str) -> str:
     return _LINE_COMMENT_RE.sub("", text)
 
 
+def _told(path: Path, rel: str) -> "Union[list[Finding], str]":
+    """The findings of one file, or why it cannot be read."""
+    try:
+        return _findings_in(path.read_text(encoding="utf-8", errors="replace"), rel)
+    except OSError as exc:
+        return str(exc)
+
+
+def _findings_in(text: str, rel: str) -> list[Finding]:
+    findings: list[Finding] = []
+    lines = split_src_lines(_strip_sql_comments(text))
+    has_do_block = bool(_DO_BLOCK_RE.search(text))
+    guarded_ranges = _existence_guarded_line_ranges(text)
+    for lineno, line in enumerate(lines, start=1):
+        if any(start <= lineno <= end for start, end in guarded_ranges):
+            continue
+        for pattern, description in _UNGUARDED_PATTERNS:
+            if pattern.search(line):
+                findings.append(
+                    Finding(
+                        check="sql_migration_not_idempotent",
+                        severity="P1",
+                        file=rel,
+                        line=lineno,
+                        snippet=line.strip(),
+                        detail=description,
+                    )
+                )
+        if _UNGUARDED_ADD_PK_RE.search(line) and not has_do_block:
+            findings.append(
+                Finding(
+                    check="sql_migration_not_idempotent",
+                    severity="P1",
+                    file=rel,
+                    line=lineno,
+                    snippet=line.strip(),
+                    detail=(
+                        "ADD PRIMARY KEY has no IF NOT EXISTS form in "
+                        "standard SQL and this file has no DO $$ ... END $$ "
+                        "guard block -- wrap the ADD in a DO block that "
+                        "checks the current primary-key columns first "
+                        "(see pg_index / information_schema) before adding."
+                    ),
+                )
+            )
+    return findings
+
+
 def scan_sql_migration_idempotency(
     root: Path,
     exclude_dirs: frozenset[str] = _DEFAULT_EXCLUDE_DIRS,
@@ -114,48 +164,12 @@ def scan_sql_migration_idempotency(
     unreadable: list[str] = []
     # Relative to the scan root: `sql_path.parts` is ABSOLUTE, so a repository checked out
     # below any component named `build`/`dist`/`env`/`.git`/... reported zero SQL findings.
-    for sql_path in not_ignored(root, (path for path in root.glob(sql_glob) if excluded.isdisjoint(path.relative_to(root).parts))):
-        try:
-            text = sql_path.read_text(encoding="utf-8", errors="replace")
-        except OSError as exc:
-            unreadable.append(f"{sql_path}: {exc}")
-            continue
-        lines = split_src_lines(_strip_sql_comments(text))
-        rel = sql_path.relative_to(root).as_posix()
-        has_do_block = bool(_DO_BLOCK_RE.search(text))
-        guarded_ranges = _existence_guarded_line_ranges(text)
-        for lineno, line in enumerate(lines, start=1):
-            if any(start <= lineno <= end for start, end in guarded_ranges):
-                continue
-            for pattern, description in _UNGUARDED_PATTERNS:
-                if pattern.search(line):
-                    findings.append(
-                        Finding(
-                            check="sql_migration_not_idempotent",
-                            severity="P1",
-                            file=rel,
-                            line=lineno,
-                            snippet=line.strip(),
-                            detail=description,
-                        )
-                    )
-            if _UNGUARDED_ADD_PK_RE.search(line) and not has_do_block:
-                findings.append(
-                    Finding(
-                        check="sql_migration_not_idempotent",
-                        severity="P1",
-                        file=rel,
-                        line=lineno,
-                        snippet=line.strip(),
-                        detail=(
-                            "ADD PRIMARY KEY has no IF NOT EXISTS form in "
-                            "standard SQL and this file has no DO $$ ... END $$ "
-                            "guard block -- wrap the ADD in a DO block that "
-                            "checks the current primary-key columns first "
-                            "(see pg_index / information_schema) before adding."
-                        ),
-                    )
-                )
+    files = not_ignored(root, (path for path in root.glob(sql_glob) if excluded.isdisjoint(path.relative_to(root).parts)))
+    for sql_path, told in zip(files, facts_of_files(files, lambda path: _told(path, path.relative_to(root).as_posix()), root)):
+        if isinstance(told, str):
+            unreadable.append(f"{sql_path}: {told}")
+        else:
+            findings += told
     if unreadable:
         logger.warning("%d file(s) could not be read and were not scanned: %s", len(unreadable), "; ".join(unreadable))
     return findings

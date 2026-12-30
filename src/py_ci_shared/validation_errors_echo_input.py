@@ -47,12 +47,15 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Union
 
 from ._core.node_index import nodes_of
-from ._core import Baseline, Finding, ImportAliases, ParsedFile, child_nodes, qualified_functions, scan_python
+from ._core import Baseline, Finding, ImportAliases, ParsedFile, child_nodes, qualified_functions
 from ._core import walk as shared_walk
+from ._core.perfile import collected_over
+from ._core.scan import record_files_read
 from ._core.shared_helpers import callee_name
 
 __all__ = ["RULE", "SHAPE_HANDLER", "SHAPE_RAISE", "assert_validation_errors_echo_input", "find_validation_errors_echo_input"]
@@ -108,7 +111,7 @@ def _reaches(node: ast.AST, tainted: set[str]) -> bool:
 
 
 def _names(target: ast.AST) -> list[str]:
-    return [n.id for n in shared_walk(target) if isinstance(n, ast.Name)]
+    return [n.id for n in nodes_of(target, ast.Name) if isinstance(n, ast.Name)]
 
 
 def _loop_bound(target: ast.AST, source: ast.AST, tainted: set[str]) -> list[str]:
@@ -280,8 +283,22 @@ def _finding(rel: str, line: int, where: str, shape: str, message: str) -> Findi
     return Finding(rel, line, RULE, f"{where}: {message}", key=f"{rel}::{where}::{shape}")
 
 
-_PerFile = list[tuple[ParsedFile, ImportAliases, list[tuple[str, _FuncDef]]]]
-_Seeded = dict[tuple[str, int], tuple[ParsedFile, str, _FuncDef, set[str]]]
+@dataclass(frozen=True)
+class _File:
+    """What one file says by itself."""
+
+    path: Path
+    findings: list[Finding]  # of its validators and handlers
+    calls: _HelperArgs  # the functions its validators hand the value to
+    keys: set[str]  # what a caller writes for each of its functions that is no validator
+
+
+@dataclass(frozen=True)
+class _Helper:
+    """What a function does with the value it is handed."""
+
+    findings: list[Finding]
+    calls: _HelperArgs
 
 
 def _merge(helpers: _HelperArgs, calls: _HelperArgs) -> bool:
@@ -296,27 +313,6 @@ def _merge(helpers: _HelperArgs, calls: _HelperArgs) -> bool:
     return grew
 
 
-def _seed_helpers(per_file: _PerFile, helpers: _HelperArgs) -> _Seeded:
-    """Every non-validator function the value is passed to, with its value parameters, followed to a fixed point (a
-    helper's own helpers)."""
-    seeded: _Seeded = {}
-    changed = True
-    while changed:
-        changed = False
-        for parsed, aliases, functions in per_file:
-            for where, fn in functions:
-                key = f".{fn.name}" if "." in where else fn.name  # a method answers self.x(...), a function x(...)
-                if key not in helpers or _validator_value(fn, aliases) is not None:
-                    continue
-                seeds = _helper_seeds(fn, helpers[key])
-                slot = (parsed.rel, fn.lineno)
-                if not seeds or (slot in seeded and seeded[slot][3] == seeds):
-                    continue
-                seeded[slot] = (parsed, where, fn, seeds)
-                changed = _merge(helpers, _calls_with_value(fn, _propagate(fn, seeds))) or changed
-    return seeded
-
-
 def _settings_methods(tree: ast.Module, aliases: ImportAliases) -> set[int]:
     """ids of the methods of a BaseSettings class (or a class named *Settings): read from the environment at startup, not per request."""
     out: set[int] = set()
@@ -326,45 +322,55 @@ def _settings_methods(tree: ast.Module, aliases: ImportAliases) -> set[int]:
     return out
 
 
-def _collect(files: list[ParsedFile]) -> list[Finding]:
-    out: list[Finding] = []
-    per_file: _PerFile = [(p, ImportAliases.from_tree(p.tree), list(qualified_functions(p.tree, locals_marker=False))) for p in files]
-    helpers: _HelperArgs = {}
-    for parsed, aliases, functions in per_file:
-        added = _handlers(parsed.tree, aliases)
-        settings = _settings_methods(parsed.tree, aliases)
-        for where, fn in functions:
-            problem = _handler_problem(fn) if _registered(fn, added, aliases) else None
-            if problem is not None:
-                out.append(_finding(parsed.rel, fn.lineno, where, SHAPE_HANDLER, f"RequestValidationError handler {problem}"))
-            value = None if id(fn) in settings else _validator_value(fn, aliases)
-            if value is None:
-                continue
+def _key(where: str, fn: _FuncDef) -> str:
+    """What a caller writes for *fn*: a method answers ``self.x(...)``, a function ``x(...)``."""
+    return f".{fn.name}" if "." in where else fn.name
+
+
+def _raise_findings(rel: str, where: str, fn: _FuncDef, tainted: set[str], role: str, value: str) -> list[Finding]:
+    message = f"in a {role} puts the validated value `{value}` into the validation error (FastAPI's 422 detail)"
+    return [_finding(rel, line, where, SHAPE_RAISE, f"{what} {message}") for line, what in _echoing_raises(fn, tainted)]
+
+
+def _file_of(parsed: ParsedFile) -> _File:
+    aliases = ImportAliases.from_tree(parsed.tree)
+    added, settings = _handlers(parsed.tree, aliases), _settings_methods(parsed.tree, aliases)
+    file = _File(parsed.path, [], {}, set())
+    for where, fn in qualified_functions(parsed.tree, locals_marker=False):
+        problem = _handler_problem(fn) if _registered(fn, added, aliases) else None
+        if problem is not None:
+            file.findings.append(_finding(parsed.rel, fn.lineno, where, SHAPE_HANDLER, f"RequestValidationError handler {problem}"))
+        value = _validator_value(fn, aliases)
+        if value is None:
+            file.keys.add(_key(where, fn))
+        elif id(fn) not in settings:
             tainted = _propagate(fn, {value})
-            for line, what in _echoing_raises(fn, tainted):
-                out.append(
-                    _finding(
-                        parsed.rel,
-                        line,
-                        where,
-                        SHAPE_RAISE,
-                        f"{what} in a validator puts the validated value `{value}` into the validation error (FastAPI's 422 detail)",
-                    )
-                )
-            _merge(helpers, _calls_with_value(fn, tainted))
-    for parsed, where, fn, seeds in _seed_helpers(per_file, helpers).values():
-        param = ", ".join(sorted(seeds))
-        for line, what in _echoing_raises(fn, _propagate(fn, seeds)):
-            out.append(
-                _finding(
-                    parsed.rel,
-                    line,
-                    where,
-                    SHAPE_RAISE,
-                    f"{what} in a validator helper puts the validated value `{param}` into the validation error (FastAPI's 422 detail)",
-                )
-            )
-    return sorted(out, key=lambda f: (f.path, f.line))
+            file.findings.extend(_raise_findings(parsed.rel, where, fn, tainted, "validator", value))
+            _merge(file.calls, _calls_with_value(fn, tainted))
+    return file
+
+
+def _helpers_of(parsed: ParsedFile, helpers: _HelperArgs) -> Iterator[_Helper]:
+    """The functions of one file that *helpers* says the value is handed to."""
+    aliases = ImportAliases.from_tree(parsed.tree)
+    for where, fn in qualified_functions(parsed.tree, locals_marker=False):
+        key = _key(where, fn)
+        seeds = _helper_seeds(fn, helpers[key]) if key in helpers and _validator_value(fn, aliases) is None else set()
+        if seeds:
+            tainted = _propagate(fn, seeds)
+            found = _raise_findings(parsed.rel, where, fn, tainted, "validator helper", ", ".join(sorted(seeds)))
+            yield _Helper(found, _calls_with_value(fn, tainted))
+
+
+def _in_helpers(root: Path, files: list[_File], helpers: _HelperArgs) -> list[Finding]:
+    """The findings of every function the value is handed to, followed to a fixed point (a helper's own helpers)."""
+    while True:
+        asked = helpers  # each round has its own: what a file gave is remembered with what it was asked
+        defining = [file.path for file in files if not file.keys.isdisjoint(asked)]
+        reached, _ = collected_over(defining, lambda parsed: _helpers_of(parsed, asked), root=root)  # noqa: B023 -- called at once
+        helpers = {name: (set(positions), set(keywords)) for name, (positions, keywords) in asked.items()}
+        if not any([_merge(helpers, helper.calls) for helper in reached]):
+            return [finding for helper in reached for finding in helper.findings]
 
 
 def find_validation_errors_echo_input(
@@ -379,9 +385,14 @@ def find_validation_errors_echo_input(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that
     cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
+    files, scan = collected_over(root, lambda parsed: [_file_of(parsed)], min_files=min_files, use_git=use_git)
     scan.assert_ok(allow_unparsed=allow_unparsed)
-    return _collect(list(scan))
+    helpers: _HelperArgs = {}
+    for file in files:
+        _merge(helpers, file.calls)
+    found = [finding for file in files for finding in file.findings] + _in_helpers(Path(root), files, helpers)
+    record_files_read(scan.parsed_count + len(scan.unparsed))  # the note of a pass counts the whole corpus
+    return sorted(found, key=lambda f: (f.path, f.line))
 
 
 def assert_validation_errors_echo_input(

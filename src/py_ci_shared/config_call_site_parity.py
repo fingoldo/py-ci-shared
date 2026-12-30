@@ -30,6 +30,7 @@ functions, matching this package's other modules.
 """
 
 from __future__ import annotations
+from ._core.node_index import nodes_of
 from ._core.console import write_text
 
 import ast
@@ -39,9 +40,11 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
-from ._core import SourceError, SourceProblem, UnparsedFilesError, child_nodes, parse_file, relative_posix, resolve_relative, scan_python
-from ._core.node_index import walk as _fast_walk
+from ._core import ParsedFile, SourceError, SourceProblem, UnparsedFilesError, parse_file, relative_posix, resolve_relative
+from ._core.perfile import collected_over
 from ._core.shared_helpers import argument
+from ._core.scopes import scope_nodes
+from ._core.source import parse_expression
 
 __all__ = [
     "CfgGetCall",
@@ -116,16 +119,8 @@ _NESTED_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDe
 
 
 def _direct_nodes(scope: ast.AST) -> list[ast.AST]:
-    """Every node in *scope*'s own body, not descending into nested function/lambda/class bodies."""
-    out: list[ast.AST] = []
-    stack: list[ast.AST] = list(child_nodes(scope))
-    while stack:
-        node = stack.pop()
-        out.append(node)
-        if isinstance(node, _NESTED_SCOPES):
-            continue
-        stack.extend(child_nodes(node))
-    return out
+    """Every node in *scope*'s own body, not descending into nested function/lambda/class bodies (shared: do not mutate)."""
+    return scope_nodes(scope)
 
 
 def _scope_bindings(scope: ast.AST, cfg_function_names: frozenset[str]) -> "tuple[set[str], set[str]]":
@@ -163,7 +158,7 @@ def _assigned_bindings(node: ast.AST, cfg_function_names: frozenset[str]) -> "li
 def _plain_bindings(node: ast.AST) -> "list[tuple[str, bool]]":
     """``(name, False)`` for each name a loop target, import or def/class *node* binds."""
     if isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
-        return [(n.id, False) for n in _fast_walk(node.target) if isinstance(n, ast.Name)]
+        return [(n.id, False) for n in nodes_of(node.target, ast.Name) if isinstance(n, ast.Name)]
     if isinstance(node, (ast.Import, ast.ImportFrom)):
         return [((alias.asname or alias.name).split(".")[0], False) for alias in node.names]
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -211,22 +206,38 @@ def _string_arg(call: ast.Call, position: int, keyword: str) -> Optional[str]:
     return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
 
 
-def _calls_in_tree(tree: ast.Module, path: Path, root: Path, cfg_function_names: frozenset[str]) -> list[CfgGetCall]:
-    found: list[CfgGetCall] = []
-    for node in _cfg_get_nodes(tree, cfg_function_names):
+class _CallFacts(NamedTuple):
+    """A :class:`CfgGetCall` with its default as source text: a syntax tree is too big to be remembered between two runs."""
+
+    file: str
+    abs_path: Path
+    line: int
+    section: str
+    key: str
+    default_src: Optional[str]
+    type_src: Optional[str]
+
+    def call(self) -> CfgGetCall:
+        default = None if self.default_src is None else parse_expression(self.default_src)
+        return CfgGetCall(self.file, self.abs_path, self.line, self.section, self.key, default, self.type_src)
+
+
+def _calls_in(parsed: ParsedFile, root: Path, cfg_function_names: frozenset[str]) -> list[_CallFacts]:
+    found: list[_CallFacts] = []
+    for node in _cfg_get_nodes(parsed.tree, cfg_function_names):
         section = _string_arg(node, 0, "section")
         key = _string_arg(node, 1, "key")
         if section is None or key is None:
             continue
-        type_node = argument(node, 3, "type_")
+        default_node, type_node = argument(node, 2, "default"), argument(node, 3, "type_")
         found.append(
-            CfgGetCall(
-                file=relative_posix(path, root),
-                abs_path=path,
+            _CallFacts(
+                file=relative_posix(parsed.path, root),
+                abs_path=parsed.path,
                 line=node.lineno,
                 section=section,
                 key=key,
-                default_node=argument(node, 2, "default"),
+                default_src=unparse_stable(default_node) if default_node is not None else None,
                 type_src=unparse_stable(type_node) if type_node is not None else None,
             )
         )
@@ -239,11 +250,8 @@ def scan_cfg_get_calls(
     cfg_function_names: frozenset[str] = DEFAULT_CFG_FUNCTION_NAMES,
 ) -> "tuple[list[CfgGetCall], list[SourceProblem]]":
     """``(call sites, files that could not be read or parsed)``."""
-    scan = scan_python(list(files), root=root, min_files=0)
-    calls: list[CfgGetCall] = []
-    for f in scan:
-        calls.extend(_calls_in_tree(f.tree, f.path, root, cfg_function_names))
-    return calls, list(scan.unparsed)
+    calls, scan = collected_over(list(files), lambda parsed: _calls_in(parsed, root, cfg_function_names), root=root, min_files=0)
+    return [facts.call() for facts in calls], list(scan.unparsed)
 
 
 def _unparsed_error(unparsed: "list[SourceProblem]") -> UnparsedFilesError:
@@ -808,13 +816,26 @@ def _argparse_default_use_lines(tree: ast.Module, var_names: frozenset[str]) -> 
     """``var_name -> [line, ...]`` for every ``<parser>.add_argument(..., default=<Name>)`` call
     anywhere in the file whose ``default=`` value is a bare reference to one of ``var_names``."""
     out: dict[str, list[int]] = {}
-    for node in _fast_walk(tree):
+    for node in nodes_of(tree, ast.Call):
         if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_argument"):
             continue
         default_val = next((kw.value for kw in node.keywords if kw.arg == "default"), None)
         if isinstance(default_val, ast.Name) and default_val.id in var_names:
             out.setdefault(default_val.id, []).append(node.lineno)
     return out
+
+
+def _frozen_defaults_in(parsed: ParsedFile, root: Path, cfg_function_names: frozenset[str]) -> list[FrozenCliDefault]:
+    assignments = _module_scope_cfg_get_assignments(parsed.tree, cfg_function_names)
+    if not assignments:
+        return []
+    argparse_uses = _argparse_default_use_lines(parsed.tree, frozenset(a[0] for a in assignments))
+    file = relative_posix(parsed.path, root)
+    return [
+        FrozenCliDefault(file=file, line=line, var_name=var_name, section=section, key=key, argparse_lines=tuple(argparse_uses[var_name]))
+        for var_name, section, key, line in assignments
+        if var_name in argparse_uses
+    ]
 
 
 def find_module_scope_frozen_cli_defaults(
@@ -837,32 +858,11 @@ def find_module_scope_frozen_cli_defaults(
     bug is invisible in a diff (the code *looks* like every other ``cfg().get(...)`` call site)
     and only manifests as "I edited config.toml and nothing happened" for that one flag.
     """
-    out: list[FrozenCliDefault] = []
-    scan = scan_python(list(files), root=root, min_files=min_files)
+    out, scan = collected_over(list(files), lambda parsed: _frozen_defaults_in(parsed, root, cfg_function_names), root=root, min_files=min_files)
     if scan.parsed_count < min_files:
         raise AssertionError(f"only {scan.parsed_count} file(s) parsed; expected at least {min_files} -- the scan lost its subject")
     if scan.unparsed and not allow_unparsed:
         raise _unparsed_error(list(scan.unparsed))
-    for f in scan:
-        path, tree = f.path, f.tree
-        assignments = _module_scope_cfg_get_assignments(tree, cfg_function_names)
-        if not assignments:
-            continue
-        var_names = frozenset(a[0] for a in assignments)
-        argparse_uses = _argparse_default_use_lines(tree, var_names)
-        for var_name, section, key, line in assignments:
-            lines = argparse_uses.get(var_name)
-            if lines:
-                out.append(
-                    FrozenCliDefault(
-                        file=relative_posix(path, root),
-                        line=line,
-                        var_name=var_name,
-                        section=section,
-                        key=key,
-                        argparse_lines=tuple(lines),
-                    )
-                )
     return out
 
 

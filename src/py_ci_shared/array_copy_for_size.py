@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core.unparse import unparse_stable
-from ._core import Finding, child_nodes, nodes_of
+from ._core import Finding, nodes_of, parent_of
 from ._core.markers import has_marker
 from ._core.perfile import FileCheck, checked_per_file, findings_check, run_check
 from ._core.scan import ParsedFile
@@ -41,28 +41,32 @@ def _is_conversion(node: ast.AST) -> bool:
     return isinstance(func, ast.Attribute) and func.attr in ("asarray", "array") and isinstance(func.value, ast.Name) and func.value.id in ("np", "numpy")
 
 
-def _is_size_read(node: ast.AST) -> bool:
-    if isinstance(node, ast.Attribute):
-        return node.attr in _SIZES and _is_conversion(node.value)
-    return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "len" and len(node.args) == 1 and _is_conversion(node.args[0])
+def _is_len(func: ast.AST) -> bool:
+    return isinstance(func, ast.Name) and func.id == "len"
 
 
 def _file_findings(parsed: ParsedFile) -> "list[Finding]":
     if "asarray" not in parsed.source and "array(" not in parsed.source:
         return []
     out: "list[Finding]" = []
-    if not any(_is_size_read(node) for node in nodes_of(parsed.tree, ast.Attribute, ast.Call)):
-        return out
-    stack: "list[tuple[ast.AST, tuple[str, ...]]]" = [(parsed.tree, ())]
-    while stack:
-        node, scope = stack.pop()
-        if _is_size_read(node) and not has_marker(parsed.lines, MARKER, node.lineno):  # type: ignore[attr-defined]
-            where = ".".join(scope) or "<module>"
-            message = f"`{unparse_stable(node)}` in {where} copies the array to read its size; read `.shape` of the object itself"
-            out.append(Finding(parsed.rel, node.lineno, RULE, message))  # type: ignore[attr-defined]
-        inner = (*scope, node.name) if isinstance(node, _SCOPES) else scope
-        stack.extend((child, inner) for child in child_nodes(node))
+    reads: "list[ast.expr]" = [node for node in nodes_of(parsed.tree, ast.Attribute) if node.attr in _SIZES and _is_conversion(node.value)]
+    reads += [call for call in nodes_of(parsed.tree, ast.Call) if len(call.args) == 1 and _is_len(call.func) and _is_conversion(call.args[0])]
+    for node in reads:
+        if not has_marker(parsed.lines, MARKER, node.lineno):
+            message = f"`{unparse_stable(node)}` in {_scope_of(parsed.tree, node)} copies the array to read its size; read `.shape` of the object itself"
+            out.append(Finding(parsed.rel, node.lineno, RULE, message))
     return out
+
+
+def _scope_of(tree: ast.Module, node: ast.AST) -> str:
+    """``Class.method`` around *node*, ``<module>`` for none."""
+    names: "list[str]" = []
+    above = parent_of(tree, node)
+    while above is not None:
+        if isinstance(above, _SCOPES):
+            names.append(above.name)
+        above = parent_of(tree, above)
+    return ".".join(reversed(names)) or "<module>"
 
 
 def _find_check(

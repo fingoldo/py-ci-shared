@@ -10,7 +10,7 @@ from pathlib import Path
 from .._core.node_index import nodes_of
 from .._core.shared_helpers import constant_of, final_name, head_name
 from .._core.source import spelled_out
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, _subscript_index, walk_nodes
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, _subscript_index, walk_nodes
 
 __all__ = ["scan_dead_cli_flags"]
 
@@ -99,8 +99,9 @@ def _names_read(tree: ast.Module) -> set[str]:
     A comment or a docstring reads nothing."""
     names = {node.attr for node in nodes_of(tree, ast.Attribute)}
     prose = {id(statement.value) for statement in nodes_of(tree, ast.Expr)}
-    for text in _texts([node for node in nodes_of(tree, ast.Constant) if id(node) not in prose], tree):
-        names.update(_DOT_NAME.findall(text))
+    for node in nodes_of(tree, ast.Constant):
+        if isinstance(node.value, str) and "." in node.value and id(node) not in prose:
+            names.update(_DOT_NAME.findall(node.value))
     calls = nodes_of(tree, ast.Call)
     for call in calls:
         if final_name(call.func) in _BY_NAME:
@@ -168,16 +169,19 @@ def scan_dead_cli_flags(
     used_attrs: set[str] = set()  # every attribute name read anywhere in the tree
     flags: "list[tuple[str, str, int, str]]" = []
     unreadable: list[str] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            used_attrs |= _names_in_unparsable(py, unreadable)
-            continue
-        used_attrs |= _names_read(tree)
-        for node in walk_tree(tree):
-            name = _flag_name(node, tree) if isinstance(node, ast.Call) and _is_add_argument_call(node) else None
-            if name is not None and isinstance(node, ast.Call):
-                flags.append((name, py.relative_to(root).as_posix(), node.lineno, _line_text(_read_src_lines(py), node.lineno)))
+            used_attrs.update(_names_in_unparsable(py, unreadable))
+            return
+        used_attrs.update(_names_read(tree))
+        for node in nodes_of(tree, ast.Call):
+            name = _flag_name(node, tree) if _is_add_argument_call(node) else None
+            if name is not None:
+                flags.append((name, _rel(py, root), node.lineno, _line_text(_read_src_lines(py), node.lineno)))
+
+    each_py_file(root, exclude_dirs, visit)
     if unreadable:
         logger.warning("%d file(s) could not be read and were not scanned: %s", len(unreadable), "; ".join(unreadable))
     return [_dead_flag_finding(*flag) for flag in flags if flag[0] not in used_attrs]

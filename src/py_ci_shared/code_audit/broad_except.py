@@ -15,7 +15,7 @@ from .._core.shared_helpers import argument, assigned
 from pathlib import Path
 from typing import Optional
 
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import _rel, walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, walk_nodes
 from .._core.vocabulary import SERIOUS_LOG_METHODS
 
 __all__ = ["scan_broad_except_swallows"]
@@ -43,7 +43,7 @@ def _has_log_call(stmts: list[ast.stmt], aliases: ImportAliases, methods: frozen
 def _has_raise(stmts: list[ast.stmt]) -> bool:
     """True if ``stmts`` contains a ``raise`` statement (including a bare re-raise)."""
     for s in stmts:
-        for n in walk_nodes(s):
+        for n in nodes_of(s, ast.Raise):
             if isinstance(n, ast.Raise):
                 return True
     return False
@@ -70,7 +70,7 @@ def _is_default_literal(node: Optional[ast.expr]) -> bool:
 
 def _message_names(stmts: list[ast.stmt], aliases: ImportAliases) -> set[str]:
     """The names that carry the message of a ``logger.debug(...)`` call in ``stmts``: ``text = "Could not ..."; logger.debug(text, exc)``."""
-    calls = [n for s in stmts for n in walk_nodes(s) if isinstance(n, ast.Call) and _is_log_call(n, _DEBUG, aliases)]
+    calls = [n for s in stmts for n in nodes_of(s, ast.Call) if isinstance(n, ast.Call) and _is_log_call(n, _DEBUG, aliases)]
     return {message.id for message in (argument(call, 0, "msg") for call in calls) if isinstance(message, ast.Name)}
 
 
@@ -79,7 +79,7 @@ def _returns_or_assigns_default(stmts: list[ast.stmt], aliases: ImportAliases) -
     is no default, with a name or without."""
     messages = _message_names(stmts, aliases)
     for s in stmts:
-        for n in walk_nodes(s):
+        for n in nodes_of(s, ast.Return):
             if isinstance(n, ast.Return) and _is_default_literal(n.value):
                 return True
         if any(_is_default_literal(value) and not (isinstance(target, ast.Name) and target.id in messages) for target, value in assigned(s)):
@@ -258,12 +258,13 @@ def scan_broad_except_swallows(
     but defensive narrowing helps).
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         handler_tries = _logging_emit_try_ids(tree)
         aliases = ImportAliases.from_tree(tree)
         for node in nodes_of(tree, *TRY_NODES):
@@ -294,4 +295,6 @@ def scan_broad_except_swallows(
                         ),
                     )
                 )
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from py_ci_shared.code_audit import dead_import
+from py_ci_shared.code_audit._base import _safe_parse
 from py_ci_shared.code_audit import (
     scan_possibly_dead_import,
 )
@@ -410,3 +412,19 @@ from os import sep_unused_marker
 NAMES = ["something_else"]
 """)
     assert len(scan_possibly_dead_import(tmp_path)) == 1
+
+
+def test_a_consumer_is_parsed_only_when_it_spells_a_name_that_is_still_open(tmp_path: Path, monkeypatch):
+    package, tests = tmp_path / "pkg", tmp_path / "tests"
+    package.mkdir()
+    tests.mkdir()
+    _write(package, "mod.py", "import io\nfrom a import kept, read, dropped, local\nprint(local)\n")
+    _write(tests, "test_function.py", "def function(): ...\n")  # ``io`` is only a part of a word
+    _write(tests, "test_from.py", "from pkg.mod import kept\n")
+    _write(tests, "test_text.py", 'getattr(mod, "r\\x65ad")\n')  # the text itself does not hold the name
+    _write(tests, "test_local.py", "mod.local\n")
+    parsed: "list[str]" = []
+    monkeypatch.setattr(dead_import, "_safe_parse", lambda py: parsed.append(py.name) or _safe_parse(py))
+    found = scan_possibly_dead_import(package, consumer_roots=[tests])
+    assert sorted(finding.detail.split("'")[3] for finding in found) == ["dropped", "io"]
+    assert sorted(parsed) == ["mod.py", "test_from.py", "test_text.py"]

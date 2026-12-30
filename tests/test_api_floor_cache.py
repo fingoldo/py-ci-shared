@@ -39,7 +39,7 @@ def _source(tmp_path: Path, name: str, text: str) -> str:
 def _run(paths: "list[str]", target: str, *, allow_unparsed: bool = False) -> "list[tuple[str, int, str, str]]":
     """The hits of every file, and the gate's verdict on the ones that vermin had no answer for."""
     failed: "list[str]" = []
-    hits = [hit for path in paths for hit in api_floor._run_vermin(path, target, failed)]
+    hits = [hit for path in paths for hit in api_floor._run_vermin(path, target, api_floor._vermin_version(), failed)]
     api_floor._no_answer(api_floor._vermin_version(), failed, len(paths), allow_unparsed=allow_unparsed)
     return hits
 

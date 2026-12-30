@@ -240,7 +240,7 @@ def _binds_true_then_returns(handler: ast.ExceptHandler, scope: Optional[ast.AST
         return False
     flags = {
         t.id
-        for n in _fast_walk(handler)
+        for n in nodes_of(handler, ast.Assign)
         if isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant) and n.value.value is True
         for t in n.targets
         if isinstance(t, ast.Name)
@@ -336,7 +336,7 @@ _REASON_CODE_RE = re.compile(r"^[a-z]+(?:_[a-z]+){2,}$")
 
 def _carries_reason(returned: ast.expr) -> bool:
     """True when the returned value names the failure: a human-readable message (a space or a colon) or a reason code (``_REASON_CODE_RE``)."""
-    for n in _fast_walk(returned):
+    for n in nodes_of(returned, ast.Constant):
         if isinstance(n, ast.Constant) and isinstance(n.value, str) and (" " in n.value or ":" in n.value or _REASON_CODE_RE.match(n.value)):
             return True
     return False
@@ -507,7 +507,7 @@ def _scan_function(
     found: list[FailOpenHandler] = []
     name: str = qualname or str(getattr(fn, "name", "<module>"))
     if try_of is None:  # the tree-wide table is a superset of this scope's, and only handlers met below *fn* are looked up
-        try_of = {id(h): n for n in _fast_walk(fn) if isinstance(n, TRY_NODES) for h in n.handlers}
+        try_of = {id(h): n for n in nodes_of(fn, *TRY_NODES) if isinstance(n, TRY_NODES) for h in n.handlers}
     is_gate = not isinstance(fn, ast.Module) and bool(gate_re.search(fn.name))
 
     def visit(node: ast.AST, loop_vars: frozenset[str]) -> None:
@@ -518,7 +518,7 @@ def _scan_function(
                 continue
             vars_here = loop_vars
             if isinstance(child, (ast.For, ast.AsyncFor)):
-                vars_here = loop_vars | {n.id for n in _fast_walk(child.target) if isinstance(n, ast.Name)}
+                vars_here = loop_vars | {n.id for n in nodes_of(child.target, ast.Name) if isinstance(n, ast.Name)}
             if isinstance(child, ast.ExceptHandler):
                 found.extend(_handler_findings(child, rel, name, lines, is_gate, loop_vars, fn, try_of.get(id(child))))
             if isinstance(child, ast.If) and _is_finite_guarded_reject(child):
@@ -554,11 +554,13 @@ def _scopes(tree: ast.Module) -> Iterator[tuple[str, _Scope]]:
 
 def _find_in_file(parsed: ParsedFile, gate_re: re.Pattern) -> list[FailOpenHandler]:
     out: list[FailOpenHandler] = []
-    lines = parsed.lines
     relevant = tree_memo(parsed.tree, "fail_open_handlers.relevant", partial(ids_leading_to, parsed.tree, ast.ExceptHandler, ast.If))
+    if not relevant:
+        return out
     try_of: dict[int, ast.Try] = {
         id(h): n for n in cast("list[ast.Try]", nodes_of(parsed.tree, *TRY_NODES)) for h in n.handlers
     }  # one table per tree, not a walk of every function's subtree
+    lines = parsed.lines if try_of else []  # only a handler has a comment to look for
     for qual, node in _scopes(parsed.tree):
         out.extend(_scan_function(node, parsed.rel, lines, gate_re, qual, relevant, try_of))
     return out

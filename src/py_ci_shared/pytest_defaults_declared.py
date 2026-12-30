@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 from ._core import EmptyScanError, Finding, UnparsedFilesError
+from ._core.documents import toml_of
 from ._toml_compat import tomllib
 
 __all__ = ["RULE", "assert_pytest_defaults_declared", "find_pytest_defaults_declared"]
@@ -54,7 +55,7 @@ def find_pytest_defaults_declared(root: Union[str, Path], *, min_files: int = 1,
         raise EmptyScanError(f"pytest_defaults_declared: no pyproject.toml under {Path(root)}")
     text = path.read_text(encoding="utf-8-sig")
     try:
-        pyproject = tomllib.loads(text)
+        pyproject = toml_of(text)
     except tomllib.TOMLDecodeError as exc:
         raise UnparsedFilesError(f"pyproject.toml could not be parsed, so its pytest flags are unknown: {exc}") from exc
     addopts = _addopts(pyproject)

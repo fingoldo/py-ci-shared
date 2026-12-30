@@ -17,6 +17,7 @@ from typing import Any, Optional
 import yaml
 
 from ._core import read_source
+from ._core.visit_cache import remembered_parse
 from ._shell_words import unknown
 
 logger = logging.getLogger(__name__)
@@ -54,7 +55,11 @@ LineLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _cons
 def load_yaml(path: Path) -> tuple[str, Any]:
     """The text of *path* and its YAML document. Raises ``SourceError`` or ``yaml.YAMLError``."""
     text = read_source(path)
-    return text, yaml.load(text, Loader=LineLoader)  # deserialize-ok: LineLoader subclasses yaml.SafeLoader and only adds line numbers
+    return text, remembered_parse(_with_lines, text, version=yaml.__version__, least=500)
+
+
+def _with_lines(text: str) -> Any:
+    return yaml.load(text, Loader=LineLoader)  # deserialize-ok: LineLoader subclasses yaml.SafeLoader and only adds line numbers
 
 
 def yaml_problem(exc: yaml.YAMLError) -> tuple[int, str]:

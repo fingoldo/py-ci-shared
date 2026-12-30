@@ -33,7 +33,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
+from ._core.folders import Listing
 from ._core import DEFAULT_EXCLUDE, SourceReadError, exists_exact_case, iter_files, read_source
+from ._core.documents import toml_of
 
 __all__ = [
     "DocumentedList",
@@ -94,9 +96,8 @@ def _project_name(data: Mapping[str, Any]) -> Optional[str]:
 
 
 def _load_pyproject(pyproject_path: Path) -> dict[str, Any]:
-    from ._toml_compat import tomllib
 
-    data: dict[str, Any] = tomllib.loads(read_source(pyproject_path))
+    data: dict[str, Any] = toml_of(read_source(pyproject_path))
     return data
 
 
@@ -359,6 +360,7 @@ def find_phantom_doc_paths(
     """
     ignored = set(ignore)
     roots = [repo_root, *search_roots]
+    there = Listing()
     problems: list[str] = []
     for doc_path in doc_paths:
         if not doc_path.is_file():
@@ -375,7 +377,7 @@ def find_phantom_doc_paths(
                 # `tests/*.spec.ts` because that is what a reader standing in `e2e/` types, and the
                 # prose is right - only a repo-root reading of it is wrong.
                 candidates = [*roots, doc_path.parent]
-                if any(exists_exact_case(root / target, root) or any(root.glob(target)) for root in candidates):
+                if any(exists_exact_case(root / target, root, there=there) or any(root.glob(target)) for root in candidates):
                     continue
                 problems.append(f"{_doc_label(doc_path, repo_root)}:{line_number}: `{target}` does not exist in the repo")
     return problems

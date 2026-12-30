@@ -41,6 +41,7 @@ Usage::
 from __future__ import annotations
 
 import ast
+import functools
 from ._core.unparse import unparse_stable
 import re
 from collections import defaultdict
@@ -51,7 +52,6 @@ from typing import Any, Optional, Union
 
 from ._core.node_index import docstring_ids, nodes_of
 from ._core import UNJUSTIFIED_MARKER, Baseline, Finding, ParsedFile, ScanResult, refresh_requested
-from ._core import walk as shared_walk
 from ._core.markers import has_marker
 from ._core.shared_helpers import assigned, assigned_names
 from ._gate_report import report, skip_set
@@ -170,11 +170,13 @@ def _numeric_collection(node: ast.AST) -> Optional[list[float]]:
     return None
 
 
-def _words(name: str) -> list[str]:
+@functools.lru_cache(maxsize=4096)
+def _words(name: str) -> tuple[str, ...]:
     spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name)
-    return [_UNIT_ALIASES.get(w, w) for w in spaced.lower().split("_") if w]
+    return tuple(_UNIT_ALIASES.get(w, w) for w in spaced.lower().split("_") if w)
 
 
+@functools.lru_cache(maxsize=4096)
 def _similar(a: str, b: str, generic: frozenset[str]) -> bool:
     """Names share a non-generic word, or two such words share a stem of four letters (``stale``/``staleness``)."""
     if a == b:
@@ -202,7 +204,7 @@ def _ladder_values(node: ast.If, ignore: frozenset[float]) -> tuple[list[float],
     current: Optional[ast.stmt] = node
     while isinstance(current, ast.If):
         chain.add(id(current))
-        for test in shared_walk(current.test):
+        for test in nodes_of(current.test, ast.Compare):
             if isinstance(test, ast.Compare):
                 for operand in [test.left, *test.comparators]:
                     value = _number(operand)
@@ -224,29 +226,33 @@ def _kept(values: Optional[list[float]], ignore: frozenset[float]) -> Optional[f
     return kept if len(kept) >= 2 else None
 
 
-def _named_values(node: ast.AST) -> Iterator[tuple[str, ast.expr]]:
-    """``(name, value)`` of an assignment: the whole value under all its targets, and for ``A, B = (1, 2), (3, 4)`` one more per name."""
+def _named_values(node: ast.AST) -> Iterator[tuple[list[ast.expr], ast.expr]]:
+    """``(targets, value)`` of an assignment: the whole value under all its targets, and for ``A, B = (1, 2), (3, 4)`` one more per name."""
     if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
-        yield ",".join((final_name(t) or "") for t in (node.targets if isinstance(node, ast.Assign) else [node.target])), node.value
-        yield from (((final_name(target) or ""), value) for target, value in assigned(node) if value is not node.value)
+        yield node.targets if isinstance(node, ast.Assign) else [node.target], node.value
+        yield from (([target], value) for target, value in assigned(node) if value is not node.value)
 
 
 def _collection_site(node: ast.AST, rel: str, ignore: frozenset[float]) -> Iterator[LiteralSite]:
     """A tuple/list/set literal bound to a name, compared against, or used as a parameter default."""
-    for name, value in _named_values(node):
+    for targets, value in _named_values(node):
         kept = _kept(_numeric_collection(value), ignore)
+        name = ",".join((final_name(target) or "") for target in targets) if kept is not None else ""
         if kept is not None and not _VERSION_NAME.search(name):
             yield LiteralSite(rel, getattr(node, "lineno", 0), "tuple", kept, name)
-    if isinstance(node, ast.Compare) and not _versionish(node):
-        for operand in node.comparators:
-            kept = _kept(_numeric_collection(operand), ignore)
-            if kept is not None:
-                yield LiteralSite(rel, node.lineno, "tuple", kept)
+    if isinstance(node, ast.Compare):
+        found = [kept for operand in node.comparators if (kept := _kept(_numeric_collection(operand), ignore)) is not None]
+        for kept in found if found and not _versionish(node) else ():
+            yield LiteralSite(rel, node.lineno, "tuple", kept)
     elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
         for default in [*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)]:
             kept = _kept(_numeric_collection(default), ignore)
             if kept is not None:
                 yield LiteralSite(rel, default.lineno, "tuple", kept, node.name)
+
+
+#: A text that quotes two numbers matches; one that matches can still quote a single one (``1,652``).
+_TWO_NUMBERS = re.compile(r"\d\D+\d")
 
 
 def _text_site(node: ast.AST, rel: str, ignore: frozenset[float], docstrings: set[int]) -> Iterator[LiteralSite]:
@@ -257,7 +263,7 @@ def _text_site(node: ast.AST, rel: str, ignore: frozenset[float], docstrings: se
         text = "".join(v.value if isinstance(v, ast.Constant) and isinstance(v.value, str) else " " for v in node.values)
     else:
         return
-    found = _text_numbers(text, ignore)
+    found = _text_numbers(text, ignore) if _TWO_NUMBERS.search(text) else frozenset()
     if len(found) >= 2:
         yield LiteralSite(rel, getattr(node, "lineno", 1), "text", found)
 
@@ -277,9 +283,10 @@ def _sites(parsed: ParsedFile, ignore: frozenset[float]) -> Iterator[LiteralSite
             in_ladder |= chain
             if len(set(values)) >= 2 and len(chain) >= 2:
                 yield LiteralSite(parsed.rel, node.lineno, "ladder", frozenset(values))
+        elif isinstance(node, (ast.Constant, ast.JoinedStr)):
+            yield from _text_site(node, parsed.rel, ignore, docstrings)
         else:
             yield from _collection_site(node, parsed.rel, ignore)
-            yield from _text_site(node, parsed.rel, ignore, docstrings)
 
 
 def _constants(parsed: ParsedFile, ignore: frozenset[float]) -> Iterator[LiteralSite]:
@@ -291,7 +298,7 @@ def _constants(parsed: ParsedFile, ignore: frozenset[float]) -> Iterator[Literal
 
 
 def _comparisons(parsed: ParsedFile, ignore: frozenset[float]) -> Iterator[LiteralSite]:
-    for node in shared_walk(parsed.tree):
+    for node in nodes_of(parsed.tree, ast.Compare):
         if not isinstance(node, ast.Compare) or len(node.comparators) != 1:
             continue
         left, right = node.left, node.comparators[0]

@@ -31,10 +31,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Finding, walk
+from ._core.node_index import nodes_of
+from ._core import Finding, ParsedFile, walk
 from ._core.gate_contract import check_scan
 from ._core.markers import marker_hint, marker_reason, own_lines
-from ._gate_report import scan_tree, skip_set
+from ._gate_report import collect_findings
 
 __all__ = ["MARKER", "RULE", "assert_sql_where_mixed_and_or", "find_sql_where_mixed_and_or"]
 
@@ -174,6 +175,29 @@ def _docstring_ids(tree: ast.Module) -> set[int]:
     return ids
 
 
+def _file_findings(parsed: ParsedFile) -> list[Finding]:
+    skip = _docstring_ids(parsed.tree)
+    out: list[Finding] = []
+    for node in nodes_of(parsed.tree, ast.Constant, ast.JoinedStr):
+        text = None if id(node) in skip else _sql_text(node)
+        if text is None or not (_HINT.search(text) and _WHERE.search(text)):
+            continue
+        clauses = _mixed_clauses(text)
+        reason = marker_reason(parsed.lines, MARKER, *own_lines(node)) if clauses else None
+        if reason:
+            continue
+        out.extend(
+            Finding(
+                parsed.rel,
+                node.lineno,
+                RULE,
+                f"WHERE mixes AND and OR at one level: `{clause}`; bracket one side so the arms bind as written{marker_hint(MARKER, reason)}",
+            )
+            for clause in clauses
+        )
+    return out
+
+
 def find_sql_where_mixed_and_or(
     root: Union[str, Path],
     *,
@@ -184,33 +208,9 @@ def find_sql_where_mixed_and_or(
     use_git: Optional[bool] = None,
 ) -> list[Finding]:
     """Every SQL string under *root* whose WHERE level mixes AND and OR without a reasoned marker, sorted by path and line."""
-    scan = scan_tree(root, skip=skip_set(skip_dir_names, include_tests=include_tests), use_git=use_git)
+    found, scan = collect_findings(root, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git, file_findings=_file_findings)
     check_scan(scan, min_files=min_files, allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        skip = _docstring_ids(parsed.tree)
-        for node in walk(parsed.tree):
-            if not isinstance(node, (ast.Constant, ast.JoinedStr)) or id(node) in skip:
-                continue
-            text = _sql_text(node)
-            if text is None or not (_HINT.search(text) and _WHERE.search(text)):
-                continue
-            clauses = _mixed_clauses(text)
-            if not clauses:
-                continue
-            reason = marker_reason(parsed.lines, MARKER, *own_lines(node))
-            if reason:
-                continue
-            out.extend(
-                Finding(
-                    parsed.rel,
-                    node.lineno,
-                    RULE,
-                    f"WHERE mixes AND and OR at one level: `{clause}`; bracket one side so the arms bind as written{marker_hint(MARKER, reason)}",
-                )
-                for clause in clauses
-            )
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return found
 
 
 def assert_sql_where_mixed_and_or(

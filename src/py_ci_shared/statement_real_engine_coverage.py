@@ -39,15 +39,16 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Union
 
 from ._core.node_index import nodes_of
-from ._core import DEFAULT_EXCLUDE, UNJUSTIFIED_MARKER, Baseline, EmptyScanError, Finding, ParsedFile, scan_python
-from ._core import walk as shared_walk
+from ._core import DEFAULT_EXCLUDE, UNJUSTIFIED_MARKER, Baseline, EmptyScanError, Finding, ParsedFile
+from ._core.perfile import collected_over
 from ._core.scan import ScanResult
 from ._core.shared_helpers import assigned_names
-from .sql_verifier_coverage import DEFAULT_STATEMENT_STARTS, _module_name, _scan, sql_constants
+from .sql_verifier_coverage import DEFAULT_STATEMENT_STARTS, _constants_of, _module_name, _over_production
 
 __all__ = ["RULE", "assert_every_statement_has_an_engine_test", "find_statements_without_engine_test"]
 
@@ -58,7 +59,7 @@ GATE = "statement_real_engine_coverage"
 def _names_and_imports_in(node: ast.AST) -> set[str]:
     """Every identifier *node* reads or imports: names, attributes and the original name of an imported symbol."""
     out: set[str] = set()
-    for sub in shared_walk(node):
+    for sub in nodes_of(node, ast.Name, ast.Attribute, ast.alias):
         if isinstance(sub, ast.Name):
             out.add(sub.id)
         elif isinstance(sub, ast.Attribute):
@@ -116,19 +117,20 @@ def _engine_names(
     tier_files = 0
     unparsed = []
     for entry in engine_test_dirs:
-        scan = scan_python(_resolve(root, entry), exclude=DEFAULT_EXCLUDE, use_git=use_git)
+        used, scan = collected_over(_resolve(root, entry), lambda parsed: sorted(_names_and_imports_in(parsed.tree)), exclude=DEFAULT_EXCLUDE, use_git=use_git)
         unparsed += scan.unparsed
         tier_files += scan.parsed_count
-        for parsed in scan:
-            names |= _names_and_imports_in(parsed.tree)
+        names.update(used)
     if engine_markers:
-        scan = scan_python([_resolve(root, e) for e in marker_search_dirs], exclude=DEFAULT_EXCLUDE, use_git=use_git)
+        marked, scan = collected_over(
+            [_resolve(root, e) for e in marker_search_dirs],
+            lambda parsed: [found for found in (_marked_names(parsed.tree, engine_markers),) if found],
+            exclude=DEFAULT_EXCLUDE,
+            use_git=use_git,
+        )
         unparsed += scan.unparsed
-        for parsed in scan:
-            marked = _marked_names(parsed.tree, engine_markers)
-            if marked:
-                tier_files += 1
-                names |= marked
+        tier_files += len(marked)
+        names.update(*marked)
     if unparsed and not allow_unparsed:
         ScanResult(root=root, unparsed=unparsed).check_unparsed()
     if tier_files < min_engine_files:
@@ -140,26 +142,41 @@ def _engine_names(
     return names
 
 
-def _import_aliases(files: Iterable[ParsedFile], constant_names: set[str]) -> dict[str, set[str]]:
+@dataclass(frozen=True)
+class _Module:
+    """What one production file says."""
+
+    rel: str
+    constants: list[str]  # "module.NAME" of its statement constants
+    lines: dict[str, int]  # "module.NAME" of every module-level assignment -> its first line
+    aliases: list[tuple[str, str]]  # (alias, name) of each ``from m import name as alias``
+
+
+def _module_of(parsed: ParsedFile, starts: tuple[str, ...]) -> _Module:
+    module = _module_name(parsed.rel)
+    lines: dict[str, int] = {}
+    for node in parsed.tree.body:
+        for name, _ in assigned_names(node):
+            lines.setdefault(f"{module}.{name}", node.lineno)
+    aliases = [(alias.asname, alias.name) for node in nodes_of(parsed.tree, ast.ImportFrom) for alias in node.names if alias.asname]
+    return _Module(parsed.rel, [constant.name for constant in _constants_of(parsed, starts)], lines, aliases)
+
+
+def _import_aliases(modules: Iterable[_Module], constant_names: set[str]) -> dict[str, set[str]]:
     """``{alias: {original constant names}}`` for ``from m import NAME as alias`` where NAME is a known statement constant."""
     out: dict[str, set[str]] = {}
-    for parsed in files:
-        for node in nodes_of(parsed.tree, ast.ImportFrom):
-            if isinstance(node, ast.ImportFrom):
-                for alias in node.names:
-                    if alias.asname and alias.name in constant_names:
-                        out.setdefault(alias.asname, set()).add(alias.name)
+    for alias, name in (pair for module in modules for pair in module.aliases):
+        if name in constant_names:
+            out.setdefault(alias, set()).add(name)
     return out
 
 
-def _lines(scan: ScanResult) -> dict[str, tuple[str, int]]:
-    """``{"module.NAME": (file, line)}`` for the module-level assignments of *scan*."""
+def _lines(modules: Iterable[_Module]) -> dict[str, tuple[str, int]]:
+    """``{"module.NAME": (file, line)}`` for the module-level assignments of *modules*."""
     out: dict[str, tuple[str, int]] = {}
-    for parsed in scan:
-        module = _module_name(parsed.rel)
-        for node in parsed.tree.body:
-            for name, _ in assigned_names(node):
-                out.setdefault(f"{module}.{name}", (parsed.rel, node.lineno))
+    for module in modules:
+        for name, line in module.lines.items():
+            out.setdefault(name, (module.rel, line))
     return out
 
 
@@ -190,10 +207,9 @@ def find_statements_without_engine_test(
         raise ValueError("define the real-engine tier: pass engine_test_dirs and/or engine_markers")
     base, skip = Path(root), set(exclude_top_dirs)
     starts = tuple(s.upper() for s in statement_starts)
-    scan = _scan(base, skip, use_git)
-    scan.min_files = min_files
+    modules, scan = _over_production(base, skip, lambda parsed: [_module_of(parsed, starts)], min_files=min_files, use_git=use_git)
     scan.assert_ok(allow_unparsed=allow_unparsed)
-    constants = sql_constants(base, exclude_top_dirs=skip, statement_starts=starts, allow_unparsed=allow_unparsed, use_git=use_git)
+    constants = {name for module in modules for name in module.constants}
     if len(constants) < min_statements:
         raise EmptyScanError(
             f"only {len(constants)} SQL statement constant(s) found under {base}; expected at least {min_statements}. Check the scan, it has lost its subject."
@@ -208,10 +224,10 @@ def find_statements_without_engine_test(
         use_git=use_git,
     )
     bare = {c.rsplit(".", 1)[-1] for c in constants}
-    for alias, originals in _import_aliases(scan, bare).items():
+    for alias, originals in _import_aliases(modules, bare).items():
         if alias in referenced:
             referenced |= originals
-    where = _lines(scan)
+    where = _lines(modules)
     tier = ", ".join([str(d) for d in dirs] + [f"@pytest.mark.{m}" for m in sorted(markers)])
     out: list[Finding] = []
     for constant in sorted(constants):

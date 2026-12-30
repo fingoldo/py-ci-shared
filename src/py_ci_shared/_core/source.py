@@ -37,8 +37,8 @@ from typing import Any, Optional, Union
 
 from .env_values import env_number
 from .errors import SourceParseError, SourceReadError
-from .lockstep import pass_is_running
-from .node_index import nodes_of
+from .lockstep import in_step, once_in_step, pass_is_running
+from .node_index import nodes_of, tree_memo
 
 PathLike = Union[str, "os.PathLike[str]"]
 
@@ -72,12 +72,42 @@ _IN_USE: "weakref.WeakValueDictionary[str, ast.Module]" = weakref.WeakValueDicti
 _FAST: dict[str, tuple[tuple[int, int, int, int], int, str, bytes]] = {}
 _RACY_NS = 3_000_000_000
 _RESOLVED: dict[str, Path] = {}
+# folder -> how often a path in it was resolved, then its real path and the regular files that it holds
+_FOLDERS: "dict[str, Union[int, tuple[Path, frozenset[str]]]]" = {}
+_ASKED_BEFORE_LISTING = 3
 
 # module text -> key of its entry in ``_CACHE``, for gates handed a source STRING rather than a path (the same module is judged by many gates in one run).
 # Only module-sized text is kept: a comment body or a one-line annotation is parsed afresh, so the table never fills with snippets.
 _TEXT_KEYS: dict[str, str] = {}
 _TEXT_KEY = "text:"
 _TEXT_MIN_CHARS = 1000
+
+
+def _resolved_from_listing(absolute: str) -> Optional[Path]:
+    """The real path of a regular file whose folder was asked about before, from one listing of that folder; None for anything else, which is then resolved on its own.
+    The caller holds ``_LOCK``.
+
+    Resolving a file opens it, and on Windows a virus scanner looks at each file that is opened; a listing says for hundreds of files at once that they are no links and how
+    they are spelled."""
+    folder, name = os.path.split(absolute)
+    asked = _FOLDERS.get(folder)
+    if asked is None:
+        _FOLDERS[folder] = 1
+        return None
+    if isinstance(asked, int):
+        if asked < _ASKED_BEFORE_LISTING:
+            _FOLDERS[folder] = asked + 1
+            return None
+        from .visit_cache import own_memo  # it reads files through this module
+
+        try:
+            with own_memo(), os.scandir(folder) as entries:  # what a visit learns from it is the real path of its own file
+                names = frozenset(entry.name for entry in entries if entry.is_file(follow_symlinks=False))
+        except OSError:  # best-effort: the folder is gone or closed to us, and each path is resolved on its own
+            names = frozenset()
+        asked = _FOLDERS[folder] = (Path(folder).resolve(), names)
+    real, names = asked
+    return real / name if name in names else None
 
 
 def resolve_cached(path: PathLike) -> Path:
@@ -87,7 +117,8 @@ def resolve_cached(path: PathLike) -> Path:
     with _LOCK:
         hit = _RESOLVED.get(key)
         if hit is None:
-            hit = Path(os.path.abspath(spelled)).resolve()  # anchor first: Windows resolve() can leave a relative, missing path relative
+            absolute = os.path.abspath(spelled)
+            hit = _resolved_from_listing(absolute) or Path(absolute).resolve()  # anchor first: Windows resolve() can leave a relative, missing path relative
             if isinstance(path, Path) and os.fspath(hit) == spelled:
                 hit = path  # one object for each file, not a second one that says the same
             _RESOLVED[key] = hit
@@ -272,8 +303,50 @@ def spelled_out(source: str) -> str:
 
     For a gate that skips a file because its text does not hold a word: ``"\\x2ftmp"`` is ``/tmp`` and ``ｅnviron`` is ``environ``, and the raw text holds
     neither. Positions move, so nothing else may be read from the result. A word split over two adjacent literals (``"/t" "mp"``) stays split."""
+    return _spelled_out(source) if "\\" in source or not source.isascii() else source
+
+
+@functools.lru_cache(maxsize=16)  # forty gates of a shared pass ask about the text of one file, one after another
+def _spelled_out(source: str) -> str:
     text = _ESCAPED.sub(_unescaped, source) if "\\" in source else source
     return text if text.isascii() else _BEYOND_ASCII.sub(lambda run: unicodedata.normalize("NFKC", run.group()), text)
+
+
+_WORD = re.compile(r"\w+")
+#: An escape that ends a word: ``"a\\nopen"`` holds the word ``open``. In a raw text the same letters begin one, so both readings count.
+_BLANK_ESCAPE = re.compile(r"\\[abfnrtv]")
+
+
+def words_of(tree: ast.Module, source: str) -> "frozenset[str]":
+    """The words of *source*, spelled as Python reads them, remembered with its *tree*."""
+
+    def build() -> "frozenset[str]":
+        text = spelled_out(source)
+        words = set(_WORD.findall(text))
+        if "\\" in text:
+            words.update(_WORD.findall(_BLANK_ESCAPE.sub(" ", text)))
+        return frozenset(words)
+
+    return tree_memo(tree, "py_ci_shared.words", build)
+
+
+#: The audit event of a file that is asked for here: one that comes from memory opens nothing, and the visit cache has to know of it all the same.
+READ_EVENT = "py_ci_shared.read"
+
+
+def stat_once(path: str) -> os.stat_result:
+    """``os.stat``; the gates of a shared pass, which are all at the same file, get the answer that the first of them got.
+
+    Two hundred gates that each asked about each of twelve thousand files spent minutes on it."""
+    if not in_step():
+        return os.stat(path)
+    last: "dict[str, os.stat_result]" = once_in_step(stat_once, dict)
+    known = last.get(path)
+    if known is None:
+        known = os.stat(path)
+        last.clear()  # the pass has gone on to the next file
+        last[path] = known
+    return known
 
 
 def read_bytes_cached(path: PathLike) -> bytes:
@@ -282,8 +355,9 @@ def read_bytes_cached(path: PathLike) -> bytes:
     Raises ``OSError`` exactly as ``read_bytes`` does. A file modified in the last few seconds is read from disk every time, so an edit-then-rescan never sees stale bytes.
     """
     spath = os.fspath(path)
+    sys.audit(READ_EVENT, spath)
     try:
-        st = os.stat(spath)
+        st = stat_once(spath)
     except OSError:  # best-effort: the retry below re-raises the real OSError, nothing is swallowed
         return Path(spath).read_bytes()
     sig = _stat_sig(st)
@@ -346,7 +420,7 @@ def _decode(path: Path, raw: bytes) -> str:
 def _read_scanned(p: Path) -> bytes:
     """The bytes of *p* for a scanning reader: a file over ``MAX_SCANNED_BYTES`` is a typed error, never read whole (audit 51-T2)."""
     try:
-        size = os.stat(p).st_size
+        size = stat_once(os.fspath(p)).st_size
     except OSError as exc:
         raise SourceReadError(p, f"cannot read: {exc.strerror or exc}") from exc
     limit = env_number("PY_CI_SHARED_MAX_SCANNED_BYTES", int, least=1, unit="a whole number of bytes") or MAX_SCANNED_BYTES
@@ -358,32 +432,70 @@ def _read_scanned(p: Path) -> bytes:
         raise SourceReadError(p, f"cannot read: {exc.strerror or exc}") from exc
 
 
+_READERS = 8
+
+
+def _is_parsed(path: Path) -> bool:
+    """Whether the tree of *path* is in memory, so that nobody will ask for its bytes."""
+    with _LOCK:
+        known = _FAST.get(os.fspath(path))
+        return known is not None and known[2] in _CACHE
+
+
+class _Readers:
+    """The threads of :func:`read_ahead`."""
+
+    def __init__(self, paths: "list[Path]", ahead: int) -> None:
+        self._own = set(map(os.fspath, paths))
+        self._waiting = iter(paths)
+        self._turn = threading.Lock()  # an iterator serves one thread at a time
+        self._room = threading.Semaphore(ahead)
+        self._stopped = threading.Event()
+        self._threads = [threading.Thread(target=self._read, name=f"py-ci-shared-read-ahead-{number}", daemon=True) for number in range(_READERS)]
+        for thread in self._threads:
+            thread.start()
+
+    def _next(self) -> Optional[Path]:
+        self._room.acquire()
+        with self._turn:
+            return None if self._stopped.is_set() else next(self._waiting, None)
+
+    def _read(self) -> None:
+        while (path := self._next()) is not None:
+            if not _is_parsed(path):
+                with contextlib.suppress(SourceReadError):  # best-effort: the walk reads the file itself and reports it
+                    _read_scanned(path)
+
+    def done_with(self, path: Path) -> None:
+        if os.fspath(path) in self._own:
+            self._room.release()
+
+    def stop(self) -> None:
+        self._stopped.set()
+        self._room.release(len(self._threads))
+        for thread in self._threads:
+            thread.join()
+
+
 @contextlib.contextmanager
-def read_ahead(paths: "Iterable[Path]", ahead: int = 64) -> "Iterator[Callable[[], object]]":
-    """Read *paths* in a thread, at most *ahead* files before the caller, who calls the yielded function once for each file it is done with.
+def read_ahead(paths: "Iterable[Path]", ahead: int = 64) -> "Iterator[Callable[[Path], object]]":
+    """Read *paths* in a few threads, at most *ahead* files before the caller, who calls the yielded function with each file it is done with.
 
-    The bytes wait in the cache of :func:`read_bytes_cached`, so a walk that parses the files one by one does not stand still while a slow disk seeks."""
-    room = threading.Semaphore(ahead)
-    stopped = threading.Event()
-
-    def read() -> None:
-        for path in paths:
-            room.acquire()
-            if stopped.is_set():
-                return
-            try:
-                _read_scanned(path)
-            except SourceReadError:  # best-effort: the walk reads the file itself and reports it
-                continue
-
-    reader = threading.Thread(target=read, name="py-ci-shared-read-ahead", daemon=True)
-    reader.start()
+    The bytes wait in the cache of :func:`read_bytes_cached`, so a walk that parses the files one by one does not stand still while a slow disk seeks. A disk that has
+    several requests at once takes them in the order that it passes them in. Of the walks of a shared pass, which are all at the same file, the first reads it."""
+    todo = list(paths)
+    if in_step():
+        taken: "set[str]" = once_in_step(read_ahead, set)
+        todo = [path for path in todo if os.fspath(path) not in taken]
+        taken.update(map(os.fspath, todo))
+    if len(todo) < _READERS:
+        yield lambda path: None
+        return
+    readers = _Readers(todo, ahead)
     try:
-        yield room.release
+        yield readers.done_with
     finally:
-        stopped.set()
-        room.release()
-        reader.join()
+        readers.stop()
 
 
 def read_source(path: PathLike) -> str:
@@ -516,16 +628,17 @@ def parse_source(path: PathLike) -> tuple[str, ast.Module]:
     SHARED between callers; treat it as read-only. An unchanged file never has two trees in use: whoever asks for it
     while the first is held gets the first, also when the cache has dropped it.
     """
-    p = Path(path)
     spath = os.fspath(path)
+    sys.audit(READ_EVENT, spath)
     try:
-        st = os.stat(spath)
+        st = stat_once(spath)
     except OSError:
         st = None
     sig = _stat_sig(st) if st is not None else None
     stable = _fast_lookup(spath, sig, st.st_mtime_ns if st is not None else 0)
     if stable is not None:
         return stable
+    p = Path(path)
     raw = _read_scanned(p)
     try:
         read_ns = time.time_ns()
@@ -611,6 +724,7 @@ def check_parses(path: PathLike) -> None:
     ``_note_cost`` bookkeeping, that nothing reads again."""
     p = Path(path)
     spath = os.fspath(path)
+    sys.audit(READ_EVENT, spath)
     try:
         st = os.stat(spath)
     except OSError:
@@ -635,6 +749,7 @@ def clear_parse_cache() -> None:
         _FAST.clear()
         _IN_USE.clear()
         _RESOLVED.clear()
+        _FOLDERS.clear()
         _TEXT_KEYS.clear()
     node_index.clear()
     corpus.clear_listing_cache()

@@ -35,6 +35,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Union, Any
 
+from ._core.scopes import functions_around
 from ._core.node_index import nodes_of, parent_map, tree_memo
 from ._core import Finding, ParsedFile, child_nodes, ScanResult
 from ._core.shared_helpers import assigned_names, stored_targets
@@ -243,8 +244,20 @@ def _findings_in(parsed: ParsedFile) -> list[tuple[Finding, str]]:
     lock_names = module_lock_names(parsed.tree)
     module_has_lock = bool(lock_names)
     out: list[tuple[Finding, str]] = []
+    if not module_has_lock and not nodes_of(parsed.tree, ast.With, ast.AsyncWith):
+        return out  # a finding needs a lock of the module or a `with` in the function
+    checks: list[_Access] = []
+    acts: list[tuple[_Access, ast.AST]] = []
+    for node in nodes_of(parsed.tree, *_RELEVANT):
+        written: list[_Access] = []
+        _record(node, frozenset(), module_dicts, checks, written)
+        acts.extend((act, node) for act in written)
+    looked_up = {check.key for check in checks}
+    writing = [node for act, node in acts if act.key in looked_up]
+    if not writing:
+        return out  # nothing is both looked up and written
     with_fns = tree_memo(parsed.tree, "check_then_act.functions_with_with", lambda: _functions_with_with(parsed.tree))
-    for fn in nodes_of(parsed.tree, ast.FunctionDef, ast.AsyncFunctionDef):  # the index query: same defs, same order as function_nodes
+    for fn in functions_around(parsed.tree, writing):
         if not module_has_lock and id(fn) not in with_fns:
             continue  # no lock anywhere in the module and no `with` in this function: no finding is possible
         name = getattr(fn, "name", "<function>")

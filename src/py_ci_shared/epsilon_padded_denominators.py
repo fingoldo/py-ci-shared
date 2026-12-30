@@ -155,6 +155,9 @@ def _report(path: Path, node: ast.AST) -> Finding:
     return Finding(path, getattr(node, "lineno", 0), rendered[:160])
 
 
+_DIVIDING = frozenset({ast.Div, ast.FloorDiv, ast.Pow})
+
+
 def _is_padded_division(node: ast.AST, consts: "Optional[dict[str, float]]" = None) -> bool:
     """A division whose denominator is a power with a small literal added: ``a / (r**d + eps)``, ``x /= r**d + eps`` or ``np.divide(k, r**d + eps)``."""
     if isinstance(node, ast.BinOp):
@@ -170,7 +173,8 @@ def _is_padded_division(node: ast.AST, consts: "Optional[dict[str, float]]" = No
 
 def _file_findings(parsed: ParsedFile) -> list[Finding]:
     consts = _small_constants(parsed.tree)
-    hits = [n for n in nodes_of(parsed.tree, ast.BinOp, ast.AugAssign, ast.Call) if _is_padded_division(n, consts)]
+    divisions = [n for n in nodes_of(parsed.tree, ast.BinOp, ast.AugAssign) if n.op.__class__ in _DIVIDING]
+    hits = [n for n in (*divisions, *nodes_of(parsed.tree, ast.Call)) if _is_padded_division(n, consts)]
     hits.sort(key=lambda n: (getattr(n, "lineno", 0), getattr(n, "col_offset", 0)))
     return [_report(parsed.path, n) for n in hits]
 
@@ -194,7 +198,7 @@ def find_epsilon_padded_power_denominators(
     return run_check(_find_check(roots, exclude))
 
 
-def _assert_check(roots: Sequence[Path], exclude: Iterable[str] = (), allow: Iterable[str] = (), *, min_files: int = 1) -> FileCheck:
+def _assert_check(roots: Sequence[Path], exclude: Iterable[str] = (), allow: Iterable[str] = (), *, min_files: int = 1, allow_unparsed: bool = False) -> FileCheck:
     allowed = {entry.strip() for entry in allow if entry.strip()}
 
     def report(found: "list[Finding]", scan: ScanResult) -> None:
@@ -204,7 +208,7 @@ def _assert_check(roots: Sequence[Path], exclude: Iterable[str] = (), allow: Ite
             scan.check_floor()
         except AssertionError as exc:
             problems.append(str(exc))
-        if scan.unparsed:
+        if scan.unparsed and not allow_unparsed:
             problems.append(unparsed_listing(scan.unparsed, newline + "  "))
         findings = [f for f in found if f"{f.path.as_posix()}:{f.lineno}" not in allowed]
         if findings:
@@ -233,12 +237,13 @@ def assert_no_epsilon_padded_power_denominators(
     allow: Iterable[str] = (),
     *,
     min_files: int = 1,
+    allow_unparsed: bool = False,
 ) -> None:
     """Raise ``AssertionError`` listing every padded power denominator that is not explicitly allowed.
 
     ``allow`` holds ``path:line`` strings for sites a reader has judged safe. Prefer fixing the site: the
     safe rewrite -- clamping with ``np.maximum(denominator, tiny)`` -- is usually one line and removes the
     need for a judgement call entirely. Also fails when fewer than *min_files* files parsed (a typo'd root is
-    not a clean tree) and when any file could not be parsed.
+    not a clean tree) and when any file could not be parsed (unless *allow_unparsed*).
     """
-    run_check(_assert_check(roots, exclude, allow, min_files=min_files))
+    run_check(_assert_check(roots, exclude, allow, min_files=min_files, allow_unparsed=allow_unparsed))

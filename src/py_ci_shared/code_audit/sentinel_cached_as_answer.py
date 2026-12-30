@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .._core.node_index import nodes_of
 from .._core.shared_helpers import argument, assigned
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt, walk_nodes
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, is_line_exempt, walk_nodes
 
 __all__ = ["scan_sentinel_cached_as_answer"]
 
@@ -120,7 +120,7 @@ def _sentinel_fallback_arm(node: ast.stmt) -> "list[ast.stmt]":
 def _failure_path_scopes(tree: ast.AST) -> list[tuple[list[ast.stmt], int, str]]:
     """(scope to search, line of the construct that produced the sentinel, its description) for each failure path."""
     scopes: list[tuple[list[ast.stmt], int, str]] = []
-    for node in walk_tree(tree):
+    for node in nodes_of(tree, ast.ExceptHandler, ast.If):
         if isinstance(node, ast.ExceptHandler):
             scopes.append((node.body, node.lineno, "the handler"))
         elif isinstance(node, ast.If):
@@ -148,17 +148,19 @@ def _kept_defaults(function: ast.AST, module_dicts: frozenset[str]) -> "Iterator
 
     Stored means: assigned to a ``global`` name, to an entry of a module-level dict, or to an attribute, later in the same function.
     A store under an ``if`` that tests the name, or after one that leaves the function, is left out: the code tells the default from an answer."""
-    nodes = list(walk_nodes(function))
-    global_names = {name for node in nodes if isinstance(node, ast.Global) for name in node.names}
     bound: list[tuple[str, int, int]] = [
         (target.id, handler.lineno, int(handler.end_lineno or handler.lineno))
-        for handler in nodes
-        if isinstance(handler, ast.ExceptHandler) and _is_broad(handler)
+        for handler in nodes_of(function, ast.ExceptHandler)
+        if _is_broad(handler)
         for statement in handler.body
         if isinstance(statement, ast.Assign) and _is_default(statement.value)
         for target in statement.targets
         if isinstance(target, ast.Name)
     ]
+    if not bound:  # as in nearly every function
+        return
+    nodes = list(walk_nodes(function))
+    global_names = {name for node in nodes if isinstance(node, ast.Global) for name in node.names}
     for name, handler_line, end in bound:
         guarded = {id(n) for node in nodes if _tests_the_name(node, name) for n in walk_nodes(node)}
         left_early = [
@@ -236,12 +238,13 @@ def scan_sentinel_cached_as_answer(
     write a defect.
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
 
         seen: set[int] = set()
         for body, origin_line, origin_desc in _failure_path_scopes(tree):
@@ -272,4 +275,6 @@ def scan_sentinel_cached_as_answer(
                         )
                     )
         findings.extend(_kept_default_findings(tree, src_lines, rel, seen))
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

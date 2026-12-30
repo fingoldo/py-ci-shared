@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, NamedTuple, Optional, Union
 
+from ._core import nodes_of
 from ._core import walk as shared_walk
 from ._core.ast_try import TRY_NODES
 from ._core.markers import has_marker, own_lines
@@ -33,6 +34,7 @@ from ._core.shared_helpers import assigned_names
 from ._core.source import text_lines
 from ._ci_markers import Version
 from ._core.vocabulary import BROAD_EXCEPTIONS, IMPORT_ERRORS
+from ._import_guard_values import Value, _NAMED_VALUES, _Undecided, _VERSION_PROBE_METHODS, _both, _called, _constant, _is_loaded, _is_started, _python, _python_part, _python_up_to, _tuple_of
 
 DEAD, COVERED, RUNS = 0, 1, 2
 _SAME, _OTHER = (ast.Is, ast.Eq), (ast.IsNot, ast.NotEq)
@@ -134,11 +136,15 @@ class Condition:
 
 
 class _Fixed(Condition):
-    """A condition that is worth the same everywhere."""
+    """A condition that is worth the same everywhere. *name* is the one it has in this module: the reader tells these by identity, so a pickled guard names them."""
 
-    def __init__(self, holds: int, fails: int, asks: bool = False) -> None:
+    def __init__(self, name: str, holds: int, fails: int, asks: bool = False) -> None:
+        self._name = name
         self._levels = (holds, fails)
         self._asks = asks
+
+    def __reduce__(self) -> str:
+        return self._name
 
     def holds(self, _: Env) -> int:
         return self._levels[0]
@@ -150,11 +156,11 @@ class _Fixed(Condition):
         return self._asks
 
 
-TRUE = _Fixed(RUNS, DEAD)
-FALSE = _Fixed(DEAD, RUNS)
-EITHER = _Fixed(RUNS, RUNS)  # only the running program knows, so both branches have to load
-UNCLEAR = _Fixed(COVERED, COVERED, asks=True)  # a value that a package decides, nobody can tell how
-_PROBES = _Fixed(COVERED, RUNS, asks=True)  # an expression that holds a probe: its branch is written for the package
+TRUE = _Fixed("TRUE", RUNS, DEAD)
+FALSE = _Fixed("FALSE", DEAD, RUNS)
+EITHER = _Fixed("EITHER", RUNS, RUNS)  # only the running program knows, so both branches have to load
+UNCLEAR = _Fixed("UNCLEAR", COVERED, COVERED, asks=True)  # a value that a package decides, nobody can tell how
+_PROBES = _Fixed("_PROBES", COVERED, RUNS, asks=True)  # an expression that holds a probe: its branch is written for the package
 
 
 class _Known(Condition):
@@ -281,17 +287,36 @@ class _Later(Condition):
         return self._test().asks()
 
 
+# A guard is made of functions of this module and what they are given, never of a lambda: :func:`pack_loads` writes it down.
+
+
+def _least_of(levels: "tuple[Level, ...]", env: Env) -> int:
+    return min(level(env) for level in levels)
+
+
 def _least(*levels: Level) -> Level:
-    return lambda env: min(level(env) for level in levels)
+    return functools.partial(_least_of, levels)
+
+
+def _most_of(levels: "tuple[Level, ...]", env: Env) -> int:
+    return max(level(env) for level in levels)
+
+
+def _covered(level: Level, env: Env) -> int:
+    return min(level(env), COVERED)
 
 
 def _at_most_covered(level: Level) -> Level:
-    return lambda env: min(level(env), COVERED)
+    return functools.partial(_covered, level)
+
+
+def _covered_if_not_exact(level: Level, env: Env) -> int:
+    return level(env) if env.exact else min(level(env), COVERED)
 
 
 def _covered_for_anybody(level: Level) -> Level:
     """A handler that ends with an install hint is a guard for a reader of the code, and no help for the job that dies in it."""
-    return lambda env: level(env) if env.exact else min(level(env), COVERED)
+    return functools.partial(_covered_if_not_exact, level)
 
 
 def _quiet_end(_: Env) -> int:
@@ -311,85 +336,15 @@ def _rest(level: Level, kept: Level, end: Level) -> Level:
     """The level of what follows a branch that ended with *end*, where *kept* is the level of the way around that branch.
 
     After a loud end only what the interpreter decides takes the rest away: a file that stops because a package is missing does need the package."""
-    if end is _quiet_end:
-        return lambda env: min(level(env), kept(env)) if env.exact else level(env)
-    return lambda env: DEAD if kept(dataclasses.replace(env, has=_nobody_knows)) == DEAD else level(env)
+    return functools.partial(_after_a_quiet_end if end is _quiet_end else _after_a_loud_end, level, kept)
 
 
-# ---------------------------------------------------------------------------------------------------------------------------------------------
-# values that the interpreter decides
-# ---------------------------------------------------------------------------------------------------------------------------------------------
+def _after_a_quiet_end(level: Level, kept: Level, env: Env) -> int:
+    return min(level(env), kept(env)) if env.exact else level(env)
 
 
-class _Undecided(Exception):  # noqa: N818 - no error: the value is not known before the program runs
-    """The value is not known in this environment."""
-
-
-class _Running(tuple):  # type: ignore[type-arg]
-    """``sys.version_info`` as far as it is known, the major and the minor number; the whole of it has five parts."""
-
-
-Value = Callable[[Env], Any]
-_OS_NAMES = {"win32": "nt", "linux": "posix", "darwin": "posix"}
-_SYSTEM_NAMES = {"win32": "Windows", "linux": "Linux", "darwin": "Darwin"}
-
-
-def _python(env: Env) -> _Running:
-    if env.python is None:
-        raise _Undecided
-    return _Running(env.python)
-
-
-def _of_system(names: Optional[dict[str, str]]) -> Value:
-    def value(env: Env) -> str:
-        if env.system is None or (names is not None and env.system not in names):
-            raise _Undecided
-        return env.system if names is None else names[env.system]
-
-    return value
-
-
-_NAMED_VALUES: dict[str, Value] = {
-    "sys.version_info": _python,
-    "sys.version_info.major": lambda env: _python(env)[0],
-    "sys.version_info.minor": lambda env: _python(env)[1],
-    "sys.platform": _of_system(None),
-    "os.name": _of_system(_OS_NAMES),
-    "platform.system()": _of_system(_SYSTEM_NAMES),
-}
-_VERSION_PROBE_METHODS = frozenset({"lower", "upper", "startswith", "endswith"})
-_ORDERS: dict[type, Callable[[Any, Any], bool]] = {
-    ast.Lt: lambda a, b: a < b,
-    ast.LtE: lambda a, b: a <= b,
-    ast.Gt: lambda a, b: a > b,
-    ast.GtE: lambda a, b: a >= b,
-    ast.Eq: lambda a, b: a == b,
-    ast.NotEq: lambda a, b: a != b,
-    ast.In: lambda a, b: a in b,
-    ast.NotIn: lambda a, b: a not in b,
-}
-
-
-_TURNED: dict[type, type] = {ast.Lt: ast.Gt, ast.LtE: ast.GtE, ast.Gt: ast.Lt, ast.GtE: ast.LtE}
-
-
-def _compared(left: Any, op: type, right: Any) -> bool:
-    """``left op right`` for two known values."""
-    if isinstance(right, _Running):
-        left, op, right = right, _TURNED.get(op, op), left
-    try:
-        if isinstance(left, _Running) and isinstance(right, tuple) and left[: len(right)] == right[:2]:
-            return _same_so_far(op, right[2:])
-        return _ORDERS[op](left, right)
-    except (KeyError, TypeError):
-        raise _Undecided from None
-
-
-def _same_so_far(op: type, micro: "tuple[Any, ...]") -> bool:
-    """``sys.version_info op bound`` when the bound begins with the known version: the running one is longer, so it is greater unless *micro* tells."""
-    if any(micro) or (micro and op not in (ast.GtE, ast.Lt)):
-        raise _Undecided
-    return op in (ast.Gt, ast.GtE, ast.NotEq)
+def _after_a_loud_end(level: Level, kept: Level, env: Env) -> int:
+    return DEAD if kept(dataclasses.replace(env, has=_nobody_knows)) == DEAD else level(env)
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------------------
@@ -435,6 +390,10 @@ class ModuleReader:
         self._unknown: Condition = EITHER
         self._returns: list[tuple[Level, Condition]] = []
         self._depth = 0
+
+    def __getstate__(self) -> "dict[str, Any]":
+        """For :func:`pack_loads`: a guard asks a reader what a function of the file returns, and the text of the file is not needed for that."""
+        return {**self.__dict__, "_lines": [], "imports": []}
 
     # -- statements ---------------------------------------------------------------------------------------------------------------------------
 
@@ -520,7 +479,7 @@ class ModuleReader:
             return level
         if then in _ENDS:
             return then if other in _ENDS else _rest(level, beside, then)
-        return _rest(level, inside, other) if other in _ENDS else lambda env: max(then(env), other(env))
+        return _rest(level, inside, other) if other in _ENDS else functools.partial(_most_of, (then, other))
 
     def _try(self, node: ast.Try, level: Level) -> Level:
         missing = next((handler for handler in node.handlers if self._catches(handler.type)), None)
@@ -634,7 +593,7 @@ class ModuleReader:
         for target in node.targets if isinstance(node, ast.Assign) else []:
             if isinstance(target, ast.Subscript) and self.origin(target.value) == "sys.modules":
                 self._stub(target.slice)
-        for call in (sub for sub in shared_walk(node) if isinstance(sub, ast.Call) and sub.args):
+        for call in (sub for sub in nodes_of(node, ast.Call) if sub.args):
             origin = self.origin(call.func)
             name = origin.rpartition(".")[2]
             if name == "importorskip":
@@ -760,21 +719,20 @@ class ModuleReader:
         if isinstance(op, (ast.In, ast.NotIn)) and self.origin(right) == "sys.modules":
             return _PROBES if isinstance(op, ast.In) else _Not(_PROBES)
         if {self.origin(left), self.origin(right)} & {"__name__"} and "__main__" in _texts_in(left) + _texts_in(right):
-            return _Known(lambda env: env.main) if isinstance(op, ast.Eq) else _Known(lambda env: not env.main)
+            return _Known(_is_started if isinstance(op, ast.Eq) else _is_loaded)
         one, two, kind = self._value(left), self._value(right), type(op)
         if one is None or two is None:
             return None
-        return _Known(_decided(lambda env: _compared(one(env), kind, two(env))))
+        return _Known(_decided(functools.partial(_both, one, kind, two)))
 
     def _value(self, node: ast.expr) -> Optional[Value]:
         """*node* as a value that a constant or the interpreter gives, else None."""
         if isinstance(node, ast.Constant):
-            constant = node.value
-            return lambda env: constant
+            return functools.partial(_constant, node.value)
         if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
             parts = [self._value(element) for element in node.elts]
             known = [part for part in parts if part is not None]
-            return (lambda env: tuple(part(env) for part in known)) if len(known) == len(parts) else None
+            return functools.partial(_tuple_of, tuple(known)) if len(known) == len(parts) else None
         if isinstance(node, ast.Subscript):
             return self._version_part(node)
         if isinstance(node, ast.Call):
@@ -787,11 +745,11 @@ class ModuleReader:
             return None
         at = node.slice.value if isinstance(node.slice, ast.Constant) else None
         if isinstance(at, int) and at in (0, 1):
-            return lambda env: _python(env)[at]
+            return functools.partial(_python_part, at)
         upper = node.slice.upper if isinstance(node.slice, ast.Slice) else None
         end = upper.value if isinstance(upper, ast.Constant) else None
         if isinstance(end, int) and end in (1, 2):
-            return lambda env: tuple(_python(env))[:end]
+            return functools.partial(_python_up_to, end)
         return _python
 
     def _called_value(self, node: ast.Call) -> Optional[Value]:
@@ -804,7 +762,7 @@ class ModuleReader:
         known = [arg for arg in args if arg is not None]
         if base is None or len(known) != len(args):
             return None
-        return lambda env: getattr(base(env), method)(*(arg(env) for arg in known))
+        return functools.partial(_called, base, method, tuple(known))
 
     def _call(self, node: ast.Call) -> Optional[Condition]:
         value = self._value(node)
@@ -851,17 +809,8 @@ class ModuleReader:
         args = [self.texts(value) for value in call.args]
         named = {keyword.arg: self.texts(keyword.value) for keyword in call.keywords if keyword.arg}
 
-        path, foreign, depth, here = self.path, self._foreign, self._depth + 1, self if local else None  # the reader only where the answer is in its file
-
-        def answer() -> Optional[Condition]:
-            reader, name = (here, origin) if local else _elsewhere(path, foreign, origin)
-            function = reader.functions.get(name) if reader is not None else None
-            if reader is None or function is None:
-                return None
-            params = [arg.arg for arg in (*function.args.posonlyargs, *function.args.args)]
-            return reader.result_of(function, {**dict(zip(params, args)), **named}, depth)
-
-        return answer
+        here = self if local else None  # the reader only where the answer is in its file
+        return functools.partial(_returned_by, here, self.path, self._foreign, origin, args, named, self._depth + 1)
 
     def result_of(self, function: "Union[ast.FunctionDef, ast.AsyncFunctionDef]", arguments: "dict[str, list[str]]", depth: int) -> Optional[Condition]:
         """The truth of what *function* returns for *arguments*; None when no package decides it."""
@@ -884,7 +833,23 @@ class ModuleReader:
             test = self.names.get(sub.id, EITHER) if isinstance(sub, ast.Name) else EITHER
             if test is UNCLEAR or not isinstance(test, _Fixed):
                 held.append(test)
-        return _Later(lambda: _PROBES if any(test.asks() for test in held) else None, EITHER) if held else EITHER
+        return _Later(functools.partial(_probes_if_one_asks, held), EITHER) if held else EITHER
+
+
+def _probes_if_one_asks(held: "list[Condition]") -> Optional[Condition]:
+    return _PROBES if any(test.asks() for test in held) else None
+
+
+def _returned_by(
+    here: Optional[ModuleReader], path: Path, foreign: Foreign, origin: str, args: "list[list[str]]", named: "dict[str, list[str]]", depth: int
+) -> Optional[Condition]:
+    """What the function *origin* returns for these texts: one of the file that *here* reads, else of another file of the repository."""
+    reader, name = (here, origin) if here is not None else _elsewhere(path, foreign, origin)
+    function = reader.functions.get(name) if reader is not None else None
+    if reader is None or function is None:
+        return None
+    params = [arg.arg for arg in (*function.args.posonlyargs, *function.args.args)]
+    return reader.result_of(function, {**dict(zip(params, args)), **named}, depth)
 
 
 def _elsewhere(path: Path, foreign: Foreign, origin: str) -> "tuple[Optional[ModuleReader], str]":
@@ -910,14 +875,15 @@ def _merged(test: Condition, done: dict[str, Condition], other: dict[str, Condit
     return out
 
 
-def _decided(value: Value) -> Callable[[Env], Optional[bool]]:
-    def truth(env: Env) -> Optional[bool]:
-        try:
-            return bool(value(env))
-        except (_Undecided, TypeError, AttributeError, IndexError):  # best-effort: None says undecided
-            return None
+def _truth_of(value: Value, env: Env) -> Optional[bool]:
+    try:
+        return bool(value(env))
+    except (_Undecided, TypeError, AttributeError, IndexError):  # best-effort: None says undecided
+        return None
 
-    return truth
+
+def _decided(value: Value) -> Callable[[Env], Optional[bool]]:
+    return functools.partial(_truth_of, value)
 
 
 def _texts_in(node: ast.expr) -> list[str]:

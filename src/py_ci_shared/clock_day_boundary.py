@@ -105,7 +105,7 @@ def _is_frozen(fn: _FunctionNode, aliases: ImportAliases) -> bool:  # noqa: ARG0
         return True
     if any(a.arg in _FREEZER_FIXTURES for a in fn.args.args):
         return True
-    for n in _fast_walk(fn):
+    for n in nodes_of(fn, ast.Call):
         if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "setattr" and n.args:
             target = unparse_stable(n.args[0]) + (unparse_stable(n.args[1]) if len(n.args) > 1 else "")
             if "time" in target or "datetime" in target:
@@ -142,7 +142,7 @@ def _clock_names(fn: _FunctionNode, aliases: ImportAliases) -> set[str]:
 
 
 def _in_lifetime_claim(fn: _FunctionNode, node: ast.AST) -> bool:
-    for holder in _fast_walk(fn):
+    for holder in nodes_of(fn, ast.Dict):
         if isinstance(holder, ast.Dict):
             for key, value in zip(holder.keys, holder.values):
                 if isinstance(key, ast.Constant) and key.value in _LIFETIME_CLAIMS and any(sub is node for sub in _fast_walk(value)):
@@ -155,7 +155,7 @@ def _fn_findings(rel: str, fn: _FunctionNode, aliases: ImportAliases, source: st
         return []
     clocks = _clock_names(fn, aliases)
     out: list[Finding] = []
-    for node in _fast_walk(fn):
+    for node in nodes_of(fn, ast.BinOp):
         if not (isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub))):
             continue
         for reading, offset in ((node.left, node.right), (node.right, node.left)):

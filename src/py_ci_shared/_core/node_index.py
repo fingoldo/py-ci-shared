@@ -34,12 +34,13 @@ _B = TypeVar("_B", bound=ast.AST)
 _C = TypeVar("_C", bound=ast.AST)
 _D = TypeVar("_D", bound=ast.AST)
 
-# tree -> {node type: (walk positions, [nodes])}, the root itself left out (position 0, see nodes_of). The positions are an unsigned 32-bit array: a list of ints costs 36 bytes a node (the int object and its slot), an array 4.
+# tree -> {node type: (walk positions, [nodes]), several node types that were asked for together: [nodes]}, the root itself left out (position 0, see nodes_of). The positions are an unsigned 32-bit array: a list of ints costs 36 bytes a node (the int object and its slot), an array 4.
 _INDEX: "weakref.WeakKeyDictionary[ast.AST, dict[type, tuple[Sequence[int], list[ast.AST]]]]" = weakref.WeakKeyDictionary()
 # tree -> {key: value}
 _MEMO: "weakref.WeakKeyDictionary[ast.AST, dict[Hashable, Any]]" = weakref.WeakKeyDictionary()
 # tree or subtree root -> every node below it in ``ast.walk`` order, the root itself left out (a value referencing its key would keep the tree alive)
 _DESCENDANTS: "weakref.WeakKeyDictionary[ast.AST, list[ast.AST]]" = weakref.WeakKeyDictionary()
+_KINDS: "weakref.WeakKeyDictionary[ast.AST, frozenset[type]]" = weakref.WeakKeyDictionary()
 _LOCK = threading.Lock()
 
 
@@ -145,6 +146,14 @@ def _descendants(tree: ast.AST) -> "list[ast.AST]":
     return rest
 
 
+def _kinds_in(tree: ast.AST) -> "frozenset[type]":
+    """The classes of the nodes below *tree*. A function has thirty of the hundred that there are, and a gate that asks for another one goes over none of its nodes."""
+    kinds = _KINDS.get(tree)
+    if kinds is None:
+        kinds = _KINDS[tree] = frozenset(map(type, _descendants(tree)))
+    return kinds
+
+
 def child_nodes(node: ast.AST) -> "list[ast.AST]":
     """The direct children of *node*, in the order ``ast.iter_child_nodes`` yields them, as a list.
 
@@ -176,17 +185,20 @@ def child_nodes(node: ast.AST) -> "list[ast.AST]":
 _BLOCK_FIELDS = frozenset({"body", "orelse", "finalbody", "handlers", "cases"})
 
 
+_BLOCKS = {cls: tuple(name for name in fields if name in _BLOCK_FIELDS) for cls, fields in _FIELDS.items()}
+
+
 def block_children(node: ast.AST) -> "list[ast.AST]":
     """The nodes held in *node*'s statement blocks (``body``, ``orelse``, ``finalbody``, ``handlers``, ``cases``), in field order.
 
     A ``def`` or ``class`` can only sit in a statement block, so a gate that looks for scopes visits these and never an expression: on a typical module that is a tenth of the nodes.
     A ``Lambda`` or ``IfExp`` ``body`` is one expression, not a block, and is not returned."""
     out: "list[ast.AST]" = []
-    for name in _FIELDS.get(type(node)) or node._fields:
-        if name in _BLOCK_FIELDS:
-            value = getattr(node, name, None)
-            if isinstance(value, list):
-                out.extend([item for item in value if isinstance(item, ast.AST)])
+    known = _BLOCKS.get(type(node))
+    for name in [name for name in node._fields if name in _BLOCK_FIELDS] if known is None else known:
+        value = getattr(node, name, None)
+        if isinstance(value, list):
+            out.extend([item for item in value if isinstance(item, ast.AST)])
     return out
 
 
@@ -194,7 +206,11 @@ def import_statements(tree: ast.AST) -> "list[Union[ast.Import, ast.ImportFrom]]
     """Every ``import`` / ``from ... import`` statement of *tree*, found by walking statement blocks only (about a tenth of the nodes), in source order.
 
     A module that only needs its imports (an import graph, an alias table) no longer builds the whole per-type node index for them; the statements are
-    the same ones ``nodes_of(tree, ast.Import, ast.ImportFrom)`` returns, up to order (that one is breadth-first)."""
+    the same ones ``nodes_of(tree, ast.Import, ast.ImportFrom)`` returns, up to order (that one is breadth-first). The list is shared: do not mutate it."""
+    return tree_memo(tree, "py_ci_shared.import_statements", lambda: _import_statements(tree))
+
+
+def _import_statements(tree: ast.AST) -> "list[Union[ast.Import, ast.ImportFrom]]":
     out: "list[Union[ast.Import, ast.ImportFrom]]" = []
     stack: "list[ast.AST]" = [tree]
     while stack:
@@ -255,6 +271,12 @@ def _index(tree: ast.AST) -> "dict[type, tuple[Sequence[int], list[ast.AST]]]":
     return by_type
 
 
+@functools.cache
+def _classes_of(types: "tuple[type, ...]") -> "frozenset[type]":
+    """The node classes that are one of *types* or below it: a look into this set is half the price of ``isinstance`` with several types."""
+    return frozenset(cls for cls in _all_node_types() if issubclass(cls, types))
+
+
 @overload
 def nodes_of(tree: ast.AST, node_type: "type[_A]", /) -> "list[_A]": ...
 
@@ -280,10 +302,17 @@ def nodes_of(tree: ast.AST, *types: "type[_A]") -> "list[_A]": ...
 def nodes_of(tree: ast.AST, *types: type) -> "list[Any]":
     """Every node of *tree* that is an instance of one of *types*, in ``ast.walk`` order. Subclasses count, as with
     ``isinstance``. The returned list is shared: do not mutate it."""
-    if not isinstance(tree, ast.Module):  # a function or an expression is asked once or twice: numbering its nodes by type costs more than looking at each
-        return [node for node in walk(tree) if isinstance(node, types)]
+    if not isinstance(tree, ast.Module):  # a function is asked a few times in a process: numbering its nodes by type pays from about ten questions on
+        wanted = _classes_of(types)
+        if wanted.isdisjoint(_kinds_in(tree)):
+            return [tree] if isinstance(tree, types) else []
+        found = [node for node in _descendants(tree) if node.__class__ in wanted]
+        return [tree, *found] if isinstance(tree, types) else found
     by_type = _index(tree)
-    hits = [entry for node_type, entry in by_type.items() if issubclass(node_type, types)]
+    merged = by_type.get(types)  # type: ignore[call-overload]
+    if merged is not None:
+        return merged  # type: ignore[no-any-return]
+    hits = [by_type[kind] for kind in _classes_of(types) if kind in by_type]
     if isinstance(tree, types):  # the root is walk position 0 and is not stored in the index
         hits.insert(0, ([0], [tree]))
     if not hits:
@@ -292,7 +321,10 @@ def nodes_of(tree: ast.AST, *types: type) -> "list[Any]":
         return hits[0][1]
     pairs = [pair for pos, nodes in hits for pair in zip(pos, nodes)]
     pairs.sort(key=itemgetter(0))  # sorted runs: one merge in C
-    return [node for _, node in pairs]
+    found = [node for _, node in pairs]
+    if not isinstance(tree, types):  # see _INDEX: the root is not kept
+        by_type[types] = found  # type: ignore[index, assignment]
+    return found
 
 
 def tree_memo(tree: ast.AST, key: Hashable, compute: "Callable[[], T]") -> T:
@@ -356,6 +388,7 @@ def clear() -> None:
         _INDEX.clear()
         _MEMO.clear()
         _DESCENDANTS.clear()
+        _KINDS.clear()
 
 
 def names_read(node: ast.AST) -> set[str]:

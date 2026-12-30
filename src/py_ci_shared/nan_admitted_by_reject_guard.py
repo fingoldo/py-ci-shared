@@ -30,8 +30,9 @@ import ast
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, nodes_of, scan_python, walk
+from ._core import Baseline, Finding, ImportAliases, ParsedFile, nodes_of, walk
 from ._core.markers import has_marker, own_lines
+from ._core.perfile import collected_over
 
 __all__ = [
     "MARKER",
@@ -130,6 +131,12 @@ def _function_findings(fn: "ast.FunctionDef | ast.AsyncFunctionDef", rel: str, l
     return out
 
 
+def _file_findings(parsed: ParsedFile) -> "list[Finding]":
+    lines, aliases = parsed.lines, ImportAliases.from_tree(parsed.tree)
+    functions = nodes_of(parsed.tree, ast.FunctionDef, ast.AsyncFunctionDef)
+    return [finding for fn in functions for finding in _function_findings(fn, parsed.rel, lines, aliases)]
+
+
 def find_nan_admitted_by_reject_guard(
     root: Union[str, Path],
     *,
@@ -142,13 +149,8 @@ def find_nan_admitted_by_reject_guard(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code
     must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
+    out, scan = collected_over(root, _file_findings, min_files=min_files, use_git=use_git)
     scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: "list[Finding]" = []
-    for parsed in scan:
-        lines, aliases = parsed.lines, ImportAliases.from_tree(parsed.tree)
-        for fn in nodes_of(parsed.tree, ast.FunctionDef, ast.AsyncFunctionDef):
-            out.extend(_function_findings(fn, parsed.rel, lines, aliases))
     return sorted(set(out), key=lambda f: (f.path, f.line, f.rule))
 
 

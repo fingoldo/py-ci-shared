@@ -37,23 +37,23 @@ from __future__ import annotations
 import ast
 import logging
 import os
-from collections.abc import Iterable, Iterator, MutableMapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, NamedTuple, Optional, Union
 
+from ._core.node_index import parent_map, parent_of
 from ._core.packed import LateDict
-from ._core import Baseline, Finding, ParsedFile, ScanResult, SourceError, child_nodes, nodes_of, parse_source
+from ._core import Baseline, Finding, ParsedFile, ScanResult, SourceError, nodes_of, parse_source
 from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core import walk as shared_walk
 from ._core.ast_try import TRY_NODES
 from ._core.gate_contract import check_scan
 from ._core.shared_helpers import constant_of, text_of
 from ._core.source import resolve_cached
-from ._patch_calls import replaced_names
+from ._patch_calls import patch_calls, replaced_names
 from ._phantom_vocabulary import stdlib_names
-from ._core.source import spelled_out
-from .unresolved_imports import _expected_errors, _is_dynamic_module, _literal_dunder_all, _module_level_nodes, _module_names, _names_bound_by
+from .unresolved_imports import _expected_errors, _is_dynamic_module, _literal_dunder_all, _module_names, _module_scope_nodes, _names_bound_by
 from ._core.shared_helpers import identifiers_in
 
 logger = logging.getLogger(__name__)
@@ -130,34 +130,8 @@ class _Binding:
     member: str = ""  # set for ``from module import member``: the alias is ``module.member`` when that is a submodule
 
 
-_ENTERED_IN_PART = frozenset((ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, *_COMPREHENSIONS))
-
-
-def _own_nodes(scope: ast.AST) -> Iterator["tuple[ast.AST, frozenset[str]]"]:
-    """Every node of one scope with the comprehension variables shadowing names at that node. A nested def/class/lambda is yielded
-    but not entered, except for its decorators, defaults, annotations and bases, which run in this scope."""
-    if isinstance(scope, ast.Lambda):
-        stack: "list[tuple[ast.AST, frozenset[str]]]" = [(scope.body, frozenset())]
-    else:
-        stack = [(n, frozenset()) for n in getattr(scope, "body", [])]
-    while stack:
-        node, shadow = stack.pop()
-        yield node, shadow
-        if node.__class__ not in _ENTERED_IN_PART:
-            stack.extend([(n, shadow) for n in child_nodes(node)])
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            stack.extend((n, shadow) for n in [*node.decorator_list, node.args, *([node.returns] if node.returns else [])])
-        elif isinstance(node, ast.ClassDef):
-            stack.extend((n, shadow) for n in [*node.decorator_list, *node.bases, *(k.value for k in node.keywords)])
-        elif isinstance(node, ast.Lambda):
-            stack.append((node.args, shadow))
-        elif isinstance(node, _COMPREHENSIONS):
-            bound = frozenset(n.id for g in node.generators for n in shared_walk(g.target) if isinstance(n, ast.Name))
-            inner = shadow | bound
-            children = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
-            for gen in node.generators:
-                children.extend([gen.iter, *gen.ifs])
-            stack.extend((n, inner) for n in children)
+_IMPORTS = (ast.Import, ast.ImportFrom)
+_DECLARATIONS = (ast.Global, ast.Nonlocal)
 
 
 def _param_names(scope: ast.AST) -> set[str]:
@@ -176,8 +150,6 @@ class _Scope:
     #: name -> every binding of it in this scope; ``None`` stands for a binding that is not a plain import
     bindings: "dict[str, list[Optional[_Binding]]]" = field(default_factory=dict)
     global_names: set[str] = field(default_factory=set)
-    #: ``_own_nodes(node)`` walked once and shared by the binding pass, the search for nested scopes and the read pass
-    own: "list[tuple[ast.AST, frozenset[str]]]" = field(default_factory=list)
 
     @property
     def is_class(self) -> bool:
@@ -194,60 +166,72 @@ def _record_import(scope: _Scope, node: "Union[ast.Import, ast.ImportFrom]") -> 
             scope.bindings.setdefault(alias.asname or alias.name, []).append(_Binding(node.module or "", node.level, alias.name))
 
 
-_BINDING_TYPES = (
+#: What binds a name through an ``ast.Name`` that is stored to
+_ASSIGNING = (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.NamedExpr, ast.For, ast.AsyncFor, ast.withitem)
+#: What holds the name that it binds itself; ``match`` patterns and ``type X = ...`` are looked up by name for Python 3.9 to 3.11
+_NAMING = (
     ast.FunctionDef,
     ast.AsyncFunctionDef,
     ast.ClassDef,
-    ast.Assign,
-    ast.AnnAssign,
-    ast.AugAssign,
-    ast.NamedExpr,
-    ast.For,
-    ast.AsyncFor,
-    ast.withitem,
     ast.ExceptHandler,
+    *(getattr(ast, name) for name in ("MatchAs", "MatchStar", "MatchMapping", "TypeAlias") if hasattr(ast, name)),
 )
-_PATTERN_BINDING_NAMES = frozenset({"TypeAlias", "MatchAs", "MatchStar", "MatchMapping"})  # `type X = ...` and match patterns, matched by name for 3.9 to 3.11
-_MAY_BIND: "dict[type, bool]" = {}
 
 
-def _may_bind(node: ast.AST) -> bool:
-    """Whether a node of this type can bind a name at all (`_names_bound_by` answers the rest); the answer is per type, so most nodes cost one dict hit."""
-    kind = type(node)
-    answer = _MAY_BIND.get(kind)
-    if answer is None:
-        answer = issubclass(kind, _BINDING_TYPES) or kind.__name__ in _PATTERN_BINDING_NAMES
-        _MAY_BIND[kind] = answer
-    return answer
+def _in_header(definition: ast.AST, child: ast.AST) -> bool:
+    """Whether *child* of a function, a class or a lambda runs in the scope that the definition is written in: a decorator, a default, an annotation, a base."""
+    if isinstance(definition, ast.Lambda):
+        return child is definition.args
+    if isinstance(definition, ast.ClassDef):
+        return any(child is part for part in (*definition.decorator_list, *definition.bases, *definition.keywords))
+    return child is definition.args or child is definition.returns or any(child is part for part in definition.decorator_list)  # type: ignore[attr-defined]
 
 
-def _build_scope(node: ast.AST, parent: "Optional[_Scope]") -> _Scope:
-    scope = _Scope(node, parent)
-    scope.own = list(_own_nodes(node))
-    for name in _param_names(node):
-        scope.bindings.setdefault(name, []).append(None)
-    for sub, _shadow in scope.own:
-        if isinstance(sub, (ast.Import, ast.ImportFrom)):
-            _record_import(scope, sub)
-        elif isinstance(sub, (ast.Global, ast.Nonlocal)):
-            scope.global_names.update(sub.names)
-        elif _may_bind(sub):
-            for name in _names_bound_by(sub):
-                if name != "*":
+class _Scopes:
+    """The scopes of a file that bind or read one of the names *wanted* (all names for None), found upwards from the nodes that do: most nodes do neither."""
+
+    def __init__(self, tree: ast.Module, wanted: "Optional[set[str]]") -> None:
+        self._parents, self._wanted = parent_map(tree), wanted
+        self.root = _Scope(tree, None)
+        self._of: "dict[int, _Scope]" = {id(tree): self.root}
+        self._places: "dict[int, tuple[_Scope, frozenset[str]]]" = {}
+        for node in nodes_of(tree, *_IMPORTS):
+            _record_import(self.at(node)[0], node)  # type: ignore[arg-type]
+        for declared in nodes_of(tree, *_DECLARATIONS):
+            self.at(declared)[0].global_names.update(declared.names)
+        stored = wanted is None or any(name.id in wanted and isinstance(name.ctx, ast.Store) for name in nodes_of(tree, ast.Name))  # type: ignore[attr-defined]
+        for node in nodes_of(tree, *_NAMING, *(_ASSIGNING if stored else ())):
+            for name in _names_bound_by(node):
+                if name != "*" and (wanted is None or name in wanted):
+                    self.at(node)[0].bindings.setdefault(name, []).append(None)
+
+    def __iter__(self) -> "Iterator[_Scope]":
+        return iter(self._of.values())
+
+    def at(self, node: ast.AST) -> "tuple[_Scope, frozenset[str]]":
+        """The scope that *node* runs in, with the variables of the comprehensions around it, which shadow names there."""
+        parent = self._parents.get(id(node))
+        if parent is None:  # a statement of the module, or the module itself
+            return self.root, frozenset()
+        if isinstance(parent, _SCOPE_TYPES) and not _in_header(parent, node):
+            return self._opened_by(parent), frozenset()
+        known = self._places.get(id(parent))
+        if known is None:
+            scope, shadow = self.at(parent)
+            if isinstance(parent, _COMPREHENSIONS):
+                shadow |= {n.id for g in parent.generators for n in nodes_of(g.target, ast.Name)}
+            known = self._places[id(parent)] = scope, shadow
+        return known
+
+    def _opened_by(self, definition: ast.AST) -> _Scope:
+        scope = self._of.get(id(definition))
+        if scope is None:
+            scope = _Scope(definition, self.at(definition)[0])
+            for name in _param_names(definition):
+                if self._wanted is None or name in self._wanted:
                     scope.bindings.setdefault(name, []).append(None)
-    return scope
-
-
-def _scopes_of(tree: ast.Module) -> Iterator[_Scope]:
-    """Every scope of the file, outermost first."""
-    root = _build_scope(tree, None)
-    todo = [root]
-    while todo:
-        scope = todo.pop(0)
-        yield scope
-        for sub, _shadow in scope.own:
-            if isinstance(sub, _SCOPE_TYPES):
-                todo.append(_build_scope(sub, scope))
+            self._of[id(definition)] = scope
+        return scope
 
 
 def _binder(scope: _Scope, name: str, shadow: "frozenset[str]") -> "Optional[_Scope]":
@@ -268,14 +252,33 @@ def _binder(scope: _Scope, name: str, shadow: "frozenset[str]") -> "Optional[_Sc
     return None
 
 
-def _exact_case_is_file(path: Path) -> bool:
-    """True when *path* is a file whose name matches the on-disk spelling exactly (Windows folds case, so `MRMR` would find `mrmr/`)."""
-    return path.is_file() and path.name in os.listdir(path.parent)
+class _Disk:
+    """What the folders of a scan hold. Each is listed once: a repository has tens of thousands of imports and a few hundred folders."""
 
+    def __init__(self) -> None:
+        self._folders: "dict[str, dict[str, Optional[bool]]]" = {}
 
-def _exact_case_is_dir(path: Path) -> bool:
-    """True when *path* is a directory whose name matches the on-disk spelling exactly."""
-    return path.is_dir() and path.name in os.listdir(path.parent)
+    def entries(self, folder: str) -> "dict[str, Optional[bool]]":
+        """Name -> whether it is a folder (None for a broken link), for all that *folder* holds; nothing for one that is not there. The names are spelled as on the disk: Windows folds
+        case, so `MRMR` would find `mrmr/`."""
+        known = self._folders.get(folder)
+        if known is None:
+            try:
+                with os.scandir(folder) as found:
+                    known = {entry.name: True if entry.is_dir() else False if entry.is_file() else None for entry in found}
+            except OSError as exc:  # best-effort: most folders that are asked about are not there
+                logger.debug("could not list a folder: %s", type(exc).__name__)
+                known = {}
+            self._folders[folder] = known
+        return known
+
+    def is_package(self, folder: "Union[str, Path]") -> bool:
+        """Whether *folder* holds an ``__init__.py``."""
+        return self.entries(os.fspath(folder)).get("__init__.py") is False
+
+    def is_file(self, path: Path) -> bool:
+        folder, name = os.path.split(path)
+        return self.entries(folder or os.curdir).get(name) is False
 
 
 class _ModuleSource(NamedTuple):
@@ -293,16 +296,14 @@ def _module_source(tree: ast.Module, *, is_init: bool) -> _ModuleSource:
     dynamic = _is_dynamic_module(tree) or _swaps_module_class(tree)
     literal = _literal_dunder_all(tree)
     stars = [
-        (node.level, node.module or "")
-        for node in _module_level_nodes(tree.body)
-        if isinstance(node, ast.ImportFrom) and any(a.name == "*" for a in node.names)
+        (node.level, node.module or "") for node in _module_scope_nodes(tree) if isinstance(node, ast.ImportFrom) and any(a.name == "*" for a in node.names)
     ]
     return _ModuleSource(
         dynamic,
         (_module_names(tree) - {"*"}) | (literal or set()),
         literal,
         stars,
-        _build_scope(tree, None).bindings if is_init else {},
+        _Scopes(tree, None).root.bindings if is_init else {},
         {name for node in nodes_of(tree, ast.Global) for name in node.names} if is_init else set(),  # type: ignore[attr-defined]
     )
 
@@ -315,31 +316,43 @@ class _Resolver:
         self.sources: "MutableMapping[Path, Union[_ModuleSource, str]]" = LateDict()
         self._infos: dict[Path, _ModuleInfo] = {}
         self._active: set[Path] = set()
-        # Filled by _alias_candidates. Keyed on the importing directory, which fixes the search directories for one scan.
-        self.alias_memo: dict[tuple, tuple[str, list[_Candidate]]] = {}
+        #: importing directory, which fixes the search directories for one scan -> (level, module, member) of an import -> what `_alias_candidates` found
+        self.alias_memo: "dict[Path, dict[tuple[int, str, str], tuple[str, list[_Candidate]]]]" = {}
         #: top-level name of every scanned module or package -> the folder it is imported from
         self.scanned: dict[str, Path] = {}
+        self.disk = _Disk()
+        #: folder -> dotted name -> what it is there; asked for every import of every file
+        self._below: "dict[Path, dict[str, Optional[_Candidate]]]" = {}
 
-    @staticmethod
-    def candidates_in(dirs: Iterable[Path], dotted: str) -> list[_Candidate]:
+    def candidates_in(self, dirs: Iterable[Path], dotted: str) -> list[_Candidate]:
         out: list[_Candidate] = []
         seen: set[Path] = set()
-        parts = dotted.split(".") if dotted else []
         for base in dirs:
-            target = base.joinpath(*parts) if parts else base
-            found: Optional[_Candidate] = None
-            if _exact_case_is_dir(target) and _exact_case_is_file(target / "__init__.py"):
-                found = _Candidate(target / "__init__.py", "package")
-            elif parts and _exact_case_is_file(target.with_name(target.name + ".py")):
-                found = _Candidate(target.with_name(target.name + ".py"), "module")
-            elif parts and _exact_case_is_dir(target) and any(target.glob("*.py")):
-                found = _Candidate(target, "namespace")
+            below = self._below.setdefault(base, {})
+            if dotted not in below:
+                below[dotted] = self._candidate(base, dotted.split(".") if dotted else [])
+            found = below[dotted]
             if found is not None:
-                key = found.path.resolve()
+                key = resolve_cached(found.path)
                 if key not in seen:
                     seen.add(key)
                     out.append(found)
         return out
+
+    def _candidate(self, base: Path, parts: "list[str]") -> Optional[_Candidate]:
+        """What an import of *parts* finds in the folder *base*."""
+        # Texts, not Path objects, until something is found: this is asked for every import of every file, and most are not there.
+        target = os.path.join(base, *parts)
+        beside = self.disk.entries(os.path.join(base, *parts[:-1])) if parts else {}
+        is_dir = not parts or beside.get(parts[-1]) is True
+        inside = self.disk.entries(target) if is_dir else {}
+        if inside.get("__init__.py") is False:
+            return _Candidate(Path(target, "__init__.py"), "package")
+        if parts and beside.get(f"{parts[-1]}.py") is False:
+            return _Candidate(Path(f"{target}.py"), "module")
+        if parts and any(name.endswith(".py") for name in inside):
+            return _Candidate(Path(target), "namespace")
+        return None
 
     def out_of_reach(self, dotted: str, dirs: Sequence[Path]) -> list[_Candidate]:
         """For a module that was not found: the scanned one of that name which no folder in *dirs* leads to, as a candidate that is not judged."""
@@ -352,7 +365,7 @@ class _Resolver:
     def info(self, cand: _Candidate, dirs: Sequence[Path]) -> _ModuleInfo:
         if cand.kind in _NOT_JUDGED:
             return _ModuleInfo(None, _NOT_JUDGED[cand.kind].format(cand.path.name))
-        key = cand.path.resolve()
+        key = resolve_cached(cand.path)
         cached = self._infos.get(key)
         if cached is not None:
             return cached
@@ -368,7 +381,7 @@ class _Resolver:
 
     def _source(self, path: Path) -> "Union[_ModuleSource, str]":
         """A module of the pass, or one outside the scanned roots, which is read here, once."""
-        key = path.resolve()
+        key = resolve_cached(path)
         if key not in self.sources:
             try:
                 _, tree = parse_source(path)
@@ -394,7 +407,7 @@ class _Resolver:
         bound |= starred
         if cand.kind != "package":
             return _ModuleInfo(bound, bound=bound)
-        submodules = _submodule_names(cand.path.parent)
+        submodules = _submodule_names(self.disk.entries(str(cand.path.parent)))
         return _ModuleInfo(bound | submodules, bound=bound - self._only_imported(cand.path.parent, source, (bound & submodules) - starred, dirs))
 
     def _only_imported(self, package: Path, source: _ModuleSource, names: "set[str]", dirs: Sequence[Path]) -> "set[str]":
@@ -413,7 +426,7 @@ class _Resolver:
         if level:
             base = _climb(importer.path.parent, level)
             found = self.candidates_in([base], module) if module else [_Candidate(base / "__init__.py", "package")]
-            if not module and not found[0].path.is_file():
+            if not module and not self.disk.is_file(found[0].path):
                 return None
         else:
             found = self.candidates_in(dirs, module)
@@ -439,26 +452,16 @@ def _climb(folder: Path, level: int) -> Path:
 
 def _swaps_module_class(tree: ast.Module) -> bool:
     """``sys.modules[__name__].__class__ = Sub`` gives the module a class-level ``__getattr__``/properties, so its names are not all in the parse."""
-    for node in _module_level_nodes(tree.body):
+    for node in _module_scope_nodes(tree):
         if isinstance(node, ast.Assign) and any(isinstance(t, ast.Attribute) and t.attr == "__class__" for t in node.targets):
             return True
     return False
 
 
-def _submodule_names(package_dir: Path) -> set[str]:
-    out: set[str] = set()
-    try:
-        entries = list(package_dir.iterdir())
-    except OSError as exc:
-        logger.debug("could not list package directory: %s", type(exc).__name__)
-        return out
-    for entry in entries:
-        if entry.is_dir():
-            out.add(entry.name)
-        elif entry.name.endswith(_SUFFIXES):
-            out.add(entry.name.split(".")[0])
-    out.discard("__init__")
-    return out
+def _submodule_names(entries: "Mapping[str, Optional[bool]]") -> set[str]:
+    """What can be imported from a package whose folder holds *entries*, see :meth:`_Disk.entries`."""
+    names = {name if is_dir else name.split(".")[0] for name, is_dir in entries.items() if is_dir or name.endswith(_SUFFIXES)}
+    return names - {"__init__"}
 
 
 def _anchor(path: Path, is_package: "Optional[Callable[[Path], bool]]" = None) -> Path:
@@ -495,21 +498,26 @@ def _listed_module(node: ast.expr) -> "Optional[ast.expr]":
     return None
 
 
-def _given_names(tree: ast.Module) -> "Iterator[tuple[Union[ast.expr, str], str]]":
-    """``(module, name)`` for each name that the file gives to a module or takes from it: the module as it is written there, or its dotted name from the text of
+def _given_names(tree: ast.Module, wanted: "set[str]") -> "Iterator[tuple[Union[ast.expr, str], str]]":
+    """``(module, name)`` for each of the names *wanted* that the file gives to a module or takes from it: the module as it is written there, or its dotted name from the text of
     ``patch("pkg.helpers.NAME", create=True)``."""
-    for node in shared_walk(tree):
-        if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            yield node.value, node.attr
-        elif isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            module, key = _listed_module(node.value), constant_of(node.slice, tree)
-            if module is not None and key is not None:
-                yield module, str(key.value)
-        elif isinstance(node, ast.Call):
-            yield from ((replaced.owner, replaced.name) for replaced in replaced_names(node, tree) if replaced.creates)
+    for attribute in nodes_of(tree, ast.Attribute):
+        if attribute.attr in wanted and isinstance(attribute.ctx, (ast.Store, ast.Del)):
+            yield attribute.value, attribute.attr
+    for item in nodes_of(tree, ast.Subscript):
+        module = _listed_module(item.value) if isinstance(item.ctx, (ast.Store, ast.Del)) else None
+        key = constant_of(item.slice, tree) if module is not None else None
+        if module is not None and key is not None and str(key.value) in wanted:
+            yield module, str(key.value)
+    for call in patch_calls(tree):
+        yield from ((replaced.owner, replaced.name) for replaced in replaced_names(call, tree) if replaced.creates and replaced.name in wanted)
 
 
 _SCOPE_NODES = (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+
+
+#: a file without one of these words asks no module for a name
+_ASKS = frozenset({"hasattr", "dir", "vars", "__dict__"})
 
 
 def _asked_for(node: ast.AST, tree: ast.Module) -> "Optional[tuple[str, str]]":
@@ -531,36 +539,18 @@ def _asked_by_scope(tree: ast.Module) -> "dict[int, dict[str, set[str]]]":
     One pass over the file: each question is recorded under every scope that encloses it, so a scope's answer does not need its own walk.
     """
     out: dict[int, dict[str, set[str]]] = {}
-    if not any(_asked_for(node, tree) for node in nodes_of(tree, ast.Call, ast.Compare)):
-        return out
-    stack: "list[tuple[ast.AST, tuple[int, ...]]]" = [(tree, ())]
-    while stack:
-        node, scopes = stack.pop()
-        if isinstance(node, _SCOPE_NODES):
-            scopes = (*scopes, id(node))
+    for node in nodes_of(tree, ast.Call, ast.Compare):
         asked = _asked_for(node, tree)
-        if asked is not None:
-            for scope_id in scopes:
-                out.setdefault(scope_id, {}).setdefault(asked[0], set()).add(asked[1])
-        for child in child_nodes(node):
-            stack.append((child, scopes))
+        around: "Optional[ast.AST]" = node if asked is not None else None
+        while asked is not None and around is not None:
+            if isinstance(around, _SCOPE_NODES):
+                out.setdefault(id(around), {}).setdefault(asked[0], set()).add(asked[1])
+            around = parent_of(tree, around)
     return out
 
 
 def _alias_candidates(binding: _Binding, file: Path, dirs: Sequence[Path], resolver: _Resolver) -> "tuple[str, list[_Candidate]]":
-    """``(dotted display name, candidate sources)`` of the module an import binding names; no candidates for a non-first-party or non-module target.
-
-    Within one scan the search directories are a function of the importing directory, so the answer is memoised per (binding, directory).
-    """
-    memo_key = (binding.level, binding.module, binding.member, file.parent)
-    cached = resolver.alias_memo.get(memo_key)
-    if cached is None:
-        cached = _alias_candidates_uncached(binding, file, dirs, resolver)
-        resolver.alias_memo[memo_key] = cached
-    return cached
-
-
-def _alias_candidates_uncached(binding: _Binding, file: Path, dirs: Sequence[Path], resolver: _Resolver) -> "tuple[str, list[_Candidate]]":
+    """``(dotted display name, candidate sources)`` of the module an import binding names; no candidates for a non-first-party or non-module target."""
     prefix = "." * binding.level
     bases = [_climb(file.parent, binding.level)] if binding.level else _search_folders(binding, file, dirs, resolver)
     if not binding.member:
@@ -570,7 +560,7 @@ def _alias_candidates_uncached(binding: _Binding, file: Path, dirs: Sequence[Pat
     holders = (
         resolver.candidates_in(bases, binding.module)
         if binding.module
-        else [_Candidate(b / "__init__.py", "package") for b in bases if (b / "__init__.py").is_file()]
+        else [_Candidate(b / "__init__.py", "package") for b in bases if resolver.disk.is_package(b)]
     )
     for holder in holders:
         info = resolver.info(holder, dirs)
@@ -584,11 +574,11 @@ def _alias_candidates_uncached(binding: _Binding, file: Path, dirs: Sequence[Pat
 def _search_folders(binding: _Binding, file: Path, dirs: Sequence[Path], resolver: _Resolver) -> "list[Path]":
     """Where a module that is imported by its absolute name is looked for."""
     # A bare name the importer's own (non-package) directory defines is that module, not a same-named sibling's.
-    own = [] if (file.parent / "__init__.py").is_file() else [file.parent]
+    own = [] if resolver.disk.is_package(file.parent) else [file.parent]
     if own and resolver.candidates_in(own, binding.module):
         return own
     if binding.module.partition(".")[0] in stdlib_names():  # `import io` is the standard library's, whatever a scanned package calls its modules
-        return [folder for folder in dirs if not (folder / "__init__.py").is_file()]
+        return [folder for folder in dirs if not resolver.disk.is_package(folder)]
     return list(dirs)
 
 
@@ -617,7 +607,7 @@ class _FileReads(NamedTuple):
     given: "list[tuple[str, str, list[_Binding]]]"
 
 
-def _bindings_of(scopes: "list[_Scope]", written: "Union[ast.expr, str]") -> "Iterator[_Binding]":
+def _bindings_of(scopes: "Iterable[_Scope]", written: "Union[ast.expr, str]") -> "Iterator[_Binding]":
     """What a dotted text, a name of this file or a chain below one can be."""
     chain: "list[str]" = []
     while isinstance(written, ast.Attribute):
@@ -634,30 +624,32 @@ def _bindings_of(scopes: "list[_Scope]", written: "Union[ast.expr, str]") -> "It
 
 def _file_reads(parsed: ParsedFile) -> _FileReads:
     tree = parsed.tree
-    scopes = list(_scopes_of(tree))
+    imported = {(alias.asname or alias.name).partition(".")[0] for node in nodes_of(tree, *_IMPORTS) for alias in node.names}  # type: ignore[attr-defined]
+    read = [node for node in nodes_of(tree, ast.Attribute) if isinstance(node.value, ast.Name) and node.value.id in imported]  # type: ignore[attr-defined]
+    read = [node for node in read if isinstance(node.ctx, ast.Load) and not node.attr.startswith("__")]  # type: ignore[attr-defined]
+    if not read:
+        return _FileReads([], [])
+    scopes = _Scopes(tree, imported)
     found: "list[tuple[ast.Attribute, Optional[_Binding], _Scope]]" = []
-    for scope in scopes:
-        for node, shadow in scope.own:
-            if not (isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load) and isinstance(node.value, ast.Name)) or node.attr.startswith("__"):
-                continue
-            owner = _binder(scope, node.value.id, shadow)
-            if owner is None:
-                continue
-            binding, rebound = _single_binding(owner.bindings[node.value.id])
-            if binding is not None or rebound:
-                found.append((node, binding, owner))
+    for node in read:
+        scope, shadow = scopes.at(node)
+        owner = _binder(scope, node.value.id, shadow)  # type: ignore[attr-defined]
+        if owner is None:
+            continue
+        binding, rebound = _single_binding(owner.bindings[node.value.id])  # type: ignore[attr-defined]
+        if binding is not None or rebound:
+            found.append((node, binding, owner))  # type: ignore[arg-type]
     if not found:
         return _FileReads([], [])
     # What the file does on purpose: looked for only where the text can hold it.
-    text = spelled_out(parsed.source)
-    guarded = _guarded_ids(tree) if "AttributeError" in text else set()
-    asked = _asked_by_scope(tree) if any(word in text for word in ("hasattr", "dir", "vars", "__dict__")) else {}
+    guarded = _guarded_ids(tree) if "AttributeError" in parsed.words else set()
+    asked = {} if _ASKS.isdisjoint(parsed.words) else _asked_by_scope(tree)
     reads = [
         _Read(node.lineno, node.value.id, node.attr, binding, id(node) in guarded, node.attr in asked.get(id(owner.node), {}).get(node.value.id, ()))  # type: ignore[attr-defined]
         for node, binding, owner in found
     ]
     names = {read.attr for read in reads}
-    given = [(attr, getattr(module, "id", ""), list(_bindings_of(scopes, module))) for module, attr in _given_names(tree) if attr in names]
+    given = [(attr, getattr(module, "id", ""), list(_bindings_of(scopes, module))) for module, attr in _given_names(tree, names)]
     return _FileReads(reads, given)
 
 
@@ -667,9 +659,15 @@ class _File:
     def __init__(self, found: _FileReads, rel: str, path: Path, dirs: Sequence[Path], resolver: _Resolver, report: AttributeReport) -> None:
         self.found, self.rel, self.path, self.dirs, self.resolver, self.report = found, rel, path, dirs, resolver, report
         self.skipped: "set[tuple[str, str, str]]" = set()
+        # Within one scan the search directories are a function of the importing directory, so the answers are kept per directory.
+        self.known = resolver.alias_memo.setdefault(path.parent, {})
 
     def candidates(self, binding: _Binding) -> "tuple[str, list[_Candidate]]":
-        return _alias_candidates(binding, self.path, self.dirs, self.resolver)
+        key = (binding.level, binding.module, binding.member)
+        known = self.known.get(key)
+        if known is None:
+            known = self.known[key] = _alias_candidates(binding, self.path, self.dirs, self.resolver)
+        return known
 
     def on_purpose(self, read: _Read, modules: "Iterable[_Candidate]" = ()) -> bool:
         """Whether this file expects that the name is missing, asks for it, or gives it to the module (one of *modules*) itself."""
@@ -767,20 +765,25 @@ def _report_check(
 
         def is_package(directory: Path) -> bool:
             if directory not in init_files:
-                init_files[directory] = (directory / "__init__.py").is_file()
+                init_files[directory] = resolver.disk.is_package(directory)
             return init_files[directory]
 
         scan_dirs = [Path(r) for r in root_list if Path(r).is_dir()]
         # Behind the roots themselves, so that a module found below one of them is named in a message as before.
         scan_dirs += [folder for root in scan_dirs for folder in (_anchor(resolve_cached(root) / "__init__.py", is_package), root / "src") if folder.is_dir()]
-        anchors = [_anchor(resolve_cached(parsed.path), is_package) for parsed in scan.files]
-        for parsed, anchor in zip(scan.files, anchors):
-            resolver.scanned.setdefault(resolve_cached(parsed.path).relative_to(anchor).parts[0].removesuffix(".py"), anchor)
-        for parsed, anchor in zip(scan.files, anchors):
-            resolved = resolve_cached(parsed.path)
+        places = [resolve_cached(parsed.path) for parsed in scan.files]
+        above = {place.parent: place for place in places}  # the files of one folder hang from the same one
+        anchor_of = {folder: _anchor(place, is_package) for folder, place in above.items()}
+        anchors = [anchor_of[place.parent] for place in places]
+        for place, anchor in zip(places, anchors):
+            resolver.scanned.setdefault(place.parts[len(anchor.parts)].removesuffix(".py"), anchor)
+        searched: "dict[tuple[Path, Optional[Path]], list[Path]]" = {}  # the files of one folder look in the same places
+        for parsed, resolved, anchor in zip(scan.files, places, anchors):
             # A file inside a package is never a bare-name source for its own directory: `import io` in mlframe/training/ means the stdlib module.
-            pkg_dirs = [] if is_package(resolved.parent) else [parsed.path.parent]
-            _scan_file(_File(reads[resolved], parsed.rel, resolved, _dedupe([anchor, *pkg_dirs, *extra, *scan_dirs]), resolver, report))
+            own = None if is_package(resolved.parent) else parsed.path.parent
+            if (anchor, own) not in searched:
+                searched[anchor, own] = _dedupe([anchor, *([] if own is None else [own]), *extra, *scan_dirs])
+            _scan_file(_File(reads[resolved], parsed.rel, resolved, searched[anchor, own], resolver, report))
         report.findings.sort(key=lambda f: (f.path, f.line))
         return report
 

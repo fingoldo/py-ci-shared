@@ -24,8 +24,8 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ._consumers import load_consumers
-from ._toml_compat import tomllib
 from ._http_safety import SameHostRedirects
+from ._core.documents import toml_of
 
 __all__ = ["CONSUMERS_FILE", "FALLBACK_CONSUMERS", "MYPY_FIELDS_TO_COMPARE", "RUFF_FIELDS_TO_COMPARE", "TOKEN_ENV", "consumer_urls", "main"]
 
@@ -75,7 +75,7 @@ def _fetch_pyproject(url: str) -> dict:
     with opener.open(
         urllib.request.Request(url, headers=headers), timeout=15
     ) as resp:  # nosec B310 -- fixed, first-party GitHub raw-content URLs, not user input
-        doc: dict = tomllib.loads(resp.read().decode("utf-8"))
+        doc: dict = toml_of(resp.read().decode("utf-8"))
         return doc
 
 

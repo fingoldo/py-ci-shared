@@ -37,7 +37,10 @@ class _StatementReader(TextReader):
 
     def read(self, node: ast.expr) -> Optional[str]:
         for _ in range(_MOST_LAYERS):
-            node = self._unwrapped(node)
+            inner = self._unwrapped(node)
+            if inner is node:
+                break
+            node = inner
         return super().read(node)
 
     def _unwrapped(self, node: ast.expr) -> ast.expr:

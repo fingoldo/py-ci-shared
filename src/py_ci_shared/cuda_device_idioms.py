@@ -40,7 +40,8 @@ from ._core import Finding, ImportAliases, nodes_of
 from ._core.markers import marker_hint, marker_reason, own_lines
 from ._core.shared_helpers import argument, constant_of
 from ._core.vocabulary import CUPY_NAMES
-from ._core.scan import by_rule, findings_under
+from ._core.gate_scan import findings_under
+from ._core.scan import by_rule
 from ._core import ParsedFile
 
 __all__ = [

@@ -346,8 +346,8 @@ def test_sites_come_from_the_type_index_in_walk_order_without_a_walk_of_every_no
     path.write_text("LIMITS = (30, 40, 50)\n\n\ndef f(x):\n    if x > 30:\n        return 'between 30 and 40'\n    return [i for i in range(3)]\n", encoding="utf-8")
     parsed = next(iter(scan_python(tmp_path, use_git=False)))
     expected = [(s.line, s.kind, s.values) for s in module._sites(parsed, frozenset())]
-    real_walk = module.shared_walk
     walks: list[object] = []
-    monkeypatch.setattr(module, "shared_walk", lambda node: walks.append(node) or real_walk(node))
+    monkeypatch.setattr(ast, "walk", walks.append)
+    assert not hasattr(module, "shared_walk")
     assert [(s.line, s.kind, s.values) for s in module._sites(parsed, frozenset())] == expected and expected
     assert not [n for n in walks if isinstance(n, ast.Module)]  # the ladder walks only an `if` test

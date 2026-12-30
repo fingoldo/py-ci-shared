@@ -8,7 +8,7 @@ from pathlib import Path
 from .._core.aliases import ImportAliases
 from .._core.node_index import nodes_of
 from .._core.shared_helpers import bindings, stored_targets
-from ._base import ParsedFiles, Finding, is_cached, _DEFAULT_EXCLUDE_DIRS, _line_text, _read_src_lines, walk_nodes, child_nodes
+from ._base import _rel, each_py_file, _safe_parse, Finding, is_cached, _DEFAULT_EXCLUDE_DIRS, _line_text, _read_src_lines, walk_nodes, child_nodes
 
 __all__ = ["scan_per_call_state_on_shared_instance"]
 
@@ -70,7 +70,7 @@ def _self_attr_loads(func: ast.AST, self_name: str) -> set[str]:
     """Every ``self.<attr>`` read in ``func``."""
     return {
         node.attr
-        for node in walk_nodes(func)
+        for node in nodes_of(func, ast.Attribute)
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == self_name and isinstance(node.ctx, ast.Load)
     }
 
@@ -87,7 +87,7 @@ def _shared_from_stores_and_caches(tree: ast.Module, aliases: ImportAliases) -> 
     built = [value for target, value in bindings(tree) if isinstance(target, ast.Subscript)]
     for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
         if is_cached(node, aliases):
-            built.extend(inner for inner in walk_nodes(node) if isinstance(inner, ast.Call))
+            built.extend(inner for inner in nodes_of(node, ast.Call))
     return set(filter(None, (aliases.called(value) for value in built if isinstance(value, ast.Call))))
 
 
@@ -100,10 +100,10 @@ def _registry_container_names(tree: ast.Module) -> set[str]:
     for stmt in tree.body:
         if not isinstance(stmt, (ast.Assign, ast.AnnAssign)) or stmt.value is None:
             continue
-        for container in walk_nodes(stmt.value):
+        for container in nodes_of(stmt.value, ast.Dict, ast.List, ast.Tuple, ast.Set):
             if not isinstance(container, (ast.Dict, ast.List, ast.Tuple, ast.Set)):
                 continue
-            for element in walk_nodes(container):
+            for element in nodes_of(container, ast.Constant):
                 if isinstance(element, ast.Constant) and isinstance(element.value, str) and element.value.isidentifier() and element.value[:1].isupper():
                     names.add(element.value)
     return names
@@ -213,12 +213,18 @@ def scan_per_call_state_on_shared_instance(
     shared_names: set[str] = set()
     class_bases: list[tuple[str, list[str]]] = []
     found: "list[tuple[str, list[Finding]]]" = []  # what each class would report if its instances were shared, which only the whole tree tells
-    for py, tree in ParsedFiles(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
+        tree = _safe_parse(py)
+        if tree is None:
+            return
         aliases = ImportAliases.from_tree(tree)
-        shared_names |= _shared_class_names_in(tree, aliases)
-        rel = py.relative_to(root).as_posix()
+        shared_names.update(_shared_class_names_in(tree, aliases))
+        rel = _rel(py, root)
         for node in nodes_of(tree, ast.ClassDef):
             class_bases.append((node.name, list(filter(None, map(aliases.called, node.bases)))))
             found.append((node.name, _per_call_findings_for_class(node, rel, _read_src_lines(py))))
+
+    each_py_file(root, exclude_dirs, visit)
     _inherit_shared_bases(class_bases, shared_names)
     return [finding for name, findings in found if name in shared_names for finding in findings]

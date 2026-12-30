@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from py_ci_shared.code_audit import sql_lint
 from py_ci_shared.code_audit import (
     scan_sql_aggregate_before_cast,
     scan_sql_limit_without_order_by,
@@ -161,3 +162,14 @@ def test_sql_limit_without_order_by_sees_an_fstring_query(tmp_path: Path):
 def test_sql_limit_without_order_by_accepts_an_ordered_fstring_query(tmp_path: Path):
     _write(tmp_path, "a.py", "def q(user_id):\n    sql = f'SELECT id, name FROM users WHERE owner = {user_id} ORDER BY id LIMIT 50'\n    return sql\n")
     assert scan_sql_limit_without_order_by(tmp_path) == []
+
+
+def test_only_a_file_that_holds_the_words_has_its_strings_put_together(tmp_path, monkeypatch):
+    (tmp_path / "plain.py").write_text("def limit(count: int) -> str:\n    return f'{count}'\n", encoding="utf-8")
+    (tmp_path / "query.py").write_text('Q = f"\\nselect a from t\\nlimit {n}"\nR = "\\x53ELECT a FROM t LIMIT 5"\n', encoding="utf-8")
+    read: "list[int]" = []
+    real = sql_lint._read_string_constants
+    monkeypatch.setattr(sql_lint, "_read_string_constants", lambda tree: (read.append(len(tree.body)), real(tree))[1])
+    found = sql_lint.scan_sql_limit_without_order_by(tmp_path) + sql_lint.scan_sql_offset_pagination(tmp_path)
+    assert sorted((one.file, one.line) for one in found) == [("query.py", 1), ("query.py", 2)]
+    assert read == [2]

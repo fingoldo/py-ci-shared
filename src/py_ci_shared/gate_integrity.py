@@ -45,6 +45,8 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ._core import SourceError, SourceParseError, read_source
+from ._core.documents import yaml_of
+from ._core.documents import toml_of
 
 __all__ = [
     "assert_blocking_gates_assert_completion",
@@ -101,7 +103,7 @@ def _load_yaml(path: Path) -> Any:
     import yaml
 
     try:
-        return yaml.safe_load(read_source(path)) or {}
+        return yaml_of(read_source(path)) or {}
     except yaml.YAMLError as exc:
         mark = getattr(exc, "problem_mark", None)
         raise SourceParseError(path, f"not valid YAML: {exc}", mark.line + 1 if mark is not None else None) from exc
@@ -323,9 +325,8 @@ def _pyproject_narrowings(pyproject_path: "Path | None", pyproject_tables: tuple
     found: dict[str, str] = {}
     if pyproject_path is None:
         return found
-    from ._toml_compat import tomllib
 
-    data = tomllib.loads(read_source(pyproject_path))
+    data = toml_of(read_source(pyproject_path))
     for dotted in pyproject_tables:
         table: Any = data
         for segment in dotted.split("."):
@@ -514,9 +515,8 @@ def find_coverage_gate_mismatches(pyproject_path: Path, workflows_dir: Path) -> 
     Two venues, one policy: when they desync, the lower one is the real gate and the higher
     one is decoration. Keeping them equal makes raising the ratchet a single deliberate edit.
     """
-    from ._toml_compat import tomllib
 
-    data = tomllib.loads(read_source(pyproject_path))
+    data = toml_of(read_source(pyproject_path))
     declared = data.get("tool", {}).get("coverage", {}).get("report", {}).get("fail_under")
     if declared is None:
         return []

@@ -22,11 +22,11 @@ import re
 from pathlib import Path
 from typing import Optional, Union
 
+from ._core.node_index import nodes_of
 from ._core.ast_try import TRY_NODES
 from ._core.scan import ParsedFile
 from ._core.gate_scan import findings_over, scope_nodes
 from ._core.markers import has_marker, own_lines
-from ._core.node_index import walk
 from ._core import Baseline, Finding
 from ._core.source import text_lines
 from ._core.unparse import unparse_stable
@@ -64,7 +64,7 @@ def _findings_in(parsed: ParsedFile) -> list[Finding]:
     tree, rel, lines = parsed.tree, parsed.rel, text_lines(parsed.source)
     out: list[Finding] = []
     scopes: list[tuple[str, list[ast.stmt]]] = [("<module>", tree.body)]
-    for node in walk(tree):
+    for node in nodes_of(tree, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef):
         if isinstance(node, ast.ClassDef):
             scopes.append((node.name, node.body))
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):

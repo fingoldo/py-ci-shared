@@ -44,7 +44,11 @@ SORTS = frozenset({"sort", "argsort", "lexsort", "device_sort", "device_argsort"
 def _findings_in(parsed: ParsedFile) -> "list[Finding]":
     tree, rel, lines = parsed.tree, parsed.rel, parsed.lines
     found: "dict[int, Finding]" = {}
+    if BLOCK_SIZERS.isdisjoint(parsed.words):
+        return []
     aliases = ImportAliases.from_tree(tree)
+    if not any(aliases.is_called(call, BLOCK_SIZERS) for call in nodes_of(tree, ast.Call)):
+        return []
     for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
         calls = list(nodes_of(fn, ast.Call))
         if not any(aliases.is_called(c, SORTS) for c in calls):

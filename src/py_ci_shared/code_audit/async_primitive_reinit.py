@@ -10,17 +10,18 @@ from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
 from .._core.shared_helpers import bindings, name_bindings
 from ._base import (
+    _rel,
     _DEFAULT_EXCLUDE_DIRS,
     Finding,
-    _iter_py_files,
+    each_py_file,
     _line_text,
     _read_src_lines,
     _safe_parse,
+    _words,
     child_nodes,
     is_cached,
     module_level_names,
     walk_nodes,
-    walk_tree,
 )
 
 __all__ = ["DEFAULT_PRIMITIVE_NAMES", "scan_async_primitive_reinit_per_call"]
@@ -39,7 +40,7 @@ def _asyncio_bindings(tree: ast.Module, primitive_names: frozenset[str]) -> tupl
     """
     aliases: set[str] = set()
     direct: set[str] = set()
-    for node in walk_tree(tree):
+    for node in nodes_of(tree, ast.Import, ast.ImportFrom):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name == "asyncio":
@@ -143,14 +144,14 @@ def _held_calls(value: ast.AST) -> "set[ast.AST]":
 def _waited_on_at_once(func: ast.AST) -> "set[ast.AST]":
     """The primitives of a statement ``await asyncio.Event().wait()``: the idiom for waiting until cancelled, which nobody else is meant to reach."""
     found: set[ast.AST] = set()
-    for node in walk_nodes(func):
+    for node in nodes_of(func, ast.Expr):
         if not isinstance(node, ast.Expr):
             continue
         value = node.value.value if isinstance(node.value, ast.Await) else node.value
         if isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute) and value.func.attr == "wait":
             found.add(value.func.value)
     # The same through a name that nothing else reads: nobody can set such an event.
-    names = [node.id for node in walk_nodes(func) if isinstance(node, ast.Name)]
+    names = [node.id for node in nodes_of(func, ast.Name) if isinstance(node, ast.Name)]
     waited = {node.id for node in found if isinstance(node, ast.Name) and names.count(node.id) == 2}
     return found.union(value for name, value in name_bindings(func) if name in waited)
 
@@ -166,7 +167,7 @@ def _attribute_assigned_primitive_calls(func: ast.AST, module_names: frozenset[s
     pattern (``__init__``, a lazy-descriptor's ``__get__``, or a
     global-declared module-level lazy singleton), so these are never
     flagged regardless of which method they appear in."""
-    global_names = frozenset(name for node in walk_nodes(func) if isinstance(node, ast.Global) for name in node.names)
+    global_names = frozenset(name for node in nodes_of(func, ast.Global) for name in node.names)
     module_backed = _module_backed_local_names(func, module_names)
     module_names = module_names | module_backed
     direct: set[ast.AST] = set()
@@ -204,7 +205,7 @@ def _fanout_limiter_calls(
     not expressible anyway -- each call builds its own closures too -- so this
     exemption cannot mask a genuine shared-primitive bug.
     """
-    closure_reads = {n.id for nested in nested_defs for n in walk_nodes(nested) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+    closure_reads = {n.id for nested in nested_defs for n in nodes_of(nested, ast.Name) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
     # Same idiom, written with a helper instead of a closure:
     #     sem = asyncio.Semaphore(n); await _run_pipeline_for(session, sem, ...)
     # The primitive is created here and handed to the work THIS call starts.
@@ -214,7 +215,7 @@ def _fanout_limiter_calls(
     # a genuinely shared primitive is built at module or instance scope, not
     # constructed fresh at each call site and handed off. Everything that uses
     # the primitive DIRECTLY in this body (`async with sem:`) stays flagged.
-    handed_off = [arg for node in walk_nodes(func) if isinstance(node, ast.Call) for arg in [*node.args, *(kw.value for kw in node.keywords)]]
+    handed_off = [arg for node in nodes_of(func, ast.Call) if isinstance(node, ast.Call) for arg in [*node.args, *(kw.value for kw in node.keywords)]]
     consumed_elsewhere = closure_reads | {arg.id for arg in handed_off if isinstance(arg, ast.Name)}
     built_in_place = {arg for arg in handed_off if isinstance(arg, ast.Call)}  # helper(session, asyncio.Semaphore(4))
     return built_in_place.union(*(_held_calls(value) for name, value in name_bindings(func) if name in consumed_elsewhere))
@@ -226,10 +227,12 @@ def _private_to_one_call(
     spellings: "tuple[frozenset[str], frozenset[str], frozenset[str]]",
 ) -> Iterator[ast.Call]:
     """The primitive constructions of *func*'s own body that no other caller can reach; *spellings* are those of :func:`_is_asyncio_primitive_call`."""
+    if not any(_is_asyncio_primitive_call(node, *spellings) for node in nodes_of(func, ast.Call)):
+        return  # all that follows only excuses a construction, and most functions have none
     # Only the function's OWN body -- a nested def's primitive calls are
     # reported when THAT nested def is visited on its own turn of the
     # outer walk, so don't double-report by walking into it here.
-    nested_defs = {n for n in walk_nodes(func) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n is not func}
+    nested_defs = {n for n in nodes_of(func, ast.FunctionDef, ast.AsyncFunctionDef) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n is not func}
     attr_assigned = _attribute_assigned_primitive_calls(func, module_names)
     fanout_exempt = _fanout_limiter_calls(func, nested_defs) | _waited_on_at_once(func)
     # A default argument is evaluated ONCE, at `def` time, so such a primitive IS shared by
@@ -293,14 +296,17 @@ def scan_async_primitive_reinit_per_call(
     immediate crash -- surfaces only under load).
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
-        if tree is None:
-            continue
-        src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
-        module_names = module_level_names(tree)
+        if tree is None or "asyncio" not in _words(py, tree):
+            return
         module_aliases, direct_names = _asyncio_bindings(tree, primitive_names)
+        if not any(_is_asyncio_primitive_call(node, primitive_names, module_aliases, direct_names) for node in nodes_of(tree, ast.Call)):
+            return
+        src_lines = _read_src_lines(py)
+        rel = _rel(py, root)
+        module_names = module_level_names(tree)
         aliases = ImportAliases.from_tree(tree)
 
         for func in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
@@ -324,4 +330,6 @@ def scan_async_primitive_reinit_per_call(
                         ),
                     )
                 )
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

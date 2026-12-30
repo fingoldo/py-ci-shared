@@ -12,7 +12,7 @@ from .._core.scopes import scope_bodies
 from .._core.node_index import parent_map
 from .._core.shared_helpers import constant_of, name_bindings, value_behind
 from .._core.unparse import unparse_stable
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, _words
 
 __all__ = ["scan_llm_call_missing_max_tokens_cap"]
 
@@ -40,7 +40,7 @@ def _makes_provider(node: ast.AST, aliases: ImportAliases) -> bool:
     in autopsia, where wrapping nine call sites for an attempt archive silently retired a live finding: the
     baselined uncapped call in ``parse.py`` stopped being reported, and nothing about the call had changed.
     """
-    calls = (inner for inner in walk_nodes(node) if isinstance(inner, ast.Call))  # also ``build as get_llm_provider``, the name in this file
+    calls = (inner for inner in nodes_of(node, ast.Call))  # also ``build as get_llm_provider``, the name in this file
     return any(aliases.is_called(call, "get_llm_provider") or (isinstance(call.func, ast.Name) and call.func.id == "get_llm_provider") for call in calls)
 
 
@@ -125,16 +125,19 @@ def scan_llm_call_missing_max_tokens_cap(
     Severity: P2 (unbounded cost/latency exposure per call, not a crash).
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
+        if "get_llm_provider" not in _words(py, tree):
+            return
         aliases = ImportAliases.from_tree(tree)
         if not _makes_provider(tree, aliases):
-            continue
+            return
         is_provider = _ProviderNames(tree, aliases)
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
 
         for node in nodes_of(tree, ast.Call):
             func = node.func
@@ -159,4 +162,6 @@ def scan_llm_call_missing_max_tokens_cap(
                     ),
                 )
             )
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

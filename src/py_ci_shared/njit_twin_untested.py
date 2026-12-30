@@ -42,9 +42,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, ParsedFile, iter_scopes, scan_python, walk
+from ._core import Baseline, Finding, ImportAliases, ParsedFile, iter_scopes, walk
 from ._core.call_names import call_name_or_none
 from ._core.markers import has_marker, own_lines
+from ._core.perfile import collected_over
 from ._core.shared_helpers import is_test_path, name_bindings
 from ._core.vocabulary import BENCHMARK_AND_LEGACY_DIRS, NUMBA_JIT_NAMES
 from ._core.shared_helpers import identifiers_in
@@ -197,8 +198,29 @@ def _refuses(node: "Union[ast.If, ast.IfExp]") -> bool:
     return not any(isinstance(part, ast.Return) and part.value is not None for statement in arm for part in walk(statement))
 
 
-def _flag_obligations(parsed: ParsedFile, kernels: "set[str]", lines: "list[str]") -> "list[_Obligation]":
-    out: "list[_Obligation]" = []
+@dataclass(frozen=True)
+class _FlagBranch:
+    """A function that branches on a numba flag. Which of the names it calls are kernels is known when every file was read."""
+
+    path: str
+    line: int
+    name: str
+    flags: "frozenset[str]"
+    called: "frozenset[str]"
+
+    def obligation(self, kernels: "set[str]") -> "list[_Obligation]":
+        called = self.called & kernels
+        if not called:
+            return []
+        msg = (
+            f"`{self.name}` branches on {', '.join(sorted(self.flags))} and calls the njit kernel {', '.join(sorted(called))}: "
+            "the other arm is a second implementation, and no test compares the two"
+        )
+        return [_Obligation(self.path, self.line, RULE_FLAG, msg, self.name, called, "", self.flags)]
+
+
+def _flag_branches(parsed: ParsedFile, lines: "list[str]") -> "list[_FlagBranch]":
+    out: "list[_FlagBranch]" = []
     aliases = ImportAliases.from_tree(parsed.tree)
     for scope in iter_scopes(parsed.tree):
         fn = scope.node
@@ -206,12 +228,11 @@ def _flag_obligations(parsed: ParsedFile, kernels: "set[str]", lines: "list[str]
             continue
         tests = [n.test for n in scope.nodes if isinstance(n, (ast.If, ast.IfExp)) and not _refuses(n)]
         flags = {name for test in tests for name in identifiers_in(test) if _FLAG.match(name)}
-        called = {name for n in scope.nodes if isinstance(n, ast.Call) for name in aliases.defined_names(n) if name in kernels}
+        called = {name for n in scope.nodes if isinstance(n, ast.Call) for name in aliases.defined_names(n)}
         flag_lines = [t.lineno for t in tests if any(_FLAG.match(n) for n in identifiers_in(t))]
         waived = has_marker(lines, WAIVER, *own_lines(fn)) or any(has_marker(lines, WAIVER, line) for line in flag_lines)
         if flags and called and not waived:
-            msg = f"`{fn.name}` branches on {', '.join(sorted(flags))} and calls the njit kernel {', '.join(sorted(called))}: the other arm is a second implementation, and no test compares the two"
-            out.append(_Obligation(parsed.rel, fn.lineno, RULE_FLAG, msg, fn.name, frozenset(called), "", frozenset(flags)))
+            out.append(_FlagBranch(parsed.rel, fn.lineno, fn.name, frozenset(flags), frozenset(called)))
     return out
 
 
@@ -257,25 +278,37 @@ def _marker_obligations(parsed: ParsedFile, lines: "list[str]") -> "list[_Obliga
     return out
 
 
-def _kernel_names(files: "list[ParsedFile]") -> "set[str]":
-    names: "set[str]" = set()
-    for parsed in files:
-        aliases = ImportAliases.from_tree(parsed.tree)
-        names |= {fn.name for fn in _all_defs(parsed.tree) if _is_njit(fn, aliases)} | _kernel_assign_names(parsed.tree)
-    return names
+def _kernel_names(tree: ast.Module) -> "set[str]":
+    aliases = ImportAliases.from_tree(tree)
+    return {fn.name for fn in _all_defs(tree) if _is_njit(fn, aliases)} | _kernel_assign_names(tree)
 
 
 def _all_defs(tree: ast.Module) -> "list[_Func]":
     return [n for n in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef)]
 
 
-def _obligations(files: "list[ParsedFile]") -> "list[_Obligation]":
-    kernels = _kernel_names(files)
+@dataclass(frozen=True)
+class _Source:
+    """What one source file adds: its kernels, and what a test owes for it."""
+
+    kernels: "set[str]"
+    branches: "list[_FlagBranch]"
+    obligations: "list[_Obligation]"
+
+
+def _source_of(parsed: ParsedFile) -> _Source:
+    lines = parsed.lines
+    own = _name_obligations(parsed, lines) + _redefined_obligations(parsed, lines) + _marker_obligations(parsed, lines)
+    return _Source(_kernel_names(parsed.tree), _flag_branches(parsed, lines), own)
+
+
+def _obligations(sources: "list[_Source]") -> "list[_Obligation]":
+    kernels = {name for source in sources for name in source.kernels}
     out: "list[_Obligation]" = []
-    for parsed in files:
-        lines = parsed.lines
-        out += _flag_obligations(parsed, kernels, lines) + _name_obligations(parsed, lines)
-        out += _redefined_obligations(parsed, lines) + _marker_obligations(parsed, lines)
+    for source in sources:
+        for branch in source.branches:
+            out += branch.obligation(kernels)
+        out += source.obligations
     return out
 
 
@@ -293,17 +326,20 @@ def find_njit_twin_untested(
     Test files are the ones under *tests_root* (when given) and, in *root* itself, the ones whose path says test. Raises ``EmptyScanError`` when fewer than *min_files* files parsed and
     ``UnparsedFilesError`` for a file that cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
+
+    def of_file(parsed: ParsedFile) -> "list[Union[_Evidence, _Source]]":
+        if is_test_path(parsed.rel):
+            return [_evidence_of(parsed.tree)]
+        return [] if skip_dirs & set(parsed.rel.split("/")) else [_source_of(parsed)]
+
+    facts, scan = collected_over(root, of_file, min_files=min_files, use_git=use_git)
     scan.assert_ok(allow_unparsed=allow_unparsed)
-    tests = list(scan.files)
+    evidence = [fact for fact in facts if isinstance(fact, _Evidence)]
+    sources = [fact for fact in facts if isinstance(fact, _Source)]
     if tests_root is not None:
-        extra = scan_python(tests_root, min_files=0, use_git=use_git)
+        of_tests, extra = collected_over(tests_root, lambda parsed: [_evidence_of(parsed.tree)], min_files=0, use_git=use_git)
         extra.assert_ok(allow_unparsed=allow_unparsed)
-        tests = [p for p in scan.files if is_test_path(p.rel)] + list(extra.files)
-    else:
-        tests = [p for p in scan.files if is_test_path(p.rel)]
-    sources = [p for p in scan.files if not is_test_path(p.rel) and not (skip_dirs & set(p.rel.split("/")))]
-    evidence = [_evidence_of(p.tree) for p in tests]
+        evidence += of_tests
     out = [Finding(o.path, o.line, o.rule, o.message) for o in _obligations(sources) if not any(_met(o, ev) for ev in evidence)]
     return sorted(out, key=lambda f: (f.path, f.line, f.rule, f.message))
 

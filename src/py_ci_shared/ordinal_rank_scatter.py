@@ -79,7 +79,7 @@ def _findings_in(tree: ast.Module, rel: str, source: str, lines: list[str]) -> l
     out: list[Finding] = []
     seen: set[int] = set()
     aliases = ImportAliases.from_tree(tree)
-    for func in (n for n in shared_walk(tree) if isinstance(n, _FUNCTIONS)):
+    for func in (n for n in nodes_of(tree, *_FUNCTIONS) if isinstance(n, _FUNCTIONS)):
         scattered = list(_scattered(func, aliases))
         if not scattered or _TIE_WORDS.search(code_text(source, func)):
             continue

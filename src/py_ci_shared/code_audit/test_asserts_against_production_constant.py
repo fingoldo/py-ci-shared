@@ -10,7 +10,7 @@ from typing import Optional
 from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
 from .._core.shared_helpers import head_name
-from ._base import walk_tree, Finding, is_test_file, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import _rel, Finding, is_test_file, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_test_asserts_against_production_constant"]
 
@@ -124,13 +124,12 @@ def _constants_in(node: ast.expr, aliases: ImportAliases) -> set[str]:
 def _asserted_comparisons(tree: ast.Module) -> list[tuple[ast.expr, ast.expr, int]]:
     """(left, right, line) for every equality this module asserts, statement or helper call."""
     pairs: list[tuple[ast.expr, ast.expr, int]] = []
-    # Nodes inside a `test_*` function: the unittest-helper arm applies only there.
+    # Calls inside a `test_*` function: the unittest-helper arm applies only there.
     in_test: set[int] = set()
     for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
         if fn.name.startswith("test_"):
-            for sub in walk_nodes(fn):
-                in_test.add(id(sub))
-    for node in walk_tree(tree):
+            in_test.update([id(call) for call in nodes_of(fn, ast.Call)])
+    for node in nodes_of(tree, ast.Assert, ast.Call):
         if isinstance(node, ast.Assert) and isinstance(node.test, ast.Compare):
             compare = node.test
             if len(compare.ops) == 1 and isinstance(compare.ops[0], (ast.Eq, ast.NotEq)):
@@ -162,15 +161,16 @@ def scan_test_asserts_against_production_constant(
     about wiring, not a re-derivation.
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         if not is_test_file(py, root):
-            continue
+            return
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         aliases = ImportAliases.from_tree(tree)
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
 
         for left, right, line in _asserted_comparisons(tree):
             for side, other in ((left, right), (right, left)):
@@ -202,4 +202,6 @@ def scan_test_asserts_against_production_constant(
                     )
                 )
                 break
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

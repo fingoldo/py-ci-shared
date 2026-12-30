@@ -169,8 +169,8 @@ def test_a_module_without_an_additive_expression_and_a_power_is_not_scanned_scop
         },
     )
     collected: list[int] = []
-    real = module.own_nodes
-    monkeypatch.setattr(module, "own_nodes", lambda *a, **k: collected.append(1) or real(*a, **k))
+    real = module.function_nodes
+    monkeypatch.setattr(module, "function_nodes", lambda *a, **k: collected.append(1) or real(*a, **k))
     found = find_cancellation_prone_moments(root, use_git=False)
     assert [f.path for f in found] == ["bad.py"]
     assert len(collected) >= 1 and len(collected) <= 3  # bad.py's scopes only (module + its function(s))

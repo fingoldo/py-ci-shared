@@ -25,8 +25,8 @@ from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import ScanResult, qualified_functions
-from ._core.scopes import SCOPE_TYPES, body_nodes, own_nodes
+from ._core import ScanResult, nodes_of, qualified_functions
+from ._core.scopes import SCOPE_TYPES, body_nodes, functions_around, own_nodes
 from ._core.node_index import walk as _fast_walk
 from ._core.node_index import dotted_chain
 from ._core.vocabulary import SERIOUS_LOG_METHODS
@@ -60,6 +60,9 @@ class DiscardedCopy:
 
     def __repr__(self) -> str:
         return f"{self.path}:{self.lineno} {self.function}(): {self.name} = ...model_copy(update=...) reaches nothing"
+
+
+_COPYING = frozenset({"model_copy", "replace"})
 
 
 def _is_update_copy(node: Optional[ast.AST]) -> bool:
@@ -147,8 +150,16 @@ def _copies(func: Union[_FunctionNode, ast.Module]) -> Iterator[tuple[int, str]]
 
 def _find_in_file(parsed: ParsedFile) -> list[DiscardedCopy]:
     out: list[DiscardedCopy] = []
+    if parsed.words.isdisjoint(_COPYING):
+        return out
+    copies = [call for call in nodes_of(parsed.tree, ast.Call) if _is_update_copy(call)]
+    if not copies:
+        return out
+    holding = {id(function) for function in functions_around(parsed.tree, copies)}
     out.extend(DiscardedCopy(parsed.rel, "<module>", line, name) for line, name in _copies(parsed.tree) if not _escapes(parsed.tree, name))
     for qual, func in qualified_functions(parsed.tree):
+        if id(func) not in holding:
+            continue
         out.extend(DiscardedCopy(parsed.rel, qual, line, name) for line, name in _copies(func) if not _escapes(func, name))
     return out
 

@@ -166,7 +166,7 @@ def _has_user_marker(node: ast.AST) -> bool:
     """True when a marker is in the node's source. Every marker is a name, an attribute, a keyword or a string literal, so the
     cheap pass over those words runs first and the unparse only for a node that could hold one."""
     words: list[str] = []
-    for sub in shared_walk(node):
+    for sub in nodes_of(node, ast.Name, ast.Attribute, ast.keyword, ast.arg, ast.Constant):
         if isinstance(sub, ast.Name):
             words.append(sub.id)
         elif isinstance(sub, ast.Attribute):

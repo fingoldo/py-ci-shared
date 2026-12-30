@@ -332,14 +332,13 @@ def test_a_lone_surrogate_or_a_folding_letter_leaves_the_bytes_route_to_the_str_
 def test_the_lines_of_a_file_with_no_candidate_are_never_cut(monkeypatch):
     """Cutting a 10 MB JSON into lines to look up no candidate was 1.2 s of the gate's 9 s over autopsia's configuration: the cut waits for the first candidate."""
     from py_ci_shared import machine_specific_paths as gate
-    from py_ci_shared._gate_report import TextFile
 
     def cut(source):
         raise AssertionError("the lines were cut for a file without a candidate")
 
     monkeypatch.setattr(gate, "source_lines", cut)
     for text in ("plain: value\n" * 4, "\u0431\u0443\u043a\u0432\u044b: value\n" * 4):
-        assert gate._config_findings(TextFile(Path("a.yml"), "a.yml", text), []) == []
+        assert gate._config_findings("a.yml", text, []) == []
     hit = f"root: D:{_BS}data\n"
     with pytest.raises(AssertionError, match="lines were cut"):
-        gate._config_findings(TextFile(Path("a.yml"), "a.yml", hit), [])
+        gate._config_findings("a.yml", hit, [])

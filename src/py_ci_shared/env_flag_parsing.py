@@ -196,6 +196,10 @@ def _supplies_a_default(node: ast.BoolOp) -> bool:
     return any(isinstance(v, ast.Constant) and isinstance(v.value, str) and v.value.lower() not in _BOOL_WORDS for v in node.values)
 
 
+#: The nodes :func:`_boolean_shapes` answers for.
+_BOOLEAN_SHAPES = (ast.UnaryOp, ast.BoolOp, ast.If, ast.While, ast.IfExp, ast.Call, ast.Compare)
+
+
 def _boolean_shapes(node: ast.AST, ctx: _Ctx) -> list[tuple[str, str]]:
     """``(var, shape)`` for each env read *node* uses as a boolean, in source order."""
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
@@ -241,7 +245,7 @@ def _consumed_values(node: ast.AST) -> list[ast.AST]:
 def _numeric_vars(tree: ast.Module, ctx: _Ctx) -> frozenset[str]:
     """Variables whose value this file also uses as a number, a path or a list: not a boolean switch, whatever its name."""
     out: set[str] = set()
-    nodes = list(_fast_walk(tree))
+    nodes = nodes_of(tree, ast.Call, ast.BinOp, ast.Compare)  # what `_consumed_values` reads
     # ``bool(int(read))`` is the hand-parsed switch itself, not a numeric use
     switch_parses = {id(n.args[0]) for n in nodes if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "bool" and len(n.args) == 1}
     # ``int(read) > 0`` is the same ad-hoc switch parse: the int() operand of a comparison is not a numeric use either
@@ -259,7 +263,7 @@ def _boolean_contexts(tree: ast.Module, prefixes: Sequence[str]):
     """Yield ``(node, var, shape)`` for each env read that is used as a boolean."""
     ctx = _Ctx(tree, prefixes)
     numeric = _numeric_vars(tree, ctx)
-    for node in _fast_walk(tree):
+    for node in nodes_of(tree, *_BOOLEAN_SHAPES):
         for var, shape in _boolean_shapes(node, ctx):
             if var not in numeric and not _NOT_A_FLAG.search(var):
                 yield node, var, shape

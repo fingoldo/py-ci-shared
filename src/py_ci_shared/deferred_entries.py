@@ -20,6 +20,7 @@ from ._core.corpus import DEFAULT_EXCLUDE
 from ._core.node_index import walk
 from ._core.source import parse_text
 from ._core.corpus import iter_test_modules
+from ._core.visit_cache import facts_of_files
 
 __all__ = ["count_user_deferred_entries"]
 
@@ -50,30 +51,33 @@ def count_user_deferred_entries(
     out: dict[str, int] = {}
     if not test_meta_dir.exists():
         return out
+    modules = sorted(iter_test_modules(test_meta_dir, DEFAULT_EXCLUDE))
     unreadable: list[str] = []
-    for py in sorted(iter_test_modules(test_meta_dir, DEFAULT_EXCLUDE)):
-        error = _count_deferred_in_file(py, prefixes, out)
-        if error is not None:
-            unreadable.append(error)
+    for found in facts_of_files(modules, lambda py: _deferred_in_file(py, prefixes), test_meta_dir):
+        if isinstance(found, str):
+            unreadable.append(found)
+        else:
+            out.update(found)
     if unreadable:
         logger.warning("%d file(s) could not be read and were not scanned: %s", len(unreadable), "; ".join(unreadable))
     return out
 
 
-def _count_deferred_in_file(py: Path, prefixes: tuple[str, ...], out: dict[str, int]) -> Optional[str]:
-    """Add one file's deferred-entry counts to ``out``; return a read-error message when the file is unreadable."""
+def _deferred_in_file(py: Path, prefixes: tuple[str, ...]) -> "dict[str, int] | str":
+    """One file's deferred-entry counts, or a read-error message when the file is unreadable."""
+    out: dict[str, int] = {}
     try:
         src = py.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
-        logger.warning("_count_deferred_in_file: file unreadable, reported as an error string: %s: %s", type(exc).__name__, exc)
+        logger.warning("_deferred_in_file: file unreadable, reported as an error string: %s: %s", type(exc).__name__, exc)
         return f"{py}: {exc}"
     try:
         tree = parse_text(src, str(py))
     except SyntaxError as exc:
-        logger.warning("_count_deferred_in_file: file does not parse, reported as unscanned: %s: %s", type(exc).__name__, exc)
+        logger.warning("_deferred_in_file: file does not parse, reported as unscanned: %s: %s", type(exc).__name__, exc)
         return f"{py}: does not parse ({type(exc).__name__}: {exc})"
     _count_deferred_in_tree(tree, py.stem, prefixes, out)
-    return None
+    return out
 
 
 def _count_deferred_in_tree(tree: ast.AST, stem: str, prefixes: tuple[str, ...], out: dict[str, int]) -> None:

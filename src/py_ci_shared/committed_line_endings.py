@@ -25,6 +25,7 @@ Usage in a consumer's meta test::
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -33,6 +34,9 @@ from typing import Optional, Union
 
 from ._core.paths import display_root
 from ._core import Baseline, CorpusError, EmptyScanError, Finding
+from ._core.cache_files import drop_old_entries, read_cache_json, user_cache_dir, write_cache_json
+from ._core.env_values import env_flag
+from ._core.source import resolve_cached
 from ._core.git import GitError, git_text, run_git
 
 logger = logging.getLogger(__name__)
@@ -215,48 +219,95 @@ def _text_attribute_unset(root: Path, paths: list[str]) -> Optional[set[str]]:
     return {fields[i].decode("utf-8", "surrogateescape") for i in range(0, len(fields) - 2, 3) if fields[i + 2] == b"unset"}
 
 
+class _CleanBlobs:
+    """The blobs of one repository a gate is done with, by id: the content of a blob never changes, so one that was looked at once needs no second look.
+
+    Here they are the blobs that hold neither a CR nor a NUL byte. Another gate names its own *purpose*, which must hold everything its verdict depends on."""
+
+    def __init__(self, root: Path, purpose: str = "") -> None:
+        self._path: Optional[Path] = None
+        self.known: "set[str]" = set()
+        if env_flag("PY_CI_SHARED_NO_CACHE"):
+            return
+        try:
+            folder = user_cache_dir("py_ci_shared", "clean_blobs")
+            self._path = folder / f"{hashlib.sha256(f'{resolve_cached(root)}{purpose}'.encode('utf-8', 'surrogatepass')).hexdigest()}.json"
+            self.known = set(read_cache_json(self._path))
+        except (OSError, ValueError, TypeError) as exc:  # best-effort: every blob is looked at
+            logger.debug("no blob is known to be clean: %s", type(exc).__name__)
+
+    def keep(self, clean: "set[str]") -> None:
+        """Remember *clean*, which are all of the index as it is now."""
+        if self._path is None or clean == self.known:
+            return
+        try:
+            drop_old_entries(self._path.parent)
+            write_cache_json(self._path, sorted(clean))
+        except OSError as exc:  # best-effort: the next run looks at them again
+            logger.debug("the clean blobs are not remembered: %s", type(exc).__name__)
+
+
+def _are_few(blobs: Mapping[str, str]) -> bool:
+    """Whether reading *blobs* costs less than a ``git grep``, which goes over the whole index."""
+    return len(blobs) <= _BLOBS_AT_ONCE
+
+
+def _suspects(root: Path, blobs: "dict[str, str]") -> Optional[list[str]]:
+    """The paths of *blobs* that hold a CR or a NUL byte, or may: a few are not worth a search, for more than those ``git grep --cached`` finds them. None when it
+    cannot, or when most of them do and reading them all is no slower."""
+    if _are_few(blobs):
+        return sorted(blobs)
+    holding = _grep_blobs(root, "-P", "-e", r"[\r\x00]")
+    if holding is None or 64 < len(holding) > len(blobs) / 4:
+        return None
+    return sorted(holding.intersection(blobs))
+
+
+def _staged_blobs(root: Path) -> Optional[dict[str, str]]:
+    """Path -> blob id for the whole index, None with a conflicted path: the reading route picks its stage."""
+    blobs: dict[str, str] = {}
+    for head, path in _records(_git(root, "ls-files", "-s", "-z")):
+        mode, sha, stage = head.split()
+        if stage != "0":
+            return None
+        if mode not in _SKIPPED_MODES:
+            blobs[path] = sha
+    return blobs
+
+
 def _cr_candidate_endings(root: Path) -> Optional[tuple[list[Endings], int]]:
     """``(endings of the blobs that hold a CR, number of text files examined)`` without reading the other blobs; None when this route is not safe.
 
-    A blob without a CR byte has no bare CR and no CRLF, so it can never be a finding: ``git grep --cached`` finds the few
-    blobs that have one (2.7 s over 37,000 files), and only those are asked for their attributes' verdict and read. The
-    count of examined files (the ``min_files`` floor) is every blob whose ``text`` attribute is not unset, less the blobs
-    with a NUL byte that the reading route skips as not text. It differs from the reading route only for a blob without a
-    NUL byte or CR that is not valid UTF-8 and that git counts as binary for its control characters."""
-    staged = _git(root, "ls-files", "-s", "-z")
-    blobs: dict[str, str] = {}
-    for head, path in _records(staged):
-        mode, sha, stage = head.split()
-        if stage != "0":
-            return None  # a conflicted path: let the reading route pick its stage
-        if mode not in _SKIPPED_MODES:
-            blobs[path] = sha
-    unset = _text_attribute_unset(root, list(blobs))
-    if unset is None:
+    A blob without a CR byte has no bare CR and no CRLF, so it can never be a finding. Only the blobs that no earlier run found to be clean are looked at, and only
+    those with a CR are asked for their attributes' verdict. The count of examined files (the ``min_files`` floor) is every blob whose ``text`` attribute is not
+    unset, less the blobs with a NUL byte that the reading route skips as not text. It differs from the reading route only for a blob without a NUL byte or CR
+    that is not valid UTF-8 and that git counts as binary for its control characters."""
+    blobs = _staged_blobs(root)
+    unset = None if blobs is None else _text_attribute_unset(root, list(blobs))
+    if blobs is None or unset is None:
         return None
-    examined = [path for path in blobs if path not in unset]
-    holding_cr = _grep_blobs(root, "-F", "-e", "\r")
-    if holding_cr is None:
+    examined = {path: sha for path, sha in blobs.items() if path not in unset}
+    clean = _CleanBlobs(root)
+    suspects = _suspects(root, {path: sha for path, sha in examined.items() if sha not in clean.known})
+    if suspects is None:
         return None
-    candidates = sorted(path for path in examined if path in holding_cr)
-    n_candidates = len(candidates)
-    if len(candidates) > 64 and len(candidates) * 4 > len(examined):
-        return None  # most files hold a CR: reading them all is no slower
-    holding_nul = _grep_blobs(root, "-P", "-e", r"\x00")
-    if holding_nul is None:
-        return None
-    verdict = _text_files(root, candidates)
-    candidates = [path for path in candidates if path in verdict]
-    out: list[Endings] = []
-    for path, content in _each_blob(root, {path: blobs[path] for path in candidates}):
+    holding: "dict[str, tuple[Endings, bool]]" = {}  # the paths with a CR, and whether the content is text
+    unclean: "set[str]" = set()
+    without_text = 0
+    for path, content in _each_blob(root, {path: blobs[path] for path in suspects}):
         blob = content or b""
-        if verdict[path] == "-text" and not _decodes_as_text(blob):
+        if b"\r" in blob:
+            crlf = blob.count(b"\r\n")
+            holding[path] = Endings(path, crlf, blob.count(b"\n") - crlf, blob.count(b"\r") - crlf), _decodes_as_text(blob)
+        elif b"\0" in blob:
+            without_text += 1
+        elif content is not None:
             continue
-        crlf = blob.count(b"\r\n")
-        out.append(Endings(path, crlf, blob.count(b"\n") - crlf, blob.count(b"\r") - crlf))
-    others = len(examined) - n_candidates
-    skipped_nul = sum(1 for path in holding_nul if path in blobs and path not in unset and path not in holding_cr)
-    return out, others - skipped_nul + len(out)
+        unclean.add(blobs[path])
+    clean.keep(set(examined.values()) - unclean)
+    verdict = _text_files(root, sorted(holding)) if holding else {}
+    out = [endings for path, (endings, is_text) in holding.items() if path in verdict and (is_text or verdict[path] != "-text")]
+    return out, len(examined) - len(holding) - without_text + len(out)
 
 
 def _finding(e: Endings) -> Optional[Finding]:

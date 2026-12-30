@@ -6,7 +6,7 @@ from pathlib import Path
 
 from .._core.node_index import nodes_of
 from .._core.shared_helpers import value_behind
-from ._base import Finding, is_locals_or_globals_call, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse
+from ._base import _rel, Finding, is_locals_or_globals_call, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["scan_locals_get_fragile_lookup"]
 
@@ -35,12 +35,13 @@ def scan_locals_get_fragile_lookup(
     immediate bug -- the lookup is correct as written today).
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         for node in nodes_of(tree, ast.Call):
             if not (isinstance(node.func, ast.Attribute) and node.func.attr == "get"):
                 continue
@@ -62,4 +63,6 @@ def scan_locals_get_fragile_lookup(
                     f"Use a normally-initialized variable instead."
                 ),
             ))
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

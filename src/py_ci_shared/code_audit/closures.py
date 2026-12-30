@@ -8,7 +8,7 @@ from typing import Any, Optional
 
 from .._core.node_index import nodes_of
 from .._core.assignments import assigned
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes, child_nodes
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, walk_nodes, child_nodes
 
 __all__ = ["scan_late_binding_closures"]
 
@@ -213,9 +213,7 @@ def _captured_by(closure: "ast.Lambda | ast.FunctionDef | ast.AsyncFunctionDef",
 def _loop_closure_findings(node: Any, loop_vars: set, rel: str, src_lines: list) -> list[Finding]:
     """Findings for lambdas and nested defs inside one ``for`` loop that capture its variables and escape the iteration."""
     found: list[Finding] = []
-    for sub in walk_nodes(node):
-        if sub is node:
-            continue
+    for sub in nodes_of(node, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda):
         if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
             found += _loop_def_finding(node, sub, loop_vars, rel, src_lines)
             continue
@@ -269,7 +267,7 @@ def _comprehension_lambda_findings(node: Any, loop_vars: set, rel: str, src_line
     found: list[Finding] = []
     elts = [node.elt] if hasattr(node, "elt") else [node.key, node.value]
     for elt in elts:
-        for sub in walk_nodes(elt):
+        for sub in nodes_of(elt, ast.Lambda):
             if not isinstance(sub, ast.Lambda):
                 continue
             captured = _captured_by(sub, loop_vars)
@@ -322,9 +320,12 @@ def scan_late_binding_closures(
     default, the late-binding hazard is neutralized.
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
-        findings += _file_closure_findings(tree, py.relative_to(root).as_posix(), _read_src_lines(py))
+            return
+        findings.extend(_file_closure_findings(tree, _rel(py, root), _read_src_lines(py)))
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

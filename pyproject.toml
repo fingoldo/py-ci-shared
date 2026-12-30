@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "py-ci-shared"
-version = "1.23.33"  # the next release tag without its "v"; tests/test_release_version.py ties it to __version__ and the tags
+version = "1.23.34"  # the next release tag without its "v"; tests/test_release_version.py ties it to __version__ and the tags
 description = "Shared CI/lint tooling (scripts + ruff base config + reusable GitHub Actions workflows) for fingoldo Python projects."
 authors = [{name = "Anatoly Alexeev", email = "fingoldo@gmail.com"}]
 license = "MIT"
@@ -134,6 +134,7 @@ addopts = "-ra --strict-markers --durations=200 -p no:cacheprovider"
 timeout = 300
 markers = [
     "memory_budget(limit_mb): how much memory a meta-test may add, read by the meta_memory_budget fixture",
+    "disk_budget(n): how many files one line of a meta-test may ask the disk about, read by the meta_disk_budget fixture",
     "parse_budget(n): how many files a meta-test may parse outside the shared pass, read by the meta_parse_budget fixture",
     "slow: a real end-to-end run that takes minutes; skipped locally unless PY_CI_RUN_SLOW=1, always run on CI (CI is set)",
     "py_ci_shared: a gate item generated from [tool.py_ci_shared]",

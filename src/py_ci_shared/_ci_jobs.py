@@ -26,6 +26,7 @@ from ._ci_install_parts import RULE_UNPARSED, Installer, Provided, Repo, pip_uni
 from ._ci_markers import Version, python_version
 from ._ci_uv import lock, own_environment, run_environment, sync, working_directory
 from ._core import Finding, SourceError, read_source
+from ._core.lockstep import in_step, once_in_step
 from ._shell_blocks import TOP_LEVEL, Statement, parse_shell
 from ._shell_words import Value, Variables, WordReader, assignments, is_known, shown, unknown
 from ._workflow_reader import RUNNER_NAMES, UNKNOWN, condition, load_yaml, matrix_contexts, runner_system, substituted, truth, yaml_problem
@@ -733,7 +734,23 @@ def _walk_job(repo: Repo, job: Job, block: Mapping[str, Any], scope: _Scope) -> 
 
 
 def read_jobs(repo: Repo, exclude: Sequence[str] = ()) -> tuple[list[Job], int]:
-    """Every job of every workflow whose path holds none of *exclude*, and the number of files read. What cannot be read goes to ``repo.problems``."""
+    """Every job of every workflow whose path holds none of *exclude*, and the number of files read. What cannot be read goes to ``repo.problems``.
+
+    The gates of one pass share the jobs, which none of them may change."""
+    if not in_step():
+        return _read_jobs(repo, exclude)
+
+    def read_once() -> tuple[tuple[Job, ...], int, tuple[Finding, ...]]:
+        own = Repo(repo.root)
+        jobs, read = _read_jobs(own, exclude)
+        return tuple(jobs), read, tuple(own.problems)
+
+    jobs, read, problems = once_in_step(("read_jobs", str(repo.root), tuple(exclude)), read_once)
+    repo.problems += problems
+    return list(jobs), read
+
+
+def _read_jobs(repo: Repo, exclude: Sequence[str]) -> tuple[list[Job], int]:
     jobs: list[Job] = []
     read = 0
     for path in workflow_files(repo.root / ".github" / "workflows"):

@@ -160,11 +160,20 @@ def _keys_in_own_kwargs(call: ast.Call, fn: _Func) -> set[str] | None:
     return keys
 
 
-def _through_module(call: _Call, file: "_File", files: "dict[str, _File]") -> "tuple[str, _Fn] | None":
+def _defined_where(files: "dict[str, _File]") -> "dict[str, list[tuple[str, _Fn]]]":
+    """``{name: [(path::name, def)]}`` of the module-level functions of all the files."""
+    out: "dict[str, list[tuple[str, _Fn]]]" = {}
+    for path, file in files.items():
+        for name, fn in file.top:
+            out.setdefault(name, []).append((f"{path}::{name}", fn))
+    return out
+
+
+def _through_module(call: _Call, file: "_File", defined: "dict[str, list[tuple[str, _Fn]]]") -> "tuple[str, _Fn] | None":
     """``alias.name(...)`` on an imported module, when exactly one scanned file defines a function ``name``."""
     if call.attr is None or call.base is None or call.base not in file.imported:
         return None
-    found = [(f"{path}::{name}", fn) for path, other in files.items() for name, fn in other.top if name == call.attr]
+    found = defined.get(call.attr, [])
     return found[0] if len(found) == 1 else None
 
 
@@ -274,7 +283,7 @@ def _call_target(node: _Call, fname: str, owner: str, file: "_File", files, dele
 
 def _omitted_by_call(fname: str, fn: "_Fn", context) -> list[ForwardingFinding]:
     """The findings of one function: what its calls omit, and what the helpers it calls omit on the way further."""
-    file, files, delegates = context
+    file, files, delegates, _ = context
     path = file.path
     have = fn.params - {"self", "cls"}
     out: list[ForwardingFinding] = []
@@ -297,7 +306,7 @@ def _omitted_by_call(fname: str, fn: "_Fn", context) -> list[ForwardingFinding]:
 
 def _omitted_past_helper(fname: str, fn: "_Fn", helper: "tuple[str, _Fn]", lineno: int, context) -> list[ForwardingFinding]:
     """``fn`` has an optional ``p``, ``helper`` has neither ``p`` nor ``**kwargs``, and calls a function without its ``p``."""
-    file, files, delegates = context
+    file, files, delegates, defined = context
     path = file.path
     helper_ref, middle = helper
     if not helper_ref.startswith(f"{path}::") or middle.has_kwarg:
@@ -307,7 +316,7 @@ def _omitted_past_helper(fname: str, fn: "_Fn", helper: "tuple[str, _Fn]", linen
     out: list[ForwardingFinding] = []
     for node in middle.calls:
         target = _call_target(node, helper_name, helper_name.rpartition(".")[0], file, files, delegates)
-        target = target or _through_module(node, file, files)
+        target = target or _through_module(node, file, defined)
         if target is None or target[1] is middle or target[1] is fn:
             continue
         names, star = _passed(node, target[1])
@@ -323,9 +332,10 @@ def _available_check(
 ) -> FileCheck:
     def judge(facts: "dict[str, _File]") -> list[ForwardingFinding]:
         out: list[ForwardingFinding] = []
+        defined = _defined_where(facts)
         for file in facts.values():
             for fname, fn in file.funcs.items():
-                out.extend(_omitted_by_call(fname, fn, (file, facts, delegates or {})))
+                out.extend(_omitted_by_call(fname, fn, (file, facts, delegates or {}, defined)))
         return out
 
     return _check(files, repo_root, judge, min_files=min_files, allow_unparsed=allow_unparsed)
@@ -368,6 +378,17 @@ def _self_attrs(fn: _Func, *, stored: bool) -> set[str]:
     return out
 
 
+def _by_class(methods: "Iterable[tuple[str, _Fn]]") -> "dict[str, dict[str, _Fn]]":
+    """``{"Outer": {"Outer.m": f, "Outer.Inner.m": g}, "Outer.Inner": {"Outer.Inner.m": g}}``: the methods below each class."""
+    found: "dict[str, dict[str, _Fn]]" = {}
+    for name, fn in methods:
+        above = name.rpartition(".")[0]
+        while above:
+            found.setdefault(above, {})[name] = fn
+            above = above.rpartition(".")[0]
+    return found
+
+
 class _Index:
     """Cross-file lookups the delegate check needs: module functions by name, import aliases, methods bound after the class
     body (``Cls.m = alias``), functions written as methods (``def f(self: "Cls")``), and private attributes injected from
@@ -383,6 +404,13 @@ class _Index:
         self.aliases = {asname: name for file in files.values() for asname, name in file.aliases}
         self.bound = dict(self._bound_methods())
         self.injected: set[str] = set().union(*(file.injected for file in files.values()))
+        # what runs as a method of a class without standing in its body, by the name of the class: every class asks
+        self._given = _by_class((name, ran) for name, ref in methods.items() if (ran := _resolve(files, ref)) is not None)
+        self._bound_to = _by_class(self.bound.items())
+        self._annotated: "dict[Any, list[tuple[str, _Fn]]]" = {}
+        for name, fns in self.top.items():
+            for fn in fns:
+                self._annotated.setdefault(fn.self_annotation, []).append((name, fn))
 
     def unique(self, name: str) -> "_Fn | None":
         """The one module-level function called ``name`` (through its import alias), or None when absent or ambiguous."""
@@ -406,16 +434,9 @@ class _Index:
 
     def class_methods(self, cls: str, body: "dict[str, _Fn]") -> "dict[str, _Fn]":
         """Every def that runs as a method of ``cls``: body, ``methods``, post-hoc bindings and ``self: "Cls"`` functions."""
-        out = dict(body)
-        for k, v in self.methods.items():
-            resolved = _resolve(self.files, v) if k.startswith(cls + ".") else None
-            if resolved is not None:
-                out[k] = resolved
-        out.update({k: v for k, v in self.bound.items() if k.startswith(cls + ".")})
-        for name, fns in self.top.items():
-            for fn in fns:
-                if fn.self_annotation == cls:
-                    out.setdefault(f"{cls}.{name}", fn)
+        out = {**body, **self._given.get(cls, {}), **self._bound_to.get(cls, {})}
+        for name, fn in self._annotated.get(cls, ()):
+            out.setdefault(f"{cls}.{name}", fn)
         return out
 
     def reachable(self, entry: "_Fn", cls: str, file: "_File", depth: int = 6) -> "list[_Fn]":
@@ -444,7 +465,7 @@ class _Index:
 def _loop_constants(fn: _Func) -> dict[str, set[str]]:
     """Names a for-loop binds to a tuple / list of string constants: ``for a in ("_x", "_y"): ...``."""
     out: dict[str, set[str]] = {}
-    for n in _fast_walk(fn):
+    for n in nodes_of(fn, ast.For):
         if isinstance(n, ast.For) and isinstance(n.target, ast.Name) and isinstance(n.iter, (ast.Tuple, ast.List)):
             out.setdefault(n.target.id, set()).update(str(e.value) for e in n.iter.elts if isinstance(e, ast.Constant) and isinstance(e.value, str))
     return out
@@ -474,7 +495,7 @@ def _set_on(fn: _Func, names: "set[str]") -> "dict[str, set[str]]":
         return {}
     loops = _loop_constants(fn)
     out: "dict[str, set[str]]" = {name: set() for name in names}
-    for node in _fast_walk(fn):
+    for node in nodes_of(fn, ast.Attribute, ast.Call):
         if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store) and getattr(node.value, "id", None) in out:
             out[node.value.id].add(node.attr)  # type: ignore[attr-defined]
         elif isinstance(node, ast.Call) and getattr(node.func, "id", None) == "setattr" and len(node.args) >= 2 and getattr(node.args[0], "id", None) in out:
@@ -503,7 +524,7 @@ class _Fn:
 
 
 def _fn_facts(fn: _Func, path: str) -> _Fn:
-    calls = [_call_facts(n, fn) for n in _fast_walk(fn) if isinstance(n, ast.Call)]
+    calls = [_call_facts(n, fn) for n in nodes_of(fn, ast.Call) if isinstance(n, ast.Call)]
     defaulted = _defaulted(fn)
     args = fn.args.args
     annotation = args[0].annotation if args and args[0].arg == "self" else None
@@ -520,7 +541,7 @@ def _fn_facts(fn: _Func, path: str) -> _Fn:
         _self_attrs(fn, stored=True),
         _self_attrs(fn, stored=False),
         bound,
-        [(a.name, a.asname) for n in _fast_walk(fn) if isinstance(n, ast.ImportFrom) for a in n.names if a.asname],
+        [(a.name, a.asname) for n in nodes_of(fn, ast.ImportFrom) if isinstance(n, ast.ImportFrom) for a in n.names if a.asname],
         _set_on(fn, {name for name, _ in bound}),
     )
 
@@ -543,7 +564,7 @@ class _File:
 def _injected(tree: ast.Module) -> set[str]:
     """Private attribute names assigned on some object other than ``self``."""
     out: set[str] = set()
-    for n in _fast_walk(tree):
+    for n in nodes_of(tree, ast.Attribute, ast.Call):
         if (
             isinstance(n, ast.Attribute)
             and isinstance(n.ctx, ast.Store)

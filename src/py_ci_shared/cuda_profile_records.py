@@ -28,12 +28,15 @@ Usage in a consumer's meta test::
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Baseline, Finding, read_source
+from ._core.folders import Listing
+from ._core.visit_cache import facts_of_files
 from .cuda_kernel_sources import find_cuda_kernel_sources
 
 __all__ = [
@@ -108,7 +111,7 @@ def find_cuda_profile_records(
 
     Raises ``EmptyScanError`` below *min_files* parsed files and ``UnparsedFilesError`` for an unreadable module (unless *allow_unparsed*): a gate that cannot read the code must not report it kernel-free.
     """
-    patterns = _compile(DEFAULT_REQUIRED if required is None else required)
+    patterns = tuple(_compile(DEFAULT_REQUIRED if required is None else required).items())
     exempt_map = _check_exempt(exempt)
     families = dict(family_map or {})
     root_path = Path(root)
@@ -117,14 +120,15 @@ def find_cuda_profile_records(
     directory = _resolve_profiles_dir(root_path, profiles_dir)
     shown_dir = Path(profiles_dir).as_posix() if not Path(profiles_dir).is_absolute() else directory.name
     out: "list[Finding]" = []
-    checked: "set[str]" = set()
+    records: "dict[str, Path]" = {}  # by stem
+    disk = Listing()
     for module in modules:
         stem = Path(module).stem
         record_stem = families.get(stem, stem)
         if stem in exempt_map or record_stem in exempt_map:
             continue
         record = directory / f"{record_stem}.md"
-        if not record.is_file():
+        if disk.kind(os.fspath(record)) != "file":
             via = f" (family record of `{record_stem}`)" if record_stem != stem else ""
             out.append(
                 Finding(
@@ -135,20 +139,22 @@ def find_cuda_profile_records(
                 )
             )
             continue
-        if record_stem in checked:
-            continue
-        checked.add(record_stem)
+        records.setdefault(record_stem, record)
+
+    def lacking(record: Path) -> "list[tuple[str, str]]":
         text = read_source(record)
-        for field, pattern in patterns.items():
-            if not pattern.search(text):
-                out.append(
-                    Finding(
-                        f"{shown_dir}/{record_stem}.md",
-                        1,
-                        f"{RULE_INCOMPLETE}:{field}",
-                        f"profile record `{record_stem}.md` lacks the field `{field}` (nothing matches /{pattern.pattern}/): add it to the record",
-                    )
-                )
+        return [(field, pattern.pattern) for field, pattern in patterns if not pattern.search(text)]
+
+    for record_stem, lacks in zip(records, facts_of_files(list(records.values()), lacking, directory)):
+        out.extend(
+            Finding(
+                f"{shown_dir}/{record_stem}.md",
+                1,
+                f"{RULE_INCOMPLETE}:{field}",
+                f"profile record `{record_stem}.md` lacks the field `{field}` (nothing matches /{pattern}/): add it to the record",
+            )
+            for field, pattern in lacks
+        )
     return sorted(out, key=lambda f: (f.path, f.rule))
 
 

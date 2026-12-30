@@ -21,12 +21,13 @@ Usage in a consumer's meta test::
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import DEFAULT_EXCLUDE, Baseline, Finding, scan_python
+from ._core import DEFAULT_EXCLUDE, Baseline, Finding, ParsedFile
 from ._core.markers import has_marker
+from ._core.perfile import collected_over
 
 __all__ = ["MARKER", "RULE", "assert_cuda_launch_bounds_literal", "find_cuda_launch_bounds_literal"]
 
@@ -34,6 +35,27 @@ RULE = "cuda-literal-min-blocks"
 MARKER = "launch-bounds-ok:"
 #: The third argument (``maxBlocks`` of a cluster) says nothing about the threads of one SM.
 _LITERAL = re.compile(r"__launch_bounds__\s*\(\s*(\w+?)[uU]?\s*,\s*(\d+)[uU]?\s*(?:,[^()]*)?\)")
+
+
+def _file_findings(parsed: ParsedFile, max_resident_threads: int) -> "Iterator[Finding]":
+    if "__launch_bounds__" not in parsed.source:
+        return
+    for number, line in enumerate(parsed.lines, 1):
+        if "__launch_bounds__" not in line or line.lstrip().startswith(("#", "//")):
+            continue
+        match = _LITERAL.search(line)
+        if match is None or any(has_marker(parsed.lines, MARKER, number, comment=opener) for opener in ("//", "#")):
+            continue
+        threads, blocks = match.group(1), int(match.group(2))
+        if threads.isdigit() and int(threads) * blocks <= max_resident_threads:
+            continue
+        yield Finding(
+            parsed.rel,
+            number,
+            RULE,
+            f"`{match.group(0)}` hard-codes minBlocks={blocks}: threads per SM differ by architecture (2048, 1536, 1024) and a hint above the limit is ignored with a ptxas warning; "
+            f"derive it from a macro over __CUDA_ARCH__, or mark `// launch-bounds-ok: <reason>`",
+        )
 
 
 def find_cuda_launch_bounds_literal(
@@ -49,30 +71,9 @@ def find_cuda_launch_bounds_literal(
 
     Raises ``EmptyScanError`` below *min_files* parsed files and ``UnparsedFilesError`` for a file that cannot be parsed (unless *allow_unparsed*).
     """
-    scan = scan_python(root, min_files=min_files, exclude=set(DEFAULT_EXCLUDE) | set(exclude), use_git=use_git)
+    skip = set(DEFAULT_EXCLUDE) | set(exclude)
+    out, scan = collected_over(root, lambda parsed: _file_findings(parsed, max_resident_threads), min_files=min_files, exclude=skip, use_git=use_git)
     scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: "list[Finding]" = []
-    for parsed in scan:
-        if "__launch_bounds__" not in parsed.source:
-            continue
-        for number, line in enumerate(parsed.lines, 1):
-            if "__launch_bounds__" not in line or line.lstrip().startswith(("#", "//")):
-                continue
-            match = _LITERAL.search(line)
-            if match is None or any(has_marker(parsed.lines, MARKER, number, comment=opener) for opener in ("//", "#")):
-                continue
-            threads, blocks = match.group(1), int(match.group(2))
-            if threads.isdigit() and int(threads) * blocks <= max_resident_threads:
-                continue
-            out.append(
-                Finding(
-                    parsed.rel,
-                    number,
-                    RULE,
-                    f"`{match.group(0)}` hard-codes minBlocks={blocks}: threads per SM differ by architecture (2048, 1536, 1024) and a hint above the limit is ignored with a ptxas warning; "
-                    f"derive it from a macro over __CUDA_ARCH__, or mark `// launch-bounds-ok: <reason>`",
-                )
-            )
     return sorted(out, key=lambda f: (f.path, f.line))
 
 

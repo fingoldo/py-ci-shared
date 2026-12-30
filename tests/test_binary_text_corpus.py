@@ -12,11 +12,17 @@ from pathlib import Path
 import pytest
 
 from py_ci_shared._core import read_text_if_not_binary
-from py_ci_shared._gate_report import read_text_corpus
+from py_ci_shared._gate_report import text_facts
 from py_ci_shared.comment_repo_paths import find_comment_repo_path_problems
 from py_ci_shared.skip_as_pass import find_skip_as_pass
 
 _BINARY = b"\x89PNG\r\n\x1a\n\x00\xff\xfe\x00binary"
+
+
+def _corpus(root: Path) -> "tuple[list[str], list[str]]":
+    """The names of the files that are read, and of those that cannot be."""
+    read, unreadable = text_facts(root, lambda rel, text: len(text), patterns=("*",), skip=())
+    return [rel for rel, _ in read], [problem.rel for problem in unreadable]
 
 
 def _write(path: Path, data: bytes) -> None:
@@ -40,16 +46,13 @@ def test_undecodable_text_is_still_a_read_error(tmp_path: Path):
     # No NUL in the probe window, so it is text, and invalid UTF-8: it must stay an unreadable finding.
     f = tmp_path / "latin.sh"
     _write(f, b"# caf\xe9\necho hi\n")
-    corpus = read_text_corpus(tmp_path, patterns=("*",), skip=())
-    assert [p.rel for p in corpus.unreadable] == ["latin.sh"]
+    assert _corpus(tmp_path) == ([], ["latin.sh"])
 
 
 def test_text_corpus_skips_binary_without_reporting_it(tmp_path: Path):
     _write(tmp_path / "assets" / "logo.png", _BINARY)
     _write(tmp_path / "ok.txt", b"plain\n")
-    corpus = read_text_corpus(tmp_path, patterns=("*",), skip=())
-    assert [f.rel for f in corpus.files] == ["ok.txt"]
-    assert corpus.unreadable == []
+    assert _corpus(tmp_path) == (["ok.txt"], [])
 
 
 def test_skip_as_pass_reports_no_unreadable_for_a_binary_under_tool(tmp_path: Path):
@@ -73,7 +76,7 @@ def test_utf_16_and_utf_32_text_with_a_mark_is_text(tmp_path, encoding, mark):
     f = tmp_path / "run.ps1"
     f.write_bytes(mark + "$home = 'C:/Users/alice'\n".encode(encoding))
     assert read_text_if_not_binary(f) == "$home = 'C:/Users/alice'\n"
-    assert [t.rel for t in read_text_corpus(tmp_path, patterns=("*",), skip=()).files] == ["run.ps1"]
+    assert _corpus(tmp_path) == (["run.ps1"], [])
 
 
 @pytest.mark.parametrize("content", [b"\xff\xfe\x00\xd8", b"\xff\xfea\x00\x00\x00"])
@@ -89,6 +92,4 @@ def test_a_python_file_with_nul_bytes_is_reported_not_skipped(tmp_path, content)
     (tmp_path / "ok.py").write_text("x = 1\n", encoding="utf-8")
     (tmp_path / "test_broken.py").write_bytes(content)
     (tmp_path / "image.png").write_bytes(b"\x89PNG\x00")
-    corpus = read_text_corpus(tmp_path, patterns=("*",), skip=())
-    assert [f.rel for f in corpus.files] == ["ok.py"]
-    assert [p.rel for p in corpus.unreadable] == ["test_broken.py"]
+    assert _corpus(tmp_path) == (["ok.py"], ["test_broken.py"])

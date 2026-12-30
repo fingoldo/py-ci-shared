@@ -9,7 +9,7 @@ from pathlib import Path
 from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
 from .._core.shared_helpers import assigned
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["scan_effect_flag_outside_its_effect"]
 
@@ -48,7 +48,7 @@ _LOGGING_RECEIVERS = frozenset({"log", "logger", "logging", "_log", "_logger"})
 def _shared_tokens(node: ast.AST) -> set[str]:
     """Names and string literals mentioned anywhere in this node."""
     tokens: set[str] = set()
-    for sub in walk_nodes(node):
+    for sub in nodes_of(node, ast.Name, ast.Attribute, ast.Constant):
         if isinstance(sub, ast.Name):
             tokens.add(sub.id)
         elif isinstance(sub, ast.Attribute):
@@ -128,7 +128,7 @@ def _only_initialises(block: list[ast.stmt], aliases: ImportAliases) -> bool:
 
 def _only_logs(block: list[ast.stmt], aliases: ImportAliases) -> bool:
     """Does this block do nothing but log? Then it is not the work a following record records."""
-    calls = [sub for stmt in block for sub in walk_nodes(stmt) if isinstance(sub, ast.Call)]
+    calls = [sub for stmt in block for sub in nodes_of(stmt, ast.Call) if isinstance(sub, ast.Call)]
     if not calls:
         return False
     for call in calls:
@@ -143,12 +143,16 @@ def _only_logs(block: list[ast.stmt], aliases: ImportAliases) -> bool:
 
 def _calls_in(node: ast.AST) -> bool:
     """Does this subtree contain a call? A guard with no call guards no work."""
-    return any(isinstance(sub, ast.Call) for sub in walk_nodes(node))
+    return bool(nodes_of(node, ast.Call))
+
+
+#: What holds statements.
+_WITH_BLOCKS = tuple(cls for cls in vars(ast).values() if isinstance(cls, type) and issubclass(cls, ast.AST) and "body" in cls._fields)
 
 
 def _blocks(func: ast.AST) -> Iterator[list[ast.stmt]]:
     """Every statement list in this function, so the rule sees siblings rather than the whole tree."""
-    for node in walk_nodes(func):
+    for node in nodes_of(func, *_WITH_BLOCKS):
         for field in ("body", "orelse", "finalbody"):
             block = getattr(node, field, None)
             if isinstance(block, list) and block:
@@ -170,24 +174,26 @@ def scan_effect_flag_outside_its_effect(
     is the correct form.
     """
     findings: list[Finding] = []
-    # `_blocks` yields nested statement lists, so one site can be visited more than once.
-    reported: set[tuple[str, int]] = set()
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         aliases = ImportAliases.from_tree(tree)
+        reported: set[tuple[str, int]] = set()  # `_blocks` yields nested statement lists, so one site can be visited more than once
         for func in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
             findings.extend(_function_findings(func, rel, src_lines, reported, aliases))
+
+    each_py_file(root, exclude_dirs, visit)
     return findings
 
 
 def _function_findings(func: ast.AST, rel: str, src_lines: list[str], reported: set[tuple[str, int]], aliases: ImportAliases) -> list[Finding]:
     """Findings for every guard ``if`` in ``func`` whose following sibling records work it guards."""
     out: list[Finding] = []
-    for block in _blocks(func):
+    for block in _blocks(func) if nodes_of(func, ast.If) else ():
         for index, stmt in enumerate(block[:-1]):
             if not isinstance(stmt, ast.If) or _is_exempt_guard(stmt, aliases):
                 continue
@@ -214,7 +220,7 @@ def _is_exempt_guard(stmt: ast.If, aliases: ImportAliases) -> bool:
 
 def _has_exit(node: ast.AST) -> bool:
     """Does this subtree contain an early exit? A guard or follower with one is not reached on the success path."""
-    return any(isinstance(sub, _EXIT_STMTS) for sub in walk_nodes(node))
+    return bool(nodes_of(node, *_EXIT_STMTS))
 
 
 def _first_unguarded_record(

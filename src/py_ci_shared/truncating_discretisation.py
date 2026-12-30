@@ -47,7 +47,7 @@ _INT_DTYPE = re.compile(r"^u?int(8|16|32|64)?$|^(np|numpy)\.u?int(8|16|32|64)?$"
 def _tested_names(test: ast.expr, aliases: ImportAliases) -> set[str]:
     """Bare names appearing under a distinct-count spelling inside an ``if`` test."""
     names: set[str] = set()
-    for node in shared_walk(test):
+    for node in nodes_of(test, ast.Call):
         if isinstance(node, ast.Call):
             func = node.func
             if any(map(_DISTINCT.search, aliases.called_names(node))):
@@ -94,7 +94,7 @@ def _findings_in(tree: ast.Module, rel: str, lines: list[str]) -> list[Finding]:
         tested = _tested_names(node.test, aliases)
         if not tested or _checks_integrality(node, aliases):
             continue
-        for sub in (n for n in shared_walk(node) if isinstance(n, ast.Call)):
+        for sub in (n for n in nodes_of(node, ast.Call)):
             receiver = _int_cast_target(sub, aliases)
             if receiver is None or receiver.id not in tested:
                 continue

@@ -9,9 +9,9 @@ import ast
 import builtins
 from typing import NamedTuple, Optional, Union
 
-from ._core import ImportAliases, parent_map, tree_memo
+from ._core import ImportAliases, nodes_of, parent_map, tree_memo
 from ._core.assignments import assigned, target_parts
-from ._core.scopes import SCOPE_TYPES, function_param_names, own_nodes
+from ._core.scopes import SCOPE_TYPES, function_param_names, own_nodes_list
 from ._core.shared_helpers import argument, constant_of, head_name, text_of
 
 #: What ``patch.multiple(m, X=1, create=True)`` takes for itself; every other keyword is a name of *m*.
@@ -47,6 +47,24 @@ def _kind(call: ast.Call, aliases: ImportAliases) -> Optional[str]:
     return called if called in ("patch", "setattr", "delattr") else None
 
 
+_KINDS = frozenset({"patch", "object", "multiple", "setattr", "delattr"})
+
+
+def patch_calls(tree: ast.Module) -> "list[ast.Call]":
+    """The calls of the file that can replace a name, in ``ast.walk`` order: :func:`replaced_names` finds nothing in any other. Found once per tree (do not mutate)."""
+
+    def build() -> "list[ast.Call]":
+        mapping = ImportAliases.from_tree(tree).mapping
+        names = {name for name, target in mapping.items() if target.rpartition(".")[2] in _KINDS} | (_KINDS - mapping.keys())
+        return [
+            call
+            for call in nodes_of(tree, ast.Call)
+            if (isinstance(call.func, ast.Attribute) and call.func.attr in _KINDS) or (isinstance(call.func, ast.Name) and call.func.id in names)
+        ]
+
+    return tree_memo(tree, "_patch_calls.patch_calls", build)
+
+
 def _creates(call: ast.Call, kind: str, name: str, tree: ast.AST) -> bool:
     if kind == "setattr" and isinstance(call.func, ast.Name):
         return True
@@ -70,10 +88,18 @@ def _new_value(call: ast.Call, kind: str, position: int, names: "tuple[str, ...]
     return None if kind == "delattr" else _put_there(argument(call, position, *names), aliases)
 
 
-def replaced_names(call: ast.Call, tree: ast.AST) -> "list[Replaced]":
-    """The names that *call* replaces or removes, none for a call that is no patch or whose target the source does not tell."""
+def replaced_names(call: ast.Call, tree: ast.AST) -> "tuple[Replaced, ...]":
+    """The names that *call* replaces or removes, none for a call that is no patch or whose target the source does not tell. Read once per call of a tree."""
+    known: "dict[ast.Call, tuple[Replaced, ...]]" = tree_memo(tree, "_patch_calls.replaced_names", dict)
+    if call not in known:
+        known[call] = tuple(_replaced_by(call, tree))
+    return known[call]
+
+
+def _replaced_by(call: ast.Call, tree: ast.AST) -> "list[Replaced]":
     aliases = ImportAliases.from_tree(tree)
-    kind, target = _kind(call, aliases), argument(call, 0, "target")
+    kind = _kind(call, aliases)
+    target = argument(call, 0, "target") if kind is not None else None
     if kind is None or target is None:
         return []
     text = text_of(target, tree)
@@ -139,7 +165,7 @@ def _bindings(scope: _Scope) -> "dict[str, list[tuple[int, ast.AST]]]":
 
     def build() -> "dict[str, list[tuple[int, ast.AST]]]":
         table: "dict[str, list[tuple[int, ast.AST]]]" = {}
-        for node in own_nodes(scope.body, SCOPE_TYPES):
+        for node in own_nodes_list(scope.body, SCOPE_TYPES):
             for name, value in _given_by(node):
                 table.setdefault(name, []).append((getattr(node, "lineno", 0), value))
         return {name: sorted(found, key=lambda pair: pair[0]) for name, found in table.items()}

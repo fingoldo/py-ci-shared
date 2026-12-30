@@ -8,7 +8,7 @@ from typing import cast
 
 from .._core.node_index import nodes_of
 from .._core.shared_helpers import value_behind
-from ._base import Finding, is_locals_or_globals_call, walk_nodes, _arg_names, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse
+from ._base import _rel, Finding, is_locals_or_globals_call, _arg_names, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, _words
 
 __all__ = ["scan_locals_globals_as_output"]
 
@@ -72,7 +72,7 @@ def _never_arrives(tree: ast.Module) -> "set[int]":
     inside a function that binds, without ``global``, a name which the outer call spells in a string."""
     owner: dict[int, "ast.FunctionDef | ast.AsyncFunctionDef"] = {}
     for func in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):  # an inner function is visited after the outer one, and wins
-        owner.update((id(node), func) for statement in func.body for node in walk_nodes(statement) if isinstance(node, ast.Call) and is_locals_or_globals_call(node))
+        owner.update((id(node), func) for statement in func.body for node in nodes_of(statement, ast.Call) if is_locals_or_globals_call(node))
     found: set[int] = set()
     for call in nodes_of(tree, ast.Call):
         for given in [*call.args, *(kw.value for kw in call.keywords)]:
@@ -87,14 +87,14 @@ def _never_arrives(tree: ast.Module) -> "set[int]":
 def _spelled(call: ast.Call, tree: ast.Module) -> "set[str]":
     """The words of the string literals among the arguments of *call*, also through a name: ``variables="key, secret"`` asks for two names."""
     given = [value_behind(one, tree) for one in [*call.args, *(kw.value for kw in call.keywords)]]
-    texts = (node.value for one in given for node in walk_nodes(one) if isinstance(node, ast.Constant) and isinstance(node.value, str))
+    texts = (node.value for one in given for node in nodes_of(one, ast.Constant) if isinstance(node.value, str))
     return {word for text in texts for word in re.findall(r"\w+", text)}
 
 
 def _local_names(func: "ast.FunctionDef | ast.AsyncFunctionDef") -> "set[str]":
     """The names that are variables of *func* itself."""
-    stored = {node.id for node in walk_nodes(func) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)}
-    declared = {name for node in walk_nodes(func) if isinstance(node, ast.Global) for name in node.names}
+    stored = {node.id for node in nodes_of(func, ast.Name) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)}
+    declared = {name for node in nodes_of(func, ast.Global) if isinstance(node, ast.Global) for name in node.names}
     return (stored | set(_arg_names(func))) - declared
 
 
@@ -110,12 +110,15 @@ def scan_locals_globals_as_output(
     2026-07-21 audit); Low otherwise (could be legitimate introspection/debug logging).
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
+        if _words(py, tree).isdisjoint(("locals", "globals")):
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         lost = _never_arrives(tree)
         for node in nodes_of(tree, ast.Call):
             if isinstance(node.func, ast.Name) and node.func.id in ("locals", "globals"):
@@ -138,4 +141,6 @@ def scan_locals_globals_as_output(
                             "the variables of this function."
                         ),
                     ))
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

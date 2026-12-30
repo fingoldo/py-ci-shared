@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["scan_timing_literal_in_call"]
 
@@ -37,13 +37,13 @@ def _nonzero_numbers(node: ast.AST) -> list[ast.Constant]:
     """
     offsets = {
         id(operand)
-        for parent in walk_nodes(node)
+        for parent in nodes_of(node, ast.BinOp)
         if isinstance(parent, ast.BinOp) and isinstance(parent.op, (ast.Add, ast.Sub))
         for operand in (parent.left, parent.right)
     }
     return [
         child
-        for child in walk_nodes(node)
+        for child in nodes_of(node, ast.Constant)
         if isinstance(child, ast.Constant)
         and isinstance(child.value, (int, float))
         and not isinstance(child.value, bool)
@@ -75,13 +75,14 @@ def scan_timing_literal_in_call(
     Severity Low: the code runs, but the duration cannot be tuned or tested without editing the body.
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
-        rel = py.relative_to(root).as_posix()
+
+    def visit(py: Path) -> None:
+        rel = _rel(py, root)
         if rel.split("/", 1)[0] in _SKIPPED_TOP_DIRS:
-            continue
+            return
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
         findings.extend(
             Finding(
@@ -97,4 +98,6 @@ def scan_timing_literal_in_call(
             )
             for const in _timing_literals_in_calls(tree)
         )
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

@@ -206,7 +206,7 @@ def test_a_folder_called_like_a_known_distribution_is_no_module_unless_it_is_a_p
 def test_a_script_finds_the_modules_beside_it_and_a_module_of_a_package_does_not(tmp_path: Path) -> None:
     root = _project(tmp_path, {"scripts/run.py": "import helper\n", "scripts/helper.py": "", "pkg/helper.py": ""})
     index = ModuleIndex([root])
-    assert index.is_sibling(root / "scripts/run.py", "helper") and not index.is_sibling(root / "pkg/b.py", "helper")
+    assert index.places.is_sibling(root / "scripts/run.py", "helper") and not index.places.is_sibling(root / "pkg/b.py", "helper")
 
 
 def test_the_first_folder_of_the_search_path_wins_and_a_later_one_can_be_added(tmp_path: Path) -> None:

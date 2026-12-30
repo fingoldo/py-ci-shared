@@ -36,7 +36,7 @@ from typing import Optional, Union
 from ._core.packed import FactLog
 from ._core import Baseline, Finding, ImportAliases, child_nodes, nodes_of
 from ._core.markers import has_marker, own_lines
-from ._core.scopes import SCOPE_TYPES, iter_scopes
+from ._core.scopes import iter_scopes
 from ._core.shared_helpers import is_main_guard, is_test_path as _is_test_path
 from ._core.source import spelled_out
 from ._core.vocabulary import EXIT_BUILTINS
@@ -50,7 +50,7 @@ MARKER = "exit-ok"
 DEFAULT_ENTRY_NAMES = r"^_*(?:main|cli|run_cli|parse_args|entry|entrypoint)$|^_*(?:main|cli)_"
 DEFAULT_OPT_IN_PARAM = r"exit"
 _EXIT_CALLS = EXIT_BUILTINS | {"_exit"}
-_EXIT_WORDS = re.compile(r"exit|quit|abort", re.IGNORECASE)  # `SystemExit` matches through `exit`
+_EXIT_WORDS = ("exit", "quit", "abort")  # `SystemExit` matches through `exit`
 
 
 def _has_main_guard(tree: ast.Module) -> bool:
@@ -113,7 +113,7 @@ def _exits_in(nodes: list, aliases: Optional[ImportAliases]) -> list:
     """The ``(node, kind)`` pairs for a function's own nodes (a nested scope is not entered), from the shared scope index."""
     out: list = []
     for node in nodes:
-        if isinstance(node, SCOPE_TYPES):
+        if not isinstance(node, (ast.Call, ast.Raise)):
             continue
         kind = _exit_kind(node, aliases)
         if kind is not None:
@@ -192,7 +192,10 @@ def _find_check(
     def visit(parsed: ParsedFile) -> None:
         imports.append((parsed.rel, sorted(_imported_names({parsed.rel: parsed.tree}))))
         # Every exit spells exit, quit, abort or SystemExit, under whatever alias it was imported: a file without them has none.
-        if (not include_tests and _is_test_path(parsed.rel)) or not _EXIT_WORDS.search(spelled_out(parsed.source)):
+        if not include_tests and _is_test_path(parsed.rel):
+            return
+        text = spelled_out(parsed.source).lower()
+        if not any(word in text for word in _EXIT_WORDS):
             return
         guarded = _has_main_guard(parsed.tree)
         aliases = ImportAliases.from_tree(parsed.tree, scoped=True)

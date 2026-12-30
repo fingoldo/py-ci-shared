@@ -75,10 +75,12 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 from ._core.outcome import refreshed_skip
-from ._core import Baseline, CoreError, Finding, child_nodes, scan_python
+from ._core import Baseline, CoreError, Finding, ParsedFile, child_nodes
 from ._core import walk as shared_walk
+from ._core.folders import Listing
+from ._core.perfile import collected_over
 from ._core.shared_helpers import is_type_checking_test as _is_type_checking
-from ._core.source import text_lines
+from ._core.source import resolve_cached, text_lines
 
 __all__ = [
     "DEFAULT_SKIP_DECORATORS",
@@ -145,7 +147,7 @@ class _Report:
 
 def _ident(path: Path) -> str:
     try:
-        resolved = path.resolve()
+        resolved = resolve_cached(path)
     except (OSError, RuntimeError):
         resolved = path.absolute()
     return os.path.normcase(str(resolved))
@@ -293,6 +295,37 @@ def _pragma_lines(source: str) -> "set[int]":
     return {i for i, line in enumerate(text_lines(source), 1) if _PRAGMA.search(line)}
 
 
+@dataclass(frozen=True)
+class _Body:
+    """A function that is checked, with the lines of its own statements."""
+
+    qualname: str
+    line: int
+    own: "frozenset[int]"
+
+
+@dataclass(frozen=True)
+class _Source:
+    """What the gate needs of one source file. The coverage report, which changes with every run of the tests, is compared with it afterwards."""
+
+    path: Path
+    rel: str
+    empty: bool
+    starts: "frozenset[int]"  # the lines on which a statement starts
+    pragma: "frozenset[int]"
+    bodies: "list[_Body]"
+
+
+def _source_of(parsed: ParsedFile, dec: "frozenset[str]", dunders: "frozenset[str]") -> _Source:
+    pragma = _pragma_lines(parsed.source)
+    bodies = [
+        _Body(fn.qualname, fn.node.lineno, frozenset(_own_lines(fn.node)))
+        for fn in _functions([parsed.tree], "", False, False, dec, dunders)
+        if not (fn.skipped or fn.node.lineno in pragma or any(d.lineno in pragma for d in fn.node.decorator_list))
+    ]
+    return _Source(parsed.path, parsed.rel, not parsed.tree.body, frozenset(_stmt_starts(parsed.tree)), frozenset(pragma), bodies)
+
+
 @dataclass
 class _Evaluation:
     unexecuted: list[Finding] = field(default_factory=list)  # before exempt
@@ -311,42 +344,52 @@ def _check_floor_and_report(matched: int, absent: int, report: _Report, min_file
         )
 
 
-def _check_matches_source(entry: Mapping[str, Any], parsed: Any, report: _Report) -> None:
-    if not parsed.tree.body:
+def _check_matches_source(entry: Mapping[str, Any], source: _Source, report: _Report) -> None:
+    if source.empty:
         return  # an empty module has no statements to disagree about; coverage on Python 3.9 still lists its line 1 as executed
     # excluded_lines is left out: an excluded region (a `...` method, a whole `if TYPE_CHECKING:` block) is listed with its blank lines
     listed = set(entry["executed_lines"]) | set(entry["missing_lines"])
-    bad = sorted(listed - _stmt_starts(parsed.tree))
+    bad = sorted(listed - source.starts)
     if bad:
         raise CoverageReportError(
-            f"{report.path} lists statement line(s) {bad[:5]} of {parsed.rel} that are not statements in the current source: "
+            f"{report.path} lists statement line(s) {bad[:5]} of {source.rel} that are not statements in the current source: "
             "the report was written for a different revision of the file. Re-run the unit tests with coverage."
         )
 
 
-def _file_findings(parsed: Any, entry: Optional[Mapping[str, Any]], dec: "frozenset[str]", dunders: "frozenset[str]", ev: _Evaluation) -> list[Finding]:
+def _file_findings(source: _Source, entry: Optional[Mapping[str, Any]], ev: _Evaluation) -> list[Finding]:
     """The never-executed functions of one file. *entry* None means the file is absent from the report: every statement counts as unexecuted."""
-    pragma = _pragma_lines(parsed.source)
     statements: Optional[set[int]] = None
     executed: set[int] = set()
     if entry is not None:
         executed = set(entry["executed_lines"])
         statements = executed | set(entry["missing_lines"])
     out: list[Finding] = []
-    for fn in _functions([parsed.tree], "", False, False, dec, dunders):
-        if fn.skipped or fn.node.lineno in pragma or any(d.lineno in pragma for d in fn.node.decorator_list):
-            continue
-        own = _own_lines(fn.node)
-        relevant = (own & statements) if statements is not None else own - pragma
+    for body in source.bodies:
+        relevant = (body.own & statements) if statements is not None else body.own - source.pragma
         if not relevant:
             continue  # a stub, or every statement excluded
         ev.functions += 1
         if relevant & executed:
             continue
         why = "its module is absent from the coverage report" if entry is None else "no body statement ran"
-        message = f"{fn.qualname}: body never executed by this test run ({why})"
-        out.append(Finding(parsed.rel, fn.node.lineno, RULE, message, key=f"{RULE}::{parsed.rel}::{fn.qualname}"))
+        message = f"{body.qualname}: body never executed by this test run ({why})"
+        out.append(Finding(source.rel, body.line, RULE, message, key=f"{RULE}::{source.rel}::{body.qualname}"))
     return out
+
+
+def _check_age(sources: "list[_Source]", report: _Report, tolerance: Optional[float]) -> None:
+    """Fail when a source file changed more than *tolerance* seconds after the report was written."""
+    if tolerance is None or report.timestamp is None:
+        return
+    listing = Listing()
+    changed = (listing.signature(os.fspath(source.path)) for source in sources)
+    newest = max((signature[0] / 1e9 for signature in changed if signature is not None), default=0.0)
+    if newest - report.timestamp.timestamp() > tolerance:
+        raise CoverageReportError(
+            f"{report.path} was written at {report.timestamp.isoformat()}, more than {tolerance:g}s before the newest source file changed: "
+            "it describes an older tree. Re-run the unit tests with coverage before this gate."
+        )
 
 
 def _evaluate(
@@ -369,20 +412,14 @@ def _evaluate(
         raise ValueError(f"absent_files must be 'findings' or 'skip', not {absent_files!r}")
     root = Path(base) if base is not None else Path.cwd()
     roots = [Path(src_roots)] if isinstance(src_roots, (str, os.PathLike)) else [Path(r) for r in src_roots]
-    scan = scan_python(roots, min_files=min_files, root=root, use_git=use_git)
+    dec, dunders = frozenset(skip_decorators), frozenset(skip_dunders)
+    sources, scan = collected_over(roots, lambda parsed: [_source_of(parsed, dec, dunders)], min_files=min_files, root=root, use_git=use_git)
     scan.assert_ok(allow_unparsed=allow_unparsed)
     report = load_report(coverage_json, Path(coverage_base) if coverage_base is not None else root)
-    if stale_tolerance_seconds is not None and report.timestamp is not None:
-        newest = max((p.path.stat().st_mtime for p in scan), default=0.0)
-        if newest - report.timestamp.timestamp() > stale_tolerance_seconds:
-            raise CoverageReportError(
-                f"{report.path} was written at {report.timestamp.isoformat()}, more than {stale_tolerance_seconds:g}s before the newest source file changed: "
-                "it describes an older tree. Re-run the unit tests with coverage before this gate."
-            )
+    _check_age(sources, report, stale_tolerance_seconds)
     ev = _Evaluation()
-    dec, dunders = frozenset(skip_decorators), frozenset(skip_dunders)
-    for parsed in scan:
-        entry = report.files.get(_ident(parsed.path))
+    for source in sources:
+        entry = report.files.get(_ident(source.path))
         if entry is None:
             ev.absent += 1
             if absent_files == "skip":
@@ -390,8 +427,8 @@ def _evaluate(
         else:
             ev.matched += 1
             if check_report_matches_source:
-                _check_matches_source(entry, parsed, report)
-        ev.unexecuted.extend(_file_findings(parsed, entry, dec, dunders, ev))
+                _check_matches_source(entry, source, report)
+        ev.unexecuted.extend(_file_findings(source, entry, ev))
     _check_floor_and_report(ev.matched, ev.absent, report, min_files)
     _apply_exempt(ev, exempt)
     return ev

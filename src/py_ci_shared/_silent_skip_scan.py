@@ -198,7 +198,7 @@ def _importorskip_finding(node: ast.Call, rel: str) -> Finding:
 
 def _skips_in_tree(tree: ast.AST, rel: str) -> list[Finding]:
     out: list[Finding] = []
-    for node in _fast_walk(tree):
+    for node in nodes_of(tree, ast.Call, *TRY_NODES, ast.If):
         if isinstance(node, ast.Call) and _call_name(node).split(".")[-1] == "importorskip" and node.args and _str_arg_is_shared(node.args[0]):
             out.append(_importorskip_finding(node, rel))
         elif isinstance(node, TRY_NODES) and _imports_shared(node.body):

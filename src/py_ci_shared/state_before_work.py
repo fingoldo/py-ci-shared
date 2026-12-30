@@ -36,7 +36,7 @@ from typing import Any, Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, child_nodes, walk
 from ._core.markers import has_marker, own_lines
-from ._core.shared_helpers import assigned
+from ._core.shared_helpers import ASSIGNMENTS, assigned
 from ._core.shared_helpers import final_name as _final
 from ._core.shared_helpers import final_name
 from ._core.perfile import FileCheck, checked_per_file, run_check
@@ -72,7 +72,7 @@ def _calls(stmt: ast.stmt) -> list:
 
 def _restored(fn: ast.AST, name: str) -> bool:
     """*name* is assigned inside an ``except``/``finally`` of *fn*: the stamp is put back on failure."""
-    for node in walk(fn):
+    for node in nodes_of(fn, *TRY_NODES):
         if isinstance(node, TRY_NODES):
             for part in [*node.handlers, *[ast.Module(body=node.finalbody, type_ignores=[])]]:
                 for sub in walk(part):
@@ -112,6 +112,8 @@ def _findings_in(parsed_tree: ast.Module, rel: str, lines: list, stamp: "re.Patt
     out: list = []
     seen: set = set()
     aliases = ImportAliases.from_tree(parsed_tree)
+    if not any(_classify(node, stamp, counter, aliases)[0] for node in nodes_of(parsed_tree, *ASSIGNMENTS, ast.AugAssign)):  # type: ignore[arg-type]
+        return out
     for fn, block in _statement_lists(parsed_tree):
         for cur, nxt in zip(block, block[1:]):
             if id(cur) in seen:

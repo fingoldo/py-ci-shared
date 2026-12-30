@@ -44,8 +44,10 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 from .errors import CorpusError
+from .folders import Listing
 from .git import GitError, git_text, run_git
-from .lockstep import shared_path
+from .inputs import git_input, note_input
+from .lockstep import in_step, once_in_step, shared_path
 from .source import resolve_cached
 
 PathLike = Union[str, "os.PathLike[str]"]
@@ -267,13 +269,14 @@ def refuse_unlistable(root: Path) -> Callable[[OSError], None]:
 
 
 def _walk(root: Path, exclude: frozenset[str]) -> Iterator[str]:
+    top = os.path.join(root, "")
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=refuse_unlistable(root)):
         # A directory holding a `.git` FILE (submodule, linked worktree) or DIRECTORY (nested clone, vendored repository) is another
         # repository: git mode never lists its content, so the walk does not either. Only children are judged, never *root* itself.
         dirnames[:] = sorted(d for d in dirnames if d not in exclude and not os.path.exists(os.path.join(dirpath, d, ".git")))
-        rel_dir = Path(dirpath).relative_to(root)
+        folder = dirpath[len(top) :].replace(os.sep, "/")
         for name in filenames:
-            yield (rel_dir / name).as_posix()
+            yield folder + name if not folder or folder[-1] == "/" else f"{folder}/{name}"
 
 
 def iter_files_pruned(root: PathLike, suffixes: Sequence[str] = (), exclude_dirs: Iterable[str] = DEFAULT_EXCLUDE) -> list[Path]:
@@ -288,15 +291,11 @@ def iter_files_pruned(root: PathLike, suffixes: Sequence[str] = (), exclude_dirs
     base = Path(root)
     skip = frozenset(exclude_dirs)
     ends = tuple(suffixes)
-    out: list[Path] = []
-    for rel in sorted(_walk(base, skip)):
-        if ends and not rel.endswith(ends):
-            continue
-        p = base.joinpath(*rel.split("/"))
-        # A symlink is not corpus content: its target may sit outside the checkout (audit 51-T1), and iter_files drops it for the same reason.
-        if _is_regular_file(p, base):
-            out.append(p)
-    return out
+    wanted = [rel for rel in sorted(_walk(base, skip)) if not ends or rel.endswith(ends)]
+    # A symlink is not corpus content: its target may sit outside the checkout (audit 51-T1), and iter_files drops it for the same reason.
+    folders = Listing() if len(wanted) >= _MANY_FILES else None
+    found = (_regular_file(base, rel.split("/"), folders) for rel in wanted)
+    return [path for path in found if path is not None]
 
 
 def _matches(rel: str, patterns: Sequence[str], include_stubs: bool = False) -> bool:
@@ -327,7 +326,9 @@ class _TrackedNames:
         if not self._git_mode or not hit <= _SOFT_EXCLUDE:
             return False
         if self._tracked is None:
-            self._tracked = frozenset(git_listing(self._base, include_untracked=False) or ())
+            shared = _listings()
+            tracked = shared.names_below(self._base, False) if shared is not None else None
+            self._tracked = frozenset((git_listing(self._base, include_untracked=False) if tracked is None else tracked) or ())
         return rel in self._tracked
 
 
@@ -341,34 +342,105 @@ def _is_regular_file(path: Path, root: Path) -> bool:
         raise _unlistable(root, relative_posix(path.parent, root), exc.strerror or type(exc).__name__) from exc
 
 
+class _SharedListings:
+    """What was listed while a shared pass prepares its checks. The gates of a repository list a dozen of its folders, one inside the other: the files of the
+    inner one are those of the outer one that lie in it."""
+
+    def __init__(self) -> None:
+        self.files: "dict[Any, list[Path]]" = {}  # the root and the options of iter_files -> what it gave
+        self.paths: "dict[str, Path]" = {}  # the one object of each file
+        self.places: "dict[str, tuple[str, str]]" = {}  # path -> its real path in the case of the file system, and what sorts it as ``Path`` does
+        self._asking = threading.RLock()  # git is asked once, whichever thread comes first
+        self._names: "dict[tuple[Path, bool], Optional[list[str]]]" = {}  # (repository, untracked files too) -> what git lists in it
+
+    def from_a_folder_around(self, root: str, options: "tuple[Any, ...]") -> "Optional[list[Path]]":
+        """The files of *root* from the listing of a folder around it with the same options; None when there is none, or when that one leaves *root* out."""
+        patterns, skip = options[0], options[1]
+        if any("/" in pattern for pattern in patterns):  # held against the path below the root
+            return None
+        outer = root
+        while (cut := outer.rfind(os.sep)) > 0:
+            outer = outer[:cut]
+            known = self.files.get((outer, *options))
+            if known is not None:
+                between = root[len(outer) + 1 :].split(os.sep)
+                if not skip.isdisjoint(between) or os.pardir in between or os.curdir in between or _is_repository_below(outer, between):
+                    return None
+                start = root + os.sep
+                return [path for path in known if os.fspath(path).startswith(start)] or None
+        return None
+
+    def names_below(self, base: Path, include_untracked: bool) -> "Optional[list[str]]":
+        """What :func:`git_listing` gives for the folder *base* of a repository, from the one listing of all of it; None when that does not say it."""
+        folder = resolve_cached(base)
+        top = next((one for one in (folder, *folder.parents) if os.path.exists(one / ".git")), None)
+        if top is None:
+            return None
+        if not include_untracked:
+            note_input(git_input(os.path.realpath(base)))  # as :func:`git_listing` does: the index can change while the files stay the same
+        key = top, include_untracked
+        with self._asking:
+            if key not in self._names:
+                try:
+                    self._names[key] = git_listing(top, include_untracked=include_untracked, exclude=())
+                except CorpusError:  # best-effort: a folder that git cannot read may lie elsewhere, or be one that the caller leaves out
+                    self._names[key] = None
+            names = self._names[key]
+        if names is None or folder == top:
+            return names
+        start = folder.relative_to(top).as_posix() + "/"
+        found = [name[len(start) :] for name in names if name.startswith(start)]
+        if os.name == "nt" and len(found) != sum(name.casefold().startswith(start.casefold()) for name in names):
+            return None  # the index has the folder in two spellings
+        return found or None
+
+
+def _is_repository_below(outer: str, between: "list[str]") -> bool:
+    """Whether one of the folders on the way down from *outer* is a repository of its own, whose files the listing of *outer* does not have."""
+    return any(os.path.exists(os.path.join(outer, *between[:depth], ".git")) for depth in range(1, len(between) + 1))
+
+
 #: The listings made while a shared pass prepares its checks, and the one ``Path`` of each file in them; ``None`` outside of it, when files may come and go.
-_shared_listings: "contextvars.ContextVar[Optional[tuple[dict[Any, list[Path]], dict[str, Path]]]]" = contextvars.ContextVar("py_ci_shared_listings", default=None)
+_shared_listings: "contextvars.ContextVar[Optional[_SharedListings]]" = contextvars.ContextVar("py_ci_shared_listings", default=None)
+
+
+def _listings() -> "Optional[_SharedListings]":
+    """The listings of the running block, or of the running shared pass, whose gates all judge the repository as it is."""
+    return _shared_listings.get() or (once_in_step(_listings, _SharedListings) if in_step() else None)
 
 
 @contextlib.contextmanager
 def listings_shared() -> Iterator[None]:
     """Within the block a directory is listed once for the same question, and a file is one ``Path`` object in every list :func:`iter_files` returns."""
-    token = _shared_listings.set(_shared_listings.get() or ({}, {}))
+    token = _shared_listings.set(_listings() or _SharedListings())
     try:
         yield
     finally:
         _shared_listings.reset(token)
 
 
-def _regular_file(base: Path, parts: "list[str]") -> Optional[Path]:
-    """The path of the regular file *parts* below *base*, ``None`` for anything else. The disk is asked once in a :func:`listings_shared` block."""
-    shared = _shared_listings.get()
-    seen = None if shared is None else shared[1].get(os.path.join(os.fspath(base), *parts))
-    if seen is not None:
-        return seen
+_MANY_FILES = 50  # from here on it is cheaper to list the folders of the files than to ask about each file
+
+
+def _regular_file(base: Path, parts: "list[str]", folders: Optional[Listing] = None) -> Optional[Path]:
+    """The path of the regular file *parts* below *base*, ``None`` for anything else. The disk is asked once in a :func:`listings_shared` block, and not about
+    a file that *folders* shows."""
+    shared = _listings()
+    if shared is not None:
+        start = os.fspath(base)
+        # ``os.path.join`` of plain names below a folder, for each of thousands of files
+        seen = shared.paths.get(os.sep.join([start, *parts]) if start and start[-1] not in "/\\:" else os.path.join(start, *parts))
+        if seen is not None:
+            return seen
     path = base.joinpath(*parts)
-    return path if _is_regular_file(path, base) else None
+    regular = None if folders is None else folders.is_regular(os.fspath(path))
+    return path if (_is_regular_file(path, base) if regular is None else regular) else None
 
 
 def is_listed(path: Path) -> bool:
     """Whether a listing of the running :func:`listings_shared` block holds *path*, which makes it a regular file: no need to ask the disk again."""
-    shared = _shared_listings.get()
-    return shared is not None and os.fspath(path) in shared[1]
+    shared = _listings()
+    return shared is not None and os.fspath(path) in shared.paths
 
 
 def _share_names(path: Path) -> None:
@@ -381,13 +453,30 @@ def _share_names(path: Path) -> None:
 
 def one_path(path: PathLike) -> Path:
     """The object that stands for *path* in the running :func:`listings_shared` block; the path itself outside of one."""
-    shared = _shared_listings.get()
-    known = None if shared is None else shared[1].get(os.fspath(path))
+    shared = _listings()
+    known = None if shared is None else shared.paths.get(os.fspath(path))
     if known is None:
         known = shared_path(path if isinstance(path, Path) else Path(path))
         if shared is not None:
             _share_names(known)
-            shared[1][os.fspath(path)] = known
+            shared.paths[os.fspath(path)] = known
+    return known
+
+
+def identity_and_order(path: Path) -> "tuple[str, str]":
+    """What *path* is told by, its real path in the case of the file system, and what sorts it as ``Path`` does: comparing two of those leaves a list of the
+    lower-cased parts in each, 1 KB for every file. Worked out once for each file of a :func:`listings_shared` block."""
+    shared, name = _listings(), os.fspath(path)
+    known = None if shared is None else shared.places.get(name)
+    if known is None:
+        try:
+            real = resolve_cached(path)
+        except (OSError, RuntimeError) as exc:  # best-effort: a symlink loop keeps its spelling, and the file is judged all the same
+            logger.debug("could not resolve path, using absolute path: %s", type(exc).__name__)
+            real = path.absolute()
+        known = os.path.normcase(os.fspath(real)), os.path.normcase(name).replace(os.sep, "\0")  # a NUL sorts before all that a name can hold
+        if shared is not None:
+            shared.places[name] = known
     return known
 
 
@@ -412,14 +501,18 @@ def iter_files(
     requires git and raises when it is not available.
     """
     skip = frozenset(exclude)
-    shared = _shared_listings.get()
+    shared = _listings()
     if shared is None:
         return _listed(Path(root), patterns, skip, include_untracked=include_untracked, use_git=use_git, include_stubs=include_stubs)
-    key = (os.fspath(root), tuple(patterns), skip, include_untracked, use_git, include_stubs)
-    known = shared[0].get(key)
+    options = (tuple(patterns), skip, include_untracked, use_git, include_stubs)
+    key = (os.fspath(root), *options)
+    known = shared.files.get(key)
+    if known is None and (inner := shared.from_a_folder_around(key[0], options)) is not None:
+        known = shared.files[key] = inner
     if known is None:
-        found = _listed(Path(root), patterns, skip, include_untracked=include_untracked, use_git=use_git, include_stubs=include_stubs)
-        known = shared[0][key] = [one_path(path) for path in found]
+        with listings_shared():
+            found = _listed(Path(root), patterns, skip, include_untracked=include_untracked, use_git=use_git, include_stubs=include_stubs)
+            known = shared.files[key] = [one_path(path) for path in found]
     return list(known)
 
 
@@ -431,12 +524,15 @@ def _listed(base: Path, patterns: Sequence[str], skip: "frozenset[str]", *, incl
         raise CorpusError(f"corpus root is not a directory: {base}")
     rels: Optional[Iterable[str]] = None
     if use_git is not False:
-        rels = git_listing(base, include_untracked=include_untracked, exclude=skip)
+        shared = _listings()
+        rels = shared.names_below(base, include_untracked) if shared is not None else None
+        if rels is None:
+            rels = git_listing(base, include_untracked=include_untracked, exclude=skip)
         if rels is None and use_git:
             raise CorpusError(f"use_git=True but {base} is not a usable git work tree")
     if rels is None:
         rels = _walk(base, skip)
-    out: list[tuple[str, Path]] = []
+    wanted: "list[list[str]]" = []
     tracked = _TrackedNames(base, rels is not None and use_git is not False)
     for rel in rels:
         parts = rel.split("/")
@@ -445,11 +541,11 @@ def _listed(base: Path, patterns: Sequence[str], skip: "frozenset[str]", *, incl
         hit = skip.intersection(parts)
         if hit and not tracked.exempts(rel, hit):
             continue
-        # A tracked file deleted from the work tree is not part of the corpus. A symlink is not either: git lists it, is_file() follows it,
-        # and a link to a file outside the checkout would put that file's text into a gate's findings and make the run machine-dependent.
-        p = _regular_file(base, parts)
-        if p is not None:
-            out.append(("/".join(parts), p))
+        wanted.append(parts)
+    # A tracked file deleted from the work tree is not part of the corpus. A symlink is not either: git lists it, is_file() follows it,
+    # and a link to a file outside the checkout would put that file's text into a gate's findings and make the run machine-dependent.
+    folders = Listing() if len(wanted) >= _MANY_FILES else None
+    out = [("/".join(parts), p) for parts in wanted for p in [_regular_file(base, parts, folders)] if p is not None]
     # sorted on the listing's own POSIX spelling: ``Path.relative_to`` per file was 62 percent of a warm scan (audit 48-F5)
     return [p for _, p in sorted(out, key=lambda item: item[0])]
 

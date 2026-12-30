@@ -37,14 +37,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Finding, Scope, iter_scopes
+from ._core import Finding, ParsedFile, Scope, iter_scopes
 from ._core.gate_contract import check_scan
 from ._core.markers import marker_hint, marker_reason
 from ._core.node_index import dotted_name
 from ._core.scopes import function_param_names
 from ._core.shared_helpers import argument, constant_of
 from ._core.unparse import unparse_stable
-from ._gate_report import scan_tree, skip_set
+from ._gate_report import collect_findings
 
 __all__ = ["MARKER", "RULE", "assert_route_literal_after_catchall", "find_route_literal_after_catchall"]
 
@@ -198,6 +198,22 @@ def _shown(path: str) -> str:
     return re.sub(f"{_UNREAD}(.*?){_UNREAD}", r"<\1>", path)
 
 
+def _shadowed_routes(parsed: ParsedFile, names: frozenset[str]) -> list[Finding]:
+    lines, routes = parsed.lines, _routes(parsed.tree, names)
+    out: list[Finding] = []
+    for index, later in enumerate(routes):
+        shadow = next((earlier for earlier in routes[:index] if _shadows(earlier, later)), None)
+        if shadow is None:
+            continue
+        reason = marker_reason(lines, MARKER, later.line)
+        if reason:
+            continue
+        methods = ", ".join(sorted(method.upper() for method in shadow.methods & later.methods))
+        message = f"`{methods} {_shown(later.path)}` is registered after `{_shown(shadow.path)}`, which answers it first; move the literal above the parameter route"
+        out.append(Finding(parsed.rel, later.line, RULE, message + marker_hint(MARKER, reason)))
+    return out
+
+
 def find_route_literal_after_catchall(
     root: Union[str, Path],
     *,
@@ -212,23 +228,11 @@ def find_route_literal_after_catchall(
     names = frozenset(router_names)
     if not names:
         raise ValueError("route_literal_after_catchall: pass the router variable names, e.g. router_names=('router',)")
-    scan = scan_tree(root, skip=skip_set(skip_dir_names, include_tests=include_tests), use_git=use_git)
+    found, scan = collect_findings(
+        root, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git, file_findings=lambda parsed: _shadowed_routes(parsed, names)
+    )
     check_scan(scan, min_files=min_files, allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        lines = parsed.lines
-        routes = _routes(parsed.tree, names)
-        for index, later in enumerate(routes):
-            shadow = next((earlier for earlier in routes[:index] if _shadows(earlier, later)), None)
-            if shadow is None:
-                continue
-            reason = marker_reason(lines, MARKER, later.line)
-            if reason:
-                continue
-            methods = ", ".join(sorted(method.upper() for method in shadow.methods & later.methods))
-            message = f"`{methods} {_shown(later.path)}` is registered after `{_shown(shadow.path)}`, which answers it first; move the literal above the parameter route"
-            out.append(Finding(parsed.rel, later.line, RULE, message + marker_hint(MARKER, reason)))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return found
 
 
 def assert_route_literal_after_catchall(

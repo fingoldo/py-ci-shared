@@ -41,11 +41,11 @@ from typing import Any, Optional, Union
 
 from ._core import Finding, ImportAliases, ParsedFile, ScanResult
 from ._core import walk as shared_walk
-from ._core.node_index import walk as _fast_walk
 from ._core.markers import has_marker, own_lines
 from ._gate_report import report, skip_set
 from ._core.vocabulary import IMPORT_ERRORS
 from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.node_index import nodes_of
 from ._gate_report import tree_check
 
 __all__ = ["MARKER", "REFRESH_FLAG", "RULE", "VENDOR_SEGMENTS", "assert_no_vendored_internal_imports", "find_vendored_internal_imports", "vendored_part"]
@@ -58,6 +58,7 @@ MARKER = "vendored-ok"
 VENDOR_SEGMENTS = frozenset({"externals", "_externals", "_vendor", "vendor", "_vendored", "vendored", "extern"})
 #: Vendoring paths whose directory is not named like one of :data:`VENDOR_SEGMENTS`.
 _VENDOR_PREFIXES = ("requests.packages", "urllib3.packages")
+_VENDOR_WORDS = VENDOR_SEGMENTS | {"packages"}  # a finding names one of them
 _IMPORT_ERRORS = IMPORT_ERRORS
 
 
@@ -89,9 +90,7 @@ def _first_party(root: Path, extra: Iterable[str]) -> frozenset[str]:
 def _handler_fallbacks(tree: ast.Module) -> dict[int, set[str]]:
     """``{id(import node): standalone names imported by the enclosing try body}`` for imports inside an ImportError handler."""
     out: dict[int, set[str]] = {}
-    for node in _fast_walk(tree):
-        if not isinstance(node, TRY_NODES):
-            continue
+    for node in nodes_of(tree, *TRY_NODES):
         tried = _imported_modules(node.body)
         for handler in node.handlers:
             if _catches_import_error(handler):
@@ -122,19 +121,21 @@ def _imports(tree: ast.Module) -> list[tuple[ast.AST, int, str, list[str]]]:
     """``(node, line, module path, standalone candidates)`` for every absolute import (or literal dynamic import)."""
     aliases = ImportAliases.from_tree(tree)
     out: list[tuple[ast.AST, int, str, list[str]]] = []
-    for node in _fast_walk(tree):
+    for node in nodes_of(tree, ast.Import, ast.ImportFrom, ast.Call):
         if isinstance(node, ast.Import):
             out += [(node, node.lineno, a.name, []) for a in node.names]
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
             out.append((node, node.lineno, node.module, [a.name for a in node.names]))
         elif isinstance(node, ast.Call) and node.args:
             arg = node.args[0]
-            if aliases.qualified_name(node.func) in ("importlib.import_module", "__import__") and isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and aliases.qualified_name(node.func) in ("importlib.import_module", "__import__"):
                 out.append((node, node.lineno, arg.value, []))
     return out
 
 
 def _file_findings(parsed: ParsedFile, first_party: frozenset[str]) -> list[Finding]:
+    if _VENDOR_WORDS.isdisjoint(parsed.words):
+        return []
     lines = parsed.lines
     fallbacks = _handler_fallbacks(parsed.tree)
     out: list[Finding] = []

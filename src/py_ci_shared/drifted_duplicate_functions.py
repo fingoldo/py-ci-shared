@@ -27,16 +27,16 @@ from ._core.outcome import entries_word
 
 import ast
 import difflib
-import pickle  # nosec B403 -- only bytes this process packed itself are unpacked
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
-from typing import Any, NamedTuple, Union
+from typing import Any, NamedTuple, Optional, Union
 
 from ._core import ParsedFile, ScanResult
 from ._core.packed import FactLog
 from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.scan import files_under_roots_excluding
+from ._core.source import quiet_parse
 
 __all__ = [
     "DriftGroup",
@@ -199,26 +199,37 @@ def _under_roots(path: Path, roots: Sequence[Path]) -> Path:
 
 
 class _Function(NamedTuple):
-    """One module-level function as kept for the verdict: its body packed (or, too deep to pickle, already rendered), rendered only if a namesake exists."""
+    """One module-level function that shares its name and signature with another one."""
 
     name: str
     signature: str
     path: Path
     line: int
-    body: "Union[bytes, str]"
+    body: str  # as :func:`_body_dump` renders it
 
 
-def _functions_of(parsed: ParsedFile) -> "Iterator[_Function]":
-    for node in _module_level_functions(parsed.tree):
-        try:
-            body: "Union[bytes, str]" = pickle.dumps(node, pickle.HIGHEST_PROTOCOL)
-        except RecursionError:
-            body = _body_dump(node)
-        yield _Function(node.name, _signature_key(node), parsed.path, node.lineno, body)
+class _FileFunctions(NamedTuple):
+    """The module-level functions of one file as text: a tree of each would be ten times larger, and only the bodies of namesakes that differ are looked at."""
+
+    path: Path
+    functions: "tuple[tuple[tuple[str, str], int, str], ...]"  # (name, signature), line, source text
 
 
-def _rendered(function: _Function) -> str:
-    return function.body if isinstance(function.body, str) else _body_dump(pickle.loads(function.body))  # nosec B301  # deserialize-ok: bytes this process packed itself
+def _functions_of(parsed: ParsedFile) -> "Optional[_FileFunctions]":
+    lines = parsed.lines
+    functions = tuple(
+        ((node.name, _signature_key(node)), node.lineno, "\n".join(lines[node.lineno - 1 : node.end_lineno])) for node in _module_level_functions(parsed.tree)
+    )
+    return _FileFunctions(parsed.path, functions) if functions else None
+
+
+def _rendered(text: str) -> str:
+    """:func:`_body_dump` of the function that *text* holds; one that stood below an ``if`` or a ``try`` is still indented."""
+    top = quiet_parse(f"if True:\n{text}" if text[:1].isspace() else text, "<function>").body[0]
+    function = top.body[0] if isinstance(top, ast.If) else top
+    if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        raise TypeError(f"expected a function, got {type(function).__name__}")
+    return _body_dump(function)
 
 
 def _groups_from(functions: "list[_Function]", similarity: float, roots: Sequence[Path] = ()) -> list[DriftGroup]:
@@ -229,8 +240,8 @@ def _groups_from(functions: "list[_Function]", similarity: float, roots: Sequenc
     found: list[DriftGroup] = []
     for (name, _signature), members in groups.items():
         if len(members) < 2:
-            continue  # nothing to drift from: its body is never rendered (rendering every function of a 3,500-module tree was the cost of this gate)
-        dumps = [_rendered(member) for member in members]
+            continue
+        dumps = [member.body for member in members]
         if len(set(dumps)) == 1:
             continue
         best = _best_pair_ratio(dumps, similarity)
@@ -244,17 +255,23 @@ def _groups_from(functions: "list[_Function]", similarity: float, roots: Sequenc
 def _namesakes_check(files: "list[Path]", report: "Callable[[list[_Function], ScanResult], Any]", min_files: int = 1) -> FileCheck:
     """The check whose *report* gets the functions that share name and signature with another one, in the order the files are listed in."""
     heads: "FactLog[tuple[str, str]]" = FactLog()
-    functions: "FactLog[_Function]" = FactLog()
+    functions: "FactLog[_FileFunctions]" = FactLog()
 
     def visit(parsed: ParsedFile) -> None:
-        for function in _functions_of(parsed):
-            heads.append((function.name, function.signature))
-            functions.append(function)
+        found = _functions_of(parsed)
+        if found is not None:
+            heads.extend(head for head, _, _ in found.functions)
+            functions.append(found)
 
     def finish(scan: ScanResult) -> Any:
         copies = Counter(heads)  # first the names alone: most functions have no namesake, and their bodies need not be held together
         position = {path: number for number, path in enumerate(files)}
-        found = [function for function in functions if copies[function.name, function.signature] > 1]
+        namesakes = [(one.path, *function) for one in functions for function in one.functions if copies[function[0]] > 1]
+        texts: "dict[tuple[str, str], set[str]]" = defaultdict(set)
+        for _, head, _, text in namesakes:
+            texts[head].add(text)
+        bodies = {text: _rendered(text) for of_head in texts.values() if len(of_head) > 1 for text in of_head}  # copies with the same text have not drifted
+        found = [_Function(*head, path, line, bodies[text]) for path, head, line, text in namesakes if text in bodies]
         return report(sorted(found, key=lambda function: position[function.path]), scan)
 
     return FileCheck(files, visit, finish, min_files=min_files)
@@ -286,6 +303,7 @@ def _assert_check(
     allow: Iterable[str] = (),
     *,
     min_files: int = 1,
+    allow_unparsed: bool = False,
 ) -> FileCheck:
     allowed = {entry.strip() for entry in allow if entry.strip()}
 
@@ -299,7 +317,7 @@ def _assert_check(
             scan.check_floor()
         except AssertionError as exc:
             problems.append(str(exc))
-        if scan.unparsed:
+        if scan.unparsed and not allow_unparsed:
             problems.append(
                 f"{len(scan.unparsed)} file(s) could not be parsed, so they were not compared:" + "".join(f"{newline}  {p.render()}" for p in scan.unparsed)
             )
@@ -331,12 +349,13 @@ def assert_no_drifted_duplicate_functions(
     allow: Iterable[str] = (),
     *,
     min_files: int = 1,
+    allow_unparsed: bool = False,
 ) -> None:
     """Raise ``AssertionError`` listing every drifted group that is not explicitly allowed.
 
     ``allow`` holds function names a reader has judged to be legitimately separate. Prefer consolidating:
     a shared implementation the copies import is what stops the next fix reaching only some of them. An ``allow``
-    entry that no longer names a drifted group fails too, as do unparsable files and a scan with fewer than
+    entry that no longer names a drifted group fails too, as do unparsable files (unless *allow_unparsed*) and a scan with fewer than
     *min_files* parsed files.
     """
-    run_check(_assert_check(roots, exclude, similarity, allow, min_files=min_files))
+    run_check(_assert_check(roots, exclude, similarity, allow, min_files=min_files, allow_unparsed=allow_unparsed))

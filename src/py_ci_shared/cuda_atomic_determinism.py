@@ -35,9 +35,10 @@ from pathlib import Path
 from collections.abc import Iterator, Sequence
 from typing import NamedTuple, Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, scan_python
+from ._core import Baseline, Finding, ImportAliases, ParsedFile
 from ._core.markers import has_marker
-from ._cuda_units import strip_comments, kernel_units, kernel_marked
+from ._core.perfile import collected_over
+from ._cuda_units import KernelUnit, strip_comments, kernel_units, kernel_marked
 
 __all__ = [
     "MARKER",
@@ -170,6 +171,34 @@ def _python_note(lines: Sequence[str], tree: ast.Module) -> bool:
     return has_marker(doc, MARKER, 1, len(doc))
 
 
+def _file_findings(parsed: ParsedFile, include_unresolved: bool) -> "Iterator[Finding]":
+    noted_file: "Optional[bool]" = None
+    for unit in kernel_units(parsed.tree, ImportAliases.from_tree(parsed.tree)):
+        if "atomicAdd" not in unit.text or kernel_marked(unit, (), MARKER):
+            continue
+        if noted_file is None:
+            noted_file = _python_note(parsed.lines, parsed.tree)
+        if not noted_file:
+            yield from _unit_findings(unit, parsed.rel, include_unresolved)
+
+
+def _unit_findings(unit: KernelUnit, rel: str, include_unresolved: bool) -> "Iterator[Finding]":
+    code = prepare(unit.text)
+    for func in functions(code):
+        sites = atomic_sites(code, func)
+        for kind, rule, what in (("fp", RULE, "floating-point"), ("unresolved", RULE_UNRESOLVED, "target type unresolved")):
+            hits = [s for s in sites if s.kind == kind]
+            if not hits or (kind == "unresolved" and not include_unresolved):
+                continue
+            yield Finding(
+                rel,
+                unit.line + code.count("\n", 0, hits[0].offset),
+                rule,
+                f"kernel `{func.name}` has {len(hits)} `atomicAdd` call(s) ({what}) and no determinism note: a floating-point atomic sum is order-dependent "
+                "(an integer count is exact); state why the order does not matter with `// atomic-fp-ok: <reason>`",
+            )
+
+
 def find_cuda_atomic_determinism(
     root: Union[str, Path],
     *,
@@ -183,35 +212,8 @@ def find_cuda_atomic_determinism(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code
     must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
+    out, scan = collected_over(root, lambda parsed: _file_findings(parsed, include_unresolved), min_files=min_files, use_git=use_git)
     scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: "list[Finding]" = []
-    for parsed in scan:
-        aliases = ImportAliases.from_tree(parsed.tree)
-        noted_file: "Optional[bool]" = None
-        for unit in kernel_units(parsed.tree, aliases):
-            if "atomicAdd" not in unit.text or kernel_marked(unit, (), MARKER):
-                continue
-            if noted_file is None:
-                noted_file = _python_note(parsed.lines, parsed.tree)
-            if noted_file:
-                continue
-            code = prepare(unit.text)
-            for func in functions(code):
-                sites = atomic_sites(code, func)
-                for kind, rule, what in (("fp", RULE, "floating-point"), ("unresolved", RULE_UNRESOLVED, "target type unresolved")):
-                    hits = [s for s in sites if s.kind == kind]
-                    if not hits or (kind == "unresolved" and not include_unresolved):
-                        continue
-                    out.append(
-                        Finding(
-                            parsed.rel,
-                            unit.line + code.count("\n", 0, hits[0].offset),
-                            rule,
-                            f"kernel `{func.name}` has {len(hits)} `atomicAdd` call(s) ({what}) and no determinism note: a floating-point atomic sum is order-dependent "
-                            "(an integer count is exact); state why the order does not matter with `// atomic-fp-ok: <reason>`",
-                        )
-                    )
     return sorted(out, key=lambda f: (f.path, f.line, f.rule))
 
 

@@ -163,6 +163,12 @@ def _tests_dir(repo: Path) -> Optional[Path]:
     return d if d.is_dir() else None
 
 
+def _gates_dir(repo: Path) -> Optional[Path]:
+    """The folder of the gates that the repo writes itself."""
+    tests = _tests_dir(repo)
+    return tests / "test_meta" if tests is not None and (tests / "test_meta").is_dir() else None
+
+
 # Required-parameter name -> how to build it from a repo root; None from a builder means "not applicable here".
 BINDINGS: dict[str, Callable[[Path], Any]] = {
     "root": lambda r: r,
@@ -173,6 +179,7 @@ BINDINGS: dict[str, Callable[[Path], Any]] = {
     "files": _py_files,
     "test_files": lambda r: [p for p in _py_files(r) if "tests" in p.relative_to(r).parts] or None,
     "tests_root": _tests_dir,
+    "gates": _gates_dir,
     "tests_dir": _tests_dir,
     "files_or_root": _py_files,
     "workflows_dir": lambda r: (r / ".github" / "workflows") if (r / ".github" / "workflows").is_dir() else None,

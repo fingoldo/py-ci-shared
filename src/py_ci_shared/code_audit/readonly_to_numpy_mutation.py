@@ -9,7 +9,7 @@ from .._core.aliases import ImportAliases
 from .._core.node_index import nodes_of
 from .._core.shared_helpers import argument, assigned_names, constant_of
 from .._core.unparse import unparse_stable
-from ._base import walk_nodes, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _own_nodes, _line_text, _read_src_lines, _safe_parse
+from ._base import _rel, walk_nodes, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _own_nodes, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["scan_readonly_to_numpy_mutation"]
 
@@ -37,6 +37,8 @@ def _is_to_numpy_call_without_copy(call: ast.Call, tree: ast.Module) -> bool:
 
 def _mutated_argument(call: ast.Call, aliases: ImportAliases) -> "ast.expr | None":
     """The array that ``np.fill_diagonal(X, ...)`` / ``np.copyto(X, ...)`` writes into, or None for any other call."""
+    if isinstance(call.func, ast.Attribute) and call.func.attr not in _INPLACE_MUTATORS:
+        return None
     module, _, name = (aliases.qualified_name(call) or "").rpartition(".")
     if name not in _INPLACE_MUTATORS or module not in ("np", "numpy"):
         return None
@@ -88,15 +90,16 @@ def scan_readonly_to_numpy_mutation(
     listed above, and only a direct ``Name = <call>.to_numpy()`` assignment shape, or that call right in the argument.
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         aliases = ImportAliases.from_tree(tree)
         if not any(_mutated_argument(call, aliases) for call in nodes_of(tree, ast.Call)):
-            continue  # a finding needs an in-place mutator somewhere in the module
+            return  # a finding needs an in-place mutator somewhere in the module
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         for node, target in _uncopied_targets(tree, aliases):
             findings.append(Finding(
                 check="readonly_to_numpy_mutation",
@@ -110,4 +113,6 @@ def scan_readonly_to_numpy_mutation(
                     f"array is read-only`. Use `.to_numpy(copy=True)`."
                 ),
             ))
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

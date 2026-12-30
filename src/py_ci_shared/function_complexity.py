@@ -20,61 +20,36 @@ Like :mod:`py_ci_shared.complexity_ratchet`, a file the parser cannot read fails
 
 from __future__ import annotations
 
-import ast
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Optional
 
 from . import complexity_ratchet
 from ._core.outcome import refresh_hint, refreshed_skip
-from ._core import ParsedFile, ScanResult, dump_json, refresh_requested, scan_python
-from ._core.node_index import block_children
+from ._core import ParsedFile, ScanResult, dump_json, refresh_requested
 from ._core.baseline import write_ratchet
 from ._core.errors import BaselineError
-from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.perfile import FileCheck, checked_per_file, collected_over, run_check
 
 __all__ = ["REFRESH_FLAG", "assert_complexity_does_not_grow", "complexity_problems", "function_complexities", "write_complexity_baseline"]
 
 REFRESH_FLAG = "--refresh-function-complexity-baseline"
 
 
-def _def_lines(tree: ast.AST, rel: str) -> dict[int, str]:
-    """``{def line: "rel::Qual.name"}`` for every function in ``tree`` (a class adds ``Name.``, a function ``name.<locals>.``).
-
-    A def can only sit in a statement block (a body, an ``else``, a ``finally``, an ``except`` or ``case`` clause), so only statements are visited: the recursive walk this
-    replaced went through every expression node of every file."""
-    out: dict[int, str] = {}
-    stack: list[tuple[ast.AST, str]] = [(tree, "")]
-    while stack:
-        node, prefix = stack.pop()
-        for child in reversed(block_children(node)):
-            if isinstance(child, ast.ClassDef):
-                stack.append((child, f"{prefix}{child.name}."))
-            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                qual = f"{prefix}{child.name}"
-                out[child.lineno] = f"{rel}::{qual}"
-                stack.append((child, f"{qual}.<locals>."))
-            else:
-                stack.append((child, prefix))
-    return out
-
-
 def _over_limit(parsed: ParsedFile, limit: int, all_keys: set[str]) -> dict[str, int]:
     """The functions of one file over *limit* with their complexity; the keys of all its functions are added to *all_keys*."""
-    all_keys.update(_def_lines(parsed.tree, parsed.rel).values())
     values: dict[str, int] = {}
     complexity_ratchet._measure_tree(parsed.tree, parsed.rel, values, {})
+    all_keys.update(values)
     return {key: value for key, value in values.items() if value > limit}
 
 
 def function_complexities(files: Iterable[Path], root: Path, *, limit: int) -> tuple[dict[str, int], set[str]]:
     """``({"path::Qual.name": complexity for every function over limit}, {every function key measured})``. Unparsable
     files are not measured here; :func:`assert_complexity_does_not_grow` fails on them."""
-    all_keys: set[str] = set()
-    values: dict[str, int] = {}
-    for parsed in scan_python([Path(f) for f in files], root=Path(root)):
-        values.update(_over_limit(parsed, limit, all_keys))
-    return values, all_keys
+    found, _ = collected_over(files, complexity_ratchet._file_complexities, root=root)
+    values = {key: value for own in found for key, value in own.items()}
+    return {key: value for key, value in values.items() if value > limit}, set(values)
 
 
 def complexity_problems(complexities: dict[str, int], all_keys: set[str], baseline: dict[str, int], *, limit: int) -> list[str]:

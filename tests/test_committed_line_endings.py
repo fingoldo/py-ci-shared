@@ -176,3 +176,28 @@ def test_the_floor_counts_the_same_files_as_a_full_read(tmp_path):
     assert cle.find_committed_line_endings(repo, min_files=expected)
     with pytest.raises(EmptyScanError):
         cle.find_committed_line_endings(repo, min_files=expected + 1)
+
+
+def test_a_blob_that_was_found_clean_is_not_looked_at_again(tmp_path, monkeypatch):
+    """The content of a blob never changes. ``git grep`` over all of them took a minute of every run on a slow disk."""
+    monkeypatch.delenv("PY_CI_SHARED_NO_CACHE", raising=False)
+    monkeypatch.setattr(cle, "user_cache_dir", lambda *parts, **_: tmp_path)
+    monkeypatch.setattr(cle, "_BLOBS_AT_ONCE", 5)
+    files = {f"f{i}.py": f"x = {i}\n".encode() for i in range(20)}
+    files.update({"crlf.py": b"a\r\n", "zero.dat": b"\0\1"})
+    (tmp_path / "repo").mkdir()
+    repo = _repo(tmp_path / "repo", files)
+    read: list = []
+    real, grep = cle._each_blob, cle._grep_blobs
+    monkeypatch.setattr(cle, "_each_blob", lambda root, blobs: read.append(sorted(blobs)) or real(root, blobs))
+    monkeypatch.setattr(cle, "_grep_blobs", lambda root, *args: read.append("grep") or grep(root, *args))
+    first = cle.find_committed_line_endings(repo, min_files=21)
+    assert read == ["grep", ["crlf.py", "zero.dat"]]
+    read.clear()
+    assert cle.find_committed_line_endings(repo, min_files=21) == first and [f.path for f in first] == ["crlf.py"]
+    assert read == [["crlf.py", "zero.dat"]]
+    with pytest.raises(EmptyScanError):
+        cle.find_committed_line_endings(repo, min_files=22)
+    monkeypatch.setenv("PY_CI_SHARED_NO_CACHE", "1")
+    read.clear()
+    assert cle.find_committed_line_endings(repo, min_files=21) == first and read[0] == "grep"

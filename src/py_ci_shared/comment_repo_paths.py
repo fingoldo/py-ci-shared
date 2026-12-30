@@ -40,6 +40,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Union
 
+from ._core.folders import Listing, files_there
 from ._core.corpus import one_path
 from ._core.source import text_lines
 from ._core import (
@@ -56,6 +57,7 @@ from ._core import (
     relative_posix,
     shown_path,
 )
+from ._core.visit_cache import facts_of_files
 from ._core.git import git_text, run_git
 from ._core.outcome import add_note
 from ._gate_run import enforce_findings
@@ -164,21 +166,35 @@ def _path_key(path: Path) -> str:
     return os.path.normcase(os.path.abspath(path))
 
 
-def _comment_lines(path: Path, rel: str, comments: "dict[str, list[tuple[int, str]]]", folders: list[str]) -> "Optional[list[tuple[int, str]]]":
-    """The comments of one file, or None for a file whose format carries none; *comments* holds those of the Python files already walked."""
-    if path.suffix == ".py":
-        if _path_key(path) not in comments:
-            parse_source(path)  # not a file, so not in the walk: this raises the reason
-        return comments[_path_key(path)]
-    text = read_text_if_not_binary(path)
-    markers = None if text is None else _markers(path, rel, text, folders)  # a binary file (image, archive, profile) carries no comments
-    return None if text is None or markers is None else list(_text_comments(text, markers))
+#: The comments of a file by line, ``(line, kind, message)`` of the reason why it cannot be read, or None for a file whose format carries none.
+_Comments = Union["list[tuple[int, str]]", "tuple[int, str, str]", None]
 
 
-def _missing_paths(lines: "list[tuple[int, str]]", rel: str, repo_root: Path, pattern: "re.Pattern[str]", siblings: _Siblings) -> "Iterator[Finding]":
+def _python_comments(path: Path, key: str, comments: "dict[str, list[tuple[int, str]]]") -> "list[tuple[int, str]]":
+    """The comments of one Python file, called *key* in *comments*, which holds those of the files already walked."""
+    if key not in comments:
+        parse_source(path)  # not a file, so not in the walk: this raises the reason
+    return comments[key]
+
+
+def _text_file_comments(files: "list[Path]", folders: "tuple[str, ...]", pattern: "re.Pattern[str]", root: Path) -> "dict[Path, _Comments]":
+    """The comments that name a path in each of *files*, which are not Python; the other values as :data:`_Comments` has them."""
+
+    def of_file(path: Path) -> "_Comments":
+        try:
+            text = read_text_if_not_binary(path)
+        except SourceError as exc:
+            return (exc.line if exc.line is not None else 1), exc.kind, exc.message
+        markers = None if text is None else _markers(path, relative_posix(path, root), text, folders)  # a binary file (image, archive, profile) carries no comments
+        return None if text is None or markers is None else [(line, comment) for line, comment in _text_comments(text, markers) if _paths_in(comment, pattern)]
+
+    return dict(zip(files, facts_of_files(files, of_file, root)))
+
+
+def _missing_paths(lines: "list[tuple[int, str]]", rel: str, repo_root: Path, pattern: "re.Pattern[str]", siblings: _Siblings, there: Listing) -> "Iterator[Finding]":
     for lineno, text in lines:
         for before, token in _paths_in(text, pattern):
-            message = None if exists_exact_case(repo_root / token, repo_root) else siblings.fault(before, token, f"{rel}:{lineno}")
+            message = None if exists_exact_case(repo_root / token, repo_root, there=there) else siblings.fault(before, token, f"{rel}:{lineno}")
             if message is not None:
                 yield Finding(rel, lineno, RULE, message, key=f"{RULE}::{rel}::{token}")
 
@@ -200,32 +216,32 @@ def _scan_check(
         broken = {_path_key(p.path): p for p in parsed_scan.unparsed}
         scan = ScanResult(root=repo_root, min_files=0)
         findings: list[Finding] = []
+        there = Listing()
+        keys = {path: _path_key(path) if path.suffix == ".py" else "" for path in paths}  # "" for one that is not Python
+        texts = _text_file_comments([path for path, key in keys.items() if not key], tuple(folders), pattern, repo_root)
         for path in paths:
+            key = keys[path]
             rel = relative_posix(path, repo_root)
-            problem = broken.get(_path_key(path)) if path.suffix == ".py" else None
+            problem = broken.get(key)
             if problem is not None:
                 scan.unparsed.append(SourceProblem(path, rel, problem.line, problem.kind, problem.message))
                 continue
             try:
-                lines = _comment_lines(path, rel, comments, folders)
+                lines = _python_comments(path, key, comments) if key else texts[path]
             except SourceError as exc:
-                scan.unparsed.append(SourceProblem(path, rel, (exc.line if exc.line is not None else 1), exc.kind, exc.message))
+                lines = ((exc.line if exc.line is not None else 1), exc.kind, exc.message)
+            if isinstance(lines, tuple):
+                scan.unparsed.append(SourceProblem(path, rel, *lines))
                 continue
             if lines is None:
                 continue
             scan.files.append(
                 ParsedFile(path, rel, _EMPTY_TREE, "")
             )  # the gate counts files read; keeping every tree and text alive until the verdict cost 1.4 GB on mlframe
-            findings.extend(_missing_paths(lines, rel, repo_root, pattern, siblings))
+            findings.extend(_missing_paths(lines, rel, repo_root, pattern, siblings, there))
         return sorted(findings, key=lambda f: (f.path, f.line, f.message)), scan
 
-    return FileCheck([path for path in paths if path.suffix == ".py" and path.is_file()], visit, finish, min_files=0)
-
-
-def _scan(
-    repo_root: Path, files: Optional[Iterable[Path]], roots: Sequence[Union[str, Path]], use_git: Optional[bool], siblings: Optional[_Siblings] = None
-) -> "tuple[list[Finding], ScanResult]":
-    return run_check(_scan_check(repo_root, files, roots, use_git, siblings))
+    return FileCheck(files_there(path for path in paths if path.suffix == ".py"), visit, finish, min_files=0)
 
 
 def _named(siblings: Optional[Mapping[str, Union[str, Path]]], ref: str) -> _Siblings:

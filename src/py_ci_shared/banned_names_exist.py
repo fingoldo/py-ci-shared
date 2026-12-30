@@ -16,10 +16,10 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import Finding, ParsedFile, ScanResult, iter_files, relative_posix
-from ._core.source import text_lines
+from ._core import Finding, ScanResult, iter_files
+from ._core.source import read_named_text, text_lines
+from ._gate_report import facts_of_texts, text_scan_result
 from ._gate_run import enforce_findings
-from .comment_repo_paths import _EMPTY_TREE
 from ._shell_blocks import _Lexer
 from .skip_as_pass import _if_blocks
 
@@ -105,19 +105,17 @@ def _of_script(rel: str, text: str) -> Iterator[Finding]:
             yield Finding(rel, block.line + 1, RULE, f"`{' '.join(words)[:80]}`: a grep that could not read passes as no match, and {why}")
 
 
+def _script_text(path: Path) -> Optional[str]:
+    """The text of a shell script; None for a file without a suffix that is something else."""
+    if not path.suffix and (path.stat().st_size >= 1_000_000 or not _SHELL.match(path.read_bytes()[:400].replace(b"\0", b""))):
+        return None
+    return read_named_text(path)
+
+
 def _scan(root: Path, use_git: Optional[bool]) -> tuple[list[Finding], ScanResult]:
-    scan = ScanResult(root=root, min_files=0)
-    findings: list[Finding] = []
-    for path in iter_files(root, ("*",), use_git=use_git):
-        if path.suffix in (".sh", ".bash") or (not path.suffix and path.stat().st_size < 1_000_000):
-            if path.suffix or _SHELL.match(path.read_bytes()[:400].replace(b"\0", b"")):
-                rel = relative_posix(path, root)
-                text = scan.text_of(path, rel)
-                if text is None:
-                    continue
-                scan.files.append(ParsedFile(path, rel, _EMPTY_TREE, ""))
-                findings.extend(_of_script(rel, text))
-    return findings, scan
+    files = [path for path in iter_files(root, ("*",), use_git=use_git) if path.suffix in ("", ".sh", ".bash")]
+    scripts, problems = facts_of_texts(files, lambda rel, text: list(_of_script(rel, text)), root, read=_script_text)
+    return [finding for _, own in scripts for finding in own], text_scan_result(root, (rel for rel, _ in scripts), problems)
 
 
 def find_blind_greps(root: Union[str, Path], *, use_git: Optional[bool] = None) -> list[Finding]:
