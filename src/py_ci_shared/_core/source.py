@@ -113,6 +113,10 @@ def _resolved_from_listing(absolute: str) -> Optional[Path]:
 def resolve_cached(path: PathLike) -> Path:
     """``Path(path).resolve()`` remembered for the process (cleared with the parse cache): resolving one path costs a few system calls, and gates resolve each file dozens of times."""
     spelled = os.fspath(path)
+    try:
+        return _RESOLVED[spelled]  # at once: only an absolute path is kept under its bare spelling, and to ask whether it is one costs more than the answer
+    except KeyError:
+        pass
     key = spelled if os.path.isabs(spelled) else f"{os.getcwd()}|{spelled}"  # a relative path resolves against the working directory
     with _LOCK:
         hit = _RESOLVED.get(key)
