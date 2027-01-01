@@ -260,6 +260,7 @@ def test_canary_exemptions_are_valid_and_still_needed() -> None:
 
 
 CORPUS_SCAN_EXEMPT_REASONS: dict[str, str] = {
+    "python_gates_adopted": "reads files only to see which modules of this package they run; the verdict is about the registry",
     "flutter_gates_adopted": "lists files only to see which kinds of file a Flutter repository has",
     "dart_doc_examples": "it compiles with the Dart SDK, which this suite does not have; test_dart_doc_examples.py plays the analyzer",
     "cuda_kernel_sources": "returns the kernel source texts of a package as a mapping, not a verdict: there is no violation to seed, and test_cuda_kernel_sources.py pins each source shape it reads and the ones it must not",
