@@ -2,6 +2,13 @@
 
 Milestones only; the commit log has the detail. Versions are the release tags (`vX.Y.Z`).
 
+## Unreleased (next: 1.23.33)
+
+- New gate `measured_choices`: a switch or a constant that stands as it does because of one measurement is declared with the day, the command, the result and the condition for a new one. An old entry, a mechanism that waits too long for its first measurement, and a switch without an entry are findings.
+- New gate `text_patterns`: a pattern that takes a count as bare digits reads 386 in "1,386 patients", and a list such as `pain|ache` finds "ache" in "trachea". The second rule asks the project's own texts for a word that would be taken by mistake, and names it.
+- New gate `python_gates_adopted`: every module of this package, and every scanner of `code_audit`, is run by a Python repository or declined with a reason. A reason can name the files or imports that end it.
+- New gate `table_pair_agreement`: two tables that answer one question give one answer for every key they share. The pairs are declared; a difference needs a reason, and a reason that is no longer needed is reported.
+
 ## 1.23.32
 
 - New `SharedPass`: the gates of a test folder run over one walk of the files, so each file is parsed once and no tree is kept. See the README.

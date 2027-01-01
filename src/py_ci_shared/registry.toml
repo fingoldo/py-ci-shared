@@ -1352,6 +1352,13 @@ since = "1.17.0"
 summary = "A test carrying a marker must be SELECTED by some runner, or it never runs"
 
 [[gate]]
+name = "measured_choices"
+kind = "gate"
+entries = ["assert_choices_carry_their_measurement"]
+since = "1.23.32"
+summary = "A switch or threshold fixed by one measurement names its day, its command and what calls for a new one, and turns red when it is old"
+
+[[gate]]
 name = "meta_memory_budget"
 kind = "library"
 since = "1.23.32"
@@ -1806,6 +1813,13 @@ cli = true
 summary = "Runs pytest with the mandatory developer flags (unbuffered, -s, --durations=200, no coverage) and writes the whole output to a file"
 
 [[gate]]
+name = "python_gates_adopted"
+kind = "gate"
+entries = ["assert_python_gates_are_run_or_declined", "assert_code_audit_scanners_are_run_or_declined"]
+since = "1.23.32"
+summary = "A Python repository runs every module of this package, or says why not; a new module fails until somebody decides about it"
+
+[[gate]]
 name = "randomly_seed_guard"
 kind = "library"
 since = "1.17.0"
@@ -2218,6 +2232,13 @@ since = "1.23.8"
 summary = "``sys.exit()`` or ``raise SystemExit`` inside a library function that background threads and importers can reach"
 
 [[gate]]
+name = "table_pair_agreement"
+kind = "gate"
+entries = ["assert_tables_agree"]
+since = "1.23.32"
+summary = "Two declared tables that answer one question give one answer for every shared key, or a reason"
+
+[[gate]]
 name = "target_leak_canary"
 kind = "gate"
 entries = ["assert_no_train_target_leak", "assert_oof_scores_at_chance"]
@@ -2239,6 +2260,13 @@ entries = ["assert_partitions_reachable"]
 since = "1.3.6"
 summary = "Every declared test partition is actually selected by some runner"
 applies_to = ["python", "flutter"]
+
+[[gate]]
+name = "text_patterns"
+kind = "gate"
+entries = ["assert_counts_read_thousands", "assert_word_lists_have_borders"]
+since = "1.23.32"
+summary = "A pattern reads a count with its thousands, and a list of short words is not found inside other real words"
 
 [[gate]]
 name = "thread_lifecycle"
