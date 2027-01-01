@@ -96,6 +96,7 @@ def test_check_scan_applies_the_floor_then_the_unparsed_list(tmp_path):
     [
         "check_scripts_do_not_write.assert_check_scripts_do_not_write",
         "cors_exposed_headers.assert_cors_headers_are_exposed",
+        "missing_input_stops.assert_missing_inputs_stop",
         "predicate_reads_every_collection.assert_predicates_read_every_collection",
         "zero_is_not_unknown.assert_zero_is_not_unknown",
     ],

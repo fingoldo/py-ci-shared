@@ -4,6 +4,9 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 
 ## Unreleased (next: 1.23.33)
 
+- New gate `missing_input_stops`: a branch that answers a missing or unreadable file with nothing (`if not path.exists(): return []`) raises instead, or says `# absent-ok: <reason>`.
+- New gate `provenance_default_is_empty`: `row.get("study_type", "cohort")` and its other forms, for the fields that a project names. Only a word that says that nothing is known may be a default.
+- New gate `waiting_queues`: one table of the lists that wait for a person, each with who reads it, what closes an entry and the longest wait; an unlisted or overdue list fails and the message says what to do.
 - New gate `measured_choices`: a switch or a constant that stands as it does because of one measurement is declared with the day, the command, the result and the condition for a new one. An old entry, a mechanism that waits too long for its first measurement, and a switch without an entry are findings.
 - New gate `text_patterns`: a pattern that takes a count as bare digits reads 386 in "1,386 patients", and a list such as `pain|ache` finds "ache" in "trachea". The second rule asks the project's own texts for a word that would be taken by mistake, and names it.
 - New gate `python_gates_adopted`: every module of this package, and every scanner of `code_audit`, is run by a Python repository or declined with a reason. A reason can name the files or imports that end it.

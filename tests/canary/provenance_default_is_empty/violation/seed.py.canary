@@ -1,0 +1,2 @@
+def kind(row):
+    return row.get("seed_type", "cohort")
