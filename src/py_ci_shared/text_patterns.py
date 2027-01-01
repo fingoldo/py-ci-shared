@@ -179,7 +179,7 @@ def words_without_borders(pattern: str, known: Sequence[str], flags: int = 0, *,
         return {}
     try:
         compiled = re.compile(pattern, flags)
-    except re.error:
+    except re.error:  # best-effort: text that is no pattern cannot be one that finds a short word inside a longer one
         return {}
     methods = frozenset(used)
     front = not (methods and methods <= {"match", "fullmatch"})

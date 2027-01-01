@@ -40,6 +40,7 @@ from ._core import iter_files, read_source
 from ._core.node_index import nodes_of
 from ._core.perfile import FileCheck, checked_per_file, listed_check, run_check
 from ._core.scan import ParsedFile, ScanResult
+from ._core.visit_cache import facts_of_files
 from .adoption_matrix import _config_modules, _precommit_modules
 from .registry import GATES, GateSpec
 
@@ -103,12 +104,12 @@ def _names_in_code(tree: ast.Module) -> Iterator[tuple[str, str]]:
     for node in nodes_of(tree, ast.Attribute):
         if isinstance(node, ast.Attribute) and node.attr.startswith("scan_"):
             yield "scanner", node.attr
-    for node in nodes_of(tree, ast.Constant):
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            if found := _DOTTED.fullmatch(node.value):
+    for constant in nodes_of(tree, ast.Constant):
+        if isinstance(constant.value, str):
+            if found := _DOTTED.fullmatch(constant.value):
                 yield "module", found.group(1)
-            elif _SCANNER.fullmatch(node.value):
-                yield "scanner", node.value
+            elif _SCANNER.fullmatch(constant.value):
+                yield "scanner", constant.value
 
 
 def _told_by(parsed: ParsedFile) -> list[tuple[str, str, str]]:
@@ -133,15 +134,18 @@ def _seen(told: Iterable[tuple[str, str, str]]) -> _Seen:
     return _Seen(frozenset(of_kind["module"]), frozenset(of_kind["scanner"]), of_kind["package"])
 
 
+def _told_by_configuration(path: Path) -> "tuple[list[str], str]":
+    """The modules that the file *path* names outside a comment, and its text when the hooks in it have to be looked up."""
+    text = "\n".join(line.split(" #", 1)[0] for line in read_source(path).split("\n") if not line.lstrip().startswith("#"))
+    return [*_NAMED.findall(text), *_TOOL_RUN.findall(text)], text if path.name == ".pre-commit-config.yaml" else ""
+
+
 def _named_in_configuration(root: Path, known: frozenset[str]) -> frozenset[str]:
     """The modules that a hook, a workflow, a shell script or ``pyproject.toml`` names outside a comment."""
     named: set[str] = set()
-    for path in iter_files(root, _CONFIG_FILES):
-        text = "\n".join(line.split(" #", 1)[0] for line in read_source(path).split("\n") if not line.lstrip().startswith("#"))
-        named.update(_NAMED.findall(text))
-        named.update(_TOOL_RUN.findall(text))
-        if path.name == ".pre-commit-config.yaml":
-            named.update(_precommit_modules(text, set(known)))
+    for names, hooks in facts_of_files(list(iter_files(root, _CONFIG_FILES)), _told_by_configuration, root):
+        named.update(names)
+        named.update(_precommit_modules(hooks, set(known)) if hooks else ())
     pyproject = root / "pyproject.toml"
     if pyproject.is_file():
         named.update(_config_modules(pyproject))

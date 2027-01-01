@@ -43,7 +43,7 @@ from typing import Optional, Union
 
 from ._core import Finding, ParsedFile
 from ._core.markers import has_marker, marker_hint, marker_reason, own_lines
-from ._core.node_index import walk
+from ._core.node_index import child_nodes, walk
 from ._core.perfile import FileCheck, checked_per_file, findings_check, run_check
 
 __all__ = ["MARKER", "assert_missing_inputs_stop", "find_missing_inputs_read_as_empty"]
@@ -75,7 +75,7 @@ def _empty(node: Optional[ast.expr], blank: frozenset[str] = frozenset()) -> boo
     if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
         return all(_empty(value, blank) for value in node.elts)
     if isinstance(node, ast.Call):
-        name = getattr(node.func, "id", None) or getattr(node.func, "attr", "")
+        name = str(getattr(node.func, "id", None) or getattr(node.func, "attr", ""))
         return name in _MAKERS and not node.keywords and all(_empty(arg, blank) or (name == "defaultdict" and isinstance(arg, ast.Name)) for arg in node.args)
     return False
 
@@ -113,7 +113,7 @@ def _gives_nothing(body: Sequence[ast.stmt], makers: frozenset[int], *, blank: f
     if not body:
         return falls_through
     last = body[-1]
-    if any(isinstance(node, ast.Raise) for statement in body for node in ast.walk(statement)):
+    if any(isinstance(node, ast.Raise) for statement in body for node in walk(statement)):
         return False
     if isinstance(last, ast.Return):
         return _ends_a_generator(last, makers) if last.value is None else _empty(last.value, blank)
@@ -127,10 +127,10 @@ def _gives_nothing(body: Sequence[ast.stmt], makers: frozenset[int], *, blank: f
 def _reads(body: Sequence[ast.stmt], paths: Sequence[str]) -> bool:
     """Whether *body* reads one of *paths*, itself or by handing it to a function that loads."""
     for statement in body:
-        for node in ast.walk(statement):
+        for node in walk(statement):
             if not isinstance(node, ast.Call):
                 continue
-            name = getattr(node.func, "id", None) or getattr(node.func, "attr", "")
+            name = str(getattr(node.func, "id", None) or getattr(node.func, "attr", ""))
             if not (name in _READS or "read" in name or "load" in name):
                 continue
             used = [ast.unparse(arg) for arg in node.args]
@@ -148,12 +148,12 @@ def _written(tree: ast.Module) -> set[str]:
         if not isinstance(node, ast.Call):
             continue
         owner = node.func.value if isinstance(node.func, ast.Attribute) else None
-        name = getattr(node.func, "id", None) or getattr(node.func, "attr", "")
+        name = str(getattr(node.func, "id", None) or getattr(node.func, "attr", ""))
         if name == "open":
             mode = [arg.value for arg in [*node.args, *(word.value for word in node.keywords if word.arg == "mode")] if isinstance(arg, ast.Constant)]
             if not any(isinstance(text, str) and set(text) & set("wax+") and len(text) < 4 for text in mode):
                 continue
-            paths = [owner] if owner is not None and not node.args[1:] else node.args[:1]
+            paths: list[Optional[ast.expr]] = [owner] if owner is not None and not node.args[1:] else [*node.args[:1]]
         elif name in {"write_text", "write_bytes", "touch"}:
             paths = [owner]
         elif _WRITES.search(name):
@@ -188,9 +188,9 @@ class _Module:
         self.written = written
         self.listed: set[int] = set()
         for loop in (node for node in walk(tree) if isinstance(node, ast.For) and isinstance(node.target, ast.Name)):
-            if any(isinstance(node, ast.Attribute) and node.attr in {"iterdir", "glob", "rglob"} for node in ast.walk(loop.iter)):
+            if any(isinstance(node, ast.Attribute) and node.attr in {"iterdir", "glob", "rglob"} for node in walk(loop.iter)):
                 found = loop.target.id  # type: ignore[attr-defined]
-                self.listed.update(id(node) for statement in loop.body for node in ast.walk(statement) if isinstance(node, ast.If) and _paths(node.test, absent=True) == [found])
+                self.listed.update(id(node) for statement in loop.body for node in walk(statement) if isinstance(node, ast.If) and _paths(node.test, absent=True) == [found])
         self.makers = frozenset(makers)
 
     def writes(self, node: ast.AST, path: str) -> bool:
@@ -205,12 +205,12 @@ def _written_names(nodes: Iterable[ast.AST]) -> set[str]:
 
 def _own_nodes(function: ast.AST) -> Iterator[ast.AST]:
     """The nodes of one function; a nested one is a function of its own."""
-    todo = list(ast.iter_child_nodes(function))
+    todo = list(child_nodes(function))
     while todo:
         node = todo.pop()
         yield node
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-            todo.extend(ast.iter_child_nodes(node))
+            todo.extend(child_nodes(node))
 
 
 def _caught(handler: ast.ExceptHandler) -> bool:
@@ -221,9 +221,9 @@ def _caught(handler: ast.ExceptHandler) -> bool:
 
 def _heard(handler: ast.ExceptHandler) -> bool:
     """Whether *handler* says that the file could not be read."""
-    if handler.name and any(isinstance(node, ast.Name) and node.id == handler.name for statement in handler.body for node in ast.walk(statement)):
+    if handler.name and any(isinstance(node, ast.Name) and node.id == handler.name for statement in handler.body for node in walk(statement)):
         return True
-    calls = [node.func for statement in handler.body for node in ast.walk(statement) if isinstance(node, ast.Call)]
+    calls = [node.func for statement in handler.body for node in walk(statement) if isinstance(node, ast.Call)]
     return any((getattr(call, "id", None) or getattr(call, "attr", "")) in _SAYS_SO for call in calls)
 
 
@@ -238,8 +238,8 @@ def _blocks(tree: ast.Module) -> Iterator[list[ast.stmt]]:
 
 def _still_blank(blank: frozenset[str], statement: ast.stmt) -> frozenset[str]:
     """The names of *blank* that hold nothing after *statement* too, and the one that it sets to nothing."""
-    returned = {id(node) for answer in ast.walk(statement) if isinstance(answer, ast.Return) for node in ast.walk(answer)}
-    touched = {node.id for node in ast.walk(statement) if isinstance(node, ast.Name) and id(node) not in returned}
+    returned = {id(node) for answer in walk(statement) if isinstance(answer, ast.Return) for node in walk(answer)}
+    touched = {node.id for node in walk(statement) if isinstance(node, ast.Name) and id(node) not in returned}
     targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target] if isinstance(statement, ast.AnnAssign) else []
     made = {target.id for target in targets if isinstance(target, ast.Name)} if _empty(getattr(statement, "value", None)) else set()
     return (blank - touched) | made

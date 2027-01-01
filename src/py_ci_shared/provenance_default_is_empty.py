@@ -87,7 +87,8 @@ def _fact(node: Optional[ast.expr], texts: dict[str, object], empty: Collection[
 def _field(node: ast.AST, fields: Collection[str]) -> Optional[str]:
     """The field of *fields* that *node* reads: a key, an attribute, a ``get``, each also inside ``str(...)`` and ``.strip()``."""
     if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant):
-        return node.slice.value if node.slice.value in fields else None
+        key = node.slice.value
+        return key if isinstance(key, str) and key in fields else None
     if isinstance(node, ast.Attribute):
         return node.attr if node.attr in fields else None
     if not isinstance(node, ast.Call):
@@ -152,12 +153,12 @@ def _given(node: ast.AST, fields: Collection[str]) -> Iterator[tuple[ast.AST, st
         if asked:
             yield node, RULE_READ, asked[0], asked[1]
     elif isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
-        read = next((field for value in node.values[:-1] if (field := _field(value, fields))), None)
+        read = next((found for value in node.values[:-1] if (found := _field(value, fields))), None)
         if read:
             yield node, RULE_OR, read, node.values[-1]
     elif isinstance(node, ast.Dict):
-        for field, value in _before_a_record(node, fields):
-            yield value, RULE_SPREAD, field, value
+        for key, value in _before_a_record(node, fields):
+            yield value, RULE_SPREAD, key, value
     elif isinstance(node, ast.IfExp):
         read = _field(node.body, fields)
         if read:

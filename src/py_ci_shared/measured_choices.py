@@ -65,7 +65,7 @@ def _day(said: str) -> Optional[_dt.date]:
     """The date of an ISO text, None for anything else."""
     try:
         return _dt.date.fromisoformat(said)
-    except ValueError:
+    except ValueError:  # best-effort: the callers report a day that is no date
         return None
 
 

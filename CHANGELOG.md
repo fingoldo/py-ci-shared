@@ -2,7 +2,7 @@
 
 Milestones only; the commit log has the detail. Versions are the release tags (`vX.Y.Z`).
 
-## Unreleased (next: 1.23.35)
+## 1.23.34
 
 - New gate `missing_input_stops`: a branch that answers a missing or unreadable file with nothing (`if not path.exists(): return []`) raises instead, or says `# absent-ok: <reason>`.
 - New gate `provenance_default_is_empty`: `row.get("study_type", "cohort")` and its other forms, for the fields that a project names. Only a word that says that nothing is known may be a default.
@@ -11,9 +11,6 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 - New gate `text_patterns`: a pattern that takes a count as bare digits reads 386 in "1,386 patients", and a list such as `pain|ache` finds "ache" in "trachea". The second rule asks the project's own texts for a word that would be taken by mistake, and names it.
 - New gate `python_gates_adopted`: every module of this package, and every scanner of `code_audit`, is run by a Python repository or declined with a reason. A reason can name the files or imports that end it.
 - New gate `table_pair_agreement`: two tables that answer one question give one answer for every key they share. The pairs are declared; a difference needs a reason, and a reason that is no longer needed is reported.
-
-## 1.23.34
-
 - The gates remember what each unchanged file gave them, in `~/.cache/py_ci_shared/visits.sqlite`, so a second run reads only what changed. The file has a size limit, and `PY_CI_SHARED_NO_CACHE=1` turns it off. The findings are the same with and without it.
 - The gates and the scanners of the code audit are faster. They list the folders once, read each file once, and no longer ask the disk about each file again.
 - The gates over Dart, SQL, Markdown, YAML and shell files are remembered too, and hold one text at a time.
