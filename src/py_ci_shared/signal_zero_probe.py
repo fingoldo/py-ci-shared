@@ -204,6 +204,8 @@ def _is_zero(node: Optional[ast.expr], tree: ast.Module) -> bool:
 
 
 def _findings_in(parsed: ParsedFile) -> "list[Finding]":
+    if "kill" not in parsed.source and "send_signal" not in parsed.source:  # what Windows gets to is dear to work out
+        return []
     tree, out = parsed.tree, []
     windows = _Windows(tree)
     for call in nodes_of(tree, ast.Call):

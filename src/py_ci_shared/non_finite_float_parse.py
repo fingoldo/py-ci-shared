@@ -61,6 +61,8 @@ def _asks_for_finite(body: list[ast.stmt]) -> bool:
 
 def _findings_in(parsed: ParsedFile) -> list[Finding]:
     """The findings in one parsed file, one function (or the module's own code) at a time."""
+    if "float" not in parsed.source or "except" not in parsed.source:
+        return []
     tree, rel, lines = parsed.tree, parsed.rel, text_lines(parsed.source)
     out: list[Finding] = []
     scopes: list[tuple[str, list[ast.stmt]]] = [("<module>", tree.body)]

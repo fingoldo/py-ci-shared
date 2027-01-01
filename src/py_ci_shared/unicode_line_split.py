@@ -59,6 +59,8 @@ def _called_name(node: ast.AST, aliases: ImportAliases) -> str:
 
 def _findings_in(parsed: ParsedFile) -> list[Finding]:
     """The findings in one parsed file."""
+    if not any(name in parsed.source for name in _SPLITTERS):
+        return []
     tree, rel, source = parsed.tree, parsed.rel, parsed.source
     out: list[Finding] = []
     lines = source.split("\n")

@@ -39,6 +39,8 @@ _ASKS = re.compile(r"\b(?:getcwd|getcwdb|cwd|curdir)\b")
 
 def _findings_in(parsed: ParsedFile) -> list[Finding]:
     """The findings in one parsed file."""
+    if "which" not in parsed.source:
+        return []
     tree, rel, lines = parsed.tree, parsed.rel, text_lines(parsed.source)
     aliases = ImportAliases.from_tree(tree)
     answered: set[int] = set()

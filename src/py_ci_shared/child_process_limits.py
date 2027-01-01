@@ -81,6 +81,8 @@ def _problems(node: ast.AST, aliases: ImportAliases, true_names: set[str]) -> li
 
 def _findings_in(parsed: ParsedFile) -> list[Finding]:
     """The findings in one parsed file."""
+    if "subprocess" not in parsed.source:
+        return []
     tree, rel, source, aliases = parsed.tree, parsed.rel, parsed.source, ImportAliases.from_tree(parsed.tree)
     lines = source.split("\n")
     true_names = _named_true(tree)
