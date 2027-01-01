@@ -75,6 +75,7 @@ NEVER_PARSES: dict[str, str] = {
     "flutter_project_files.assert_flutter_project_files": "judges file names and import lines; nothing is parsed",
     "pickle_state_completeness.assert_pickle_round_trips": "runtime pickle round trip; no source is parsed",
     "required_variables_are_called_required.assert_required_variables_are_called_required": "reads Dockerfiles, shell and documents as text",
+    "package_doctests.assert_package_doctests_pass": "looks for a prompt in the bytes; a module that will not import is reported, and tolerate_unimportable excuses it",
     "repo_hygiene.assert_repo_hygiene": "checks file names, bytes and BOMs; no parse step",
     "timezone_honest.assert_timezone_honest": "text scan of call sites; no parse step, so no file can be unparsed",
 }
