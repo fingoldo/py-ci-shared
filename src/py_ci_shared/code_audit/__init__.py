@@ -287,7 +287,9 @@ list[Finding]):
   designated canonical scrubber module(s) (``canonical_module_rel_paths``)
   -- the same "redact a secret before logging it" problem solved
   independently, non-identically, in multiple places, with coverage that
-  silently drifts between the copies.
+  silently drifts between the copies. A reviewed false positive (a regex that
+  sorts words and scrubs no secret) is excused by ``# audit-exempt:
+  duplicate_credential_regex -- <reason>`` on its line.
 
 - ``scan_asymmetric_resource_guard``: within one class, an operation-shape
   (a dotted call like ``conn.cursor`` or ``self._db.execute``) that's

@@ -59,6 +59,7 @@ READS_THE_MARKER = frozenset(
         "comment_names_missing_symbol",
         "credential_shaped_log_arg",
         "default_via_or",
+        "duplicate_credential_regex",
         "duplicate_function_body",
         "except_skip_masks_call_under_test",
         "hardcoded_absolute_path_in_test",

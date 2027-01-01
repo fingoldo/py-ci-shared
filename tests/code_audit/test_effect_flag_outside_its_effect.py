@@ -212,3 +212,114 @@ def go(rows, out):
 """,
     )
     assert scan_effect_flag_outside_its_effect(tmp_path) == []
+
+
+def test_effect_flag_outside_its_effect_ignores_a_guard_that_only_prepares_the_recorded_object(tmp_path: Path):
+    """``if place is None: place = (set(), []); found.append(place)`` prepares the object the record
+    ``place[0].add(...)`` writes to. The record is the work of every item, not of the guard."""
+    _write(tmp_path, "mod.py", '''
+def batches(rows, found, per_call, apart):
+    for row in rows:
+        shared = apart(row)
+        place = next((one for one in found if len(one[1]) < per_call and shared not in one[0]), None)
+        if place is None:
+            place = (set(), [])
+            found.append(place)
+        place[0].add(shared)
+        place[1].append(row)
+    return [part for _, part in found]
+''')
+    assert scan_effect_flag_outside_its_effect(tmp_path) == []
+
+
+def test_effect_flag_outside_its_effect_ignores_a_guard_that_fills_a_subscript_read_back_later(tmp_path: Path):
+    """``if key not in out: out[key] = Candidate(...)``, then ``cohort = out[key]`` and ``cohort.counts.add``:
+    the guard fills the entry that the record reaches through ``cohort``."""
+    _write(tmp_path, "mod.py", '''
+def candidates(rows, Candidate, key_of):
+    out = {}
+    for row in rows:
+        key = key_of(row)
+        if key not in out:
+            out[key] = Candidate(*key[:2], str(row.get("disease_name", "")), key[2])
+        cohort = out[key]
+        if not cohort.wider_id and row.get("x"):
+            cohort.wider_id = row["x"]
+        cohort.counts.add((str(row.get("finding_name", "")).lower(), int(row.get("hits") or 0)))
+    return out
+''')
+    assert scan_effect_flag_outside_its_effect(tmp_path) == []
+
+
+def test_effect_flag_outside_its_effect_ignores_a_guard_that_only_fills_a_name_the_record_names(tmp_path: Path):
+    """``if not article: article = other`` fills the name that the following record puts into its tuple."""
+    _write(tmp_path, "mod.py", '''
+def read(edges, found, path, Count, as_int):
+    for edge in edges:
+        if edge.get("hits") is not None:
+            article = str(edge.get("source_pmcid", "")).strip()
+            if not article:
+                article = str(edge.get("primary_study_id", "")).strip()
+            found.add((Count(edge["src"], edge["dst"], article, as_int(edge, "hits")), path.stem))
+''')
+    assert scan_effect_flag_outside_its_effect(tmp_path) == []
+
+
+def test_effect_flag_outside_its_effect_ignores_a_subscript_fill_before_a_record_of_the_same_dict(tmp_path: Path):
+    """``if not one["right"]: one["kind"] = ...`` fills the dict that the later ``.add(...)`` reads."""
+    _write(tmp_path, "mod.py", '''
+def merge(rows, said, found, fact_of, place_of):
+    for row in rows:
+        one = {"a": row.get("a") or ""}
+        if row.get("polarity") == "absent":
+            one["polarity"] = "absent"
+        if not one["a"]:
+            one["kind"] = str(row.get("error_kind") or "null").replace("null", "unnamed")
+        said.setdefault(fact_of(one), set()).add(bool(one["a"]))
+        found.setdefault((*place_of(one),), one)
+''')
+    assert scan_effect_flag_outside_its_effect(tmp_path) == []
+
+
+def test_effect_flag_outside_its_effect_still_flags_a_parquet_write_then_a_record(tmp_path: Path):
+    """The real defect, with the guard doing the work: a write that is skipped for empty rows while
+    the completion record is written regardless. The guard fills nothing, so the exemption does not apply."""
+    _write(tmp_path, "mod.py", '''
+def write_all(rows, path, done, write_parquet):
+    if rows:
+        write_parquet(path, rows)
+    done.add(path)
+''')
+    findings = scan_effect_flag_outside_its_effect(tmp_path)
+    assert len(findings) == 1
+    assert "path" in findings[0].detail
+
+
+def test_effect_flag_outside_its_effect_still_flags_a_record_after_work_that_is_not_preparation(tmp_path: Path):
+    """A guard that runs a call on the side and then records an object it did not prepare is the defect:
+    the append of ``item`` is not an assignment to it, so the record of ``item.id`` is unconditional."""
+    _write(tmp_path, "mod.py", '''
+def run(rows, done, path, write_parquet):
+    for row in rows:
+        if row.ok:
+            write_parquet(path, row)
+        done.add(path)
+''')
+    assert len(scan_effect_flag_outside_its_effect(tmp_path)) == 1
+
+
+def test_effect_flag_outside_its_effect_ignores_a_tuple_fill_of_the_object_the_record_names(tmp_path: Path):
+    """``if not cohort.wider_id and (...): cohort.wider_id, cohort.wider = ...`` fills the object that the
+    record ``cohort.counts.add(...)`` is called on, through a tuple target."""
+    _write(tmp_path, "mod.py", '''
+def candidates(rows, out, onto, _named, Candidate):
+    for row in rows:
+        key = (row["pmcid"], row["mondo"])
+        if key not in out:
+            out[key] = Candidate(*key)
+        cohort = out[key]
+        if not cohort.wider_id and (wider := _named(row, onto)):
+            cohort.wider_id, cohort.wider = wider, onto.name(wider)
+        cohort.counts.add((row["finding"], int(row.get("hits") or 0)))
+''')
+    assert scan_effect_flag_outside_its_effect(tmp_path) == []

@@ -25,6 +25,7 @@ from py_ci_shared._core.paths import os_functions
 from py_ci_shared._core.perfile import FileCheck, run_check, run_checks
 from py_ci_shared._core.source import read_bytes_cached
 from py_ci_shared._core.visit_state import Collected, NotSeparable
+from py_ci_shared.text_patterns import _holders, known_words
 from py_ci_shared._gate_report import text_facts
 
 
@@ -459,6 +460,58 @@ def test_the_gates_that_follow_imports_and_stand_ins_are_remembered(tmp_path, pa
     parsed.clear()
     assert first == said() == plain
     assert parsed == []
+
+
+@pytest.mark.parametrize("which", ["fallback", "credentials"])
+def test_an_audit_rule_that_needs_another_file_is_remembered(tmp_path, monkeypatch, which):
+    """One read the module that an import names within its visit, the other kept an empty set in it: both saw every file again in every run."""
+    from py_ci_shared.code_audit import duplicate_credential_regex, unreachable_import_fallback
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    _write(root / "helper.py", "def first(): ...\ndef second(): ...\n")
+    _write(root / "user.py", "from helper import first\ntry:\n    from helper import second\nexcept ImportError:\n    second = None\n")
+    _write(root / "keys.py", "import re\nKEY = re.compile('api_key=(.*)')\n")
+    module = unreachable_import_fallback if which == "fallback" else duplicate_credential_regex
+    found: "list[list[str]]" = []
+    visited: "list[str]" = []
+    real = module._safe_parse
+    monkeypatch.setattr(module, "_safe_parse", lambda path: (visited.append(Path(path).name), real(path))[1])
+
+    def gate() -> None:
+        rule = module.scan_unreachable_import_fallback if which == "fallback" else module.scan_duplicate_credential_regex
+        found.append([one.file for one in rule(root)])
+
+    assert _in_pass(gate) == "" and {"helper.py", "user.py", "keys.py"} <= set(visited)
+    visited.clear()
+    assert _in_pass(gate) == "" and set(visited) <= {"helper.py"}  # read after the walk, for the name that is imported from it
+    assert found == [["user.py" if which == "fallback" else "keys.py"]] * 2
+    if which == "fallback":
+        _write(root / "helper.py", "def first(): ...\n")
+        assert _in_pass(gate) == "" and found[-1] == []
+
+
+def test_the_word_gate_remembers_a_file_and_still_sees_new_words(tmp_path, parsed):
+    from py_ci_shared.text_patterns import find_words_without_borders as borders
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    _write(root / "a.py", "import re\nP = re.compile('pain|ache|kid')\n")
+    words = tmp_path / "words.md"
+    _write(words, "painless")
+
+    def lines() -> "list[int]":
+        # a second check makes the cache work: one check over a few files alone is not remembered (see visit_cache._remembered)
+        outcome = run_checks({"borders": lambda: borders.per_file(root, word_files=(str(words),)), "beside": lambda: _listing(root)})["borders"]
+        assert outcome.error is None
+        return [one.line for one in outcome.value]
+
+    assert lines() == [] and parsed == ["a.py"]
+    parsed.clear()
+    _write(words, "painless trachea")
+    known_words.cache_clear()
+    _holders.cache_clear()
+    assert lines() == [2] and parsed == []
 
 
 def test_the_store_drops_what_was_used_longest_ago_once_it_is_too_big(tmp_path, monkeypatch):

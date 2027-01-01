@@ -10,7 +10,7 @@ from .._core.source import resolve_cached
 from .._core.aliases import ImportAliases
 from .._core.shared_helpers import argument, constant_of
 
-from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, is_line_exempt
 
 __all__ = ["DEFAULT_CREDENTIAL_KEYWORDS_RE", "scan_duplicate_credential_regex"]
 
@@ -62,7 +62,7 @@ def scan_duplicate_credential_regex(
     Severity: P2 (redaction-coverage drift risk, not an immediate leak --
     each individual copy may still work today).
     """
-    canonical_paths = {(root / rel).resolve() for rel in canonical_module_rel_paths}
+    canonical_paths = frozenset((root / rel).resolve() for rel in canonical_module_rel_paths)
     findings: list[Finding] = []
 
     def visit(py: Path) -> None:
@@ -84,6 +84,9 @@ def scan_duplicate_credential_regex(
             pattern = text.value
             if not credential_keywords_re.search(pattern):
                 continue
+            # A pattern that sorts words rather than scrubbing a secret is a reviewed false positive; its line says why.
+            if is_line_exempt(src_lines, node.lineno, "duplicate_credential_regex"):
+                continue
             findings.append(Finding(
                 check="duplicate_credential_regex",
                 severity="P2",
@@ -95,7 +98,8 @@ def scan_duplicate_credential_regex(
                     "designated canonical scrubber module -- move it there (union it into an "
                     "existing pattern, or add a new one) and import from there instead, or "
                     "grandfather this exact finding if it's a reviewed false positive (a "
-                    "different-purpose regex that happens to match a credential-shaped keyword)."
+                    "different-purpose regex that happens to match a credential-shaped keyword), "
+                    "or put `# audit-exempt: duplicate_credential_regex -- <reason>` on its line."
                 ),
             ))
 

@@ -40,6 +40,7 @@ from ._core import Finding, ParsedFile
 from ._core.markers import marker_hint, marker_reason, own_lines
 from ._core.node_index import walk
 from ._core.perfile import FileCheck, checked_per_file, findings_check, run_check
+from ._core.scan import ScanResult
 
 __all__ = [
     "COUNT_MARKER",
@@ -169,13 +170,17 @@ def _holders(word: str, files: tuple[str, ...]) -> tuple[tuple[str, ...], tuple[
     return tuple(inside), tuple(begun)
 
 
+def _short_words(pattern: str, min_words: int, short: int) -> list[str]:
+    """The words of a list of at least *min_words* that are short enough to stand inside others; nothing for a pattern that is not known in full."""
+    if _UNKNOWN in pattern or pattern.count("|") < min_words - 1:
+        return []
+    return [word for word in dict.fromkeys(_LISTED.findall(_ESCAPED_LETTER.sub(" ", pattern))) if len(word) <= short and _SPACED.fullmatch(word)]
+
+
 def words_without_borders(pattern: str, known: Sequence[str], flags: int = 0, *, used: Iterable[str] = (), min_words: int = 3, short: int = 4) -> dict[str, str]:
     """The short words of *pattern* that it also finds inside a word of the files *known*, each with such a word. *used*: the methods the pattern is called with, when they are known."""
-    if _UNKNOWN in pattern:
-        return {}
-    listed = dict.fromkeys(_LISTED.findall(_ESCAPED_LETTER.sub(" ", pattern)))
-    words = [word for word in listed if len(word) <= short and _SPACED.fullmatch(word)]
-    if not words or pattern.count("|") < min_words - 1:
+    words = _short_words(pattern, min_words, short)
+    if not words:
         return {}
     try:
         compiled = re.compile(pattern, flags)
@@ -214,16 +219,33 @@ def _counts_in(parsed: ParsedFile, readers: Sequence[str], people: Sequence[str]
                 yield Finding(parsed.rel, node.lineno, "digits-only-count", said + marker_hint(COUNT_MARKER, reason))
 
 
-def _words_in(parsed: ParsedFile, known: Sequence[str], readers: Sequence[str], min_words: int, short: int) -> Iterator[Finding]:
-    """The short words of one file that are looked for without borders."""
+class _WordList(NamedTuple):
+    """A pattern that lists short words: what a visit keeps of it. The files of words are read after the walk, so a visit hangs on its own file alone."""
+
+    rel: str
+    line: int
+    pattern: str
+    flags: int
+    used: tuple[str, ...]
+    reason: Optional[str]
+
+
+def _word_lists_in(parsed: ParsedFile, readers: Sequence[str], min_words: int, short: int) -> Iterator[_WordList]:
+    """The lists of short words of one file, without those that a marker explains."""
     if parsed.tree is None or "|" not in parsed.source:
         return
     for text, node, used in _patterns(parsed.tree, readers):
-        if words := words_without_borders(text, known, _flags_of(node), used=used, min_words=min_words, short=short):
+        if _short_words(text, min_words, short):
             reason = marker_reason(parsed.lines, WORD_MARKER, *own_lines(node))
             if not reason:
-                said = f"{', '.join(f'{word} is found in {other}' for word, other in words.items())}: put \\b around the list, \\w* behind the beginning of a word"
-                yield Finding(parsed.rel, node.lineno, "word-without-border", said + marker_hint(WORD_MARKER, reason))
+                yield _WordList(parsed.rel, node.lineno, text, _flags_of(node), tuple(sorted(used)), reason)
+
+
+def _words_in(one: _WordList, known: Sequence[str], min_words: int, short: int) -> Iterator[Finding]:
+    """The finding about one list, when a word of it is found inside a word of the files *known*."""
+    if words := words_without_borders(one.pattern, known, one.flags, used=one.used, min_words=min_words, short=short):
+        said = f"{', '.join(f'{word} is found in {other}' for word, other in words.items())}: put \\b around the list, \\w* behind the beginning of a word"
+        yield Finding(one.rel, one.line, "word-without-border", said + marker_hint(WORD_MARKER, one.reason))
 
 
 def _verdict(check: FileCheck, what: str, remedy: str) -> FileCheck:
@@ -298,7 +320,14 @@ def _word_check(
 ) -> FileCheck:
     """The per-file form of the word gate."""
     known = tuple(map(str, word_files))
-    return findings_check(root, lambda parsed: _words_in(parsed, known, readers, min_words, short), min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
+    lists: list[_WordList] = []
+
+    def finish(scan: ScanResult) -> list[Finding]:
+        """Judge the lists of all files, sorted by path and line."""
+        scan.assert_ok(allow_unparsed=allow_unparsed)
+        return sorted((finding for one in lists for finding in _words_in(one, known, min_words, short)), key=lambda found: (found.path, found.line))
+
+    return FileCheck(root, lambda parsed: lists.extend(_word_lists_in(parsed, readers, min_words, short)), finish, min_files=min_files, use_git=use_git)
 
 
 @checked_per_file(_word_check)

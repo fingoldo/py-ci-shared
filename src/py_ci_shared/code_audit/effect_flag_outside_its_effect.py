@@ -100,6 +100,55 @@ def _tests_membership_of(test: ast.expr, record: ast.stmt) -> bool:
     return False
 
 
+def _root_name(target: ast.expr) -> str | None:
+    """The name at the root of ``name``, ``name[...]`` or ``name.attr``; None for any other target."""
+    while isinstance(target, (ast.Subscript, ast.Attribute)):
+        target = target.value
+    return target.id if isinstance(target, ast.Name) else None
+
+
+def _prepared_names(block: list[ast.stmt]) -> set[str]:
+    """The names a guard body fills in, when the body does nothing else but fill them.
+
+    Assignments to a name, to a subscript or attribute of it, and putting one of those same names into a
+    container (``found.append(place)``). The guard then only prepares the object that a following record
+    writes to, and the record belongs to the work of every item. Empty for any other body, so a guard that
+    does work (``write_parquet(...)``) or that only appends something it did not prepare stays a guard.
+    """
+    filled: set[str] = set()
+    put: list[ast.expr] = []
+    for stmt in block:
+        if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+            targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+            # ``a.x, a.y = ...`` fills the same object twice over, so each element of a tuple target counts.
+            leaves = [leaf for target in targets for leaf in (target.elts if isinstance(target, (ast.Tuple, ast.List)) else [target])]
+            roots = [_root_name(leaf) for leaf in leaves]
+            if None in roots:
+                return set()
+            filled.update(root for root in roots if root is not None)
+        elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call) and isinstance(stmt.value.func, ast.Attribute) and stmt.value.args:
+            put.extend(stmt.value.args)
+        else:
+            return set()
+    if not filled or not all(isinstance(arg, ast.Name) and arg.id in filled for arg in put):
+        return set()
+    return filled - _VACUOUS_TOKENS
+
+
+def _mentions(node: ast.AST, names: set[str]) -> bool:
+    """Does this subtree read one of these names?"""
+    return any(sub.id in names for sub in nodes_of(node, ast.Name))
+
+
+def _names_bound_from(stmt: ast.stmt, names: set[str]) -> set[str]:
+    """Plain names bound by ``stmt`` from a value that reads one of ``names``: ``cohort = out[key]`` makes
+    ``cohort`` the same object as the prepared ``out[key]``."""
+    if not isinstance(stmt, (ast.Assign, ast.AnnAssign)) or stmt.value is None or not _mentions(stmt.value, names):
+        return set()
+    targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+    return {sub.id for target in targets for sub in nodes_of(target, ast.Name)}
+
+
 def _is_empty_container(value: ast.expr, aliases: ImportAliases) -> bool:
     """``{}``, ``[]``, ``set()``, ``Counter()``, ``defaultdict(list)``."""
     if isinstance(value, ast.Dict):
@@ -234,16 +283,18 @@ def _first_unguarded_record(
     """The first sibling after ``stmt`` that records the guarded work outside its guard, or None.
 
     Scanning stops at the first follower containing an early exit: an unconditional terminator between the
-    guard and the record puts the record on a different path entirely.
+    guard and the record puts the record on a different path entirely. A record that names an object the
+    guard only prepares (see ``_prepared_names``) is the guard's own work being recorded, so it is not a finding.
     """
+    subject = _prepared_names(stmt.body)
     for follower in followers:
         if _has_exit(follower):
             return None
         hit = _unguarded_record(stmt, follower, guarded_tokens)
-        if hit is None or (rel, follower.lineno) in reported:
-            continue
-        reported.add((rel, follower.lineno))
-        return _effect_finding(stmt, follower, hit[0], hit[1], rel, src_lines)
+        if hit is not None and (rel, follower.lineno) not in reported and not _mentions(follower, subject):
+            reported.add((rel, follower.lineno))
+            return _effect_finding(stmt, follower, hit[0], hit[1], rel, src_lines)
+        subject |= _names_bound_from(follower, subject)
     return None
 
 

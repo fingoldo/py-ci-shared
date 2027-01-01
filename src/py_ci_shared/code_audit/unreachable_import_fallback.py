@@ -6,6 +6,7 @@ import ast
 from .._core.ast_try import TRY_NODES
 from pathlib import Path
 from collections.abc import Iterator
+from typing import Optional
 
 from .._core.aliases import ImportAliases
 from .._core.node_index import nodes_of
@@ -137,8 +138,8 @@ def _imported(stmt: ast.stmt, package: str) -> "set[_Imported]":
     return set()
 
 
-def _cannot_fail(wanted: "_Imported", certain: "set[_Imported]", root: Path) -> bool:
-    """Whether an import is sure to work where *certain* ones have worked.
+def _cannot_fail(wanted: "_Imported", certain: "set[_Imported]") -> "Optional[bool]":
+    """Whether an import is sure to work where *certain* ones have worked; None when that hangs on what the module binds, see :func:`_bound_in_tree`.
 
     ``from pkg import name`` raises ``ImportError`` for a missing NAME too, and another release of ``pkg`` may lack it
     (``from sklearn.metrics import root_mean_squared_error``). So the name has to be imported above as well, unless ``pkg`` is
@@ -146,8 +147,12 @@ def _cannot_fail(wanted: "_Imported", certain: "set[_Imported]", root: Path) -> 
     module, name = wanted
     if module not in {known for known, _ in certain}:
         return False
-    if not name or name == "*" or wanted in certain:
-        return True
+    return True if not name or name == "*" or wanted in certain else None
+
+
+def _bound_in_tree(wanted: "_Imported", root: Path) -> bool:
+    """Whether the module of *wanted* is part of this tree and binds the name itself."""
+    module, name = wanted
     own = file_in_tree(module, root)
     if own is None or file_in_tree(f"{module}.{name}", root) is not None:
         return False
@@ -171,7 +176,7 @@ def scan_unreachable_import_fallback(
     used, because `import pkg.optional_submodule` can fail where `import pkg` cannot, and every
     import of the guarded block has to be certain, because one of them is enough to need the handler.
     """
-    findings: list[Finding] = []
+    found: "list[tuple[Finding, tuple[_Imported, ...]]]" = []  # with what has to be bound in other files of the tree
 
     def visit(py: Path) -> None:
         tree = _safe_parse(py)
@@ -197,11 +202,13 @@ def scan_unreachable_import_fallback(
             # The whole guarded block, not only its direct children: `try:` / `if True:` /
             # `import numpy` is the same guarded import one level deeper.
             guarded = [(stmt, _imported(stmt, package)) for stmt in _statements_in(node.body) if isinstance(stmt, (ast.Import, ast.ImportFrom))]
-            if not all(wanted and all(_cannot_fail(one, certain, root) for one in wanted) for _, wanted in guarded):
+            sure = {one: _cannot_fail(one, certain) for _, wanted in guarded for one in wanted}
+            if not all(wanted for _, wanted in guarded) or False in sure.values():
                 continue
+            open_questions = tuple(sorted(one for one, answer in sure.items() if answer is None))
             for stmt, wanted in guarded:
                 already = sorted({module for module, _ in wanted})
-                findings.append(
+                found.append((
                     Finding(
                         check="unreachable_import_fallback",
                         severity="Low",
@@ -214,8 +221,10 @@ def scan_unreachable_import_fallback(
                             "beside it describes a degradation path that has never run -- which reads as "
                             "evidence that the path is supported."
                         ),
-                    )
+                    ), open_questions)
                 )
 
     each_py_file(root, exclude_dirs, visit)
-    return findings
+    # The other files are read after the walk, so that what a visit found can be remembered.
+    bound = {one: _bound_in_tree(one, root) for one in sorted({one for _, questions in found for one in questions})}
+    return [finding for finding, questions in found if all(bound[one] for one in questions)]

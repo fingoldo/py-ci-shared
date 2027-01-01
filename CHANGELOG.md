@@ -36,6 +36,8 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 - Fixed: the two `getattr` scanners did not know an attribute that is put into `x.__dict__` or `vars(x)`.
 - `assert_ci_install_covers_entry_imports` called by itself remembers the files too (108 s on a repository of 10,000 files before).
 - Fixed: the answer of a gate in a shared pass could depend on the order of the gates.
+- Fixed: `effect_flag_outside_its_effect` no longer flags a guard that only prepares the object the next record names; a parquet write skipped for empty rows is still found.
+- New: `duplicate_credential_regex` accepts a reviewed `# audit-exempt: duplicate_credential_regex -- <reason>` marker on the line of a regex that sorts words and scrubs no secret.
 
 ## 1.23.33
 
