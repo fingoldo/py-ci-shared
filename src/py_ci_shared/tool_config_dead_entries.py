@@ -62,6 +62,7 @@ DEFAULT_EXEMPTIONS: dict[str, str] = {
 }
 
 
+@functools.lru_cache(maxsize=1024)  # asked again for every tracked file
 def _glob_regex(pattern: str, star_crosses_dirs: bool) -> str:
     out: list[str] = []
     i = 0
