@@ -34,8 +34,9 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, scan_python
-from ._core import walk as shared_walk
+from ._core.node_index import nodes_of
+from ._core import Baseline, Finding
+from ._core.gate_scan import findings_over
 from ._core.shared_helpers import argument, text_of, value_behind
 
 __all__ = ["DEFAULT_SQL_CALLS", "RULE", "assert_psycopg2_param_arity", "find_psycopg2_param_arity", "placeholders"]
@@ -103,7 +104,7 @@ def _parameters(node: Optional[ast.expr], tree: ast.Module) -> Optional[ast.expr
 def _findings_in(tree: ast.Module, rel: str, sql_calls: Mapping[str, tuple[int, int]]) -> list[Finding]:
     """The findings in one parsed file."""
     out: list[Finding] = []
-    for node in shared_walk(tree):
+    for node in nodes_of(tree, ast.Call):
         if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in sql_calls):
             continue
         sql_at, params_at = sql_calls[node.func.attr]
@@ -132,12 +133,7 @@ def find_psycopg2_param_arity(
     *min_files* files parsed and ``UnparsedFilesError`` for a file that cannot be read or parsed (unless *allow_unparsed*).
     """
     calls = DEFAULT_SQL_CALLS if sql_calls is None else sql_calls
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, calls))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return findings_over(root, lambda parsed: _findings_in(parsed.tree, parsed.rel, calls), min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
 
 
 def assert_psycopg2_param_arity(

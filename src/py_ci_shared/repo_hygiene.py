@@ -67,6 +67,7 @@ from __future__ import annotations
 
 import fnmatch
 import logging
+import os
 import re
 from collections.abc import Iterable, Sequence
 from pathlib import Path
@@ -75,8 +76,11 @@ from typing import NamedTuple
 from ._core.paths import display_root
 from ._core.console import capped
 from ._core import DEFAULT_EXCLUDE, iter_files
-from ._core.lockstep import paced
+from ._core.corpus import relative_posix
+from ._core.folders import files_there
+from ._core.lockstep import once_in_step
 from ._core.source import read_bytes_cached
+from ._core.visit_cache import call_gate, visit_files
 
 __all__ = [
     "AUDIT_FORBIDDEN_SUFFIXES",
@@ -132,6 +136,10 @@ _EMPTINESS_GUARD_TMPL = (
 
 def tracked_files(repo_root: Path) -> list[str]:
     """Tracked paths as git stores them: ``-z`` so a non-ASCII name is not C-quoted (``"audits/\320\277..."``)."""
+    return list(once_in_step(("tracked files", str(repo_root)), lambda: _tracked_by_git(repo_root)))
+
+
+def _tracked_by_git(repo_root: Path) -> list[str]:
     from ._core.config import ConfigError
     from ._core.git import GitError, run_git
 
@@ -178,13 +186,22 @@ def matches_generated_pattern(rel: str, pattern: str) -> bool:
     return haystack[-n:] == wanted
 
 
+def _always_spelled(pattern: str) -> str:
+    """A piece of text that each path has which matches *pattern*, so that one search passes over nearly all the others."""
+    if "/" in pattern:
+        return pattern.strip("/").rpartition("/")[2]
+    pieces = re.split(r"[*?\[]", pattern)
+    return pieces[0] if "[" in pattern else max(pieces, key=len)  # what follows a "[" may be a part of the set
+
+
 def find_tracked_generated_files(
     repo_root: Path,
     patterns: Sequence[str] = _DEFAULT_GENERATED_PATTERNS,
 ) -> list[str]:
     """Return every tracked path matching one of ``patterns`` (a generated artefact); see :func:`matches_generated_pattern`."""
     hits: list[str] = []
-    for rel in _tracked_files(repo_root):
+    may_match = re.compile("|".join(sorted({re.escape(_always_spelled(pattern)) for pattern in patterns}))).search if patterns else (lambda _: None)
+    for rel in filter(may_match, _tracked_files(repo_root)):
         for pattern in patterns:
             if matches_generated_pattern(rel, pattern):
                 hits.append(f"{rel} (matches {pattern!r})")
@@ -213,22 +230,16 @@ def _candidate_files(repo_root: Path, skip: "set[str]") -> "list[str]":
     committed while ignored data, caches and outputs -- often ten times the repository -- are never read. Outside a
     checkout the walk prunes skipped directories instead of descending into them and filtering afterwards.
     """
-    return [path.relative_to(repo_root).as_posix() for path in iter_files(repo_root, ("*",), exclude=skip)]
+    return [relative_posix(path, repo_root) for path in iter_files(repo_root, ("*",), exclude=skip)]
 
 
 def _walk_text_files(repo_root: Path, text_suffixes: Sequence[str], skip_dirs: Iterable[str]) -> "list[Path]":
     """Every existing file under *repo_root* with a text suffix, outside the skipped directories."""
     skip = set(skip_dirs)
     suffixes = {suffix.lower() for suffix in text_suffixes}
-    paths: "list[Path]" = []
-    for rel in _candidate_files(repo_root, skip):
-        parts = rel.split("/")
-        if Path(parts[-1]).suffix.lower() not in suffixes or skip.intersection(parts[:-1]):
-            continue
-        path = repo_root / rel
-        if path.is_file():  # a tracked file deleted from the working tree is still listed by git
-            paths.append(path)
-    return paths
+    split = (rel.split("/") for rel in _candidate_files(repo_root, skip))
+    wanted = (parts for parts in split if os.path.splitext(parts[-1])[1].lower() in suffixes and not skip.intersection(parts[:-1]))
+    return files_there(repo_root.joinpath(*parts) for parts in wanted)  # a tracked file deleted from the working tree is still listed by git
 
 
 def _read_bytes_or_none(path: Path) -> "bytes | None":
@@ -249,17 +260,28 @@ class _TextFiles(NamedTuple):
 
 
 def _read_text_files(repo_root: Path, text_suffixes: Sequence[str], skip_dirs: Iterable[str]) -> _TextFiles:
-    read, with_nul, with_bom = 0, [], []
-    for path in paced(_walk_text_files(repo_root, text_suffixes, skip_dirs), lambda path: path):
-        data = _read_bytes_or_none(path)
-        if data is None:
-            continue
-        read += 1
-        if b"\0" in data:
-            with_nul.append(f"{path.relative_to(repo_root).as_posix()} (x{data.count(0)}, first at byte {data.index(0)})")
-        if data.startswith(b"\xef\xbb\xbf"):
-            with_bom.append(path.relative_to(repo_root).as_posix())
-    return _TextFiles(read, with_nul, with_bom)
+    files = _walk_text_files(repo_root, text_suffixes, skip_dirs)
+
+    def read_all() -> _TextFiles:
+        read = 0
+        with_nul: "list[str]" = []
+        with_bom: "list[str]" = []
+
+        def visit(path: Path) -> None:
+            nonlocal read
+            data = _read_bytes_or_none(path)
+            if data is None:
+                return
+            read += 1
+            if b"\0" in data:
+                with_nul.append(f"{path.relative_to(repo_root).as_posix()} (x{data.count(0)}, first at byte {data.index(0)})")
+            if data.startswith(b"\xef\xbb\xbf"):
+                with_bom.append(path.relative_to(repo_root).as_posix())
+
+        visit_files(files, visit, repo_root)
+        return _TextFiles(read, with_nul, with_bom)
+
+    return call_gate(read_all)
 
 
 def find_text_files_with_nul_bytes(

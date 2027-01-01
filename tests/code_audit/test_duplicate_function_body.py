@@ -171,8 +171,8 @@ class B:
     assert scan_duplicate_function_body(tmp_path) == []
 
 
-def test_node_count_reads_the_memoised_descendants_and_function_lists_come_from_the_index(tmp_path, monkeypatch):
-    """`_node_count` iterated every node of every function in Python (and the two body collectors tested every node of the module for FunctionDef): the counts and entries are unchanged."""
+def test_counting_stops_at_the_floor_and_both_scanners_share_one_rendering(tmp_path, monkeypatch):
+    """The count of a body's nodes never walks past the floor, and a body is turned into text once for the two scanners that compare bodies."""
     import ast
 
     from py_ci_shared.code_audit import duplicate_function_body as module
@@ -192,7 +192,11 @@ def test_node_count_reads_the_memoised_descendants_and_function_lists_come_from_
         patched.setattr(module, "walk_nodes", refuse, raising=False)
         patched.setattr(module, "walk_tree", refuse, raising=False)
         patched.setattr(near, "walk_tree", refuse, raising=False)
-        assert module._node_count(body) == expected
+        assert module._has_nodes(body, expected) and not module._has_nodes(body, expected + 1)
+        rendered = []
+        real = module._normalized_body
+        patched.setattr(module, "_normalized_body", lambda given: rendered.append(1) or real(given))
         (tmp_path / "m.py").write_text(ast.unparse(tree) + "\n", encoding="utf-8")
         assert len(near._collect_entries(tmp_path, near._DEFAULT_EXCLUDE_DIRS, 8)) == 1
         assert sum(len(v) for v in module._group_by_body(tmp_path, module._DEFAULT_EXCLUDE_DIRS, 8).values()) == 1
+        assert rendered == [1]

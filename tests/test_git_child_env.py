@@ -176,3 +176,21 @@ def test_python_files_are_read_by_the_walk_only(tmp_path: Path, monkeypatch: pyt
     assert sorted(find_unscrubbed_git_spawns(tmp_path)) == ["tests/test_latin.py: unreadable", "tests/test_spawn.py: subprocess.run(['git', 'status'])"]
     assert sorted(find_unscrubbed_git_spawns(tmp_path, allow_unparsed=True)) == ["tests/test_spawn.py: subprocess.run(['git', 'status'])"]
     assert len(list(check.files_or_root)) == 2
+
+
+def test_no_source_is_cut_out_for_a_file_that_spawns_no_git(monkeypatch):
+    """The text of every value assigned in every test file was built up front: 61 s of a 13-minute run on mlframe."""
+    import ast
+
+    from py_ci_shared import git_child_env as gate
+
+    cut = []
+    real = gate.code_text
+    monkeypatch.setattr(gate, "code_text", lambda *given: cut.append(1) or real(*given))
+    found: "dict[str, str]" = {}
+    for source in ("env = {}\nx = env\n", "import subprocess\nenv = {}\nsubprocess.run(['ls'], env=env)\n"):
+        gate._python_spawns("test_a.py", source, ast.parse(source), found)
+    assert (cut, found) == ([], {})
+    source = "import subprocess\nother = 1\nenv = clean_env()\nsubprocess.run(['git', 'log'], env=env)\n"
+    gate._python_spawns("test_a.py", source, ast.parse(source), found)
+    assert (cut, found) == ([1], {})

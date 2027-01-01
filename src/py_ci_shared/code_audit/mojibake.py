@@ -1,10 +1,12 @@
 """(internal) part of py_ci_shared.code_audit; see package __init__ for docs."""
 from __future__ import annotations
 
+import contextlib
 import re
 from pathlib import Path
 
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _safe_parse
+from .._core.source import SourceReadError, read_bytes_cached
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _safe_parse
 import logging
 
 __all__ = ["scan_mojibake"]
@@ -60,8 +62,12 @@ def scan_mojibake(
     """
     findings: list[Finding] = []
     unreadable: list[str] = []
-    for py in _iter_py_files(root, exclude_dirs):
-        rel = py.relative_to(root).as_posix()
+
+    def visit(py: Path) -> None:
+        rel = _rel(py, root)
+        with contextlib.suppress(OSError, SourceReadError):  # swallow-ok: the reading below reports it
+            if read_bytes_cached(py).isascii():
+                return
         try:
             text = py.read_text(encoding="utf-8")
         except UnicodeDecodeError:
@@ -78,14 +84,14 @@ def scan_mojibake(
                     detail="file is not valid UTF-8, so it cannot be read as text -- re-save it as UTF-8.",
                 )
             )
-            continue
+            return
         except OSError as exc:
             unreadable.append(f"{py}: {exc}")
-            continue
+            return
         # _safe_parse also validates the file is parseable Python; reuse it as the gate (it is
         # applied AFTER the decode above so an undecodable file is reported, not silently dropped).
         if _safe_parse(py) is None:
-            continue
+            return
         for lineno, line in enumerate(text.split("\n"), start=1):
             for match in _NON_ASCII_RUN_RE.finditer(line):
                 if _is_roundtrip_mojibake(match.group()):
@@ -100,6 +106,8 @@ def scan_mojibake(
                         )
                     )
                     break  # one flag per line is enough to locate it
+
+    each_py_file(root, exclude_dirs, visit)
     if unreadable:
         logger.warning("%d file(s) could not be read and were not scanned: %s", len(unreadable), "; ".join(unreadable))
     return findings

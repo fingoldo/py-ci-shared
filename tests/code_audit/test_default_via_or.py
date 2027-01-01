@@ -638,7 +638,7 @@ def test_default_via_or_expr_repr_survives_the_pre_3_9_subscript_shape(monkeypat
 
 
 def test_the_per_module_maps_read_the_shared_index_and_equal_the_walks_they_replaced(monkeypatch):
-    """The parent/field table, the boolean-name set and the path-name set were built by three full walks per module (and a list copy of the node list each): same tables, from the shared node index."""
+    """The place of a node, the boolean-name set and the path-name set are read off the shared node index: the same answers as those of a walk over the module."""
     from py_ci_shared.code_audit import default_via_or as module
 
     source = (
@@ -652,8 +652,9 @@ def test_the_per_module_maps_read_the_shared_index_and_equal_the_walks_they_repl
             for item in value if isinstance(value, list) else [value]:
                 if isinstance(item, ast.AST):
                     reference[id(item)] = (node, field_name)
-    got = module._build_parent_field_map(tree)
-    assert got == reference
+    placed = [node for node in ast.walk(tree) if node is not tree and not isinstance(node, (ast.expr_context, ast.operator, ast.boolop, ast.cmpop))]  # those are shared
+    assert {id(node): module._place_of(node, tree) for node in placed} == {id(node): reference[id(node)] for node in placed}
+    assert module._place_of(tree, tree) is None
     aliases = ImportAliases.from_tree(tree)
 
     def refuse(name):
@@ -665,11 +666,9 @@ def test_the_per_module_maps_read_the_shared_index_and_equal_the_walks_they_repl
     with monkeypatch.context() as patched:
         patched.setattr(ast, "iter_fields", refuse("iter_fields walk"))
         patched.setattr(module, "walk_tree", refuse("walk_tree copy"), raising=False)
-        again = module._build_parent_field_map(tree)
         booleans = module._module_boolean_names(tree)
         paths = module._module_path_names(tree, aliases)
         ors = module._or_nodes_of(tree)
-    assert again == reference
     assert booleans == frozenset({"flag"})
     assert paths == frozenset({"root", "GLOBAL"})
     assert len(ors) == 4

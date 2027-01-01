@@ -32,7 +32,6 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 from ._core import Baseline, Finding, nodes_of
-from ._core import walk as shared_walk
 from ._core.markers import has_marker
 from ._core.source import code_text, spelled_out
 from ._core.shared_helpers import ASSIGNMENTS, assigned, assigned_names
@@ -77,7 +76,7 @@ def _best_iteration_findings(tree: ast.Module, rel: str) -> list[Finding]:
 
 def _argmax_comparisons(func: ast.AST) -> Iterator[tuple[ast.Compare, str]]:
     """``(comparison, compared name)`` of every ``<...>.argmax(...) == <labels>`` in *func*, either way round."""
-    for cmp_ in (n for n in shared_walk(func) if isinstance(n, ast.Compare)):
+    for cmp_ in (n for n in nodes_of(func, ast.Compare)):
         if len(cmp_.ops) != 1 or not isinstance(cmp_.ops[0], (ast.Eq, ast.NotEq)):
             continue
         sides = (cmp_.left, cmp_.comparators[0])
@@ -93,7 +92,7 @@ def _maps_classes(code: str, compared: str) -> bool:
 
 def _argmax_findings(tree: ast.Module, rel: str, source: str) -> list[Finding]:
     out: list[Finding] = []
-    for func in (n for n in shared_walk(tree) if isinstance(n, _FUNCTIONS)):
+    for func in (n for n in nodes_of(tree, *_FUNCTIONS) if isinstance(n, _FUNCTIONS)):
         for cmp_, compared in _argmax_comparisons(func):
             if not _maps_classes(code_text(source, *func.body), compared):
                 message = f"argmax column position compared with raw labels '{compared}' in '{func.name}' with no class mapping: map through classes_ first"

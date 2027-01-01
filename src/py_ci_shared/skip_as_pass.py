@@ -48,13 +48,14 @@ from __future__ import annotations
 
 import posixpath
 import re
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, Union
 
 from ._core.source import indent_width, text_lines
 from ._shell_blocks import TOP_LEVEL, Statement, _Lexer, logical_lines, parse_shell, workflow_run_scripts
-from ._text_ratchet import DEFAULT_BASELINE_DIR, enforce_findings, normalize_line, record_finding, require_text_floor, text_scan
+from ._text_ratchet import DEFAULT_BASELINE_DIR, enforce_findings, normalize_line, record_finding, require_text_floor, text_facts_scan
 
 __all__ = ["TOOLING_DIRS", "find_failures_answered_with_a_warning", "find_skip_as_pass", "assert_no_new_skip_as_pass"]
 
@@ -276,20 +277,34 @@ def _swallows(block: _If, last_gate: bool) -> bool:
 
 def find_failures_answered_with_a_warning(root: Union[str, Path]) -> dict[str, str]:
     """``{key: description}`` for every shell check under :data:`TOOLING_DIRS` whose failure is printed and then forgotten."""
-    found: dict[str, str] = {}
-    for file in text_scan(root, ("*",), under=TOOLING_DIRS)[0]:
-        if file.rel.endswith((".yml", ".yaml")):
-            scripts = [(s.first_line, s.lines) for s in workflow_run_scripts(file.text) if not s.shell.startswith("python")]
-        elif file.rel.endswith((".sh", ".bash")) or re.match(r"#!.*\b(?:ba|da|k|z)?sh\b", file.text):
-            scripts = [(0, text_lines(file.text))]
-        else:
-            continue
-        last_gate = _LAST_GATE.match(posixpath.basename(file.rel)) is not None
-        for offset, lines in scripts:
-            for block in _if_blocks(lines):
-                if _swallows(block, last_gate):
-                    text = f"line {offset + block.line + 1} answers the failure of a check with a printed line only, and the script goes on"
-                    record_finding(found, f"{file.rel}: {normalize_line(lines[block.line])}", text)
+    return _joined(facts for _, facts in text_facts_scan(root, ("*",), _warnings_of, under=TOOLING_DIRS)[0])
+
+
+def _joined(findings: "Iterable[dict[str, str]]") -> "dict[str, str]":
+    """The findings of all files: each key begins with the path of its file, so no two files have one in common."""
+    return {key: text for of_file in findings for key, text in of_file.items()}
+
+
+def _warnings_of(rel: str, content: str) -> "dict[str, str]":
+    if rel.endswith((".yml", ".yaml")):
+        scripts = [(s.first_line, s.lines) for s in workflow_run_scripts(content) if not s.shell.startswith("python")]
+    elif rel.endswith((".sh", ".bash")) or re.match(r"#!.*\b(?:ba|da|k|z)?sh\b", content):
+        scripts = [(0, text_lines(content))]
+    else:
+        return {}
+    found: "dict[str, str]" = {}
+    last_gate = _LAST_GATE.match(posixpath.basename(rel)) is not None
+    for offset, lines in scripts:
+        for block in _if_blocks(lines):
+            if _swallows(block, last_gate):
+                text = f"line {offset + block.line + 1} answers the failure of a check with a printed line only, and the script goes on"
+                record_finding(found, f"{rel}: {normalize_line(lines[block.line])}", text)
+    return found
+
+
+def _skips_of(rel: str, text: str) -> "dict[str, str]":
+    found: "dict[str, str]" = {}
+    _skip_lines(rel, text, found)
     return found
 
 
@@ -297,12 +312,18 @@ def find_skip_as_pass(root: Union[str, Path], *, min_files: int = 1) -> dict[str
     """``{key: description}`` for every SKIPPED-then-exit-0 block under :data:`TOOLING_DIRS` of *root*.
 
     Raises ``CorpusError`` when fewer than *min_files* files lie under those directories (see :func:`require_text_floor`)."""
-    files, found = text_scan(root, ("*",), under=TOOLING_DIRS)
-    # Unreadable files are in the corpus too (text_scan returns them as findings): they count toward the floor.
-    require_text_floor("skip_as_pass", len(files) + len(found), min_files=min_files, root=root)
-    for file in files:
-        _skip_lines(file.rel, file.text, found)
-    return found
+    return _found(root, _skips_of, min_files)
+
+
+def _found(root: Union[str, Path], facts_of: "Callable[[str, str], dict[str, str]]", min_files: int) -> dict[str, str]:
+    files, unreadable = text_facts_scan(root, ("*",), facts_of, under=TOOLING_DIRS)
+    # Unreadable files are in the corpus too (they come back as findings): they count toward the floor.
+    require_text_floor("skip_as_pass", len(files) + len(unreadable), min_files=min_files, root=root)
+    return {**unreadable, **_joined(facts for _, facts in files)}
+
+
+def _all_of(rel: str, text: str) -> "dict[str, str]":
+    return {**_skips_of(rel, text), **_warnings_of(rel, text)}
 
 
 def assert_no_new_skip_as_pass(repo_root: Union[str, Path], *, baseline_dir: Optional[str] = None, min_files: int = 1) -> None:
@@ -310,7 +331,7 @@ def assert_no_new_skip_as_pass(repo_root: Union[str, Path], *, baseline_dir: Opt
     (``tool/meta/baselines/skip_as_pass.json``)."""
     enforce_findings(
         "skip_as_pass",
-        {**find_skip_as_pass(repo_root, min_files=min_files), **find_failures_answered_with_a_warning(repo_root)},
+        _found(repo_root, _all_of, min_files),
         repo_root=repo_root,
         baseline_dir=baseline_dir or DEFAULT_BASELINE_DIR,
         label="skip_as_pass",

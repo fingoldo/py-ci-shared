@@ -5,9 +5,11 @@ from __future__ import annotations
 import ast
 import re
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from .._core.node_index import walk
+from .._core.visit_cache import visit_files
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, each_py_file, _line_text, _read_src_lines, _safe_parse
 
 #: A constant that names something by a dotted path: ``app.job``, ``app:create_app``.
 _DOTTED = re.compile(r"[\w.]+[.:]\w+")
@@ -34,18 +36,16 @@ def _names_mentioned(node: ast.AST) -> set[str]:
     String constants count because dispatch tables and `getattr(mod, "screen")` reference by name;
     including them trades a few false negatives for far fewer false positives.
     """
-    out: set[str] = set()
-    for child in walk_nodes(node):
-        if isinstance(child, ast.Name):
-            out.add(child.id)
-        elif isinstance(child, ast.Attribute):
-            out.add(child.attr)
-        elif isinstance(child, ast.ImportFrom):
-            out.update(a.name for a in child.names)
-        elif isinstance(child, ast.Constant) and isinstance(child.value, str):
-            out.add(child.value)
-            if _DOTTED.fullmatch(child.value):
-                out.add(re.split(r"[.:]", child.value)[-1])  # ``"app:create_app"``, ``"app.job"``
+    of: "dict[type, list[Any]]" = {ast.Name: [], ast.Attribute: [], ast.ImportFrom: [], ast.Constant: []}
+    for child in walk(node):
+        if child.__class__ in of:
+            of[child.__class__].append(child)
+    texts = {child.value for child in of[ast.Constant] if isinstance(child.value, str)}
+    out = {child.id for child in of[ast.Name]}
+    out.update([child.attr for child in of[ast.Attribute]])
+    out.update([alias.name for child in of[ast.ImportFrom] for alias in child.names])
+    out |= texts
+    out.update(re.split(r"[.:]", text)[-1] for text in texts if _DOTTED.fullmatch(text))  # ``"app:create_app"``, ``"app.job"``
     return out
 
 
@@ -113,25 +113,30 @@ def scan_dead_public_callables(
     funcs: dict[tuple[Path, str], _Function] = {}
     referenced: set[str] = set()
     audited: set[Path] = set()
-    for path in _iter_py_files(root, exclude_dirs):
+
+    def visit(path: Path) -> None:
         audited.add(path)
         tree = _safe_parse(path)
         if tree is None:
-            continue
+            return
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 funcs[(path, node.name)] = _Function(node.lineno, bool(node.decorator_list), _identifiers_mentioned(node))
             else:
-                referenced |= _identifiers_mentioned(node)
+                referenced.update(_identifiers_mentioned(node))
+
+    each_py_file(root, exclude_dirs, visit)
 
     # The names used by CONSUMER files only. Built from every tree, an audited sibling merely naming
     # a callee seeded it live before propagation ran, so "a public function called only by another
     # dead public function is dead too" -- this module's stated purpose -- never held.
+    def consume(path: Path) -> None:
+        tree = _safe_parse(path)
+        if tree is not None:
+            referenced.update(_identifiers_mentioned(tree))
+
     for extra in consumer_roots:
-        for path in _iter_py_files(Path(extra), exclude_dirs):
-            tree = None if path in audited else _safe_parse(path)
-            if tree is not None:
-                referenced |= _identifiers_mentioned(tree)
+        visit_files([path for path in _iter_py_files(Path(extra), exclude_dirs) if path not in audited], consume, extra)
 
     seed = _seed_live(funcs, referenced, entry_point_names)
     live = _propagate_live(seed, funcs)
@@ -145,7 +150,7 @@ def scan_dead_public_callables(
             Finding(
                 check="dead_public_callable",
                 severity="P2",
-                file=path.relative_to(root).as_posix(),
+                file=_rel(path, root),
                 line=func.lineno,
                 snippet=_line_text(src_lines, func.lineno),
                 detail=(

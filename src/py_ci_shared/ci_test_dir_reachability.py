@@ -34,6 +34,7 @@ Usage (in a consuming repo's test suite)::
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -219,7 +220,8 @@ def _test_subdirs(repo_root: Path) -> set[str]:
     tests_dir = repo_root / "tests"
     if not tests_dir.is_dir():
         return set()
-    return {p.name for p in tests_dir.iterdir() if p.is_dir() and p.name != "__pycache__" and not p.name.startswith(".")}
+    with os.scandir(tests_dir) as entries:
+        return {entry.name for entry in entries if entry.is_dir() and entry.name != "__pycache__" and not entry.name.startswith(".")}
 
 
 def find_unreachable_test_subdirs(

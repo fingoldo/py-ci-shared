@@ -37,14 +37,14 @@ Usage in a consumer's meta test::
 from __future__ import annotations
 
 import ast
+from ._core.scopes import functions_around
 from ._core.unparse import unparse_stable
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core.scopes import own_nodes
-from ._core import Baseline, Finding, child_nodes, nodes_of
-from ._core import walk as shared_walk
+from ._core.scopes import function_nodes
+from ._core import Baseline, Finding, nodes_of, parent_of
 from ._core.markers import has_marker, own_lines
 from ._core.call_names import call_name as _call_name
 from ._core.scan import by_line
@@ -59,10 +59,15 @@ RULE = "cancellation-prone-moments"
 SUPPRESSION = "# moment-ok:"
 
 _FIRST_SUM_CALLS = frozenset({"sum", "mean", "average", "nansum", "nanmean", "fsum"})
-_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 
 def _same(a: ast.AST, b: ast.AST) -> bool:
+    if a.__class__ is not b.__class__:
+        return False
+    if isinstance(a, ast.Name) and isinstance(b, ast.Name):
+        return a.id == b.id  # nearly every question, answered without a dump
+    if isinstance(a, ast.Attribute) and isinstance(b, ast.Attribute):
+        return a.attr == b.attr and _same(a.value, b.value)
     return ast.dump(a) == ast.dump(b)
 
 
@@ -122,11 +127,12 @@ def _is_first_sum_call(node: ast.AST) -> bool:
 
 
 def _contains(node: ast.AST, pred) -> bool:
-    return any(pred(n) for n in shared_walk(node))
+    """Does *pred* hold for a call in *node*?"""
+    return any(pred(call) for call in nodes_of(node, ast.Call))
 
 
 def _reads_one_of(node: ast.AST, names: set[str]) -> bool:
-    return bool(names) and _contains(node, lambda n: isinstance(n, (ast.Name, ast.Attribute)) and dotted_key(n) in names)
+    return bool(names) and any(dotted_key(n) in names for n in nodes_of(node, ast.Name, ast.Attribute))
 
 
 def _record_accumulator(node: ast.AugAssign, power: set[str], first: set[str]) -> None:
@@ -148,6 +154,7 @@ def _named_assignments(node: ast.AST) -> list[tuple[str, ast.AST]]:
 def _propagate_names(assigns: list[tuple[str, ast.AST]], power: set[str], first: set[str]) -> None:
     """Three rounds of: a name assigned from a power sum (or power-sum name) is one too, likewise for mean-like names."""
     for _ in range(3):
+        known = len(power) + len(first)
         for name, value in assigns:
             if name in power or name in first:
                 continue
@@ -155,6 +162,8 @@ def _propagate_names(assigns: list[tuple[str, ast.AST]], power: set[str], first:
                 power.add(name)
             elif _contains(value, _is_first_sum_call) or _reads_one_of(value, first):
                 first.add(name)
+        if len(power) + len(first) == known:
+            return
 
 
 def _classify(own: list[ast.AST]) -> tuple[set[str], set[str]]:
@@ -188,7 +197,7 @@ def _squared_mean(term: ast.AST, first: set[str]) -> bool:
     def meanlike(node: ast.AST) -> bool:
         return not _centred(node) and (_reads_one_of(node, first) or _contains(node, _is_first_sum_call))
 
-    for node in shared_walk(term):
+    for node in nodes_of(term, ast.BinOp):
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow):
             if isinstance(node.right, ast.Constant) and node.right.value in (2, 3) and meanlike(node.left):
                 return True
@@ -202,7 +211,7 @@ def _squared_mean(term: ast.AST, first: set[str]) -> bool:
 
 def _power_term(term: ast.AST, power: set[str]) -> bool:
     """A term built on ONE power sum; a product of two distinct ones (``M00*M11 - M01*M01``) is a 2x2 determinant."""
-    names = {dotted_key(n) for n in shared_walk(term) if isinstance(n, (ast.Name, ast.Attribute)) and dotted_key(n) in power}
+    names = {dotted_key(n) for n in nodes_of(term, ast.Name, ast.Attribute) if isinstance(n, (ast.Name, ast.Attribute)) and dotted_key(n) in power}
     if len(names) > 1:
         return False
     return bool(names) or _contains(term, _is_power_sum_call)
@@ -219,18 +228,20 @@ def _scope_may_cancel(own: list[ast.AST]) -> bool:
     return any(_is_power(n) or _is_power_sum_call(n) for n in own if isinstance(n, (ast.BinOp, ast.Call)))
 
 
-def _tree_may_cancel(tree: ast.Module) -> bool:
-    """The module-wide form of :func:`_scope_may_cancel`: a scope's own nodes are nodes of the tree, so a tree with no ``+``/``-`` or no power (sum) has no scope that can cancel."""
-    nodes = nodes_of(tree, ast.BinOp, ast.Call)
-    return any(_is_additive(n) for n in nodes) and any(_is_power(n) or _is_power_sum_call(n) for n in nodes)
+def _powers(tree: ast.Module) -> list[ast.AST]:
+    """The powers and power sums of the whole file, none when it holds no ``+``/``-``: without either no scope of it can cancel."""
+    operations = nodes_of(tree, ast.BinOp)
+    if not any(_is_additive(n) for n in operations):
+        return []
+    return [*(n for n in operations if _is_power(n)), *(n for n in nodes_of(tree, ast.Call) if _is_power_sum_call(n))]
 
 
-def _statement_anchor(node: ast.AST, parents: dict[int, ast.AST]) -> ast.AST:
-    """The enclosing statement of *node* (or the topmost parent reachable)."""
-    anchor = node
-    while id(anchor) in parents and not isinstance(anchor, ast.stmt):
-        anchor = parents[id(anchor)]
-    return anchor
+def _statement_anchor(node: ast.AST, tree: ast.Module) -> ast.AST:
+    """The enclosing statement of *node*."""
+    anchor: Optional[ast.AST] = node
+    while anchor is not None and not isinstance(anchor, ast.stmt):
+        anchor = parent_of(tree, anchor)
+    return anchor or node
 
 
 def _cancelling_term(signed: list[tuple[ast.AST, int]], power: set[str], first: set[str]) -> bool:
@@ -247,11 +258,10 @@ def _moment_finding(node: ast.BinOp, anchor: ast.AST, rel: str, lines: list[str]
     return Finding(rel, node.lineno, RULE, f"moment from raw power sums cancels catastrophically on large-offset data: {shown}")
 
 
-def _scope_findings(scope: ast.AST, own: list[ast.AST], rel: str, lines: list[str]) -> list[Finding]:
-    """The findings of one scope whose own nodes are *own*."""
+def _scope_findings(tree: ast.Module, own: list[ast.AST], rel: str, lines: list[str]) -> list[Finding]:
+    """The findings of one scope of *tree* whose own nodes are *own*."""
     out: list[Finding] = []
     power, first = _classify(own)
-    parents = {id(c): p for p in [scope, *own] for c in child_nodes(p)}
     seen: set[int] = set()
     for node in own:
         if not isinstance(node, ast.BinOp) or not _is_additive(node):
@@ -259,7 +269,7 @@ def _scope_findings(scope: ast.AST, own: list[ast.AST], rel: str, lines: list[st
         signed = _terms(node)
         if len(signed) < 2 or not _cancelling_term(signed, power, first):
             continue
-        anchor = _statement_anchor(node, parents)
+        anchor = _statement_anchor(node, tree)
         if id(anchor) in seen:
             continue
         seen.add(id(anchor))
@@ -274,13 +284,13 @@ def _findings_in(parsed: ParsedFile) -> list[Finding]:
     tree, rel, lines = parsed.tree, parsed.rel, parsed.lines
     lines = lines or []
     out: list[Finding] = []
-    if not _tree_may_cancel(tree):
+    powers = _powers(tree)
+    if not powers:
         return out
-    scopes: list[ast.AST] = [tree, *(n for n in shared_walk(tree) if isinstance(n, _FUNCTIONS))]
-    for scope in scopes:
-        own = list(own_nodes(child_nodes(scope), (*_FUNCTIONS, ast.Lambda)))
+    for scope in (tree, *functions_around(tree, powers)):
+        own = function_nodes(scope)
         if _scope_may_cancel(own):
-            out.extend(_scope_findings(scope, own, rel, lines))
+            out.extend(_scope_findings(tree, own, rel, lines))
     return out
 
 

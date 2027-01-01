@@ -39,6 +39,7 @@ findings, ``assert_no_unsynchronized_gpu_timings`` fails a pytest run on any tha
 """
 
 from __future__ import annotations
+from ._core.node_index import nodes_of, parent_of
 from ._core.scan import unparsed_listing
 
 import ast
@@ -47,7 +48,7 @@ from collections.abc import Iterable, Iterator, Callable
 from pathlib import Path
 from typing import NamedTuple, Optional, Any
 
-from ._core import ImportAliases, ScanResult, child_nodes
+from ._core import ImportAliases, ScanResult
 from ._core.markers import has_marker
 from ._core.node_index import walk as _fast_walk
 from ._core.scopes import function_param_names as _param_names
@@ -96,6 +97,9 @@ _TIMER_CALL_TEXT_RE = re.compile(
     r"\b(?:" + "|".join(sorted(_TIMER_ATTRS | _TIMER_NAMES, key=len, reverse=True)) + r")\s*\(|\bfrom\s+(?:time|timeit)\s+import\b|\bimport\s+(?:time|timeit)\b"
 )
 
+#: The words that every match of it holds one of.
+_TIMER_WORDS = _TIMER_ATTRS | _TIMER_NAMES | {"timeit"}
+
 # The words that make a name a device synchronization. A project's own wrapper (``_gpu_sync``,
 # ``synchronize_gpu_if_available``, ``ev.synchronize``) is the normal way this is spelled, and an unrecognized sync name
 # would produce a false POSITIVE on correct code, so any ``synchroniz*``/``synchronis*`` word counts. A bare ``sync``
@@ -105,7 +109,7 @@ _DEVICE_WORDS = frozenset({"gpu", "gpus", "cuda", "device", "devices", "stream",
 
 # Evidence that a module deals with GPUs at all, gating shape 2. Matched as whole words against the
 # file's source text, so an unrelated module that merely spells "group" is not GPU-aware.
-_GPU_AWARE_RE = re.compile(r"(?i)\b(?:cupy|gputil|pynvml|nvidia_smi|cuda|gpu)\b")
+_GPU_AWARE_WORDS = frozenset({"cupy", "gputil", "pynvml", "nvidia_smi", "cuda", "gpu"})
 
 
 class GpuTimingFinding(NamedTuple):
@@ -170,7 +174,7 @@ def _call_makes_kernel(node: ast.AST, aliases: ImportAliases) -> bool:
 def _kernel_object_names(tree: ast.AST, aliases: ImportAliases) -> frozenset:
     """Names (and attribute names) bound anywhere in the module to a kernel object: ``K = cp.RawKernel(...)``, ``f = mod.get_function("k")``,
     ``self._k = cp.ElementwiseKernel(...)``."""
-    kernels = [target for node in _fast_walk(tree) if isinstance(node, ASSIGNMENTS) for target, value in assigned(node) if _call_makes_kernel(value, aliases)]
+    kernels = [target for node in nodes_of(tree, *ASSIGNMENTS) if isinstance(node, ASSIGNMENTS) for target, value in assigned(node) if _call_makes_kernel(value, aliases)]
     return frozenset(name for name in (getattr(target, "attr", getattr(target, "id", None)) for target in kernels) if name)
 
 
@@ -227,7 +231,7 @@ def _is_on_device(node: ast.expr, aliases: ImportAliases, bound: _Bound) -> bool
 
 
 def _bound_names(tree: ast.AST, aliases: ImportAliases) -> _Bound:
-    pairs = [pair for node in _fast_walk(tree) if isinstance(node, ASSIGNMENTS) for pair in assigned(node)]
+    pairs = [pair for node in nodes_of(tree, *ASSIGNMENTS) if isinstance(node, ASSIGNMENTS) for pair in assigned(node)]
     stored = [(target.id, value) for target, value in pairs if isinstance(target, ast.Name) and value is not None]
     bound = _Bound(_kernel_object_names(tree, aliases))
     while True:  # `total = z.sum()` below `z = cp.matmul(x, y)`
@@ -302,6 +306,8 @@ def _timed_regions(body: list[ast.stmt], aliases: ImportAliases) -> list[tuple[i
     """
     regions: list[tuple[int, list[ast.stmt]]] = []
     for i, stmt in enumerate(body):
+        if not isinstance(stmt, ASSIGNMENTS):
+            continue
         if not any(_is_timer_read(value, aliases) for _, value in assigned(stmt)):
             continue
         end = len(body)
@@ -318,29 +324,26 @@ def _region_is_suppressed(region: list[ast.stmt], start_lineno: int, source_line
     return has_marker(source_lines, SUPPRESSION_MARKER, start_lineno, end)
 
 
-def _scan_functions(
-    tree: ast.AST, gpu_aware: bool, source_lines: list[str], path: Path, aliases: ImportAliases, bound: _Bound = _NOTHING
-) -> Iterator[GpuTimingFinding]:
-    """Walk the module body (as ``<module>``, a benchmark script's timed loop) and every function, carrying the
-    parameter names of its lexically enclosing functions.
+def _scopes_with_a_timer(tree: ast.Module, aliases: ImportAliases) -> "list[tuple[ast.AST, set[str]]]":
+    """The module or function around each ``t0 = <timer>()``, with the parameters of the functions it sits in.
 
-    The enclosing names matter because a nested helper (``def _run(...)`` inside
-    ``def time_backend(fn, ...)``) calls the OUTER function's parameters, and it is those that make
-    the timed call injected/opaque.
+    The parameters of the enclosing functions matter because a nested helper (``def _run(...)`` inside ``def time_backend(fn, ...)``) calls the OUTER
+    function's parameters, and it is those that make the timed call injected/opaque.
     """
-
-    def visit(node: ast.AST, visible_params: set[str], func_name: Optional[str]) -> Iterator[GpuTimingFinding]:
-        for child in child_nodes(node):
-            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                params = visible_params | _param_names(child)
-                yield from _scan_one_function(child, params, gpu_aware, source_lines, path, aliases, bound)
-                yield from visit(child, params, child.name)
-            else:
-                yield from visit(child, visible_params, func_name)
-
-    if isinstance(tree, ast.Module):
-        yield from _scan_one_function(tree, set(), gpu_aware, source_lines, path, aliases, bound)
-    yield from visit(tree, set(), None)
+    scopes: "dict[int, tuple[ast.AST, set[str]]]" = {}
+    for node in nodes_of(tree, *ASSIGNMENTS):
+        if not isinstance(node, ASSIGNMENTS) or not any(_is_timer_read(value, aliases) for _, value in assigned(node)):
+            continue
+        around: list[ast.AST] = []
+        above = parent_of(tree, node)
+        while above is not None:
+            if isinstance(above, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                around.append(above)
+            above = parent_of(tree, above)
+        scope = around[0] if around else tree
+        if id(scope) not in scopes:
+            scopes[id(scope)] = (scope, {name for function in around for name in _param_names(function)})
+    return list(scopes.values())
 
 
 def _position(node: ast.AST) -> tuple[int, int]:
@@ -370,7 +373,7 @@ def _scan_one_function(
     # (wider) parameter scope, so scanning it here too would double-report.
     for block in _own_stmt_blocks(func):
         for start_lineno, region in _timed_regions(block, aliases):
-            calls = sorted((c for stmt in region for c in _fast_walk(stmt) if isinstance(c, ast.Call)), key=_position)
+            calls = sorted((c for stmt in region for c in nodes_of(stmt, ast.Call)), key=_position)
             if _region_is_suppressed(region, start_lineno, source_lines):
                 continue
             gpu_calls = [c for c in calls if _gpu_call_name(c, aliases, bound) and not _is_sync_call(c, aliases, bound)]
@@ -431,13 +434,18 @@ def _timing_check(
     """The check of *files* whose *finish* gets the findings, deduplicated and sorted, with the scan."""
 
     def of_file(parsed: ParsedFile) -> "list[GpuTimingFinding]":
+        if _TIMER_WORDS.isdisjoint(parsed.words):
+            return []
         source, text = parsed.source, spelled_out(parsed.source)
         if not _TIMER_CALL_TEXT_RE.search(text):
             return []
         rel = Path(parsed.rel) if root is not None else parsed.path
         aliases = ImportAliases.from_tree(parsed.tree)
-        bound = _bound_names(parsed.tree, aliases)
-        return list(_scan_functions(parsed.tree, bool(_GPU_AWARE_RE.search(text)), text_lines(source), rel, aliases, bound))
+        scopes = _scopes_with_a_timer(parsed.tree, aliases)
+        if not scopes:
+            return []
+        bound, gpu_aware, lines = _bound_names(parsed.tree, aliases), not _GPU_AWARE_WORDS.isdisjoint(word.lower() for word in parsed.words), text_lines(source)
+        return [found for scope, params in scopes for found in _scan_one_function(scope, params, gpu_aware, lines, rel, aliases, bound)]
 
     def done(found: "list[GpuTimingFinding]", scan: ScanResult) -> Any:
         return finish(sorted(set(found), key=lambda f: (f.path.as_posix(), f.lineno)), scan)

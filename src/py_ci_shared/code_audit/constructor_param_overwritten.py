@@ -9,8 +9,9 @@ from pathlib import Path
 from typing import Any, Optional
 
 
+from .._core.node_index import nodes_of
 from .._core.shared_helpers import assigned, bindings, head_name, target_parts, value_behind
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _arg_names, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, _arg_names, each_py_file, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_constructor_param_overwritten"]
 
@@ -122,7 +123,7 @@ def _assigns_by_method(methods: list, init: ast.AST, bound: dict) -> "dict[str, 
     for method in methods:
         if method is init:
             continue
-        for stmt in walk_nodes(method):
+        for stmt in nodes_of(method, ast.Assign, ast.AnnAssign, ast.AugAssign):
             if isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
                 for attr in sorted({attr for attr, _ in _self_writes(stmt)} & set(bound)):
                     out.setdefault(method.name, []).append((attr, stmt.lineno))
@@ -154,7 +155,7 @@ def _overwrite_candidates(methods: list, init: ast.AST, bound: dict, tree: ast.M
 def _direct_config_overwrites(method: Any, bound: dict, tree: ast.Module) -> "list[tuple[str, str, str, int]]":
     """Overwrites inside ``method`` whose assigned expression itself reads config."""
     out: "list[tuple[str, str, str, int]]" = []
-    for stmt in walk_nodes(method):
+    for stmt in nodes_of(method, ast.Assign, ast.AnnAssign, ast.AugAssign):
         if isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
             for attr in sorted({attr for attr, value in _self_writes(stmt) if attr in bound and _reads_config(value, tree)}):
                 out.append((method.name, method.name, attr, stmt.lineno))
@@ -164,7 +165,7 @@ def _direct_config_overwrites(method: Any, bound: dict, tree: ast.Module) -> "li
 def _config_via_sibling_calls(method: Any, assigns: dict, tree: ast.Module) -> "list[tuple[str, str, str, int]]":
     """Overwrites ``method`` makes indirectly: a ``self.<sibling>(...)`` call fed a config read."""
     out: "list[tuple[str, str, str, int]]" = []
-    for call in walk_nodes(method):
+    for call in nodes_of(method, ast.Call):
         if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)):
             continue
         if not (isinstance(call.func.value, ast.Name) and call.func.value.id == "self"):
@@ -200,23 +201,19 @@ def scan_constructor_param_overwritten(
 
     findings: list[Finding] = []
 
-    for py in _iter_py_files(root, exclude_dirs):
+    def visit(py: Path) -> None:
 
         tree = _safe_parse(py)
 
         if tree is None:
 
-            continue
+            return
 
         src_lines = _read_src_lines(py)
 
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
 
-        for cls in walk_tree(tree):
-
-            if not isinstance(cls, ast.ClassDef):
-
-                continue
+        for cls in nodes_of(tree, ast.ClassDef):
 
             methods = [m for m in cls.body if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef))]
 
@@ -260,5 +257,7 @@ def scan_constructor_param_overwritten(
                         ),
                     )
                 )
+
+    each_py_file(root, exclude_dirs, visit)
 
     return findings

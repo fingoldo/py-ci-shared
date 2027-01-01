@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from py_ci_shared.code_audit import console_unicode
 from py_ci_shared.code_audit import (
     scan_console_unicode,
 )
@@ -168,3 +169,9 @@ def test_text_by_keyword_or_from_an_unpacked_list_is_read(tmp_path: Path, call: 
 def test_a_keyword_that_carries_no_text_is_not_read(tmp_path: Path, call: str):
     _write(tmp_path, "ok.py", f"import click\n{call}\n")
     assert scan_console_unicode(tmp_path) == []
+
+
+def test_an_escape_in_an_ascii_file_is_still_found(tmp_path):
+    for name, literal in {"hex": "\\xe9", "short": "\\u2192", "named": "\\N{BULLET}", "octal": "\\351", "plain": "a\\nb"}.items():
+        (tmp_path / f"{name}.py").write_text(f'print("{literal}")\n', encoding="utf-8")
+    assert sorted(one.file for one in console_unicode.scan_console_unicode(tmp_path)) == ["hex.py", "named.py", "octal.py", "short.py"]

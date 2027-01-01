@@ -8,7 +8,8 @@ from pathlib import Path
 
 from .._core.corpus import iter_files_pruned
 from .._core.source import SourceReadError, code_text, read_source, spelled_out
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, not_ignored
+from .._core.visit_cache import facts_of_files
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, not_ignored
 
 __all__ = ["scan_column_no_write_path"]
 
@@ -106,17 +107,25 @@ def _select_names(text: str) -> set[str]:
     return names
 
 
-def _collect_sql_declarations(root: Path, sql_root: Path) -> tuple[dict[str, list[tuple[str, int, str]]], list[str]]:
-    """`{table: [(column, line, rel_path)]}` over every .sql file, plus each file's comment-stripped text."""
+def _sql_facts(path: Path) -> "tuple[dict[str, list[tuple[str, int]]], set[str], set[str]]":
+    """What one .sql file declares, the words of its statements that write, and of those that read."""
+    text = _strip_comments(path.read_text(encoding="utf-8", errors="replace"))
+    return {table: list(columns) for table, columns in _declared_columns(text).items()}, _written_names([text]), _select_names(text)
+
+
+def _collect_sql_declarations(root: Path, sql_root: Path) -> tuple[dict[str, list[tuple[str, int, str]]], set[str], set[str]]:
+    """`{table: [(column, line, rel_path)]}` over every .sql file, the words of the statements that write, and of those that read."""
     declarations: dict[str, list[tuple[str, int, str]]] = {}
-    sql_texts: list[str] = []
-    for path in not_ignored(sql_root, iter_files_pruned(sql_root, (".sql",))):
-        text = _strip_comments(path.read_text(encoding="utf-8", errors="replace"))
-        sql_texts.append(text)
-        for table, columns in _declared_columns(text).items():
+    written: set[str] = set()
+    read: set[str] = set()
+    files = not_ignored(sql_root, iter_files_pruned(sql_root, (".sql",)))
+    for path, (declared, writes, reads) in zip(files, facts_of_files(files, _sql_facts, sql_root)):
+        written |= writes
+        read |= reads
+        for table, columns in declared.items():
             for column, line in columns:
-                declarations.setdefault(table, []).append((column, line, path.relative_to(root).as_posix()))
-    return declarations, sql_texts
+                declarations.setdefault(table, []).append((column, line, _rel(path, root)))
+    return declarations, written, read
 
 
 def _statements(source: str, tree: ast.Module) -> list[str]:
@@ -142,20 +151,23 @@ def _position(node: ast.expr) -> "dict[str, int]":
     return {"lineno": node.lineno, "col_offset": node.col_offset, "end_lineno": node.end_lineno or node.lineno, "end_col_offset": node.end_col_offset or 0}
 
 
-def _collect_py_corpus(root: Path, exclude_dirs: frozenset[str]) -> tuple[list[str], set[str]]:
-    """Every .py source text under root without its comments and docstrings (they write and read nothing), plus the names read by a SELECT in it."""
-    corpus: list[str] = []
+def _python_words(root: Path, exclude_dirs: frozenset[str]) -> tuple[set[str], set[str]]:
+    """The words of the statements in the .py files that write, and of those that read. Comments and docstrings do neither."""
+    written: set[str] = set()
     read_names: set[str] = set()
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         try:
             source = read_source(py)  # decoded as the tree is, so that the positions of the one fit the other
         except SourceReadError:
             source = py.read_text(encoding="utf-8", errors="replace")
         tree = _safe_parse(py)
         text = spelled_out(source) if tree is None else ";".join(_statements(source, tree))
-        corpus.append(text)
+        written.update(_written_names([text]))
         read_names.update(_select_names(text))
-    return corpus, read_names
+
+    each_py_file(root, exclude_dirs, visit)
+    return written, read_names
 
 
 def _findings_for_unwritten(
@@ -210,13 +222,9 @@ def scan_column_no_write_path(
     if not sql_root.is_dir():
         return []
 
-    declarations, sql_texts = _collect_sql_declarations(root, sql_root)
+    declarations, sql_written, sql_read = _collect_sql_declarations(root, sql_root)
     if not declarations:
         return []
 
-    py_corpus, read_names = _collect_py_corpus(root, exclude_dirs)
-    for text in sql_texts:
-        read_names.update(_select_names(text))
-
-    written = _written_names(sql_texts + py_corpus)
-    return _findings_for_unwritten(root, declarations, written, read_names)
+    written, read_names = _python_words(root, exclude_dirs)
+    return _findings_for_unwritten(root, declarations, sql_written | written, sql_read | read_names)

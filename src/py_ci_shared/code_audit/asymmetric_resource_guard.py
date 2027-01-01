@@ -4,7 +4,8 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse
+from .._core.node_index import nodes_of
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["DEFAULT_GUARDABLE_OP_SUFFIXES", "DEFAULT_GUARD_ATTR_NAMES", "DEFAULT_GUARD_CALL_NAMES", "scan_asymmetric_resource_guard"]
 
@@ -172,16 +173,18 @@ def scan_asymmetric_resource_guard(
     every real invocation, not a subtle correctness drift).
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
 
-        for cls in walk_tree(tree):
-            if not isinstance(cls, ast.ClassDef):
-                continue
+        for cls in nodes_of(tree, ast.ClassDef):
+            blocks = nodes_of(cls, ast.With, ast.AsyncWith)
+            if not any(_is_guard_context_expr(item.context_expr, guard_call_names, guard_attr_names) for block in blocks for item in block.items):
+                continue  # nothing of the class is guarded, so no method of it lacks what another one has
             methods = [n for n in cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
             shape_uses: dict[str, list[tuple[str, bool, ast.Call]]] = {}
             for method in methods:
@@ -215,4 +218,6 @@ def scan_asymmetric_resource_guard(
                         "usually doesn't)."
                     ),
                 ))
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

@@ -32,8 +32,8 @@ from typing import Any, Optional, Union
 
 from ._core import Baseline, Finding, SourceError, UnparsedFilesError, iter_files, read_source, relative_posix
 from ._core.errors import EmptyScanError
-from ._toml_compat import tomllib
 from ._core.shared_helpers import normalize_distribution_name as _norm
+from ._core.documents import toml_of
 
 __all__ = [
     "RULE_MISSING",
@@ -184,7 +184,7 @@ def _findings_for(rel: str, pyproject: "dict[str, Any]", lock: "dict[str, Any]")
 def _load(path: Path, base: Path, unparsed: "list[str]") -> "Optional[dict[str, Any]]":
     """The data of a TOML file; ``None`` for one that cannot be read or parsed, which is then named in *unparsed*."""
     try:
-        data: "dict[str, Any]" = tomllib.loads(read_source(path))
+        data: "dict[str, Any]" = toml_of(read_source(path))
     except (SourceError, ValueError) as exc:  # best-effort: the caller raises for every file named here
         unparsed.append(f"{relative_posix(path, base)}: {exc}")
         return None

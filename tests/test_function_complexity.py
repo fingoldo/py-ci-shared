@@ -118,14 +118,13 @@ def test_a_corrupt_baseline_is_named_unreadable_not_a_json_traceback(tmp_path, r
         assert_complexity_does_not_grow(files, tmp_path, baseline, limit=25, min_functions=3, refresh=refresh)
 
 
-def test_def_lines_name_nested_functions_and_classes_as_the_recursive_walk_did():
+def test_the_measured_keys_name_nested_functions_and_classes_as_a_recursive_walk_does(tmp_path):
     import ast
     import textwrap
 
     from py_ci_shared._core import child_nodes
-    from py_ci_shared.function_complexity import _def_lines
 
-    tree = ast.parse(textwrap.dedent("""
+    source = textwrap.dedent("""
             def top():
                 def inner():
                     class Local:
@@ -146,7 +145,9 @@ def test_def_lines_name_nested_functions_and_classes_as_the_recursive_walk_did()
             if True:
                 def conditional():
                     pass
-            """))
+            """)
+    (tmp_path / "m.py").write_text(source, encoding="utf-8")
+    tree = ast.parse(source)
 
     def reference(node, prefix, out):
         for child in child_nodes(node):
@@ -162,18 +163,5 @@ def test_def_lines_name_nested_functions_and_classes_as_the_recursive_walk_did()
     expected: dict = {}
     reference(tree, "", expected)
     assert len(expected) == 7
-    assert _def_lines(tree, "m.py") == expected
-
-
-def test_def_lines_do_not_visit_expressions(monkeypatch):
-    """A def sits in a statement block; walking every expression node of every file cost 9.9 s CPU on mlframe's source (1.3 s now)."""
-    import ast
-
-    from py_ci_shared import function_complexity
-
-    def banned(node):
-        raise AssertionError("an expression node was visited")
-
-    monkeypatch.setattr(function_complexity, "child_nodes", banned, raising=False)
-    tree = ast.parse("x = [i + j * k for i in range(3) for j in range(3) for k in range(3)]\n\n\ndef f():\n    return x\n")
-    assert function_complexity._def_lines(tree, "m.py") == {4: "m.py::f"}
+    values, keys = function_complexities([tmp_path / "m.py"], tmp_path, limit=0)
+    assert keys == set(expected.values()) == set(values)

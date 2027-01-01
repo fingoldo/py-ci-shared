@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import CoreError
-from ._toml_compat import tomllib
+from ._core.documents import toml_of
 from .version_tag_currency import is_release_tag
 
 __all__ = ["Waiver", "load_waivers", "waived_allowance"]
@@ -29,7 +29,7 @@ class Waiver:
 
 def load_waivers(path: PathLike) -> dict[str, Waiver]:
     """The ``[[waiver]]`` tables of ``path`` by consumer name; a missing key, a bad date or a non-release ``oldest`` is a ``CoreError``."""
-    data = tomllib.loads(Path(path).read_text(encoding="utf-8"))
+    data = toml_of(Path(path).read_text(encoding="utf-8"))
     out: dict[str, Waiver] = {}
     for row in data.get("waiver", []):
         try:

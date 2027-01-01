@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 from pathlib import Path
 
 import pytest
@@ -176,3 +177,12 @@ def test_a_corpus_inside_the_parse_budget_keeps_plain_parsed_files(tmp_path, mon
     monkeypatch.setenv("PY_CI_SHARED_PARSE_CACHE_MB", "512")
     result = scan_python(tmp_path)
     assert result.files and not any(isinstance(f, LazyParsedFile) for f in result.files)
+
+
+def test_the_words_of_a_file_are_those_that_python_reads(tmp_path):
+    from py_ci_shared._core.source import words_of
+
+    source = "import os  # a comment\nname = 'text\\nof it'\n"
+    assert {"import", "os", "comment", "text", "of", "it"} <= words_of(ast.parse(source), source)
+    source = "\ufb01le = 1\n"  # the ligature is the same name as ``file``
+    assert "file" in words_of(ast.parse(source), source)

@@ -38,7 +38,7 @@ from typing import Optional, Union
 
 from ._core import DEFAULT_EXCLUDE, ImportAliases, child_nodes, relative_posix
 from ._core.node_index import nodes_of, walk as _fast_walk
-from ._core.source import source_segment, spelled_out
+from ._core.source import resolve_cached, source_segment, spelled_out
 from ._text_ratchet import is_test_path
 from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.scan import ParsedFile, ScanResult
@@ -129,7 +129,7 @@ def _mentions_snapshot_source(node: ast.AST, aliases: ImportAliases) -> bool:
 
 
 def _bound_names(target: ast.AST) -> Iterator[str]:
-    for sub in _fast_walk(target):
+    for sub in nodes_of(target, ast.Name):
         if isinstance(sub, ast.Name):
             yield sub.id
 
@@ -137,7 +137,7 @@ def _bound_names(target: ast.AST) -> Iterator[str]:
 def _snapshots(scope: ast.AST, aliases: ImportAliases) -> set[str]:
     """Names bound in *scope* from a ``sys.modules`` or module-``__dict__`` read."""
     out: set[str] = set()
-    for sub in _fast_walk(scope):
+    for sub in nodes_of(scope, ast.Assign, ast.AnnAssign, ast.NamedExpr):
         if isinstance(sub, ast.Assign) and _mentions_snapshot_source(sub.value, aliases):
             for target in sub.targets:
                 out.update(_bound_names(target))
@@ -218,7 +218,7 @@ def _fixture_flags(func: _FuncDef, aliases: Optional[ImportAliases] = None) -> "
 def _usefixtures(decorators: "list[ast.expr]", aliases: ImportAliases) -> set[str]:
     out: set[str] = set()
     for dec in decorators:
-        for sub in _fast_walk(dec):
+        for sub in nodes_of(dec, ast.Call):
             if isinstance(sub, ast.Call) and (aliases.qualified_name(sub) or "").endswith("mark.usefixtures"):
                 out.update(a.value for a in sub.args if isinstance(a, ast.Constant) and isinstance(a.value, str))
     return out
@@ -246,7 +246,7 @@ def _conftest_fixtures(parsed_by_path: "dict[Path, tuple[ast.Module, ImportAlias
                 if is_fixture and restores.has_restore(node):
                     scope.restoring.add(node.name)
                     scope.autouse = scope.autouse or is_autouse
-        out[path.parent.resolve()] = scope
+        out[resolve_cached(path.parent)] = scope
     return out
 
 
@@ -289,7 +289,7 @@ def _dir_fixtures(path: Path, root: Path, conftests: "dict[Path, _FixtureScope]"
     """Restoring fixtures visible from the conftest files between *path*'s directory and *root*, and whether one is autouse."""
     visible: set[str] = set()
     dir_autouse = False
-    here = path.resolve().parent
+    here = resolve_cached(path).parent
     while True:
         scope = conftests.get(here)
         if scope is not None:
@@ -381,7 +381,7 @@ def _find_check(
     min_files: int = 0,
     allow_unparsed: bool = False,
 ) -> FileCheck:
-    exempt = set(stub_only_files)
+    exempt = frozenset(stub_only_files)
     singletons = tuple(singleton_modules)
     conftests: "dict[Path, _FixtureScope]" = {}
     # sites the file does not pair itself, with the fixtures they request: a conftest above, read at any point of the walk, can still pair them
@@ -449,7 +449,7 @@ def find_reloads_in_code(roots: Iterable[Path], repo_root: Path, *, allowed: Ite
 
 def _reloads_check(roots: Iterable[Path], repo_root: Path, *, allowed: Iterable["tuple[str, Union[int, str]]"] = (), allow_unparsed: bool = False) -> FileCheck:
     """The check whose ``finish`` returns ``(sites, parsed file count)``; each root is a corpus of its own."""
-    ok = {tuple(entry) for entry in allowed}
+    ok = frozenset(tuple(entry) for entry in allowed)
     parts: "list[tuple[list[ReloadSite], list[str], list[ScanResult]]]" = []
 
     def corpus(root: Path) -> FileCheck:

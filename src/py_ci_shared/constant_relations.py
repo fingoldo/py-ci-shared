@@ -54,6 +54,7 @@ from typing import Any, Callable, Optional, Union
 from ._toml_compat import tomllib
 from ._core.node_index import dotted_name
 from ._core.source import parse_expression
+from ._core.documents import toml_of
 
 __all__ = [
     "Relation",
@@ -99,7 +100,7 @@ class Relation:
 
 def load_relations(registry: Path) -> list[Relation]:
     """The relations of a TOML registry (see the module docstring). A relation without ``check`` or ``reason`` raises."""
-    doc = tomllib.loads(Path(registry).read_text(encoding="utf-8-sig"))
+    doc = toml_of(Path(registry).read_text(encoding="utf-8-sig"))
     names = doc.get("names", {})
     if not isinstance(names, dict) or not all(isinstance(v, str) for v in names.values()):
         raise RelationError(f"{registry}: [names] must map names to reference strings")
@@ -201,7 +202,7 @@ def resolve_reference(ref: str, *, root: Optional[Path] = None) -> Any:
                 if not isinstance(text, str):
                     raise RelationError(f"{ref}: {target} is a {type(text).__name__}, not a TOML string")
             try:
-                doc = tomllib.loads(text)
+                doc = toml_of(text)
             except tomllib.TOMLDecodeError as exc:
                 raise RelationError(f"{ref}: not valid TOML: {exc}") from exc
             return _toml_key(doc, key, ref)

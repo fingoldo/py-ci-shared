@@ -23,6 +23,7 @@ Usage::
 """
 
 from __future__ import annotations
+from ._core.node_index import nodes_of
 from ._core.scan import unparsed_listing
 from ._core.outcome import entries_word
 
@@ -31,7 +32,6 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from ._core import DEFAULT_EXCLUDE, ImportAliases, iter_files
-from ._core.node_index import walk as _fast_walk
 from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.scan import ParsedFile, ScanResult
 from typing import Any
@@ -46,7 +46,7 @@ def imported_names(tree: ast.AST) -> list[str]:
     ``importlib.import_module("X")`` / ``__import__("X")``; relative imports are skipped."""
     out: list[str] = []
     aliases = ImportAliases.from_tree(tree)
-    for node in _fast_walk(tree):
+    for node in nodes_of(tree, ast.Import, ast.ImportFrom, ast.Call):
         if isinstance(node, ast.Import):
             out.extend(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.level == 0:

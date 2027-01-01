@@ -45,6 +45,7 @@ from ._core.shared_helpers import normalize_distribution_name, shell_tokens
 from ._core import SourceParseError, SourceReadError, read_source, relative_posix
 from ._shell_blocks import same_mapping
 from ._core.shared_helpers import line_containing
+from ._core.documents import toml_of
 
 __all__ = [
     "PyprojectParseError",
@@ -270,7 +271,7 @@ def _load_toml(path: Path) -> dict[str, Any]:
 
     text = read_source(path)
     try:
-        data: dict[str, Any] = tomllib.loads(text)
+        data: dict[str, Any] = toml_of(text)
     except tomllib.TOMLDecodeError as exc:
         raise PyprojectParseError(path, f"not valid TOML: {exc}", getattr(exc, "lineno", None)) from exc
     return data

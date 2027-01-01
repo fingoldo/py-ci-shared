@@ -38,6 +38,7 @@ from typing import Any, Optional, Union
 
 from ._core import CoreError, Finding, read_source
 from ._core.git import git_output, run_git
+from ._core.documents import toml_of
 from ._toml_compat import tomllib
 
 logger = logging.getLogger(__name__)
@@ -182,7 +183,7 @@ def _configured(repo: Path) -> dict[str, Any]:
     pyproject = repo / "pyproject.toml"
     if not pyproject.is_file():
         return {}
-    data = tomllib.loads(read_source(pyproject))
+    data = toml_of(read_source(pyproject))
     table = data.get("tool", {}).get("py_ci_shared", {}).get("gates", {}).get("commit_metadata", {})
     return table if isinstance(table, dict) else {}
 

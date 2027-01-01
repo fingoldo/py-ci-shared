@@ -23,10 +23,11 @@ from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import Finding, ParsedFile, ScanResult, iter_files, read_text_if_not_binary, relative_posix
+from ._core import Finding, ScanResult, iter_files, read_text_if_not_binary, relative_posix
 from ._dart_source import _strip_comments
 from ._gate_run import enforce_findings
-from .comment_repo_paths import _EMPTY_TREE
+from ._core.visit_cache import facts_of_files
+from ._gate_report import text_scan_result
 
 __all__ = ["GENERATED", "REFRESH_FLAG", "RULE", "assert_library_files_are_reached", "find_unreached_library_files", "reached_source_text"]
 
@@ -51,31 +52,35 @@ def _targets(rel: str, text: str, package: str) -> Iterator[str]:
                 yield posixpath.normpath(posixpath.join(posixpath.dirname(rel), address))
 
 
-def _walk(root: Path, entries: Sequence[str], use_git: Optional[bool]) -> tuple[dict[str, str], set[str]]:
-    """Every file under ``lib/`` with its text, and those that an entry reaches."""
-    files = {relative_posix(p, root): p for p in iter_files(root, ("*.dart",), use_git=use_git)}
-    texts = {rel: read_text_if_not_binary(path) or "" for rel, path in files.items() if rel.startswith("lib/")}
+def _walk(root: Path, entries: Sequence[str], use_git: Optional[bool]) -> tuple[dict[str, Path], set[str]]:
+    """Every file under ``lib/`` by its relative name, and the names of those that an entry reaches."""
+    named = ((relative_posix(path, root), path) for path in iter_files(root, ("*.dart",), use_git=use_git))
+    files = {rel: path for rel, path in named if rel.startswith("lib/")}
     spec = root / "pubspec.yaml"
     name = _NAME.search(spec.read_text(encoding="utf-8-sig")) if spec.is_file() else None
-    starts = list(entries) or [rel for rel in texts if _MAIN.fullmatch(rel)] or [rel for rel in texts if rel.count("/") == 1]
-    if "lib/main.dart" not in texts and not entries:
-        starts = [rel for rel in texts if rel.count("/") == 1]
+    package = name.group(1) if name else ""
+    named_by = facts_of_files(
+        list(files.values()), lambda path: tuple(dict.fromkeys(_targets(relative_posix(path, root), read_text_if_not_binary(path) or "", package))), root
+    )
+    targets = dict(zip(files, named_by))
+    starts = list(entries) or [rel for rel in files if _MAIN.fullmatch(rel)] or [rel for rel in files if rel.count("/") == 1]
+    if "lib/main.dart" not in files and not entries:
+        starts = [rel for rel in files if rel.count("/") == 1]
     reached: set[str] = set()
     while starts:
         rel = starts.pop()
-        if rel in reached or rel not in texts:
+        if rel in reached or rel not in files:
             continue
         reached.add(rel)
-        starts.extend(_targets(rel, texts[rel], name.group(1) if name else ""))
-    return texts, reached
+        starts.extend(targets[rel])
+    return files, reached
 
 
 def _scan(root: Path, entries: Sequence[str], use_git: Optional[bool]) -> tuple[list[Finding], ScanResult]:
-    texts, reached = _walk(root, entries, use_git)
-    scan = ScanResult(root=root, min_files=0)
-    scan.files.extend(ParsedFile(root / rel, rel, _EMPTY_TREE, "") for rel in sorted(reached))
+    files, reached = _walk(root, entries, use_git)
+    scan = text_scan_result(root, sorted(reached), [])
     message = "is reached from no entry of the app: connect it, or delete it with its texts and tests"
-    dead = sorted(rel for rel in texts if rel not in reached and not rel.endswith(GENERATED))
+    dead = sorted(rel for rel in files if rel not in reached and not rel.endswith(GENERATED))
     return [Finding(rel, 1, RULE, message, key=f"{RULE}::{rel}") for rel in dead], scan
 
 
@@ -86,8 +91,8 @@ def find_unreached_library_files(package_root: Union[str, Path], *, entries: Seq
 
 def reached_source_text(package_root: Union[str, Path], *, entries: Sequence[str] = (), use_git: Optional[bool] = None) -> str:
     """The text of every reached file under ``lib/``, in the order of their names."""
-    texts, reached = _walk(Path(package_root), entries, use_git)
-    return "\n".join(texts[rel] for rel in sorted(reached))
+    files, reached = _walk(Path(package_root), entries, use_git)
+    return "\n".join(read_text_if_not_binary(files[rel]) or "" for rel in sorted(reached))
 
 
 def assert_library_files_are_reached(

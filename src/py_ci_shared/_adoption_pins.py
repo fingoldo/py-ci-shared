@@ -12,6 +12,7 @@ from typing import Any, Optional, Union
 import logging
 
 from ._core import CoreError, iter_files, read_source
+from ._core.documents import toml_of
 from ._adoption_pin_comments import COMMENT_TAG, with_comments
 from ._shell_blocks import value_beside
 from ._toml_compat import tomllib
@@ -133,7 +134,7 @@ def _pyproject_pins(path: Path, root: Path) -> list[Pin]:
     rel = _rel(path, root)
     text = read_source(path)
     try:
-        data = tomllib.loads(text)
+        data = toml_of(text)
     except tomllib.TOMLDecodeError as exc:
         logger.warning("pyproject.toml is not valid TOML, its pins are not checked: %s", type(exc).__name__)
         return []
@@ -190,7 +191,7 @@ def _uv_lock_pins(path: Path, root: Path) -> list[Pin]:
     rel = _rel(path, root)
     text = read_source(path)
     try:
-        data = tomllib.loads(text)
+        data = toml_of(text)
     except tomllib.TOMLDecodeError as exc:
         logger.warning("uv.lock is not valid TOML, its pins are not checked: %s", type(exc).__name__)
         return []

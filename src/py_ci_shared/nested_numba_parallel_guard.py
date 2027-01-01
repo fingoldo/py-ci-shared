@@ -47,7 +47,7 @@ from typing import Optional, Union
 
 from ._core.packed import LateDict
 from ._core.node_index import nodes_of
-from ._core import Baseline, Finding, ImportAliases, walk
+from ._core import Baseline, Finding, ImportAliases
 from ._core.markers import has_marker, own_lines
 from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.scan import ParsedFile, ScanResult
@@ -85,14 +85,18 @@ def _is_kernel(fn: "ast.FunctionDef | ast.AsyncFunctionDef", aliases: ImportAlia
     return any(isinstance(d, ast.Call) and aliases.is_called(d, _JIT_NAMES) and _is_parallel_true(d) for d in fn.decorator_list)
 
 
+def _is_guard(node: "ast.With | ast.AsyncWith", guard: str, aliases: ImportAliases) -> bool:
+    return any(isinstance(i.context_expr, ast.Call) and aliases.is_called(i.context_expr, guard) for i in node.items)
+
+
 def _guarded_calls(fn: ast.AST, guard: str, aliases: ImportAliases) -> "set[int]":
     """``id()`` of every call lexically inside a ``with <guard>():`` block of *fn*."""
     out: "set[int]" = set()
-    for node in walk(fn):
+    for node in nodes_of(fn, ast.With, ast.AsyncWith):
         if not isinstance(node, (ast.With, ast.AsyncWith)):
             continue
-        if any(isinstance(i.context_expr, ast.Call) and aliases.is_called(i.context_expr, guard) for i in node.items):
-            out.update(id(c) for c in walk(node) if isinstance(c, ast.Call))
+        if _is_guard(node, guard, aliases):
+            out.update(id(c) for c in nodes_of(node, ast.Call))
     return out
 
 
@@ -104,19 +108,18 @@ def _joblib_threads(call: ast.Call) -> bool:
 
 
 def _pool_rule(call: ast.Call, aliases: ImportAliases, any_backend: bool = False, fan_out: "frozenset[str]" = frozenset()) -> Optional[str]:
-    if aliases.is_called(call, _EXECUTORS):
+    names = aliases.called_names(call)
+    if not _EXECUTORS.isdisjoint(names):
         return RULE_EXECUTOR
-    if aliases.is_called(call, "Thread"):
+    if "Thread" in names:
         return RULE_THREAD
-    if fan_out and aliases.is_called(call, fan_out):
+    if not fan_out.isdisjoint(names):
         return RULE_JOBLIB
-    return RULE_JOBLIB if aliases.is_called(call, "Parallel") and (any_backend or _joblib_threads(call)) else None
+    return RULE_JOBLIB if "Parallel" in names and (any_backend or _joblib_threads(call)) else None
 
 
-def _callees(fn: ast.AST, guard: str, aliases: ImportAliases, argument_callees: bool = True) -> "set[str]":
-    """Names called in *fn* outside the guard, plus bare names handed to any call (`pool.map(work, xs)`, `Thread(target=work)`, `delayed(work)`): a pool worker calls them."""
-    guarded = _guarded_calls(fn, guard, aliases)
-    calls = [c for c in walk(fn) if isinstance(c, ast.Call)]
+def _callees(calls: "list[ast.Call]", guarded: "set[int]", aliases: ImportAliases, argument_callees: bool = True) -> "set[str]":
+    """Names called by *calls* outside the guard, plus bare names handed to any call (`pool.map(work, xs)`, `Thread(target=work)`, `delayed(work)`): a pool worker calls them."""
     out = {name for c in calls if id(c) not in guarded for name in aliases.defined_names(c)}
     for c in calls:
         if not argument_callees and not aliases.is_called(c, "delayed"):
@@ -148,22 +151,25 @@ class _Graph:
     pools: "list[tuple[str, str, int, str]]" = field(default_factory=list)
 
     def add_function(
-        self, rel: str, fn: "ast.FunctionDef | ast.AsyncFunctionDef", tables: "dict[str, set[str]]", lines: "list[str]", aliases: ImportAliases
+        self, rel: str, fn: "ast.FunctionDef | ast.AsyncFunctionDef", tables: "dict[str, set[str]]", lines: "list[str]", aliases: ImportAliases, guards: bool, pools: bool
     ) -> None:
+        """*guards*: whether the module has a guard block at all; *pools*: whether it names anything that starts a pool."""
         self.where.setdefault(fn.name, []).append(rel)
-        edges = _callees(fn, self.guard, aliases, self.argument_callees)
-        if not _guarded_calls(fn, self.guard, aliases):
-            mentioned = {n.id for n in walk(fn) if isinstance(n, ast.Name)}
+        calls = [node for node in nodes_of(fn, ast.Call) if isinstance(node, ast.Call)]
+        guarded = _guarded_calls(fn, self.guard, aliases) if guards else set()
+        edges = _callees(calls, guarded, aliases, self.argument_callees)
+        if tables and not guarded:
+            mentioned = {n.id for n in nodes_of(fn, ast.Name) if isinstance(n, ast.Name)}
             for table, members in tables.items():
                 if table in mentioned:
                     edges |= members
         self.calls[(rel, fn.name)] = edges
         if _is_kernel(fn, aliases):
             self.kernels.add(fn.name)
-        for call in walk(fn):
-            rule = _pool_rule(call, aliases, self.any_backend, self.fan_out) if isinstance(call, ast.Call) else None
+        for call in calls if pools else ():
+            rule = _pool_rule(call, aliases, self.any_backend, self.fan_out)
             if rule is not None and not any(has_marker(lines, MARKER, *own_lines(n)) for n in (call, fn)):
-                self.pools.append((rel, fn.name, call.lineno, rule))  # type: ignore[attr-defined]
+                self.pools.append((rel, fn.name, call.lineno, rule))
 
     def reachable(self, rel: str, name: str, depth: int) -> "dict[str, str]":
         """``{kernel: hop trail}`` of every kernel an unguarded path from this function reaches within *depth* hops."""
@@ -191,9 +197,10 @@ def _add_module(graph: _Graph, parsed: ParsedFile, skip_dirs: "frozenset[str]") 
         return
     tables = _dispatch_tables(parsed.tree)
     lines, aliases = parsed.lines, ImportAliases.from_tree(parsed.tree)
+    guards = any(_is_guard(node, graph.guard, aliases) for node in nodes_of(parsed.tree, ast.With, ast.AsyncWith))
+    pools = not parsed.words.isdisjoint(_EXECUTORS | {"Thread", "Parallel"} | graph.fan_out)
     for node in nodes_of(parsed.tree, ast.FunctionDef, ast.AsyncFunctionDef):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            graph.add_function(parsed.rel, node, tables, lines, aliases)
+        graph.add_function(parsed.rel, node, tables, lines, aliases, guards, pools)
 
 
 def _path_findings(graph: _Graph, max_depth: int, allow: "frozenset[str]") -> "list[Finding]":

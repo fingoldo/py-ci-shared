@@ -6,10 +6,10 @@ import ast
 from pathlib import Path
 from collections.abc import Iterable
 
+from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
-from .._core.node_index import walk as walk_nodes
 from .._core.shared_helpers import argument, constant_of
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, is_line_exempt
 
 __all__ = ["scan_unguarded_optional_test_imports"]
 
@@ -28,7 +28,7 @@ def _importorskip_roots(stmt: ast.stmt, aliases: ImportAliases, tree: ast.Module
     """The top-level package names a statement guards with ``importorskip("<name>")``; a call inside a function does not run when the module is imported."""
     if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
         return set()
-    calls = [node for node in walk_nodes(stmt) if isinstance(node, ast.Call) and aliases.is_called(node, "importorskip")]
+    calls = [node for node in nodes_of(stmt, ast.Call) if isinstance(node, ast.Call) and aliases.is_called(node, "importorskip")]
     names = [constant_of(argument(call, 0, "modname"), tree) for call in calls]
     return {name.value.split(".")[0] for name in names if name is not None and isinstance(name.value, str)}
 
@@ -54,14 +54,15 @@ def scan_unguarded_optional_test_imports(
     """
     optional = frozenset(optional_modules)
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         if not py.name.startswith("test_"):
-            continue
+            return
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         aliases = ImportAliases.from_tree(tree)
         guarded: set[str] = set()
         for stmt in tree.body:
@@ -82,4 +83,6 @@ def scan_unguarded_optional_test_imports(
                     ),
                 )
             )
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

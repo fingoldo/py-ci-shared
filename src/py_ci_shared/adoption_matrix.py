@@ -60,6 +60,7 @@ from typing import Callable, Optional, Union
 from ._core import DEFAULT_EXCLUDE, CoreError, Finding, ImportAliases, iter_files, parse_text, read_source
 from ._core.git import GitError, git_text, run_git
 from ._core.inputs import utc_now
+from ._core.documents import toml_of
 from ._toml_compat import tomllib
 from .version_tag_currency import is_release_tag
 from ._consumers import checkout_age
@@ -227,7 +228,7 @@ def known_modules(package_dir: Optional[Path] = None) -> list[str]:
 
 def _config_modules(path: Path) -> list[str]:
     try:
-        data = tomllib.loads(read_source(path))
+        data = toml_of(read_source(path))
     except tomllib.TOMLDecodeError as exc:
         logger.warning("config is not valid TOML, its modules are not checked: %s", type(exc).__name__)
         return []
@@ -801,7 +802,7 @@ def render_markdown(reports: Sequence[RepoReport], *, modules: Optional[Iterable
 def load_repo_list(path: PathLike) -> list[tuple[str, Path]]:
     """``[(name, root)]`` from a TOML file: ``repos = [...]`` or ``[[repo]]`` tables; paths relative to the file."""
     p = Path(path)
-    data = tomllib.loads(read_source(p))
+    data = toml_of(read_source(p))
     out: list[tuple[str, Path]] = []
     for item in data.get("repos", []) or []:
         root = (p.parent / str(item)).resolve()

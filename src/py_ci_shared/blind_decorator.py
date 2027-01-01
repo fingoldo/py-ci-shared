@@ -24,6 +24,7 @@ import ast
 from pathlib import Path
 from typing import Optional, Union
 
+from ._core.node_index import nodes_of
 from ._core.scan import ParsedFile
 from ._core.gate_scan import findings_over
 from ._core.node_index import walk
@@ -67,7 +68,7 @@ def _decorator_problems(outer: ast.AST, aliases: ImportAliases) -> list[tuple[in
     targets = {target for _wrapper, target in wrappers}
     out = [
         (node.lineno, f"{node.value.id}.__name__ of the decorated callable: a partial has none, use getattr with a fallback")
-        for node in walk(outer)
+        for node in nodes_of(outer, ast.Attribute)
         if isinstance(node, ast.Attribute) and node.attr == "__name__" and isinstance(node.value, ast.Name) and node.value.id in targets
     ]
     if _asks_the_kind(outer):

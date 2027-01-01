@@ -9,7 +9,7 @@ from pathlib import Path
 from .._core.aliases import ImportAliases
 from .._core.node_index import nodes_of
 from .._core.shared_helpers import argument, constant_of
-from ._base import walk_tree, Finding, is_test_file, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import _rel, Finding, is_test_file, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, walk_nodes
 from .._core.vocabulary import BROAD_EXCEPTIONS
 
 __all__ = ["scan_raising_stub_swallowed"]
@@ -62,7 +62,7 @@ def _stub_names_that_raise(scope: ast.AST) -> set[str]:
     tainted all five, and the rule's single hit on a real repository was a false positive.
     """
     names: set[str] = set()
-    for node in walk_nodes(scope):
+    for node in nodes_of(scope, ast.FunctionDef, ast.AsyncFunctionDef):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node is not scope:
             if _raises_unconditionally(node):
                 names.add(node.name)
@@ -86,7 +86,7 @@ def _spy_style_assertions(func: ast.AST) -> bool:
     "never called", and asserts something adjacent. If the test asserts on the driving call's
     return value instead, the swallow is the behaviour under test.
     """
-    for node in walk_nodes(func):
+    for node in nodes_of(func, ast.Attribute):
         if isinstance(node, ast.Attribute) and (node.attr in ("called", "call_count", "call_args", "call_args_list") or node.attr.startswith("assert_")):
             return True
     return False
@@ -112,13 +112,11 @@ def _reraises(handler: ast.ExceptHandler) -> bool:
 def _swallowing_calls(tree: ast.AST) -> set[str]:
     """Names called inside a broad `except` that does not re-raise, in this production module."""
     swallowed: set[str] = set()
-    for node in walk_tree(tree):
-        if not isinstance(node, TRY_NODES):
-            continue
+    for node in nodes_of(tree, *TRY_NODES):
         if not any(_handler_is_broad(h) and not _reraises(h) for h in node.handlers):
             continue
         for stmt in node.body:
-            for sub in walk_nodes(stmt):
+            for sub in nodes_of(stmt, ast.Call):
                 if isinstance(sub, ast.Call):
                     target = sub.func
                     name = target.attr if isinstance(target, ast.Attribute) else getattr(target, "id", None)
@@ -146,7 +144,7 @@ def _patched_targets_of_raising_stubs(func: ast.AST, raising_stubs: set[str], tr
     """(patched attribute name, line) for every patch installing one of *raising_stubs*."""
     aliases = ImportAliases.from_tree(tree)
     out: list[tuple[str, int]] = []
-    for node in walk_nodes(func):
+    for node in nodes_of(func, ast.Call):
         if not isinstance(node, ast.Call) or not aliases.is_called(node, _PATCH_FUNCS) or not _installs_raiser(node, raising_stubs):
             continue
         attr = _patched_attr_of(node, tree)
@@ -169,19 +167,22 @@ def scan_raising_stub_swallowed(
     a spy rather than on the driving call's return value. A test that asserts on the return value
     is exercising the degradation path on purpose, which is the rule's main false positive.
     """
-    swallowed_in: dict[str, str] = {}  # a name that production calls inside a swallowing handler, and the first file that does
+    swallowing: "list[tuple[str, str]]" = []  # a name that production calls inside a swallowing handler, and the file
     stubs: "list[tuple[str, str, str, int, str]]" = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
-        rel = py.relative_to(root).as_posix()
+            return
+        rel = _rel(py, root)
         if not is_test_file(py, root):
-            for name in _swallowing_calls(tree):
-                swallowed_in[name] = min(rel, swallowed_in.get(name, rel))
-            continue
+            swallowing.extend((name, rel) for name in _swallowing_calls(tree))
+            return
         for func in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
             stubs.extend((func.name, attr, rel, line, _line_text(_read_src_lines(py), line)) for attr, line in _raising_stubs_of(func, tree))
+
+    each_py_file(root, exclude_dirs, visit)
+    swallowed_in = dict(sorted(swallowing, reverse=True))  # the first file of each name
     return [
         Finding(
             check="raising_stub_swallowed",

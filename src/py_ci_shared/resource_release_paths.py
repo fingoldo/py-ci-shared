@@ -40,12 +40,14 @@ from __future__ import annotations
 
 import ast
 from ._core.node_index import nodes_of
+from ._core.source import resolve_cached
 from ._core.unparse import unparse_stable
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 
-from ._core import ImportAliases, parse_file, relative_posix, scan_python
+from ._core import ImportAliases, ParsedFile, parse_file
 from ._core.node_index import walk as _fast_walk
+from ._core.perfile import collected_over
 
 __all__ = ["assert_released_on_every_path", "creates_resource", "find_unprotected_releases", "subjects"]
 
@@ -76,7 +78,7 @@ def creates_resource(tree: ast.AST, constructors: frozenset[str]) -> bool:
 def _release_calls(nodes: Iterable[ast.AST], release: str) -> Iterator[ast.Call]:
     """Every ``<receiver>.<release>(...)`` call under *nodes*, whatever its arguments (``dispose(close=False)``)."""
     for top in nodes:
-        for node in _fast_walk(top):
+        for node in nodes_of(top, ast.Call):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == release:
                 yield node
 
@@ -119,7 +121,7 @@ def subjects(files: Iterable[Path], constructors: Iterable[str]) -> list[Path]:
     """The files this check applies to: those that construct one of the resources. Unparsable files are left out
     here; :func:`assert_released_on_every_path` reports them."""
     wanted = frozenset(constructors)
-    return [f.path for f in scan_python([Path(p) for p in files]) if creates_resource(f.tree, wanted)]
+    return collected_over([Path(p) for p in files], lambda f: [f.path] if creates_resource(f.tree, wanted) else [])[0]
 
 
 def assert_released_on_every_path(
@@ -140,9 +142,12 @@ def assert_released_on_every_path(
     import pytest
 
     wanted = frozenset(constructors)
-    ignored = {Path(p).resolve() for p in ignore}
-    scan = scan_python([Path(p) for p in files if Path(p).resolve() not in ignored], root=repo_root)
-    applicable = [f for f in scan if creates_resource(f.tree, wanted)]
+    ignored = {resolve_cached(p) for p in ignore}
+
+    def of_file(parsed: ParsedFile) -> list[tuple[str, list[int]]]:
+        return [(parsed.rel, _unprotected_lines(parsed.tree, release))] if creates_resource(parsed.tree, wanted) else []
+
+    applicable, scan = collected_over([Path(p) for p in files if resolve_cached(p) not in ignored], of_file, root=repo_root)
 
     problems: list[str] = [
         f"{p.rel}:{p.line}: {p.kind}: {p.message} - whether it releases what it constructs was not checked" for p in (() if allow_unparsed else scan.unparsed)
@@ -154,11 +159,10 @@ def assert_released_on_every_path(
             f"nothing."
         )
 
-    for parsed in applicable:
-        lines = _unprotected_lines(parsed.tree, release)
+    for rel, lines in applicable:
         if lines:
             problems.append(
-                f"{relative_posix(parsed.path, repo_root)} calls .{release}() at line(s) {lines} but from no `finally` or `with`: "
+                f"{rel} calls .{release}() at line(s) {lines} but from no `finally` or `with`: "
                 f"a raise before that point leaks the resource for the lifetime of the process (success path only)"
             )
 

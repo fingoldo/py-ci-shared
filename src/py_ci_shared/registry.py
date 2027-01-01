@@ -31,6 +31,7 @@ import pkgutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
+from ._core.documents import toml_of
 
 __all__ = [
     "GATES",
@@ -78,6 +79,9 @@ class GateSpec:
 
 # Modules that are not part of the public surface: the package plumbing and the private helpers of other modules.
 INTERNAL_MODULES: dict[str, str] = {
+    "_effect_helpers": "private part of the effect gates: what the helper modules of a suite hold for its tests, put together from what each file tells",
+    "_gate_examples": "private part of gate_rules: the scans of a repository of which no test shows that they find something",
+    "_repeated_work": "private part of the pytest plugin: watches the gates of a repository for calls that repeat an earlier one",
     "host_gate_lock": "host-wide FIFO gate lock wrapped around heavy pre-push hooks; a CLI tool, not a gate; the standalone host-gate-lock package in packages/ is its byte-for-byte copy",
     "host_load": "live commit headroom and busy-core readings that size pytest workers and gate the heavy hooks",
     "_adoption_pin_comments": "private part of adoption_matrix: reads the trailing vX.Y.Z comment of a py-ci-shared pin line",
@@ -102,7 +106,9 @@ INTERNAL_MODULES: dict[str, str] = {
     "_pytest_config": "private part of the CI install gates: which configuration, test files and conftests a pytest command line loads",
     "_pytest_workers": "private part of pytest_plugin: the worker count a run with no -n gets from free RAM, and its environment overrides",
     "_gate_report": "the shared scan-and-report plumbing of the single-rule gates",
+    "_own_gates": "private part of pytest_plugin: finds the gates of a repository and holds them to gate_rules and the budgets",
     "_import_graph": "private part of optional_imports_guarded and the CI install gates: which files a start loads and which packages it needs, declared extras",
+    "_import_guard_values": "private part of _import_guards: what an expression of an import guard is worth in one environment",
     "_import_guards": "private part of optional_imports_guarded and the CI install gates: which imports of a file run in which environment",
     "_import_names": "which distribution an import name belongs to, for optional_imports_guarded and the CI install gates",
     "_gate_run": "the shared assert_* tail of the AST gates",
@@ -140,9 +146,8 @@ REGISTRY_FILE = Path(__file__).resolve().parent / "registry.toml"
 
 def load_gates(path: Path = REGISTRY_FILE) -> tuple[GateSpec, ...]:
     """The specs in *path* (``registry.toml`` shipped next to this module), in file order."""
-    from ._toml_compat import tomllib
 
-    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    data = toml_of(path.read_text(encoding="utf-8"))
     return tuple(
         GateSpec(
             name=g["name"],

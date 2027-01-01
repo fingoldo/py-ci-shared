@@ -20,11 +20,11 @@ from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import Finding, ParsedFile, ScanResult, iter_files, relative_posix
+from ._core import Finding, ScanResult, iter_files, relative_posix
 from ._core.source import text_lines
 from ._core.outcome import add_note
 from ._gate_run import enforce_findings
-from .comment_repo_paths import _EMPTY_TREE
+from ._gate_report import facts_of_texts, text_scan_result
 
 __all__ = ["PRODUCT_FLAGS", "REFRESH_FLAG", "assert_command_parity", "find_command_differences"]
 
@@ -88,33 +88,33 @@ def _builds(text: str) -> Iterator[tuple[int, str, frozenset[str]]]:
                 yield line, m.group(1), _flags(m.group(2))
 
 
-def _families(rel: str, text: str, families: Mapping[str, Sequence[str]]) -> Iterator[Finding]:
+def _families(rel: str, text: str, families: "tuple[tuple[str, tuple[str, ...]], ...]") -> Iterator[Finding]:
     for line, whole, excused in _lines(text) if families else ():
-        for pattern, parts in families.items():
+        for pattern, parts in families:
             missing = [p for p in parts if p not in whole]
             if missing and not excused and re.search(pattern, whole):
                 yield Finding(rel, line, RULE, f"a command that matches `{pattern}` lacks {', '.join(missing)}", key=f"{RULE}::{rel}::{pattern}")
 
 
 def _scan(root: Path, reference: str, families: Mapping[str, Sequence[str]], use_git: Optional[bool]) -> tuple[list[Finding], ScanResult, bool]:
-    scan = ScanResult(root=root, min_files=0)
+    unread = ScanResult(root=root, min_files=0)
     source = root / reference
     wanted: dict[str, frozenset[str]] = {}
-    for _, target, flags in _builds(scan.text_of(source, reference) or "") if source.is_file() else ():
+    for _, target, flags in _builds(unread.text_of(source, reference) or "") if source.is_file() else ():
         wanted.setdefault(target, flags)
+    named = ((path, relative_posix(path, root)) for path in iter_files(root, _MAY_HOLD_COMMANDS, use_git=use_git))
+    files = [path for path, rel in named if not (rel.startswith(HISTORY) or rel == reference or _IS_TEST.search(rel))]
+    parts = tuple((pattern, tuple(needed)) for pattern, needed in families.items())
+    commands, problems = facts_of_texts(files, lambda rel, text: (list(_families(rel, text, parts)), list(_builds(text)) if "build" in text else []), root)
     findings: list[Finding] = []
-    for path in iter_files(root, _MAY_HOLD_COMMANDS, use_git=use_git):
-        rel = relative_posix(path, root)
-        text = None if rel.startswith(HISTORY) or rel == reference or _IS_TEST.search(rel) else scan.text_of(path, rel)
-        if text is None:
-            continue
-        scan.files.append(ParsedFile(path, rel, _EMPTY_TREE, ""))
-        findings.extend(_families(rel, text, families))
-        for line, target, flags in _builds(text) if wanted and "build" in text else ():
+    for rel, (incomplete, builds) in commands:
+        findings.extend(incomplete)
+        for line, target, flags in builds:
             if target in wanted and flags != wanted[target]:
                 differs = [f"without {f}" for f in sorted(wanted[target] - flags)] + [f"with {f}" for f in sorted(flags - wanted[target])]
                 message = f"flutter build {target} {', '.join(differs)}, unlike {reference}"
                 findings.append(Finding(rel, line, RULE, message, key=f"{RULE}::{rel}::{target}::{','.join(differs)}"))
+    scan = text_scan_result(root, (rel for rel, _ in commands), unread.unparsed + problems)
     return sorted(findings, key=lambda f: (f.path, f.line, f.message)), scan, bool(wanted)
 
 

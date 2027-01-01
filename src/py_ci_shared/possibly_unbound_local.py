@@ -39,7 +39,8 @@ from ._core.node_index import nodes_of
 from ._core import Baseline, Finding, child_nodes, walk
 from ._core.markers import has_marker
 from ._core.vocabulary import EXIT_BUILTINS
-from ._core.scan import by_rule, findings_under
+from ._core.gate_scan import findings_under
+from ._core.scan import by_rule
 from ._core import ParsedFile
 
 __all__ = [
@@ -112,7 +113,7 @@ def _merge(arms: "list[_State]", kind: str) -> _State:
 
 
 def _stored_in_comprehensions(node: ast.AST) -> "set[str]":
-    return {n.id for gen in getattr(node, "generators", []) for n in walk(gen.target) if isinstance(n, ast.Name)}
+    return {n.id for gen in getattr(node, "generators", []) for n in nodes_of(gen.target, ast.Name) if isinstance(n, ast.Name)}
 
 
 def _names(node: ast.AST) -> "Iterator[tuple[str, ast.Name]]":
@@ -127,7 +128,7 @@ def _names(node: ast.AST) -> "Iterator[tuple[str, ast.Name]]":
                 continue
             if isinstance(child, _COMPREHENSIONS):
                 hidden = _stored_in_comprehensions(child)
-                stack.extend(n for n in walk(child) if isinstance(n, ast.Name) and n.id not in hidden and not isinstance(n.ctx, ast.Store))
+                stack.extend(n for n in nodes_of(child, ast.Name) if n.id not in hidden and not isinstance(n.ctx, ast.Store))
                 continue
             stack.append(child)
 

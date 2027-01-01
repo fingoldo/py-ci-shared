@@ -41,8 +41,8 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Optional, Union
 
+from ._core.node_index import nodes_of
 from ._core import Baseline, Finding, ImportAliases, child_nodes
-from ._core import walk as shared_walk
 from ._core.markers import has_marker, own_lines
 from ._core.scan import by_line
 from ._core import ParsedFile
@@ -92,7 +92,7 @@ def _is_noop_override_body(body: list[ast.stmt]) -> bool:
 
 
 def _calls_super_method(func: ast.AST, name: str) -> bool:
-    for node in shared_walk(func):
+    for node in nodes_of(func, ast.Attribute):
         if isinstance(node, ast.Attribute) and node.attr == name and isinstance(node.value, ast.Call):
             callee = node.value.func
             if isinstance(callee, ast.Name) and callee.id == "super":
@@ -104,7 +104,7 @@ def _reads(func: ast.AST) -> tuple[set[str], bool]:
     """Names loaded in the function (parameters excluded from consideration by the caller) and whether it uses ``locals()``."""
     loaded: set[str] = set()
     dynamic = False
-    for node in shared_walk(func):
+    for node in nodes_of(func, ast.Name, ast.AugAssign):
         if isinstance(node, ast.Name):
             if isinstance(node.ctx, ast.Load):
                 loaded.add(node.id)
@@ -139,10 +139,32 @@ def _is_protocol(node: ast.ClassDef, aliases: ImportAliases) -> bool:
     return any((aliases.qualified_name(b) or "").rsplit(".", 1)[-1] == "Protocol" for b in node.bases)
 
 
+def _unread(func: Union[ast.FunctionDef, ast.AsyncFunctionDef], prefix: str, in_protocol: bool, subclass: bool, rel: str, lines: list[str]) -> list[Finding]:
+    """The findings on the parameters of one function."""
+    a = func.args
+    params = [p for p in (*a.posonlyargs, *a.args, *a.kwonlyargs) if p.arg in NAMED_PARAMS]
+    if not params or func.name == "__init__" or in_protocol or _is_stub(func.body) or _is_test_double(func.name, prefix):
+        return []
+    if subclass and _is_noop_override_body(func.body):
+        return []
+    if any(callee_name(d) in _MARKER_DECORATORS for d in func.decorator_list) or _calls_super_method(func, func.name):
+        return []
+    loaded, dynamic = _reads(func)
+    if dynamic or has_marker(lines, SUPPRESSION, *own_lines(func)):
+        return []
+    return [
+        Finding(rel, param.lineno, RULE, f"{prefix}{func.name}: parameter '{param.arg}' is accepted but never read")
+        for param in params
+        if param.arg not in loaded
+    ]
+
+
 def _findings_in(parsed: ParsedFile) -> list[Finding]:
     """The findings in one parsed file. ``lines`` are its source lines, for the suppression comment."""
     tree, rel, lines = parsed.tree, parsed.rel, parsed.lines
     aliases = ImportAliases.from_tree(tree)
+    if not any(arg.arg in NAMED_PARAMS for arg in nodes_of(tree, ast.arg)):
+        return []
     lines = lines or []
     out: list[Finding] = []
 
@@ -156,29 +178,11 @@ def _findings_in(parsed: ParsedFile) -> list[Finding]:
             if isinstance(child, ast.ClassDef):
                 inner = (f"{pfx}{child.name}.", _is_protocol(child, aliases), bool(child.bases))
             elif isinstance(child, _FUNCTIONS):
-                check(child, pfx, proto, sub)
+                out.extend(_unread(child, pfx, proto, sub, rel, lines))
                 inner = (f"{pfx}{child.name}.<locals>.", False, False)
             else:
                 inner = (pfx, proto, sub)
             pending.extend((grandchild, *inner) for grandchild in reversed(child_nodes(child)) if isinstance(grandchild, _HOLDERS))
-
-    def check(func: Union[ast.FunctionDef, ast.AsyncFunctionDef], prefix: str, in_protocol: bool, subclass: bool = False) -> None:
-        a = func.args
-        params = [p for p in (*a.posonlyargs, *a.args, *a.kwonlyargs) if p.arg in NAMED_PARAMS]
-        if not params or func.name == "__init__" or in_protocol or _is_stub(func.body) or _is_test_double(func.name, prefix):
-            return
-        if subclass and _is_noop_override_body(func.body):
-            return
-        if any(callee_name(d) in _MARKER_DECORATORS for d in func.decorator_list) or _calls_super_method(func, func.name):
-            return
-        loaded, dynamic = _reads(func)
-        if dynamic or has_marker(lines, SUPPRESSION, *own_lines(func)):
-            return
-        out.extend(
-            Finding(rel, param.lineno, RULE, f"{prefix}{func.name}: parameter '{param.arg}' is accepted but never read")
-            for param in params
-            if param.arg not in loaded
-        )
 
     visit(tree, "", False)
     return out

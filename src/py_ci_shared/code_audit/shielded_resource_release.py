@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import ast
+from .._core.node_index import nodes_of
 from .._core.ast_try import TRY_NODES
 from pathlib import Path
 
 from .._core.aliases import ImportAliases
 from .._core.shared_helpers import argument
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["DEFAULT_RELEASE_CALL_NAMES", "scan_shielded_resource_release_race"]
 
@@ -28,7 +29,7 @@ DEFAULT_RELEASE_CALL_NAMES: frozenset[str] = frozenset(
 
 def _names_read_in(node: ast.AST) -> set[str]:
     """Every identifier read (``ast.Load`` context) anywhere inside ``node``."""
-    return {n.id for n in walk_nodes(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+    return {n.id for n in nodes_of(node, ast.Name) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
 
 
 def _release_call_args_in_finally_blocks(func_node: ast.AST, exclude_subtree: ast.AST, release_call_names: frozenset[str], aliases: ImportAliases) -> set[str]:
@@ -47,7 +48,7 @@ def _release_call_args_in_finally_blocks(func_node: ast.AST, exclude_subtree: as
     """
     exclude_nodes = set(walk_nodes(exclude_subtree))
     found: set[str] = set()
-    for node in walk_nodes(func_node):
+    for node in nodes_of(func_node, *TRY_NODES):
         if not isinstance(node, TRY_NODES) or node in exclude_nodes:
             continue
         for stmt in node.finalbody:
@@ -97,18 +98,17 @@ def scan_shielded_resource_release_race(
     connection/resource, not an immediate crash).
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         aliases = ImportAliases.from_tree(tree)
 
-        for outer in walk_tree(tree):
-            if not isinstance(outer, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            nested_async_defs = {n.name: n for n in walk_nodes(outer) if isinstance(n, ast.AsyncFunctionDef) and n is not outer}
+        for outer in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
+            nested_async_defs = {n.name: n for n in nodes_of(outer, ast.AsyncFunctionDef) if isinstance(n, ast.AsyncFunctionDef) and n is not outer}
             if not nested_async_defs:
                 continue
             for node in walk_nodes(outer):
@@ -137,4 +137,6 @@ def scan_shielded_resource_release_race(
                         ),
                     )
                 )
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

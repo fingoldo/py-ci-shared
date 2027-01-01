@@ -10,9 +10,8 @@ from typing import NamedTuple
 from .._core.aliases import ImportAliases
 from .._core.node_index import nodes_of
 from .._core.shared_helpers import head_name, module_statements
-from .._patch_calls import StandIn, stand_ins
-from ._base import Finding, is_test_file, _DEFAULT_EXCLUDE_DIRS, _dotted_module_path, _iter_py_files, _line_text, _read_src_lines, _safe_parse
-from .._patch_calls import patched_name
+from .._patch_calls import StandIn, patch_calls, patched_name, stand_ins
+from ._base import _rel, Finding, is_test_file, _DEFAULT_EXCLUDE_DIRS, _dotted_module_path, each_py_file, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["scan_stale_test_spy_arity"]
 
@@ -107,7 +106,7 @@ class _Spy(NamedTuple):
 
 def _spies_in(tree: ast.Module, rel: str, py: Path) -> "Iterator[_Spy]":
     aliases = ImportAliases.from_tree(tree, package=_package_of(rel), scoped=True)
-    for node in nodes_of(tree, ast.Call):
+    for node in patch_calls(tree):
         for replaced, spy in stand_ins(node, tree):
             target = patched_name(replaced, aliases)
             if target is not None:
@@ -150,17 +149,29 @@ def scan_stale_test_spy_arity(
     raises TypeError the instant the new positional value is passed, which is confusing to debug
     days after the signature change that caused it).
     """
-    calls: "dict[str, dict[str, int]]" = {}
+    calls_of_files: "list[dict[str, dict[str, int]]]" = []
     spies: list[_Spy] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
-        rel = py.relative_to(root).as_posix()
+            return
+        rel = _rel(py, root)
         if is_test_file(rel):
             spies.extend(_spies_in(tree, rel, py))
         else:
-            _add_prod_calls(tree, rel, calls)
+            here: "dict[str, dict[str, int]]" = {}
+            _add_prod_calls(tree, rel, here)
+            if here:
+                calls_of_files.append(here)
+
+    each_py_file(root, exclude_dirs, visit)
+    calls: "dict[str, dict[str, int]]" = {}
+    for here in calls_of_files:
+        for short, counts in here.items():
+            most = calls.setdefault(short, {})
+            for name, count in counts.items():
+                most[name] = max(most.get(name, -1), count)
 
     findings: dict[tuple[str, int, str], Finding] = {}
     for spy in spies:

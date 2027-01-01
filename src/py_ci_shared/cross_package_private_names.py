@@ -43,19 +43,22 @@ Usage in a consumer's meta test::
 from __future__ import annotations
 
 import ast
-from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
+import os
+from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Optional, Union
+from typing import NamedTuple, Optional, Union
 
-from ._core import DEFAULT_EXCLUDE, CorpusError, Finding, ImportAliases, ParsedFile, child_nodes, nodes_of, parse_file, scan_python
+from ._core import DEFAULT_EXCLUDE, CorpusError, Finding, ImportAliases, ParsedFile, child_nodes, nodes_of, parse_file
 from ._core.node_index import import_statements
 from ._core.errors import SourceError
+from ._core.folders import Folders, Listing
+from ._core.perfile import collected_over
 from ._core.gate_contract import check_scan
 from ._core.shared_helpers import head_name as _head
 from ._core.shared_helpers import is_test_path
 from ._core.source import spelled_out
-from ._core.aliases import module_file
+from ._core.visit_cache import facts_of_files
 from ._core.shared_helpers import is_private_name
 
 __all__ = ["AMBIGUOUS_RULE", "RULE", "assert_cross_package_private_names", "find_cross_package_private_names"]
@@ -94,12 +97,11 @@ def _resolve_specs(packages: Mapping[str, PackageSpec]) -> dict[str, _Package]:
     return out
 
 
-def _top_level_names(root: Path) -> frozenset[str]:
+def _top_level_names(root: Path, folders: Folders) -> frozenset[str]:
     if not root.is_dir():
         raise CorpusError(f"package root does not exist or is not a directory: {root}")
-    names = {p.stem for p in root.glob("*.py")}
-    names |= {p.name for p in root.iterdir() if p.is_dir() and (p / "__init__.py").is_file()}
-    return frozenset(names)
+    listed = folders.listed(root)
+    return frozenset({Path(name).stem for name in listed.files} | {name for name in listed.folders if folders.is_package(root / name)})
 
 
 def _type_checking(test: ast.expr) -> bool:
@@ -122,8 +124,11 @@ class _Owners:
     """Which package owns a bare module name, from the point of view of one importing package."""
 
     def __init__(self, specs: Mapping[str, _Package]) -> None:
+        folders = Folders()
         self.specs = specs
-        self.names = {label: _top_level_names(p.root) for label, p in specs.items()}
+        self.names = {label: _top_level_names(p.root, folders) for label, p in specs.items()}
+        self._disk = Listing()
+        self._files: dict[tuple[str, str], Optional[Path]] = {}
 
     def candidates(self, importer: _Package, top: str) -> list[str]:
         """Owner labels of *top* seen from *importer*: one (first on its sys_path) or, with no sys_path, every holder."""
@@ -133,8 +138,13 @@ class _Owners:
             return holders[:1]
         return holders
 
-    def is_module(self, owner: str, dotted: str) -> bool:
-        return module_file(dotted, self.specs[owner].root) is not None
+    def module_file(self, owner: str, dotted: str) -> Optional[Path]:
+        """The file of the module *dotted* of the package *owner*, ``None`` when there is none."""
+        key = owner, dotted
+        if key not in self._files:
+            base = self.specs[owner].root.joinpath(*dotted.split("."))
+            self._files[key] = next((path for path in (base.with_suffix(".py"), base / "__init__.py") if self._disk.kind(os.fspath(path)) == "file"), None)
+        return self._files[key]
 
 
 @dataclass(frozen=True)
@@ -157,59 +167,70 @@ class _Reach:
         return Finding(self.path, self.line, RULE, message)
 
 
-def _public_alias(module_file: Path, private: str, cache: "_AliasCache") -> Optional[str]:
-    """The public name *module_file* binds to the same object as *private* at module level, if any."""
-    key = (module_file, private)
-    if key in cache:
-        return cache[key]
-    found: Optional[str] = None
+def _public_aliases(module_file: Path) -> dict[str, str]:
+    """``private name -> public name`` for the private names that *module_file* also binds to a public one at module level."""
+    found: dict[str, str] = {}
     try:
         tree = parse_file(module_file)
-    except SourceError:
-        tree = None  # the owner's own scan reports the unreadable file; here the hint is merely absent
-    for node in tree.body if tree is not None else ():
+    except SourceError:  # best-effort: the owner's own scan reports the unreadable file; here the hint is merely absent
+        return found
+    for node in tree.body:
         if isinstance(node, ast.ImportFrom):
-            for alias in node.names:
-                if alias.name == private and alias.asname and not alias.asname.startswith("_"):
-                    found = alias.asname
-        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
-            value = node.value
+            found.update({a.name: a.asname for a in node.names if is_private_name(a.name) and a.asname and not a.asname.startswith("_")})
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(node.value, ast.Name) and is_private_name(node.value.id):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            if isinstance(value, ast.Name) and value.id == private:
-                found = next((t.id for t in targets if isinstance(t, ast.Name) and not t.id.startswith("_")), found)
-    cache[key] = found
+            public = next((t.id for t in targets if isinstance(t, ast.Name) and not t.id.startswith("_")), None)
+            if public is not None:
+                found[node.value.id] = public
     return found
 
 
-_AliasCache = dict[tuple[Path, str], Optional[str]]
+class _Access(NamedTuple):
+    """A private name that a file imports, or reads as an attribute of something it imported."""
+
+    rel: str
+    line: int
+    module: str
+    name: str
+    by_attribute: bool
 
 
-def _reach_finding(parsed: ParsedFile, importer: _Package, owners: _Owners, cache: "_AliasCache", module: str, name: str, line: int) -> Optional[Finding]:
-    """The finding for ``module.name`` reached from *importer*, or ``None`` when the module is the importer's own or unknown."""
+def _reach(access: _Access, importer: _Package, owners: _Owners) -> "Union[Finding, _Reach, None]":
+    """What *access* from *importer* comes to: a reach into another package, a finding for a module that several have, or ``None`` when the module is the
+    importer's own or unknown."""
+    rel, line, module, name, by_attribute = access
     cands = owners.candidates(importer, module.split(".", 1)[0])
+    if by_attribute and all(owners.module_file(c, module) is None for c in cands):
+        return None  # a module attribute only: `Klass._x` or `mod.func._attr` hang off an object, not off a module
     if not cands or cands == [importer.label]:
         return None
     if len(cands) > 1:
         where = f"{importer.label} -> {{{', '.join(cands)}}}:{module}.{name}"
         why = f"skipped, the module name is found in several packages; give {importer.label} a sys_path to say which one it imports"
-        return Finding(parsed.rel, line, AMBIGUOUS_RULE, f"{where}: {why}")
-    owner = cands[0]
-    file = module_file(module, owners.specs[owner].root)
-    alias = _public_alias(file, name, cache) if file is not None else None
-    return _Reach(importer.label, owner, module, name, parsed.rel, line, alias).finding()
+        return Finding(rel, line, AMBIGUOUS_RULE, f"{where}: {why}")
+    return _Reach(importer.label, cands[0], module, name, rel, line, None)
 
 
-def _module_of_attribute(node: ast.Attribute, aliases: ImportAliases, importer: _Package, owners: _Owners) -> Optional[str]:
-    """The dotted module an attribute is read from, when an import binds its head and the dotted path IS a module of some package."""
+def _with_aliases(found: "Iterable[Union[Finding, _Reach]]", owners: _Owners) -> Iterator[Finding]:
+    """The findings of *found*, each reach with the public alias of its name when the module that owns it has one."""
+    found = list(found)
+    files = {(one.owner, one.module): owners.module_file(one.owner, one.module) for one in found if isinstance(one, _Reach)}
+    there = sorted({file for file in files.values() if file is not None})
+    aliases = dict(zip(there, facts_of_files(there, _public_aliases, "the owners of private names")))
+    for one in found:
+        if isinstance(one, _Reach):
+            file = files[one.owner, one.module]
+            one = replace(one, alias=aliases[file].get(one.name) if file is not None else None)
+        yield one.finding() if isinstance(one, _Reach) else one
+
+
+def _path_of_attribute(node: ast.Attribute, aliases: ImportAliases) -> Optional[str]:
+    """The dotted path an attribute is read from, when an import binds its head."""
     head = _head(node.value)
     if head is None or not aliases.is_imported(head):
         return None
     dotted = aliases.qualified_name(node.value)
-    if dotted is None or dotted.startswith("."):
-        return None
-    cands = owners.candidates(importer, dotted.split(".", 1)[0])
-    # A module attribute only: `Klass._x` or `mod.func._attr` hang off an object, not off a module.
-    return dotted if any(owners.is_module(c, dotted) for c in cands) else None
+    return None if dotted is None or dotted.startswith(".") else dotted
 
 
 def _candidate_nodes(parsed: ParsedFile) -> "list[ast.AST]":
@@ -221,20 +242,19 @@ def _candidate_nodes(parsed: ParsedFile) -> "list[ast.AST]":
     return [*import_statements(parsed.tree), *(n for n in nodes_of(parsed.tree, ast.Attribute) if is_private_name(n.attr))]
 
 
-def _reaches_in(parsed: ParsedFile, importer: _Package, owners: _Owners, cache: "_AliasCache") -> list[Finding]:
+def _accesses_in(parsed: ParsedFile) -> list[_Access]:
     nodes = _candidate_nodes(parsed)
     imports = [n for n in nodes if isinstance(n, (ast.Import, ast.ImportFrom))]
     aliases = ImportAliases.from_tree(ast.Module(body=imports, type_ignores=[]))  # type: ignore[arg-type]
-    reaches: list[tuple[str, str, int]] = []
+    found: list[_Access] = []
     for node in nodes:
         if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-            reaches.extend((node.module, a.name, node.lineno) for a in node.names if is_private_name(a.name))
+            found.extend(_Access(parsed.rel, node.lineno, node.module, a.name, False) for a in node.names if is_private_name(a.name))
         elif isinstance(node, ast.Attribute) and is_private_name(node.attr):
-            module = _module_of_attribute(node, aliases, importer, owners)
-            if module is not None:
-                reaches.append((module, node.attr, node.lineno))
-    found = (_reach_finding(parsed, importer, owners, cache, m, n, line) for m, n, line in reaches)
-    return [f for f in found if f is not None]
+            path = _path_of_attribute(node, aliases)
+            if path is not None:
+                found.append(_Access(parsed.rel, node.lineno, path, node.attr, True))
+    return found
 
 
 def find_cross_package_private_names(
@@ -253,16 +273,14 @@ def find_cross_package_private_names(
     specs = _resolve_specs(packages)
     owners = _Owners(specs)
     exclude = DEFAULT_EXCLUDE if include_tests else DEFAULT_EXCLUDE | TEST_PARTS
-    cache: _AliasCache = {}
-    out: list[Finding] = []
+    found: "list[Union[Finding, _Reach]]" = []
     for pkg in specs.values():
-        scan = scan_python(pkg.root, exclude=exclude, use_git=use_git)
+        accesses, scan = collected_over(
+            pkg.root, lambda parsed: _accesses_in(parsed) if include_tests or not is_test_path(parsed.rel) else [], exclude=exclude, use_git=use_git
+        )
         check_scan(scan, min_files=min_files, allow_unparsed=allow_unparsed)
-        for parsed in scan:
-            if not include_tests and is_test_path(parsed.rel):
-                continue
-            out.extend(_reaches_in(parsed, pkg, owners, cache))
-    return sorted(out, key=lambda f: (f.path, f.line, f.message))
+        found.extend(filter(None, (_reach(access, pkg, owners) for access in accesses)))
+    return sorted(_with_aliases(found, owners), key=lambda f: (f.path, f.line, f.message))
 
 
 def _allow_key(finding: Finding) -> str:

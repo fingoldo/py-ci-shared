@@ -31,6 +31,7 @@ from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import Any, Optional, Union
 
+from ._core.node_index import nodes_of
 from ._core import Baseline, Finding, ImportAliases, child_nodes
 from ._core import walk as shared_walk
 from ._core.markers import has_marker, own_lines
@@ -78,12 +79,12 @@ def _findings_in(
     out: list[Finding] = []
     seen: set[int] = set()
     aliases = ImportAliases.from_tree(tree)
-    for func in (n for n in shared_walk(tree) if isinstance(n, _FUNCTIONS)):
+    for func in (n for n in nodes_of(tree, *_FUNCTIONS) if isinstance(n, _FUNCTIONS)):
         mine = [p for p in _params(func) if p in group_params]
         if not mine or f"{rel}::{func.name}" in allowed:
             continue
         parents = {id(c): p for p in shared_walk(func) for c in child_nodes(p)}
-        for call in (n for n in shared_walk(func) if isinstance(n, ast.Call)):
+        for call in (n for n in nodes_of(func, ast.Call)):
             name = aliases.called(call)
             if not aliases.is_called(call, splitters) or call.lineno in seen:
                 continue

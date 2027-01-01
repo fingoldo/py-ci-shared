@@ -5,8 +5,9 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from .._core.node_index import nodes_of
 from .._core.shared_helpers import ASSIGNMENTS, assigned
-from ._base import walk_tree, ParsedFiles, Finding, _DEFAULT_EXCLUDE_DIRS, _line_text, _read_src_lines, is_line_exempt, walk_nodes
+from ._base import _rel, each_py_file, _safe_parse, Finding, _DEFAULT_EXCLUDE_DIRS, _line_text, _read_src_lines, is_line_exempt
 
 __all__ = ["scan_sentinel_guard_mismatch"]
 
@@ -40,10 +41,10 @@ def _returns_falsy_from_except(func: ast.AST) -> list[tuple[object, int]]:
     indistinguishable from success that this rule is about.
     """
     out: list[tuple[object, int]] = []
-    for node in walk_nodes(func):
+    for node in nodes_of(func, ast.ExceptHandler):
         if not isinstance(node, ast.ExceptHandler):
             continue
-        for sub in walk_nodes(node):
+        for sub in nodes_of(node, ast.Return):
             if not isinstance(sub, ast.Return) or sub.value is None:
                 continue
             value = sub.value
@@ -66,7 +67,7 @@ def _returns_falsy_from_except(func: ast.AST) -> list[tuple[object, int]]:
 
 def _returns_none_anywhere(func: ast.AST) -> bool:
     """Does this function also return None explicitly? Then `is None` guards are legitimate."""
-    for node in walk_nodes(func):
+    for node in nodes_of(func, ast.Return):
         if isinstance(node, ast.Return):
             if node.value is None:
                 return True
@@ -78,8 +79,8 @@ def _returns_none_anywhere(func: ast.AST) -> bool:
 def _is_none_guards(tree: ast.AST) -> dict[str, int]:
     """{name: line} for every `X is None` / `X is not None` guard, keyed by the name tested."""
     guards: dict[str, int] = {}
-    for node in walk_tree(tree):
-        if not isinstance(node, ast.Compare) or len(node.ops) != 1:
+    for node in nodes_of(tree, ast.Compare):
+        if len(node.ops) != 1:
             continue
         if not isinstance(node.ops[0], (ast.Is, ast.IsNot)):
             continue
@@ -100,8 +101,8 @@ def _is_none_guards(tree: ast.AST) -> dict[str, int]:
 def _assigned_from_call(tree: ast.AST) -> dict[str, set[str]]:
     """{callee name: names it was assigned to} -- `pages = fetch_pages()` -> {"fetch_pages": {"pages"}}."""
     out: dict[str, set[str]] = {}
-    for node in walk_tree(tree):
-        for target, value in assigned(node) if isinstance(node, ASSIGNMENTS) else ():
+    for node in nodes_of(tree, *ASSIGNMENTS):
+        for target, value in assigned(node):
             callee = value.func if isinstance(value, ast.Call) else None
             name = callee.attr if isinstance(callee, ast.Attribute) else getattr(callee, "id", None)
             bound = getattr(target, "attr", getattr(target, "id", None))
@@ -113,9 +114,7 @@ def _assigned_from_call(tree: ast.AST) -> dict[str, set[str]]:
 def _sentinel_returners_in(tree: ast.Module, rel: str) -> dict[str, tuple[str, object, int]]:
     """``{function name: (file, sentinel, line)}`` for the functions in *tree* that return a falsy sentinel from except."""
     out: dict[str, tuple[str, object, int]] = {}
-    for func in walk_tree(tree):
-        if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
+    for func in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
         if _returns_none_anywhere(func):
             continue
         sentinels = _returns_falsy_from_except(func)
@@ -174,8 +173,14 @@ def scan_sentinel_guard_mismatch(
     """
     sentinel_returners: dict[str, tuple[str, object, int]] = {}
     guards: "list[tuple[str, str, str, int, str]]" = []
-    for py, tree in ParsedFiles(root, exclude_dirs):
-        rel = py.relative_to(root).as_posix()
+
+    def visit(py: Path) -> None:
+        tree = _safe_parse(py)
+        if tree is None:
+            return
+        rel = _rel(py, root)
         sentinel_returners.update(_sentinel_returners_in(tree, rel))
         guards.extend(_guards_on_call_results(py, tree, rel))
+
+    each_py_file(root, exclude_dirs, visit)
     return [_guard_mismatch_finding(guard, sentinel_returners[guard[0]]) for guard in guards if guard[0] in sentinel_returners]

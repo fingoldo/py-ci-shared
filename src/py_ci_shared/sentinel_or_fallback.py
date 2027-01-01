@@ -16,6 +16,7 @@ carrying ``# falsy-ok: <reason>`` is exempt. Fix with ``x if x is not None else 
 from __future__ import annotations
 
 import ast
+from ._core.node_index import nodes_of
 from ._core.unparse import unparse_stable
 import re
 from collections.abc import Iterable, Iterator
@@ -23,7 +24,6 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 from ._core import DEFAULT_EXCLUDE, Finding, ScanResult
-from ._core.node_index import walk as _fast_walk
 from ._core.markers import has_marker, own_lines
 from ._gate_run import enforce_findings
 from ._text_ratchet import is_test_path
@@ -103,7 +103,7 @@ def _or_replaces(node: ast.BoolOp, wanted: "frozenset[str]") -> "Iterator[tuple[
 
 def _findings_in(f: ParsedFile, wanted: "frozenset[str]") -> "Iterator[Finding]":
     lines = f.lines
-    for node in _fast_walk(f.tree):
+    for node in nodes_of(f.tree, ast.IfExp, ast.BoolOp):
         if isinstance(node, ast.IfExp):
             read = _conditional_replaces(node, wanted)
             if read is not None and not has_marker(lines, _MARKER, *own_lines(node)):

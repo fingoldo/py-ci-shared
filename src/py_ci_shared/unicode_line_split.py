@@ -23,10 +23,10 @@ from pathlib import Path
 from typing import Optional, Union
 from collections.abc import Iterator
 
+from ._core.node_index import nodes_of
 from ._core.scan import ParsedFile
 from ._core.gate_scan import findings_over
 from ._core.markers import has_marker, own_lines
-from ._core.node_index import walk
 from ._core import Baseline, Finding, ImportAliases, child_nodes
 
 __all__ = ["RULE", "assert_unicode_line_split", "find_unicode_line_split"]
@@ -65,7 +65,7 @@ def _findings_in(parsed: ParsedFile) -> list[Finding]:
     out: list[Finding] = []
     lines = source.split("\n")
     aliases = ImportAliases.from_tree(tree)
-    scopes: list[ast.AST] = [tree, *(node for node in walk(tree) if isinstance(node, _SCOPES))]
+    scopes: list[ast.AST] = [tree, *(node for node in nodes_of(tree, *_SCOPES) if isinstance(node, _SCOPES))]
     for scope in scopes:
         nodes = list(_own_nodes(scope))
         parses = any(_called_name(node, aliases) in _JSON_PARSERS for node in nodes)

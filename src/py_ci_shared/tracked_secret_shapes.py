@@ -44,6 +44,7 @@ import argparse
 import fnmatch
 import re
 import sys
+from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -58,8 +59,9 @@ from ._core.config import ConfigError
 import logging
 
 from ._toml_compat import tomllib
-from .committed_line_endings import _blobs, _cat_blobs, _git, _grep_blobs  # one reader of index blobs; a second copy would drift
+from .committed_line_endings import _are_few, _blobs, _CleanBlobs, _each_blob, _git, _grep_blobs  # one reader of index blobs; a second copy would drift
 from ._core.git import GitError, run_git
+from ._core.documents import toml_of
 
 logger = logging.getLogger(__name__)
 
@@ -150,7 +152,7 @@ def load_shapes(config_path: PathLike) -> dict[str, Any]:
     """The ``[tool.py_ci_shared.secret_shapes]`` table of *config_path* (``ConfigError`` when the file or table is missing)."""
     path = Path(config_path)
     try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
+        data = toml_of(path.read_text(encoding="utf-8"))
     except OSError as exc:
         raise ConfigError(f"cannot read the secret shape config {path}: {type(exc).__name__}") from exc
     except tomllib.TOMLDecodeError as exc:
@@ -169,7 +171,7 @@ def _no_shape_table(path: PathLike) -> bool:
     if not file.is_file():
         return True
     try:
-        node: Any = tomllib.loads(file.read_text(encoding="utf-8"))
+        node: Any = toml_of(file.read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError) as exc:
         logger.warning("%s is unreadable (%s): treated as having a shape table, so the gate runs", file, type(exc).__name__)
         return False
@@ -307,41 +309,67 @@ def _git_prefilter(root: Path, blobs: Mapping[str, str], literals: Sequence[str]
     return sizes, nul_paths, hit_paths
 
 
-def _prefiltered_contents(
-    root: Path, blobs: Mapping[str, str], shapes: Sequence[Shape], max_bytes: int
-) -> Optional[tuple[dict[str, Optional[bytes]], int, int, int]]:
-    """``(path -> content for the blobs that can hold a match, skipped_binary, skipped_large, scanned without being read)``; None when git cannot prefilter.
+_BINARY, _LARGE, _CLEAN, _TO_READ = "bin:", "large:", "clean:", ""  # what is known of a blob; the first three are remembered in front of its id
 
-    A blob that holds none of the shapes' required literals has no finding, so it is only COUNTED the way the reading route
-    counts it: a blob with a NUL in its first 8000 bytes is binary, one over *max_bytes* is large, a missing one is unreadable
-    (its path maps to None). The NUL test reads only the blobs ``git grep`` finds a NUL in (a few dozen of 37,000)."""
-    literals = _prefilter_literals(shapes)
-    if literals is None:
-        return None
+
+def _kinds_by_reading(root: Path, blobs: Mapping[str, str], literals: Sequence[str], max_bytes: int) -> dict[str, str]:
+    """Path -> kind of each of *blobs*, from their content."""
+    texts = [literal.encode("ascii") for literal in literals]
+    out: dict[str, str] = {}
+    for path, data in _each_blob(root, blobs):
+        if data is None:
+            out[path] = _TO_READ
+        elif _is_binary(data):
+            out[path] = _BINARY
+        elif len(data) > max_bytes:
+            out[path] = _LARGE
+        else:  # the literals are not spelled in one-byte characters in UTF-16 text
+            out[path] = _TO_READ if b"\0" in data[:_BINARY_PROBE] or any(text in data for text in texts) else _CLEAN
+    return out
+
+
+def _kinds_by_git(root: Path, blobs: Mapping[str, str], literals: Sequence[str], max_bytes: int) -> Optional[dict[str, str]]:
+    """Path -> kind of each of *blobs* from ``git grep``, None when git cannot say. The NUL test reads only the blobs git finds a NUL in (a few dozen of 37,000)."""
     facts = _git_prefilter(root, blobs, literals)
     if facts is None:
         return None
     sizes, nul_paths, hit_paths = facts
-    nul_data = _cat_blobs(root, sorted({blobs[p] for p in nul_paths if p in blobs and blobs[p] in sizes}))
-    contents: dict[str, Optional[bytes]] = {}
-    binary = large = unread = 0
-    wanted: dict[str, list[str]] = {}
+    early_nul: dict[str, bool] = {}  # path of a blob with a NUL in its first bytes -> whether that makes it binary
+    for path, data in _each_blob(root, {p: blobs[p] for p in nul_paths if p in blobs and blobs[p] in sizes}):
+        if data is not None and b"\0" in data[:_BINARY_PROBE]:
+            early_nul[path] = _is_binary(data)
+    out: dict[str, str] = {}
     for path, sha in blobs.items():
         if sha not in sizes:
-            contents[path] = None
-        elif path in nul_paths and _is_binary(nul_data.get(sha, b"")):
-            binary += 1
+            out[path] = _TO_READ
+        elif early_nul.get(path):
+            out[path] = _BINARY
         elif sizes[sha] > max_bytes:
-            large += 1
-        elif path in hit_paths or (path in nul_paths and b"\0" in nul_data.get(sha, b"")[:_BINARY_PROBE]):  # ``git grep`` finds no literal in UTF-16 text
-            wanted.setdefault(sha, []).append(path)
-        else:
-            unread += 1
-    read = _cat_blobs(root, sorted(wanted))
-    for sha, paths in wanted.items():
-        for path in paths:
-            contents[path] = read.get(sha)
-    return contents, binary, large, unread
+            out[path] = _LARGE
+        else:  # ``git grep`` finds no literal in UTF-16 text
+            out[path] = _TO_READ if path in hit_paths or path in early_nul else _CLEAN
+    return out
+
+
+def _prefiltered_blobs(root: Path, blobs: Mapping[str, str], shapes: Sequence[Shape], max_bytes: int) -> Optional[tuple[dict[str, str], int, int, int]]:
+    """``(path -> id of the blobs to read: those that can hold a match and those git does not have, skipped_binary, skipped_large, scanned without being read)``; None when git cannot prefilter.
+
+    A blob that holds none of the shapes' required literals has no finding, so it is only COUNTED the way the reading route
+    counts it: a blob with a NUL in its first 8000 bytes is binary, one over *max_bytes* is large. What an earlier run learned of a blob still holds, so
+    only new blobs are looked at. A blob with a literal in it is never remembered: it is read and judged by the shapes every time."""
+    literals = _prefilter_literals(shapes)
+    if literals is None:
+        return None
+    memory = _CleanBlobs(root, f"\0secret shapes\0{max_bytes}\0" + "\0".join(sorted(set(literals))))
+    of_id = {entry[len(kind) :]: kind for entry in memory.known for kind in (_BINARY, _LARGE, _CLEAN) if entry.startswith(kind)}
+    new = {path: sha for path, sha in blobs.items() if sha not in of_id}
+    kinds = _kinds_by_reading(root, new, literals, max_bytes) if _are_few(new) else _kinds_by_git(root, new, literals, max_bytes)
+    if kinds is None:
+        return None
+    of_id.update((new[path], kind) for path, kind in kinds.items())
+    memory.keep({of_id[sha] + sha for sha in blobs.values() if of_id[sha] != _TO_READ})
+    count = Counter(of_id[sha] for sha in blobs.values())
+    return {path: sha for path, sha in blobs.items() if of_id[sha] == _TO_READ}, count[_BINARY], count[_LARGE], count[_CLEAN]
 
 
 def _is_binary(data: bytes) -> bool:
@@ -367,15 +395,11 @@ def _scan_index(root: Path, patterns: Sequence[str], compiled: Sequence[Shape], 
     everything = _blobs(root)
     blobs = {p: s for p, s in everything.items() if not _excluded(p, patterns)}
     report.skipped_excluded = len(everything) - len(blobs)
-    pre = _prefiltered_contents(root, blobs, compiled, max_bytes)
-    if pre is None:
-        contents = _cat_blobs(root, sorted(set(blobs.values())))
-        for path in sorted(blobs):
-            _check_blob(path, contents.get(blobs[path]), compiled, report, allow_marker, max_bytes)
-        return
-    by_path, report.skipped_binary, report.skipped_large, report.scanned = pre
-    for path in sorted(by_path):
-        _check_blob(path, by_path[path], compiled, report, allow_marker, max_bytes)
+    pre = _prefiltered_blobs(root, blobs, compiled, max_bytes)
+    if pre is not None:
+        blobs, report.skipped_binary, report.skipped_large, report.scanned = pre
+    for path, data in _each_blob(root, blobs):
+        _check_blob(path, data, compiled, report, allow_marker, max_bytes)
 
 
 def _scan_files(

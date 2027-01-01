@@ -30,14 +30,14 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core.node_index import walk
-from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ParsedFile, ScanResult, child_nodes
+from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ParsedFile, ScanResult
 from ._core.markers import has_marker, own_lines
 from ._core.source import spelled_out
-from ._core.shared_helpers import argument, assigned_names
+from ._core.shared_helpers import ASSIGNMENTS, argument, assigned_names
 from ._gate_run import enforce_findings
 from ._core.vocabulary import TEST_DIR_NAMES
 from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scopes import functions_around, statement_nodes
 
 __all__ = ["REFRESH_FLAG", "assert_atomic_write_staging", "find_atomic_write_staging"]
 
@@ -52,6 +52,7 @@ _STAGING_NAME = re.compile(r"\.(?:tmp|part|partial)\b")
 _SCRATCH = re.compile(r"\b(mkdtemp|mkstemp|TemporaryDirectory|NamedTemporaryFile|gettempdir)\b")
 _DEFAULT_EXCLUDE = TEST_DIR_NAMES | {"testing", "benchmarks", "_benchmarks", "bench", "examples", "scripts", "probes"}
 _SAVERS = {"numpy.save": ".npy", "numpy.savez": ".npz", "numpy.savez_compressed": ".npz"}
+_SAVE_WORDS = frozenset(name.rsplit(".", 1)[-1] for name in _SAVERS)
 _RENAMERS = frozenset({"os.replace", "os.rename", "shutil.move"})
 _RENAME_METHODS = frozenset({"replace", "rename"})
 _CACHE_WORD = re.compile(r"cache|baseline", re.IGNORECASE)
@@ -92,22 +93,11 @@ def _call_is(call: ast.Call, names: Iterable[str]) -> bool:
     return name in names
 
 
-def _own_nodes(fn: _FunctionNode) -> list[ast.AST]:
-    """Nodes of *fn* without descending into nested functions or classes (they are judged on their own)."""
-    out: list[ast.AST] = []
-    stack: list[ast.AST] = list(fn.body)
-    while stack:
-        node = stack.pop()
-        out.append(node)
-        stack.extend(c for c in child_nodes(node) if not isinstance(c, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)))
-    return out
-
-
 def _assignments(nodes: list[ast.AST]) -> tuple[dict[str, ast.expr], set[str]]:
     """``(name -> last assigned value, names bound as file objects by with/open)``."""
     assigned: dict[str, ast.expr] = {}
     handles: set[str] = set()
-    for node in sorted((n for n in nodes if hasattr(n, "lineno")), key=lambda n: (n.lineno, n.col_offset)):  # type: ignore[attr-defined]
+    for node in sorted((n for n in nodes if isinstance(n, (*ASSIGNMENTS, ast.With, ast.AsyncWith))), key=lambda n: (n.lineno, n.col_offset)):  # type: ignore[attr-defined]
         assigned.update(assigned_names(node))
         if isinstance(node, (ast.With, ast.AsyncWith)):
             for item in node.items:
@@ -200,7 +190,7 @@ def _origin(expr: ast.expr, assigned: dict[str, ast.expr]) -> tuple[set[str], st
     while todo:
         current = todo.pop()
         texts.append(unparse_stable(current))
-        for node in walk(current):
+        for node in nodes_of(current, ast.Name):
             if isinstance(node, ast.Name) and node.id not in names:
                 names.add(node.id)
                 if node.id in assigned:
@@ -213,7 +203,7 @@ def _scratch_names(nodes: list[ast.AST]) -> set[str]:
     out: set[str] = set()
     for node in nodes:
         if isinstance(node, ast.Assign) and _SCRATCH.search(unparse_stable(node.value)):
-            out.update(n.id for t in node.targets for n in walk(t) if isinstance(n, ast.Name))
+            out.update(n.id for t in node.targets for n in nodes_of(t, ast.Name))
         elif isinstance(node, (ast.With, ast.AsyncWith)):
             out.update(i.optional_vars.id for i in node.items if isinstance(i.optional_vars, ast.Name) and _SCRATCH.search(unparse_stable(i.context_expr)))
     return out
@@ -269,8 +259,10 @@ def _find_check(
             return
         aliases = ImportAliases.from_tree(f.tree)
         lines = f.lines
-        for fn in (n for n in nodes_of(f.tree, ast.FunctionDef, ast.AsyncFunctionDef)):
-            nodes = _own_nodes(fn)
+        saves = not _SAVE_WORDS.isdisjoint(f.words)
+        writes = [n for n in nodes_of(f.tree, ast.Call) if _write_target(n) is not None or (saves and aliases.qualified_name(n.func) in _SAVERS)]
+        for fn in functions_around(f.tree, writes):
+            nodes = statement_nodes(fn)
             if RULE_NPSAVE in wanted:
                 findings.extend(_npsave_findings(f, fn, nodes, aliases))
             if RULE_REWRITE in wanted:

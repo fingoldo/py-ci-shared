@@ -8,19 +8,24 @@ import os
 import pytest
 
 from py_ci_shared._core import exists_exact_case, shown_path
+from py_ci_shared._core.folders import Listing
 from py_ci_shared.comment_repo_paths import find_comment_repo_path_problems
 from py_ci_shared.phantom_markdown_links import find_phantom_markdown_links
 
 
-def test_exists_exact_case_compares_the_last_component_and_every_parent(tmp_path):
+@pytest.mark.parametrize("there", [None, Listing()], ids=["one question", "one of many"])
+def test_exists_exact_case_compares_the_last_component_and_every_parent(tmp_path, there):
     (tmp_path / "tool").mkdir()
     (tmp_path / "tool" / "exists.sh").write_text("x", encoding="utf-8")
-    assert exists_exact_case(tmp_path / "tool" / "exists.sh", tmp_path)
-    assert not exists_exact_case(tmp_path / "tool" / "EXISTS.sh", tmp_path)
-    assert not exists_exact_case(tmp_path / "TOOL" / "exists.sh", tmp_path)
-    assert not exists_exact_case(tmp_path / "tool" / "missing.sh", tmp_path)
-    assert exists_exact_case(tmp_path / "tool")
-    assert not exists_exact_case(tmp_path / "TOOL")
+    assert exists_exact_case(tmp_path / "tool" / "exists.sh", tmp_path, there=there)
+    assert not exists_exact_case(tmp_path / "tool" / "EXISTS.sh", tmp_path, there=there)
+    assert not exists_exact_case(tmp_path / "TOOL" / "exists.sh", tmp_path, there=there)
+    assert not exists_exact_case(tmp_path / "tool" / "missing.sh", tmp_path, there=there)
+    assert not exists_exact_case(tmp_path / "missing" / "exists.sh", tmp_path, there=there)
+    assert exists_exact_case(tmp_path / "tool" / ".." / "tool" / "exists.sh", tmp_path, there=there)
+    assert not exists_exact_case(tmp_path / "tool" / ".." / "TOOL" / "exists.sh", tmp_path, there=there)
+    assert exists_exact_case(tmp_path / "tool", there=there)
+    assert not exists_exact_case(tmp_path / "TOOL", there=there)
 
 
 def test_a_path_is_shown_relative_to_the_repository_and_text_as_it_is_written(tmp_path):

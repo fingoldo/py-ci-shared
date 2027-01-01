@@ -51,8 +51,8 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Optional
 
-from ._core.lockstep import paced
 from ._core.outcome import refreshed_skip
+from ._core.visit_cache import call_gate, visit_files
 from ._core import (
     BaselineGrowthError,
     SourceReadError,
@@ -94,20 +94,29 @@ def _loc(path: Path) -> int:
 
 def _measure(files: Iterable[Path], root: Path, limit: int) -> "tuple[dict[str, int], list[str], int]":
     """``(oversized {relpath: loc}, unreadable "relpath: why", files measured)``."""
-    out: "dict[str, int]" = {}
-    unreadable: "list[str]" = []
-    measured = 0
-    for p in paced(files, lambda path: path):
-        rel = relative_posix(p, root)
-        try:
-            n = _loc(Path(p))
-        except SourceReadError as exc:
-            unreadable.append(f"{rel}: {exc.message}")
-            continue
-        measured += 1
-        if n > limit:
-            out[rel] = n
-    return out, unreadable, measured
+    paths = [Path(path) for path in files]
+
+    def measure_all() -> "tuple[dict[str, int], list[str], int]":
+        out: "dict[str, int]" = {}
+        unreadable: "list[str]" = []
+        measured = 0
+
+        def visit(path: Path) -> None:
+            nonlocal measured
+            rel = relative_posix(path, root)
+            try:
+                lines = _loc(path)
+            except SourceReadError as exc:
+                unreadable.append(f"{rel}: {exc.message}")
+                return
+            measured += 1
+            if lines > limit:
+                out[rel] = lines
+
+        visit_files(paths, visit, root)
+        return out, unreadable, measured
+
+    return call_gate(measure_all)
 
 
 def oversized_files(files: Iterable[Path], root: Path, limit: int = DEFAULT_LOC_LIMIT) -> "dict[str, int]":

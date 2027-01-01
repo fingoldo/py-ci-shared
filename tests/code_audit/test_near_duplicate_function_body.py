@@ -7,11 +7,13 @@ collide with unrelated in-flight work in that file.
 from __future__ import annotations
 
 import random
+from array import array
 from pathlib import Path
 
 import pytest
 
 from py_ci_shared.code_audit import scan_near_duplicate_function_body
+from py_ci_shared.code_audit import _shingle_pairs
 from py_ci_shared.code_audit import near_duplicate_function_body as ndf
 
 _NEAR_DUP_PAIR = """
@@ -226,3 +228,39 @@ def test_a_generic_shingle_is_dropped_whatever_the_table_size(monkeypatch: pytes
     for marks in (1, 2**12):
         monkeypatch.setattr(ndf, "_MARKS", marks)
         assert ndf._candidate_pairs(lists) == expected
+
+
+@pytest.mark.parametrize("table_bits", [2, 24])
+def test_numpy_finds_the_same_pairs(monkeypatch: pytest.MonkeyPatch, table_bits: int) -> None:
+    """Whatever collides in its tables; with short lists, lists without tokens and shingles that too many hold among them."""
+    np = pytest.importorskip("numpy")
+    monkeypatch.setattr(_shingle_pairs, "_TABLE_BITS", table_bits)
+    monkeypatch.setattr(_shingle_pairs, "_BATCH_TOKENS", 500)
+    monkeypatch.setattr(ndf, "_MAX_POSTING_LIST", 20)
+    rng = random.Random(11)
+    for _ in range(10):
+        base = [array("I", [rng.randrange(12) for _ in range(rng.randrange(120))]) for _ in range(8)]
+        lists = []
+        for _ in range(120):
+            tokens = array("I", rng.choice(base))
+            for place in rng.sample(range(len(tokens)), min(len(tokens), rng.randrange(6))):
+                tokens[place] = rng.randrange(12)
+            lists.append(tokens[rng.randrange(20) :])
+        expected = ndf._candidate_pairs(lists)
+        assert expected
+        assert _shingle_pairs.candidate_pairs(np, lists, width=ndf._SHINGLE_SIZE, fraction=0.5, max_holders=20) == expected
+
+
+def test_numpy_gives_the_same_numbers() -> None:
+    np = pytest.importorskip("numpy")
+    number_of, tokens = array("I", [7, 0, 4_000_000_000]), array("I", [2, 0, 0, 1])
+    assert _shingle_pairs.renumbered(None, number_of, tokens).tolist() == _shingle_pairs.renumbered(np, number_of, tokens).tolist() == [4_000_000_000, 7, 7, 0]
+
+
+def test_a_large_repository_is_searched_with_numpy(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("numpy")
+    _write(tmp_path, "a.py", _NEAR_DUP_PAIR)
+    expected = scan_near_duplicate_function_body(tmp_path, min_nodes=5)
+    monkeypatch.setattr(ndf, "_NUMPY_FROM_TOKENS", 1)
+    monkeypatch.setattr(ndf, "_candidate_pairs", lambda _: pytest.fail("the search without numpy ran"))
+    assert scan_near_duplicate_function_body(tmp_path, min_nodes=5) == expected

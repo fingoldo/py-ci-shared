@@ -37,6 +37,7 @@ from typing import Any, Optional
 import yaml
 
 from ._core.rewrite import rewrite_file
+from ._core.documents import yaml_of
 from .gate_integrity import _program_tokens, _split
 from .install_safe_hook import OLD_STAGES, hook_types_in_use
 
@@ -151,9 +152,9 @@ def _hook_data(config: Any) -> list[dict[str, Any]]:
 
 def _only_wraps(text: str, edit: tuple[int, int, str], number: int, wrapper: str) -> bool:
     """Whether *edit* puts *wrapper* before the command of the hook with that *number*, and changes nothing else that YAML reads in *text*."""
-    old = yaml.safe_load(text)
+    old = yaml_of(text)
     try:
-        new = yaml.safe_load(text[: edit[0]] + edit[2] + text[edit[1] :])
+        new = yaml_of(text[: edit[0]] + edit[2] + text[edit[1] :])
     except yaml.YAMLError:  # best-effort: False is the answer
         return False
     before, after = _hook_data(old), _hook_data(new)
@@ -171,7 +172,7 @@ def wrap_text(text: str, min_headroom_gib: float = 30.0, also: Sequence[str] = (
     """
     root = yaml.compose(text, Loader=yaml.SafeLoader)
     default = _stages(root, "default_stages")
-    push_hook_installed = "pre-push" in hook_types_in_use(yaml.safe_load(text))
+    push_hook_installed = "pre-push" in hook_types_in_use(yaml_of(text))
     report = Wrapped(done=[], skipped=[])
     edits: list[tuple[int, int, str]] = []
     for number, hook in enumerate(_hooks(root)):

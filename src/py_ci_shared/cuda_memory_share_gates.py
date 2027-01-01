@@ -29,7 +29,7 @@ import re
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import Baseline, Finding, refresh_requested, nodes_of, walk
+from ._core import Baseline, Finding, refresh_requested, nodes_of
 from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import assigned_names
 from ._core import ParsedFile
@@ -69,7 +69,7 @@ def _share_literal(node: ast.AST, constants: "dict[str, float]") -> Optional[flo
 
 def _statement_spans(tree: ast.Module) -> "dict[int, tuple[int, int]]":
     """Line of every node -> the span of the simple statement, or of the head of the block, holding it (a marker anywhere in it counts)."""
-    return {number: span for stmt in walk(tree) if isinstance(stmt, ast.stmt) for span in [own_lines(stmt)] for number in range(span[0], span[1] + 1)}
+    return {number: span for stmt in nodes_of(tree, ast.stmt) for span in [own_lines(stmt)] for number in range(span[0], span[1] + 1)}
 
 
 def _share_constants(tree: ast.Module) -> "dict[str, float]":
@@ -105,12 +105,13 @@ def _message_for(node: ast.BinOp, constants: "dict[str, float]") -> str:
 def _findings_in(parsed: ParsedFile) -> "list[Finding]":
     tree, rel, lines = parsed.tree, parsed.rel, parsed.lines
     constants = _share_constants(tree)
-    spans = _statement_spans(tree)
+    spans: "dict[int, tuple[int, int]]" = {}
     found: "dict[int, Finding]" = {}
     for node in nodes_of(tree, ast.BinOp):
         message = _message_for(node, constants)
         if not message:
             continue
+        spans = spans or _statement_spans(tree)
         first, last = spans.get(node.lineno, (node.lineno, getattr(node, "end_lineno", node.lineno) or node.lineno))
         if has_marker(lines, MARKER, first, last):
             continue

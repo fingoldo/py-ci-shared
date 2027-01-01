@@ -39,10 +39,11 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import nodes_of, parent_of, parse_file, scan_python
+from ._core import ParsedFile, nodes_of, parent_of, parse_file
 from ._core.node_index import binop_operands
+from ._core.perfile import collected_over
 from ._core.shared_helpers import ASSIGNMENTS, assigned, final_name, target_parts
-from ._core.source import spelled_out
+from ._core.source import resolve_cached, spelled_out
 from ._core.unparse import unparse_stable
 
 __all__ = ["find_cuda_kernel_sources", "module_str_constant"]
@@ -263,16 +264,19 @@ def find_cuda_kernel_sources(
     must not report it as kernel-free.
     """
     base = Path(root) if key_base is None else Path(key_base)
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
+    top, shown_from = Path(root), resolve_cached(base)
     skip = tuple(exclude)
-    found: "dict[str, str]" = {}
-    for parsed in scan:
+
+    def of_file(parsed: ParsedFile) -> "Iterable[tuple[str, str]]":
         if _MARK not in spelled_out(parsed.source) or any(part in parsed.rel.split("/") for part in skip):
-            continue
-        shown = (Path(root) / parsed.rel).resolve().relative_to(base.resolve()).as_posix()
-        for key, literal in _tree_sources(parsed.tree, shown).items():
-            found.setdefault(key, literal)
+            return ()
+        return _tree_sources(parsed.tree, resolve_cached(top / parsed.rel).relative_to(shown_from).as_posix()).items()
+
+    sources, scan = collected_over(root, of_file, min_files=min_files, use_git=use_git)
+    scan.assert_ok(allow_unparsed=allow_unparsed)
+    found: "dict[str, str]" = {}
+    for key, literal in sources:
+        found.setdefault(key, literal)
     return dict(sorted(found.items()))
 
 

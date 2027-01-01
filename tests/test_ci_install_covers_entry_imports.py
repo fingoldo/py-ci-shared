@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import gc
 import os
 import textwrap
+import weakref
 from pathlib import Path
 from typing import Optional
 
 import pytest
 from _ci_project import PACKAGE, PYPROJECT
 
+from py_ci_shared import _import_graph
+from py_ci_shared._ci_install_parts import Repo
 from py_ci_shared._core import Baseline, EmptyScanError, UnparsedFilesError
 from py_ci_shared.ci_install_covers_entry_imports import (
     assert_ci_install_covers_entry_imports,
@@ -432,20 +436,20 @@ def test_single_process_passes_when_nothing_is_blocked_and_refuses_a_run_entry(t
         assert_entry_imports_without_extras(root, ["mypkg.ok", ["mypkg.ok", "--x"]], ["signal"], name_map=mapping, single_process=True)
 
 
-def test_the_sibling_probe_is_asked_once_per_directory_and_name_per_index(tmp_path, monkeypatch):
-    """Each import statement of a script paid the sibling test's three file-system probes again."""
+def test_what_lies_beside_a_script_is_told_from_one_listing_of_its_folder(tmp_path, monkeypatch):
+    """Each import statement of a script paid the sibling test's three file-system probes, then each name of each folder did."""
     from py_ci_shared import _import_graph as graph
 
     (tmp_path / "helper.py").write_text("X = 1\n", encoding="utf-8")
     (tmp_path / "script_a.py").write_text("import helper\nimport helper as h2\n", encoding="utf-8")
     (tmp_path / "script_b.py").write_text("import helper\n", encoding="utf-8")
-    calls: list[tuple[str, str]] = []
-    real = graph.is_sibling
-    monkeypatch.setattr(graph, "is_sibling", lambda path, top: calls.append((path.name, top)) or real(path, top))
     index = graph.ModuleIndex([tmp_path])
-    assert [index.is_sibling(tmp_path / name, "helper") for name in ("script_a.py", "script_a.py", "script_b.py")] == [True, True, True]
-    assert index.is_sibling(tmp_path / "script_a.py", "missing") is False
-    assert len(calls) == 2  # (directory, helper) once for the three questions, (directory, missing) once
+    asked: list[str] = []
+    for name in ("is_file", "is_dir", "exists"):
+        monkeypatch.setattr(Path, name, lambda self, *args, name=name, **kwargs: asked.append(f"{name} {self.name}"))
+    assert [index.places.is_sibling(tmp_path / name, "helper") for name in ("script_a.py", "script_a.py", "script_b.py")] == [True, True, True]
+    assert index.places.is_sibling(tmp_path / "script_a.py", "missing") is False
+    assert not asked
 
 
 def test_one_module_index_serves_every_entry_with_the_same_roots(tmp_path):
@@ -454,7 +458,7 @@ def test_one_module_index_serves_every_entry_with_the_same_roots(tmp_path):
 
     (tmp_path / "pkg").mkdir()
     (tmp_path / "pkg" / "__init__.py").write_text("", encoding="utf-8")
-    run = _Run(repo=None, declared=None, name_map={}, include_pytest=False)  # type: ignore[arg-type]
+    run = _Run(repo=Repo(tmp_path), declared=None, name_map={}, include_pytest=False)  # type: ignore[arg-type]
     first = run.module_index([tmp_path, tmp_path / "src"])
     assert run.module_index([tmp_path, tmp_path / "src"]) is first
     assert run.module_index([tmp_path]) is not first
@@ -515,3 +519,23 @@ def test_the_packages_around_a_file_come_outermost_first_and_without_the_file_it
     assert folders.package_files(inner / "mod.py") == inits
     assert folders.package_files(inner / "__init__.py") == inits[:2]
     assert folders.package_files(tmp_path / "script.py") == []
+
+
+def test_the_import_graph_is_freed_with_the_scan_and_does_not_wait_for_the_garbage_collector(tmp_path, monkeypatch):
+    root = _repo(tmp_path, ['pip install -e ".[dev]"', "python -m mypkg.nightly", "pytest"])
+    made: "list[weakref.ref[object]]" = []
+    for kind in (_import_graph.Loader, _import_graph.Sources):
+
+        def noting(self, *args, _start=kind.__init__, **kwargs):
+            made.append(weakref.ref(self))
+            _start(self, *args, **kwargs)
+
+        monkeypatch.setattr(kind, "__init__", noting)
+    collecting = gc.isenabled()
+    gc.disable()
+    try:
+        assert len(find_ci_install_covers_entry_imports(root)) >= 1
+        assert len(made) >= 2 and [type(one()).__name__ for one in made if one() is not None] == []
+    finally:
+        if collecting:
+            gc.enable()

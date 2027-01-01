@@ -4,7 +4,9 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse
+from .._core.node_index import nodes_of
+from .._core.scopes import body_nodes
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["scan_return_annotation_mismatch"]
 
@@ -35,28 +37,13 @@ def _annotation_name(node: ast.AST) -> str | None:
     return None
 
 
-class _OwnReturnFinder(ast.NodeVisitor):
-    """Collect ``ast.Return`` nodes belonging directly to this function, not to a nested
-    function/lambda scope (whose own annotation, if any, governs those returns instead)."""
-
-    def __init__(self) -> None:
-        self.hits: list[ast.Return] = []
-
-    def visit_Return(self, node: ast.Return) -> None:
-        """Record ``node`` as belonging to the enclosing function's own scope."""
-        self.hits.append(node)
-
-    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:  # unused-ok: ast.NodeVisitor hook signature; the node is not needed to decide this rule  # noqa: ARG002 - node comes from the visitor dispatch, which passes it to every handler
-        """Stop traversal at a nested sync function's own scope."""
-        return None
-
-    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:  # unused-ok: ast.NodeVisitor hook signature; the node is not needed to decide this rule  # noqa: ARG002 - node comes from the visitor dispatch, which passes it to every handler
-        """Stop traversal at a nested async function's own scope."""
-        return None
-
-    def visit_Lambda(self, node: ast.Lambda) -> None:  # unused-ok: ast.NodeVisitor hook signature; the node is not needed to decide this rule  # noqa: ARG002 - node comes from the visitor dispatch, which passes it to every handler
-        """Stop traversal at a nested lambda's own scope."""
-        return None
+def _own_returns(function: "ast.FunctionDef | ast.AsyncFunctionDef") -> "list[ast.Return]":
+    """The ``return`` statements of the function itself: those of a function inside it answer to that one's annotation."""
+    returns = nodes_of(function, ast.Return)
+    if len(nodes_of(function, ast.FunctionDef, ast.AsyncFunctionDef)) > 1:
+        own = {id(node) for node in body_nodes(function)}
+        returns = [node for node in returns if id(node) in own]
+    return sorted(returns, key=lambda node: (node.lineno, node.col_offset))
 
 
 def _mismatch_detail(func_name: str, ann_name: str, ret: ast.Return) -> str | None:
@@ -102,24 +89,20 @@ def scan_return_annotation_mismatch(
     access, rather than propagating corrupted data silently).
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
-        for node in walk_tree(tree):
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
+        rel = _rel(py, root)
+        for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
             if node.returns is None:
                 continue
             ann_name = _annotation_name(node.returns)
             if ann_name not in _SCALAR_ANNOTATION_NAMES:
                 continue
-            finder = _OwnReturnFinder()
-            for stmt in node.body:
-                finder.visit(stmt)
-            for ret in finder.hits:
+            for ret in _own_returns(node):
                 detail = _mismatch_detail(node.name, ann_name, ret)
                 if detail is not None:
                     findings.append(Finding(
@@ -130,4 +113,6 @@ def scan_return_annotation_mismatch(
                         snippet=_line_text(src_lines, ret.lineno),
                         detail=detail,
                     ))
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

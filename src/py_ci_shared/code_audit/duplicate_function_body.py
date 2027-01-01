@@ -9,12 +9,13 @@ from __future__ import annotations
 import ast
 import hashlib
 from collections import defaultdict
+from itertools import chain, islice
 from pathlib import Path
 from typing import NamedTuple
 
-from .._core.node_index import _descendants, nodes_of
+from .._core.node_index import _walk, nodes_of, tree_memo
 from ..drifted_duplicate_functions import _canonical
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, is_line_exempt
 
 __all__ = ["scan_duplicate_function_body"]
 
@@ -29,14 +30,23 @@ def _stripped_body(func_node: "ast.FunctionDef | ast.AsyncFunctionDef") -> list:
     return body
 
 
-def _node_count(body: list) -> int:
-    """Total AST node count across every statement in ``body``, recursively -- a proxy for
+def _has_nodes(body: list, least: int) -> bool:
+    """Whether the statements of ``body`` have at least *least* AST nodes together, themselves included -- a proxy for
     real logical complexity. Counting only TOP-LEVEL statements undercounts a single
     ``try/except`` with substantial nested logic as "1 statement" (trivially filtered by a
     statement-count gate even though it's genuinely non-trivial code); counting LINES
     overcounts a one-line ``return None`` that happens to sit under a multi-line decorated
-    signature. Recursive node count avoids both traps."""
-    return sum(1 + len(_descendants(stmt)) for stmt in body)  # a statement and every node below it: the length of the node's memoised descendant list, not a walk
+    signature. A recursive node count avoids both traps. It stops at *least* and leaves no list of nodes behind."""
+    return sum(1 for _ in islice(chain.from_iterable(map(_walk, body)), least)) >= least
+
+
+def _rendered_body(tree: ast.Module, func_node: "ast.FunctionDef | ast.AsyncFunctionDef", body: list) -> str:
+    """:func:`_normalized_body` of ``func_node``, whose stripped body is ``body``: rendered once for both scanners that compare bodies and let go with the tree."""
+    rendered: dict[int, str] = tree_memo(tree, "code_audit._rendered_body", dict)
+    known = rendered.get(id(func_node))
+    if known is None:
+        known = rendered[id(func_node)] = _normalized_body(body)
+    return known
 
 
 def _normalized_body(body: list) -> str:
@@ -51,11 +61,12 @@ def _normalized_body(body: list) -> str:
 
 
 class _Occurrence(NamedTuple):
-    """Where one function is defined. It holds no AST node and no source text, so the file's tree can be released before the next file is read."""
+    """Where one function is defined. It holds no AST node, so the file's tree can be released before the next file is read."""
 
     path: Path
     name: str
     lineno: int
+    line: str  # the text of that line: a finding quotes it, and going back to the file for it reads every file with a copy in every run
 
 
 def _group_by_body(
@@ -65,21 +76,25 @@ def _group_by_body(
 ) -> defaultdict[bytes, list[_Occurrence]]:
     """Every non-dunder function over ``min_nodes`` AST nodes, grouped by the digest of its normalized body."""
     by_hash: defaultdict[bytes, list[_Occurrence]] = defaultdict(list)
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
+        src_lines = _read_src_lines(py)
         for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
             if node.name.startswith("__") and node.name.endswith("__"):
                 continue
             body = _stripped_body(node)
-            if _node_count(body) < min_nodes:
+            if not _has_nodes(body, min_nodes):
                 continue
-            normalized = _normalized_body(body)
+            normalized = _rendered_body(tree, node, body)
             if not normalized:
                 continue
             key = hashlib.sha256(normalized.encode("utf-8", "surrogatepass")).digest()
-            by_hash[key].append(_Occurrence(py, node.name, node.lineno))
+            by_hash[key].append(_Occurrence(py, node.name, node.lineno, _line_text(src_lines, node.lineno)))
+
+    each_py_file(root, exclude_dirs, visit)
     return by_hash
 
 
@@ -131,18 +146,17 @@ def scan_duplicate_function_body(
         if len(occurrences) < 2:
             continue
         first = occurrences[0]
-        first_rel = first.path.relative_to(root).as_posix()
-        for py, name, lineno in occurrences[1:]:
-            src_lines = _read_src_lines(py)
-            if is_line_exempt(src_lines, lineno, "duplicate_function_body"):
+        first_rel = _rel(first.path, root)
+        for py, name, lineno, line in occurrences[1:]:
+            if is_line_exempt([line], 1, "duplicate_function_body"):
                 continue
             findings.append(
                 Finding(
                     check="duplicate_function_body",
                     severity="P2",
-                    file=py.relative_to(root).as_posix(),
+                    file=_rel(py, root),
                     line=lineno,
-                    snippet=_line_text(src_lines, lineno),
+                    snippet=line,
                     detail=(
                         f"def {name}(...) has a structurally identical body to "
                         f"{first_rel}:{first.lineno} (def {first.name}) -- extract into one "

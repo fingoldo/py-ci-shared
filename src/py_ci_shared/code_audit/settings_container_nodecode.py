@@ -4,9 +4,10 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
 from .._core.shared_helpers import assigned_names
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, _subscript_index
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, _subscript_index
 from .._core.vocabulary import CONTAINER_TYPE_NAMES
 
 __all__ = ["scan_settings_container_field_needs_nodecode"]
@@ -99,7 +100,7 @@ def _decoding_disabled(cls: ast.ClassDef) -> bool:
 
 def _settings_classes(tree: ast.Module, aliases: ImportAliases) -> list[ast.ClassDef]:
     """Classes deriving from ``BaseSettings``, directly or through another settings class in the same module."""
-    classes = [n for n in walk_tree(tree) if isinstance(n, ast.ClassDef)]
+    classes = [n for n in nodes_of(tree, ast.ClassDef)]
     settings: dict[str, ast.ClassDef] = {}
     changed = True
     while changed:
@@ -137,14 +138,15 @@ def scan_settings_container_field_needs_nodecode(
     Severity: P1 -- the code reads as fixed and is not.
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         # Read once per file rather than lazily: _read_src_lines returns an empty list on a read failure, not
         # None, so a "have I read it yet" guard could not tell the two apart.
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         aliases = ImportAliases.from_tree(tree)
         for cls in _settings_classes(tree, aliases):
             if _decoding_disabled(cls):
@@ -173,4 +175,6 @@ def scan_settings_container_field_needs_nodecode(
                         f"`Annotated[..., NoDecode]`."
                     ),
                 ))
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

@@ -11,8 +11,8 @@ from .._core.node_index import nodes_of
 from .._core.shared_helpers import assigned_names, final_name, head_name
 from ._class_bases import ClassFamilies
 from ._base import (
-    ParsedFiles,
-    walk_tree,
+    _rel,
+    each_py_file, _safe_parse,
     Finding,
     is_test_file,
     _DEFAULT_EXCLUDE_DIRS,
@@ -63,7 +63,7 @@ _ACCUMULATOR_HINTS = ("stat", "count", "counter", "metric", "tally", "total", "h
 def _mutated_structures(node: ast.AST, module_level: frozenset[str]) -> set[str]:
     """The SHARED structures this subtree writes to, by subscript or by a mutating method."""
     written: set[str] = set()
-    for sub in walk_nodes(node):
+    for sub in nodes_of(node, ast.Subscript, ast.AugAssign, ast.Call):
         target: ast.expr | None = None
         if isinstance(sub, ast.Subscript) and isinstance(sub.ctx, (ast.Store, ast.Del)):
             target = sub.value
@@ -95,13 +95,12 @@ def _module_assigned_names(tree: ast.Module) -> frozenset[str]:
 def _called_names(tree: ast.Module) -> set[str]:
     """Every name called anywhere in this module. A function nobody calls is not the way in."""
     called: set[str] = set()
-    for node in walk_tree(tree):
-        if isinstance(node, ast.Call):
-            func = node.func
-            if isinstance(func, ast.Name):
-                called.add(func.id)
-            elif isinstance(func, ast.Attribute):
-                called.add(func.attr)
+    for node in nodes_of(tree, ast.Call):
+        func = node.func
+        if isinstance(func, ast.Name):
+            called.add(func.id)
+        elif isinstance(func, ast.Attribute):
+            called.add(func.attr)
     return called
 
 
@@ -110,7 +109,7 @@ def _keys_by_parameter(func: ast.AST, structure: str) -> bool:
     if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
         return False
     params = set(_arg_names(func))
-    for sub in walk_nodes(func):
+    for sub in nodes_of(func, ast.Subscript, ast.AugAssign):
         subscript: ast.Subscript | None = None
         if isinstance(sub, ast.Subscript) and isinstance(sub.ctx, ast.Store):
             subscript = sub
@@ -166,7 +165,7 @@ def _is_lock_with(node: ast.With | ast.AsyncWith) -> bool:
     """
     names: set[str] = set()
     for item in node.items:
-        for sub in walk_nodes(item.context_expr):
+        for sub in nodes_of(item.context_expr, ast.Attribute, ast.Name):
             if isinstance(sub, ast.Attribute):
                 names.add(sub.attr)
             elif isinstance(sub, ast.Name):
@@ -182,7 +181,7 @@ def _lines_under_a_lock(func: ast.AST) -> set[int]:
     reported fifteen sites in one codebase, most of them inside `with self._ids_lock:`.
     """
     protected: set[int] = set()
-    for node in walk_nodes(func):
+    for node in nodes_of(func, ast.With, ast.AsyncWith):
         if not isinstance(node, (ast.With, ast.AsyncWith)) or not _is_lock_with(node):
             continue
         for stmt in node.body:
@@ -253,7 +252,7 @@ class _Tree:
             if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 self.methods.setdefault((rel, method.name), set()).add(cls.name)
                 if method.name in ("__init__", "__post_init__"):
-                    stored = (node for node in walk_nodes(method) if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store))
+                    stored = (node for node in nodes_of(method, ast.Attribute) if isinstance(node.ctx, ast.Store))
                     self.created.setdefault(cls.name, set()).update(node.attr for node in stored if head_name(node) == "self")
 
     def _add_accumulations(self, func: "ast.FunctionDef | ast.AsyncFunctionDef", structures: list[str], rel: str, lines: list[str]) -> None:
@@ -303,7 +302,7 @@ def _bypasses(tree: _Tree) -> "Iterator[Finding]":
 
 def _first_bypass(func: ast.AST, structure: str, protected: set[int]) -> int | None:
     """The line of the first unprotected accumulation into ``structure`` in this function."""
-    for sub in walk_nodes(func):
+    for sub in nodes_of(func, ast.Assign, ast.AugAssign):
         if not isinstance(sub, (ast.Assign, ast.AugAssign)) or not _accumulates(sub, structure):
             continue
         if sub.lineno not in protected:
@@ -328,6 +327,12 @@ def scan_accumulator_helper_bypassed(
     nothing on the very defect it was written for.
     """
     seen = _Tree()
-    for py, tree in ParsedFiles(root, exclude_dirs):
-        seen.add(py.relative_to(root).as_posix(), tree, _read_src_lines(py))
+
+    def visit(py: Path) -> None:
+        tree = _safe_parse(py)
+        if tree is None:
+            return
+        seen.add(_rel(py, root), tree, _read_src_lines(py))
+
+    each_py_file(root, exclude_dirs, visit)
     return list(_bypasses(seen))

@@ -25,6 +25,7 @@ be read or parsed.
 from __future__ import annotations
 
 import ast
+from ._core.node_index import nodes_of
 from ._core.paths import display_root
 from ._core.unparse import unparse_stable
 import io
@@ -36,8 +37,8 @@ from pathlib import Path
 from re import Pattern
 from typing import Callable, Optional
 
-from ._core import DEFAULT_EXCLUDE, ParsedFile, ScanResult, scan_python
-from ._core.node_index import walk as _fast_walk
+from ._core import DEFAULT_EXCLUDE, ParsedFile, ScanResult
+from ._core.perfile import collected_over
 from ._core.vocabulary import COLLECTION_ADDERS
 
 logger = logging.getLogger(__name__)
@@ -114,7 +115,7 @@ def _call_markers(out: list[tuple[str, int]], node: ast.Call) -> None:
 
 def _ast_markers(parsed: ParsedFile) -> list[tuple[str, int]]:
     out: list[tuple[str, int]] = []
-    for node in _fast_walk(parsed.tree):
+    for node in nodes_of(parsed.tree, ast.Call, ast.AugAssign, ast.Assign, ast.AnnAssign):
         if isinstance(node, ast.Call):
             _call_markers(out, node)
         elif isinstance(node, ast.AugAssign) and isinstance(node.op, ast.Add):
@@ -149,17 +150,18 @@ def _regex_markers(parsed: ParsedFile, patterns: Sequence[Pattern[str]]) -> list
     return [(m.group(1), src.count("\n", 0, m.start()) + 1) for pattern in patterns for m in pattern.finditer(src)]
 
 
-def _scan(root: Path, glob: str) -> ScanResult:
-    return scan_python(root, patterns=(glob,), exclude=_SKIP_DIRS)
+def _markers(root: Path, glob: str, patterns: Optional[Sequence[Pattern[str]]]) -> tuple[dict[str, list[str]], ScanResult]:
+    """``{marker: ["relative/path.py:line", ...]}`` of the files under *root* that match *glob*, and the scan they come from."""
 
-
-def _markers(scan: ScanResult, patterns: Optional[Sequence[Pattern[str]]]) -> dict[str, list[str]]:
-    out: dict[str, list[str]] = {}
-    for parsed in scan:
+    def of_file(parsed: ParsedFile) -> list[tuple[str, str]]:
         found = _ast_markers(parsed) if patterns is None else _regex_markers(parsed, patterns)
-        for name, line in sorted(found, key=lambda t: t[1]):
-            out.setdefault(name, []).append(f"{parsed.rel}:{line}")
-    return out
+        return [(name, f"{parsed.rel}:{line}") for name, line in sorted(found, key=lambda t: t[1])]
+
+    emitted, scan = collected_over(root, of_file, patterns=(glob,), exclude=_SKIP_DIRS)
+    out: dict[str, list[str]] = {}
+    for name, place in emitted:
+        out.setdefault(name, []).append(place)
+    return out, scan
 
 
 def find_emitted_markers(
@@ -175,10 +177,10 @@ def find_emitted_markers(
     source with comments blanked. A missing *root* raises ``CorpusError``; a file that cannot be read or parsed
     raises ``UnparsedFilesError`` (an ``AssertionError``) unless *allow_unparsed*.
     """
-    scan = _scan(Path(root), glob)
+    markers, scan = _markers(Path(root), glob, patterns)
     if not allow_unparsed:
         scan.check_unparsed()
-    return _markers(scan, patterns)
+    return markers
 
 
 def assert_markers_are_fatal(
@@ -200,8 +202,7 @@ def assert_markers_are_fatal(
     than ``min_markers`` markers found, or a file that cannot be parsed, fails too.
     """
     non_fatal = dict(non_fatal or {})
-    scan = _scan(Path(root), glob)
-    markers = _markers(scan, patterns)
+    markers, scan = _markers(Path(root), glob, patterns)
     found_count = len(markers)
     for name in extra_markers:
         markers.setdefault(name, ["<extra>"])

@@ -377,7 +377,7 @@ def test_the_module_scope_nodes_are_collected_once_per_tree(tmp_path, monkeypatc
     real = module._module_level_nodes
     monkeypatch.setattr(module, "_module_level_nodes", lambda body: calls.append(1) or real(body))
     assert module._is_dynamic_module(tree) is False
-    assert module._star_import_sources(tree, "pkg.mod", is_package=False) == ["os"]
+    assert module._star_imports(tree) == [(0, "os")]
     assert {"X", "Y", "f", "sys"} <= module._bound_names(tree)
     assert len(calls) == 1
 

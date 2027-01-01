@@ -23,14 +23,15 @@ Usage in a consumer's meta test::
 from __future__ import annotations
 
 import ast
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, Union
 
 from ._core.packed import LateDict
 from ._core.node_index import nodes_of
-from ._core import Baseline, Finding, ImportAliases, walk
+from ._core.scopes import functions_around
+from ._core import Baseline, Finding, ImportAliases
 from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.scan import ParsedFile, ScanResult
 from ._core.shared_helpers import assigned, stored_targets
@@ -68,34 +69,44 @@ def _module_dicts(tree: ast.Module, aliases: ImportAliases) -> "dict[str, int]":
     return out
 
 
-def _written_containers(node: ast.AST) -> "list[ast.expr]":
-    """The expressions whose container *node* writes into: a subscript target, or the object of a mutating method call."""
-    if isinstance(node, ast.Assign):
-        return [t for t in stored_targets(node) if isinstance(t, ast.Subscript)]
-    if isinstance(node, ast.Delete):
-        return [t for t in node.targets if isinstance(t, ast.Subscript)]
-    if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Subscript):
-        return [node.target]
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in _MUTATING_METHODS:
-        return [node.func.value]
-    return []
+def _written_containers(scope: ast.AST) -> "list[tuple[ast.AST, ast.expr]]":
+    """``(node, expression)`` for each expression in *scope* whose container the node writes into: a subscript target, or the object of a mutating method call."""
+    out: "list[tuple[ast.AST, ast.expr]]" = [
+        (call, call.func.value) for call in nodes_of(scope, ast.Call) if isinstance(call.func, ast.Attribute) and call.func.attr in _MUTATING_METHODS
+    ]
+    for node in nodes_of(scope, ast.Assign, ast.Delete, ast.AugAssign):
+        targets = node.targets if isinstance(node, ast.Delete) else stored_targets(node)
+        out.extend((node, target) for target in targets if isinstance(target, ast.Subscript))
+    return out
+
+
+def _container_name(node: ast.expr) -> Optional[str]:
+    """``d`` for ``d``, ``d[k]`` and ``d[k][j]``; None for the container of an object (``self.d[k]``)."""
+    while isinstance(node, ast.Subscript):
+        node = node.value
+    return node.id if isinstance(node, ast.Name) else None
+
+
+def _writes_into(tree: ast.Module, names: "set[str]") -> "Iterator[ast.AST]":
+    """The nodes that write into a container of one of *names*, or of a name that is given one of those somewhere in the file."""
+    pairs = [pair for node in nodes_of(tree, ast.Assign) if isinstance(node.value, ast.Name) for pair in assigned(node)]
+    known = names | {target.id for target, value in pairs if isinstance(target, ast.Name) and isinstance(value, ast.Name) and value.id in names}
+    for node, container in _written_containers(tree):
+        if _container_name(container) in known:
+            yield node
 
 
 def _mutated(func: ast.AST, names: "set[str]") -> "set[str]":
     """The *names* mutated inside *func* (nested functions included), directly or through a local alias."""
     aliases: "dict[str, str]" = {}
-    for node in walk(func):
-        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Name) and node.value.id in names:
+    for node in nodes_of(func, ast.Assign):
+        if isinstance(node.value, ast.Name) and node.value.id in names:
             aliases.update({t.id: node.value.id for t in node.targets if isinstance(t, ast.Name)})
     hit: "set[str]" = set()
-    for node in walk(func):
-        for target in _written_containers(node):
-            while isinstance(target, ast.Subscript):
-                target = target.value
-            if isinstance(target, ast.Name):
-                name = aliases.get(target.id, target.id)
-                if name in names:
-                    hit.add(name)
+    for _node, target in _written_containers(func):
+        name = _container_name(target)
+        if name is not None and aliases.get(name, name) in names:
+            hit.add(aliases.get(name, name))
     return hit
 
 
@@ -135,19 +146,20 @@ def _facts(parsed: ParsedFile, package: str) -> _Module:
         (id(node) in top, _source_module(node, qual, is_package), [(a.name, a.asname or a.name) for a in node.names]) for node in nodes_of(tree, ast.ImportFrom)
     ]
     module = _Module(_module_dicts(tree, aliases), imports)
-    functions = [n for n in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef)]
+    # Only a function that writes into some container is looked at closer; most write into none.
     imported = {local for _top, _src, names in imports for _name, local in names}
     names = set(module.dicts)
+    functions = functions_around(tree, _writes_into(tree, names | imported)) if names or imported else []
     mutations = [(fn, _mutated(fn, names)) for fn in functions] if names else []
-    locked_module = any(isinstance(n, ast.Call) and _called_name(n, aliases) in ("Lock", "RLock") for n in walk(tree))
     with_block: "dict[int, bool]" = {}
 
     def has_with(fn: ast.AST) -> bool:
         if id(fn) not in with_block:
-            with_block[id(fn)] = any(isinstance(n, (ast.With, ast.AsyncWith)) for n in walk(fn))
+            with_block[id(fn)] = bool(nodes_of(fn, ast.With, ast.AsyncWith))
         return with_block[id(fn)]
 
     shared = {name for _fn, hit in mutations for name in hit}
+    locked_module = bool(shared) and any(_called_name(call, aliases) in ("Lock", "RLock") for call in nodes_of(tree, ast.Call))
     if shared and not locked_module:
         module.own_findings.extend(
             Finding(parsed.rel, module.dicts[name], RULE_NO_LOCK, f"module-level dict `{name}` is mutated by a function and the module constructs no Lock/RLock") for name in sorted(shared)

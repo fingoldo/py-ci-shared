@@ -37,6 +37,7 @@ from ._core.rewrite import FileChangedError, rewrite_file
 from ._shell_blocks import YAML_KEY, same_mapping
 from .toml_compat import tomllib
 from ._core.vocabulary import VCS_AND_ENVIRONMENT_DIRS
+from ._core.documents import toml_of, yaml_of
 
 __all__ = ["main", "rewrite"]
 
@@ -224,7 +225,7 @@ def _parses(rel: str, text: str) -> bool:
         if rel.endswith((".yml", ".yaml")):
             yaml.compose(text, Loader=yaml.SafeLoader)
         elif rel.endswith(".toml"):
-            tomllib.loads(text)
+            toml_of(text)
     except (yaml.YAMLError, tomllib.TOMLDecodeError):  # best-effort: False is the answer
         return False
     return True
@@ -233,7 +234,7 @@ def _parses(rel: str, text: str) -> bool:
 def _entries_at_another_ref(text: str, ref: str) -> list[str]:
     """The refs other than *ref* at which a pre-commit file has our repository, in whatever way YAML spells the entry."""
     try:
-        data = yaml.safe_load(text)
+        data = yaml_of(text)
     except yaml.YAMLError:  # best-effort: pre-commit does not run with such a file either
         return []
     repos = data.get("repos") if isinstance(data, dict) else None

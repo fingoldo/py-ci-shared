@@ -6,8 +6,9 @@ import ast
 import re
 from pathlib import Path
 
+from .._core.node_index import nodes_of
 from .._core.source import code_text
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _safe_parse, split_src_lines
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _safe_parse, split_src_lines
 
 __all__ = ["scan_inconsistent_filter", "scan_partial_guard_across_siblings"]
 
@@ -54,14 +55,11 @@ def scan_partial_guard_across_siblings(
     Severity: P2. Each member is individually plausible; the finding is the asymmetry.
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
-        src = py.read_text(encoding="utf-8", errors="replace")
-        src_lines = split_src_lines(src)
-        rel = py.relative_to(root).as_posix()
-
+            return
         families: dict[tuple[str, str], list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
         for node in tree.body:
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or "_" not in node.name.strip("_"):
@@ -71,9 +69,13 @@ def scan_partial_guard_across_siblings(
                 continue
             families.setdefault((node.name.lstrip("_").split("_", 1)[0], params[0].arg), []).append(node)
 
-        for (prefix, param), members in sorted(families.items()):
-            if len(members) < min_family:
-                continue
+        large = sorted((family, members) for family, members in families.items() if len(members) >= min_family)
+        if not large:
+            return
+        src = py.read_text(encoding="utf-8", errors="replace")
+        src_lines = split_src_lines(src)
+        rel = _rel(py, root)
+        for (prefix, param), members in large:
             guards = [re.compile(t.format(p=r"\b" + re.escape(param) + r"\b")) for t in _GUARD_TEMPLATES]
             guarded: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
             unguarded: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
@@ -96,6 +98,8 @@ def scan_partial_guard_across_siblings(
                 )
                 for member in unguarded
             )
+
+    each_py_file(root, exclude_dirs, visit)
     return findings
 
 
@@ -119,16 +123,15 @@ def scan_inconsistent_filter(
     if not filter_pairs:
         return []
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src = py.read_text(encoding="utf-8", errors="replace")
         src_lines = split_src_lines(src)
-        rel = py.relative_to(root).as_posix()
-        for fn in walk_tree(tree):
-            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
+        rel = _rel(py, root)
+        for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
             body = code_text(src, fn)
             for accessor, required in filter_pairs:
                 if fn.name in (accessor, required):
@@ -144,4 +147,6 @@ def scan_inconsistent_filter(
                             detail=(f"{fn.name}() consumes {accessor}() without applying {required}(), which the collection's other consumers apply -- the two answers will differ."),
                         )
                     )
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

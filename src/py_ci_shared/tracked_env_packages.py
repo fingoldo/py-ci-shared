@@ -22,8 +22,9 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import DEFAULT_EXCLUDE, Finding, scan_python
+from ._core import DEFAULT_EXCLUDE, Finding, ParsedFile
 from ._core.corpus import _SOFT_EXCLUDE, git_listing
+from ._core.perfile import collected_over
 
 __all__ = ["RULE", "assert_tracked_env_packages", "find_tracked_env_packages"]
 
@@ -49,18 +50,22 @@ def find_tracked_env_packages(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that
     cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
+    pruned = pruned_dir_names()
+
+    def of_file(parsed: ParsedFile) -> list[tuple[str, str]]:
+        """The file and the first of its folders that code_audit prunes."""
+        return [(parsed.rel, part) for part in parsed.rel.split("/")[:-1] if part in pruned][:1]
+
+    inside, scan = collected_over(root, of_file, min_files=min_files, use_git=use_git)
     scan.assert_ok(allow_unparsed=allow_unparsed)
     listed = None if use_git is False else git_listing(Path(root), include_untracked=False)
     tracked = None if listed is None else frozenset(listed)
     what = "Python" if tracked is None else "tracked Python"
-    pruned = pruned_dir_names()
     out: list[Finding] = []
-    for parsed in scan:
-        segment = next((part for part in parsed.rel.split("/")[:-1] if part in pruned), None)
-        if segment is not None and (tracked is None or parsed.rel in tracked):
+    for rel, segment in inside:
+        if tracked is None or rel in tracked:
             message = f"{what} under '{segment}/', which the code_audit scanners skip; rename the package or move it out of '{segment}/'"
-            out.append(Finding(parsed.rel, 1, RULE, message))
+            out.append(Finding(rel, 1, RULE, message))
     return sorted(out, key=lambda f: (f.path, f.line))
 
 

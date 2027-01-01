@@ -46,7 +46,6 @@ from pathlib import Path
 from typing import Optional
 
 from ._core import DEFAULT_EXCLUDE, ImportAliases, UnparsedFilesError, parse_text, relative_posix, tree_memo
-from ._core.node_index import walk as _fast_walk
 from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.scan import ParsedFile, ScanResult
 
@@ -164,7 +163,7 @@ def _markers_in(node: ast.AST, aliases: ImportAliases, named: "dict[str, frozens
     """Marker names applied by an expression: ``pytest.mark.x``, ``mark.x(...)``, aliases, lists of them, or a
     module-level name bound to one (``slow = pytest.mark.slow``)."""
     out: set[str] = set()
-    for sub in _fast_walk(node):
+    for sub in nodes_of(node, ast.Attribute, ast.Name):
         if isinstance(sub, ast.Attribute):
             qualified = aliases.qualified_name(sub)
             if qualified and qualified.startswith("pytest.mark.") and qualified.count(".") == 2:
@@ -486,6 +485,12 @@ def _evaluate(tree: "tuple", holds: "object") -> bool:
     return _evaluate(tree[1], holds) or _evaluate(tree[2], holds)
 
 
+@functools.lru_cache(maxsize=256)
+def _parsed(expression: str) -> "tuple":
+    """The tree of a ``-m`` or ``-k`` expression, parsed once for the thousands of tests that it is asked about."""
+    return _BoolExpr(expression).parse()
+
+
 def expression_selects(expression: "str | None", markers: Iterable[str]) -> bool:
     """Does pytest's ``-m`` *expression* select a test carrying exactly *markers*?
 
@@ -496,7 +501,7 @@ def expression_selects(expression: "str | None", markers: Iterable[str]) -> bool
     if not expression:
         return True
     held = set(markers)
-    return _evaluate(_BoolExpr(expression).parse(), lambda name: name in held)
+    return _evaluate(_parsed(expression), lambda name: name in held)
 
 
 def keyword_selects(keyword: "str | None", names: Iterable[str]) -> bool:
@@ -508,7 +513,7 @@ def keyword_selects(keyword: "str | None", names: Iterable[str]) -> bool:
     if not keyword:
         return True
     lowered = [n.lower() for n in names]
-    return _evaluate(_BoolExpr(keyword).parse(), lambda ident: any(ident.lower() in n for n in lowered))
+    return _evaluate(_parsed(keyword), lambda ident: any(ident.lower() in n for n in lowered))
 
 
 # ---------------------------------------------------------------------------------------------------------------------

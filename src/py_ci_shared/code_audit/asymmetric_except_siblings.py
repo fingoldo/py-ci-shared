@@ -5,11 +5,12 @@ from __future__ import annotations
 import ast
 from collections.abc import Iterator
 
+from .._core.node_index import nodes_of
 from .._core.ast_try import TRY_NODES
 from pathlib import Path
 from .._core.shared_helpers import final_name
 
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_asymmetric_except_siblings"]
 
@@ -93,7 +94,7 @@ def _recovery_calls(handler: ast.ExceptHandler, exceptions: frozenset[str]) -> d
         wrapped_ids.update(id(sub) for stmt in body for sub in walk_nodes(stmt))
 
     calls: dict[str, tuple[bool, int]] = {}
-    for node in walk_nodes(handler):
+    for node in nodes_of(handler, ast.Call):
         if not isinstance(node, ast.Call):
             continue
         target = node.func
@@ -135,7 +136,7 @@ def _class_recovery_sites(cls: ast.ClassDef) -> dict[tuple[frozenset[str], str],
     """(exception names, recovery call) -> [(method, wrapped, line)] across this class's methods."""
     seen: dict[tuple[frozenset[str], str], list[tuple[str, bool, int]]] = {}
     for method in _methods_of(cls):
-        for node in walk_nodes(method):
+        for node in nodes_of(method, ast.ExceptHandler):
             if not isinstance(node, ast.ExceptHandler):
                 continue
             exceptions = _handler_exception_names(node)
@@ -198,19 +199,20 @@ def scan_asymmetric_except_siblings(
     Two handlers doing genuinely different jobs share neither, so they are not compared.
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
 
-        for cls in walk_tree(tree):
-            if not isinstance(cls, ast.ClassDef):
-                continue
+        for cls in nodes_of(tree, ast.ClassDef):
             seen = _class_recovery_sites(cls)
             for (exceptions, call), sites in sorted(seen.items(), key=lambda kv: sorted(kv[0][0])):
                 finding = _asymmetry_finding(cls, rel, src_lines, exceptions, call, sites)
                 if finding is not None:
                     findings.append(finding)
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

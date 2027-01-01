@@ -1,6 +1,6 @@
 """``py-ci-shared new-gate``: lay out a new gate (or library) in a py-ci-shared checkout the way every gate is laid out.
 
-It writes ``src/py_ci_shared/<name>.py`` (built on ``_core``: ``scan_python``, ``Finding``, ``Baseline``,
+It writes ``src/py_ci_shared/<name>.py`` (built on ``_core``: ``findings_over``, ``Finding``, ``Baseline``,
 ``ImportAliases``, a ``find_*``/``assert_*`` pair with a ``min_files`` floor and ``allow_unparsed``),
 ``tests/test_<name>.py`` (seeded violation, negative control, BOM, unparsable and empty-corpus tests),
 ``tests/canary/<name>/{violation,clean,bom,unparsable}/`` with a ``CANARIES`` entry in ``tests/_gate_teeth_canaries.py``,
@@ -16,8 +16,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from ._toml_compat import tomllib
 from ._core.shared_helpers import toml_quoted as _toml_str
+from ._core.documents import toml_of
 
 __all__ = ["KINDS", "ScaffoldError", "Scaffold", "find_checkout", "new_gate"]
 
@@ -80,15 +80,20 @@ import ast
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, scan_python
+from ._core import Baseline, Finding, ImportAliases, ParsedFile
+from ._core.gate_scan import findings_over
 
 __all__ = [{exports}]
 
 RULE = "{rule}"
 
 
-def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases) -> list[Finding]:
-    """The findings in one parsed file. ``aliases.qualified_name(node)`` resolves ``np.x`` to ``numpy.x``."""
+def _findings_in(parsed: ParsedFile) -> list[Finding]:
+    """The findings in one parsed file: ``parsed.tree``, ``parsed.rel``, ``parsed.words`` (all the words of its text, to leave out most files at once).
+
+    ``ImportAliases.from_tree(parsed.tree).qualified_name(node)`` resolves ``np.x`` to ``numpy.x``. What this returns is remembered for as long as the file
+    is the same, so it may depend on nothing else: whatever needs other files or the disk belongs behind the walk, over what all files gave
+    (``collected_over`` of ``_core/perfile.py``)."""
     raise NotImplementedError("{name}: write the matcher, then the canary and tests/test_{name}.py")
 
 
@@ -104,12 +109,7 @@ def find_{name}(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that
     cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree)))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return findings_over(root, _findings_in, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
 '''
 
 _ASSERT = '''
@@ -212,7 +212,7 @@ def _insert_registry(text: str, block: str, name: str) -> str:
 
 def _version(root: Path) -> str:
     try:
-        data = tomllib.loads(_read(root / "pyproject.toml").lstrip("\ufeff"))  # a Windows editor may save a BOM; tomllib rejects it (45-F11)
+        data = toml_of(_read(root / "pyproject.toml").lstrip("\ufeff"))  # a Windows editor may save a BOM; tomllib rejects it (45-F11)
         return str(data["project"]["version"])
     except (OSError, KeyError, ValueError) as exc:  # TOMLDecodeError is a ValueError
         raise ScaffoldError(f"cannot read the version from pyproject.toml ({type(exc).__name__}: {exc})") from exc

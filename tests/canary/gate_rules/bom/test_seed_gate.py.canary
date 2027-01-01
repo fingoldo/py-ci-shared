@@ -1,0 +1,32 @@
+﻿"""Gates of a repository that break the rules, one after another."""
+
+import ast
+
+from py_ci_shared._core import nodes_of
+
+
+def seed_walks(tree):
+    return [node for node in ast.walk(tree) if isinstance(node, ast.Assert)]
+
+
+def seed_parses(text):
+    return ast.parse(text)
+
+
+def seed_holds_all(root):
+    return scan_python(root)
+
+
+def seed_reads(root):
+    return [path.read_text() for path in root.rglob("*.py")]
+
+
+def find_seeds(tree):
+    return [node.lineno for node in nodes_of(tree, ast.Assert)]
+
+
+def test_seeds(root):
+    assert seed_reads(root) == []
+
+
+SEED = 1  # gate-rule-ok: nothing is wrong here

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import ast
+import functools
 from pathlib import Path
 
-from .._core.shared_helpers import assigned
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, _subscript_index
+from .._core.node_index import nodes_of
+from .._core.shared_helpers import ASSIGNMENTS, assigned
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, _subscript_index
 
 __all__ = ["scan_unit_suffix_mismatch"]
 
@@ -73,6 +75,7 @@ _SYNONYMS: dict[str, str] = {
 }
 
 
+@functools.lru_cache(maxsize=16_384)
 def _unit_of(name: str) -> tuple[str, str] | None:
     """(canonical unit, family) for a trailing unit token in *name*, or None."""
     stripped = name.rstrip("_")
@@ -129,7 +132,7 @@ def _target_names(node: ast.AST) -> list[str]:
 def _assigned_pairs(tree: ast.AST) -> list[tuple[str, ast.AST, int]]:
     """Every ``(target name, assigned value, line)`` triple in *tree*: assignments, annotated, augmented and keywords."""
     pairs: list[tuple[str, ast.AST, int]] = []
-    for node in walk_tree(tree):
+    for node in nodes_of(tree, ast.Call, ast.AugAssign, *ASSIGNMENTS):
         if isinstance(node, ast.Call):
             # The keyword VALUE's own line, so a multi-line call does not report the opening paren.
             pairs.extend((kw.arg, kw.value, getattr(kw.value, "lineno", node.lineno)) for kw in node.keywords if kw.arg)
@@ -153,12 +156,13 @@ def scan_unit_suffix_mismatch(
     `work_s = totals["minutes"] * 60` is the correct form and is silent.
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
 
         for target_name, value, line in _assigned_pairs(tree):
             target_unit = _unit_of(target_name)
@@ -192,4 +196,6 @@ def scan_unit_suffix_mismatch(
                     ),
                 )
             )
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

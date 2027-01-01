@@ -266,9 +266,10 @@ def assert_no_rollback_then_continue(
     refresh: Optional[bool] = None,
     request: Optional[Any] = None,
     use_git: Optional[bool] = None,
+    allow_unparsed: bool = False,
 ) -> None:
     """Fail on a rollback-then-continue handler (new against *baseline_path* when given), on fewer than *min_files*
-    parsed files, and on any unparsable file. Refresh with ``--refresh-rollback-continue-baseline``."""
+    parsed files, and on any unparsable file unless *allow_unparsed*. Refresh with ``--refresh-rollback-continue-baseline``."""
     findings, scan = collect_findings(root, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git, file_findings=_file_findings)
     report(
         findings,
@@ -282,4 +283,5 @@ def assert_no_rollback_then_continue(
         baseline_path=baseline_path,
         refresh=refresh,
         request=request,
+        allow_unparsed=allow_unparsed,
     )

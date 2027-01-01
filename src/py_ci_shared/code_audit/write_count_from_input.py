@@ -3,22 +3,23 @@
 from __future__ import annotations
 
 import ast
+from .._core.node_index import nodes_of
 from .._core.unparse import unparse_stable
 from .._core.shared_helpers import assigned, assigned_names, text_of
-from .._core.source import spelled_out
+from .._core.source import read_bytes_cached, spelled_out
 from .._core.sql_text import sql_text
 import re
 from pathlib import Path
 from typing import Union
 
 from ._base import (
+    _rel,
     child_nodes,
     walk_nodes,
-    walk_tree,
     Finding,
     _DEFAULT_EXCLUDE_DIRS,
     _subscript_index,
-    _iter_py_files,
+    each_py_file,
     _line_text,
     _read_src_lines,
     _safe_parse,
@@ -94,14 +95,14 @@ def _receiving_calls(stmts: list[ast.stmt], names: set[str]) -> list[ast.Call]:
     return [
         node
         for stmt in stmts
-        for node in walk_nodes(stmt)
+        for node in nodes_of(stmt, ast.Call)
         if isinstance(node, ast.Call) and not _is_len(node) and any(_reads(arg, names) for arg in [*node.args, *(k.value for k in node.keywords)])
     ]
 
 
 def _skips_rows(node: ast.AST, tree: ast.Module) -> bool:
     """True if *node* carries the SQL of an insert that can write fewer rows than it is handed."""
-    parts = [sub for sub in walk_nodes(node) if isinstance(sub, (ast.Constant, ast.JoinedStr, ast.BinOp, ast.Name, ast.Attribute))]
+    parts = [sub for sub in nodes_of(node, ast.Constant, ast.JoinedStr, ast.BinOp, ast.Name, ast.Attribute) if isinstance(sub, (ast.Constant, ast.JoinedStr, ast.BinOp, ast.Name, ast.Attribute))]
     return any(_SKIPPING_INSERT.search(sql_text(part, tree)) for part in parts)
 
 
@@ -198,21 +199,21 @@ def _counter_assignments(stmts: list[ast.stmt], tree: ast.Module) -> list[tuple[
     """``(statement, target, measured name)`` for each ``counter = len(x)`` / ``counter += len(x)``."""
     out: list[tuple[ast.stmt, ast.expr, str]] = []
     for stmt in stmts:
-        for node in walk_nodes(stmt):
+        for node in nodes_of(stmt, ast.Assign, ast.AnnAssign, ast.AugAssign):
             if not isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)) or (isinstance(node, ast.AugAssign) and not isinstance(node.op, ast.Add)):
                 continue
             for target, value in [(node.target, node.value)] if isinstance(node, ast.AugAssign) else assigned(node):
-                if _is_write_counter(target, tree):
-                    out += [(node, target, name) for name in _measured_names(value)]
+                names = _measured_names(value)
+                if names and _is_write_counter(target, tree):
+                    out += [(node, target, name) for name in names]
     return out
 
 
 def _module_functions(tree: ast.Module) -> dict[str, _FuncDef]:
     """Module functions and class methods by name, for the one-hop helper follow. The first definition wins."""
     out: dict[str, _FuncDef] = {}
-    for node in walk_tree(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            out.setdefault(node.name, node)
+    for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
+        out.setdefault(node.name, node)
     return out
 
 
@@ -274,26 +275,27 @@ def scan_write_counted_from_input(
     """
     findings: list[Finding] = []
     unreadable: list[str] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         try:
-            raw = spelled_out(py.read_text(encoding="utf-8", errors="replace")).lower()
+            raw = spelled_out(read_bytes_cached(py).decode("utf-8", errors="replace")).lower()
         except OSError as exc:
             unreadable.append(f"{py}: {exc}")
-            continue
+            return
         if "len" not in raw or not ("conflict" in raw or "ignore" in raw):
-            continue
+            return
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         helpers = _module_functions(tree)
         # Read once per file rather than lazily: _read_src_lines returns an empty list on a read failure, not
         # None, so a "have I read it yet" guard could not tell the two apart.
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
-        for fn in walk_tree(tree):
-            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
+        rel = _rel(py, root)
+        for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
             findings.extend(_function_findings(fn, rel, src_lines, tree, helpers))
+
+    each_py_file(root, exclude_dirs, visit)
     if unreadable:
         logger.warning("%d file(s) could not be read and were not scanned: %s", len(unreadable), "; ".join(unreadable))
     return findings

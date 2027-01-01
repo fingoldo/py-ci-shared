@@ -2,7 +2,7 @@
 
 Milestones only; the commit log has the detail. Versions are the release tags (`vX.Y.Z`).
 
-## Unreleased (next: 1.23.33)
+## Unreleased (next: 1.23.35)
 
 - New gate `missing_input_stops`: a branch that answers a missing or unreadable file with nothing (`if not path.exists(): return []`) raises instead, or says `# absent-ok: <reason>`.
 - New gate `provenance_default_is_empty`: `row.get("study_type", "cohort")` and its other forms, for the fields that a project names. Only a word that says that nothing is known may be a default.
@@ -11,6 +11,41 @@ Milestones only; the commit log has the detail. Versions are the release tags (`
 - New gate `text_patterns`: a pattern that takes a count as bare digits reads 386 in "1,386 patients", and a list such as `pain|ache` finds "ache" in "trachea". The second rule asks the project's own texts for a word that would be taken by mistake, and names it.
 - New gate `python_gates_adopted`: every module of this package, and every scanner of `code_audit`, is run by a Python repository or declined with a reason. A reason can name the files or imports that end it.
 - New gate `table_pair_agreement`: two tables that answer one question give one answer for every key they share. The pairs are declared; a difference needs a reason, and a reason that is no longer needed is reported.
+
+## 1.23.34
+
+- The gates remember what each unchanged file gave them, in `~/.cache/py_ci_shared/visits.sqlite`, so a second run reads only what changed. The file has a size limit, and `PY_CI_SHARED_NO_CACHE=1` turns it off. The findings are the same with and without it.
+- The gates and the scanners of the code audit are faster. They list the folders once, read each file once, and no longer ask the disk about each file again.
+- The gates over Dart, SQL, Markdown, YAML and shell files are remembered too, and hold one text at a time.
+- The secret scan of the git index passes over blobs that it has already found clean.
+- `SharedPass.share_out` puts the checks that read the same folders into one part, so the parts of a split run parse fewer files twice.
+- `stub_signature_parity` keeps short outlines instead of parsing the called modules again, and `possibly_dead_import` opens only the files that spell a name it asks about.
+- `meta_memory_budget.disk_budget_fixture(root)`: a meta-test fails when one line of code asks the disk about more than 100 files one by one, and the message names the line. For the gates that a repository writes itself.
+- **Behaviour change**: the gates that a repository writes itself have to keep the rules of this package. The pytest plugin finds them by itself (a module that uses a `SharedPass`, imports a gate, or stands in `test_meta`) and adds an item `gate_rules`: no `ast.walk` or `ast.parse` of their own, no `scan_python`, no loop that opens every file it lists, and for each scan a test that hands it a violation. A `gate-rule-ok` that excuses nothing is an error. The budgets for memory, parsing and disk hold there too. What to do: run `py_ci_shared.gate_rules.find_gate_rule_breaks("tests/test_meta")`, mend what it names, and write `# gate-rule-ok: <reason>` where a place has to stay.
+- **Behaviour change**: a `SharedPass` refuses to run under pytest without the plugin of this package, and `gate_rules` names a setting, hook or workflow that switches it off. What to do: take `-p no:py_ci_shared` away; with `PYTEST_DISABLE_PLUGIN_AUTOLOAD` add `-p py_ci_shared.pytest_plugin`.
+- On Python 3.12 and later a test fails when a gate of the repository calls one of its own functions again with the same arguments and that takes more than 8% of the time and 0.25 s. The message names the function; `# repeats-ok: <reason>` at its head excuses it.
+- `meta_memory_budget.remembered_checks_fixture()`: a test fails when a check of its shared pass sees every file again in every run, and the message says which check and why.
+- A TOML or YAML text is parsed once for all gates of a pass, and not again in the next run.
+- Ten more gates take `allow_unparsed`, and `gate_population_canary` takes `min_files`.
+- `assert_ci_install_covers_entry_imports` follows each import once for all jobs: 27.7 million function calls went down to 6.9 million on a repository of 10,000 files.
+- A shared pass asks git for the files of a repository once, whatever number of folders its gates read.
+- `assert_no_stale_todos` dates four files at a time.
+- After an edit of one file `assert_repo_effects_are_asserted` reads that file again and no longer all helper modules of the tests.
+- `near_duplicate_function_body` compares the functions of a large repository in about 60% of the time where numpy is installed.
+- The gates of a shared pass that judge what a CI job installs read the workflows once together.
+- Fixed: a gate that asked a per-file scan for its files got an empty list and reported "0 files read". The list now raises, and the note counts the parsed files.
+- Fixed: an audit scanner missed a word that a string spells with an escape.
+- Fixed: `redundant_test_fit_calls` reported a handle of a `SharedPass` that two tests call, though the answer is kept.
+- Fixed: the two `getattr` scanners did not know an attribute that is put into `x.__dict__` or `vars(x)`.
+- `assert_ci_install_covers_entry_imports` called by itself remembers the files too (108 s on a repository of 10,000 files before).
+- Fixed: the answer of a gate in a shared pass could depend on the order of the gates.
+
+## 1.23.33
+
+- The code audit and the gates of a `SharedPass` take less processor time: the scanners look only at the nodes they judge. The findings are the same.
+- The gates that read files from the git index (line endings, secret shapes) hold one batch of files at a time: 280 MB went down to 49 MB on a repository of 128 MB.
+- `git_child_env` is about twenty times faster on a large test tree.
+- The gates that follow imports free the import graph and the syntax trees behind it as soon as they end.
 
 ## 1.23.32
 

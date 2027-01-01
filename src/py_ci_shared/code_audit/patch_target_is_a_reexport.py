@@ -20,7 +20,7 @@ from typing import NamedTuple
 from .._core.aliases import ImportAliases
 from .._core.node_index import nodes_of
 from .._core.shared_helpers import argument, constant_of
-from ._base import walk_tree, Finding, is_test_file, _DEFAULT_EXCLUDE_DIRS, _dotted_module_path, _iter_py_files, _line_text, _read_src_lines, _safe_parse
+from ._base import _rel, Finding, is_test_file, _DEFAULT_EXCLUDE_DIRS, _dotted_module_path, each_py_file, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["scan_patch_target_is_a_reexport"]
 
@@ -67,6 +67,8 @@ def _patch_targets(tree: ast.Module) -> list[tuple[str, int]]:
     targets: list[tuple[str, int]] = []
     for node in nodes_of(tree, ast.Call):
         *_, owner_name, function = ("", *(aliases.qualified_name(node) or "").split("."))
+        if function not in ("patch", "object"):
+            continue
         first = argument(node, 0, "target")
         if function == "patch":
             dotted = constant_of(first, tree)
@@ -100,11 +102,9 @@ def _resolve(module: str | None, level: int, package: str, is_package: bool = Tr
 
 def _reexports(tree: ast.Module, package: str, is_package: bool = True) -> dict[str, str]:
     """Names this module binds by `from X import name` rather than defining, mapped to X."""
-    defined = {node.name for node in walk_tree(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
+    defined = {node.name for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)}
     imported: dict[str, str] = {}
-    for node in walk_tree(tree):
-        if not isinstance(node, ast.ImportFrom):
-            continue
+    for node in nodes_of(tree, ast.ImportFrom):
         origin = _resolve(node.module, node.level, package, is_package)
         if not origin:
             continue
@@ -123,7 +123,7 @@ def _bare_calls(tree: ast.Module) -> set[str]:
     and a patch on the facade DOES reach that call. Counting attribute calls here reported fifteen
     correct tests in one codebase as vacuous.
     """
-    return {node.func.id for node in walk_tree(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
+    return {node.func.id for node in nodes_of(tree, ast.Call) if isinstance(node.func, ast.Name)}
 
 
 def _any_calls(tree: ast.Module) -> set[str]:
@@ -132,9 +132,7 @@ def _any_calls(tree: ast.Module) -> set[str]:
     Used for the FACADE side, where either spelling means the patch lands on something real.
     """
     called: set[str] = set()
-    for node in walk_tree(tree):
-        if not isinstance(node, ast.Call):
-            continue
+    for node in nodes_of(tree, ast.Call):
         if isinstance(node.func, ast.Name):
             called.add(node.func.id)
         elif isinstance(node.func, ast.Attribute):
@@ -182,15 +180,18 @@ def scan_patch_target_is_a_reexport(
     """
     modules: dict[str, _Module] = {}
     patches: "list[tuple[str, str, int, str]]" = []  # what a test patches, and where
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
-        rel = py.relative_to(root).as_posix()
+            return
+        rel = _rel(py, root)
         dotted = _dotted_module_path(rel)
         modules[dotted] = _module_facts(tree, dotted, py.name == "__init__.py")
         if is_test_file(py, root):
             patches.extend((target, rel, line, _line_text(_read_src_lines(py), line)) for target, line in _patch_targets(tree))
+
+    each_py_file(root, exclude_dirs, visit)
 
     findings: list[Finding] = []
     for target, rel, line, snippet in patches:

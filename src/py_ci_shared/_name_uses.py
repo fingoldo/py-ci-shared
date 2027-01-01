@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 
+from ._core.node_index import nodes_of
 from ._core.node_index import walk as _fast_walk
 
 
@@ -11,7 +12,7 @@ def uses(node: ast.AST, names: set[str]) -> bool:
     """Does *node* read one of *names* without CALLING it -- calling a name exercises behaviour."""
     if not names:
         return False
-    called = {c.func.id for c in _fast_walk(node) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)}
+    called = {c.func.id for c in nodes_of(node, ast.Call) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)}
     return any(isinstance(s, ast.Name) and s.id in names and s.id not in called for s in _fast_walk(node))
 
 
@@ -19,7 +20,7 @@ def uses_outside(node: ast.AST, names: set[str], dropped: set[int]) -> bool:
     """:func:`uses`, ignoring the Name nodes whose ids are in *dropped*."""
     if not names:
         return False
-    called = {c.func.id for c in _fast_walk(node) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)}
+    called = {c.func.id for c in nodes_of(node, ast.Call) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)}
     return any(isinstance(s, ast.Name) and s.id in names and s.id not in called and id(s) not in dropped for s in _fast_walk(node))
 
 
@@ -33,7 +34,7 @@ def mapping_names(node: ast.AST) -> set[int]:
     data (a parser's result over a fixture), and a claim about it is a claim about that data, not about source text.
     """
     out: set[int] = set()
-    for sub in _fast_walk(node):
+    for sub in nodes_of(node, ast.Subscript, ast.Call):
         if (
             isinstance(sub, ast.Subscript)
             and isinstance(sub.value, ast.Name)
@@ -51,5 +52,5 @@ def text_uses(node: ast.AST, names: set[str]) -> bool:
     if not names:
         return False
     mappings = mapping_names(node)
-    called = {c.func.id for c in _fast_walk(node) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)}
+    called = {c.func.id for c in nodes_of(node, ast.Call) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)}
     return any(isinstance(s, ast.Name) and s.id in names and s.id not in called and id(s) not in mappings for s in _fast_walk(node))

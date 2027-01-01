@@ -25,7 +25,8 @@ import re
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, scan_python
+from ._core import Baseline, Finding, ImportAliases, ParsedFile
+from ._core.gate_scan import findings_over
 from ._core.node_index import walk
 from ._core.sql_text import executed_sql
 
@@ -50,7 +51,7 @@ def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases) -> list[Fin
     for scope in scopes:
         if any(isinstance(n, ast.Attribute) and n.attr == "rowcount" for n in walk(scope)):
             continue
-        for call in walk(scope):
+        for call in nodes_of(scope, ast.Call):
             if not isinstance(call, ast.Call) or not aliases.is_called(call, _RUNNERS):
                 continue
             match = _WRITE.match(executed_sql(call, tree, unknown=""))
@@ -58,6 +59,10 @@ def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases) -> list[Fin
                 seen.add((call.lineno, call.col_offset))
                 out.append(Finding(rel, call.lineno, RULE, f"raw {match.group(1).upper()} runs without a row-count check: nothing says whether a row changed"))
     return out
+
+
+def _file_findings(parsed: ParsedFile) -> list[Finding]:
+    return _findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree))
 
 
 def find_raw_write_row_count(
@@ -72,12 +77,7 @@ def find_raw_write_row_count(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that
     cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree)))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return findings_over(root, _file_findings, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
 
 
 def assert_raw_write_row_count(

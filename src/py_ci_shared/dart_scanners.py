@@ -61,6 +61,7 @@ from pathlib import Path
 from ._core import SourceError, read_source
 from ._core.corpus import iter_files_pruned
 from ._core.source import PathLike
+from ._core.visit_cache import facts_of_files
 
 __all__ = [
     "GENERATED_MARKERS",
@@ -491,24 +492,19 @@ def dart_files_under(repo_root: PathLike, root: str, *, generated_prefixes: Sequ
     and paths starting with one of *generated_prefixes*. A file that cannot be decoded is still listed, so the
     reader from :func:`dart_reader` raises on it by name instead of the file silently leaving the corpus.
     """
-    base = Path(repo_root) / root
-    out: list[str] = []
-    for full in iter_files_pruned(base, (".dart",)):
-        if full.name.endswith((".g.dart", ".freezed.dart")):
-            continue
-        try:
-            head = read_source(full)[:400]
-        except SourceError as exc:
-            logger.warning(
-                "substituted a fallback after %s: %s", type(exc).__name__, exc
-            )  # audit-exempt: unthrottled_hot_loop_log -- one warning per unreadable file, and the loop runs over the files, so the count is bounded by the corpus
-            head = ""
-        if any(marker in head for marker in GENERATED_MARKERS):
-            continue
-        rel = full.relative_to(repo_root).as_posix()
-        if not rel.startswith(tuple(generated_prefixes)):
-            out.append(rel)
-    return out
+    named = ((full, full.relative_to(repo_root).as_posix()) for full in iter_files_pruned(Path(repo_root) / root, (".dart",)))
+    files = [(full, rel) for full, rel in named if not rel.endswith((".g.dart", ".freezed.dart")) and not rel.startswith(tuple(generated_prefixes))]
+    generated = facts_of_files([full for full, _ in files], _says_it_is_generated, "dart files")
+    return [rel for (_, rel), by_a_tool in zip(files, generated) if not by_a_tool]
+
+
+def _says_it_is_generated(path: Path) -> bool:
+    try:
+        head = read_source(path)[:400]
+    except SourceError as exc:
+        logger.warning("%s is taken for a file written by hand: %s", path.name, type(exc).__name__)
+        return False
+    return any(marker in head for marker in GENERATED_MARKERS)
 
 
 def dart_reader(repo_root: PathLike) -> Reader:

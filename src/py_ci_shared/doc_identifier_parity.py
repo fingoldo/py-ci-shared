@@ -35,10 +35,14 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 from pathlib import Path
+from typing import Union
 
 from py_ci_shared.phantom_markdown_links import tracked_markdown_files
 
+from ._core.folders import files_there
+from ._core.source import resolve_cached
 from ._core.paths import display_root
+from ._core.visit_cache import facts_of_files
 from ._core import DEFAULT_EXCLUDE, SourceReadError, iter_files, read_source, relative_posix
 
 __all__ = [
@@ -150,34 +154,38 @@ def find_absent_doc_identifiers(
     return _absent(repo_root, doc_files=doc_files, corpus_files=corpus_files, exclude_docs=exclude_docs, ignore=ignore, external_commands=external_commands)[0]
 
 
-_CORPUS_WORD = re.compile(r"[\w-]+")
-
-
 # Every ASCII character that is not part of a word becomes a space; the bytes of a non-ASCII character are left alone.
 _ASCII_WORD_TABLE = bytes(0x20 if b < 0x80 and not (chr(b).isalnum() or chr(b) in "_-") else b for b in range(256))
 
 
-def _words(corpus: str) -> frozenset[str]:
-    """Every ``[\\w-]+`` run of *corpus*. Each is a substring of it, so membership proves a token occurs there.
-
-    The corpus is split as UTF-8 bytes at its ASCII separators (a C-speed translate and split), and only the distinct pieces that
-    hold a non-ASCII character go through the regular expression: the same words as ``_CORPUS_WORD.findall(corpus)``, in half the time."""
-    out: set[str] = set()
-    for piece in set(corpus.encode("utf-8", "surrogatepass").translate(_ASCII_WORD_TABLE).split()):
-        text = piece.decode("utf-8", "surrogatepass")
-        if text.isascii():
-            out.add(text)
-        else:
-            out.update(_CORPUS_WORD.findall(text))
-    return frozenset(out)
+def _pieces(corpus: str) -> "set[bytes]":
+    """*corpus* split at everything ASCII that is no part of a word: a C-speed translate and split of its UTF-8 bytes."""
+    return set(corpus.encode("utf-8", "surrogatepass").translate(_ASCII_WORD_TABLE).split())
 
 
-def _membership(tokens: Iterable[str], words: Iterable[str]) -> dict[str, bool]:
-    """Whether each token is a substring of the corpus that *words* are the distinct words of.
+def _text_of(path: Path) -> str:
+    return path.read_bytes().decode("utf-8-sig", errors="replace")
 
-    Both token shapes hold word characters only, so an occurrence lies inside one word: the few megabytes of distinct words are searched instead of the text."""
-    vocabulary = "\n".join(words)
-    return {token: token in vocabulary for token in dict.fromkeys(tokens)}
+
+def _present(tokens: Iterable[str], files: "list[Path]") -> "dict[str, bool]":
+    """Whether each token is a substring of the text of one of *files*, which are read one at a time.
+
+    A shared pass remembers which tokens a file holds. Nearly every token stands somewhere as a word of its own, which one look at the distinct words of each
+    file tells. Only the few that do not are searched in the texts themselves."""
+    asked = dict.fromkeys(tokens)
+    words = frozenset(token.encode("utf-8", "surrogatepass") for token in asked)
+    if not words:
+        return {}
+    as_words = {word.decode("utf-8", "surrogatepass") for own in facts_of_files(files, lambda path: tuple(words & _pieces(_text_of(path))), "words") for word in own}
+    rest = tuple(token for token in asked if token not in as_words)
+    inside: "set[str]" = set()
+    if rest:
+        inside.update(*facts_of_files(files, lambda path: _inside(_text_of(path), rest), "parts of words"))
+    return {token: token in as_words or token in inside for token in asked}
+
+
+def _inside(text: str, tokens: "tuple[str, ...]") -> "tuple[str, ...]":
+    return tuple(token for token in tokens if token in text)
 
 
 def _collect_entries(
@@ -190,23 +198,29 @@ def _collect_entries(
 ) -> tuple[list, int]:
     """Pass 1: every checkable token in document order, unreadable documents reported in place, and the documents checked."""
     entries: list = []
-    checked = 0
+    judged: "list[tuple[str, Path]]" = []
     for doc in docs:
-        rel = relative_posix(doc.resolve(), root)
+        rel = relative_posix(resolve_cached(doc), root)
         if rel in skipped or any(rel.startswith(s) for s in skipped if s.endswith("/")):
             continue
-        checked += 1
-        try:
-            text = read_source(doc)
-        except SourceReadError as exc:
-            if not allow_unparsed:
-                entries.append(f"{rel}:{(exc.line if exc.line is not None else 1)}: unreadable, so its names were not checked: {exc.message}")
-            continue
-        lines = _without_html_comments(text).split("\n")
-        foreign = _external_flags(lines, external_commands)
-        for lineno, line in enumerate(lines, start=1):
-            entries.extend((rel, lineno, token) for token in _FLAG.findall(line) + _IDENT.findall(line) if token not in ignored and token not in foreign)
-    return entries, checked
+        judged.append((rel, doc))
+    for (rel, _), told in zip(judged, facts_of_files([doc for _, doc in judged], lambda doc: _names_in(doc, external_commands), "names in documents")):
+        if isinstance(told, list):
+            entries.extend((rel, lineno, token) for lineno, token in told if token not in ignored)
+        elif not allow_unparsed:
+            entries.append(f"{rel}:{told[0]}: unreadable, so its names were not checked: {told[1]}")
+    return entries, len(judged)
+
+
+def _names_in(doc: Path, external_commands: frozenset[str]) -> "Union[list[tuple[int, str]], tuple[int, str]]":
+    """``(line, token)`` for every checkable token of one document, or the line and the reason when it cannot be read."""
+    try:
+        text = read_source(doc)
+    except SourceReadError as exc:
+        return (exc.line if exc.line is not None else 1), exc.message
+    lines = _without_html_comments(text).split("\n")
+    foreign = _external_flags(lines, external_commands)
+    return [(lineno, token) for lineno, line in enumerate(lines, start=1) for token in _FLAG.findall(line) + _IDENT.findall(line) if token not in foreign]
 
 
 def _report(entries: list, present: dict[str, bool]) -> list[str]:
@@ -235,14 +249,8 @@ def _absent(
     docs = list(doc_files) if doc_files is not None else tracked_markdown_files(root)
     if corpus_files is None:
         corpus_files = default_corpus_files(root)
-    # A directory named like a source file (vendored trees can hold `*.py` directories) is not corpus text (audit 41-T3).
-    # One file at a time, and only its distinct words are kept: the whole text of a large repository and the list of all its words took a gigabyte.
-    words: set[str] = set()
-    for path in corpus_files:
-        if path.is_file():
-            words |= _words(path.read_text(encoding="utf-8-sig", errors="replace"))
     entries, checked = _collect_entries(docs, root, set(exclude_docs), set(ignore), external_commands, allow_unparsed)
-    present = _membership([entry[2] for entry in entries if isinstance(entry, tuple)], words)
+    present = _present([entry[2] for entry in entries if isinstance(entry, tuple)], files_there(corpus_files))
     return _report(entries, present), checked
 
 

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _read_src_lines, is_line_exempt
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _read_src_lines, is_line_exempt
 
 __all__ = ["scan_source_text_assertions"]
 
@@ -42,16 +42,17 @@ def scan_source_text_assertions(
     from py_ci_shared._core.errors import SourceError  # the detector's own error for a file it cannot read
 
     out: list[Finding] = []
-    for path in _iter_py_files(root, exclude_dirs):
+
+    def visit(path: Path) -> None:
         parts = path.relative_to(root).parts
         if not (path.name.startswith("test_") or any(part in ("tests", "test") for part in parts[:-1])):
-            continue
+            return
         try:
             claims = find_source_text_claims(path)
-        except SourceError:
-            continue
+        except SourceError:  # best-effort: the walk reports the file that cannot be read
+            return
         lines = _read_src_lines(path)
-        rel = path.relative_to(root).as_posix()
+        rel = _rel(path, root)
         for claim in claims:
             if is_line_exempt(lines, claim.line, _CHECK):
                 continue
@@ -70,4 +71,6 @@ def scan_source_text_assertions(
                     ),
                 )
             )
+
+    each_py_file(root, exclude_dirs, visit)
     return out

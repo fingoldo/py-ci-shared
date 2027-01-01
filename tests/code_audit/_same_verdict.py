@@ -26,7 +26,7 @@ from typing import Any, Callable, NamedTuple, Optional
 from _canary_spellings import REWRITES, TEXTS, noted, own_words, plain, respelled
 
 from py_ci_shared import code_audit
-from py_ci_shared.code_audit_meta import _exempt_by_marker
+from py_ci_shared.code_audit_meta import _without_exempted
 
 Scanner = Callable[..., "list[code_audit.Finding]"]
 
@@ -213,7 +213,7 @@ def _marker_problems(sample: Sample, scan: _Scans) -> "list[str]":
         if files is None:
             return []
         root, by_scanner = scan(files)
-        by_gate = [finding for finding in by_scanner if not _exempt_by_marker(root, finding)]
+        by_gate = _without_exempted(root, by_scanner)
         if valid and by_gate:
             problems.append(f"accepted by the marker and still reported: {[(f.check, f.file, f.line) for f in by_gate]}")
         elif valid and bool(by_scanner) == (sample.key in READS_THE_MARKER):

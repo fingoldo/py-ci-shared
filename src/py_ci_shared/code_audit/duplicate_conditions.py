@@ -5,7 +5,8 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from .._core.node_index import nodes_of
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_duplicate_conditions"]
 
@@ -55,8 +56,8 @@ def _elif_branch_ids(tree: ast.Module) -> set[int]:
     # branch. Only start chains at chain HEADS (Ifs that are not
     # themselves the sole If inside another If's orelse).
     elif_nodes: set[int] = set()
-    for n in walk_tree(tree):
-        if isinstance(n, ast.If) and len(n.orelse) == 1 and isinstance(n.orelse[0], ast.If):
+    for n in nodes_of(tree, ast.If):
+        if len(n.orelse) == 1 and isinstance(n.orelse[0], ast.If):
             elif_nodes.add(id(n.orelse[0]))
     return elif_nodes
 
@@ -65,6 +66,8 @@ def _boolop_findings(node: ast.BoolOp, rel: str, src_lines: list[str]) -> list[F
     """P2 findings for an operand repeated within one ``and``/``or`` expression."""
     findings: list[Finding] = []
     seen: dict[str, ast.AST] = {}
+    if len({operand.__class__ for operand in node.values}) == len(node.values):
+        return findings  # operands of different kinds cannot be the same
     for operand in node.values:
         if _contains_bare_function_call(operand):
             continue
@@ -94,6 +97,8 @@ def _boolop_findings(node: ast.BoolOp, rel: str, src_lines: list[str]) -> list[F
 def _elif_chain_findings(node: ast.If, rel: str, src_lines: list[str]) -> list[Finding]:
     """P2 findings for an elif test identical to an earlier test of the same if/elif chain."""
     findings: list[Finding] = []
+    if len(node.orelse) != 1 or not isinstance(node.orelse[0], ast.If):
+        return findings
     # Walk the elif chain: If.orelse == [If(...)] is an elif.
     chain_tests: dict[str, int] = {_operand_key(node.test): node.test.lineno}
     current = node
@@ -176,18 +181,21 @@ def scan_duplicate_conditions(
     missing or a branch is silently unreachable).
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         elif_nodes = _elif_branch_ids(tree)
-        for node in walk_tree(tree):
+        for node in nodes_of(tree, ast.BoolOp, ast.If, ast.Dict):
             if isinstance(node, ast.BoolOp):
                 findings.extend(_boolop_findings(node, rel, src_lines))
             elif isinstance(node, ast.If) and id(node) not in elif_nodes:
                 findings.extend(_elif_chain_findings(node, rel, src_lines))
             elif isinstance(node, ast.Dict):
                 findings.extend(_dict_key_findings(node, rel, src_lines))
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

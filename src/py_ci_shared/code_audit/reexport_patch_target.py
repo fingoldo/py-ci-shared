@@ -19,7 +19,7 @@ from pathlib import Path
 from .._core.aliases import ImportAliases
 from .._core.node_index import nodes_of
 from .._core.shared_helpers import argument, constant_of, head_name
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse
+from ._base import _rel, walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["scan_reexport_patch_target"]
 
@@ -56,8 +56,12 @@ def _patched_targets(tree: ast.Module) -> list[tuple[str, str, int]]:
     aliases = ImportAliases.from_tree(tree)
     out: list[tuple[str, str, int]] = []
     for node in nodes_of(tree, ast.Call):
+        if len(node.args) + len(node.keywords) < 2:
+            continue
+        if not aliases.is_called(node, _PATCH_CALLS):
+            continue
         target, attr = argument(node, 0, "target"), constant_of(argument(node, 1, "name", "attribute"), tree)
-        if not aliases.is_called(node, _PATCH_CALLS) or target is None or attr is None or not isinstance(attr.value, str):
+        if target is None or attr is None or not isinstance(attr.value, str):
             continue
         module = aliases.qualified_name(target) if aliases.is_imported(head_name(target) or "") else None
         if module:
@@ -135,36 +139,41 @@ def scan_reexport_patch_target(
     root = Path(root)
     roots = [Path(p) for p in package_roots] if package_roots else [root]
 
-    findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+    targets: "list[tuple[str, str, str, int, str]]" = []  # (file, patched module, attribute, line, text of the line)
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         patched = _patched_targets(tree)
         if not patched:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
 
-        for dotted, attr, lineno in patched:
-            origin = _reexport_origin(dotted, attr, roots)
-            if origin is None:
-                continue
-            findings.append(
-                Finding(
-                    check="reexport_patch_target",
-                    severity="P2",
-                    file=rel,
-                    line=lineno,
-                    snippet=_line_text(src_lines, lineno),
-                    detail=(
-                        f"patches '{attr}' on '{dotted}', which does not define it - it re-exports it from "
-                        f"'{origin}' via a module-scope import. A monkeypatch rebinds ONE module's namespace, so "
-                        f"any caller that did its own `from {origin} import {attr}` keeps the original and the "
-                        f"stub is ignored, leaving the test green while exercising nothing. Patch the module that "
-                        f"holds the CALL. If the call site imports '{attr}' lazily inside a function body, the "
-                        f"current target is correct - say so in a comment so this is not re-flagged."
-                    ),
-                )
+        targets.extend((rel, dotted, attr, lineno, _line_text(src_lines, lineno)) for dotted, attr, lineno in patched)
+
+    each_py_file(root, exclude_dirs, visit)
+    findings: list[Finding] = []
+    for rel, dotted, attr, lineno, snippet in targets:  # after the walk: the module that a test patches is another file
+        origin = _reexport_origin(dotted, attr, roots)
+        if origin is None:
+            continue
+        findings.append(
+            Finding(
+                check="reexport_patch_target",
+                severity="P2",
+                file=rel,
+                line=lineno,
+                snippet=snippet,
+                detail=(
+                    f"patches '{attr}' on '{dotted}', which does not define it - it re-exports it from "
+                    f"'{origin}' via a module-scope import. A monkeypatch rebinds ONE module's namespace, so "
+                    f"any caller that did its own `from {origin} import {attr}` keeps the original and the "
+                    f"stub is ignored, leaving the test green while exercising nothing. Patch the module that "
+                    f"holds the CALL. If the call site imports '{attr}' lazily inside a function body, the "
+                    f"current target is correct - say so in a comment so this is not re-flagged."
+                ),
             )
+        )
     return findings

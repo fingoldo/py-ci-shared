@@ -56,17 +56,19 @@ import ast
 import inspect
 import logging
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple, Optional, Union
 
-from ._core import Baseline, EmptyScanError, Finding, ImportAliases, ParsedFile, ScanResult, nodes_of, parent_of
+from ._core import Baseline, EmptyScanError, Finding, ImportAliases, ParsedFile, ScanResult, parent_of, relative_posix
+from ._core.lockstep import in_step
+from ._core.visit_cache import cache_enabled
 from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.outcome import add_note
-from ._core.shared_helpers import final_name
+from ._core.shared_helpers import final_name, is_test_path
 from ._core.source import resolve_cached, spelled_out
-from ._patch_calls import stand_ins
-from ._real_functions import FUNCTIONS, Call, Function, Project, package_of, project_top
+from ._patch_calls import patch_calls, stand_ins
+from ._real_functions import FUNCTIONS, KWONLY, POK, POSONLY, VARARG, VARKW, Call, Function, Outlines, Param, Project
+from ._real_functions import package_of, params_of_node, project_top
 from ._patch_calls import patched_name
 
 logger = logging.getLogger(__name__)
@@ -86,17 +88,6 @@ __all__ = [
 RULE = "stub-signature-parity"
 #: Receiver names whose ``.setattr(...)`` is a monkeypatch (``with pytest.MonkeyPatch.context() as mp``).
 DEFAULT_PATCHER_NAMES = frozenset({"monkeypatch", "mp", "m"})
-POSONLY, POK, VARARG, KWONLY, VARKW = "posonly", "pok", "vararg", "kwonly", "varkw"
-
-
-@dataclass(frozen=True)
-class Param:
-    """One parameter: its name, kind (``posonly``/``pok``/``vararg``/``kwonly``/``varkw``) and whether it has a default."""
-
-    name: str
-    kind: str
-    has_default: bool = False
-
 
 _INSPECT_KINDS = {
     inspect.Parameter.POSITIONAL_ONLY: POSONLY,
@@ -115,20 +106,6 @@ def params_of_callable(fn: Any) -> Optional[tuple[Param, ...]]:
         logger.debug("signature could not be read: %s", type(exc).__name__)
         return None
     return tuple(Param(p.name, _INSPECT_KINDS[p.kind], p.default is not p.empty) for p in sig.parameters.values())
-
-
-def params_of_node(node: Union[ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda]) -> tuple[Param, ...]:
-    """The parameters of a ``def`` or ``lambda`` as written."""
-    a = node.args
-    positional = list(a.posonlyargs) + list(a.args)
-    first_default = len(positional) - len(a.defaults)
-    out = [Param(arg.arg, POSONLY if i < len(a.posonlyargs) else POK, i >= first_default) for i, arg in enumerate(positional)]
-    if a.vararg is not None:
-        out.append(Param(a.vararg.arg, VARARG))
-    out += [Param(arg.arg, KWONLY, default is not None) for arg, default in zip(a.kwonlyargs, a.kw_defaults)]
-    if a.kwarg is not None:
-        out.append(Param(a.kwarg.arg, VARKW))
-    return tuple(out)
 
 
 def missing_parameters(real: Sequence[Param], stub: Sequence[Param]) -> list[str]:
@@ -225,7 +202,7 @@ def _findings_in(tree: ast.Module, rel: str, package: str, patchers: frozenset[s
     """The stand-ins of one test file, as far as the file alone tells them."""
     aliases = ImportAliases.from_tree(tree, package=package or None, scoped=True)
     sites: list[_Site] = []
-    for call in nodes_of(tree, ast.Call):
+    for call in patch_calls(tree):
         for replaced, stub in stand_ins(call, tree) if _is_watched(call, patchers) else ():
             label = "lambda" if isinstance(stub, ast.Lambda) else stub.name
             kept = _Stub(label, params_of_node(stub), stub.args.kwarg is not None)
@@ -242,7 +219,7 @@ def _judge(sites: Iterable[_Site], rel: str, folder: Path, project: Project) -> 
         if dotted is not None and not real:
             unexplained += project.holds(dotted, folder)
         judged += bool(real)
-        refused = [(function, missing_parameters(params_of_node(function.node), site.stub.params)) for function in real]
+        refused = [(function, missing_parameters(function.params, site.stub.params)) for function in real]
         if refused and all(missing for _, missing in refused):
             misfits.append(_Misfit(rel, site.line, site.where, site.stub, refused))
     return _Judged(misfits, judged, unexplained)
@@ -250,7 +227,7 @@ def _judge(sites: Iterable[_Site], rel: str, folder: Path, project: Project) -> 
 
 def _still_missing(function: Function, missing: list[str], calls: Sequence[Call]) -> list[str]:
     """*missing* without the parameters that every caller passes by keyword, which the ``**kwargs`` of a stub takes. No known caller is no such caller."""
-    by_name = {p.name for p in params_of_node(function.node) if p.kind == POK and calls and all(p.name in call.keywords for call in calls)}
+    by_name = {p.name for p in function.params if p.kind == POK and calls and all(p.name in call.keywords for call in calls)}
     return [name for name in missing if name not in by_name]
 
 
@@ -266,7 +243,7 @@ def _as_finding(misfit: _Misfit, calls: Mapping[tuple[Path, int], list[Call]]) -
         misfit.path,
         misfit.line,
         RULE,
-        f"{misfit.where}: stub {misfit.stub.label}{describe(misfit.stub.params)} replaces {real.name}{describe(params_of_node(real.node))} "
+        f"{misfit.where}: stub {misfit.stub.label}{describe(misfit.stub.params)} replaces {real.name}{describe(real.params)} "
         f"but cannot accept {', '.join(missing)}",
     )
 
@@ -284,12 +261,17 @@ def _scan_check(
     """The check over the tests under *root*: ``report`` gets the findings, sorted by path and line, and the two counts of :class:`_Judged`.
 
     The files under *root* are parsed by the pass. The modules that their names lead to, and the production code that calls those, are not known before the
-    walk: :class:`~py_ci_shared._real_functions.Project` reads them when a name leads there."""
+    walk: a shared pass takes an outline of each, else :class:`~py_ci_shared._real_functions.Project` reads them when a name leads there."""
     resolved = resolve_cached(root)
     top = project_top(resolved)
-    more = [resolve_cached(folder) for folder in package_roots]
+    more = tuple(resolve_cached(folder) for folder in package_roots)  # no list: a visit reads it, and only what it adds to is a list
     patchers = frozenset(patcher_names)
     sites: "dict[str, list[_Site]]" = {}
+    outlines = Outlines(top, more)
+
+    def outline(parsed: ParsedFile) -> None:
+        if not is_test_path(relative_posix(parsed.path, top)):
+            outlines.take(parsed.path, parsed.tree, parsed.words)
 
     def path_of(rel: str) -> Path:
         return resolved.joinpath(*rel.split("/"))
@@ -301,14 +283,17 @@ def _scan_check(
 
     def finish(scan: ScanResult) -> Any:
         scan.assert_ok(allow_unparsed=allow_unparsed)
-        project = Project(scan, root, package_roots=more, allow_unparsed=allow_unparsed, use_git=use_git)
+        project = Project(scan, root, package_roots=more, allow_unparsed=allow_unparsed, use_git=use_git, outlines=outlines)
         files = [_judge(sites[file.rel], file.rel, path_of(file.rel).parent, project) for file in scan.files if file.rel in sites]
         misfits = [misfit for judged in files for misfit in judged.misfits]
         calls = project.calls_of(real for misfit in misfits if misfit.stub.takes_any_name for real, _ in misfit.refused)
         found = [finding for finding in (_as_finding(misfit, calls) for misfit in misfits) if finding is not None]
         return report(sorted(found, key=lambda f: (f.path, f.line)), sum(one.judged for one in files), sum(one.unexplained for one in files))
 
-    return FileCheck(root, visit, finish, min_files=min_files, use_git=use_git, keep_files=True)
+    # Beside other gates the production code is parsed anyway, and with a cache only once: what a name of the tests can lead to is noted then. Else only the
+    # modules that one leads to are parsed.
+    also = [FileCheck(top, outline, lambda _: None, rel_root=top, min_files=0, use_git=use_git)] if in_step() or cache_enabled() else []
+    return FileCheck(root, visit, finish, min_files=min_files, use_git=use_git, keep_files=True, also=also)
 
 
 def _find_check(
@@ -390,7 +375,7 @@ def _assert_check(
     )
 
 
-@checked_per_file(_assert_check, weight=10)
+@checked_per_file(_assert_check, weight=3)
 def assert_stub_signature_parity(
     root: Union[str, Path],
     *,

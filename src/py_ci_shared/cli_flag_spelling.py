@@ -24,7 +24,8 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import Baseline, Finding, walk
+from ._core.node_index import nodes_of
+from ._core import Baseline, Finding
 from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.scan import ParsedFile, ScanResult
 
@@ -47,7 +48,7 @@ def _find_check(
     sites: dict = {}
 
     def visit(parsed: ParsedFile) -> None:
-        for node in walk(parsed.tree):
+        for node in nodes_of(parsed.tree, ast.Call):
             if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_argument"):
                 continue
             options = _long_options(node)

@@ -55,9 +55,8 @@ from typing import Any, Optional, Union
 
 from ._core.node_index import nodes_of
 from ._core.ast_try import TRY_NODES
-from ._core.scopes import own_nodes
+from ._core.scopes import body_nodes, functions_around, own_nodes
 from ._core import Baseline, Finding, ImportAliases
-from ._core.node_index import walk as _fast_walk
 from ._core.source import spelled_out, text_lines
 from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import argument, assigned_names
@@ -126,7 +125,7 @@ def _broad(handler: ast.ExceptHandler, aliases: ImportAliases) -> bool:
 
 def _negative_in(expr: ast.AST, bound: dict[str, ast.AST], depth: int = 0) -> str:
     """The first negative marker in *expr* (looking through locals the handler bound, one level deep), else ``""``."""
-    for node in _fast_walk(expr):
+    for node in nodes_of(expr, ast.Constant, ast.Name):
         if isinstance(node, ast.Constant):
             if node.value is False or node.value is None:
                 return repr(node.value)
@@ -176,19 +175,22 @@ def _handler_bindings(handler: ast.ExceptHandler) -> dict[str, ast.AST]:
 
 
 def _names_in(exprs: list[ast.expr]) -> set[str]:
-    return {n.id for e in exprs for n in _fast_walk(e) if isinstance(n, ast.Name)}
+    return {n.id for e in exprs for n in nodes_of(e, ast.Name) if isinstance(n, ast.Name)}
 
 
 def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, source: str) -> list[Finding]:
+    probes = [
+        node for node in nodes_of(tree, *TRY_NODES) if any(_broad(handler, aliases) for handler in node.handlers) and _probes_hardware(node.body, aliases)
+    ]
+    if not probes:
+        return []
+    probing = {id(node) for node in probes}
     lines = text_lines(source)
     out: list[Finding] = []
-    for scope in [tree, *(n for n in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef))]:
-        trailing = list(own_nodes(scope.body, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)))
+    for scope in [tree, *functions_around(tree, probes)]:
+        trailing = body_nodes(scope)
         for node in trailing:
-            if not isinstance(node, TRY_NODES):
-                continue
-            body: list[ast.stmt] = getattr(node, "body", [])
-            if not _probes_hardware(body, aliases):
+            if id(node) not in probing:
                 continue
             end = int(getattr(node, "end_lineno", 0) or getattr(node, "lineno", 0))
             later = [n for n in trailing if isinstance(n, ast.stmt) and n.lineno > end]

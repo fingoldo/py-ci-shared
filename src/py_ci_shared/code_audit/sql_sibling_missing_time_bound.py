@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .._core.shared_helpers import assigned_names
 from .._core.sql_text import sql_text
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, _sql_table_of
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _holds_all, _line_text, _read_src_lines, _safe_parse, _sql_table_of
 
 __all__ = ["scan_sql_sibling_missing_time_bound"]
 
@@ -75,15 +75,16 @@ def scan_sql_sibling_missing_time_bound(
     considered -- an INSERT or a keyed UPDATE is bounded by its key.
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
-        if tree is None:
-            continue
+        if tree is None or not _holds_all(py, "select"):
+            return
         statements = _module_sql(tree)
         if len(statements) < 3:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
 
         by_table: dict[str, list[tuple[str, str, int]]] = {}
         for name, sql, line in statements:
@@ -114,4 +115,6 @@ def scan_sql_sibling_missing_time_bound(
                     ),
                 )
             )
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

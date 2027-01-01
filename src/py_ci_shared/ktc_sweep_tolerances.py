@@ -29,8 +29,9 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import DEFAULT_EXCLUDE, Baseline, Finding, child_nodes, nodes_of, scan_python
+from ._core import DEFAULT_EXCLUDE, Baseline, Finding, ParsedFile, child_nodes, nodes_of
 from ._core.markers import has_marker, own_lines
+from ._core.perfile import collected_over
 
 __all__ = ["MARKER", "RULE", "assert_ktc_sweep_tolerances", "find_ktc_sweep_tolerances"]
 
@@ -69,6 +70,30 @@ def _enclosing(tree: ast.Module) -> "dict[int, str]":
     return owner
 
 
+def _file_findings(parsed: ParsedFile, names: "frozenset[str]", kwargs: "frozenset[str]", max_value: float, accepted: "frozenset[str]") -> "list[Finding]":
+    calls = [c for c in nodes_of(parsed.tree, ast.Call) if _called_name(c) in names]
+    owner = _enclosing(parsed.tree) if calls else {}
+    out: "list[Finding]" = []
+    for call in calls:
+        loose = {k: v for k, v in _literal_tolerances(call, kwargs).items() if v > max_value}
+        if not loose or has_marker(parsed.lines, MARKER, *own_lines(call)):
+            continue
+        function = owner.get(id(call), "<module>")
+        if f"{parsed.rel}::{function}" in accepted:
+            continue
+        shown = ", ".join(f"{k}={v:g}" for k, v in sorted(loose.items()))
+        out.append(
+            Finding(
+                parsed.rel,
+                call.lineno,
+                RULE,
+                f"{_called_name(call)} in {function} uses {shown}, above the cap {max_value:g}: tighten it to the real FP-reorder divergence "
+                f"(follow the crit dtype, e.g. max(1e-9, 8 * eps)) and re-tune, or mark a genuinely different-algorithm comparison `# ktc-ok: <reason>`",
+            )
+        )
+    return out
+
+
 def find_ktc_sweep_tolerances(
     root: Union[str, Path],
     *,
@@ -87,33 +112,12 @@ def find_ktc_sweep_tolerances(
     ``UnparsedFilesError`` for a file that cannot be parsed (unless *allow_unparsed*).
     """
     names, kwargs = frozenset(call_names), frozenset(kwarg_names)
-    accepted = {k for k, reason in (allow or {}).items() if str(reason).strip()}
-    scan = scan_python(root, min_files=min_files, exclude=set(DEFAULT_EXCLUDE) | set(exclude), use_git=use_git)
+    accepted = frozenset(k for k, reason in (allow or {}).items() if str(reason).strip())
+    skip = set(DEFAULT_EXCLUDE) | set(exclude)
+    out, scan = collected_over(
+        root, lambda parsed: _file_findings(parsed, names, kwargs, max_value, accepted), min_files=min_files, exclude=skip, use_git=use_git
+    )
     scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: "list[Finding]" = []
-    for parsed in scan:
-        calls = [c for c in nodes_of(parsed.tree, ast.Call) if _called_name(c) in names]
-        if not calls:
-            continue
-        owner = _enclosing(parsed.tree)
-        lines = parsed.lines
-        for call in calls:
-            loose = {k: v for k, v in _literal_tolerances(call, kwargs).items() if v > max_value}
-            if not loose or has_marker(lines, MARKER, *own_lines(call)):
-                continue
-            function = owner.get(id(call), "<module>")
-            if f"{parsed.rel}::{function}" in accepted:
-                continue
-            shown = ", ".join(f"{k}={v:g}" for k, v in sorted(loose.items()))
-            out.append(
-                Finding(
-                    parsed.rel,
-                    call.lineno,
-                    RULE,
-                    f"{_called_name(call)} in {function} uses {shown}, above the cap {max_value:g}: tighten it to the real FP-reorder divergence "
-                    f"(follow the crit dtype, e.g. max(1e-9, 8 * eps)) and re-tune, or mark a genuinely different-algorithm comparison `# ktc-ok: <reason>`",
-                )
-            )
     return sorted(out, key=lambda f: (f.path, f.line))
 
 

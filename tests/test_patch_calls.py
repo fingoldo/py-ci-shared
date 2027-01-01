@@ -11,7 +11,7 @@ from unittest import mock
 
 import pytest
 
-from py_ci_shared._patch_calls import Replaced, injects_a_mock, replaced_names, stand_ins
+from py_ci_shared._patch_calls import Replaced, injects_a_mock, patch_calls, replaced_names, stand_ins
 
 _IMPORTS = """
 from unittest import mock
@@ -236,3 +236,22 @@ def test_the_function_that_is_put_there_is_the_one_that_python_finds(patched, so
 )
 def test_what_is_put_there_is_no_function_that_the_file_tells(source: str):
     assert _functions_put_there(source) == []
+
+
+def test_every_call_that_replaces_a_name_is_among_the_patch_calls():
+    tree = ast.parse(
+        _IMPORTS
+        + "from builtins import setattr as put\n"
+        + "p('patched.there')\nmock.patch.object(mod, 'there')\nput(mod, 'there', 1)\nmonkeypatch.delattr(mod, 'there')\nprint(mod)\nmod.there()\n"
+    )
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+    replacing = [call for call in calls if replaced_names(call, tree)]
+    assert len(replacing) == 4
+    assert patch_calls(tree) == replacing
+
+
+def test_a_call_is_read_once_for_all_the_checks_that_ask():
+    tree = ast.parse(_IMPORTS + "patch('patched.there', 1)\n")
+    (call,) = patch_calls(tree)
+    assert replaced_names(call, tree) is replaced_names(call, tree)
+    assert [found.name for found in replaced_names(call, tree)] == ["there"]

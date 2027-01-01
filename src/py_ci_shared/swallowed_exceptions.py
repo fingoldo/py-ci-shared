@@ -38,6 +38,7 @@ Existing sites are ratcheted by the baseline. Usage::
 from __future__ import annotations
 
 import ast
+from ._core.node_index import nodes_of
 from ._core.ast_try import TRY_NODES
 from ._core.unparse import unparse_stable
 import re
@@ -238,7 +239,7 @@ def _is_best_effort(body: list[ast.stmt]) -> bool:
 
 def _is_fallback(body: list[ast.stmt]) -> bool:
     """The ``try`` body returns on success, so a failure falls through to the code after it (a cache read, then a rebuild)."""
-    returns = [n for stmt in body for n in _fast_walk(stmt) if isinstance(n, ast.Return) and n.value is not None]
+    returns = [n for stmt in body for n in nodes_of(stmt, ast.Return) if isinstance(n, ast.Return) and n.value is not None]
     if not returns:
         return False
     first_end = min(getattr(r, "end_lineno", None) or r.lineno for r in returns)

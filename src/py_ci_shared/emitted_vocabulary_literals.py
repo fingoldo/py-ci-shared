@@ -39,13 +39,14 @@ from __future__ import annotations
 
 import ast
 from ._core.unparse import unparse_stable
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Union
+from typing import NamedTuple, Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, child_nodes, nodes_of, scan_python
+from ._core import Baseline, Finding, ImportAliases, ParsedFile, child_nodes, nodes_of
 from ._core import walk as shared_walk
+from ._core.perfile import collected_over
 from ._core.shared_helpers import ASSIGNMENTS, assigned, assigned_names
 
 __all__ = ["RULE", "EmitSite", "assert_emitted_vocabulary_literals", "find_emitted_vocabulary_literals"]
@@ -84,11 +85,44 @@ def _module_name(rel: str) -> str:
     return ".".join(parts)
 
 
+class _Ref(NamedTuple):
+    """A constant that an import or a dotted name leads to, looked up when every file is read: ``module.NAME``, or ``module.Cls.NAME`` for an attribute."""
+
+    dotted: str
+    attribute: bool
+    depth: int  # the hops that led to it
+
+
+class _Value(NamedTuple):
+    """Every string an expression can evaluate to: those its own file tells, and the constants of other files."""
+
+    texts: frozenset[str]
+    refs: tuple[_Ref, ...]
+    depth: int  # the most hops that were followed in the file
+
+
+#: ``None`` is a value that is not statically knowable.
+_Known = Optional[_Value]
+
+
+def _together(values: Iterable[_Known]) -> _Known:
+    """One of *values*; not knowable when one of them is not, or when there is none."""
+    texts: set[str] = set()
+    refs: list[_Ref] = []
+    depth = -1
+    for value in values:
+        if value is None:
+            return None
+        texts |= value.texts
+        refs.extend(value.refs)
+        depth = max(depth, value.depth)
+    return _Value(frozenset(texts), tuple(dict.fromkeys(refs)), depth) if depth >= 0 else None
+
+
 class _File:
     """One parsed file with the indexes a resolution needs."""
 
-    def __init__(self, rel: str, tree: ast.Module) -> None:
-        self.rel = rel
+    def __init__(self, tree: ast.Module) -> None:
         self.tree = tree
         self.aliases = ImportAliases.from_tree(tree)
         self.parents: dict[int, ast.AST] = {}
@@ -113,6 +147,96 @@ class _File:
             current = self.parents.get(id(current))
         return None
 
+    def values(self, expr: ast.AST, site: ast.AST, depth: int = 0) -> _Known:
+        """Every string *expr* can evaluate to at *site*, or ``None`` when that is not statically knowable."""
+        found = self._values(expr, site, depth) if depth <= _MAX_DEPTH else None
+        return None if found is None else found._replace(depth=max(found.depth, depth))
+
+    def _values(self, expr: ast.AST, site: ast.AST, depth: int) -> _Known:
+        literal = _str_constant(expr)
+        if literal is not None:
+            return _Value(frozenset({literal}), (), depth)
+        if isinstance(expr, ast.IfExp):
+            return _together([self.values(expr.body, site, depth + 1), self.values(expr.orelse, site, depth + 1)])
+        if isinstance(expr, ast.Name):
+            return self._name(expr.id, site, depth)
+        if isinstance(expr, ast.Attribute):
+            return self._attribute(expr, depth)
+        return None
+
+    def _name(self, name: str, site: ast.AST, depth: int) -> _Known:
+        fn = self.enclosing_function(site)
+        if fn is not None:
+            args = fn.args
+            if name in {a.arg for a in args.posonlyargs + args.args + args.kwonlyargs}:
+                return None
+            local = self._local(name, fn, depth)
+            if local:
+                return _together(local)
+        if name in self.constants:
+            return self.values(self.constants[name], self.tree, depth + 1)
+        dotted = self.aliases.qualified_name(ast.Name(id=name, ctx=ast.Load()))
+        return _Value(frozenset(), (_Ref(dotted, False, depth + 1),), depth) if dotted and "." in dotted else None
+
+    def _local(self, name: str, fn: Union[ast.FunctionDef, ast.AsyncFunctionDef], depth: int) -> list[_Known]:
+        """What a local is bound to in *fn*, assignment by assignment; empty when *fn* never binds it (so look further out)."""
+        found: list[_Known] = []
+        for node in nodes_of(fn, *ASSIGNMENTS):
+            for target, value in assigned(node):
+                if name in _names_in(target):
+                    found.append(self._from_target(name, target, value, node, depth + 1))
+                    if found[-1] is None:
+                        return found
+        return found
+
+    def _from_target(self, name: str, target: ast.expr, value: ast.expr, site: ast.AST, depth: int) -> _Known:
+        """The values *name* takes when *value* is assigned to *target*, the name itself or a tuple that holds it."""
+        if isinstance(target, ast.Name):
+            return self.values(value, site, depth)
+        index = _names_in(target).index(name)
+        if isinstance(value, ast.Tuple) and index < len(value.elts):
+            return self.values(value.elts[index], site, depth)
+        if isinstance(value, ast.Call) and isinstance(value.func, ast.Name):
+            return self._returned(value.func.id, index, depth)
+        return None
+
+    def _returned(self, function: str, index: int, depth: int) -> _Known:
+        """Element *index* of every tuple a same-module *function* returns."""
+        fn = self.functions.get(function)
+        found: list[_Known] = []
+        for ret in (r for r in nodes_of(fn, ast.Return)) if fn is not None else ():
+            if not isinstance(ret.value, ast.Tuple) or index >= len(ret.value.elts):
+                return None
+            found.append(self.values(ret.value.elts[index], ret, depth + 1))
+            if found[-1] is None:
+                return None
+        return _together(found)
+
+    def _attribute(self, expr: ast.Attribute, depth: int) -> _Known:
+        """``Cls.NAME`` for a class in this file, or ``module.NAME`` / an imported class's constant."""
+        if isinstance(expr.value, ast.Name) and expr.value.id in self.classes:
+            members = self.classes[expr.value.id]
+            return self.values(members[expr.attr], self.tree, depth + 1) if expr.attr in members else None
+        dotted = self.aliases.qualified_name(expr)
+        return _Value(frozenset(), (_Ref(dotted, True, depth + 1),), depth) if dotted and "." in dotted else None
+
+
+class _Passed(NamedTuple):
+    """An argument that an emit site is given."""
+
+    line: int
+    label: str
+    text: str
+    value: _Known
+
+
+class _FileFacts(NamedTuple):
+    rel: str
+    constants: dict[str, _Known]
+    classes: dict[str, dict[str, _Known]]
+    passed: list[_Passed]
+    defaults: frozenset[str]  # the strings that a class named like a site has for its keyword
+
 
 def _names_in(target: ast.expr) -> list[str]:
     """The names an assignment target binds, by position; ``""`` stands for a part that is no plain name."""
@@ -120,11 +244,12 @@ def _names_in(target: ast.expr) -> list[str]:
 
 
 class _Resolver:
-    def __init__(self, files: Sequence[_File]) -> None:
-        self.files = files
-        self.by_module: dict[str, _File] = {_module_name(f.rel): f for f in files}
+    """Follows a value into the other files of the corpus."""
 
-    def module(self, dotted: str) -> Optional[_File]:
+    def __init__(self, files: Iterable[_FileFacts]) -> None:
+        self.by_module: dict[str, _FileFacts] = {_module_name(f.rel): f for f in files}
+
+    def module(self, dotted: str) -> Optional[_FileFacts]:
         """The corpus file for *dotted*, wherever the scan root sits relative to the package."""
         # A relative import (`.kinds`) is matched by its tail: the scan root need not be the package root.
         dotted = dotted.lstrip(".")
@@ -136,103 +261,26 @@ class _Resolver:
                 return f
         return None
 
-    def values(self, expr: ast.AST, f: _File, site: ast.AST, depth: int = 0) -> Optional[set[str]]:
-        """Every string *expr* can evaluate to at *site*, or ``None`` when that is not statically knowable."""
-        if depth > _MAX_DEPTH:
+    def texts(self, value: _Known, depth: int = 0) -> Optional[set[str]]:
+        """Every string *value* stands for when *depth* hops led to it, or ``None`` when that is not statically knowable."""
+        if value is None or depth + value.depth > _MAX_DEPTH:
             return None
-        literal = _str_constant(expr)
-        if literal is not None:
-            return {literal}
-        if isinstance(expr, ast.IfExp):
-            body = self.values(expr.body, f, site, depth + 1)
-            orelse = self.values(expr.orelse, f, site, depth + 1)
-            return None if body is None or orelse is None else body | orelse
-        if isinstance(expr, ast.Name):
-            return self._name(expr.id, f, site, depth)
-        if isinstance(expr, ast.Attribute):
-            return self._attribute(expr, f, depth)
-        return None
-
-    def _name(self, name: str, f: _File, site: ast.AST, depth: int) -> Optional[set[str]]:
-        fn = f.enclosing_function(site)
-        if fn is not None:
-            args = fn.args
-            params = {a.arg for a in args.posonlyargs + args.args + args.kwonlyargs}
-            if name in params:
-                return None
-            local = self._local(name, fn, f, depth)
-            if local is not False:
-                return local  # type: ignore[return-value]
-        if name in f.constants:
-            return self.values(f.constants[name], f, f.tree, depth + 1)
-        dotted = f.aliases.qualified_name(ast.Name(id=name, ctx=ast.Load()))
-        if dotted and "." in dotted:
-            module, _, attr = dotted.rpartition(".")
-            target = self.module(module)
-            if target is not None and attr in target.constants:
-                return self.values(target.constants[attr], target, target.tree, depth + 1)
-        return None
-
-    def _local(self, name: str, fn: Union[ast.FunctionDef, ast.AsyncFunctionDef], f: _File, depth: int) -> Union[Optional[set[str]], bool]:
-        """The values a local is bound to in *fn*; ``False`` when *fn* never binds it (so look further out)."""
-        found: set[str] = set()
-        bound = False
-        for node in nodes_of(fn, *ASSIGNMENTS):
-            for target, value in assigned(node):
-                if name not in _names_in(target):
-                    continue
-                got = self._from_target(name, target, value, f, node, depth + 1)
-                bound = True
-                if got is None:
-                    return None
-                found |= got
-        return found if bound else False
-
-    def _from_target(self, name: str, target: ast.expr, value: ast.expr, f: _File, site: ast.AST, depth: int) -> Optional[set[str]]:
-        """The values *name* takes when *value* is assigned to *target*, the name itself or a tuple that holds it."""
-        if isinstance(target, ast.Name):
-            return self.values(value, f, site, depth)
-        index = _names_in(target).index(name)
-        if isinstance(value, ast.Tuple) and index < len(value.elts):
-            return self.values(value.elts[index], f, site, depth)
-        if isinstance(value, ast.Call) and isinstance(value.func, ast.Name):
-            return self._returned(value.func.id, index, f, depth)
-        return None
-
-    def _returned(self, function: str, index: int, f: _File, depth: int) -> Optional[set[str]]:
-        """Element *index* of every tuple a same-module *function* returns."""
-        fn = f.functions.get(function)
-        if fn is None:
-            return None
-        found: set[str] = set()
-        for ret in (r for r in shared_walk(fn) if isinstance(r, ast.Return)):
-            if not isinstance(ret.value, ast.Tuple) or index >= len(ret.value.elts):
-                return None
-            got = self.values(ret.value.elts[index], f, ret, depth + 1)
+        found = set(value.texts)
+        for ref in value.refs:
+            got = self.texts(self._behind(ref), depth + ref.depth)
             if got is None:
                 return None
             found |= got
-        return found or None
+        return found
 
-    def _attribute(self, expr: ast.Attribute, f: _File, depth: int) -> Optional[set[str]]:
-        """``Cls.NAME`` for a class in this file, or ``module.NAME`` / an imported class's constant."""
-        if isinstance(expr.value, ast.Name) and expr.value.id in f.classes:
-            members = f.classes[expr.value.id]
-            if expr.attr in members:
-                return self.values(members[expr.attr], f, f.tree, depth + 1)
-            return None
-        dotted = f.aliases.qualified_name(expr)
-        if not dotted or "." not in dotted:
-            return None
-        owner, _, attr = dotted.rpartition(".")
+    def _behind(self, ref: _Ref) -> _Known:
+        owner, _, attr = ref.dotted.rpartition(".")
         target = self.module(owner)
         if target is not None and attr in target.constants:
-            return self.values(target.constants[attr], target, target.tree, depth + 1)
+            return target.constants[attr]
         module, _, cls = owner.rpartition(".")
-        target = self.module(module) if module else None
-        if target is not None and cls in target.classes and attr in target.classes[cls]:
-            return self.values(target.classes[cls][attr], target, target.tree, depth + 1)
-        return None
+        target = self.module(module) if module and ref.attribute else None
+        return target.classes.get(cls, {}).get(attr) if target is not None else None
 
 
 def _callee(node: ast.Call) -> str:
@@ -266,72 +314,64 @@ def find_emitted_vocabulary_literals(
         raise ValueError("emitted_vocabulary_literals: name at least one EmitSite; an empty site list checks nothing")
     if not published:
         raise ValueError("emitted_vocabulary_literals: the published vocabulary is empty; pass its members")
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
+    wanted = tuple(sites)
+    files, scan = collected_over(root, lambda parsed: [_facts_in(parsed, wanted)], min_files=min_files, use_git=use_git)
     scan.assert_ok(allow_unparsed=allow_unparsed)
-    files = [_File(parsed.rel, parsed.tree) for parsed in scan]
     resolver = _Resolver(files)
     allowed = set(published)
-    by_call: dict[str, list[EmitSite]] = {}
-    for site in sites:
-        by_call.setdefault(site.call, []).append(site)
     emitted: set[str] = set()
     out: list[Finding] = []
     for f in files:
-        for node in nodes_of(f.tree, ast.Call):
-            if isinstance(node, ast.Call):
-                for site in by_call.get(_callee(node), ()):
-                    out.extend(_check_call(node, site, f, resolver, emitted, allowed | set(ignore_values), vocabulary, pass_through))
+        for passed in f.passed:
+            out.extend(_check_passed(passed, f.rel, resolver, emitted, allowed | set(ignore_values), vocabulary, pass_through))
     if check_unemitted:
-        emitted |= _class_defaults(files, sites)
+        emitted.update(*(f.defaults for f in files))
         out.extend(
             Finding(vocabulary, 1, RULE, f"{value!r} is published, and no emit site sends it") for value in sorted(allowed - emitted - set(ignore_values))
         )
     return sorted(out, key=lambda x: (x.path, x.line, x.message))
 
 
-def _check_call(
-    node: ast.Call,
-    site: EmitSite,
-    f: _File,
-    resolver: _Resolver,
-    emitted: set[str],
-    accepted: set[str],
-    vocabulary: str,
-    pass_through: Collection[str],
+def _check_passed(
+    passed: _Passed, rel: str, resolver: _Resolver, emitted: set[str], accepted: set[str], vocabulary: str, pass_through: Collection[str]
 ) -> list[Finding]:
-    """The findings at one call of *site*; adds every resolved value to *emitted*."""
-    args = [k.value for k in node.keywords if site.keyword and k.arg == site.keyword]
-    args += [a for i, a in enumerate(node.args) if i in site.positions]
-    out: list[Finding] = []
-    for arg in args:
-        got = resolver.values(arg, f, node)
-        if got is None:
-            text = unparse_stable(arg)
-            if text not in pass_through:
-                message = (
-                    f"{site.label()} is passed `{text}`, which cannot be resolved to literals; route it through a named "
-                    "constant, or list the expression in pass_through if another site emits its values"
-                )
-                out.append(Finding(f.rel, node.lineno, RULE, message))
-            continue
-        emitted |= got
-        out.extend(Finding(f.rel, node.lineno, RULE, f"{site.label()} emits {v!r}, which {vocabulary} does not hold") for v in sorted(got - accepted))
-    return out
+    """The findings at one argument of a site; adds every resolved value to *emitted*."""
+    got = resolver.texts(passed.value)
+    if got is None:
+        if passed.text in pass_through:
+            return []
+        message = (
+            f"{passed.label} is passed `{passed.text}`, which cannot be resolved to literals; route it through a named "
+            "constant, or list the expression in pass_through if another site emits its values"
+        )
+        return [Finding(rel, passed.line, RULE, message)]
+    emitted |= got
+    return [Finding(rel, passed.line, RULE, f"{passed.label} emits {v!r}, which {vocabulary} does not hold") for v in sorted(got - accepted)]
 
 
-def _class_defaults(files: Sequence[_File], sites: Sequence[EmitSite]) -> set[str]:
-    """String defaults of a site's keyword field on a corpus class named like the site (``reason: str = "x"``): a
+def _facts_in(parsed: ParsedFile, sites: tuple[EmitSite, ...]) -> _FileFacts:
+    f = _File(parsed.tree)
+    passed: list[_Passed] = []
+    for node in nodes_of(f.tree, ast.Call):
+        callee = _callee(node)
+        for site in (site for site in sites if site.call == callee):
+            args = [k.value for k in node.keywords if site.keyword and k.arg == site.keyword]
+            args += [a for i, a in enumerate(node.args) if i in site.positions]
+            passed.extend(_Passed(node.lineno, site.label(), unparse_stable(arg), f.values(arg, node)) for arg in args)
+    return _FileFacts(
+        parsed.rel,
+        {name: f.values(value, f.tree) for name, value in f.constants.items()},
+        {cls: {name: f.values(value, f.tree) for name, value in members.items()} for cls, members in f.classes.items()},
+        passed,
+        _class_defaults(f, sites),
+    )
+
+
+def _class_defaults(f: _File, sites: Iterable[EmitSite]) -> frozenset[str]:
+    """String defaults of a site's keyword field on a class of the file that is named like the site (``reason: str = "x"``): a
     dataclass built without that argument emits the default."""
-    out: set[str] = set()
-    wanted = {(s.call, s.keyword) for s in sites if s.keyword}
-    for f in files:
-        for cls, members in f.classes.items():
-            for call, keyword in wanted:
-                if cls == call and keyword in members:
-                    literal = _str_constant(members[keyword])
-                    if literal is not None:
-                        out.add(literal)
-    return out
+    defaults = (_str_constant(f.classes.get(site.call, {}).get(site.keyword)) for site in sites if site.keyword)
+    return frozenset(text for text in defaults if text is not None)
 
 
 def assert_emitted_vocabulary_literals(

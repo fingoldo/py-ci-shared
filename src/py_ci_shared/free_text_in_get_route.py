@@ -40,8 +40,9 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, scan_python
+from ._core import Baseline, Finding, ImportAliases, ParsedFile
 from ._core import walk as shared_walk
+from ._core.gate_scan import findings_over
 
 __all__ = ["DEFAULT_FREE_TEXT_NAMES", "RULE", "assert_free_text_in_get_route", "find_free_text_in_get_route"]
 
@@ -106,7 +107,7 @@ def _max_length(annotation: Optional[ast.AST], default: Optional[ast.AST], alias
     if default is not None:
         nodes.append(default)
     if annotation is not None:
-        nodes.extend(n for n in shared_walk(annotation) if isinstance(n, ast.Call))
+        nodes.extend(n for n in nodes_of(annotation, ast.Call))
     for node in nodes:
         if isinstance(node, ast.Call) and aliases.is_called(node, _BOUND_FACTORIES):
             for kw in node.keywords:
@@ -186,12 +187,11 @@ def find_free_text_in_get_route(
     cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
     names = frozenset(n.lower() for n in free_text_names)
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), names, min_free_text_length))
-    return sorted(out, key=lambda f: (f.path, f.line))
+
+    def of_file(parsed: ParsedFile) -> list[Finding]:
+        return _findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), names, min_free_text_length)
+
+    return findings_over(root, of_file, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
 
 
 def assert_free_text_in_get_route(

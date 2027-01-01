@@ -63,6 +63,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, ParsedFile, child_nodes
+from ._core import nodes_of
 from ._core import walk as shared_walk
 from ._core.aliases import resolve_relative
 from ._core.shared_helpers import argument, is_main_guard
@@ -82,6 +83,9 @@ _STREAMS = (
 )
 _ROOT_CALLS = frozenset({"setLevel", "addHandler", "removeHandler"})
 _HANDLER_MUTATORS = frozenset({"clear", "pop", "remove", "append", "extend", "insert"})
+#: The words of a finding: a stream of ``sys``, a call by name, or something done to a logger that ``getLogger`` or ``logging.root`` gave.
+_CALL_WORDS = frozenset({"chdir", "setlocale", "signal", "disable", "basicConfig", "filterwarnings", "simplefilter"})
+_ROOT_WORDS = frozenset({"getLogger", "root"})
 _ROOT_ATTRS = frozenset({"handlers", "level", "disabled"})
 _PLAIN_CALLS = {"os.chdir": "os-chdir", "locale.setlocale": "locale-setlocale", "signal.signal": "signal-signal", "logging.disable": "logging-disable"}
 _Loc = tuple[int, str, str]  # line, shape, message
@@ -185,7 +189,7 @@ def _locations(stmt: ast.stmt, in_catch: bool, aliases: ImportAliases, bound: se
     for node in _walk(stmt):
         if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            for target in (leaf for t in targets for leaf in shared_walk(t) if isinstance(leaf, (ast.Attribute, ast.Name, ast.Subscript))):
+            for target in (leaf for t in targets for leaf in nodes_of(t, ast.Attribute, ast.Name, ast.Subscript)):
                 stream = _sys_stream(target, aliases)
                 if stream:
                     yield node.lineno, f"sys.{stream}-assign", f"assigns sys.{stream}"
@@ -226,7 +230,15 @@ def _device_masks(parsed: ParsedFile) -> Iterator[Finding]:
             yield Finding(parsed.rel, line, RULE, message, key=f"{parsed.rel}::device-mask:{named.group(1)}")
 
 
+def _can_fire(words: "frozenset[str]") -> bool:
+    if not _CALL_WORDS.isdisjoint(words) or ("sys" in words and not words.isdisjoint(_STREAMS)):
+        return True
+    return not _ROOT_WORDS.isdisjoint(words) and not words.isdisjoint((*_ROOT_CALLS, *_ROOT_ATTRS))
+
+
 def _scan_file(parsed: ParsedFile) -> list[Finding]:
+    if not _can_fire(parsed.words):
+        return []
     aliases = ImportAliases.from_tree(parsed.tree)
     bound = _root_logger_names(parsed.tree, aliases)
     out: list[Finding] = []

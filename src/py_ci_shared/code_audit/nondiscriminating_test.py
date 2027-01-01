@@ -11,9 +11,10 @@ from pathlib import Path
 from collections.abc import Iterator, Sequence
 from typing import Optional
 
+from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
 from .._core.shared_helpers import ASSIGNMENTS, assigned_names, final_name
-from ._base import walk_tree, Finding, is_line_exempt, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes, child_nodes
+from ._base import _rel, Finding, is_line_exempt, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, walk_nodes, child_nodes
 
 __all__ = ["DEFAULT_ASSERTING_CALLS", "DEFAULT_TEST_PREFIX", "scan_nondiscriminating_test_functions"]
 
@@ -69,11 +70,23 @@ def _own_nodes(func: ast.AST) -> Iterator[ast.AST]:
             stack.extend(child_nodes(node))
 
 
+_JUDGED = (ast.Assert, ast.Call, ast.ExceptHandler, ast.If)
+
+
+def _judged_nodes(func: ast.AST) -> "list[ast.AST]":
+    """The nodes of :func:`_own_nodes` that a check asks about."""
+    if not isinstance(func, _FUNC_NODES) or len(nodes_of(func, *_FUNC_NODES)) > 1:
+        return [node for node in _own_nodes(func) if isinstance(node, _JUDGED)]
+    header = {id(node) for part in (*func.decorator_list, func.args, *([func.returns] if func.returns else [])) for node in nodes_of(part, ast.Call)}
+    return [node for node in nodes_of(func, *_JUDGED) if id(node) not in header]
+
+
 def _has_any_check(func: ast.AST, asserting_calls: frozenset[str], aliases: ImportAliases, nodes: "Optional[Sequence[ast.AST]]" = None) -> bool:
     """True when the function contains an assert statement or a call that performs a check."""
-    for node in _own_nodes(func) if nodes is None else nodes:
-        if isinstance(node, ast.Assert):
-            return True
+    nodes = list(_own_nodes(func)) if nodes is None else nodes
+    if any(isinstance(node, ast.Assert) for node in nodes):
+        return True  # asked first: working out what a call is named costs far more
+    for node in nodes:
         if isinstance(node, ast.Call):
             # lstrip("_") so a PRIVATE assertion helper counts. Test suites name their shared
             # checkers _assert_traceback_preserved / _assert_np_state_equal as often as they
@@ -93,7 +106,7 @@ def _checking_functions(tree: ast.Module, asserting_calls: frozenset[str], alias
     for function in tree.body:
         if not isinstance(function, _FUNC_NODES):
             continue
-        nodes = [node for node in _own_nodes(function) if isinstance(node, (ast.Assert, ast.Call))]
+        nodes = _judged_nodes(function)
         per_file = [node.func.value for node in nodes if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "per_file"]
         if _has_any_check(function, asserting_calls, aliases, nodes) or any(_is_check_name(final_name(gate), asserting_calls) for gate in per_file):
             checking.add(function.name)
@@ -125,12 +138,12 @@ def _registered_checks(tree: ast.Module, asserting_calls: frozenset[str], aliase
     return frozenset(names)
 
 
-def _swallows_assertion_error(func: ast.AST, aliases: ImportAliases, nodes: "Optional[list[ast.AST]]" = None) -> bool:
+def _swallows_assertion_error(func: ast.AST, aliases: ImportAliases, nodes: "Optional[Sequence[ast.AST]]" = None) -> bool:
     """True when a handler catches AssertionError (directly or via Exception/bare) and does not re-raise."""
     for node in _own_nodes(func) if nodes is None else nodes:
         if not isinstance(node, ast.ExceptHandler):
             continue
-        caught = {"BaseException"} if node.type is None else {n.id for n in walk_nodes(node.type) if isinstance(n, ast.Name)}
+        caught = {"BaseException"} if node.type is None else {n.id for n in nodes_of(node.type, ast.Name) if isinstance(n, ast.Name)}
         if not (caught & {"AssertionError", "Exception", "BaseException"}):
             continue
         if any(isinstance(inner, ast.Raise) for inner in walk_nodes(node)):
@@ -145,7 +158,7 @@ def _swallows_assertion_error(func: ast.AST, aliases: ImportAliases, nodes: "Opt
     return False
 
 
-def _every_assert_is_conditional(func: ast.AST, nodes: "Optional[list[ast.AST]]" = None) -> bool:
+def _every_assert_is_conditional(func: ast.AST, nodes: "Optional[Sequence[ast.AST]]" = None) -> bool:
     """True when the function has assertions and every one of them is nested inside an `if`."""
     nodes = list(_own_nodes(func)) if nodes is None else nodes
     asserts = [n for n in nodes if isinstance(n, ast.Assert)]
@@ -154,28 +167,29 @@ def _every_assert_is_conditional(func: ast.AST, nodes: "Optional[list[ast.AST]]"
     conditional: set[int] = set()
     for node in nodes:
         if isinstance(node, ast.If):
-            conditional.update(id(inner) for inner in walk_nodes(node) if isinstance(inner, ast.Assert))
+            conditional.update(id(inner) for inner in nodes_of(node, ast.Assert))
     return all(id(a) in conditional for a in asserts)
 
 
-def _has_pass_only_if(func: ast.AST, nodes: "Optional[list[ast.AST]]" = None) -> bool:
+def _has_pass_only_if(func: ast.AST, nodes: "Optional[Sequence[ast.AST]]" = None) -> bool:
     """True when an `if` body is exactly `pass` -- a documented expectation written as a no-op."""
     return any(
         isinstance(node, ast.If) and len(node.body) == 1 and isinstance(node.body[0], ast.Pass) for node in (_own_nodes(func) if nodes is None else nodes)
     )
 
 
-def _has_imperative_xfail(func: ast.AST, aliases: ImportAliases, nodes: "Optional[list[ast.AST]]" = None) -> bool:
+def _has_imperative_xfail(func: ast.AST, aliases: ImportAliases, nodes: "Optional[Sequence[ast.AST]]" = None) -> bool:
     """True when the body calls ``pytest.xfail(...)``, which discards whatever was measured."""
     called = [aliases.qualified_name(node) or "" for node in (_own_nodes(func) if nodes is None else nodes) if isinstance(node, ast.Call)]
     # The receiver must be `pytest` itself: `pytest.mark.xfail` is the declarative marker.
     return any(name.endswith(".xfail") and name.count(".") == 1 for name in called)
 
 
-def _reasons(func: ast.AST, asserting_calls: frozenset[str], aliases: ImportAliases) -> list[str]:
-    """Every nondiscriminating shape this function exhibits, as short slugs."""
+def _reasons(func: ast.AST, asserting_calls: frozenset[str], aliases: ImportAliases, xfails: bool) -> list[str]:
+    """Every nondiscriminating shape this function exhibits, as short slugs. *xfails*: whether the file has the word ``xfail`` at all."""
     out: list[str] = []
-    nodes = list(_own_nodes(func))  # walked once; each of the five checks below reads the same nodes
+    # Walked once; each of the five checks below reads the same nodes, and only of these kinds.
+    nodes = _judged_nodes(func)
     if not _has_any_check(func, asserting_calls, aliases, nodes):
         out.append("no-assert")
     if _swallows_assertion_error(func, aliases, nodes):
@@ -184,7 +198,7 @@ def _reasons(func: ast.AST, asserting_calls: frozenset[str], aliases: ImportAlia
         out.append("all-asserts-conditional")
     if _has_pass_only_if(func, nodes):
         out.append("pass-body-if")
-    if _has_imperative_xfail(func, aliases, nodes):
+    if xfails and _has_imperative_xfail(func, aliases, nodes):
         out.append("imperative-xfail")
     return out
 
@@ -206,21 +220,23 @@ def scan_nondiscriminating_test_functions(
     passing unconditionally.
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         # Both conventions: `test_x.py` and `x_test.py` (the sibling scanners accept both).
         if not (py.name.startswith(test_prefix) or py.name.endswith("_" + test_prefix.rstrip("_") + ".py")):
-            continue
+            return
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         aliases = ImportAliases.from_tree(tree)
         checks = asserting_calls | _registered_checks(tree, asserting_calls, aliases)
-        for func in walk_tree(tree):
-            if not isinstance(func, _FUNC_NODES) or not func.name.startswith(test_prefix):
+        xfails = any("xfail" in line for line in src_lines)
+        for func in nodes_of(tree, *_FUNC_NODES):
+            if not func.name.startswith(test_prefix):
                 continue
-            reasons = _reasons(func, checks, aliases)
+            reasons = _reasons(func, checks, aliases, xfails)
             if not reasons or is_line_exempt(src_lines, func.lineno, "nondiscriminating_test"):
                 continue
             findings.append(
@@ -233,4 +249,6 @@ def scan_nondiscriminating_test_functions(
                     detail=f"`{func.name}` cannot fail for the reason it claims to check -- " + "; ".join(f"{r}: {_REASON_HELP[r]}" for r in reasons),
                 )
             )
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

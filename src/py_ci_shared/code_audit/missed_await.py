@@ -6,8 +6,9 @@ import ast
 from pathlib import Path
 from collections.abc import Iterator
 
+from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes, child_nodes
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, walk_nodes, child_nodes
 
 __all__ = ["scan_missed_await", "scan_sync_blocking_in_async"]
 
@@ -58,21 +59,24 @@ def scan_missed_await(
     only a RuntimeWarning that most runs never surface).
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
-        async_names = {n.name for n in walk_tree(tree) if isinstance(n, ast.AsyncFunctionDef)}
+            return
+        async_names = {n.name for n in nodes_of(tree, ast.AsyncFunctionDef)}
         if not async_names:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
-        scopes: list[ast.AST] = [n for n in walk_tree(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        rel = _rel(py, root)
+        scopes: list[ast.AST] = [n for n in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef)]
         # Module scope counts too: a script body (or an `if __name__ == "__main__":` block) that
         # calls an async def without awaiting it exits having done nothing.
         scopes.append(tree)
         for func in scopes:
             findings.extend(_bare_async_call_findings(tree, func, async_names, rel, src_lines))
+
+    each_py_file(root, exclude_dirs, visit)
     return findings
 
 
@@ -213,16 +217,15 @@ def scan_sync_blocking_in_async(
     Severity: P1 (a real, confirmed-in-the-wild event-loop-stall bug class).
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         aliases = ImportAliases.from_tree(tree)
-        for func in walk_tree(tree):
-            if not isinstance(func, ast.AsyncFunctionDef):
-                continue
+        for func in nodes_of(tree, ast.AsyncFunctionDef):
             finder = _BlockingCallFinder(aliases)
             for stmt in func.body:
                 finder.visit(stmt)
@@ -242,4 +245,6 @@ def scan_sync_blocking_in_async(
                         ),
                     )
                 )
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

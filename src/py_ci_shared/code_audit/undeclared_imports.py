@@ -10,7 +10,7 @@ from pathlib import Path, PurePosixPath
 from typing import Optional
 
 from .._ci_markers import is_stdlib
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["scan_undeclared_imports"]
 
@@ -155,21 +155,21 @@ def scan_undeclared_imports(
     if not src_root.is_dir():
         src_root = root  # allow scanning an already-src-rooted tree directly
 
-    for py in _iter_py_files(root, exclude_dirs):
+    def visit(py: Path) -> None:
         try:
             rel_to_pkg = py.relative_to(src_root).as_posix()
-        except ValueError:
-            continue
+        except ValueError:  # best-effort: a file outside the package has no domain
+            return
         domain = _domain_for(rel_to_pkg)
         if domain is None:
-            continue
+            return
         own_group = _DOMAIN_OWN_GROUP[domain]
 
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
 
         for pkg_name, lineno in _top_level_import_roots(tree):
             if is_stdlib(pkg_name) or pkg_name == "pyutilz":
@@ -192,4 +192,6 @@ def scan_undeclared_imports(
                     f"ModuleNotFoundError importing this file."
                 ),
             ))
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

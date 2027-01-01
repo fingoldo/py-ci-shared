@@ -34,6 +34,21 @@ class TestTheNumpyBehaviour:
 
 
 class TestNpsaveSuffix:
+    def test_a_function_defined_first_thing_in_another_is_reported_once(self, tmp_path):
+        nested = """
+            import os
+            import numpy as np
+
+            def outer(path, arr):
+                def write():
+                    staged = str(path) + ".tmp"
+                    np.save(staged, arr)
+                    os.replace(staged, path)
+
+                write()
+            """
+        assert _found(tmp_path, nested) == [(RULE_NPSAVE, 8)]
+
     @pytest.mark.parametrize(
         "staging",
         [

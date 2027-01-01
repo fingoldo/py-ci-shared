@@ -4,20 +4,21 @@ from __future__ import annotations
 import logging
 
 import ast
-import copy
 import hashlib
 import re
 from bisect import bisect_left
+from collections import Counter
 from .._core.unparse import unparse_stable
 from collections.abc import Callable
 from pathlib import Path
 from typing import Optional, Union
 
+from .._core.assignments import ASSIGNMENTS
 from .._core.node_index import nodes_of, parent_of
-from .._core.scopes import SCOPE_TYPES, own_nodes
+from .._core.scopes import SCOPE_TYPES, own_nodes_list
 from .._core.shared_helpers import argument, assigned, final_name, target_parts
 from .._core import ImportAliases
-from ._base import Finding, _arg_names, is_cached, is_test_file, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import _rel, Finding, _arg_names, is_cached, is_test_file, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_redundant_test_fit_calls"]
 
@@ -97,7 +98,7 @@ def _is_literal_data_factory(func_node: ast.FunctionDef | ast.AsyncFunctionDef) 
     each caller's baseline.
     """
     builds_a_literal_container = False
-    for node in walk_nodes(func_node):
+    for node in nodes_of(func_node, ast.Dict, ast.List, ast.Set, ast.Tuple, ast.Call):
         if isinstance(node, ast.Dict) and node.keys:
             builds_a_literal_container = True
         elif isinstance(node, (ast.List, ast.Set, ast.Tuple)) and node.elts:
@@ -125,14 +126,14 @@ def _iteration_bound_names(func_node: ast.FunctionDef | ast.AsyncFunctionDef) ->
     genuine duplicate; binding-by-iteration is the precise distinction.
     """
     bound: set[str] = set()
-    for node in walk_nodes(func_node):
+    for node in nodes_of(func_node, ast.For, ast.AsyncFor, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp):
         targets = []
         if isinstance(node, (ast.For, ast.AsyncFor)):
             targets = [node.target]
         elif isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
             targets = [gen.target for gen in node.generators]
         for target in targets:
-            bound |= {n.id for n in walk_nodes(target) if isinstance(n, ast.Name)}
+            bound |= {n.id for n in nodes_of(target, ast.Name) if isinstance(n, ast.Name)}
     return bound
 
 
@@ -166,9 +167,9 @@ def _changed_names(nodes: "list[ast.AST]") -> "set[str]":
     changed: set[str] = set()
     for node in nodes:
         if isinstance(node, (ast.Subscript, ast.Attribute)) and not isinstance(node.ctx, ast.Load):
-            changed.update(part.id for part in walk_nodes(node.value) if isinstance(part, ast.Name))
+            changed.update(part.id for part in nodes_of(node.value, ast.Name))
         elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call) and not (final_name(node.value.func) or "").startswith(("assert", "print")):
-            changed.update(part.id for part in walk_nodes(node.value) if isinstance(part, ast.Name))
+            changed.update(part.id for part in nodes_of(node.value, ast.Name))
     return changed
 
 
@@ -183,7 +184,7 @@ def _local_values(test: "_TestFunction", nodes: "list[ast.AST]", tree: ast.Modul
     """Each name the test binds: its value when the test gives it exactly one and leaves that alone, else ``None``."""
     values: dict[str, Optional[ast.expr]] = {**_fixtures_of_its_class(test, tree), **_parametrized(test)}
     plain: set[int] = {id(part) for node in nodes if isinstance(node, ast.comprehension) for part in walk_nodes(node.target)}  # a scope of its own
-    for target, value in (pair for node in nodes for pair in assigned(node)):
+    for target, value in (pair for node in nodes if isinstance(node, ASSIGNMENTS) for pair in assigned(node)):
         for place, part in enumerate(target_parts(target)):
             plain.add(id(part))
             if isinstance(part, ast.Name):
@@ -194,6 +195,21 @@ def _local_values(test: "_TestFunction", nodes: "list[ast.AST]", tree: ast.Modul
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             values[node.name] = None
     return {**values, **dict.fromkeys(_changed_names(nodes) & values.keys())}
+
+
+def _copied(node: ast.AST) -> ast.AST:
+    """A copy of an expression for its text, with the place that a name stands at: a tenth of the work of ``copy.deepcopy``."""
+    made = node.__class__.__new__(node.__class__)
+    for field in node._fields:
+        value = getattr(node, field, None)
+        if isinstance(value, list):
+            value = [_copied(item) if isinstance(item, ast.AST) else item for item in value]
+        elif isinstance(value, ast.AST) and value._fields:
+            value = _copied(value)
+        setattr(made, field, value)
+    if isinstance(node, ast.Name) and hasattr(node, "lineno"):
+        ast.copy_location(made, node)
+    return made
 
 
 class _TestValues(ast.NodeTransformer):
@@ -210,7 +226,7 @@ class _TestValues(ast.NodeTransformer):
 
     def spelled(self, node: ast.expr) -> ast.expr:
         """A copy of *node* with the values in place of the names; raises ``_CannotCompareError`` when one cannot be told."""
-        return self.visit(copy.deepcopy(node))  # type: ignore[no-any-return]
+        return self.visit(_copied(node))  # type: ignore[no-any-return]
 
     def visit_Name(self, node: ast.Name) -> ast.expr:
         if node.id in _NEW_IN_EVERY_TEST:
@@ -257,14 +273,25 @@ def _call_signature(call: ast.Call, values: _TestValues) -> str | None:
         return None
 
 
+def _handles_of_a_pass(tree: ast.Module) -> "set[str]":
+    """The names that ``_facts = gates.add(collect, ROOT)`` gives at module level: ``SharedPass.add`` runs the check once and its handle keeps the answer.
+    The ``add`` of a set gives None, so nobody can call a name that it was assigned to."""
+    return {
+        target.id
+        for stmt in tree.body
+        for target, value in assigned(stmt)
+        if isinstance(target, ast.Name) and isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute) and value.func.attr == "add" and value.args
+    }
+
+
 def _exempt_helper_names(tree: ast.Module) -> "Callable[[str], bool]":
-    """A predicate over helper names: some function of the name is cached or only assembles literal data.
+    """A predicate over helper names: some function of the name is cached or only assembles literal data, or it is a handle.
 
     Judged lazily (a walk of the function's body) and once per name, for a name a test actually calls, instead of for every function of the file."""
     functions_named: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
     for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
         functions_named.setdefault(fn.name, []).append(fn)
-    exempt: dict[str, bool] = {}
+    exempt: dict[str, bool] = dict.fromkeys(_handles_of_a_pass(tree), True)
 
     def is_cached_name(name: str) -> bool:
         if name not in exempt:
@@ -280,16 +307,37 @@ def _made_for_their_effect(nodes: "list[ast.AST]") -> "set[int]":
     return {id(value.value if isinstance(value, ast.Await) else value) for value in alone}
 
 
+def _tests_that_may_share_a_helper(tests: "list[_TestFunction]") -> "list[_TestFunction]":
+    """The tests that hold a call of a private helper which another of them calls too, nested functions included: a cheap look that leaves few of them."""
+    helpers = [
+        {call.func.id for call in nodes_of(test, ast.Call) if call.func.__class__ is ast.Name and _HELPER_NAME.match(call.func.id)}  # type: ignore[attr-defined]
+        for test in tests
+    ]
+    callers = Counter(name for called in helpers for name in called)
+    return [test for test, called in zip(tests, helpers) if any(callers[name] > 1 for name in called)]
+
+
 def _literal_call_occurrences(tree: ast.Module) -> "dict[str, list[tuple[str, ast.Call]]]":
     """``{call signature: [(test name, call), ...]}`` for the helper calls inside test functions whose arguments are known."""
     test_functions = _enclosing_test_functions(tree)
     if len(test_functions) < 2:
         return {}  # a finding is one call made from two different tests of the file
+    asked = _tests_that_may_share_a_helper(test_functions)
+    if not asked:
+        return {}
     is_cached_name = _exempt_helper_names(tree)
-    occurrences: dict[str, list[tuple[str, ast.Call]]] = {}
-    for test_fn in test_functions:
-        nodes = list(own_nodes(test_fn.body, SCOPE_TYPES))
+    helper_calls: "list[tuple[_TestFunction, list[ast.AST], list[ast.Call]]]" = []
+    callers: "dict[str, set[str]]" = {}  # helper -> the names of the tests that call it
+    for test_fn in asked:
+        nodes = own_nodes_list(test_fn.body, SCOPE_TYPES)
         calls = [node for node in nodes if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and _HELPER_NAME.match(node.func.id)]
+        helper_calls.append((test_fn, nodes, calls))
+        for call in calls:
+            callers.setdefault(call.func.id, set()).add(test_fn.name)  # type: ignore[attr-defined]  # a bare name, see ``calls``
+    shared = {name for name, tests in callers.items() if len(tests) > 1 and not is_cached_name(name)}
+    occurrences: dict[str, list[tuple[str, ast.Call]]] = {}
+    for test_fn, nodes, every_call in helper_calls:
+        calls = [call for call in every_call if call.func.id in shared]  # type: ignore[attr-defined]
         if not calls:
             continue
         loop_bound, for_effect, values = _iteration_bound_names(test_fn), _made_for_their_effect(nodes), _TestValues(test_fn, nodes, tree)
@@ -297,7 +345,7 @@ def _literal_call_occurrences(tree: ast.Module) -> "dict[str, list[tuple[str, as
             if id(call) in for_effect or any(isinstance(part, ast.Name) and part.id in loop_bound for part in walk_nodes(call)):
                 continue
             signature = _call_signature(call, values)
-            if signature is not None and not is_cached_name(call.func.id):  # type: ignore[attr-defined]  # a bare name, see ``calls``
+            if signature is not None:
                 occurrences.setdefault(signature, []).append((test_fn.name, call))
     return occurrences
 
@@ -350,15 +398,18 @@ def scan_redundant_test_fit_calls(
     computation is wasteful but produces the SAME deterministic result each time).
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         if not is_test_file(py, root):
-            continue
+            return
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
 
         occurrences = _literal_call_occurrences(tree)
         findings.extend(_duplicate_call_findings(rel, src_lines, occurrences))
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

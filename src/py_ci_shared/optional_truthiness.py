@@ -40,14 +40,17 @@ excuse a site: ``set_params`` bypasses it (the reason 1256fff4d fixed ``max_refi
 """
 
 from __future__ import annotations
+from ._core.folders import files_there
 from ._core.packed import LateDict
 from ._core.node_index import nodes_of
+from ._core.source import resolve_cached
 from ._core.scan import unparsed_listing
 from ._core.outcome import entries_word
 
 import ast
 from ._core.unparse import unparse_stable
 import logging
+import functools
 import re
 from collections import Counter
 from collections.abc import Iterable, Iterator
@@ -56,11 +59,10 @@ from pathlib import Path
 from typing import Any, Callable, NamedTuple, Optional, Union
 
 from ._core import ImportAliases, ParsedFile, ScanResult, SourceError, parse_file, relative_posix, tree_memo
-from ._core import walk as shared_walk
 from ._core.call_names import func_name as _call_name
 from ._core.perfile import FileCheck, checked_per_file, run_check
-from ._core.scopes import SCOPE_TYPES, body_nodes, scope_nodes
-from ._core.shared_helpers import assigned, union_members
+from ._core.scopes import SCOPE_TYPES, body_nodes, scope_nodes, statement_nodes
+from ._core.shared_helpers import ASSIGNMENTS, assigned, union_members
 from ._core.scan import SourceProblem
 
 __all__ = ["BOUND_NAMES", "assert_optionals_test_for_none", "find_attribute_truthiness_tests", "find_truthiness_tests", "finding_key"]
@@ -98,11 +100,6 @@ def _optional_params(fn: "ast.FunctionDef | ast.AsyncFunctionDef", aliases: Impo
     return {a.arg for a in _all_params(fn) if _optional_of_meaningful_falsy(a.annotation, aliases)}
 
 
-def _own_nodes(fn: _FuncLike) -> "list[ast.AST]":
-    """Nodes of *fn*'s body, not descending into nested functions, lambdas or classes."""
-    return [node for node in body_nodes(fn) if not isinstance(node, SCOPE_TYPES)]
-
-
 _TESTING = (ast.If, ast.While, ast.IfExp, ast.Assert, ast.BoolOp, ast.comprehension, ast.UnaryOp)
 
 
@@ -111,13 +108,22 @@ def _testing_nodes(fn: _FuncLike) -> "list[ast.AST]":
     return tree_memo(fn, "optional_truthiness.testing", lambda: [node for node in body_nodes(fn) if isinstance(node, _TESTING)])
 
 
-def _nested(fn: ast.AST) -> Iterator[_FuncLike]:
-    """Functions and lambdas defined directly inside *fn* (through any non-function nesting, classes included)."""
-    for node in scope_nodes(fn):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-            yield node
-        elif isinstance(node, ast.ClassDef):
-            yield from _nested(node)
+_DEFINITIONS = frozenset(SCOPE_TYPES)
+
+
+def _nested(fn: ast.AST) -> "list[_FuncLike]":
+    """Functions and lambdas defined directly inside *fn* (through any non-function nesting, classes included); found once per function (do not mutate)."""
+
+    def build() -> "list[_FuncLike]":
+        out: "list[_FuncLike]" = []
+        for node in [node for node in scope_nodes(fn) if node.__class__ in _DEFINITIONS]:
+            if isinstance(node, ast.ClassDef):
+                out.extend(_nested(node))
+            else:
+                out.append(node)  # type: ignore[arg-type]
+        return out
+
+    return tree_memo(fn, "optional_truthiness.nested", build)
 
 
 def _truth_tested(expr: ast.AST) -> Iterator[ast.AST]:
@@ -246,13 +252,13 @@ def _files_check(paths: "list[Path]", of_file: "Callable[[ParsedFile], Any]", re
     got: "LateDict[Path, Any]" = LateDict()
 
     def visit(parsed: ParsedFile) -> None:
-        got[parsed.path.resolve()] = of_file(parsed)
+        got[resolve_cached(parsed.path)] = of_file(parsed)
 
     def finish(scan: ScanResult) -> Any:
-        got.update({problem.path.resolve(): problem for problem in scan.unparsed})
-        return report([got.get(path.resolve()) for path in paths])
+        got.update({resolve_cached(problem.path): problem for problem in scan.unparsed})
+        return report([got.get(resolve_cached(path)) for path in paths])
 
-    return FileCheck([path for path in paths if path.is_file()], visit, finish, min_files=0)
+    return FileCheck(files_there(paths), visit, finish, min_files=0)
 
 
 def _findings_of(path: Path, rel: str, got: Any) -> list[str]:
@@ -340,7 +346,7 @@ def _self_name(fn: _FuncLike, in_class: bool) -> "Optional[str]":
 def _self_assignments(fn: "ast.FunctionDef | ast.AsyncFunctionDef", me: "Optional[str]") -> "Iterator[tuple[str, Optional[ast.AST], Optional[ast.AST]]]":
     """``(attr, annotation, value)`` for every ``<me>.attr = ...``, ``<me>.attr: T = ...`` and ``<me>.attr: T`` in *fn*, unpacking
     (``<me>.a, <me>.b = a, b``) included."""
-    for node in shared_walk(fn):
+    for node in nodes_of(fn, *ASSIGNMENTS):
         annotation = node.annotation if isinstance(node, ast.AnnAssign) else None
         pairs: "list[tuple[ast.AST, Optional[ast.AST]]]" = [(node.target, node.value)] if isinstance(node, ast.AnnAssign) else [*assigned(node)]
         for target, value in pairs:
@@ -492,7 +498,7 @@ def _collect_sites(fn: _FuncLike, scope: _Scope, model: "Optional[_ClassModel]",
     if me is not None:
         selves.add(me)
     scope = _Scope(scope.cls, frozenset(selves), {k: v for k, v in scope.carried.items() if k not in params})
-    nodes = list(_own_nodes(fn))
+    nodes = list(statement_nodes(fn))
     if scope.carried or any(_carried_by(n, scope, bound) for n in nodes if isinstance(n, (ast.Attribute, ast.Call))):
         for node in nodes:
             for target, value in assigned(node):
@@ -508,7 +514,26 @@ def _collect_sites(fn: _FuncLike, scope: _Scope, model: "Optional[_ClassModel]",
         _collect_sites(inner, scope, model, aliases, bound, out)
 
 
-_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+@functools.lru_cache(maxsize=65_536)
+def _is_bound(word: str, bound: "re.Pattern[str]") -> bool:
+    return bound.search(word) is not None
+
+
+#: For each pattern the words that it does not match. Files share most of their words, and leaving out the known ones is one step in C.
+_MOST_UNBOUND = 65_536
+_UNBOUND: "dict[re.Pattern[str], set[str]]" = {}
+
+
+def _names_a_bound(words: "frozenset[str]", bound: "re.Pattern[str]") -> bool:
+    """Whether one of *words* is a bound identifier."""
+    unbound = _UNBOUND.setdefault(bound, set())
+    if len(unbound) > _MOST_UNBOUND:
+        unbound.clear()
+    for word in words - unbound:
+        if bound.search(word) is not None:
+            return True
+        unbound.add(word)
+    return False
 
 
 def _def_facts(fn: "ast.FunctionDef | ast.AsyncFunctionDef", rel: str, aliases: ImportAliases) -> _Def:
@@ -520,7 +545,7 @@ def _def_facts(fn: "ast.FunctionDef | ast.AsyncFunctionDef", rel: str, aliases: 
     )
 
 
-def _file_model(rel: str, source: str, tree: ast.Module, bound: "re.Pattern[str]") -> _FileModel:
+def _file_model(rel: str, words: "frozenset[str]", tree: ast.Module, bound: "re.Pattern[str]") -> _FileModel:
     """What the attribute pass keeps of one file. Only a file whose text names a bound identifier can define or read one, so the others give their functions
     alone and are never walked (on mlframe that is most of them, and the difference between seconds and minutes)."""
     aliases = ImportAliases.from_tree(tree)
@@ -530,9 +555,11 @@ def _file_model(rel: str, source: str, tree: ast.Module, bound: "re.Pattern[str]
         for fn in members:
             if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 found.defs.append((fn.name, _def_facts(fn, rel, aliases)))
-    if not any(bound.search(w) for w in set(_IDENTIFIER.findall(source))):
+    if not _names_a_bound(words, bound):
         return found
     classes = {id(node): _model_class(node, aliases, found.typed) for node in nodes_of(tree, ast.ClassDef)}
+    if "getattr" not in words and not any(_is_bound(node.attr, bound) for node in nodes_of(tree, ast.Attribute) if isinstance(node, ast.Attribute)):
+        return found  # nothing is read off an object under a bound name, so no function carries one
     stack: list[tuple[ast.AST, Optional[ast.ClassDef]]] = [(n, None) for n in tree.body]
     while stack:
         item, cls = stack.pop()
@@ -598,12 +625,12 @@ def _attribute_check(files: Iterable[Path], *, repo_root: Path, bound_names: "Un
     models: "dict[Path, _FileModel]" = {}
 
     def visit(parsed: ParsedFile) -> None:
-        models[parsed.path.resolve()] = _file_model(relative_posix(parsed.path, repo_root), parsed.source, parsed.tree, pattern)
+        models[resolve_cached(parsed.path)] = _file_model(relative_posix(parsed.path, repo_root), parsed.words, parsed.tree, pattern)
 
     def finish(_scan: ScanResult) -> list[str]:
-        return _attribute_messages([models[key] for key in (path.resolve() for path in paths) if key in models], pattern)
+        return _attribute_messages([models[key] for key in (resolve_cached(path) for path in paths) if key in models], pattern)
 
-    return FileCheck([path for path in paths if path.is_file()], visit, finish, min_files=0)
+    return FileCheck(files_there(paths), visit, finish, min_files=0)
 
 
 @checked_per_file(_attribute_check)
@@ -619,7 +646,7 @@ def finding_key(finding: str) -> str:
     return _LINE.sub(lambda m: f"{m.group('path')}: ", finding, count=1)
 
 
-def _against_baseline(findings: "list[str]", unparsed: "list[str]", baseline: Iterable[str]) -> "list[str]":
+def _against_baseline(findings: "list[str]", unparsed: "list[str]", baseline: Iterable[str], allow_unparsed: bool) -> "list[str]":
     """What the gate has to say: the unread files, the findings the baseline does not cover, and its entries no longer found."""
     budget = Counter(finding_key(b) for b in baseline)
     problems: list[str] = []
@@ -633,7 +660,7 @@ def _against_baseline(findings: "list[str]", unparsed: "list[str]", baseline: It
         else:
             new.append(finding)
     stale = sorted(budget.elements())
-    if unparsed:
+    if unparsed and not allow_unparsed:
         problems.append(unparsed_listing(unparsed, newline="\n  "))
     if new:
         problems.append(f"{len(new)} optional(s) tested for truth rather than for None:\n  " + "\n  ".join(new))
@@ -650,6 +677,7 @@ def _assert_check(
     min_subjects: int = 1,
     follow_attributes: bool = True,
     bound_names: "Union[str, re.Pattern[str]]" = BOUND_NAMES,
+    allow_unparsed: bool = False,
 ) -> FileCheck:
     import pytest
 
@@ -657,7 +685,7 @@ def _assert_check(
     pattern = re.compile(bound_names) if isinstance(bound_names, str) else bound_names
 
     def of_file(parsed: ParsedFile) -> "tuple[list[str], Optional[_FileModel]]":
-        model = _file_model(relative_posix(parsed.path, repo_root), parsed.source, parsed.tree, pattern) if follow_attributes else None
+        model = _file_model(relative_posix(parsed.path, repo_root), parsed.words, parsed.tree, pattern) if follow_attributes else None
         return _truthiness_of(parsed.tree, _rel_of(parsed.path, repo_root)), model
 
     def report(got: "list[Any]") -> None:
@@ -671,7 +699,7 @@ def _assert_check(
         if parsed < min_subjects:
             pytest.fail(f"only {parsed} file(s) scanned -- expected at least {min_subjects}; the scan lost its subject")
 
-        problems = _against_baseline(findings, unparsed, baseline)
+        problems = _against_baseline(findings, unparsed, baseline, allow_unparsed)
         if problems:
             pytest.fail("\n".join(problems))
 
@@ -687,9 +715,10 @@ def assert_optionals_test_for_none(
     min_subjects: int = 1,
     follow_attributes: bool = True,
     bound_names: "Union[str, re.Pattern[str]]" = BOUND_NAMES,
+    allow_unparsed: bool = False,
 ) -> None:
     """Fail on a new optional-number parameter tested for truth, on a baseline entry nothing matches, or on an
-    unparsable file.
+    unparsable file unless *allow_unparsed*.
 
     ``baseline`` takes already-reviewed findings verbatim (with or without the line number: entries are compared
     without it, as a multiset, with paths relative to *repo_root*), so the check can be adopted on a tree that has
@@ -704,5 +733,6 @@ def assert_optionals_test_for_none(
             min_subjects=min_subjects,
             follow_attributes=follow_attributes,
             bound_names=bound_names,
+            allow_unparsed=allow_unparsed,
         )
     )

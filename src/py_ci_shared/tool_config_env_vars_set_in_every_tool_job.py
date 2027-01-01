@@ -35,7 +35,9 @@ import yaml
 
 from ._core import Baseline, Finding, SourceError, UnparsedFilesError, iter_files, read_source, relative_posix
 from ._core.errors import EmptyScanError
-from ._toml_compat import tomllib
+from ._core.visit_cache import call_gate, visit_files
+from ._core.documents import yaml_of
+from ._core.documents import toml_of
 
 __all__ = [
     "RULE_JOB",
@@ -127,12 +129,14 @@ def _gates_starting(tool: str) -> "Optional[re.Pattern[str]]":
     """An import of any module of this package that starts *tool* as a subprocess, or None when there is no such module."""
     pattern = _starts(tool)
     names: "list[str]" = []
-    for path in sorted(Path(__file__).parent.glob("*.py")):
-        if path.name == Path(__file__).name:
-            continue
+
+    def visit(path: Path) -> None:
         text = read_source(path)
         if "subprocess" in text and pattern.search(text) and "--isolated" not in text:
             names.append(path.stem)
+
+    package = Path(__file__).parent
+    visit_files([path for path in sorted(package.glob("*.py")) if path.name != Path(__file__).name], visit, package)
     if not names:
         return None
     either = "|".join(map(re.escape, names))
@@ -146,15 +150,18 @@ def _shells_out(tests_root: Path, tool: str) -> "tuple[list[Path], list[Path]]":
     gates = _gates_starting(tool)
     out: "list[Path]" = []
     unreadable: "list[Path]" = []
-    for path in iter_files(tests_root, ("*.py",), use_git=False) if tests_root.is_dir() else []:
+
+    def visit(path: Path) -> None:
         try:
             text = read_source(path)
         except SourceError:
             unreadable.append(path)
-            continue
+            return
         direct = "subprocess" in text and pattern.search(text) and "--isolated" not in text
         if direct or (gates is not None and gates.search(text)):
             out.append(path)
+
+    visit_files(list(iter_files(tests_root, ("*.py",), use_git=False)) if tests_root.is_dir() else [], visit, tests_root)
     return out, unreadable
 
 
@@ -218,7 +225,7 @@ def _workflow_files(base: Path) -> "list[Path]":
 
 
 def _load_yaml(text: str) -> "dict[str, Any]":
-    data = yaml.safe_load(text)
+    data = yaml_of(text)
     return data if isinstance(data, dict) else {}
 
 
@@ -235,18 +242,21 @@ def find_tool_config_env_vars_set_in_every_tool_job(
     Raises ``EmptyScanError`` when fewer than *min_files* workflow files are found and ``UnparsedFilesError`` for a workflow or pyproject that cannot be read or parsed (unless *allow_unparsed*): a gate
     that cannot read the files must not pass them.
     """
-    base = Path(root)
+    allowed = frozenset(allow_jobs)
+    return call_gate(lambda: _find(Path(root), allowed, min_files, allow_unparsed))
+
+
+def _find(base: Path, allowed: "frozenset[str]", min_files: int, allow_unparsed: bool) -> "list[Finding]":
     files = _workflow_files(base)
     if len(files) < min_files:
         raise EmptyScanError(f"tool_config_env_vars_set_in_every_tool_job found {len(files)} workflow file(s) under {base}, below the floor of {min_files}")
-    allowed = set(allow_jobs)
     unparsed: "list[str]" = []
     out: "list[Finding]" = []
     config: "dict[str, set[str]]" = {}
     shell_cache: "dict[str, tuple[list[Path], list[Path]]]" = {}
     pyproject = base / "pyproject.toml"
     try:
-        config = _config_vars(tomllib.loads(read_source(pyproject))) if pyproject.is_file() else {}
+        config = _config_vars(toml_of(read_source(pyproject))) if pyproject.is_file() else {}
     except (SourceError, ValueError) as exc:
         unparsed.append(f"pyproject.toml: {exc}")
     for path in files if config else []:

@@ -53,10 +53,11 @@ from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import CoreError, Finding, ParsedFile, ScanResult, parse_source, scan_python
+from ._core import CoreError, Finding, ParsedFile, ScanResult, parse_source
 from ._core import walk as shared_walk
 from ._core.git import run_git
-from .unresolved_imports import ModuleIndex, _guarded_import_ids
+from ._core.perfile import collected_over, run_check
+from .unresolved_imports import ModuleIndex, _guarded_import_ids, _index_check
 from ._core.shared_helpers import is_private_name
 
 logger = logging.getLogger(__name__)
@@ -111,11 +112,12 @@ class LibrarySurface:
     def __init__(self, library_root: PathLike, package: str, *, aliases: Optional[Mapping[str, str]] = None) -> None:
         self.package = package
         self.pkg_dir = package_dir(library_root, package)
-        self.index = ModuleIndex([self.pkg_dir], [self.pkg_dir.parent])
+        self.index = ModuleIndex([], [self.pkg_dir.parent])
+        run_check(_index_check(self.index, [self.pkg_dir]))
         self.aliases = {**library_alias_map(self.pkg_dir, package), **dict(aliases or {})}
 
     def owns(self, module: str) -> bool:
-        return module == self.package or module.startswith(self.package + ".")
+        return _owns(self.package, module)
 
     def canonical(self, module: str) -> str:
         """*module* with an alias prefix replaced by its real module (``pyutilz.pythonlib.x`` -> ``pyutilz.core.pythonlib.x``)."""
@@ -138,34 +140,38 @@ class LibrarySurface:
         return f"{shown} does not define {name!r}"
 
 
-def _imports(parsed: ParsedFile, surface: LibrarySurface) -> Iterator[tuple[int, str, Optional[str]]]:
-    """``(line, module, name or None)`` for every absolute import of the library in one consumer file, guards excluded."""
+def _owns(package: str, module: str) -> bool:
+    return module == package or module.startswith(package + ".")
+
+
+def _imports(parsed: ParsedFile, package: str) -> Iterator[tuple[str, int, str, Optional[str]]]:
+    """``(file, line, module, name or None)`` for every absolute import of the library in one consumer file, guards excluded."""
     guarded = _guarded_import_ids(parsed.tree)
     for node in shared_walk(parsed.tree):
         if id(node) in guarded:
             continue
-        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module and surface.owns(node.module):
+        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module and _owns(package, node.module):
             for alias in node.names:
                 if alias.name != "*":
-                    yield node.lineno, node.module, alias.name
+                    yield parsed.rel, node.lineno, node.module, alias.name
         elif isinstance(node, ast.Import):
             for alias in node.names:
-                if surface.owns(alias.name) and alias.name != surface.package:
-                    yield node.lineno, alias.name, None
+                if _owns(package, alias.name) and alias.name != package:
+                    yield parsed.rel, node.lineno, alias.name, None
 
 
 def _consumer_findings(
     name: str, root: Path, surface: LibrarySurface, reference: Optional[LibrarySurface], use_git: Optional[bool]
 ) -> "tuple[list[Finding], ScanResult]":
-    scan = scan_python(root, min_files=1, use_git=use_git)
+    package = surface.package
+    imports, scan = collected_over(root, lambda parsed: _imports(parsed, package), use_git=use_git)
     findings: list[Finding] = []
-    for parsed in scan:
-        for line, module, imported in _imports(parsed, surface):
-            problem = surface.problem(module, imported)
-            if problem is None or (reference is not None and reference.problem(module, imported) is not None):
-                continue
-            what = f"from {module} import {imported}" if imported else f"import {module}"
-            findings.append(Finding(f"{name}/{parsed.rel}", line, RULE, f"`{what}`: {problem}"))
+    for rel, line, module, imported in imports:
+        problem = surface.problem(module, imported)
+        if problem is None or (reference is not None and reference.problem(module, imported) is not None):
+            continue
+        what = f"from {module} import {imported}" if imported else f"import {module}"
+        findings.append(Finding(f"{name}/{rel}", line, RULE, f"`{what}`: {problem}"))
     return findings, scan
 
 
@@ -178,17 +184,15 @@ def _private_part(module: str, name: Optional[str]) -> Optional[str]:
 
 
 def _private_findings(name: str, root: Path, surface: LibrarySurface, use_git: Optional[bool]) -> "tuple[list[Finding], ScanResult]":
-    scan = scan_python(root, min_files=1, use_git=use_git)
+    package = surface.package
+    imports, scan = collected_over(root, lambda parsed: _imports(parsed, package), use_git=use_git)
     findings: list[Finding] = []
-    for parsed in scan:
-        for line, module, imported in _imports(parsed, surface):
-            part = _private_part(module, imported)
-            if part is None:
-                continue
-            what = f"from {module} import {imported}" if imported else f"import {module}"
-            findings.append(
-                Finding(f"{name}/{parsed.rel}", line, PRIVATE_RULE, f"`{what}`: `{part}` is private to {surface.package} and may change in any release")
-            )
+    for rel, line, module, imported in imports:
+        part = _private_part(module, imported)
+        if part is None:
+            continue
+        what = f"from {module} import {imported}" if imported else f"import {module}"
+        findings.append(Finding(f"{name}/{rel}", line, PRIVATE_RULE, f"`{what}`: `{part}` is private to {package} and may change in any release"))
     return findings, scan
 
 

@@ -6,10 +6,11 @@ import ast
 from pathlib import Path
 from collections.abc import Iterator
 
+from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
 from .._core.ast_try import TRY_NODES
 from .._core.shared_helpers import assigned
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt, walk_nodes, child_nodes
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, is_line_exempt, walk_nodes, child_nodes
 from .._core.shared_helpers import final_name
 
 __all__ = ["DEFAULT_AUDIBLE_FUNCTIONS", "DEFAULT_AUDIBLE_LOG_METHODS", "scan_non_neutral_except_fallback"]
@@ -137,7 +138,7 @@ def _guards_an_import(try_body: list) -> bool:
     false positives (12 of 30 sampled mlframe sites, 9 of 41 pyutilz sites).
     """
     for stmt in try_body:
-        for node in walk_nodes(stmt):
+        for node in nodes_of(stmt, ast.Import, ast.ImportFrom):
             if isinstance(node, (ast.Import, ast.ImportFrom)):
                 return True
     return False
@@ -250,14 +251,15 @@ def scan_non_neutral_except_fallback(
     value that disables the check consuming it.
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         # Walk Try nodes (not bare handlers) so each handler is judged together with the body it guards.
-        for try_node in [n for n in walk_tree(tree) if isinstance(n, TRY_NODES)]:
+        for try_node in [n for n in nodes_of(tree, *TRY_NODES)]:
             for handler in try_node.handlers:
                 desc = _flagged_substitution(handler, try_node.body, audible_log_methods, audible_functions, ImportAliases.from_tree(tree))
                 if desc is None or is_line_exempt(src_lines, handler.lineno, "non_neutral_except_fallback"):
@@ -280,4 +282,6 @@ def scan_non_neutral_except_fallback(
                         ),
                     )
                 )
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

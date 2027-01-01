@@ -5,9 +5,9 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt, walk_nodes, child_nodes
+from ._base import _rel, walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, is_line_exempt, walk_nodes, child_nodes
 from .._core.call_names import func_name_or_none as _call_name
-from .._core.node_index import nodes_of
+from .._core.node_index import nodes_of, parent_of
 from .._core.vocabulary import SERIOUS_LOG_METHODS
 
 __all__ = ["scan_unthrottled_hot_loop_log"]
@@ -85,7 +85,7 @@ def _loop_body_has_bounded_retry_break(stmts: list[ast.stmt]) -> bool:
     True:` test itself, so it was invisible to the existing check.
     """
     for stmt in stmts:
-        for node in walk_nodes(stmt):
+        for node in nodes_of(stmt, ast.If):
             if not isinstance(node, ast.If):
                 continue
             # The retry-bound comparison may be combined with other conditions via `and`/`or`
@@ -110,7 +110,7 @@ def _loop_body_has_meaningful_sleep(stmts: list[ast.stmt]) -> bool:
     would, and only uses the Event form so ``stop()`` returns immediately instead of blocking for a
     full interval. Measured false positive: ``system/hardware_monitor.py``'s sampling thread."""
     for stmt in stmts:
-        for node in walk_nodes(stmt):
+        for node in nodes_of(stmt, ast.Call):
             if isinstance(node, ast.Call) and _call_name(node.func) in {"sleep", "wait"} and node.args:
                 return True
     return False
@@ -341,6 +341,14 @@ def _visit_if_branches(
     _visit_if_aware(node.test, loop_depth, guarded, findings, rel, src_lines, single_shot)
 
 
+def _is_in_a_loop(node: ast.AST, tree: ast.Module) -> bool:
+    """Whether a loop stands around *node*, at any distance."""
+    around = parent_of(tree, node)
+    while around is not None and not isinstance(around, (ast.For, ast.AsyncFor, ast.While)):
+        around = parent_of(tree, around)
+    return around is not None
+
+
 def scan_unthrottled_hot_loop_log(
     root: Path,
     exclude_dirs: frozenset[str] = _DEFAULT_EXCLUDE_DIRS,
@@ -382,13 +390,16 @@ def scan_unthrottled_hot_loop_log(
     log-aggregation cost spike during exactly the outage an operator most needs signal, not noise).
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
-        if not any(_is_log_call(call) for call in nodes_of(tree, ast.Call)):
-            continue
+            return
+        if not any(_is_log_call(call) and _is_in_a_loop(call, tree) for call in nodes_of(tree, ast.Call)):
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         _visit_if_aware(tree, 0, False, findings, rel, src_lines, _single_shot_log_calls(tree))
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

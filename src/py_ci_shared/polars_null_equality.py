@@ -40,8 +40,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import Finding, ImportAliases, ParsedFile, ScanResult, child_nodes, nodes_of
-from ._core.node_index import walk as _fast_walk
+from ._core import Finding, ImportAliases, ParsedFile, ScanResult, nodes_of
 from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import name_bindings, text_of, value_behind
 from ._gate_report import enclosing_functions, report, skip_set
@@ -213,15 +212,10 @@ def _single_assignments(tree: ast.Module) -> dict[int, dict[str, ast.expr]]:
 
 
 def _scope_ids(tree: ast.Module) -> dict[int, int]:
-    """``{id(node): id(innermost enclosing function)}`` (0 at module scope)."""
+    """``{id(node): id(innermost enclosing function)}`` for the comparisons and calls that a function holds."""
     out: dict[int, int] = {}
-
-    def visit(node: ast.AST, scope: int) -> None:
-        for child in child_nodes(node):
-            out[id(child)] = scope
-            visit(child, id(child) if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) else scope)
-
-    visit(tree, 0)
+    for function in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):  # an inner function comes after the outer one, and wins
+        out.update(dict.fromkeys(map(id, nodes_of(function, ast.Compare, ast.Call)), id(function)))
     return out
 
 
@@ -234,13 +228,11 @@ def _file_findings(parsed: ParsedFile) -> list[Finding]:
     out: list[Finding] = []
     local_by_scope = _single_assignments(parsed.tree)
     scope_of = _scope_ids(parsed.tree)
-    for node in _fast_walk(parsed.tree):
+    for node in nodes_of(parsed.tree, ast.Compare, ast.Call):
         if isinstance(node, ast.Compare):
             hits = _Scope(parsed.tree, aliases, local_by_scope.get(scope_of.get(id(node), 0), {})).compared(node)
-        elif isinstance(node, ast.Call):
-            hits = _Scope(parsed.tree, aliases, local_by_scope.get(scope_of.get(id(node), 0), {})).called(node)
         else:
-            continue
+            hits = _Scope(parsed.tree, aliases, local_by_scope.get(scope_of.get(id(node), 0), {})).called(node)
         if hits and has_marker(lines, MARKER, *own_lines(node), bare=True):
             continue
         where = functions.get(id(node), "<module>")

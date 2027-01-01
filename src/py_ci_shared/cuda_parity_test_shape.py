@@ -31,8 +31,9 @@ import re
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, nodes_of, scan_python
+from ._core import Baseline, Finding, ParsedFile, nodes_of
 from ._core.markers import has_marker, own_lines
+from ._core.gate_scan import findings_over
 from ._core.vocabulary import SEED_KEYWORDS
 
 __all__ = ["MARKER", "RULE", "assert_cuda_parity_test_shape", "find_cuda_parity_test_shape"]
@@ -125,6 +126,24 @@ def _is_parity_test(fn: "ast.FunctionDef | ast.AsyncFunctionDef") -> bool:
     return gpu and host and any(_is_random(c) for c in calls)
 
 
+def _file_findings(parsed: ParsedFile) -> "list[Finding]":
+    out: "list[Finding]" = []
+    for fn in nodes_of(parsed.tree, ast.FunctionDef, ast.AsyncFunctionDef):
+        if not fn.name.startswith("test") or _NOT_PARITY.search(fn.name):
+            continue
+        if not _is_parity_test(fn) or _seed_sources(fn) >= 2 or has_marker(parsed.lines, MARKER, own_lines(fn)[0], fn.end_lineno):
+            continue
+        out.append(
+            Finding(
+                parsed.rel,
+                fn.lineno,
+                RULE,
+                f"parity test `{fn.name}` compares a device result with a host twin on fewer than two seeds or datasets: parametrize the seed, loop over seeds, or mark `# parity-ok: <reason>`",
+            )
+        )
+    return out
+
+
 def find_cuda_parity_test_shape(
     root: Union[str, Path],
     *,
@@ -136,25 +155,7 @@ def find_cuda_parity_test_shape(
 
     Raises ``EmptyScanError`` below *min_files* parsed files and ``UnparsedFilesError`` for a file that cannot be read (unless *allow_unparsed*).
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: "list[Finding]" = []
-    for parsed in scan:
-        lines = parsed.lines
-        for fn in nodes_of(parsed.tree, ast.FunctionDef, ast.AsyncFunctionDef):
-            if not fn.name.startswith("test") or _NOT_PARITY.search(fn.name):
-                continue
-            if not _is_parity_test(fn) or _seed_sources(fn) >= 2 or has_marker(lines, MARKER, own_lines(fn)[0], fn.end_lineno):
-                continue
-            out.append(
-                Finding(
-                    parsed.rel,
-                    fn.lineno,
-                    RULE,
-                    f"parity test `{fn.name}` compares a device result with a host twin on fewer than two seeds or datasets: parametrize the seed, loop over seeds, or mark `# parity-ok: <reason>`",
-                )
-            )
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return findings_over(root, _file_findings, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
 
 
 def assert_cuda_parity_test_shape(

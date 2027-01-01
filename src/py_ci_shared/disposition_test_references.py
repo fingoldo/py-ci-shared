@@ -21,10 +21,14 @@ edits to the round files.
 
 from __future__ import annotations
 from ._core.packed import LateDict
+from ._core.source import resolve_cached
+from ._core.folders import Listing
+from ._core.visit_cache import facts_of_files
 from ._core.node_index import nodes_of
 from ._core.outcome import entries_word
 
 import ast
+import os
 import re
 from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
@@ -108,7 +112,7 @@ def _member_problems(where: str, ref: str, first: str, second: str, defined: _De
     return set()
 
 
-def _referenced(para: str, project_root: Path, tests_dir: str, other_roots: "tuple[Path, ...]") -> "Iterator[tuple[str, Optional[Path], str, str]]":
+def _referenced(para: str, project_root: Path, tests_dir: str, other_roots: "tuple[Path, ...]", there: Listing) -> "Iterator[tuple[str, Optional[Path], str, str]]":
     """``(reference as written, the file it means or None when there is none, class or function, member)`` for each path reference of one paragraph."""
     for raw, first, second in _test_path(tests_dir).findall(para):
         rel = raw.rstrip(".")
@@ -122,19 +126,19 @@ def _referenced(para: str, project_root: Path, tests_dir: str, other_roots: "tup
         else:
             candidates = [project_root / rel, project_root / rel.split("/", 1)[-1]]
         candidates += [r.parent / rel for r in other_roots if rel.startswith(r.name + "/")]
-        yield rel, next((c for c in candidates if c.is_file()), None), first, second
+        yield rel, next((c for c in candidates if there.kind(os.fspath(c)) == "file"), None), first, second
 
 
-def _path_reference_problems(where: str, para: str, project_root: Path, tests_dir: str, other_roots: "tuple[Path, ...]", read: "_Read") -> set[str]:
+def _path_reference_problems(where: str, para: str, project_root: Path, tests_dir: str, other_roots: "tuple[Path, ...]", read: "_Read", there: Listing) -> set[str]:
     """`tests/<file>.py[::A[::b]]` references in one paragraph whose file or members are missing."""
     problems: set[str] = set()
-    for rel, path, first, second in _referenced(para, project_root, tests_dir, other_roots):
+    for rel, path, first, second in _referenced(para, project_root, tests_dir, other_roots, there):
         if path is None:
             problems.add(f"{where}: `{rel}`: no such test file")
             continue
         if not first:
             continue
-        key = path.resolve()
+        key = resolve_cached(path)
         if key in read.unparsed:
             problems.add(f"{where}: `{rel}`: cannot be parsed, so its tests cannot be confirmed ({read.unparsed[key]})")
             continue
@@ -180,20 +184,22 @@ def _find_check(
         if (r / tests_dir).is_dir():
             dart_names |= {f.stem for f in iter_files(r / tests_dir, ("test_*_test.dart",), exclude=DEFAULT_EXCLUDE)}
     # The paragraphs are text, read before the walk: a file that a reference names, outside the test folders too, is part of this check's corpus.
-    paragraphs = [(audit.name, para) for audit in audit_files for para in disposition_paragraphs(read_source(audit))]
-    cited = [path for _, para in paragraphs for _, path, first, _ in _referenced(para, project_root, tests_dir, siblings) if path is not None and first]
+    audits, there = list(audit_files), Listing()
+    told = facts_of_files(audits, lambda audit: list(disposition_paragraphs(read_source(audit))), project_root)
+    paragraphs = [(audit.name, para) for audit, own in zip(audits, told) for para in own]
+    cited = [path for _, para in paragraphs for _, path, first, _ in _referenced(para, project_root, tests_dir, siblings, there) if path is not None and first]
     definitions: "LateDict[Path, _Defined]" = LateDict()
 
     def visit(parsed: ParsedFile) -> None:
-        definitions[parsed.path.resolve()] = _definitions(parsed.tree)
+        definitions[resolve_cached(parsed.path)] = _definitions(parsed.tree)
 
     def finish(scan: ScanResult) -> list[str]:
-        read = _Read(definitions, {problem.path.resolve(): problem.message for problem in scan.unparsed})
+        read = _Read(definitions, {resolve_cached(problem.path): problem.message for problem in scan.unparsed})
         all_names: set[str] = set(_GATE_NAMES) | dart_names
         class_members: dict[str, set[str]] = {}
         problems: set[str] = set()
         for f in test_files:
-            key = f.resolve()
+            key = resolve_cached(f)
             if key in read.unparsed:
                 if not allow_unparsed:
                     problems.add(f"{f.name}: cannot be parsed, so the tests it defines cannot be confirmed ({read.unparsed[key]})")
@@ -203,7 +209,7 @@ def _find_check(
             for cls, members in defined.members.items():
                 class_members.setdefault(cls, set()).update(members)
         for where, para in paragraphs:
-            problems.update(_path_reference_problems(where, para, project_root, tests_dir, siblings, read))
+            problems.update(_path_reference_problems(where, para, project_root, tests_dir, siblings, read, there))
             problems.update(_name_reference_problems(where, para, all_names, tests_dir, class_members))
         return sorted(problems)
 
@@ -239,6 +245,17 @@ def _row_text(cells: "list[str]") -> str:
     return " ".join(cells).replace("`", " ").replace("*", " ")
 
 
+def _closed_rows(tracker: Path) -> "dict[str, str]":
+    """``id -> text`` of every row of one tracker that is closed as fixed."""
+    closed = {}
+    for line in without_fenced_blocks(read_source(tracker)).splitlines():
+        cells = table_cells(line) if line.lstrip().startswith("|") else []
+        found = next((_ROW_ID.search(c) for c in cells if _ROW_ID.search(c)), None)
+        if found and any(closing_word(c, _FIXED) for c in cells):
+            closed[found.group(0)] = _row_text(cells)
+    return closed
+
+
 def find_closed_rows_without_a_test(audits_dir: Path, test_dirs: Iterable[Path], *, since: str) -> list[str]:
     """Rows of the trackers of rounds dated *since* or later that are closed as RESOLVED, FIXED or DONE and point at no test.
 
@@ -247,15 +264,9 @@ def find_closed_rows_without_a_test(audits_dir: Path, test_dirs: Iterable[Path],
     """
     names = {f.stem for d in test_dirs for f in iter_files(d, ("*_test.dart", "test_*.py", "*_test.py", "*.spec.ts"))}
     problems = []
-    for tracker in sorted([*audits_dir.glob("*/TRACKER*.md"), *audits_dir.glob("implemented/*/TRACKER*.md")]):
-        if tracker.parent.name[:10] < since:
-            continue
-        rows = [table_cells(line) for line in without_fenced_blocks(read_source(tracker)).splitlines() if line.lstrip().startswith("|")]
-        closed = {}
-        for cells in rows:
-            found = next((_ROW_ID.search(c) for c in cells if _ROW_ID.search(c)), None)
-            if found and any(closing_word(c, _FIXED) for c in cells):
-                closed[found.group(0)] = _row_text(cells)
+    found = sorted([*audits_dir.glob("*/TRACKER*.md"), *audits_dir.glob("implemented/*/TRACKER*.md")])
+    trackers = [tracker for tracker in found if tracker.parent.name[:10] >= since]
+    for tracker, closed in zip(trackers, facts_of_files(trackers, _closed_rows, audits_dir)):
         for row, text in closed.items():
             others = (set(_ROW_ID.findall(text)) - {row}) & closed.keys()
             if not others and not _NO_TEST.search(text) and not {m.group(1) for m in _TEST_FILE.finditer(text)} & names:

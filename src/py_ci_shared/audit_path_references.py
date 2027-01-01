@@ -23,8 +23,9 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import NamedTuple, Optional
 
-from ._core import scan_python
+from ._core import ParsedFile
 from ._core.node_index import walk as _fast_walk
+from ._core.perfile import collected_over
 from ._core.call_names import func_name as _call_name
 
 __all__ = ["RoundHit", "assert_no_open_round_paths", "collect_open_round_literals", "find_open_round_literals", "open_round_names"]
@@ -127,7 +128,7 @@ def _used_as_a_path(tree: ast.AST) -> set[int]:
     return ids
 
 
-def _segments_pin(text: str, own: set[str], implemented: str) -> bool:
+def _segments_pin(text: str, own: "frozenset[str]", implemented: str) -> bool:
     """A built string whose ``/``-segments contain an own open round next to ``audits`` or an audit file name."""
     segments = _SEGMENT_SPLIT.split(text)
     if implemented in segments or not own.intersection(segments):
@@ -151,6 +152,29 @@ class RoundHit(NamedTuple):
         return f"{self.rel}:{self.value}"
 
 
+def _pins_in(parsed: ParsedFile, own: "frozenset[str]", in_path: "re.Pattern[str]", implemented: str) -> "list[RoundHit]":
+    """The literals of one file that pin an open round: one of *own* by its bare name, any of them by *in_path*."""
+    tree = parsed.tree
+    docs = docstring_ids(tree)
+    chains = _path_chains(tree)
+    as_path = _used_as_a_path(tree) | set(chains)
+    found: set[tuple[int, str]] = set()
+    for node in nodes_of(tree, ast.Constant):
+        if (
+            isinstance(node.value, str)
+            and id(node) not in docs
+            and implemented not in chains.get(id(node), [])
+            and ((node.value in own and id(node) in as_path) or in_path.search(node.value))
+        ):
+            found.add((node.lineno, node.value))
+    for folded, text in _folded_strings(tree):
+        if implemented in _SEGMENT_SPLIT.split(text):
+            continue
+        if in_path.search(text) or _segments_pin(text, own, implemented):
+            found.add((folded.lineno, text))
+    return [RoundHit(parsed.rel, line, value) for line, value in sorted(found)]
+
+
 def collect_open_round_literals(
     files: Iterable[Path],
     own_audits: Iterable[Path],
@@ -160,34 +184,12 @@ def collect_open_round_literals(
     implemented: str = "implemented",
 ) -> "tuple[list[RoundHit], int]":
     """``(hits, parsed file count)``; unparsable files are hits of kind ``"unparsable"``."""
-    own = open_round_names(own_audits, implemented=implemented)
+    own = frozenset(open_round_names(own_audits, implemented=implemented))
     every = own | open_round_names(other_audits, implemented=implemented)
-    scan = scan_python(list(files), root=root, min_files=0)
-    hits: list[RoundHit] = [RoundHit(p.rel, p.line, f"{p.kind}: {p.message}", "unparsable") for p in scan.unparsed]
-    if not every:
-        return hits, scan.parsed_count
-    in_path = re.compile(r"audits[/\\](" + "|".join(re.escape(n) for n in sorted(every)) + r")(?:$|[/\\])")
-    for f in scan:
-        tree = f.tree
-        docs = docstring_ids(tree)
-        chains = _path_chains(tree)
-        as_path = _used_as_a_path(tree) | set(chains)
-        found: set[tuple[int, str]] = set()
-        for node in nodes_of(tree, ast.Constant):
-            if (
-                isinstance(node.value, str)
-                and id(node) not in docs
-                and implemented not in chains.get(id(node), [])
-                and ((node.value in own and id(node) in as_path) or in_path.search(node.value))
-            ):
-                found.add((node.lineno, node.value))
-        for folded, text in _folded_strings(tree):
-            if implemented in _SEGMENT_SPLIT.split(text):
-                continue
-            if in_path.search(text) or _segments_pin(text, own, implemented):
-                found.add((folded.lineno, text))
-        hits += [RoundHit(f.rel, line, value) for line, value in sorted(found)]
-    return hits, scan.parsed_count
+    in_path = re.compile(r"audits[/\\](" + "|".join(re.escape(n) for n in sorted(every)) + r")(?:$|[/\\])") if every else None
+    pins, scan = collected_over(list(files), lambda parsed: _pins_in(parsed, own, in_path, implemented) if in_path is not None else (), root=root, min_files=0)
+    broken = [RoundHit(p.rel, p.line, f"{p.kind}: {p.message}", "unparsable") for p in scan.unparsed]
+    return broken + pins, scan.parsed_count
 
 
 def find_open_round_literals(

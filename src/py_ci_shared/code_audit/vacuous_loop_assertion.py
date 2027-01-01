@@ -10,9 +10,10 @@ import ast
 from pathlib import Path
 from typing import Optional
 
+from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
 from .._core.shared_helpers import name_bindings
-from ._base import walk_tree, _DEFAULT_EXCLUDE_DIRS, Finding, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import _rel, _DEFAULT_EXCLUDE_DIRS, Finding, each_py_file, _line_text, _read_src_lines, _safe_parse, walk_nodes
 
 __all__ = ["scan_vacuous_loop_assertion"]
 
@@ -44,7 +45,7 @@ _ASSERT_CALLS = ("assert_called", "assert_not_called", "assert_has_calls", "asse
 def _assertion_nodes(func: ast.AST, aliases: ImportAliases) -> list[ast.AST]:
     """Every statement that asserts something: a bare `assert`, a mock check, `pytest.raises`."""
     found: list[ast.AST] = []
-    for node in walk_nodes(func):
+    for node in nodes_of(func, ast.Assert, ast.Call, ast.With, ast.AsyncWith):
         if isinstance(node, ast.Assert):
             found.append(node)
         elif isinstance(node, ast.Call):
@@ -116,13 +117,12 @@ def _vacuous_loop_candidates(
     src_lines: list[str],
 ) -> "list[_Candidate]":
     """The loops of a test whose every assertion sits in a loop, each with its P2 finding and with what would show that its collection cannot be empty."""
-    known = _nonempty_literal_names([func])
+    if not nodes_of(func, ast.For, ast.AsyncFor):
+        return []
     assertions = _assertion_nodes(func, aliases)
     if not assertions:
         return []
-    loops = [node for node in walk_nodes(func) if isinstance(node, (ast.For, ast.AsyncFor))]
-    if not loops:
-        return []
+    loops = [node for node in nodes_of(func, ast.For, ast.AsyncFor) if isinstance(node, (ast.For, ast.AsyncFor))]
 
     inside: set[int] = set()
     for loop in loops:
@@ -130,6 +130,7 @@ def _vacuous_loop_candidates(
     if any(id(node) not in inside for node in assertions):
         return []
 
+    known = _nonempty_literal_names([func])
     candidates: "list[_Candidate]" = []
     for loop in loops:
         owned = [node for node in assertions if id(node) in {id(sub) for sub in walk_nodes(loop)}]
@@ -180,23 +181,26 @@ def scan_vacuous_loop_assertion(
     # of this rule's remaining 176 hits across four codebases.
     everywhere: set[str] = set()
     per_test: "list[list[_Candidate]]" = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
-        everywhere |= _nonempty_literal_names([tree])
+            return
+        everywhere.update(_nonempty_literal_names([tree]))
         # No filename filter: `_is_test` already requires a `test_`-prefixed function, and adding a
         # path check on top of it was dead code that read like protection.
         # Inlined rather than a helper returning bool: mypy needs the isinstance here to
         # narrow `func`, and a TypeGuard import only for that was dead weight vulture
         # was right to flag.
-        test_funcs = [func for func in walk_tree(tree) if isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)) and func.name.startswith("test_")]
+        test_funcs = [func for func in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef) if func.name.startswith("test_")]
         if not test_funcs:
-            continue  # only a test function can carry a finding
+            return  # only a test function can carry a finding
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         aliases = ImportAliases.from_tree(tree)
         per_test.extend(_vacuous_loop_candidates(func, aliases, rel, src_lines) for func in test_funcs)
+
+    each_py_file(root, exclude_dirs, visit)
 
     findings: list[Finding] = []
     for candidates in per_test:

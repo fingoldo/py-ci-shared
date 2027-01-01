@@ -33,7 +33,8 @@ import struct
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, scan_python
+from ._core import Baseline, Finding, ImportAliases, ParsedFile
+from ._core.perfile import collected_over
 from ._cuda_units import KernelUnit, strip_comments, kernel_units, kernel_marked
 
 __all__ = ["MARKER", "RULE_BARE", "RULE_BARE_UNTYPED", "RULE_LITERAL", "assert_cuda_kernel_fp_types", "find_cuda_kernel_fp_types"]
@@ -126,14 +127,13 @@ def find_cuda_kernel_fp_types(
     Sorted by path and line. Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that cannot be read or parsed
     (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
+
+    def of_file(parsed: ParsedFile) -> "list[Finding]":
+        units = kernel_units(parsed.tree, ImportAliases.from_tree(parsed.tree))
+        return [finding for unit in units for finding in _unit_findings(unit, parsed.rel, parsed.lines, include_advisory, include_untyped)]
+
+    out, scan = collected_over(root, of_file, min_files=min_files, use_git=use_git)
     scan.assert_ok(allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        py_lines = parsed.lines
-        aliases = ImportAliases.from_tree(parsed.tree)
-        for unit in kernel_units(parsed.tree, aliases):
-            out.extend(_unit_findings(unit, parsed.rel, py_lines, include_advisory, include_untyped))
     return sorted(out, key=lambda f: (f.path, f.line, f.rule))
 
 

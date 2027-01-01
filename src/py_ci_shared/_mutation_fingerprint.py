@@ -17,6 +17,7 @@ from typing import Optional, Union
 
 from ._core import DEFAULT_EXCLUDE, SourceError, iter_files, parse_file
 from ._core.node_index import walk as _fast_walk
+from ._core.documents import toml_of
 
 logger = logging.getLogger(__name__)
 
@@ -156,7 +157,7 @@ def _python_files_patterns(repo_root: Path) -> tuple[str, ...]:
         from ._toml_compat import tomllib
 
         try:
-            data = tomllib.loads(pyproject.read_text(encoding="utf-8-sig"))
+            data = toml_of(pyproject.read_text(encoding="utf-8-sig"))
         except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
             data = {}
         section = data.get("tool", {}).get("pytest", {}).get("ini_options")

@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 import difflib
 import re
-from collections.abc import Iterator
+from collections.abc import Container, Iterator
 from pathlib import Path
 
 from .._core.aliases import ImportAliases
@@ -13,7 +13,7 @@ from .._core.assignments import ASSIGNMENTS, assigned
 from .._core.node_index import docstring_ids, nodes_of
 from .._core.shared_helpers import argument, constant_of, final_name, value_behind
 from ._class_bases import modules_of
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, _subscript_index, module_level_names
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, _subscript_index, module_level_names
 from .getattr_unknown_attribute import TreeClasses, getattr_receiver_classes
 
 __all__ = ["scan_record_field_flow"]
@@ -58,6 +58,8 @@ _SELECTION = re.compile(r"\{\s+\w|\{\w+\s+\w")
 _WORD = re.compile(r"\w+")
 _JSON_KEY = re.compile(r"""["'](\w+)["']\s*:""")
 
+_ASKING = frozenset({"get", "pop", "getattr", "hasattr", "setdefault"})
+
 _Place = tuple[str, int]  # file and line
 
 
@@ -101,8 +103,8 @@ def _filled_outside(mapping: ast.expr, tree: ast.Module) -> bool:
 def _asked_for(call: ast.Call, found: _Fields, tree: ast.Module, receivers: "dict[int, set[str]]") -> "ast.Constant | None":
     """Record the field that *call* reads with a default; the name that it asks for with or without one, which is no sign that the field is there. *receivers*:
     the classes that an object which is asked by ``getattr`` can be of."""
-    first, second = argument(call, 0), argument(call, 1)
     if isinstance(call.func, ast.Name) and call.func.id in {"getattr", "hasattr"}:
+        first, second = argument(call, 0), argument(call, 1)
         judged: dict[str, int] = {}
         key = _note(judged, second, tree, call.lineno)
         if len(call.args) == 3 and id(first) in receivers:
@@ -111,7 +113,7 @@ def _asked_for(call: ast.Call, found: _Fields, tree: ast.Module, receivers: "dic
     if not isinstance(call.func, ast.Attribute) or call.func.attr not in {"get", "pop"}:
         return None
     defaulted = call.func.attr == "get" and len(call.args) == 2 and not _filled_outside(call.func.value, tree)
-    return _note(found.keys if defaulted else {}, first, tree, call.lineno)
+    return _note(found.keys if defaulted else {}, argument(call, 0), tree, call.lineno)
 
 
 _Reads = dict[object, set[int]]  # the texts by which each field is read through get, pop or getattr
@@ -154,7 +156,7 @@ def _note_the_keys(tree: ast.Module, found: _Fields, asked: "set[int]") -> None:
             _note(found.written, key, tree)  # the key's own line, not the literal's opening brace
 
 
-def _collect(tree: ast.Module, modules: "frozenset[str]") -> _Fields:
+def _collect(tree: ast.Module, modules: "Container[str]") -> _Fields:
     """Every place of the file that gives a field, names it or asks for it."""
     found = _Fields()
     asked: set[int] = set()  # the strings that only ask: row.get("k"), "k" in row
@@ -163,11 +165,14 @@ def _collect(tree: ast.Module, modules: "frozenset[str]") -> _Fields:
     asked_objects = [call.args[0] for call in calls if len(call.args) == 3 and isinstance(call.func, ast.Name) and call.func.id == "getattr"]
     receivers = getattr_receiver_classes(tree, asked_objects, modules) if asked_objects else {}
     for call in calls:
+        name = final_name(call.func)
+        if name not in _ASKING:
+            continue
         key = _asked_for(call, found, tree, receivers)
         asked.add(id(key))
-        if key is not None and final_name(call.func) != "hasattr":
+        if key is not None and name != "hasattr":
             reads.setdefault(key.value, set()).add(id(key))
-        if final_name(call.func) == "setdefault":
+        if name == "setdefault":
             _note(found.written, argument(call, 0), tree, call.lineno)
     _note_the_keys(tree, found, asked)
     found.named.update(word.arg for call in calls for word in call.keywords if word.arg and not _hands_on(word.arg, word.value, reads, tree))
@@ -251,11 +256,14 @@ def scan_record_field_flow(
     """
     modules = modules_of(root, exclude_dirs)
     fields, classes = _Tree(), TreeClasses(modules)
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is not None:
             classes.add(tree)
-            fields.add(py.relative_to(root).as_posix(), _collect(tree, modules))
+            fields.add(_rel(py, root), _collect(tree, modules))
+
+    each_py_file(root, exclude_dirs, visit)
 
     attributes = fields.attributes_of(classes.own())
     there = set(fields.written) | set(fields.plain) | fields.given | fields.named | known_external_fields

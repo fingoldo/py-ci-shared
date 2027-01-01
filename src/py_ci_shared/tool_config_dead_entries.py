@@ -33,15 +33,15 @@ from __future__ import annotations
 import functools
 import logging
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any, Optional, Union
 
 from ._core import EmptyScanError, Finding
 from ._core.corpus import iter_files_pruned
 from ._core.git import git_output
-from ._toml_compat import tomllib
 from ._core.shared_helpers import line_containing
+from ._core.documents import toml_of
 
 __all__ = [
     "DEFAULT_EXEMPTIONS",
@@ -119,19 +119,18 @@ def _declared(pyproject: dict[str, Any]) -> set[str]:
     return names
 
 
-def _module_names(root: Path) -> set[str]:
+def _module_names(files: Iterable[str]) -> set[str]:
+    """The dotted names of *files* (paths below the root), both from the root and from its ``src``."""
     names: set[str] = set()
-    for base in (root / "src", root):
-        if not base.is_dir():
-            continue
-        for path in iter_files_pruned(base):
-            if path.suffix != ".py":
-                continue
-            rel = path.relative_to(base).as_posix()
-            if any(part in _BOILERPLATE for part in rel.split("/")):
-                continue
-            names.add(rel[: -len(".py")].replace("/", ".").removesuffix(".__init__"))
+    for path in files:
+        for rel in {path, path.removeprefix("src/")} if path.endswith(".py") else ():
+            if not any(part in _BOILERPLATE for part in rel.split("/")):
+                names.add(rel[: -len(".py")].replace("/", ".").removesuffix(".__init__"))
     return names
+
+
+def _walked(root: Path) -> list[str]:
+    return sorted(p.relative_to(root).as_posix() for p in iter_files_pruned(root))
 
 
 def _first_party(module: str, names: Iterable[str]) -> bool:
@@ -146,15 +145,15 @@ def _mypy_matches(pattern: str, names: Iterable[str]) -> bool:
     return pattern in names
 
 
-def _tracked(root: Path, use_git: Optional[bool]) -> list[str]:
+def _tracked(root: Path, use_git: Optional[bool], walked: "Callable[[], list[str]]") -> list[str]:
     if use_git is False:
-        return sorted(p.relative_to(root).as_posix() for p in iter_files_pruned(root))
+        return walked()
     try:
         return sorted(line for line in git_output(root, "ls-files").splitlines() if line)
     except Exception as exc:
         # A checkout without git (or a failing git) walks the tree instead: the same files for a clean checkout, but logged.
         logging.getLogger(__name__).warning("git ls-files failed under %s (%s); walking the tree instead", root, exc)
-        return sorted(p.relative_to(root).as_posix() for p in iter_files_pruned(root))
+        return walked()
 
 
 def find_tool_config_dead_entries(
@@ -166,11 +165,12 @@ def find_tool_config_dead_entries(
 ) -> list[Finding]:
     """Every checked pyproject entry under *root* that names nothing that exists, minus the reasoned exemptions."""
     base = Path(root)
-    files = _tracked(base, use_git)
+    walked = functools.lru_cache(maxsize=1)(functools.partial(_walked, base))  # one walk, whoever asks for it
+    files = _tracked(base, use_git, walked)
     if len(files) < min_files:
         raise EmptyScanError(f"tool_config_dead_entries: {len(files)} tracked file(s) under {base}, need {min_files}")
     text = (base / "pyproject.toml").read_text(encoding="utf-8-sig")
-    pyproject = tomllib.loads(text)
+    pyproject = toml_of(text)
     allowed = {_normalise(k) for k in (DEFAULT_EXEMPTIONS if exemptions is None else exemptions)}
     tool = pyproject.get("tool", {})
     out: list[Finding] = []
@@ -185,7 +185,7 @@ def find_tool_config_dead_entries(
         dead(pattern, "is a coverage omit glob that matches no tracked file")
     for name in _undeclared_deptry(tool, pyproject, allowed):
         dead(name, "is a deptry DEP002 ignore for a distribution that is not declared")
-    for module in _unmatched_overrides(tool, _module_names(base)):
+    for module in _unmatched_overrides(tool, _module_names(walked())):
         dead(module, "is a mypy override for a first-party module that matches no file")
 
     return sorted(out, key=lambda f: (f.path, f.line))

@@ -7,7 +7,7 @@ pydantic schema default. This scanner reports a getattr literal naming a field a
 from __future__ import annotations
 
 import ast
-from collections.abc import Iterator
+from collections.abc import Container, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -17,14 +17,14 @@ from .._core.node_index import nodes_of
 from .._core.shared_helpers import constant_of
 from .._core.unparse import unparse_stable
 from .getattr_unknown_attribute import _dynamic_attribute_classes
-from ._base import walk_tree, Finding, module_level_names, setattr_names
-from ._base import _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse
+from ._base import _rel, Finding, module_level_names, names_put_into_dict, setattr_names
+from ._base import _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse
 from ._class_bases import FOREIGN_BASES, ClassFamilies, base_names, modules_of, receiver_classes
 
 __all__ = ["scan_getattr_literal_on_known_dataclass"]
 
 
-def _class_shapes(tree: ast.Module, modules: "frozenset[str]") -> tuple[dict[str, set[str]], dict[str, set[str]], set[str]]:
+def _class_shapes(tree: ast.Module, modules: "Container[str]") -> tuple[dict[str, set[str]], dict[str, set[str]], set[str]]:
     """``(own members, base class names, @dataclass-decorated class names)`` for every class here.
 
     "Own members" is deliberately wider than the annotated fields: a method or a property is a real
@@ -35,9 +35,7 @@ def _class_shapes(tree: ast.Module, modules: "frozenset[str]") -> tuple[dict[str
     bases: dict[str, set[str]] = {}
     decorated: set[str] = set()
     aliases = ImportAliases.from_tree(tree)
-    for node in walk_tree(tree):
-        if not isinstance(node, ast.ClassDef):
-            continue
+    for node in nodes_of(tree, ast.ClassDef):
         # Two modules can define same-named classes; union the shapes rather than let the last one
         # win, so an unrelated namesake can never make a correct read look like a miss.
         members.setdefault(node.name, set()).update(module_level_names(node))
@@ -74,11 +72,11 @@ class _Read:
 
 
 def _attribute_store_names(tree: ast.Module) -> set[str]:
-    """Names assigned as attributes somewhere in one module (``anything.name = ...``, ``setattr(anything, "name", ...)``)."""
-    return setattr_names(tree) | {node.attr for node in nodes_of(tree, ast.Attribute) if isinstance(node.ctx, ast.Store)}
+    """Names assigned as attributes somewhere in one module (``anything.name = ...``, ``setattr(anything, "name", ...)``, ``anything.__dict__["name"] = ...``)."""
+    return setattr_names(tree) | names_put_into_dict(tree) | {node.attr for node in nodes_of(tree, ast.Attribute) if isinstance(node.ctx, ast.Store)}
 
 
-def _getattr_literal_reads(tree: ast.Module, aliases: ImportAliases, modules: "frozenset[str]", rel: str, py: Path) -> "Iterator[_Read]":
+def _getattr_literal_reads(tree: ast.Module, aliases: ImportAliases, modules: "Container[str]", rel: str, py: Path) -> "Iterator[_Read]":
     """The three-argument ``getattr`` calls of a module that give a literal name and whose receiver is an instance of a class."""
     calls: "list[tuple[ast.Call, str]]" = []
     for node in nodes_of(tree, ast.Call):
@@ -158,19 +156,22 @@ def scan_getattr_literal_on_known_dataclass(
     dynamic: set[str] = set()
     reads: "list[_Read]" = []
     modules = modules_of(root, exclude_dirs)
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         module_members, module_bases, module_decorated = _class_shapes(tree, modules)
         for cls, own in module_members.items():
             all_members.setdefault(cls, set()).update(own)
         for cls, parents in module_bases.items():
             all_bases.setdefault(cls, set()).update(parents)
-        decorated |= module_decorated
-        dynamic_attrs |= _attribute_store_names(tree)
-        dynamic |= _dynamic_attribute_classes(tree)
-        reads.extend(_getattr_literal_reads(tree, ImportAliases.from_tree(tree), modules, py.relative_to(root).as_posix(), py))
+        decorated.update(module_decorated)
+        dynamic_attrs.update(_attribute_store_names(tree))
+        dynamic.update(_dynamic_attribute_classes(tree))
+        reads.extend(_getattr_literal_reads(tree, ImportAliases.from_tree(tree), modules, _rel(py, root), py))
+
+    each_py_file(root, exclude_dirs, visit)
 
     # Base classes resolve across the whole scanned tree, not just within one module.
     known = _known_members(decorated, all_members, all_bases, dynamic)

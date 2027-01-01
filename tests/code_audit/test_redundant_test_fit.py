@@ -322,4 +322,4 @@ def test_helper_bodies_are_judged_only_for_names_a_test_calls_and_a_file_with_on
     monkeypatch.setattr(module, "_is_literal_data_factory", lambda fn: judged.append(fn.name) or real(fn))
     found = module.scan_redundant_test_fit_calls(tmp_path)
     assert [f.file for f in found] == ["test_a.py"]
-    assert sorted(set(judged)) == ["_build", "_heavy"]  # `_unrelated` is never called; test_b.py has a single test
+    assert set(judged) == {"_heavy"}  # `_unrelated` is never called, `_build` by one test only; test_b.py has a single test

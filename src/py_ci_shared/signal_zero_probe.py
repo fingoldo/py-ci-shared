@@ -35,8 +35,9 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Callable, Optional, Union
 
-from ._core import DEFAULT_EXCLUDE, Baseline, Finding, ImportAliases, ParsedFile, nodes_of, parent_of, scan_python, walk
+from ._core import DEFAULT_EXCLUDE, Baseline, Finding, ImportAliases, ParsedFile, nodes_of, parent_of, walk
 from ._core.markers import marker_hint, marker_reason, own_lines
+from ._core.perfile import collected_over
 from ._core.shared_helpers import argument, assigned_names, constant_of, final_name, leaves, value_behind
 
 __all__ = ["MARKER", "RULE", "assert_signal_zero_probe", "find_signal_zero_probe"]
@@ -160,7 +161,7 @@ class _Windows:
 
     def _skipped(self, marks: "Iterable[ast.expr]") -> bool:
         """Whether one of the pytest or unittest *marks* skips the test on Windows. A condition in a string is not read."""
-        calls = [node for mark in marks for node in walk(mark) if isinstance(node, ast.Call) and node.args and not isinstance(node.args[0], ast.Constant)]
+        calls = [node for mark in marks for node in nodes_of(mark, ast.Call) if isinstance(node, ast.Call) and node.args and not isinstance(node.args[0], ast.Constant)]
         return any(self.holds(call.args[0]) is _SKIPS.get(final_name(call.func) or "", _UNKNOWN) for call in calls)
 
     def _used_elsewhere_only(self, definition: "ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef") -> bool:
@@ -232,9 +233,9 @@ def find_signal_zero_probe(
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for a file that
     cannot be read or parsed (unless *allow_unparsed*): a gate that cannot read the code must not pass it.
     """
-    scan = scan_python(root, min_files=min_files, exclude=set(DEFAULT_EXCLUDE) | set(exclude), use_git=use_git)
+    found, scan = collected_over(root, _findings_in, min_files=min_files, exclude=set(DEFAULT_EXCLUDE) | set(exclude), use_git=use_git)
     scan.assert_ok(allow_unparsed=allow_unparsed)
-    return sorted((found for parsed in scan for found in _findings_in(parsed)), key=lambda f: (f.path, f.line))
+    return sorted(found, key=lambda f: (f.path, f.line))
 
 
 def assert_signal_zero_probe(

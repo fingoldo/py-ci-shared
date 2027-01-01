@@ -147,7 +147,19 @@ def test_a_file_written_just_now_is_never_stored(tmp_path, monkeypatch):
     """A file inside the timestamp granularity of its own hashing could be rewritten with the same size and mtime."""
     root = _tree(tmp_path)  # fresh mtimes
     _key(root)
-    assert str(root / "pkg" / "mod.py") not in sc._store
+    stored = sc.read_cache_json(sc._cache_dir() / sc._STORE_FILE) if (sc._cache_dir() / sc._STORE_FILE).exists() else {}
+    assert str(root / "pkg" / "mod.py") not in stored
+
+
+def test_the_digests_on_disk_are_let_go_once_the_key_is_known(tmp_path, monkeypatch):
+    """On mlframe they were 18 MB that stayed in every process to its end; the file on disk keeps them for the next one."""
+    root = _tree(tmp_path)
+    _age(root)
+    first = _key(root)
+    assert not sc._store
+    assert str(root / "pkg" / "mod.py") in sc.read_cache_json(sc._cache_dir() / sc._STORE_FILE)
+    monkeypatch.setattr(sc, "_DIGESTS", {})
+    assert _key(root) == first
 
 
 def test_the_scandir_signature_lists_what_the_os_walk_signature_listed(tmp_path):

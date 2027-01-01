@@ -16,10 +16,11 @@ from pathlib import Path
 import pytest
 
 from py_ci_shared._core.errors import CorpusError, EmptyScanError
-from py_ci_shared.code_audit import Finding
+from py_ci_shared.code_audit import Finding, registry
 from py_ci_shared.code_audit_meta import (
     REFRESH_FLAG,
-    _exempt_by_marker,
+    _checks_of,
+    _without_exempted,
     assert_no_new_code_audit_findings,
     register_refresh_option,
 )
@@ -244,7 +245,8 @@ class TestTheExemptionMarker:
         assert "mod.py:6" in str(failure.value) and "mod.py:5" not in str(failure.value)
 
     def test_a_finding_in_a_file_that_is_gone_stays(self, tmp_path):
-        assert not _exempt_by_marker(tmp_path, Finding(check="nan_equality", severity="P1", file="gone.py", line=1, snippet="", detail=""))
+        finding = Finding(check="nan_equality", severity="P1", file="gone.py", line=1, snippet="", detail="")
+        assert _without_exempted(tmp_path, [finding]) == [finding]
 
 
 class TestRegisterRefreshOption:
@@ -376,6 +378,81 @@ class TestSnippetlessFingerprint:
         assert "line" not in _key(a).rsplit("::", 1)[1]
         bare = Finding(check="c", severity="Low", file="x.py", line=3, snippet="", detail="")
         assert _key(bare).endswith("::line3")
+
+
+class TestParts:
+    """The scanners shared out between several tests, one baseline for them all."""
+
+    PARTS = ((1, 3), (2, 3), (3, 3))
+
+    @pytest.fixture
+    def tree(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        _write_mutable_default_module(src)
+        (src / "swallow.py").write_text("def g(x):\n    try:\n        return x()\n    except:\n        pass\n", encoding="utf-8")
+        baseline = tmp_path / "_code_audit_baseline.json"
+        _seed(src, baseline)
+        return src, baseline
+
+    @staticmethod
+    def _failures(src, baseline):
+        def failure(part):
+            try:
+                assert_no_new_code_audit_findings(root=src, baseline_path=baseline, part=part)
+            except pytest.fail.Exception as exc:
+                return str(exc)
+            return None
+
+        return [message for message in map(failure, TestParts.PARTS) if message]
+
+    def test_each_scanner_is_in_one_part(self):
+        shares = [_checks_of(part, None) for part in self.PARTS]
+        assert sorted(name for share in shares for name in share) == sorted(registry._select_scanners(None))
+
+    def test_an_unchanged_tree_passes_in_every_part(self, tree):
+        assert self._failures(*tree) == []
+
+    def test_a_new_finding_is_reported_once(self, tree):
+        src, baseline = tree
+        (src / "worse.py").write_text("def h(more={}):\n    more[1] = 2\n    return more\n", encoding="utf-8")
+        failures = self._failures(src, baseline)
+        assert failures and not [message for message in failures if "worse.py" not in message]
+        found = [line for message in failures for line in message.splitlines() if "worse.py" in line]
+        assert sum("mutable_default" in line for line in found) == 1
+
+    @pytest.mark.parametrize("entry", ["mutable_default::gone.py::0", "duplicate_dict_key::gone.py::0", "no_such_scanner::gone.py::0", "unparsable::gone.py::0"])
+    def test_a_drained_entry_fails_in_one_part_only(self, tree, entry):
+        src, baseline = tree
+        baseline.write_text(json.dumps([*json.loads(baseline.read_text(encoding="utf-8")), entry]), encoding="utf-8")
+        failures = self._failures(src, baseline)
+        assert len(failures) == 1 and entry in failures[0]
+
+    def test_a_file_that_cannot_be_parsed_fails_in_one_part_only(self, tree):
+        src, baseline = tree
+        (src / "broken.py").write_text("def (:\n", encoding="utf-8")
+        failures = self._failures(src, baseline)
+        assert len(failures) == 1 and "unparsable" in failures[0]
+
+    def test_the_first_part_refreshes_the_whole_baseline(self, tree):
+        src, baseline = tree
+        whole = json.loads(baseline.read_text(encoding="utf-8"))
+        assert len({key.partition("::")[0] for key in whole}) > 1
+        for part in self.PARTS:
+            baseline.write_text("[]", encoding="utf-8")
+            with pytest.raises(pytest.skip.Exception):
+                assert_no_new_code_audit_findings(root=src, baseline_path=baseline, part=part, request=_RefreshRequest())
+            assert json.loads(baseline.read_text(encoding="utf-8")) == (whole if part[0] == 1 else [])
+
+    @pytest.mark.parametrize("part", [(0, 3), (4, 3), (1, 0)])
+    def test_a_part_that_does_not_exist_is_refused(self, tree, part):
+        src, baseline = tree
+        with pytest.raises(ValueError, match="expected \\(number, count\\)"):
+            assert_no_new_code_audit_findings(root=src, baseline_path=baseline, part=part)
+
+    def test_the_weight_in_a_shared_pass_is_that_of_the_part(self):
+        weight = assert_no_new_code_audit_findings.pass_weight
+        assert abs(sum(weight(part=part) for part in self.PARTS) - weight()) <= 2
 
 
 def test_register_refresh_option_also_registers_the_shared_generic_flag():

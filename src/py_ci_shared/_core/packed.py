@@ -15,12 +15,14 @@ import zlib
 from collections import ChainMap
 from collections.abc import Iterable, Iterator, Mapping, MutableMapping
 from pathlib import Path
-from typing import Any, Generic, Optional, TypeVar, cast
+from typing import Any, Generic, Optional, TypeVar
+
+from .lockstep import known_path
 
 T = TypeVar("T")
 K = TypeVar("K")
 
-__all__ = ["FactLog", "FileFacts", "LateDict", "PackedFacts", "pack", "unpack"]
+__all__ = ["FactLog", "FileFacts", "LateDict", "PackedFacts", "dumps", "pack", "unpack"]
 
 
 _marks: "dict[int, object]" = {}  # the bare objects that were packed, which stand for "no value" and are told by identity
@@ -35,16 +37,41 @@ def _reduce_mark(mark: object) -> "tuple[Any, tuple[int]]":
     return _mark, (id(mark),)
 
 
-def _dumps(value: Any) -> bytes:
-    """*value* pickled for this process only: an ``object()`` in it is the same object when it is read again."""
+_paths: "dict[str, Path]" = {}  # the paths that were unpacked and that no listing holds
+_MOST_PATHS = 50_000
+
+
+def _path_at(name: str) -> Path:
+    """The one path that is spelled *name*. Making a ``Path`` parses it, and the facts of a pass name the same files hundreds of times."""
+    path = known_path(name) or _paths.get(name)
+    if path is None:
+        if len(_paths) >= _MOST_PATHS:
+            _paths.clear()
+        path = _paths[name] = Path(name)
+    return path
+
+
+def _reduce_path(path: Path) -> "tuple[Any, tuple[str]]":
+    return _path_at, (os.fspath(path),)
+
+
+#: A path is written as its spelling and not as its parts.
+_PATHS: Any = ChainMap({type(Path()): _reduce_path}, copyreg.dispatch_table)
+_DISPATCH: Any = _PATHS.new_child({object: _reduce_mark})
+
+
+def dumps(value: Any, dispatch: Any = _PATHS) -> bytes:
+    """*value* pickled so that reading it makes no new object for a path that is known."""
     stream = io.BytesIO()
     pickler = pickle.Pickler(stream, pickle.HIGHEST_PROTOCOL)
-    pickler.dispatch_table = _DISPATCH
+    pickler.dispatch_table = dispatch
     pickler.dump(value)
     return stream.getvalue()
 
 
-_DISPATCH: Any = ChainMap({object: _reduce_mark}, copyreg.dispatch_table)
+def _dumps(value: Any) -> bytes:
+    """*value* pickled for this process only: an ``object()`` in it is the same object when it is read again."""
+    return dumps(value, _DISPATCH)
 
 
 def pack(value: Any) -> bytes:
@@ -97,8 +124,12 @@ class FactLog(Generic[T]):
 
     def append(self, item: T) -> None:
         """Add one item at the end."""
-        self._open += _dumps(item)
-        self._count += 1
+        self.append_packed(1, _dumps(item))
+
+    def append_packed(self, count: int, items: bytes) -> None:
+        """Add *count* items that :func:`dumps` made bytes of, one after the other: what an earlier run noted goes in as it was written down."""
+        self._open += items
+        self._count += count
         if len(self._open) >= self._BLOCK_BYTES:
             self._blocks.append(zlib.compress(self._open, 1))
             self._open = bytearray()
@@ -131,7 +162,7 @@ class LateDict(MutableMapping[K, T], Generic[K, T]):
 
     def _all(self) -> "dict[K, T]":
         if self._read is None:
-            self._read = {cast(K, Path(key[0]) if type(key) is list else key): value for key, value in self._log}
+            self._read = {key: value for key, value in self._log}
             self._log = FactLog()
         return self._read
 
@@ -139,7 +170,16 @@ class LateDict(MutableMapping[K, T], Generic[K, T]):
         if self._read is not None:
             self._read[key] = value
         else:
-            self._log.append(([os.fspath(key)] if isinstance(key, Path) else key, value))  # a pickled path is its parts; no key is a list
+            self._log.append((key, value))
+
+    def update_packed(self, count: int, items: bytes) -> None:
+        """Put in *count* ``(key, value)`` pairs that :func:`dumps` made bytes of, one after the other."""
+        if self._read is None:
+            self._log.append_packed(count, items)
+            return
+        added: "FactLog[tuple[K, T]]" = FactLog()
+        added.append_packed(count, items)
+        self._read.update(added)
 
     def __getitem__(self, key: K) -> T:
         return self._all()[key]

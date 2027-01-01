@@ -30,10 +30,10 @@ from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Optional, Union
 
+from ._core.node_index import nodes_of
 from ._core.ast_try import TRY_NODES
 from ._core.scopes import body_nodes
 from ._core import child_nodes, ImportAliases, qualified_functions, ScanResult, unparsed_listing
-from ._core.node_index import walk as _fast_walk
 from ._core.shared_helpers import assigned
 from ._core.vocabulary import BROAD_EXCEPTIONS
 from ._core import ParsedFile
@@ -85,7 +85,7 @@ def _module_level_names(tree: ast.Module) -> set[str]:
     while stack:
         node = stack.pop()
         if isinstance(node, ast.Assign):
-            names |= {n.id for t in node.targets for n in _fast_walk(t) if isinstance(n, ast.Name)}
+            names |= {n.id for t in node.targets for n in nodes_of(t, ast.Name) if isinstance(n, ast.Name)}
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
             names.add(node.target.id)
         elif isinstance(node, (ast.If, ast.With, ast.AsyncWith)):
@@ -167,7 +167,7 @@ def _file_findings(parsed: ParsedFile) -> list[Finding]:
     for qualname, function in qualified_functions(tree):
         own = body_nodes(function)  # a nested def or class is scanned on its own, with its own ``global``s
         findings.extend(_cached_falsy_returns(parsed.path, qualname, function, own, aliases))
-        declared_global = {n for node in own if isinstance(node, ast.Global) for n in node.names}
+        declared_global = {n for node in own if isinstance(node, ast.Global) for n in node.names} if nodes_of(function, ast.Global) else set()
         if not declared_global:
             continue
         for node in own:
@@ -199,7 +199,7 @@ def find_latched_availability_flags(roots: Sequence[Path], exclude: Iterable[str
     return run_check(_find_check(roots, exclude))
 
 
-def _assert_check(roots: Sequence[Path], exclude: Iterable[str] = (), allow: Iterable[str] = (), *, min_files: int = 1) -> FileCheck:
+def _assert_check(roots: Sequence[Path], exclude: Iterable[str] = (), allow: Iterable[str] = (), *, min_files: int = 1, allow_unparsed: bool = False) -> FileCheck:
     allowed = {entry.strip() for entry in allow if entry.strip()}
 
     def report(found: "list[Finding]", scan: ScanResult) -> None:
@@ -209,7 +209,7 @@ def _assert_check(roots: Sequence[Path], exclude: Iterable[str] = (), allow: Ite
             scan.check_floor()
         except AssertionError as exc:
             problems.append(str(exc))
-        if scan.unparsed:
+        if scan.unparsed and not allow_unparsed:
             problems.append(unparsed_listing(scan.unparsed, newline + "  "))
         findings = [f for f in found if f.flag not in allowed]
         if findings:
@@ -237,11 +237,11 @@ def _assert_check(roots: Sequence[Path], exclude: Iterable[str] = (), allow: Ite
 
 
 @checked_per_file(_assert_check)
-def assert_no_latched_availability_flags(roots: Sequence[Path], exclude: Iterable[str] = (), allow: Iterable[str] = (), *, min_files: int = 1) -> None:
+def assert_no_latched_availability_flags(roots: Sequence[Path], exclude: Iterable[str] = (), allow: Iterable[str] = (), *, min_files: int = 1, allow_unparsed: bool = False) -> None:
     """Raise ``AssertionError`` listing every latched availability flag that is not explicitly allowed.
 
     ``allow`` holds flag names. A deliberate latch belongs there with a reason -- a circuit breaker a caller
     re-arms is doing exactly what it should. What does not belong there is a probe: narrow its handler to
     ``ImportError``, warn on anything else, and leave the cache unset so the next call re-probes.
     """
-    run_check(_assert_check(roots, exclude, allow, min_files=min_files))
+    run_check(_assert_check(roots, exclude, allow, min_files=min_files, allow_unparsed=allow_unparsed))

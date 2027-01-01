@@ -26,14 +26,14 @@ Usage in a consumer's meta test::
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import Finding, ParsedFile, ScanResult, iter_files, relative_posix
+from ._core import Finding, ScanResult, SourceProblem, iter_files, relative_posix
 from ._core.source import text_lines
 from ._gate_run import enforce_findings
-from .comment_repo_paths import _EMPTY_TREE
+from ._gate_report import facts_of_texts, text_scan_result
 
 __all__ = ["REFRESH_FLAG", "RULE", "assert_container_builds_are_pinned", "find_unpinned_container_builds"]
 
@@ -133,18 +133,15 @@ def _wait_faults(text: str) -> Iterator[tuple[int, str]]:
 
 
 def _scan(root: Path, skip: Sequence[str], use_git: Optional[bool]) -> tuple[list[Finding], ScanResult]:
-    scan = ScanResult(root=root, min_files=0)
-    findings: list[Finding] = []
-    for patterns, faults in ((CONTAINER_FILES, _faults), (("wait*.sh",), _wait_faults)):
-        for path in iter_files(root, patterns, use_git=use_git):
-            rel = relative_posix(path, root)
-            text = None if rel.startswith(tuple(skip)) or rel.endswith(".canary") else scan.text_of(path, rel)
-            if text is None:
-                continue
-            if faults is _faults:
-                scan.files.append(ParsedFile(path, rel, _EMPTY_TREE, ""))
-            for line, what in faults(text):
-                findings.append(Finding(rel, line, RULE, what, key=f"{RULE}::{rel}::{what}"))
+    def faults_in(patterns: Sequence[str], faults: "Callable[[str], Iterable[tuple[int, str]]]") -> "tuple[list[tuple[str, list[tuple[int, str]]]], list[SourceProblem]]":
+        named = ((path, relative_posix(path, root)) for path in iter_files(root, patterns, use_git=use_git))
+        files = [path for path, rel in named if not (rel.startswith(tuple(skip)) or rel.endswith(".canary"))]
+        return facts_of_texts(files, lambda rel, text: list(faults(text)), root)
+
+    built, unread = faults_in(CONTAINER_FILES, _faults)
+    waiting, unread_too = faults_in(("wait*.sh",), _wait_faults)
+    scan = text_scan_result(root, (rel for rel, _ in built), unread + unread_too)
+    findings = [Finding(rel, line, RULE, what, key=f"{RULE}::{rel}::{what}") for rel, faults in built + waiting for line, what in faults]
     return sorted(findings, key=lambda f: (f.path, f.line, f.message)), scan
 
 

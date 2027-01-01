@@ -26,6 +26,7 @@ import re
 from pathlib import Path
 
 from ._core import read_source
+from ._core.documents import toml_of
 
 __all__ = ["assert_all_entry_points_resolvable", "find_unresolvable_entry_points"]
 
@@ -64,9 +65,7 @@ def find_unresolvable_entry_points(pyproject_path: Path) -> list[str]:
     ignored; an empty module or attribute is a violation."""
     import importlib
 
-    from ._toml_compat import tomllib
-
-    data = tomllib.loads(read_source(pyproject_path))
+    data = toml_of(read_source(pyproject_path))
     violations: list[str] = []
     for qualified_name, spec in _iter_entry_specs(data):
         reference = _EXTRAS_RE.sub("", str(spec)).strip()
@@ -100,9 +99,7 @@ def assert_all_entry_points_resolvable(pyproject_path: Path, *, min_entries: int
     console script)."""
     import pytest
 
-    from ._toml_compat import tomllib
-
-    found = len(_iter_entry_specs(tomllib.loads(read_source(pyproject_path))))
+    found = len(_iter_entry_specs(toml_of(read_source(pyproject_path))))
     if found < min_entries:
         pytest.fail(f"only {found} entry point(s) declared in {pyproject_path}; expected at least {min_entries} -- check the table names")
     violations = find_unresolvable_entry_points(pyproject_path)

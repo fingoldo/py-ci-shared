@@ -69,6 +69,7 @@ import yaml
 
 from ._consumers import TOKEN_ENV, Consumer, load_consumers
 from ._core.inputs import find_program, utc_now
+from ._core.documents import yaml_of
 from ._http_safety import SameHostRedirects
 
 logger = logging.getLogger(__name__)
@@ -588,7 +589,7 @@ def has_live_trigger(api: Api, repo: str, path: str, branch: str) -> bool:
         return True
     try:
         doc = api(f"repos/{repo}/contents/{path}?{_q(ref=branch)}")
-        parsed = yaml.safe_load(base64.b64decode(doc["content"]).decode("utf-8"))
+        parsed = yaml_of(base64.b64decode(doc["content"]).decode("utf-8"))
     except (ApiError, KeyError, TypeError, ValueError, UnicodeDecodeError, binascii.Error, yaml.YAMLError) as exc:
         logger.warning("ci_health: %s:%s could not be read for its triggers (%s); it stays counted", repo, path, type(exc).__name__)
         return True

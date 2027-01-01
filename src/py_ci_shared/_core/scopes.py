@@ -18,9 +18,9 @@ import ast
 from collections.abc import Iterable, Iterator
 from typing import NamedTuple, Optional, Union
 
-from .node_index import _FIELDS, child_nodes, tree_memo
+from .node_index import _NODE_FIELDS, child_nodes, nodes_of, parent_of, tree_memo
 
-__all__ = ["SCOPE_TYPES", "Scope", "body_nodes", "iter_scopes", "qualified_functions", "scope_nodes"]
+__all__ = ["SCOPE_TYPES", "Scope", "body_nodes", "function_nodes", "functions_around", "iter_scopes", "qualified_functions", "scope_nodes", "statement_nodes"]
 
 #: Node types that open a scope of their own (a lambda opens one too, but holds no statements, so it is only a boundary).
 SCOPE_TYPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
@@ -41,21 +41,32 @@ class Scope(NamedTuple):
 
 def _own_nodes(opener: _Opener) -> "list[ast.AST]":
     """Nodes that execute in *opener*'s own body; nested function, class and lambda bodies are other scopes (the definition node is kept)."""
+    return own_nodes_list(opener.body if isinstance(opener, ast.Module) else child_nodes(opener), SCOPE_TYPES)
+
+
+def own_nodes_list(roots: "Iterable[ast.AST]", stops: "tuple[type, ...]") -> "list[ast.AST]":
+    """:func:`own_nodes` as a list, several times faster: for a caller that needs all of them."""
     out: "list[ast.AST]" = []
-    stack: "list[ast.AST]" = list(opener.body) if isinstance(opener, ast.Module) else list(child_nodes(opener))
-    fields_of, ast_node, scope_types = _FIELDS, ast.AST, SCOPE_TYPES
+    stack = list(roots)
+    fields_of, push, extend = _NODE_FIELDS, stack.append, stack.extend
     while stack:
         node = stack.pop()
         out.append(node)
-        if isinstance(node, scope_types):
+        if isinstance(node, stops):
+            continue
+        fields = fields_of.get(node.__class__)
+        if fields is None:  # a class that ``ast`` does not have
+            extend(child_nodes(node))
             continue
         # ``child_nodes`` inlined: the same children in the same order, without a call and a list per node (every node of every tree passes here)
-        for name in fields_of.get(type(node)) or node._fields:
+        for name in fields:
             value = getattr(node, name, None)
-            if isinstance(value, ast_node):
-                stack.append(value)
-            elif isinstance(value, list):
-                stack.extend([item for item in value if isinstance(item, ast_node)])
+            if value is None:
+                continue
+            if value.__class__ is list:
+                extend(value if None not in value else [item for item in value if item is not None])
+            else:
+                push(value)
     return out
 
 
@@ -85,9 +96,30 @@ def body_nodes(scope: ast.AST) -> "list[ast.AST]":
 
     def build() -> "list[ast.AST]":
         body = scope.body  # type: ignore[attr-defined]
-        return list(own_nodes(body if isinstance(body, list) else [body], SCOPE_TYPES))
+        return own_nodes_list(body if isinstance(body, list) else [body], SCOPE_TYPES)
 
     return tree_memo(scope, "py_ci_shared.body_nodes", build)
+
+
+def functions_around(tree: ast.Module, nodes: "Iterable[ast.AST]") -> "list[Union[ast.FunctionDef, ast.AsyncFunctionDef]]":
+    """The functions of *tree* that hold one of *nodes*, at any depth, in ``ast.walk`` order: cheaper than a walk of every function when the nodes are few."""
+    around: "set[int]" = set()
+    for node in nodes:
+        above: "Optional[ast.AST]" = parent_of(tree, node)
+        while above is not None and id(above) not in around:
+            around.add(id(above))
+            above = parent_of(tree, above)
+    return [function for function in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef) if id(function) in around] if around else []
+
+
+def function_nodes(scope: ast.AST) -> "list[ast.AST]":
+    """The nodes of *scope*, its header included, that no nested function or lambda holds: unlike in :func:`scope_nodes`, a class body belongs to what is around it."""
+    return tree_memo(scope, "py_ci_shared.function_nodes", lambda: own_nodes_list(child_nodes(scope), (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)))
+
+
+def statement_nodes(scope: ast.AST) -> "list[ast.AST]":
+    """:func:`body_nodes` without the nested definitions themselves: what a function does, and nothing of what it defines."""
+    return tree_memo(scope, "py_ci_shared.statement_nodes", lambda: [node for node in body_nodes(scope) if not isinstance(node, SCOPE_TYPES)])
 
 
 def iter_scopes(tree: ast.Module) -> "list[Scope]":

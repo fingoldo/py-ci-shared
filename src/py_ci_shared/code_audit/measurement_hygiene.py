@@ -6,9 +6,10 @@ import ast
 import re
 from pathlib import Path
 
+from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
 from .._core.shared_helpers import argument, constant_of
-from ._base import walk_tree, Finding, is_test_file, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import _rel, Finding, is_test_file, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["scan_regex_integer_parse", "scan_thresholds_below_documented_result"]
 
@@ -36,10 +37,14 @@ _NUMBER_CLAIM_RE = re.compile(rf"\b({_GROUPED_INT})\s+(?:of|out of)\s+({_GROUPED
 
 def _int_or_float_conversion_nearby(fn: ast.AST, lineno: int, window: int = 3) -> bool:
     """Whether the regex match is fed to int()/float() nearby - a bare pattern is not a parse."""
-    for node in walk_nodes(fn):
+    for node in nodes_of(fn, ast.Call):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {"int", "float"} and abs(node.lineno - lineno) <= window:
             return True
     return False
+
+
+def _is_bare_digits(pattern: "ast.Constant | None") -> bool:
+    return pattern is not None and isinstance(pattern.value, str) and "\\d" in pattern.value and _BARE_DIGITS_RE.match(pattern.value.replace("\\\\", "\\")) is not None
 
 
 def scan_regex_integer_parse(
@@ -56,20 +61,19 @@ def scan_regex_integer_parse(
     "4.10" arrives downstream as 4 and every check on it succeeds.
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
-        for fn in walk_tree(tree):
-            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            for call in walk_nodes(fn):
-                if not (isinstance(call, ast.Call) and ImportAliases.from_tree(tree).is_called(call, {"search", "match", "findall", "fullmatch"})):
-                    continue
-                pattern = constant_of(argument(call, 0, "pattern"), tree)
-                if pattern is None or not isinstance(pattern.value, str) or not _BARE_DIGITS_RE.match(pattern.value.replace("\\\\", "\\")):
+        rel = _rel(py, root)
+        if not any(map(_is_bare_digits, nodes_of(tree, ast.Constant))):
+            return
+        aliases = ImportAliases.from_tree(tree)
+        for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
+            for call in nodes_of(fn, ast.Call):
+                if not _is_bare_digits(constant_of(argument(call, 0, "pattern"), tree)) or not aliases.is_called(call, {"search", "match", "findall", "fullmatch"}):
                     continue
                 if not _int_or_float_conversion_nearby(fn, call.lineno):
                     continue
@@ -85,6 +89,8 @@ def scan_regex_integer_parse(
                         ),
                     )
                 )
+
+    each_py_file(root, exclude_dirs, visit)
     return findings
 
 
@@ -103,10 +109,10 @@ def _assert_lower_bounds(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> list[ast
     # the docstring claim against every `>`/`>=` in the function reports it at the wrong
     # line. Of the real assert bounds, only the weakest (minimum) one is the effective gate.
     bounds: list[ast.Compare] = []
-    for assert_node in walk_nodes(fn):
+    for assert_node in nodes_of(fn, ast.Assert):
         if not isinstance(assert_node, ast.Assert):
             continue
-        for cmp_node in walk_nodes(assert_node.test):
+        for cmp_node in nodes_of(assert_node.test, ast.Compare):
             if not (isinstance(cmp_node, ast.Compare) and len(cmp_node.ops) == 1 and isinstance(cmp_node.ops[0], (ast.Gt, ast.GtE))):
                 continue
             right = cmp_node.comparators[0]
@@ -130,16 +136,17 @@ def scan_thresholds_below_documented_result(
     Severity: P2. The test still runs and can still fail -- just not on the thing its docstring says.
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         if not is_test_file(py, root):
-            continue
+            return
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
-        for fn in walk_tree(tree):
-            if not (isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and fn.name.startswith("test_")):
+        rel = _rel(py, root)
+        for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
+            if not (fn.name.startswith("test_")):
                 continue
             claimed = _documented_claim(fn)
             if claimed is None:
@@ -162,4 +169,6 @@ def scan_thresholds_below_documented_result(
                         ),
                     )
                 )
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

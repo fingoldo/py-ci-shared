@@ -6,8 +6,9 @@ import ast
 from collections.abc import Iterator
 from pathlib import Path
 
+from .._core.node_index import nodes_of
 from .._core.shared_helpers import assigned_names, constant_of
-from ._base import walk_tree, ParsedFiles, Finding, _DEFAULT_EXCLUDE_DIRS, _line_text, _read_src_lines, _subscript_index
+from ._base import _rel, each_py_file, _safe_parse, Finding, _DEFAULT_EXCLUDE_DIRS, _line_text, _read_src_lines, _subscript_index
 
 __all__ = ["scan_guard_decidable_from_constants"]
 
@@ -51,13 +52,11 @@ def _all_bindings(tree: ast.Module) -> tuple[dict[str, int], set[str]]:
     """
     counts: dict[str, int] = {}
     params: set[str] = set()
-    for node in walk_tree(tree):
-        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            counts[node.id] = counts.get(node.id, 0) + 1
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            # Counted HERE, not in a later branch for all three definition kinds: this `elif`
-            # already claims both function nodes, so that branch only ever saw a ClassDef and a
-            # name bound by both `X = False` and `def X()` read as a constant.
+    for bare in nodes_of(tree, ast.Name):
+        if isinstance(bare.ctx, (ast.Store, ast.Del)):
+            counts[bare.id] = counts.get(bare.id, 0) + 1
+    for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef, ast.Import, ast.ImportFrom, ast.ClassDef):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             counts[node.name] = counts.get(node.name, 0) + 1
             args = node.args
             for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]:
@@ -72,8 +71,8 @@ def _all_bindings(tree: ast.Module) -> tuple[dict[str, int], set[str]]:
     return counts, params
 
 
-def _collect_external_write(node: ast.AST, written: set[str], subscript_keys: set[str], tree: ast.Module) -> None:
-    """Record the names one AST node writes from OUTSIDE the module that defines them.
+def _external_writes(tree: ast.Module) -> set[str]:
+    """The names that a file writes from OUTSIDE the module that defines them.
 
     A module-level name in Python is never truly fixed: another file can rebind it by attribute
     (`kernels._RADIX_THREADS_OVERRIDE = 256`), through the module's `globals()` dict
@@ -81,17 +80,17 @@ def _collect_external_write(node: ast.AST, written: set[str], subscript_keys: se
     visible to a walk of the defining module, which is why this rule has to be package-wide --
     scoped to one module it reported four constants that a sibling file sets on every run.
     """
-    if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
-        written.add(node.attr)
-    elif isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store):
-        index = constant_of(_subscript_index(node), tree)
-        if index is not None and isinstance(index.value, str):
-            # Per FILE. A string-keyed store is evidence about a name only where the two can
-            # plausibly be the same thing; collected package-wide, `d['_ENABLED'] = 1` in an
-            # unrelated module silenced `if _ENABLED:` everywhere.
-            subscript_keys.add(index.value)
-    elif isinstance(node, ast.Call):
-        _collect_call_writes(node, written, tree)
+    written = {node.attr for node in nodes_of(tree, ast.Attribute) if isinstance(node.ctx, (ast.Store, ast.Del))}
+    for call in nodes_of(tree, ast.Call):
+        _collect_call_writes(call, written, tree)
+    return written
+
+
+def _stored_keys(tree: ast.Module) -> set[str]:
+    """The strings that a file stores something under. A string-keyed store is evidence about a name only where the two can plausibly be
+    the same thing: collected package-wide, `d['_ENABLED'] = 1` in an unrelated module silenced `if _ENABLED:` everywhere."""
+    indices = (constant_of(_subscript_index(node), tree) for node in nodes_of(tree, ast.Subscript) if isinstance(node.ctx, ast.Store))
+    return {index.value for index in indices if index is not None and isinstance(index.value, str)}
 
 
 def _collect_call_writes(node: ast.Call, written: set[str], tree: ast.Module) -> None:
@@ -111,7 +110,6 @@ def _collect_call_writes(node: ast.Call, written: set[str], tree: ast.Module) ->
 
 def _fixed_private_literals(tree: ast.Module) -> dict[str, object]:
     """Module-level names bound exactly once, to a literal, and shadowed by nothing."""
-    counts, params = _all_bindings(tree)
     constants: dict[str, object] = {}
     for name, value in (pair for stmt in tree.body for pair in assigned_names(stmt)):
         # Underscore-private only. A PUBLIC module-level name is a configuration knob any
@@ -119,13 +117,15 @@ def _fixed_private_literals(tree: ast.Module) -> dict[str, object]:
         # is exactly how this package's own selenium module is driven -- and an attribute
         # write from another file is invisible to a single-module AST walk. Reported
         # unrestricted, that one pattern supplied eight of this rule's first eight hits.
-        if isinstance(value, ast.Constant) and name.startswith("_") and counts.get(name, 0) == 1 and name not in params:
+        if isinstance(value, ast.Constant) and name.startswith("_"):
             constants[name] = value.value
-
-    for node in walk_tree(tree):
-        if isinstance(node, ast.Global):
-            for name in node.names:
-                constants.pop(name, None)
+    if not constants:
+        return constants
+    counts, params = _all_bindings(tree)
+    constants = {name: value for name, value in constants.items() if counts.get(name, 0) == 1 and name not in params}
+    for node in nodes_of(tree, ast.Global):
+        for name in node.names:
+            constants.pop(name, None)
     return constants
 
 
@@ -159,21 +159,26 @@ def scan_guard_decidable_from_constants(
     """
     written: set[str] = set()
     found: "list[tuple[str, Finding]]" = []  # the constant that decides a guard, and the finding, which stands if no file writes that name
-    for py, tree in ParsedFiles(root, exclude_dirs):
-        subscript_keys: set[str] = set()
-        for node in walk_tree(tree):
-            _collect_external_write(node, written, subscript_keys, tree)
-        constants = {n: v for n, v in _fixed_private_literals(tree).items() if n not in subscript_keys}
+
+    def visit(py: Path) -> None:
+        tree = _safe_parse(py)
+        if tree is None:
+            return
+        written.update(_external_writes(tree))
+        constants = _fixed_private_literals(tree)
         if constants:
-            found.extend(_guards_decided_by(constants, tree, py.relative_to(root).as_posix(), _read_src_lines(py)))
+            stored = _stored_keys(tree)
+            constants = {name: value for name, value in constants.items() if name not in stored}
+        if constants:
+            found.extend(_guards_decided_by(constants, tree, _rel(py, root), _read_src_lines(py)))
+
+    each_py_file(root, exclude_dirs, visit)
     return [finding for name, finding in found if name not in written]
 
 
 def _guards_decided_by(constants: dict[str, object], tree: ast.Module, rel: str, src_lines: list[str]) -> "Iterator[tuple[str, Finding]]":
     """``(name, finding)`` for each condition of a file that one of its *constants* already decides."""
-    for node in walk_tree(tree):
-        if not isinstance(node, (ast.If, ast.IfExp)):
-            continue
+    for node in nodes_of(tree, ast.If, ast.IfExp):
         name = _decided_by(node.test, constants)
         if name is None:
             continue

@@ -147,9 +147,8 @@ def test_deferred_entries_count(tmp_path, listed):
 def test_column_no_write_path_sql_declarations(tmp_path, listed):
     write(tmp_path, "sql/a.sql", "CREATE TABLE t (id int);\n")
     write(tmp_path, f"{DECOY_DIR}/sql/b.sql", "CREATE TABLE u (id int);\n")
-    declarations, texts = _collect_sql_declarations(tmp_path, tmp_path)
+    declarations, _, _ = _collect_sql_declarations(tmp_path, tmp_path)
     assert list(declarations) == ["t"]
-    assert len(texts) == 1
     assert_never_entered(listed)
 
 

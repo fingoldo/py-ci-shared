@@ -21,8 +21,10 @@ from pathlib import Path
 from typing import NamedTuple, Optional
 
 from .._core.node_index import nodes_of
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, is_line_exempt, walk_nodes
-from .duplicate_function_body import _stripped_body, _node_count, _normalized_body
+from .._core.packed import FactLog
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, is_line_exempt, walk_nodes
+from ._shingle_pairs import candidate_pairs, numpy_if_installed, renumbered
+from .duplicate_function_body import _has_nodes, _rendered_body, _stripped_body
 
 __all__ = ["scan_near_duplicate_function_body"]
 
@@ -92,6 +94,9 @@ _MAX_POSTING_LIST = 80
 # on enormous functions for a hard bound on worst-case per-pair cost.
 _MAX_TOKENS_FOR_EXACT_CHECK = 3000
 
+#: From so many tokens on it pays to load numpy.
+_NUMPY_FROM_TOKENS = 1_000_000
+
 
 def _tokenize(normalized: str) -> tuple[str, ...]:
     """Split a structural AST dump into identifier/punctuation tokens.
@@ -140,7 +145,7 @@ def _called_names(node: "ast.FunctionDef | ast.AsyncFunctionDef") -> set[str]:
     body (``foo(...)`` -> ``"foo"``, ``self.bar(...)``/``obj.bar(...)`` -> ``"bar"``), excluding
     builtins and common dunder-protocol method names (see ``_BUILTIN_CALL_NAMES``)."""
     names: set[str] = set()
-    for child in walk_nodes(node):
+    for child in nodes_of(node, ast.Call):
         if not isinstance(child, ast.Call):
             continue
         func = child.func
@@ -184,7 +189,7 @@ def _is_deprecated_alias_boilerplate(node: "ast.FunctionDef | ast.AsyncFunctionD
     alias's logic copy-pasted into another (they don't even delegate to the same callee), it's
     every alias independently following the same documented shim convention.
     """
-    for child in walk_nodes(node):
+    for child in nodes_of(node, ast.Call):
         if isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute) and child.func.attr == "warn":
             for arg in list(child.args) + [kw.value for kw in child.keywords]:
                 if isinstance(arg, ast.Name) and arg.id.endswith("Warning"):
@@ -205,7 +210,7 @@ def _shingles(tokens: Sequence, k: int = _SHINGLE_SIZE) -> set[int]:
         return {hash(tuple(tokens))} if tokens else set()
     # zip over k offset slices yields the same windows as indexing each one, but the window
     # tuples are built in C instead of one Python-level slice per position.
-    return {hash(window) for window in zip(*(tokens[i:] for i in range(k)))}
+    return set(map(hash, zip(*(tokens[i:] for i in range(k)))))
 
 
 _SPLAT_NODES = (ast.List, ast.Tuple, ast.Set, ast.Starred, ast.Name, ast.Attribute, ast.Constant, ast.Load, ast.BinOp, ast.Add, ast.BitOr)
@@ -223,7 +228,7 @@ def _is_data_splat_body(body: list) -> bool:
 
 
 class _Entry(NamedTuple):
-    """What comparing and reporting one function needs. It holds no AST node and no source text, so the file's tree can be released
+    """What comparing and reporting one function needs. It holds no AST node, so the file's tree can be released
     before the next file is read."""
 
     path: Path
@@ -234,6 +239,7 @@ class _Entry(NamedTuple):
     is_alias_shim: bool
     packed: bytes  # the numbers of its tokens: mlframe's 24,326 bodies have 27 million of them, and they are held until the last file was read
     size: int  # how many tokens there are
+    line: str  # the text of the line ``lineno``, which a finding quotes
 
     @property
     def tokens(self) -> "array[int]":
@@ -264,27 +270,58 @@ def _collect_entries(
     exclude_dirs: frozenset[str],
     min_nodes: int,
 ) -> list[_Entry]:
-    """Return an entry for every non-dunder function whose body is large enough to compare. Equal tokens get equal numbers across all entries."""
-    entries: list[_Entry] = []
-    token_ids: defaultdict[str, int] = defaultdict()
-    token_ids.default_factory = token_ids.__len__
-    for py in _iter_py_files(root, exclude_dirs):
+    """Return an entry for every non-dunder function whose body is large enough to compare and not too long for it. Equal tokens get equal numbers across all entries."""
+    #: For each file its tokens and its entries, whose numbers are places in that list: what a file gives must not depend on the files before it.
+    of_files: "FactLog[tuple[list[str], list[_Entry]]]" = FactLog()
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
+        entries: list[_Entry] = []
+        token_ids, src_lines = _numbering(), _read_src_lines(py)
         for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
             if node.name.startswith("__") and node.name.endswith("__"):
                 continue
             body = _stripped_body(node)
-            if _node_count(body) < min_nodes or _is_data_splat_body(body):
+            if not _has_nodes(body, min_nodes) or _is_data_splat_body(body):
                 continue
-            tokens = array("I", map(token_ids.__getitem__, _tokenize(_normalized_body(body))))
-            if not tokens:
-                continue
+            tokens = array("I", map(token_ids.__getitem__, _tokenize(_rendered_body(tree, node, body))))
+            if not tokens or len(tokens) > _MAX_TOKENS_FOR_EXACT_CHECK:
+                continue  # one that is too long is never compared, and on mlframe those held a quarter of all tokens
             span = ((node.lineno, node.col_offset), (node.end_lineno or node.lineno, node.end_col_offset or node.col_offset))
-            calls = tuple(map(sys.intern, _called_names(node)))
-            entries.append(_Entry(py, node.name, node.lineno, span, calls, _is_deprecated_alias_boilerplate(node), zlib.compress(tokens, 1), len(tokens)))
-    return entries
+            calls = tuple(_called_names(node))
+            is_shim, line = _is_deprecated_alias_boilerplate(node), _line_text(src_lines, node.lineno)
+            entries.append(_Entry(py, node.name, node.lineno, span, calls, is_shim, zlib.compress(tokens, 1), len(tokens), line))
+        if entries:
+            of_files.append((list(token_ids), entries))
+
+    each_py_file(root, exclude_dirs, visit)
+    return _with_common_numbers(of_files)
+
+
+def _with_common_numbers(of_files: "FactLog[tuple[list[str], list[_Entry]]]") -> list[_Entry]:
+    """The entries of all files, whose tokens were numbered file by file."""
+    all_ids = _numbering()
+    found: list[_Entry] = []
+    size = 0
+    np = None
+    for spelled, entries in of_files:
+        number_of = array("I", map(all_ids.__getitem__, spelled))
+        for entry in entries:
+            tokens = renumbered(np, number_of, entry.tokens)
+            found.append(entry._replace(calls=tuple(map(sys.intern, entry.calls)), packed=zlib.compress(tokens, 1)))
+            size += entry.size
+        if np is None and size >= _NUMPY_FROM_TOKENS:
+            np = numpy_if_installed()
+    return found
+
+
+def _numbering() -> "defaultdict[str, int]":
+    """A dictionary that gives each new key the next number."""
+    numbers: "defaultdict[str, int]" = defaultdict()
+    numbers.default_factory = numbers.__len__
+    return numbers
 
 
 def _candidate_pairs_all_postings(token_lists: Sequence[Sequence]) -> set[tuple[int, int]]:
@@ -351,10 +388,11 @@ def _most_holders(token_lists: Sequence[Sequence]) -> bytearray:
 
     Collisions make a number too large and never too small. Three quarters of what the entries hold is generic, and the index would need 12 bytes for each."""
     marks = bytearray(_MARKS)
+    last_bits = (_MARKS - 1).__and__  # ``shingle % _MARKS`` for a power of two, called from C
     for tokens in token_lists:
-        for shingle in _shingles(tokens):
-            if marks[shingle % _MARKS] <= _MAX_POSTING_LIST:
-                marks[shingle % _MARKS] += 1
+        for place in map(last_bits, _shingles(tokens)):
+            if marks[place] <= _MAX_POSTING_LIST:
+                marks[place] += 1
     return marks
 
 
@@ -368,17 +406,23 @@ def _rare_shingles(token_lists: Sequence[Sequence]) -> "tuple[list[int], list[tu
     for idx, tokens in enumerate(token_lists):
         shingles = _shingles(tokens)
         sizes.append(len(shingles))
-        ordered = array("q", sorted(shingle for shingle in shingles if 2 <= most[shingle % _MARKS] <= _MAX_POSTING_LIST))
+        shared: list[int] = []
         for shingle in shingles:
-            if most[shingle % _MARKS] > _MAX_POSTING_LIST and (known := many.setdefault(shingle, [])) is not None:
+            holders = most[shingle % _MARKS]
+            if holders < 2:
+                continue
+            if holders <= _MAX_POSTING_LIST:
+                shared.append(shingle)
+            elif (known := many.setdefault(shingle, [])) is not None:
                 known.append(idx)
                 if len(known) > _MAX_POSTING_LIST:
                     many[shingle] = None
+        ordered = array("q", sorted(shared))
         cuts = [0, *(bisect_left(ordered, start) for start in _SLICE_STARTS), len(ordered)]
         for (hashes, owners), begin, end in zip(slices, cuts, cuts[1:]):
             hashes.extend(ordered[begin:end])
             owners.extend(array("I", [idx]) * (end - begin))
-    return sizes, slices, [holders for holders in many.values() if holders is not None]
+    return sizes, slices, [held_by for held_by in many.values() if held_by is not None]
 
 
 def _shared_shingles(token_lists: Sequence[Sequence]) -> tuple[list[int], list["array[int]"], _Postings]:
@@ -429,6 +473,15 @@ def _candidate_pairs(token_lists: Sequence[Sequence]) -> set[tuple[int, int]]:
     return candidate_pairs
 
 
+def _pairs_to_compare(entries: "list[_Entry]") -> set[tuple[int, int]]:
+    """:func:`_candidate_pairs`, by way of numpy for a large repository where it is installed: the same pairs."""
+    token_lists = _TokenLists(entries)
+    np = numpy_if_installed() if sum(entry.size for entry in entries) >= _NUMPY_FROM_TOKENS else None
+    if np is None:
+        return _candidate_pairs(token_lists)
+    return candidate_pairs(np, token_lists, width=_SHINGLE_SIZE, fraction=_MIN_SHARED_SHINGLE_FRACTION, max_holders=_MAX_POSTING_LIST)
+
+
 def _partners(mine: "array[int]", need: int, postings: _Postings) -> set[int]:
     """Entries holding at least one of the ``len(mine) - need + 1`` rarest shingles of ``mine`` (pigeonhole prefix)."""
     rare_first = sorted(mine, key=postings.holders)
@@ -442,18 +495,17 @@ def _near_duplicate_finding(root: Path, first: _Entry, second: _Entry, ratio: fl
     """Build the near-duplicate finding for two similarly sized bodies, or None for a deprecated-alias shim pair."""
     if first.is_alias_shim and second.is_alias_shim:
         return None  # both are independent deprecated-alias shims -- see docstring
-    src_lines = _read_src_lines(second.path)
-    if is_line_exempt(src_lines, second.lineno, "near_duplicate_function_body"):
+    if is_line_exempt([second.line], 1, "near_duplicate_function_body"):
         return None
     return Finding(
         check="near_duplicate_function_body",
         severity="Low",
-        file=second.path.relative_to(root).as_posix(),
+        file=_rel(second.path, root),
         line=second.lineno,
-        snippet=_line_text(src_lines, second.lineno),
+        snippet=second.line,
         detail=(
             f"def {second.name}(...) is {ratio:.0%} structurally similar to "
-            f"{first.path.relative_to(root).as_posix()}:{first.lineno} (def {first.name}) -- likely copy-paste that "
+            f"{_rel(first.path, root)}:{first.lineno} (def {first.name}) -- likely copy-paste that "
             "then drifted; consider unifying into one shared function, or confirm "
             "these are genuinely independent implementations that happen to look alike."
         ),
@@ -469,8 +521,7 @@ def _subset_finding(root: Path, first: _Entry, second: _Entry, containment: floa
         return None
     # Whichever body is SHORTER is the one (near-)wholly embedded in the longer one.
     sub, sup = (first, second) if first.size <= second.size else (second, first)
-    src_lines = _read_src_lines(sup.path)
-    if is_line_exempt(src_lines, sup.lineno, "duplicate_function_body_subset"):
+    if is_line_exempt([sup.line], 1, "duplicate_function_body_subset"):
         return None
     if _delegates_to_shared_helper(sub, sup):
         return None  # both funnel through one already-shared helper -- see docstring
@@ -480,16 +531,40 @@ def _subset_finding(root: Path, first: _Entry, second: _Entry, containment: floa
     return Finding(
         check="duplicate_function_body_subset",
         severity="Low",
-        file=sup.path.relative_to(root).as_posix(),
+        file=_rel(sup.path, root),
         line=sup.lineno,
-        snippet=_line_text(src_lines, sup.lineno),
+        snippet=sup.line,
         detail=(
             f"def {sup.name}(...) contains {containment:.0%} of "
-            f"{sub.path.relative_to(root).as_posix()}:{sub.lineno} (def {sub.name})'s body verbatim -- "
+            f"{_rel(sub.path, root)}:{sub.lineno} (def {sub.name})'s body verbatim -- "
             "looks like that helper's whole logic was inlined here instead of called; "
             "consider extracting the shared part into one function both use."
         ),
     )
+
+
+def _longest_common(one: "array[int]", other: "array[int]") -> int:
+    """How many tokens the longest common subsequence has, one number of ``len(one)`` bits per step (Hyyrö 2004): blocks that the matcher finds in this order make
+    a common subsequence, so it never matches more."""
+    places: dict[int, int] = {}
+    for place, token in enumerate(one):
+        places[token] = places.get(token, 0) | 1 << place
+    every = free = (1 << len(one)) - 1
+    for token in other:
+        hit = free & places.get(token, 0)
+        if hit:
+            free = (free + hit | free - hit) & every
+    return len(one) - bin(free).count("1")
+
+
+def _could_match(one: "array[int]", other: "array[int]", min_similarity: float, min_containment: float) -> bool:
+    """Whether the pair can reach a threshold at all: three limits of what the matcher can find, the cheapest first. It is many times dearer than any of them."""
+    shorter, longer = sorted((len(one), len(other)))
+    for most in (lambda: shorter, lambda: sum((Counter(one) & Counter(other)).values()), lambda: _longest_common(one, other)):
+        matched = most()
+        if 2.0 * matched / (shorter + longer) < min_similarity and (matched / shorter < min_containment or matched / longer < _MIN_SUBSET_COVERAGE):
+            return False
+    return True
 
 
 def _pair_finding(
@@ -501,8 +576,6 @@ def _pair_finding(
 ) -> Optional[Finding]:
     """Compare one candidate pair and return its near-duplicate or subset finding, or None when it is not reported."""
     longer_len = max(first.size, second.size)
-    if longer_len > _MAX_TOKENS_FOR_EXACT_CHECK:
-        return None
     if _is_nested(first, second) or _is_nested(second, first):
         # A nested def is trivially "contained" in its enclosing function's AST -- that's
         # not copy-paste, it's just lexical scope. Confirmed in the wild: this was the
@@ -513,6 +586,8 @@ def _pair_finding(
     one, other = first.tokens, second.tokens
     if one == other:
         return None  # exact duplicate: scan_duplicate_function_body's job, not ours
+    if not _could_match(one, other, min_similarity, min_containment):
+        return None
     matcher = difflib.SequenceMatcher(None, one, other, autojunk=False)
     ratio = matcher.ratio()
     matched = sum(block.size for block in matcher.get_matching_blocks())
@@ -577,7 +652,7 @@ def scan_near_duplicate_function_body(
     """
     entries = _collect_entries(root, exclude_dirs, min_nodes)
     findings: list[Finding] = []
-    for i, j in sorted(_candidate_pairs(_TokenLists(entries))):
+    for i, j in sorted(_pairs_to_compare(entries)):
         finding = _pair_finding(root, entries[i], entries[j], min_similarity, min_containment)
         if finding is not None:
             findings.append(finding)

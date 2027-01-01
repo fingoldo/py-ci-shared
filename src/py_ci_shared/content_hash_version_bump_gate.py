@@ -60,9 +60,11 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ._core.corpus import one_path
+from ._core.source import resolve_cached
 from ._core.outcome import refreshed_skip
 from ._core import atomic_write_text, dump_json, load_json, refresh_requested
 from ._core.refresh import refresh_option_registrar
+from ._core.visit_cache import remembered_over
 
 __all__ = ["HASH_FORMAT", "REFRESH_FLAG", "assert_version_bumped_with_content", "content_hash", "register_refresh_option"]
 
@@ -86,8 +88,8 @@ def _labels(paths: "list[Path]") -> list[str]:
     if len(paths) == 1:
         return [paths[0].name]
     try:
-        common = Path(os.path.commonpath([str(p.resolve()) for p in paths]))
-        return [p.resolve().relative_to(common).as_posix() for p in paths]
+        common = Path(os.path.commonpath([str(resolve_cached(p)) for p in paths]))
+        return [resolve_cached(p).relative_to(common).as_posix() for p in paths]
     except ValueError as exc:  # different drives on Windows
         logger.debug("paths share no common root, using file names: %s", type(exc).__name__)
         return [p.name for p in paths]
@@ -170,7 +172,7 @@ def assert_version_bumped_with_content(
     paths = [one_path(p) for p in files]
     if not paths:
         pytest.fail("assert_version_bumped_with_content() was given no files -- it would pin a constant hash and track nothing")
-    current_hash = content_hash(paths)
+    current_hash = remembered_over(paths, lambda: content_hash(paths), "")
 
     history: dict[str, str] = {}
     if baseline_path.exists():

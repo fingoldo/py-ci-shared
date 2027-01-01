@@ -11,7 +11,7 @@ Shared CI/lint tooling for fingoldo Python projects (`mlframe`, `pyutilz`, and f
 Two things live here, each solving a different half of the duplication:
 
 1. **Reusable GitHub Actions workflows** (`.github/workflows/*.yml`, invoked via `workflow_call`) for the pieces of CI that are identical in *behavior* across repos: the blocking ruff gate, the filtered Black check, the mypy strict-mode-beachhead pattern, the mypy-full advisory pass, the blocking lint bundle (`lint-blocking.yml`: codespell, yamllint, bandit, actionlint, zizmor, vulture, interrogate, deptry), the advisory bundle (`lint-advisory.yml`: full ruff, mccabe complexity, pip-audit of the calling project, import-linter, pydoclint, semgrep), and the MkDocs docs build/deploy.
-2. **An installable package** (`py_ci_shared`, installed with `pip install "py-ci-shared @ git+https://github.com/fingoldo/py-ci-shared.git@v1.23.32"`) for the pieces that are identical in *code*: over a hundred gates (listed in the [Gate catalogue](#gate-catalogue)), the command-line tools such as `black_filtered_apply` and the warn-only pre-commit wrappers, a pytest plugin that runs the gates a repo enables in `[tool.py_ci_shared]`, and the `py-ci-shared` command.
+2. **An installable package** (`py_ci_shared`, installed with `pip install "py-ci-shared @ git+https://github.com/fingoldo/py-ci-shared.git@v1.23.34"`) for the pieces that are identical in *code*: over a hundred gates (listed in the [Gate catalogue](#gate-catalogue)), the command-line tools such as `black_filtered_apply` and the warn-only pre-commit wrappers, a pytest plugin that runs the gates a repo enables in `[tool.py_ci_shared]`, and the `py-ci-shared` command.
 
 Plus `configs/ruff-base.toml`: the shared `[tool.ruff.lint] select`/`ignore` superset, pulled into each consuming repo's own `pyproject.toml` via ruff's native `extend` mechanism (a real config-merge, not copy-paste) — see below.
 
@@ -304,6 +304,7 @@ with both an `assert_*` entry and a `main` is a `gate` with `cli = true`: `kind`
 | [`gate_config_honesty`](src/py_ci_shared/gate_config_honesty.py) | gate | 1.17.0 | `assert_gates_honest` | A gate runs its tool the way the project configured it, and a "blocking" gate can block |
 | [`gate_integrity`](src/py_ci_shared/gate_integrity.py) | gate | 1.3.6 | `assert_narrowings_declared` (+2) | A gate that is DECLARED blocking must actually be able to block |
 | [`gate_population_canary`](src/py_ci_shared/gate_population_canary.py) | gate | 1.17.0 | `assert_every_gate_declares_its_population` (+2) | A pattern-matching gate must prove it still looks at something, and still matches it |
+| [`gate_rules`](src/py_ci_shared/gate_rules.py) | gate | 1.23.34 | `assert_gate_rules` | The gates that a repository writes itself keep the rules of this package; the pytest plugin runs it by itself |
 | [`git_changed_lines`](src/py_ci_shared/git_changed_lines.py) | library | 1.4.0 |  | The line ranges a diff actually touched, per file |
 | [`git_child_env`](src/py_ci_shared/git_child_env.py) | gate | 1.22.8 | `assert_no_new_unscrubbed_git_spawns` | A test that runs ``git`` in a child process must not inherit the caller's ``GIT_*`` variables (opt-in ratchet over test files) |
 | [`git_dependency_pins`](src/py_ci_shared/git_dependency_pins.py) | gate | 1.3.0 | `assert_all_git_dependencies_pinned` (+2) | Every git-URL dependency in pyproject.toml is pinned to a full commit SHA, not floating on a branch/tag |
@@ -599,7 +600,9 @@ A switch is on for `1`, `true`, `yes` or `on`. A value that is no switch word or
 |---|---|
 | `PY_CI_SHARED_REFRESH` | The baselines to rewrite in this run: names separated by commas, or `all`. |
 | `PY_CI_SHARED_REFRESH_ALLOW_GROW` | Switch: a refresh may add entries. Without it, it only removes what is gone. |
-| `PY_CI_SHARED_NO_CACHE` | Switch: run every gate, also one that passed on the same files before. |
+| `PY_CI_SHARED_NO_CACHE` | Switch: run every gate and read every file, also when nothing changed since the last run. |
+| `PY_CI_SHARED_NESTED_RUN` | Switch, set for a pytest run that judges a mutant or an example: the rules for gates hold in the outer run. Do not set it for a run of your own. |
+| `PYTEST_XDIST_TESTRUNUID` | Set by pytest-xdist: one id for all workers of a run. They cut the shared pass into the same parts by it. |
 | `PY_CI_SHARED_TRACEBACK` | Switch: print the whole traceback of a gate that crashed. |
 | `GIT_PREFIX` | Set by git for a hook or an alias: the folder it was called from. `safe_precommit` reads the file names it is given from there. |
 | `PY_CI_SHARED_GIT_TIMEOUT_S` | Seconds that one git command may take (120). Here a value that is no number is an error. |
@@ -811,6 +814,21 @@ Register at import, with a module-level name. The arguments, the errors and the 
 when it has a per-file form: write a function that returns a `FileCheck(files, visit, finish)` and decorate the scanner with `@checked_per_file(factory)`
 (`py_ci_shared._core.perfile`). `visit` must keep facts, not trees or nodes; `py_ci_shared._core.packed` stores bulky ones as compressed bytes.
 
+What a gate learns from an unchanged file is remembered in `~/.cache/py_ci_shared/visits.sqlite`, so the next run opens only the files that changed. Another
+version of the package or other settings of the gate start afresh. A job on a new machine has no such file; to keep it between CI runs, cache that folder.
+`PY_CI_SHARED_NO_CACHE=1` turns the memory off.
+
+The gates that a repository writes itself keep the rules of this package without being asked. The pytest plugin comes with the package; a test module that uses a
+`SharedPass`, imports a gate or stands in a folder `test_meta` is a gate, and the run gets an item `gate_rules` that judges those files (`py_ci_shared.gate_rules`): no
+`ast.walk` or `ast.parse` of their own, no loop that opens every file, and for each scan a test that hands it a violation and expects the finding. A place that has to be so
+says why with `# gate-rule-ok: <reason>` on its line. The usual budgets below hold for these modules too; a `conftest.py` that makes the fixture itself sets another limit.
+On Python 3.12 and later a gate also fails when it works the same thing out again (`# repeats-ok: <reason>` at the function excuses it). A `SharedPass` does not run under
+pytest without the plugin.
+
+For the gates that a repository writes itself there are four budgets (`py_ci_shared.meta_memory_budget`): `memory_budget_fixture`, `parse_budget_fixture`,
+`disk_budget_fixture` and `remembered_checks_fixture`. The third fails a test when one line of code asks the disk about more than 100 files one by one, and names the
+line. The last names each check that cannot be remembered, and so sees every file again in every run, with the reason.
+
 ## Pinning and releases
 
 Workflows: `uses: fingoldo/py-ci-shared/.github/workflows/<name>.yml@v1`, or a full SHA with the exact tag
@@ -820,12 +838,12 @@ constraints and pyproject sources. Run `py-ci-shared tool bump_pin <ref> <checko
 checkout; for a commit, `--release vX.Y.Z` puts the release into the comment beside it. It exits 1 and names every pin it could not move, and it
 says when a `uv.lock` has to be refreshed. Do not mix the two in one repo, and never write `# v1` next to a SHA: the comment then lies as soon as `v1` moves. `ruff-blocking.yml`,
 `lint-advisory.yml` and `black-filtered.yml` take this repo's configs, `RUFF_VERSION`/`BLACK_VERSION` and package
-from the `py-ci-shared-ref` input, whose default is the release the workflow file belongs to (`v1.23.32` in the
+from the `py-ci-shared-ref` input, whose default is the release the workflow file belongs to (`v1.23.34` in the
 file at that release). A caller on `@v1` or on a release tag therefore gets that release's configs. A caller pinned
 to a SHA between releases gets the previous release's configs unless it also passes `py-ci-shared-ref: <the same
 SHA>`. A ref that cannot be fetched fails the job after three attempts; there is no fallback to `master`.
 
-Package: `pip install "py-ci-shared @ git+https://github.com/fingoldo/py-ci-shared.git@v1.23.32"`. The
+Package: `pip install "py-ci-shared @ git+https://github.com/fingoldo/py-ci-shared.git@v1.23.34"`. The
 version in `pyproject.toml` and `py_ci_shared.__version__` is the release it becomes when tagged.
 
 Releasing: bump `version` in `pyproject.toml` and `__version__` in `src/py_ci_shared/__init__.py`

@@ -20,12 +20,13 @@ import ast
 from ._core.paths import display_root
 from ._core.unparse import unparse_stable
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, TypeVar
 
-from ._core import DEFAULT_EXCLUDE, ScanResult, parse_file, scan_python
+from ._core import DEFAULT_EXCLUDE, ParsedFile, ScanResult, parse_file
 from ._core.node_index import binop_operands
+from ._core.perfile import FileCheck, run_check
 from ._core.shared_helpers import assigned_names
 
 __all__ = [
@@ -36,6 +37,8 @@ __all__ = [
     "statement_constants",
     "verifier_lists",
 ]
+
+_Fact = TypeVar("_Fact")
 
 DEFAULT_STATEMENT_STARTS = ("SELECT", "INSERT", "UPDATE", "DELETE", "WITH", "REFRESH")
 
@@ -84,11 +87,23 @@ def _module_name(relative: str) -> str:
     return ".".join(parts)
 
 
-def _scan(root: Path, skip: set[str], use_git: bool | None = None) -> ScanResult:
-    scan = scan_python(root, exclude=DEFAULT_EXCLUDE, use_git=use_git)
-    scan.files = [f for f in scan.files if f.rel.split("/")[0] not in skip]
-    scan.unparsed = [p for p in scan.unparsed if p.rel.split("/")[0] not in skip]
-    return scan
+def _over_production(
+    root: Path, skip: set[str], of_file: Callable[[ParsedFile], Iterable[_Fact]], *, min_files: int = 1, use_git: bool | None = None
+) -> tuple[list[_Fact], ScanResult]:
+    """What *of_file* gives for each file under *root* outside the top folders *skip*, and a scan that counts only those files."""
+    found: list[_Fact] = []
+    left_out = frozenset(skip)
+
+    def visit(parsed: ParsedFile) -> None:
+        if parsed.rel.split("/")[0] not in left_out:
+            found.extend(of_file(parsed))
+
+    def finish(scan: ScanResult) -> tuple[list[_Fact], ScanResult]:
+        scan.files = [f for f in scan.files if f.rel.split("/")[0] not in left_out]
+        scan.unparsed = [p for p in scan.unparsed if p.rel.split("/")[0] not in left_out]
+        return found, scan
+
+    return run_check(FileCheck(root, visit, finish, min_files=min_files, exclude=DEFAULT_EXCLUDE, use_git=use_git, keep_files=True))
 
 
 class StatementConstant(NamedTuple):
@@ -142,35 +157,39 @@ def _dynamic_head(value: ast.expr | None) -> str | None:
     return value.value if isinstance(value, ast.Constant) and isinstance(value.value, str) else None
 
 
+def _constants_of(parsed: ParsedFile, starts: tuple[str, ...], include_dynamic: bool = False) -> Iterator[StatementConstant]:
+    """The constants of one file that :func:`statement_constants` lists."""
+    module = _module_name(parsed.rel)
+    bound: dict[str, str] = {}  # module-level names bound to strings so far, in source order: what a `+` chain may name
+    known: dict[str, str] = {}  # the subset whose text is complete
+    for lineno, name, value in ((node.lineno, *pair) for node in parsed.tree.body for pair in assigned_names(node)):
+        text = _string_value(value, bound)
+        if text is None and include_dynamic:
+            text = _dynamic_head(value)
+        if text is None:
+            continue
+        whole = _literal(value, known)
+        bound[name] = text
+        known.pop(name, None)
+        if whole is not None:
+            known[name] = whole
+        if _starts_statement(text, starts):
+            shown = whole if whole is not None else text
+            yield StatementConstant(f"{module}.{name}", parsed.rel, lineno, shown, whole is not None, isinstance(value, ast.Constant))
+
+
 def statement_constants(scan: ScanResult, starts: tuple[str, ...], *, include_dynamic: bool = False) -> list[StatementConstant]:
     """Every module-level constant of the scanned files whose value begins like a statement, in file and source order.
 
     With *include_dynamic*, a ``"...".format(...)`` or ``"..." % args`` value is listed too, as an inexact constant of its literal head.
     """
-    found: list[StatementConstant] = []
-    for parsed in scan:
-        module = _module_name(parsed.rel)
-        bound: dict[str, str] = {}  # module-level names bound to strings so far, in source order: what a `+` chain may name
-        known: dict[str, str] = {}  # the subset whose text is complete
-        for lineno, name, value in ((node.lineno, *pair) for node in parsed.tree.body for pair in assigned_names(node)):
-            text = _string_value(value, bound)
-            if text is None and include_dynamic:
-                text = _dynamic_head(value)
-            if text is None:
-                continue
-            whole = _literal(value, known)
-            bound[name] = text
-            known.pop(name, None)
-            if whole is not None:
-                known[name] = whole
-            if _starts_statement(text, starts):
-                shown = whole if whole is not None else text
-                found.append(StatementConstant(f"{module}.{name}", parsed.rel, lineno, shown, whole is not None, isinstance(value, ast.Constant)))
-    return found
+    return [constant for parsed in scan for constant in _constants_of(parsed, starts, include_dynamic)]
 
 
-def _constants(scan: ScanResult, starts: tuple[str, ...]) -> set[str]:
-    return {c.name for c in statement_constants(scan, starts)}
+def _constants(root: Path, skip: set[str], starts: tuple[str, ...], use_git: bool | None = None) -> tuple[set[str], ScanResult]:
+    """The names of the statement constants under *root*, and the scan they come from."""
+    names, scan = _over_production(root, skip, lambda parsed: [c.name for c in _constants_of(parsed, starts)], use_git=use_git)
+    return set(names), scan
 
 
 def sql_constants(
@@ -185,10 +204,10 @@ def sql_constants(
 
     A file that cannot be read or parsed raises ``UnparsedFilesError`` (an ``AssertionError``) unless *allow_unparsed*.
     """
-    scan = _scan(Path(root), set(exclude_top_dirs), use_git)
+    names, scan = _constants(Path(root), set(exclude_top_dirs), tuple(s.upper() for s in statement_starts), use_git)
     if not allow_unparsed:
         scan.check_unparsed()
-    return _constants(scan, tuple(s.upper() for s in statement_starts))
+    return names
 
 
 def _module_values(tree: ast.Module) -> list[tuple[str, ast.expr]]:
@@ -232,8 +251,7 @@ def assert_verifier_covers_statements(
     """Fail when a SQL constant is neither listed nor excluded, a listed or excluded name is gone, or a reason is empty."""
     import pytest
 
-    scan = _scan(Path(root), set(exclude_top_dirs))
-    found = _constants(scan, tuple(s.upper() for s in statement_starts))
+    found, scan = _constants(Path(root), set(exclude_top_dirs), tuple(s.upper() for s in statement_starts))
     if len(found) < min_constants:
         pytest.fail(f"only {len(found)} SQL constant(s) found under {display_root(root)}; expected at least {min_constants} -- Check the scan, it has lost its subject")
     listed, excluded = verifier_lists(verifier)

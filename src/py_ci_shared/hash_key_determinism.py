@@ -43,6 +43,7 @@ from ._core.source import spelled_out
 from ._gate_run import enforce_findings
 from ._core.vocabulary import TEST_DIR_NAMES
 from ._core.perfile import FileCheck, checked_per_file, run_check
+from ._core.scopes import statement_nodes
 
 __all__ = ["REFRESH_FLAG", "assert_hash_keys_are_deterministic", "find_unsorted_hash_keys"]
 
@@ -60,7 +61,6 @@ _WIRE_KEYWORDS = frozenset({"data", "content", "body"})
 _MAP_KEY_METHODS = frozenset({"get", "setdefault", "pop", "add", "__contains__"})
 _MARKER = "unsorted-ok"
 _DEFAULT_EXCLUDE = TEST_DIR_NAMES | {"testing"}
-_NESTED = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
 _FunctionNode = Union[ast.FunctionDef, ast.AsyncFunctionDef, ast.Module]
 
 
@@ -122,12 +122,7 @@ class _Scope:
     """One function (or the module body): its own nodes, not nested functions."""
 
     def __init__(self, fn: _FunctionNode) -> None:
-        self.nodes: list[ast.AST] = []
-        stack: list[ast.AST] = [s for s in fn.body if not isinstance(s, _NESTED)]
-        while stack:
-            node = stack.pop()
-            self.nodes.append(node)
-            stack.extend(c for c in child_nodes(node) if not isinstance(c, _NESTED))
+        self.nodes: list[ast.AST] = statement_nodes(fn)
         self.parents: dict[int, ast.AST] = {}
         for node in self.nodes:
             for child in child_nodes(node):

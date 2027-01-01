@@ -4,9 +4,10 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
 from .._core.shared_helpers import constant_of
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["scan_nan_equality"]
 
@@ -49,15 +50,14 @@ def scan_nan_equality(root: Path,
     code-path guarded on detecting NaN never fires.
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
-        for node in walk_tree(tree):
-            if not isinstance(node, ast.Compare):
-                continue
+        rel = _rel(py, root)
+        for node in nodes_of(tree, ast.Compare):
             # Walk every (op, comparator) pair plus the LHS to cover the
             # 'x == NaN' AND 'NaN == x' AND 'x != NaN' shapes.
             operands = [node.left, *node.comparators]
@@ -88,4 +88,6 @@ def scan_nan_equality(root: Path,
                         f"/ `np.isnan(x)` / `pd.isna(x)` instead."
                     ),
                 ))
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

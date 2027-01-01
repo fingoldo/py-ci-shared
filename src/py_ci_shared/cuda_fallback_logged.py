@@ -40,8 +40,9 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import NamedTuple, Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, child_nodes, nodes_of, scan_python, walk
+from ._core import Baseline, Finding, ImportAliases, child_nodes, nodes_of, walk
 from ._core.markers import has_marker
+from ._core.perfile import collected_over
 from ._core.scopes import own_nodes
 from ._core.shared_helpers import ASSIGNMENTS, assigned
 
@@ -198,7 +199,7 @@ class _Judge:
             if isinstance(parent, TRY_NODES) and any(child is s for s in parent.body) and any(self._tells_or_raises(h.body) for h in parent.handlers):
                 return True
         line = getattr(guard.around, "lineno", 0)
-        return isinstance(parent, _FUNCS) and any(self._tells([node]) for node in walk(parent) if isinstance(node, ast.Call) and node.lineno < line)
+        return isinstance(parent, _FUNCS) and any(self._tells([node]) for node in nodes_of(parent, ast.Call) if node.lineno < line)
 
     def _runs_after(self, node: ast.AST) -> "list[ast.stmt]":
         """The statements of the function that follow *node*, in its own block and in the blocks around it."""
@@ -213,6 +214,7 @@ class _Judge:
     # ---- the rules --------------------------------------------------------------------------------------------------
 
     def guards(self) -> "Iterator[_Guard]":
+        node: ast.AST
         for node in nodes_of(self.tree, *TRY_NODES):
             for handler in getattr(node, "handlers", ()):
                 names = _caught(handler)
@@ -275,7 +277,7 @@ class _Judge:
         tested = {
             node.left.id
             for statement in below
-            for node in walk(statement)
+            for node in nodes_of(statement, ast.Compare)
             if isinstance(node, ast.Compare) and isinstance(node.left, ast.Name) and getattr(node.comparators[0], "value", 0) is None
         }
         values: "list[ast.AST]" = []
@@ -284,7 +286,7 @@ class _Judge:
                 values.append(node.value)
             elif isinstance(node, ASSIGNMENTS):
                 values.extend(value for target, value in assigned(node) if value is not None and isinstance(target, ast.Name) and target.id in tested)
-        calls = (node for value in values for node in walk(value) if isinstance(node, ast.Call))
+        calls = (node for value in values for node in nodes_of(value, ast.Call))
         return next((_spelled(call.func) for call in calls if self._computes_on_device(call)), None)
 
     def _computes_on_device(self, call: ast.Call) -> bool:
@@ -335,10 +337,9 @@ def find_cuda_fallback_logged(
     """Every silent device-failure handler under *root*, sorted by path and line.
 
     Raises ``EmptyScanError`` when fewer than *min_files* files parsed and ``UnparsedFilesError`` for an unreadable file (unless *allow_unparsed*)."""
-    scan = scan_python(root, min_files=min_files, use_git=use_git)
-    scan.assert_ok(allow_unparsed=allow_unparsed)
     options = _Options(gpu_modules, excluded_errors, broad_errors, log_roots, quiet_log_is_silent)
-    out = [finding for parsed in scan for finding in _findings_in(parsed.tree, parsed.rel, parsed.lines, options)]
+    out, scan = collected_over(root, lambda parsed: _findings_in(parsed.tree, parsed.rel, parsed.lines, options), min_files=min_files, use_git=use_git)
+    scan.assert_ok(allow_unparsed=allow_unparsed)
     return sorted(out, key=lambda f: (f.path, f.line))
 
 

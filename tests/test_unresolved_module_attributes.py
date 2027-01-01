@@ -676,3 +676,19 @@ def test_a_module_that_gets_its_names_at_run_time_is_skipped_and_reported(tmp_pa
 )
 def test_a_module_that_writes_elsewhere_is_judged(tmp_path, body):
     assert _hits(tmp_path, {"other.py": "", "target.py": body, "user.py": "import target\ntarget.made\n"}) == ["user.py:2:'target.made'"]
+
+
+@pytest.mark.parametrize(
+    "header",
+    ["@helpers.gone\ndef run(helpers): ...", "def run(helpers, x=helpers.gone): ...", "class Run(helpers.gone):\n    helpers = 1", "run = lambda helpers=helpers.gone: helpers.other"],
+)
+def test_the_header_of_a_definition_reads_the_names_around_it(tmp_path, header):
+    """The parameter or class attribute of the same name is bound inside, and the header runs outside."""
+    assert _hits(tmp_path, {"helpers.py": HELPERS, "user.py": f"import helpers\n\n{header}\n"}) == ["user.py:3:'helpers.gone'"]
+
+
+def test_a_module_is_found_only_under_the_exact_case_of_its_file(tmp_path):
+    """Windows finds ``helpers.py`` for ``Helpers``; an import does not."""
+    files = {"helpers.py": HELPERS, "user.py": "import Helpers\nHelpers.gone\n"}
+    report = _report(tmp_path, files)
+    assert (report.findings, report.external_reads) == ([], 1)

@@ -14,6 +14,7 @@ import re
 from pathlib import Path
 
 import pytest
+from _gate_teeth_canaries_more import CANARIES
 
 from py_ci_shared import registry
 from py_ci_shared._core import EmptyScanError, UnparsedFilesError, scan_python
@@ -79,6 +80,46 @@ def test_scans_a_corpus_sees_calls_imports_and_attributes():
     assert scans_a_corpus("from py_ci_shared._core import scan_python\n")
     assert scans_a_corpus("import x\nx.iter_files('.')\n")
     assert not scans_a_corpus("from pathlib import Path\nPath('.').read_text()\n")
+
+
+#: Gates that read a few named files (workflows, hooks, the settings of the project) ask git for its list or take texts from another module, so there is no walk to put the contract on.
+NO_WALK = {
+    "append_only_log_shrink",
+    "ci_default_branch_never_cancelled",
+    "ci_install_covers_conftest",
+    "ci_pin_version_skew",
+    "ci_test_dir_reachability",
+    "ci_workflow_gate",
+    "ci_workflow_paths",
+    "ci_workflow_timeout_gate",
+    "committed_line_endings",
+    "cuda_wide_load_alignment",
+    "dup_baseline_percent_key",
+    "entry_points_resolvable",
+    "gate_config_honesty",
+    "gate_integrity",
+    "git_dependency_pins",
+    "hook_hygiene",
+    "hook_setup_consistency",
+    "hooks_check_what_is_pushed",
+    "nginx_served_files",
+    "pytest_defaults_declared",
+    "sibling_floor_skew",
+    "tool_config_dead_entries",
+    "tracked_secret_shapes",
+    "workflow_installs_pinned",
+    "wrap_prepush_hooks",
+}
+
+
+def test_every_gate_that_walks_a_repository_is_seen():
+    """The contract finds a gate by the helper that it walks with. 60 gates that moved to new helpers dropped out of it, and nothing said so."""
+    unseen = {
+        spec.name
+        for spec in registry.GATES
+        if spec.kind == "gate" and spec.name in CANARIES and not scans_a_corpus(inspect.getsource(importlib.import_module(spec.module)))
+    }
+    assert unseen == NO_WALK, "name the helper that they walk with in CORPUS_FUNCTIONS of _core/gate_contract.py"
 
 
 def test_check_scan_applies_the_floor_then_the_unparsed_list(tmp_path):

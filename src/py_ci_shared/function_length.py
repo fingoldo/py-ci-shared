@@ -27,9 +27,9 @@ from pathlib import Path
 from typing import Union, Any, Optional
 
 from ._core.outcome import refresh_hint, refreshed_skip
-from ._core import BaselineGrowthError, ScanResult, dump_json, load_json, refresh_requested, scan_python, write_ratchet
+from ._core import BaselineGrowthError, ScanResult, dump_json, load_json, refresh_requested, write_ratchet
 from ._core.scopes import iter_scopes
-from ._core.perfile import FileCheck, checked_per_file, listed_check, run_check
+from ._core.perfile import FileCheck, checked_per_file, collected_over, listed_check, run_check
 from ._core import ParsedFile
 
 __all__ = ["REFRESH_FLAG", "assert_functions_do_not_grow", "function_lengths", "length_problems", "write_length_baseline"]
@@ -59,13 +59,6 @@ def _measure_tree(tree: ast.Module, rel: str, out: dict[str, int]) -> None:
         out[key] = max(out.get(key, 0), (node.end_lineno or node.lineno) - node.lineno + 1)
 
 
-def _lengths(scan: ScanResult) -> dict[str, int]:
-    out: dict[str, int] = {}
-    for parsed in scan:
-        _measure_tree(parsed.tree, parsed.rel, out)
-    return out
-
-
 def _file_lengths(parsed: ParsedFile) -> "list[dict[str, int]]":
     out: dict[str, int] = {}
     _measure_tree(parsed.tree, parsed.rel, out)
@@ -75,7 +68,7 @@ def _file_lengths(parsed: ParsedFile) -> "list[dict[str, int]]":
 def function_lengths(files: Iterable[Path], root: Path) -> dict[str, int]:
     """``{"path::Qual.name": lines}``. Unparsable files are not measured here; :func:`assert_functions_do_not_grow`
     fails on them."""
-    return _lengths(scan_python([Path(f) for f in files], root=Path(root)))
+    return {key: lines for own in collected_over(files, _file_lengths, root=root)[0] for key, lines in own.items()}
 
 
 def length_problems(lengths: dict[str, int], baseline: dict[str, int], *, limit: int) -> list[str]:

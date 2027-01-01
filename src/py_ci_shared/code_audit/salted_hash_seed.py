@@ -3,16 +3,14 @@
 from __future__ import annotations
 
 import ast
-import unicodedata
 from collections import Counter
 from pathlib import Path
 
 from .._core.aliases import ImportAliases
 from .._core.node_index import nodes_of
-from .._core.node_index import walk as walk_nodes
 from .._core.scopes import Scope, function_param_names, iter_scopes
 from .._core.shared_helpers import ASSIGNMENTS, assigned, assigned_names, final_name, target_parts
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _line_text, _read_src_lines, _walk_py_files, is_line_exempt
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, _line_text, _read_src_lines, _walk_py_files, is_line_exempt
 from .._core.vocabulary import SEED_KEYWORDS
 from .._core.perfile import FileCheck, checked_per_file, run_check
 from .._core.scan import ParsedFile, ScanResult
@@ -42,10 +40,9 @@ def _seeds(call: ast.Call, aliases: ImportAliases) -> bool:
 
 def _has_builtin_hash(node: ast.AST, salted: frozenset[str] = frozenset()) -> bool:
     """True when ``hash(...)`` (the builtin, by bare name) is called anywhere inside *node*, or one of the *salted* names is read there."""
-    nodes = list(walk_nodes(node))
-    if any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "hash" for n in nodes):
+    if any(call.func.__class__ is ast.Name and call.func.id == "hash" for call in nodes_of(node, ast.Call)):  # type: ignore[attr-defined]
         return True
-    return bool(salted) and any(isinstance(n, ast.Name) and n.id in salted for n in nodes)
+    return bool(salted) and any(name.id in salted for name in nodes_of(node, ast.Name))
 
 
 def _salted_names(scope: Scope) -> frozenset[str]:
@@ -75,6 +72,8 @@ def _feeds_seed(node: ast.AST, aliases: ImportAliases, salted: frozenset[str]) -
 
 def _seed_lines(tree: ast.Module) -> list[int]:
     """The lines on which a ``hash(...)`` feeds a seed, each once, in order."""
+    if not _has_builtin_hash(tree):
+        return []
     aliases = ImportAliases.from_tree(tree)
     salted_in = {id(node): names for scope in iter_scopes(tree) for names in (_salted_names(scope),) if names for node in scope.nodes}
     nodes = nodes_of(tree, ast.Call, *ASSIGNMENTS)
@@ -86,14 +85,14 @@ def _salted_check(
     exclude_dirs: frozenset[str] = _DEFAULT_EXCLUDE_DIRS,
 ) -> FileCheck:
     order = {path: number for number, path in enumerate(_walk_py_files(root, exclude_dirs))}
-    found: "list[tuple[int, list[Finding]]]" = []
+    found: "list[tuple[Path, list[Finding]]]" = []
 
     def visit(parsed: ParsedFile) -> None:
         py = parsed.path
-        src_lines = _read_src_lines(py)
-        if not any("hash" in (line if line.isascii() else unicodedata.normalize("NFKC", line)) for line in src_lines):
+        if "hash" not in parsed.words:
             return  # no call of the builtin without its name in the text
-        rel = py.relative_to(root).as_posix()
+        src_lines = _read_src_lines(py)
+        rel = _rel(py, root)
         hits = [
             Finding(
                 check=_CHECK,
@@ -109,11 +108,11 @@ def _salted_check(
             for lineno in _seed_lines(parsed.tree)
             if not is_line_exempt(src_lines, lineno, _CHECK)
         ]
-        found.append((order[py], hits))
+        found.append((py, hits))
 
     def finish(_scan: ScanResult) -> "list[Finding]":
         # a file that cannot be read or parsed is left out, as every code_audit scanner leaves it
-        return [finding for _, hits in sorted(found, key=lambda item: item[0]) for finding in hits]
+        return [finding for _, hits in sorted(found, key=lambda item: order[item[0]]) for finding in hits]
 
     return FileCheck(list(order), visit, finish, min_files=0)
 

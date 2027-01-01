@@ -8,13 +8,14 @@ log or re-raise, in every tree, so it stays.
 from __future__ import annotations
 
 import ast
+from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
 from .._core.ast_try import TRY_NODES
 from .._core.shared_helpers import argument, assigned
 from pathlib import Path
 from typing import Optional
 
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import _rel, walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, walk_nodes
 from .._core.vocabulary import SERIOUS_LOG_METHODS
 
 __all__ = ["scan_broad_except_swallows"]
@@ -42,7 +43,7 @@ def _has_log_call(stmts: list[ast.stmt], aliases: ImportAliases, methods: frozen
 def _has_raise(stmts: list[ast.stmt]) -> bool:
     """True if ``stmts`` contains a ``raise`` statement (including a bare re-raise)."""
     for s in stmts:
-        for n in walk_nodes(s):
+        for n in nodes_of(s, ast.Raise):
             if isinstance(n, ast.Raise):
                 return True
     return False
@@ -69,7 +70,7 @@ def _is_default_literal(node: Optional[ast.expr]) -> bool:
 
 def _message_names(stmts: list[ast.stmt], aliases: ImportAliases) -> set[str]:
     """The names that carry the message of a ``logger.debug(...)`` call in ``stmts``: ``text = "Could not ..."; logger.debug(text, exc)``."""
-    calls = [n for s in stmts for n in walk_nodes(s) if isinstance(n, ast.Call) and _is_log_call(n, _DEBUG, aliases)]
+    calls = [n for s in stmts for n in nodes_of(s, ast.Call) if isinstance(n, ast.Call) and _is_log_call(n, _DEBUG, aliases)]
     return {message.id for message in (argument(call, 0, "msg") for call in calls) if isinstance(message, ast.Name)}
 
 
@@ -78,7 +79,7 @@ def _returns_or_assigns_default(stmts: list[ast.stmt], aliases: ImportAliases) -
     is no default, with a name or without."""
     messages = _message_names(stmts, aliases)
     for s in stmts:
-        for n in walk_nodes(s):
+        for n in nodes_of(s, ast.Return):
             if isinstance(n, ast.Return) and _is_default_literal(n.value):
                 return True
         if any(_is_default_literal(value) and not (isinstance(target, ast.Name) and target.id in messages) for target, value in assigned(s)):
@@ -237,8 +238,8 @@ def _logging_emit_try_ids(tree: ast.AST) -> set[int]:
     handler's emit() must never raise into the logging call, so a swallow there is the required behaviour
     (glossum/llm/benchmark_mode.py:175)."""
     ids: set[int] = set()
-    for fn in walk_tree(tree):
-        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and fn.name == "emit" and any(a.arg == "record" for a in fn.args.args):
+    for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
+        if fn.name == "emit" and any(a.arg == "record" for a in fn.args.args):
             ids.update(id(sub) for sub in walk_tree(fn) if isinstance(sub, TRY_NODES))
     return ids
 
@@ -257,16 +258,17 @@ def scan_broad_except_swallows(
     but defensive narrowing helps).
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         handler_tries = _logging_emit_try_ids(tree)
         aliases = ImportAliases.from_tree(tree)
-        for node in walk_tree(tree):
-            if not isinstance(node, TRY_NODES) or id(node) in handler_tries:
+        for node in nodes_of(tree, *TRY_NODES):
+            if id(node) in handler_tries:
                 continue
             # Suppress whole Try if the body is one of the documented-safe
             # shapes (import guard / single best-effort op). The handler
@@ -293,4 +295,6 @@ def scan_broad_except_swallows(
                         ),
                     )
                 )
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

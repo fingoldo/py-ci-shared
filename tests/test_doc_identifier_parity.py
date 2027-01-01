@@ -143,19 +143,3 @@ def test_a_directory_named_like_a_source_file_is_skipped_not_a_crash(tmp_path: P
     (tmp_path / "hostile_x.py").mkdir()
     corpus = [tmp_path / "run.py", tmp_path / "hostile_x.py"]
     assert find_absent_doc_identifiers(tmp_path, doc_files=[tmp_path / "README.md"], corpus_files=corpus) == []
-
-
-def _corpus_sample() -> str:
-    import random
-
-    rng = random.Random(7)
-    pieces = [chr(c) for c in (*range(32, 127), 0xA0, 0x85, 0x2014, 0x2028, 0xE9, 0x660, 0xB2, 0x4E2D, 0x1F600, 10, 9, 13)]
-    return "".join(rng.choice(pieces) for _ in range(20000))
-
-
-def test_words_equal_the_regular_expression_runs_of_the_corpus():
-    from py_ci_shared import doc_identifier_parity as dip
-
-    corpus = _corpus_sample() + "\nfoo_bar-baz qux\u00e9rty ab\u2014cd \u0660\u0661x"
-    assert dip._words(corpus) == frozenset(dip._CORPUS_WORD.findall(corpus))
-    assert dip._words("") == frozenset()

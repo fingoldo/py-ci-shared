@@ -211,7 +211,7 @@ def _project(root: Path, scanned: str = "tests", **options) -> Project:
 
 def _first_line(function: Function) -> int:
     """The line that Python calls the first one of the function: that of its first decorator."""
-    return min([function.node.lineno, *(decorator.lineno for decorator in function.node.decorator_list)])
+    return function.written.first_line
 
 
 @pytest.fixture(scope="module")

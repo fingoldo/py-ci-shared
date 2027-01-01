@@ -55,7 +55,8 @@ from ._core import walk as shared_walk
 from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.shared_helpers import leaves, head_name
 from ._core.source import no_compiler_warnings, read_bytes_cached, resolve_cached
-from ._toml_compat import tomllib
+from ._core.visit_cache import own_memo
+from ._core.documents import toml_of
 
 logger = logging.getLogger(__name__)
 
@@ -91,7 +92,7 @@ _DEEP_STACK = 64 * 2**20
 
 def target_from_pyproject(pyproject: PathLike) -> str:
     """``3.8`` from ``requires-python = ">=3.8"``; ``CorpusError`` when there is no lower bound to check against."""
-    data = tomllib.loads(read_source(Path(pyproject)))
+    data = toml_of(read_source(Path(pyproject)))
     spec = str((data.get("project", {}) or {}).get("requires-python", "") or "")
     m = re.search(r">=\s*(\d+)\.(\d+)", spec) or re.search(r"~=\s*(\d+)\.(\d+)", spec)
     if not m:
@@ -339,7 +340,8 @@ def _lines_of(path: str, target: str, version: str) -> list[str]:
 def _answer(path: str, target: str, version: str) -> tuple[list[str], str]:
     """``(vermin's lines for the file, "")``, or no line and the reason why vermin has no answer."""
     try:
-        return _lines_of(path, target, version), ""
+        with own_memo():
+            return _lines_of(path, target, version), ""
     except CorpusError:
         raise
     except Exception as exc:  # best-effort: the reason goes to the caller, which stops the run or names the file
@@ -356,9 +358,9 @@ def _no_answer(version: str, failed: "list[str]", asked: int, *, allow_unparsed:
         logger.warning("%s", message)
 
 
-def _run_vermin(path: str, target: str, failed: "list[str]") -> list[tuple[str, int, str, str]]:
+def _run_vermin(path: str, target: str, version: str, failed: "list[str]") -> list[tuple[str, int, str, str]]:
     """Hits for one file; when vermin has no answer for it, none, and the reason goes to *failed* (see :func:`_no_answer`)."""
-    tails, problem = _answer(path, target, _vermin_version())
+    tails, problem = _answer(path, target, version)
     if problem:
         failed.append(f"{path}: {problem}")
     return parse_vermin_output("\n".join(f"{path}:{tail}" for tail in tails))
@@ -437,7 +439,7 @@ def _found_check(
         if not version:
             return
         path = str(resolve_cached(parsed.path))
-        hits = _run_vermin(path, floor, failed)
+        hits = _run_vermin(path, floor, version, failed)
         seen = {(line, _member(feature)) for _, line, _, feature in hits}
         hits += [hit for hit in _method_hits(parsed, floor) if (hit[1], _member(hit[3])) not in seen]
         found.extend(_findings(parsed, hits, floor))

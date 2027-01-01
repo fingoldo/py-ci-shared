@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import ast
+import os
+from .._core.folders import Listing
+from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
 from .._core.ast_try import TRY_NODES
 from pathlib import Path
 
-from ._base import walk_tree, Finding, is_line_exempt, is_test_file, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import _rel, Finding, is_line_exempt, is_test_file, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["scan_except_skip_masks_call_under_test"]
 
@@ -17,16 +20,17 @@ __all__ = ["scan_except_skip_masks_call_under_test"]
 def _except_body_calls_pytest_skip(handler: ast.ExceptHandler, aliases: ImportAliases) -> bool:
     """True if ``handler``'s body contains a call to ``pytest.skip(...)`` (module-attribute form)
     or a bare ``skip(...)`` (``from pytest import skip``)."""
-    calls = [n for stmt in handler.body for n in walk_nodes(stmt) if isinstance(n, ast.Call)]
+    calls = [n for stmt in handler.body for n in nodes_of(stmt, ast.Call) if isinstance(n, ast.Call)]
     return any(aliases.qualified_name(call) in ("pytest.skip", "skip") for call in calls)
 
 
 def _first_party_names(root: Path) -> frozenset[str]:
     """The top-level names that belong to the project: its packages under ``root`` or ``root/src``. A folder without ``__init__.py`` is not counted."""
+    there = Listing()
     names: set[str] = set()
-    for base in (root, root / "src"):
-        if base.is_dir():
-            names.update(entry.name for entry in base.iterdir() if (entry / "__init__.py").is_file())
+    for base in map(str, (root, root / "src")):
+        folders = (name for name in there.names(base) if there.kind(os.path.join(base, name)) == "folder")
+        names.update(name for name in folders if there.kind(os.path.join(base, name, "__init__.py")) == "file")
     return frozenset(names - {"test", "tests"})
 
 
@@ -71,18 +75,17 @@ def scan_except_skip_masks_call_under_test(
     """
     findings: list[Finding] = []
     first_party = _first_party_names(root)
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         if not is_test_file(py, root):
-            continue
+            return
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         aliases = ImportAliases.from_tree(tree)
-        for node in walk_tree(tree):
-            if not isinstance(node, TRY_NODES):
-                continue
+        for node in nodes_of(tree, *TRY_NODES):
             if _body_is_optional_imports(node.body, first_party):
                 continue
             for handler in node.handlers:
@@ -106,4 +109,6 @@ def scan_except_skip_masks_call_under_test(
                         ),
                     )
                 )
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

@@ -59,13 +59,14 @@ Usage::
 from __future__ import annotations
 
 import ast
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any, Optional
 
+from ._core.node_index import nodes_of
 from ._core.outcome import refreshed_skip
-from ._core import DEFAULT_EXCLUDE, Baseline, ScanResult, iter_files, qualified_functions, refresh_requested, scan_python
-from ._core.node_index import walk as _fast_walk
+from ._core import DEFAULT_EXCLUDE, Baseline, ParsedFile, ScanResult, iter_files, qualified_functions, refresh_requested
+from ._core.perfile import collected_over
 from ._core.scopes import function_param_names as _param_names
 
 __all__ = [
@@ -119,7 +120,7 @@ def _with_bound_names(fn: ast.FunctionDef | ast.AsyncFunctionDef, autocommitting
     """Names bound by a ``with <autocommitting-call>(...) as name:`` inside *fn* -- these are
     treated as already-committed on exit, so a bare-handle check for them is suppressed."""
     bound: set[str] = set()
-    for node in _fast_walk(fn):
+    for node in nodes_of(fn, ast.With, ast.AsyncWith):
         if not isinstance(node, (ast.With, ast.AsyncWith)):
             continue
         for item in node.items:
@@ -152,7 +153,7 @@ def _cursor_aliases(fn: ast.FunctionDef | ast.AsyncFunctionDef, handles: set[str
     A statement run on the cursor runs in the handle's transaction, so it needs the handle's commit just the same.
     """
     aliases: dict[str, str] = {}
-    for node in _fast_walk(fn):
+    for node in nodes_of(fn, ast.Assign, ast.AnnAssign, ast.NamedExpr, ast.With, ast.AsyncWith):
         if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             handle = _cursor_of(node.value, handles)
@@ -172,7 +173,7 @@ def _called_methods(
     """`{handle_name}` for every `<handle_name or its cursor>.<method in methods>(...)` call found in *fn*."""
     aliases = aliases or {}
     found: set[str] = set()
-    for node in _fast_walk(fn):
+    for node in nodes_of(fn, ast.Call):
         if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
             continue
         if node.func.attr not in methods:
@@ -190,27 +191,30 @@ def _called_methods(
     return found
 
 
-def _find_in_scan(
-    scan: ScanResult,
+def _find_in_files(
+    files: Iterable[Path],
+    repo_root: Path,
     *,
-    handle_names: frozenset[str],
-    execute_names: frozenset[str],
-    complete_names: frozenset[str],
-    autocommitting_context_managers: frozenset[str],
-) -> list[IncompleteTransaction]:
-    out: list[IncompleteTransaction] = []
-    for parsed in scan:
+    min_files: int = 1,
+    handle_names: Iterable[str],
+    execute_names: Iterable[str],
+    complete_names: Iterable[str],
+    autocommitting_context_managers: Iterable[str],
+) -> tuple[list[IncompleteTransaction], ScanResult]:
+    handles, executing, completing = frozenset(handle_names), frozenset(execute_names), frozenset(complete_names)
+    autocommitting = frozenset(autocommitting_context_managers)
+
+    def of_file(parsed: ParsedFile) -> Iterator[IncompleteTransaction]:
         for qual, node in qualified_functions(parsed.tree):
-            params = _param_names(node) & handle_names
-            with_bound = _with_bound_names(node, autocommitting_context_managers)
-            candidates = params - with_bound
+            candidates = (_param_names(node) & handles) - _with_bound_names(node, autocommitting)
             if not candidates:
                 continue
             aliases = _cursor_aliases(node, candidates)
-            executed = _called_methods(node, candidates, execute_names, aliases)
-            completed = _called_methods(node, candidates, complete_names)
-            out.extend(IncompleteTransaction(parsed.rel, node.name, node.lineno, handle, qual) for handle in sorted(executed - completed))
-    return out
+            executed = _called_methods(node, candidates, executing, aliases)
+            completed = _called_methods(node, candidates, completing)
+            yield from (IncompleteTransaction(parsed.rel, node.name, node.lineno, handle, qual) for handle in sorted(executed - completed))
+
+    return collected_over(list(files), of_file, root=repo_root, min_files=min_files)
 
 
 def find_incomplete_transactions(
@@ -227,14 +231,15 @@ def find_incomplete_transactions(
 
     Files that cannot be read or parsed are not in this list; :func:`assert_no_new_incomplete_transaction`
     reports them as failures."""
-    scan = scan_python(list(files), root=repo_root)
-    return _find_in_scan(
-        scan,
+    found, _ = _find_in_files(
+        files,
+        repo_root,
         handle_names=handle_names,
         execute_names=execute_names,
         complete_names=complete_names,
         autocommitting_context_managers=autocommitting_context_managers,
     )
+    return found
 
 
 def assert_no_new_incomplete_transaction(
@@ -255,9 +260,10 @@ def assert_no_new_incomplete_transaction(
     is missing (create it with ``--refresh-db-transaction-baseline`` or ``PY_CI_SHARED_REFRESH=db-transaction``).
     """
 
-    scan = scan_python(list(files), root=repo_root, min_files=min_files)
-    found = _find_in_scan(
-        scan,
+    found, scan = _find_in_files(
+        files,
+        repo_root,
+        min_files=min_files,
         handle_names=find_kwargs.pop("handle_names", DEFAULT_HANDLE_NAMES),
         execute_names=find_kwargs.pop("execute_names", DEFAULT_EXECUTE_NAMES),
         complete_names=find_kwargs.pop("complete_names", DEFAULT_COMPLETE_NAMES),

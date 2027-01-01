@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 import py_ci_shared.stub_signature_parity as gate
-from py_ci_shared._core import EmptyScanError, UnparsedFilesError
+from py_ci_shared._core import EmptyScanError, UnparsedFilesError, lockstep, scan_python, source
 from py_ci_shared._core.outcome import collect_notes
 from py_ci_shared.stub_signature_parity import (
     assert_stub_signature_parity,
@@ -347,8 +347,25 @@ def test_a_finding_names_the_file_of_the_test_and_the_function_by_its_module(tmp
 )
 def test_a_required_parameter_that_kwargs_takes_is_judged_by_the_callers(tmp_path, stub, caller, missing):
     test = f"from pkg import store\n\n\ndef test_a(monkeypatch):\n    monkeypatch.setattr(store, 'drop', {stub})\n"
-    found = find_stub_signature_parity(_project(tmp_path, test, src__pkg__caller=caller), use_git=False)
+    root = _project(tmp_path, test, src__pkg__caller=caller)
+    found = find_stub_signature_parity(root, use_git=False)
     assert [f.message.rpartition("cannot accept ")[2] for f in found] == ([missing] if missing else [])
+    beside_others = lockstep.run_in_step({"gate": lambda: find_stub_signature_parity(root, use_git=False)})["gate"].result()
+    assert beside_others == found
+
+
+def test_a_shared_pass_reads_again_only_the_files_that_can_hold_a_call(tmp_path, monkeypatch):
+    """The callers were looked for in the bytes of every module, read from the disk after the pass had read them all."""
+    from py_ci_shared import _real_functions
+
+    test = "from pkg import store\n\n\ndef test_a(monkeypatch):\n    monkeypatch.setattr(store, 'drop', lambda conn, **kw: 1)\n"
+    more = {f"src__pkg__other{i}": f"def other{i}(): ...\n" for i in range(5)}
+    root = _project(tmp_path, test, src__pkg__caller="from pkg.store import drop as d\nd(1, key=2)\n", **more)
+    read: list = []
+    real = _real_functions.read_bytes_cached
+    monkeypatch.setattr(_real_functions, "read_bytes_cached", lambda path: read.append(Path(path).name) or real(path))
+    assert lockstep.run_in_step({"gate": lambda: find_stub_signature_parity(root, use_git=False)})["gate"].result() == []
+    assert "caller.py" in read and not [name for name in read if name.startswith("other")]
 
 
 def test_the_stub_is_the_one_that_the_name_means_there(tmp_path):
@@ -413,3 +430,21 @@ def test_a_file_with_neither_setattr_nor_patch_is_not_walked(tmp_path, monkeypat
     found = find_stub_signature_parity(tmp_path, use_git=False)
     assert [f.path for f in found] == ["test_patch.py"]
     assert sorted(seen) == ["test_patch.py"]
+
+
+def test_a_shared_pass_parses_the_production_code_once_and_finds_the_same(tmp_path, monkeypatch):
+    real = "class Store:\n    def load(self, key, *, fresh=False): ...\n\n\ndef save(row, *, fast): ...\n"
+    use = "import pkg.store\n\ndef test_it(monkeypatch):\n    monkeypatch.setattr(pkg.store, 'save', lambda row: 1)\n    monkeypatch.setattr('pkg.store.Store.load', lambda self, key: 1)\n"
+    files = {"pyproject.toml": "", "src/pkg/__init__.py": "", "src/pkg/store.py": real, "tests/test_a.py": use, "tests/test_b.py": use}
+    root = _corpus(tmp_path / "project", files)
+    alone = find_stub_signature_parity(root / "tests", use_git=False)
+    assert len(alone) == 4
+    monkeypatch.setenv("PY_CI_SHARED_PARSE_CACHE_MB", "0")
+    source.clear_parse_cache()
+    parsed: "list[str]" = []
+    monkeypatch.setattr(source, "_on_parse", [lambda path: parsed.append(path.name)])
+    checks = lockstep.SharedPass()
+    shared = checks.add(find_stub_signature_parity, root / "tests", use_git=False)
+    checks.add(scan_python, root, use_git=False)
+    assert shared() == alone
+    assert parsed.count("store.py") <= 2  # by the walk, and by the other gate where it asks after the cache let go of the file; not once more for each test

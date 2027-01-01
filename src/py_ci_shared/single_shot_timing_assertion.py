@@ -42,17 +42,18 @@ from __future__ import annotations
 import ast
 from ._core.unparse import unparse_stable
 import re
-import weakref
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Optional, Union
 
 from ._core import Baseline, Finding, ImportAliases, child_nodes
 from ._core import nodes_of, walk as shared_walk
+from ._core.node_index import block_children
 from ._core.source import source_lines, spelled_out
 from ._core.shared_helpers import assigned_names
 from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.scan import ParsedFile, ScanResult
+from ._core.scopes import scope_nodes
 
 __all__ = [
     "RULE",
@@ -129,26 +130,9 @@ def _last_name(node: ast.AST) -> str:
     return ""
 
 
-_OWN_NODES: "weakref.WeakKeyDictionary[ast.AST, list[ast.AST]]" = weakref.WeakKeyDictionary()  # scope -> its own nodes; callers only read them
-
-
 def _own_nodes(scope: ast.AST) -> list[ast.AST]:
-    """Nodes of *scope* outside any nested function, lambda or class (computed once per scope: a test is read four times)."""
-    hit = _OWN_NODES.get(scope)
-    if hit is None:
-        hit = _compute_own_nodes(scope)
-        _OWN_NODES[scope] = hit
-    return hit
-
-
-def _compute_own_nodes(scope: ast.AST) -> list[ast.AST]:
-    out: list[ast.AST] = []
-    stack = [c for c in child_nodes(scope) if not isinstance(c, _Scoped)]
-    while stack:
-        node = stack.pop()
-        out.append(node)
-        stack.extend(c for c in child_nodes(node) if not isinstance(c, _Scoped))
-    return out
+    """Nodes of *scope* outside any nested function, lambda or class."""
+    return [node for node in scope_nodes(scope) if not isinstance(node, _Scoped)]
 
 
 class _Analysis:
@@ -284,7 +268,7 @@ class _Analysis:
 
     def judge(self, test: ast.expr) -> None:
         """Judge every ordering comparison inside an ``assert`` condition."""
-        for node in shared_walk(test):
+        for node in nodes_of(test, ast.Compare):
             if isinstance(node, ast.Compare):
                 operands = [node.left, *node.comparators]
                 for i, op in enumerate(node.ops):
@@ -374,7 +358,7 @@ def _timing_helpers(tree: ast.Module, aliases: ImportAliases, timers: frozenset[
     out: dict[str, _Helper] = {name: ("single", None) for name in extra}
     if not any(aliases.qualified_name(call.func) in timers for call in nodes_of(tree, ast.Call)):
         return out  # a helper is a function that times its body: with no timer call in the module there is none
-    for node in shared_walk(tree):
+    for node in nodes_of(tree, *_FuncDef):
         if not isinstance(node, _FuncDef) or node.name.startswith("test"):
             continue
         own = _own_nodes(node)
@@ -410,7 +394,7 @@ def _test_functions(tree: ast.Module, markers: frozenset[str]) -> list[tuple[str
     out: list[tuple[str, ast.AST]] = []
 
     def visit(node: ast.AST, prefix: str, exempt: bool) -> None:
-        for child in child_nodes(node):
+        for child in block_children(node):
             if isinstance(child, ast.ClassDef):
                 visit(child, f"{prefix}{child.name}.", exempt or _marked(child, markers))
             elif isinstance(child, _FuncDef):
@@ -428,13 +412,18 @@ def _skip_after_measure(func: ast.AST, analysis: _Analysis) -> None:
     """Record each ``pytest.skip`` placed after the first measurement whose condition or reason blames xdist or contention."""
     if not analysis.first_measure:
         return
+    skips = [
+        node
+        for node in _own_nodes(func)
+        if isinstance(node, ast.Call)
+        and node.lineno > analysis.first_measure
+        and (_last_name(node.func) == "skipTest" or analysis.aliases.qualified_name(node.func) == "pytest.skip")
+    ]
+    if not skips:
+        return
     parents = {id(c): n for n in [func, *_own_nodes(func)] for c in child_nodes(n)}
-    for node in _own_nodes(func):
-        if not isinstance(node, ast.Call) or node.lineno <= analysis.first_measure:
-            continue
-        if analysis.aliases.qualified_name(node.func) != "pytest.skip" and _last_name(node.func) != "skipTest":
-            continue
-        words = [str(n.value) for a in [*node.args, *(k.value for k in node.keywords)] for n in shared_walk(a) if isinstance(n, ast.Constant)]
+    for node in skips:
+        words = [str(n.value) for a in [*node.args, *(k.value for k in node.keywords)] for n in nodes_of(a, ast.Constant) if isinstance(n, ast.Constant)]
         cur = parents.get(id(node))
         while cur is not None and cur is not func:
             if isinstance(cur, (ast.If, ast.IfExp, ast.While)):
@@ -464,7 +453,7 @@ def _findings_in(
     needle = _measurement_words(timers - _TIMERS, [*helpers, *_timer_bindings(tree, timers)]) if lines is not None else None
     for qualname, func in _test_functions(tree, markers):
         if lines is not None and needle is not None and func.end_lineno is not None:  # type: ignore[attr-defined]
-            if not needle.search(spelled_out("".join(lines[func.lineno - 1 : func.end_lineno]))):  # type: ignore[attr-defined]
+            if not _spells_one(spelled_out("".join(lines[func.lineno - 1 : func.end_lineno])), needle):  # type: ignore[attr-defined]
                 continue  # no measurement is spelled in the function's own text: nothing in it can carry a duration
         loops = [(n.lineno, n.end_lineno or n.lineno) for n in _own_nodes(func) if isinstance(n, (ast.For, ast.AsyncFor, ast.While))]
         analysis = _Analysis(aliases, helpers, timers, loops)
@@ -484,15 +473,20 @@ def _timer_bindings(tree: ast.Module, timers: frozenset[str]) -> list[str]:
     return out
 
 
-_MEASUREMENT_WORDS = r"time|bench|best_?of|min_?of|repeat|_seconds|_elapsed|_duration_s"
+_MEASUREMENT_WORDS = ("time", "bench", "best_of", "bestof", "min_of", "minof", "repeat", "_seconds", "_elapsed", "_duration_s")
 
 
-def _measurement_words(timer_calls: Iterable[str], helpers: Iterable[str]) -> "re.Pattern[str]":
-    """A pattern that every file holding a measurement matches: a timer is reached through ``time`` or ``timeit`` (or an extra timer's dotted name), the
+def _measurement_words(timer_calls: Iterable[str], helpers: Iterable[str]) -> "tuple[str, ...]":
+    """The words of which every file holding a measurement spells one, in any case: a timer is reached through ``time`` or ``timeit`` (or an extra timer's dotted name), the
     aggregating measurement helpers are spelled ``best_of``/``min_of``/``repeat``, a reported duration ends ``_seconds``/``_elapsed``/``_duration_s``, and
     an outside helper is named."""
-    extra = [re.escape(part) for name in (*timer_calls, *helpers) for part in name.split(".") if part]
-    return re.compile("|".join([_MEASUREMENT_WORDS, *extra]), re.IGNORECASE)
+    return (*_MEASUREMENT_WORDS, *[part.lower() for name in (*timer_calls, *helpers) for part in name.split(".") if part])
+
+
+def _spells_one(text: str, words: "tuple[str, ...]") -> bool:
+    """Whether *text* holds one of the lower-case *words*: a search for each is ten times faster than one pattern of them all that ignores case."""
+    lowered = text.lower()
+    return any(word in lowered for word in words)
 
 
 def _find_check(
@@ -513,7 +507,7 @@ def _find_check(
     needle = _measurement_words(timers - _TIMERS, extra)
 
     def visit(parsed: ParsedFile) -> None:
-        if not needle.search(spelled_out(parsed.source)):
+        if not _spells_one(spelled_out(parsed.source), needle):
             return  # nothing in the file can be a measurement: no timer, timeit, best-of or repeat helper, helper name or ``*_seconds`` value
         out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), markers, timers, extra, parsed.source))
 

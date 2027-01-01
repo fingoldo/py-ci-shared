@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import ast
+import functools
 from pathlib import Path
 
+from .._core.node_index import nodes_of
 from .._core import ImportAliases
-from ._base import walk_tree, Finding, is_cached, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _own_nodes, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import _rel, Finding, is_cached, _DEFAULT_EXCLUDE_DIRS, each_py_file, _own_nodes, _line_text, _read_src_lines, _safe_parse, walk_nodes
 from ._base import is_test_file
 
 __all__ = ["scan_uncached_constant_cost_probe"]
@@ -64,9 +66,9 @@ def _has_module_level_memo(func: ast.FunctionDef | ast.AsyncFunctionDef) -> bool
     exempted a genuinely uncached probe. The declared name must actually be stored to.
     """
     declared: set[str] = set()
-    for node in walk_nodes(func):
-        if isinstance(node, (ast.Global, ast.Nonlocal)):
-            declared.update(node.names)
+    for scope in nodes_of(func, ast.Global, ast.Nonlocal):
+        if isinstance(scope, (ast.Global, ast.Nonlocal)):
+            declared.update(scope.names)
     if not declared:
         return False
     for node in walk_nodes(func):
@@ -95,6 +97,7 @@ def _takes_only_config_parameters(func: ast.FunctionDef | ast.AsyncFunctionDef) 
     return n_defaults >= n_defaultable
 
 
+@functools.lru_cache(maxsize=16_384)
 def _matching_probe(dotted: str) -> "tuple[str, str] | None":
     """Match a dotted call name against ``_PROBES`` on its trailing segments.
 
@@ -161,20 +164,21 @@ def scan_uncached_constant_cost_probe(
     which call inside it is the constant-cost part; the judgement stays human.
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
 
         aliases = ImportAliases.from_tree(tree)
         in_tests = is_test_file(rel)
 
-        for func in walk_tree(tree):
-            if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)) or (in_tests and func.name.startswith("test")):
+        for func in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
+            if in_tests and func.name.startswith("test"):
                 continue
-            if is_cached(func, aliases) or _has_module_level_memo(func) or not _takes_only_config_parameters(func):
+            if not _takes_only_config_parameters(func) or is_cached(func, aliases) or _has_module_level_memo(func):
                 continue
 
             for node in _own_nodes(func):
@@ -200,4 +204,6 @@ def scan_uncached_constant_cost_probe(
                     )
                 )
                 break  # one finding per function is enough to route it into triage
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

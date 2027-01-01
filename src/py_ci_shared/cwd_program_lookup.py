@@ -49,7 +49,7 @@ def _findings_in(parsed: ParsedFile) -> list[Finding]:
         if any(_ASKS.fullmatch(name) for name in used):
             answered.update(id(n) for n in walk(fn))
     out: list[Finding] = []
-    for node in walk(tree):
+    for node in nodes_of(tree, ast.Call):
         if not isinstance(node, ast.Call) or id(node) in answered:
             continue
         func = node.func

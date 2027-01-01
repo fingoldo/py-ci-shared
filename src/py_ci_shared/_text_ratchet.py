@@ -9,9 +9,9 @@ from a line number, so an unrelated edit above an accepted line does not invalid
 from __future__ import annotations
 
 import os
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import Optional, Union
+from typing import Optional, TypeVar, Union
 
 from ._core.paths import display_root
 from ._core.scan import record_files_read, take_files_read
@@ -19,7 +19,8 @@ from ._core import DEFAULT_EXCLUDE
 from ._core.errors import CorpusError
 from ._core.outcome import add_note
 from ._core.shared_helpers import TEST_DIR_NAMES, is_test_path
-from ._gate_report import TextFile, read_text_corpus
+from ._gate_report import text_facts
+from ._core import SourceProblem
 from .baseline_ratchet import Baseline
 
 __all__ = [
@@ -30,9 +31,10 @@ __all__ = [
     "normalize_line",
     "record_finding",
     "require_text_floor",
-    "text_files",
-    "text_scan",
+    "text_facts_scan",
 ]
+
+_T = TypeVar("_T")
 
 #: Where a consumer keeps its ratchet files; ``*_dir`` keyword arguments are resolved against the repo root.
 DEFAULT_BASELINE_DIR = "tool/meta/baselines"
@@ -43,20 +45,21 @@ def normalize_line(text: str) -> str:
     return " ".join(text.split())
 
 
-def text_scan(root: Union[str, Path], patterns: Sequence[str], *, under: Iterable[str] = ()) -> "tuple[list[TextFile], dict[str, str]]":
-    """``(files, unreadable)``: readable files matching *patterns* under *root* (limited to those whose first path component is in
-    *under*; all when empty), and one finding ``{'<rel>: unreadable': reason}`` per matching file that could not be decoded.
+def text_facts_scan(
+    root: Union[str, Path], patterns: Sequence[str], facts_of: "Callable[[str, str], _T]", *, under: Iterable[str] = ()
+) -> "tuple[list[tuple[str, _T]], dict[str, str]]":
+    """``(facts, unreadable)``: :func:`~py_ci_shared._gate_report.text_facts` of the files matching *patterns*, and one finding
+    ``{'<rel>: unreadable': reason}`` per matching file that could not be decoded.
 
     A file the gate cannot read is a finding and never a pass: one latin-1 accent in a comment must not take the whole file out
     of the ratchet. The caller merges *unreadable* into its findings."""
-    corpus = read_text_corpus(root, patterns=patterns, skip=DEFAULT_EXCLUDE, under=under)
-    record_files_read(len(corpus.files))
-    return corpus.files, {f"{p.rel}: unreadable": f"cannot be read as text ({p.message}); the gate cannot judge it" for p in corpus.unreadable}
+    facts, unreadable = text_facts(root, facts_of, patterns=patterns, skip=DEFAULT_EXCLUDE, under=under)
+    record_files_read(len(facts))
+    return facts, _unreadable_findings(unreadable)
 
 
-def text_files(root: Union[str, Path], patterns: Sequence[str], *, under: Iterable[str] = ()) -> list[TextFile]:
-    """Readable files only (see :func:`text_scan`, which also reports the unreadable ones as findings)."""
-    return text_scan(root, patterns, under=under)[0]
+def _unreadable_findings(problems: "Iterable[SourceProblem]") -> "dict[str, str]":
+    return {f"{p.rel}: unreadable": f"cannot be read as text ({p.message}); the gate cannot judge it" for p in problems}
 
 
 def require_text_floor(label: str, count: int, *, min_files: int, root: Union[str, Path]) -> None:

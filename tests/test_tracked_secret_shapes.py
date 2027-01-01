@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from py_ci_shared import committed_line_endings
 from py_ci_shared import tracked_secret_shapes as tss
 from py_ci_shared._core import CorpusError, EmptyScanError
 from py_ci_shared._core.config import ConfigError
@@ -348,16 +349,71 @@ def test_the_prefilter_reads_only_the_blobs_that_can_match_and_counts_the_rest_l
     repo = _repo(tmp_path, files)
     shapes = {"or": "sk-or-v1-[0-9a-f]{32,}"}
     read: "list[int]" = []
-    real = tss._cat_blobs
-    monkeypatch.setattr(tss, "_cat_blobs", lambda root, shas: read.append(len(shas)) or real(root, shas))
+    real = committed_line_endings._cat_blobs
+    monkeypatch.setattr(committed_line_endings, "_cat_blobs", lambda root, shas: read.append(len(shas)) or real(root, shas))
+    monkeypatch.setattr(committed_line_endings, "_BLOBS_AT_ONCE", 24)  # more blobs than are read without asking git grep
+    monkeypatch.setenv("PY_CI_SHARED_NO_CACHE", "1")
     fast = tss.scan_tracked_secret_shapes(repo, shapes=shapes, max_bytes=10000, min_files=0)
-    monkeypatch.setattr(tss, "_prefiltered_contents", lambda *a, **k: None)
+    monkeypatch.setattr(tss, "_prefiltered_blobs", lambda *a, **k: None)
     full = tss.scan_tracked_secret_shapes(repo, shapes=shapes, max_bytes=10000, min_files=0)
     assert [(f.path, f.line, f.key) for f in fast.findings] == [(f.path, f.line, f.key) for f in full.findings]
     assert {f.path for f in fast.findings} == {"hit.py", "late_nul.bin"}
     assert fast.summary() == full.summary()
     assert (fast.skipped_binary, fast.skipped_large) == (1, 1)
-    assert read[0] <= 3 and read[0] < read[-1] / 4  # the NUL holders, then the candidates; the full read took every blob
+    assert read[0] <= 3 and read[0] < max(read) / 4  # the NUL holders, then the candidates; the full read took every blob
+
+
+@pytest.mark.parametrize("at_once", [5, 500])
+def test_a_blob_without_a_literal_is_looked_at_once_and_a_new_secret_is_still_found(at_once, tmp_path, monkeypatch):
+    """The content of a blob never changes. Two ``git grep`` over the index took 204 of the 351 seconds of a repeated run on a slow disk."""
+    monkeypatch.delenv("PY_CI_SHARED_NO_CACHE", raising=False)
+    monkeypatch.setattr(committed_line_endings, "user_cache_dir", lambda *parts, **_: tmp_path / "cache")
+    monkeypatch.setattr(committed_line_endings, "_BLOBS_AT_ONCE", at_once)
+    (tmp_path / "cache").mkdir()
+    (tmp_path / "repo").mkdir()
+    files = {f"clean{i}.py": f"x = {i}\n".encode() for i in range(20)}
+    secret = f'TOKEN = "sk-or-v1-{"0f" * 20}"\n'.encode()
+    files.update({"hit.py": secret, "blob.bin": b"\0\0" + secret, "big.txt": secret * 400, "wide.txt": secret.decode().encode("utf-16")})
+    repo = _repo(tmp_path / "repo", files)
+    shapes = {"or": "sk-or-v1-[0-9a-f]{32,}"}
+    looked: "list[object]" = []
+    real, grep = tss._each_blob, tss._grep_blobs
+    monkeypatch.setattr(tss, "_each_blob", lambda root, blobs: looked.append(sorted(blobs)) or real(root, blobs))
+    monkeypatch.setattr(tss, "_grep_blobs", lambda root, *args: looked.append("grep") or grep(root, *args))
+
+    def scan(**kwargs):
+        looked.clear()
+        report = tss.scan_tracked_secret_shapes(repo, max_bytes=10000, **{"shapes": shapes, **kwargs})
+        return sorted({f.path for f in report.findings}), report.summary()
+
+    first = scan()
+    assert first[0] == ["hit.py", "wide.txt"] and ("grep" in looked) == (at_once == 5)
+    assert scan() == first and "grep" not in looked and {name for names in looked for name in names} == {"hit.py", "wide.txt"}
+    (repo / "clean3.py").write_bytes(secret)
+    subprocess.run(["git", "-C", str(repo), "add", "clean3.py"], check=True)
+    assert scan()[0] == ["clean3.py", "hit.py", "wide.txt"] and "grep" not in looked
+    assert scan(shapes={"other": "x = [0-9]"})[0] != [] and len(looked) > 1  # another shape has its own memory
+    monkeypatch.setenv("PY_CI_SHARED_NO_CACHE", "1")
+    remembered = scan()
+    monkeypatch.setattr(tss, "_prefiltered_blobs", lambda *a, **k: None)
+    assert scan() == remembered
+
+
+def test_a_full_read_holds_one_batch_of_blobs_at_a_time(tmp_path, monkeypatch):
+    """When git cannot prefilter, every blob is read: the whole index at once took 180 MB on a large repository."""
+    files = {f"f{i}.py": f"x = {i}\n".encode() for i in range(9)}
+    files["f7.py"] = files["copy.py"] = f'TOKEN = "sk-or-v1-{"0f" * 20}"\n'.encode()
+    repo = _repo(tmp_path, files)
+    asked: "list[int]" = []
+    real = committed_line_endings._cat_blobs
+    monkeypatch.setattr(committed_line_endings, "_cat_blobs", lambda root, shas: asked.append(len(shas)) or real(root, shas))
+    monkeypatch.setattr(committed_line_endings, "_BLOBS_AT_ONCE", 4)
+    monkeypatch.setattr(tss, "_prefiltered_blobs", lambda *a, **k: None)
+    report = tss.scan_tracked_secret_shapes(repo, shapes={"or": "sk-or-v1-[0-9a-f]{32,}"})
+    assert [f.path for f in report.findings] == ["copy.py", "f7.py"]
+    assert report.scanned == 10 and not report.unreadable
+    assert asked == [4, 4, 2]
+    assert [e.path for e in committed_line_endings.index_endings(repo)] == sorted(files)
 
 
 @pytest.mark.parametrize("encoding", ["utf-16", "utf-32"])

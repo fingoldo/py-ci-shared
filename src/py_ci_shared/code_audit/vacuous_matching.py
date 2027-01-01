@@ -7,9 +7,10 @@ import re
 from pathlib import Path
 
 from .._core.node_index import nodes_of
+from .._core.scopes import functions_around
 from .._core.shared_helpers import argument, value_behind
 from .._core.source import code_text
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, _subscript_index, walk_nodes
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, _subscript_index, walk_nodes
 
 __all__ = ["scan_vacuous_empty_pattern_match"]
 
@@ -112,20 +113,21 @@ def scan_vacuous_empty_pattern_match(
     so the failure surfaces as a suspiciously good result, which is the hardest kind to notice.
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
-        functions = nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef)
-        hits = [(fn, *hit) for fn in functions for hit in map(_bare_name_iterable_of_all, walk_nodes(fn)) if hit is not None]
+            return
+        candidates = [call for call in nodes_of(tree, ast.Call) if _bare_name_iterable_of_all(call)]
+        hits = [(fn, *hit) for fn in functions_around(tree, candidates) for hit in map(_bare_name_iterable_of_all, nodes_of(fn, ast.Call)) if hit is not None]
         if not hits:
-            continue
+            return
         # The text is cut out only once a candidate `all(... for x in NAME)` has actually been found: slicing
         # eagerly per function took 23.5 s over `tests/` against 0.45 s for the same 7 findings.
         src_lines = _read_src_lines(py)
         source = "\n".join(src_lines)
         module_text = code_text(source, *tree.body)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         for fn, call, iterable in hits:
             if _holds_something(value_behind(iterable, tree)) or any(_needs_an_item(node, iterable.id) for node in walk_nodes(fn)):
                 continue
@@ -144,4 +146,6 @@ def scan_vacuous_empty_pattern_match(
                     ),
                 )
             )
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

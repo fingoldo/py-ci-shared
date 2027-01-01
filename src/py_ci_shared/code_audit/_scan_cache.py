@@ -80,6 +80,13 @@ def _save_store() -> None:
         logger.warning("code-audit digest memo not written (%s); the next run hashes again", exc)
 
 
+def _drop_store() -> None:
+    """Let go of the digests read from disk: a quarter of a million objects, 18 MB, that the scan itself has no use for. ``_DIGESTS`` keeps what this process asked for."""
+    global _store, _store_dir
+    if not _store_dirty:  # what could not be written is tried again with the next signature
+        _store, _store_dir = {}, None
+
+
 def _file_digest(full: "os.PathLike[str] | str", stat: os.stat_result) -> Optional[str]:
     """SHA-256 of one file's bytes; remembered per (path, mtime, size) once the file is old enough not to be mid-write (in this process and, through ``_store``, in the next). None when unreadable."""
     global _store_dirty
@@ -167,6 +174,7 @@ def cache_key(root: Path, selected: Iterable[str], exclude_dirs: frozenset[str],
         tuple((c, _signature(Path(c), exclude_dirs)) for c in consumers),
     )
     _save_store()
+    _drop_store()
     # What one Python version cannot parse another can, so each interpreter has an entry of its own.
     description = (str(root.resolve()), tuple(sorted(selected)), tuple(sorted(exclude_dirs)), consumers, interpreter_identity())
     digest = hashlib.sha256(repr(description).encode("utf-8")).hexdigest()

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ast
-from collections.abc import Iterator
+from collections.abc import Container, Iterator
 from pathlib import Path
 from typing import Optional
 
@@ -11,8 +11,8 @@ from .._core.aliases import ImportAliases
 from .._core.node_index import nodes_of, tree_cached
 from .._core.shared_helpers import constant_of, name_bindings, value_behind
 
-from ._base import Finding, _arg_names, module_level_names, setattr_names, walk_nodes
-from ._base import _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse
+from ._base import _rel, Finding, _arg_names, module_level_names, names_put_into_dict, setattr_names, walk_nodes
+from ._base import _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse
 from ._class_bases import FOREIGN_BASES, ClassFamilies, base_names, modules_of, receiver_classes
 
 __all__ = ["scan_getattr_unknown_attribute"]
@@ -33,7 +33,7 @@ def attribute_names_in(tree: ast.Module) -> set[str]:
       * plain class-body assignments and method/property names;
       * ANY attribute assignment, `anything.x = ...`, not only `self.x`. A `threading.local()` and a plain
         namespace object gain their attributes exactly this way, and a rule that ignored them would report
-        every such read as a miss;
+        every such read as a miss. A key put into ``x.__dict__`` or ``vars(x)`` counts too;
       * module-level bindings, since `getattr(some_module, "NAME", default)` is a legitimate pattern and the
         name is a global rather than an attribute of any class;
       * any UNGUARDED attribute access, `x.name`. This is the widening that makes the rule usable at all on
@@ -70,7 +70,7 @@ def attribute_names_in(tree: ast.Module) -> set[str]:
     written in the tree, and the defect this rule exists for - a name that appears NOWHERE as an attribute -
     survives all four widenings.
     """
-    names = set(module_level_names(tree)) | setattr_names(tree)
+    names = set(module_level_names(tree)) | setattr_names(tree) | names_put_into_dict(tree)
     # An attribute assignment target (`anything.x = ...`) is an Attribute node of the tree like any read, so one bucket covers the
     # assignment, annotated-assignment and read cases; classes are the only other node that adds names.
     for node in nodes_of(tree, ast.ClassDef, ast.Attribute):
@@ -127,7 +127,7 @@ def _dynamic_attribute_classes(tree: ast.Module) -> set[str]:
 class TreeClasses:
     """The classes of a tree and the names of their attributes, collected file by file with :meth:`add`; the questions make sense once every file is in."""
 
-    def __init__(self, modules: "frozenset[str]") -> None:
+    def __init__(self, modules: "Container[str]") -> None:
         self._modules = modules
         self._names: set[str] = set()
         self._bases: dict[str, set[str]] = {}
@@ -155,7 +155,7 @@ class TreeClasses:
         return {name for name in self._bases if families.is_own(name, self._dynamic)}
 
 
-def getattr_receiver_classes(tree: ast.Module, receivers: "list[ast.expr]", modules: "frozenset[str]") -> "dict[int, set[str]]":
+def getattr_receiver_classes(tree: ast.Module, receivers: "list[ast.expr]", modules: "Container[str]") -> "dict[int, set[str]]":
     """``{id(receiver) -> classes}`` for every one of *receivers* that this module can PROVE to be an instance
     of a class, provided the scanned tree defines one of these classes completely, which the caller knows once it has seen the tree.
 
@@ -212,7 +212,7 @@ def _named_getattrs(tree: ast.AST) -> list[tuple[ast.Call, str]]:
     return found
 
 
-def _judged_getattrs(tree: ast.Module, modules: "frozenset[str]") -> "Iterator[tuple[ast.Call, str, Optional[set[str]]]]":
+def _judged_getattrs(tree: ast.Module, modules: "Container[str]") -> "Iterator[tuple[ast.Call, str, Optional[set[str]]]]":
     """The calls of :func:`_named_getattrs` whose receiver may be the tree's own, with the classes it can be of; None for a module object, which is."""
     calls = _named_getattrs(tree)
     if not calls:
@@ -270,14 +270,17 @@ def scan_getattr_unknown_attribute(
     modules = modules_of(root, exclude_dirs)
     tree_classes = TreeClasses(modules)
     reads: "list[tuple[str, Optional[set[str]], str, int, str]]" = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         tree_classes.add(tree)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         judged = _judged_getattrs(tree, modules) if require_known_receiver else ((node, name, None) for node, name in _named_getattrs(tree))
         reads.extend((name, classes, rel, node.lineno, _line_text(_read_src_lines(py), node.lineno)) for node, name, classes in judged)
+
+    each_py_file(root, exclude_dirs, visit)
 
     known = tree_classes.attribute_names() | extra_known
     ours = tree_classes.fully_known() if require_known_receiver else set()

@@ -27,9 +27,9 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Optional, Union
 
+from ._core.scopes import functions_around
 from ._core.node_index import nodes_of
 from ._core import DEFAULT_EXCLUDE, Baseline, Finding
-from ._core import walk as shared_walk
 from ._core.shared_helpers import assigned_names, stored_targets
 from ._core.vocabulary import CONTAINER_CONSTRUCTORS, MAPPING_MUTATORS
 from ._core.perfile import FileCheck, checked_per_file, run_check
@@ -81,13 +81,18 @@ def _written_names(node: ast.AST, declared_global: set[str]) -> list[str]:
     return []
 
 
+_WRITING = (ast.Assign, ast.AugAssign, ast.AnnAssign, ast.Delete, ast.Call)
+
+
 def _mutated_in_functions(tree: ast.Module, names: Iterable[str]) -> set[str]:
     """The *names* that some function in the module writes to."""
     wanted = set(names)
     hit: set[str] = set()
-    for func in (n for n in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef)):
-        declared_global = {name for node in shared_walk(func) if isinstance(node, ast.Global) for name in node.names}
-        for node in shared_walk(func):
+    rebound = {name for node in nodes_of(tree, ast.Global) for name in node.names if name in wanted}
+    writing = [node for node in nodes_of(tree, *_WRITING) if not wanted.isdisjoint(_written_names(node, rebound))]
+    for func in functions_around(tree, writing):
+        declared_global = {name for node in nodes_of(func, ast.Global) if isinstance(node, ast.Global) for name in node.names}
+        for node in nodes_of(func, *_WRITING):
             hit.update(name for name in _written_names(node, declared_global) if name in wanted)
     return hit
 
@@ -96,15 +101,10 @@ def _names_tests_mention_check(tests_root: Union[str, Path], seen: set[str], sca
     """Collects into *seen* every attribute name, string constant and imported name in the test files."""
 
     def visit(parsed: ParsedFile) -> None:
-        for node in shared_walk(parsed.tree):
-            if isinstance(node, ast.Attribute):
-                seen.add(node.attr)
-            elif isinstance(node, ast.Name):
-                seen.add(node.id)
-            elif isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.isidentifier():
-                seen.add(node.value)
-            elif isinstance(node, ast.alias):
-                seen.add(node.name.split(".")[-1])
+        seen.update({node.attr for node in nodes_of(parsed.tree, ast.Attribute)})
+        seen.update({node.id for node in nodes_of(parsed.tree, ast.Name)})
+        seen.update({node.value for node in nodes_of(parsed.tree, ast.Constant) if isinstance(node.value, str) and node.value.isidentifier()})
+        seen.update({node.name.split(".")[-1] for node in nodes_of(parsed.tree, ast.alias)})
 
     return FileCheck(tests_root, visit, scans.append, min_files=1, exclude=DEFAULT_EXCLUDE - {"tests", "test"}, use_git=use_git)
 

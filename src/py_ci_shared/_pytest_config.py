@@ -18,8 +18,9 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Optional
 
 from ._ci_install_parts import RULE_UNPARSED, Repo, table
-from ._core import Finding, SourceError, read_source
+from ._core import Finding, SourceError, read_source, relative_posix
 from ._core.corpus import iter_files
+from ._core.folders import Listing
 from ._core.shared_helpers import shell_tokens
 from ._import_guards import DEAD, LEAVES_OUT, Env, ModuleReader, plugin_module
 from ._shell_words import is_known, shown
@@ -45,6 +46,8 @@ _VALUED = _names(
 )
 #: Options whose value may be left out: the next word is taken when it is no option.
 _OPTIONAL = _names("--cov --debug --cache-show --benchmark-compare --benchmark-compare-fail --benchmark-cprofile")
+#: The options that :meth:`PytestReader.collection` asks about. Any other one, such as the number of a shard, changes nothing in what is loaded.
+_CHOOSING = ("--confcutdir", "--doctest-modules", "--ignore", "--ignore-glob", "--noconftest", "--pyargs", "-p")
 _CONFIGURATIONS = ("pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg")
 _ALWAYS_COUNT = _names("pytest.toml .pytest.toml pytest.ini .pytest.ini")  # an empty one makes its folder the root
 _NOT_ENTERED = "*.egg .* _darcs build CVS dist node_modules venv {arch}"
@@ -130,6 +133,9 @@ def _pattern(patterns: tuple[str, ...]) -> re.Pattern[str]:
     return re.compile("|".join(fnmatch.translate(pattern) for pattern in patterns) or r"(?!)")
 
 
+_NOTHING = _pattern(())  # the pattern that nothing matches
+
+
 class _Patterns:
     """``python_files`` and ``norecursedirs``: a pattern with a slash is held against the whole path, any other one against the name."""
 
@@ -169,6 +175,11 @@ class _Walk:
     left_out: dict[str, dict[str, Optional[set[str]]]] = field(default_factory=lambda: {name: {} for name in LEAVES_OUT})  # by the folder of the conftest
     deciding: list[str] = field(default_factory=list)  # folders of the conftests with a ``pytest_ignore_collect``
     entered: dict[str, bool] = field(default_factory=dict)
+    _ignored_in: frozenset[str] = frozenset()  # the folders of *ignored*
+    _last: Optional[tuple[tuple[str, tuple[int, ...]], tuple[set[str], re.Pattern[str], bool]]] = None
+
+    def __post_init__(self) -> None:
+        self._ignored_in = frozenset(path.rpartition("/")[0] for path in self.ignored)
 
     def enters(self, folder: str) -> bool:
         """A folder that is given, or that leads to a given path, is entered whatever says otherwise."""
@@ -188,10 +199,26 @@ class _Walk:
         """Is a file or folder that is not given left out? None when only the running program knows."""
         if path in self.ignored or _pattern(self.ignored_globs).match(path):
             return True
-        names, globs = (self._nearest(name, path.rpartition("/")[0]) for name in LEAVES_OUT)
-        if path in (names or ()) or _pattern(tuple(sorted(globs or ()))).match(path):
+        names, globs, told = self._left_out_in(path.rpartition("/")[0])
+        if path in names or globs.match(path):
             return True
-        return None if names is None or globs is None or any(_is_under(path, folder) for folder in self.deciding) else False
+        return None if not told or any(_is_under(path, folder) for folder in self.deciding) else False
+
+    def not_left_out(self, folder: str, paths: Sequence[str]) -> Sequence[str]:
+        """Those of *paths*, which are files in *folder*, that :meth:`leaves_out` denies: in most folders nothing asks about a file at all."""
+        names, globs, told = self._left_out_in(folder) if paths else (set(), _NOTHING, True)
+        if not (folder in self._ignored_in or self.ignored_globs or names or self.deciding) and told and globs is _NOTHING:
+            return paths
+        return [path for path in paths if self.leaves_out(path) is False]
+
+    def _left_out_in(self, folder: str) -> tuple[set[str], re.Pattern[str], bool]:
+        """What the conftests above the files of *folder* leave out, and whether they tell it. Kept for the folder that was asked about last: its files come
+        one after the other, once its own conftest has been read."""
+        given = tuple(map(len, self.left_out.values()))
+        if self._last is None or self._last[0] != (folder, given):
+            names, globs = (self._nearest(name, folder) for name in LEAVES_OUT)
+            self._last = (folder, given), (names or set(), _pattern(tuple(sorted(globs or ()))), names is not None and globs is not None)
+        return self._last[1]
 
     def _nearest(self, name: str, folder: str) -> Optional[set[str]]:
         """What the conftest nearest to *folder* that sets *name* leaves out: pytest looks at no other one."""
@@ -210,14 +237,19 @@ class PytestReader:
         self.repo = repo
         self._conftest = conftest
         self._read: dict[Path, Optional[dict[str, Any]]] = {}
-        self._environments: dict[str, bool] = {}
+        self._listing = Listing()
+        self._collections: "dict[tuple[Any, ...], Collection]" = {}
+        self._collects: "dict[tuple[str, tuple[str, ...], bool], list[str]]" = {}
+        self._absolute: dict[str, Path] = {}  # one object per file for every command line: a new Path is hashed and compared part by part
 
     @functools.cached_property
     def _python_files(self) -> dict[str, list[str]]:
         """The Python files of the repository by their folder, as paths relative to it."""
         found: dict[str, list[str]] = {}
+        root = os.path.join(self.repo.root, "")
         for path in iter_files(self.repo.root, ("*.py",)):
-            relative = path.relative_to(self.repo.root).as_posix()
+            name = os.fspath(path)
+            relative = name[len(root) :].replace(os.sep, "/") if name.startswith(root) else relative_posix(path, self.repo.root)
             found.setdefault(relative.rpartition("/")[0], []).append(relative)
         return found
 
@@ -281,10 +313,18 @@ class PytestReader:
     # -- the collection -------------------------------------------------------------------------------------------------
 
     def collection(self, cwd: Path, args: Sequence[str], addopts: str, env: Env) -> Collection:
-        """What ``pytest *args`` loads when it is started in *cwd* with *addopts* in ``PYTEST_ADDOPTS``."""
+        """What ``pytest *args`` loads when it is started in *cwd* with *addopts* in ``PYTEST_ADDOPTS``; the same object for commands that differ in nothing that counts."""
         given = [*(shell_tokens(addopts) if is_known(addopts) else []), *args]
         settings = self.settings(cwd, read_arguments(given))
         arguments = read_arguments([*settings.words("addopts"), *given])
+        overridden = tuple(arguments.values("-o", "--override-ini"))  # with the folder they tell the settings
+        options = tuple((name, tuple(arguments.options[name])) for name in _CHOOSING if arguments.has(name))
+        key = cwd, settings.rootdir, settings.folder, tuple(arguments.words), overridden, arguments.last("-c", "--config-file"), options, env
+        if key not in self._collections:
+            self._collections[key] = self._collection(cwd, settings, arguments, env)
+        return self._collections[key]
+
+    def _collection(self, cwd: Path, settings: Settings, arguments: Arguments, env: Env) -> Collection:
         found = Collection(plugins=[plugin_module(name) for name in arguments.values("-p") if name and not name.startswith("no:") and is_known(name)])
         found.paths = [Path(os.path.normpath(settings.folder / name)) for name in settings.words("pythonpath")]
         if not self.repo.inside(cwd):
@@ -302,7 +342,7 @@ class PytestReader:
 
     def _walk(self, walk: _Walk, first: frozenset[str], settings: Settings, arguments: Arguments, env: Env, found: Collection) -> None:
         """Go through the folders from the top, so that a conftest is read before what it leaves out is asked for."""
-        wanted = _Patterns(settings.words("python_files", _TEST_FILES))
+        wanted = tuple(settings.words("python_files", _TEST_FILES))
         doctests = arguments.has("--doctest-modules")
         files = {target for target in walk.targets if target.endswith(".py")}
         for folder in sorted(self._python_files):
@@ -313,10 +353,17 @@ class PytestReader:
                 self._read_conftest(conftest, folder, walk, env, found)
                 if folder not in first and self._ends_early(conftest, env):
                     walk.entered[folder] = entered = False  # nor what lies below it
-            for path in self._python_files[folder] if entered else ():
-                if _is_collected(path, wanted, doctests) and walk.leaves_out(path) is False:
-                    files.add(path)
-        found.files = [self.repo.root / path for path in sorted(files) if path.rpartition("/")[2] != "conftest.py"]
+            if entered:
+                files.update(walk.not_left_out(folder, self._collected(folder, wanted, doctests)))
+        found.files = [self._absolute.get(path) or self._absolute.setdefault(path, self.repo.root / path) for path in sorted(files) if path.rpartition("/")[2] != "conftest.py"]
+
+    def _collected(self, folder: str, wanted: "tuple[str, ...]", doctests: bool) -> list[str]:
+        """The files in *folder* that a run which enters it collects, before a conftest or an option leaves some out."""
+        key = folder, wanted, doctests
+        if key not in self._collects:
+            patterns = _Patterns(wanted)
+            self._collects[key] = [path for path in self._python_files[folder] if _is_collected(path, patterns, doctests)]
+        return self._collects[key]
 
     def _targets(self, cwd: Path, settings: Settings, arguments: Arguments, found: Collection) -> list[str]:
         """The files and folders that the command line names, or that the configuration names for one that names none."""
@@ -345,9 +392,7 @@ class PytestReader:
         return _Patterns(settings.words("norecursedirs", _NOT_ENTERED)), frozenset(ignored), tuple(globs)
 
     def _is_environment(self, folder: str) -> bool:
-        if folder not in self._environments:
-            self._environments[folder] = (self.repo.root / folder / "pyvenv.cfg").is_file()
-        return self._environments[folder]
+        return self._listing.kind(os.path.join(self.repo.root, folder, "pyvenv.cfg")) == "file"
 
     def _first(self, targets: Sequence[str], highest: str) -> frozenset[str]:
         """The folders whose conftests are loaded at the start: that of each target, those above it up to *highest*, and ``test*`` directly below it."""

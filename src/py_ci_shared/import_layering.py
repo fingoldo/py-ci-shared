@@ -38,16 +38,21 @@ from __future__ import annotations
 import ast
 import fnmatch
 import logging
+import os
 import re
 import sys
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, Optional
 
+from ._core.folders import Listing
 from ._core.node_index import nodes_of
 from ._core.paths import display_root
-from ._core import DEFAULT_EXCLUDE, SourceError, iter_files, parse_source, read_source, relative_posix
-from ._core.source import text_lines
+from ._core import DEFAULT_EXCLUDE, ParsedFile, SourceError, iter_files, read_source, relative_posix
+from ._core.perfile import collected_over
+from ._core.source import resolve_cached, text_lines
+from ._core.visit_cache import facts_of_files
 
 __all__ = ["LayerRule", "assert_layering", "find_layering_violations"]
 
@@ -75,7 +80,7 @@ class LayerRule:
     advisory: bool = False
 
 
-def _repo_relative_target(importer: Path, raw: str, repo_root: Path, package_roots: dict[str, str]) -> "str | None":
+def _repo_relative_target(importer: Path, raw: str, repo_root: Path, package_roots: dict[str, str], disk: Listing) -> "str | None":
     """Resolve an import string to a repo-relative POSIX path, or None when it is external."""
     if raw.startswith("dart:") or raw.startswith("http"):
         return None
@@ -88,17 +93,16 @@ def _repo_relative_target(importer: Path, raw: str, repo_root: Path, package_roo
         return f"{root}/{tail}"
     if raw.startswith("."):
         try:
-            resolved = (importer.parent / raw).resolve()
-            return resolved.relative_to(repo_root.resolve()).as_posix()
+            return resolve_cached(importer.parent / raw).relative_to(resolve_cached(repo_root)).as_posix()
         except (ValueError, OSError) as exc:
             logger.debug("import target is outside the repo or unreadable: %s", type(exc).__name__)
             return None
     if "/" in raw and not raw.startswith("/"):
         # A bare relative path (Dart allows `import 'widgets/x.dart';` inside the same directory).
         candidate = importer.parent / raw
-        if candidate.exists():
+        if disk.kind(os.fspath(candidate)):
             try:
-                return candidate.resolve().relative_to(repo_root.resolve()).as_posix()
+                return resolve_cached(candidate).relative_to(resolve_cached(repo_root)).as_posix()
             except (ValueError, OSError) as exc:
                 logger.debug("import target is outside the repo or unreadable: %s", type(exc).__name__)
                 return None
@@ -142,12 +146,12 @@ def _strip_comments(text: str) -> str:
     return "".join(out)
 
 
-def _python_module_file(module: str, base_dirs: Sequence[Path]) -> "Path | None":
+def _python_module_file(module: str, base_dirs: Sequence[Path], disk: Listing) -> "Path | None":
     """The file a dotted *module* names under the first base dir holding it (``a/b.py`` or ``a/b/__init__.py``)."""
     parts = [part for part in module.split(".") if part]
     for base in base_dirs:
         for candidate in (base.joinpath(*parts).with_suffix(".py"), base.joinpath(*parts, "__init__.py")):
-            if parts and candidate.is_file():
+            if parts and disk.kind(os.fspath(candidate)) == "file":
                 return candidate
     return None
 
@@ -172,46 +176,77 @@ def _import_bases(path: Path, repo_root: Path, package_roots: "dict[str, str]", 
     return [repo_root, repo_root / "src"], module
 
 
-def _request_targets(bases: Sequence[Path], level: int, module: str, names: Sequence[str]) -> list[Path]:
+def _request_targets(bases: Sequence[Path], level: int, module: str, names: Sequence[str], disk: Listing) -> list[Path]:
     """The files one import request resolves to; none for a third-party or stdlib module."""
-    found = [f for f in (_python_module_file(f"{module}.{n}" if module else n, bases) for n in names) if f is not None]
+    found = [f for f in (_python_module_file(f"{module}.{n}" if module else n, bases, disk) for n in names) if f is not None]
     if found:
         return found
-    own = _python_module_file(module, bases) if module else next((b / "__init__.py" for b in bases if (b / "__init__.py").is_file()), None)
-    if own is None and not level and module and not any((b / module.split(".")[0]).exists() for b in bases):
+    inits = (base / "__init__.py" for base in bases)
+    own = _python_module_file(module, bases, disk) if module else next((path for path in inits if disk.kind(os.fspath(path)) == "file"), None)
+    if own is None and not level and module and not any(disk.kind(os.fspath(b / module.split(".")[0])) for b in bases):
         return []  # a third-party or stdlib module: not a path in this repository
     return [own if own is not None else bases[0].joinpath(*module.split(".")).with_suffix(".py")]
 
 
-def _python_targets(path: Path, repo_root: Path, package_roots: "dict[str, str]") -> Iterator[tuple[int, str]]:
+_Requests = list[tuple[int, list[tuple[int, str, list[str]]]]]  # (line, what it asks for) for each import statement
+
+
+def _python_requests(parsed: ParsedFile) -> "list[tuple[str, _Requests]]":
+    return [(parsed.rel, [(node.lineno, _import_requests(node)) for node in nodes_of(parsed.tree, ast.Import, ast.ImportFrom)])]
+
+
+def _python_targets(
+    path: Path, statements: "_Requests", repo_root: Path, package_roots: "dict[str, str]", disk: Listing, led: "dict[tuple[Any, ...], list[str]]"
+) -> Iterator[tuple[int, str]]:
     """``(line, repo-relative target)`` for every import in a Python file that resolves inside the repository: the
-    submodule an imported name is, when it is one, else the module imported from. Raises ``SourceError``."""
-    _source, tree = parse_source(path)
-    for node in nodes_of(tree, ast.Import, ast.ImportFrom):
+    submodule an imported name is, when it is one, else the module imported from. *led* keeps where a request led: thousands of files import the same modules."""
+    folder = os.fspath(path.parent)
+    for line, requests in statements:
         seen: set[str] = set()
-        for level, module, names in _import_requests(node):
-            bases, module = _import_bases(path, repo_root, package_roots, level, module)
-            for target in _request_targets(bases, level, module, names):
-                rel = relative_posix(target, repo_root)
+        for level, module, names in requests:
+            key = folder if level else "", level, module, *names
+            if key not in led:
+                bases, rest = _import_bases(path, repo_root, package_roots, level, module)
+                led[key] = [relative_posix(target, repo_root) for target in _request_targets(bases, level, rest, names, disk)]
+            for rel in led[key]:
                 if rel not in seen:
                     seen.add(rel)
-                    yield node.lineno, rel
+                    yield line, rel
 
 
-def _text_targets(path: Path, repo_root: Path, package_roots: "dict[str, str]") -> Iterator[tuple[int, str]]:
-    text = _strip_comments(read_source(path))
+def _text_requests(path: Path) -> "tuple[list[tuple[int, str]], Optional[tuple[int, str, str]]]":
+    """``([(line, quoted import)], None)`` of a file that is not Python, or no import and the reason why it cannot be read."""
+    try:
+        text = _strip_comments(read_source(path))
+    except SourceError as exc:
+        return [], (exc.line if exc.line is not None else 1, exc.kind, exc.message)
+    out: "list[tuple[int, str]]" = []
     for i, line in enumerate(text_lines(text), start=1):
-        raw = None
-        for pattern in _IMPORT_RES:
-            m = pattern.search(line)
-            if m:
-                raw = m.group(1)
-                break
-        if raw is None:
-            continue
-        target = _repo_relative_target(path, raw, repo_root, package_roots)
-        if target is not None:
-            yield i, target
+        match = next(filter(None, (pattern.search(line) for pattern in _IMPORT_RES)), None)
+        if match is not None:
+            out.append((i, match.group(1)))
+    return out, None
+
+
+def _targets_of(paths: "Sequence[Path]", repo_root: Path, package_roots: "dict[str, str]") -> "Iterator[tuple[list[tuple[int, str]], Optional[tuple[int, str, str]]]]":
+    """For each of *paths* its imports that lead into the repository, or the reason why they are not known. What a file asks for is remembered with the file;
+    where that leads is looked up anew, in one listing of the folders."""
+    disk = Listing()
+    led: "dict[tuple[Any, ...], list[str]]" = {}
+    python = [path for path in paths if path.suffix == ".py"]
+    requested, scan = collected_over(python, _python_requests, root=repo_root, min_files=0)
+    statements = dict(requested)
+    broken = {problem.rel: (problem.line or 1, problem.kind, problem.message) for problem in scan.unparsed}
+    texts = [path for path in paths if path.suffix != ".py"]
+    quoted = dict(zip(texts, facts_of_files(texts, _text_requests, repo_root)))
+    for path in paths:
+        if path in quoted:
+            lines, problem = quoted[path]
+            targets = ((line, _repo_relative_target(path, raw, repo_root, package_roots, disk)) for line, raw in lines)
+            yield [(line, target) for line, target in targets if target is not None], problem
+        else:
+            rel = relative_posix(path, repo_root)
+            yield list(_python_targets(path, statements.get(rel, []), repo_root, package_roots, disk, led)), broken.get(rel)
 
 
 def _rule_problems(rel: str, targets: Iterable[tuple[int, str]], applicable: Sequence[LayerRule]) -> list[str]:
@@ -248,24 +283,19 @@ def find_layering_violations(
     package_roots = dict(package_roots or {})
     rules = list(rules)
     problems: list[str] = []
-    examined = 0
-
+    judged: "list[tuple[Path, str, list[LayerRule]]]" = []
     for path in iter_files(repo_root, tuple(f"*{suffix}" for suffix in source_suffixes), exclude=DEFAULT_EXCLUDE | {".dart_tool"}):
         rel = relative_posix(path, repo_root)
         applicable = [r for r in rules if fnmatch.fnmatch(rel, r.from_glob)]
-        if not applicable:
-            continue
-        examined += 1
-        try:
-            targets = list(_python_targets(path, repo_root, package_roots) if path.suffix == ".py" else _text_targets(path, repo_root, package_roots))
-        except SourceError as exc:
-            if allow_unparsed:
-                continue
-            problems.append(
-                f"{rel}:{(exc.line if exc.line is not None else 1)}: cannot be {'parsed' if exc.kind == 'unparsable' else 'read'}, so its imports were not checked: {exc.message}"
-            )
-            continue
-        problems.extend(_rule_problems(rel, targets, applicable))
+        if applicable:
+            judged.append((path, rel, applicable))
+    for (_, rel, applicable), (targets, broken) in zip(judged, _targets_of([path for path, _, _ in judged], repo_root, package_roots)):
+        if broken is None:
+            problems.extend(_rule_problems(rel, targets, applicable))
+        elif not allow_unparsed:
+            line, kind, message = broken
+            problems.append(f"{rel}:{line}: cannot be {'parsed' if kind == 'unparsable' else 'read'}, so its imports were not checked: {message}")
+    examined = len(judged)
     if rules and examined < min_files:
         problems.append(
             f"no source file under {display_root(repo_root)} matched any rule's from_glob "

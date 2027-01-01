@@ -19,6 +19,7 @@ Usage::
 """
 
 from __future__ import annotations
+from ._core.node_index import nodes_of
 from ._core.scan import unparsed_listing
 
 import ast
@@ -27,7 +28,6 @@ from pathlib import Path
 from typing import Optional
 
 from ._core import DEFAULT_EXCLUDE, ScanResult, SourceProblem, module_of, package_of, relative_posix, resolve_relative
-from ._core.node_index import walk as _fast_walk
 from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.scan import ParsedFile
 
@@ -65,7 +65,7 @@ def _imports(tree: ast.AST, caller: str) -> Iterator[str]:
     helper of a public module; either way it is internal to ``pkg.a``). ``from pkg.a._core import X`` yields just
     ``pkg.a._core``: the reach is into the module, and the public name inside it adds nothing.
     """
-    for node in _fast_walk(tree):
+    for node in nodes_of(tree, ast.ImportFrom, ast.Import):
         if isinstance(node, ast.ImportFrom):
             module = resolve_relative(node.module, node.level, caller)
             if module is None:

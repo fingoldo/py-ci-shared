@@ -68,7 +68,7 @@ def _is_collection(operand: ast.expr) -> bool:
 
 def _text_literals(node: ast.Assert) -> Iterator[str]:
     """The string literal on the left of each membership test inside an assert (``"SELECT" in x``), unless the right operand is a collection."""
-    for sub in shared_walk(node.test):
+    for sub in nodes_of(node.test, ast.Compare):
         if isinstance(sub, ast.Compare) and isinstance(sub.left, ast.Constant) and isinstance(sub.left.value, str):
             for op, right in zip(sub.ops, sub.comparators):
                 if isinstance(op, (ast.In, ast.NotIn)) and not _is_collection(right):

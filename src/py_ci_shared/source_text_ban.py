@@ -39,7 +39,6 @@ from pathlib import Path
 from typing import Optional
 
 from ._core import ImportAliases, SourceError, parse_source, read_source
-from ._core.node_index import walk as _fast_walk
 from ._core.source import text_lines
 
 logger = logging.getLogger(__name__)
@@ -156,7 +155,7 @@ def _ast_offending(tree: ast.Module, lines: list[str], extra_patterns: tuple[re.
     code = _without_comments("\n".join(lines))
     py_names = _binds_python_source(code)
     hits: set[int] = set()
-    for node in _fast_walk(tree):
+    for node in nodes_of(tree, ast.Call):
         if not isinstance(node, ast.Call) or node.lineno in skip:
             continue
         if aliases.qualified_name(node) in _GETSOURCE_NAMES:

@@ -39,13 +39,14 @@ import re
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Finding, ImportAliases, nodes_of, walk
+from ._core import Finding, ImportAliases, nodes_of
 from ._core.markers import has_marker, own_lines
 from ._core.source import text_lines
 from ._core.node_index import parent_of
 from ._core.shared_helpers import assigned_names, constant_of, name_bindings
 from ._cuda_units import strip_comments
-from ._core.scan import by_line, findings_under
+from ._core.gate_scan import findings_under
+from ._core.scan import by_line
 from ._core import ParsedFile
 
 __all__ = ["MARKER", "RULE", "assert_cuda_tree_reduction_block", "find_cuda_tree_reduction_block"]
@@ -95,7 +96,7 @@ def _tree_kernels(tree: ast.Module) -> "set[str]":
 
 def _strings(node: ast.AST, tree: ast.Module) -> "set[str]":
     """The string literals in *node*, written in place or behind a name."""
-    literals = (constant_of(n, tree) for n in walk(node) if isinstance(n, (ast.Constant, ast.Name)))
+    literals = (constant_of(n, tree) for n in nodes_of(node, ast.Constant, ast.Name))
     return {literal.value for literal in literals if literal is not None and isinstance(literal.value, str)}
 
 
@@ -130,7 +131,7 @@ def _bound_kernels(values: "list[ast.AST]", functions: "dict[str, ast.AST]", tre
     names: "set[str]" = set()
     for value in values:
         names |= _strings(value, tree)
-        for node in walk(value):
+        for node in nodes_of(value, ast.Call):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in functions:
                 names |= _strings(functions[node.func.id], tree)
     return names & trees

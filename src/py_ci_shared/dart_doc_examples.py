@@ -26,12 +26,12 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple, Optional, Union
 
-from ._core import DEFAULT_EXCLUDE, Finding, ParsedFile, ScanResult, iter_files, relative_posix
+from ._core import DEFAULT_EXCLUDE, Finding, ScanResult, iter_files
 from ._core.inputs import find_program
 from ._core.source import text_lines
 from ._core.outcome import add_note
 from ._gate_run import enforce_findings
-from .comment_repo_paths import _EMPTY_TREE
+from ._gate_report import facts_of_texts, text_scan_result
 from .dart_library_reachability import GENERATED
 from .dart_scanners import GENERATED_MARKERS
 
@@ -161,19 +161,16 @@ def _is_generated(rel: str, text: str) -> bool:
 def _scan(
     root: Path, lib_dir: str, documents: Sequence[str], imports: Sequence[str], analyze: Analyze, use_git: Optional[bool]
 ) -> tuple[list[Finding], ScanResult, int]:
-    scan = ScanResult(root=root, min_files=0)
-    blocks: list[_Block] = []
     paths = [
         *iter_files(root / lib_dir, ("*.dart",), use_git=use_git),
         *iter_files(root, tuple(documents), exclude=DEFAULT_EXCLUDE | {_REPORTS}, use_git=use_git),
     ]
-    for path in dict.fromkeys(paths):
-        rel = relative_posix(path, root)
-        text = scan.text_of(path, rel)
-        if text is None or _is_generated(rel, text):
-            continue
-        scan.files.append(ParsedFile(path, rel, _EMPTY_TREE, ""))
-        blocks.extend(_blocks(rel, text.replace("\r\n", "\n")))
+    read, problems = facts_of_texts(
+        list(dict.fromkeys(paths)), lambda rel, text: None if _is_generated(rel, text) else list(_blocks(rel, text.replace("\r\n", "\n"))), root
+    )
+    written = [(rel, own) for rel, own in read if own is not None]
+    scan = text_scan_result(root, (rel for rel, _ in written), problems)
+    blocks = [block for _, own in written for block in own]
     if not blocks:
         return [], scan, 0
     above: dict[str, int] = {}

@@ -6,9 +6,10 @@ import ast
 from pathlib import Path
 from typing import Optional
 
+from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
 from .._core.shared_helpers import argument, name_bindings
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, _words
 
 __all__ = ["scan_table_header_row_drift"]
 
@@ -63,7 +64,7 @@ def _dictwriter_headers(fn: ast.AST, aliases: ImportAliases) -> "tuple[dict[str,
         names.setdefault(id(value), []).append(name)
     writers: "dict[str, _Header]" = {}
     anonymous: "list[_Header]" = []
-    for call in walk_nodes(fn):
+    for call in nodes_of(fn, ast.Call):
         if not (isinstance(call, ast.Call) and aliases.is_called(call, "DictWriter")):
             continue
         header = (_literal_str_list(argument(call, 1, "fieldnames")), call.lineno)
@@ -81,7 +82,7 @@ def _dictwriter_drifts(fn: ast.AST, aliases: ImportAliases) -> "list[tuple[int, 
         return []
     only = (list(writers.values()) + anonymous)[0] if len(writers) + len(anonymous) == 1 else None
     drifts: "list[tuple[int, set[str], set[str]]]" = []
-    for call in walk_nodes(fn):
+    for call in nodes_of(fn, ast.Call):
         if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "writerow" and call.args):
             continue
         receiver = call.func.value
@@ -101,7 +102,7 @@ def _dictwriter_drifts(fn: ast.AST, aliases: ImportAliases) -> "list[tuple[int, 
 def _unpaired_wide_fstrings(fn: ast.AST, min_fields: int) -> "tuple[int, list[int]] | None":
     """``(first line, sorted distinct field counts)`` when a function formats a wide table from
     two or more f-strings whose replacement-field counts disagree, else ``None``."""
-    wide = [(node, _format_field_count(node)) for node in walk_nodes(fn) if isinstance(node, ast.JoinedStr) and _format_field_count(node) >= min_fields]
+    wide = [(node, _format_field_count(node)) for node in nodes_of(fn, ast.JoinedStr) if isinstance(node, ast.JoinedStr) and _format_field_count(node) >= min_fields]
     counts = {count for _node, count in wide}
     if len(wide) >= 2 and len(counts) > 1:
         return min(node.lineno for node, _count in wide), sorted(counts)
@@ -127,18 +128,18 @@ def scan_table_header_row_drift(
     unpaired f-strings (a latent shape, correct until edited).
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         aliases = ImportAliases.from_tree(tree)
-        for fn in walk_tree(tree):
-            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
+        writers = "DictWriter" in _words(py, tree)
+        for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
 
-            for declared_line, header_only, row_only in _dictwriter_drifts(fn, aliases):
+            for declared_line, header_only, row_only in _dictwriter_drifts(fn, aliases) if writers else ():
                 findings.append(
                     Finding(
                         check="table_header_row_drift",
@@ -169,4 +170,6 @@ def scan_table_header_row_drift(
                         ),
                     )
                 )
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

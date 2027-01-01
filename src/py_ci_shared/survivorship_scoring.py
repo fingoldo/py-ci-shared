@@ -115,9 +115,9 @@ def _is_finite_mask(node: ast.expr, masks: set[str], aliases: ImportAliases) -> 
 
 def _finite_masks(func: ast.AST, aliases: ImportAliases) -> set[str]:
     """Names bound to a mask derived from ``isfinite(...)`` inside ``func``, following ``&`` and ``~``."""
-    pairs = [pair for node in _fast_walk(func) if isinstance(node, ASSIGNMENTS) for pair in assigned(node)]
+    pairs = [pair for node in nodes_of(func, *ASSIGNMENTS) if isinstance(node, ASSIGNMENTS) for pair in assigned(node)]
     stored = [(name.id, value) for target, value in pairs for name in target_parts(target) if isinstance(name, ast.Name)]  # `(rows,) = np.nonzero(keep)`
-    grown = [node for node in _fast_walk(func) if isinstance(node, ast.AugAssign) and isinstance(node.op, (ast.BitAnd, ast.BitOr))]
+    grown = [node for node in nodes_of(func, ast.AugAssign) if isinstance(node, ast.AugAssign) and isinstance(node.op, (ast.BitAnd, ast.BitOr))]
     stored += [(node.target.id, node.value) for node in grown if isinstance(node.target, ast.Name)]  # `keep &= np.isfinite(pred)`
     masks: set[str] = set()
     while True:
@@ -139,7 +139,7 @@ def _masked_arg(node: ast.expr, masks: set[str], aliases: ImportAliases) -> str 
 
 def _has_remedy(func: ast.AST) -> bool:
     """True when the function fills the dropped rows or reports how many there were. A docstring that says so is no evidence."""
-    prose = {id(node.value) for node in _fast_walk(func) if isinstance(node, ast.Expr)}
+    prose = {id(node.value) for node in nodes_of(func, ast.Expr) if isinstance(node, ast.Expr)}
     for node in _fast_walk(func):
         name = None
         if isinstance(node, ast.Name):
@@ -153,18 +153,25 @@ def _has_remedy(func: ast.AST) -> bool:
     return False
 
 
+def _scores_a_part(call: ast.Call) -> bool:
+    """Whether the first two arguments of *call* are indexed, ``metric(y[...], pred[...])``: a masked argument is (:func:`_masked_arg`)."""
+    return len(call.args) >= 2 and isinstance(call.args[0], ast.Subscript) and isinstance(call.args[1], ast.Subscript)
+
+
 def _find(parsed: Iterable[ParsedFile], metric_names: Sequence[str] | frozenset[str]) -> list[SurvivorshipScore]:
     metrics = frozenset(metric_names)
     out: list[SurvivorshipScore] = []
     for f in parsed:
         tree, rel, aliases = f.tree, f.rel, ImportAliases.from_tree(f.tree)
-        for func in (n for n in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef)):
-            masks = _finite_masks(func, aliases)
-            if _has_remedy(func):
+        scored = {id(node) for node in nodes_of(tree, ast.Call) if _scores_a_part(node) and aliases.is_called(node, metrics)}
+        if not scored:
+            continue  # asked first: the masks and the remedies of a function matter only when it scores a part of its rows
+        for func in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
+            calls = [node for node in nodes_of(func, ast.Call) if isinstance(node, ast.Call) and id(node) in scored]
+            if not calls or _has_remedy(func):
                 continue
-            for node in _fast_walk(func):
-                if not (isinstance(node, ast.Call) and aliases.is_called(node, metrics) and len(node.args) >= 2):
-                    continue
+            masks = _finite_masks(func, aliases)
+            for node in calls:
                 first, second = _masked_arg(node.args[0], masks, aliases), _masked_arg(node.args[1], masks, aliases)
                 if first is not None and second is not None:
                     out.append(SurvivorshipScore(rel, func.name, node.lineno, aliases.called(node) or "?", first))

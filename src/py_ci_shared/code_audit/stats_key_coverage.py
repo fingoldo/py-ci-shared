@@ -6,8 +6,9 @@ import ast
 from pathlib import Path
 from typing import Optional
 
+from .._core.node_index import nodes_of
 from .._core.shared_helpers import ASSIGNMENTS, assigned, bindings, constant_of
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, _subscript_index, walk_nodes
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, _subscript_index
 
 __all__ = ["scan_stats_key_coverage"]
 
@@ -87,7 +88,7 @@ def _written_by_read_modify_write(node: ast.AST, attr: str, written: _Written) -
         return
     for store, value in assigned(node):
         if isinstance(store, ast.Subscript) and _is_counter_attribute(store.value) == attr:
-            for sub in walk_nodes(value):
+            for sub in nodes_of(value, ast.Call):
                 if (
                     isinstance(sub, ast.Call)
                     and isinstance(sub.func, ast.Attribute)
@@ -116,7 +117,7 @@ def _written_keys(cls: ast.ClassDef, attr: str, tree: ast.Module) -> dict[str, i
     # this rule's only false positives. `+=`, `.get(k, 0) + n`, `.setdefault(k, ...)` and an
     # increment helper all ACCUMULATE, which is where "cumulative since process start while its
     # siblings are per-cycle" comes from.
-    for node in walk_nodes(cls):
+    for node in nodes_of(cls, ast.AugAssign, ast.Call, *ASSIGNMENTS):
         _written_by_augassign(node, attr, written)
         # `self.stats[k] = self.stats.get(k, 0) + n` -- a read-modify-write, so it accumulates.
         _written_by_read_modify_write(node, attr, written)
@@ -158,15 +159,16 @@ def scan_stats_key_coverage(
     declaring_method: dict[str, str] = {}
     writes: list[tuple[str, str, str, int, str]] = []  # (attr, key, file, line, class)
 
-    for py in _iter_py_files(root, exclude_dirs):
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
-        rel = py.relative_to(root).as_posix()
+            return
+        rel = _rel(py, root)
 
-        for cls in walk_tree(tree):
-            if isinstance(cls, ast.ClassDef):
-                _record_class(cls, rel, tree, declared, declaring_method, writes)
+        for cls in nodes_of(tree, ast.ClassDef):
+            _record_class(cls, rel, tree, declared, declaring_method, writes)
+
+    each_py_file(root, exclude_dirs, visit)
 
     findings: list[Finding] = []
     for attr, key, rel, line, cls_name in sorted(writes, key=lambda w: (w[2], w[3])):

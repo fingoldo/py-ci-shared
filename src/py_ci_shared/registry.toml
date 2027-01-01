@@ -1052,6 +1052,13 @@ since = "1.17.0"
 summary = "A pattern-matching gate must prove it still looks at something, and still matches it"
 
 [[gate]]
+name = "gate_rules"
+kind = "gate"
+entries = ["assert_gate_rules"]
+since = "1.23.34"
+summary = "The gates that a repository writes itself keep the rules of this package; the pytest plugin runs it by itself"
+
+[[gate]]
 name = "git_changed_lines"
 kind = "library"
 since = "1.4.0"

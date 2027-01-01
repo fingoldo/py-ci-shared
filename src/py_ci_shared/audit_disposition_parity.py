@@ -35,11 +35,15 @@ Usage::
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Iterable, Sequence
 from pathlib import Path
+from typing import Union
 
 from ._core import SourceReadError, read_source
+from ._core.folders import Listing
+from ._core.visit_cache import facts_of_files
 
 __all__ = ["assert_dispositions_name_real_artefacts", "find_unsupported_dispositions", "parse_disposition"]
 
@@ -127,7 +131,7 @@ def _migration_numbers(text: str) -> set[str]:
 
 
 def _claim_problems(
-    where: str, verdict: str, text: str, ignored: set[str], roots: Sequence[Path], migration_prefixes: set[str], migrations_name: str
+    where: str, verdict: str, text: str, ignored: set[str], roots: Sequence[Path], migration_prefixes: set[str], migrations_name: str, there: Listing
 ) -> list[str]:
     """Problems for one assertive disposition at *where* (``file:line``): artefacts and migrations it names that are absent."""
     problems: list[str] = []
@@ -140,7 +144,7 @@ def _claim_problems(
                 f"the repository, so this check cannot verify it. Name the repository path, or list it in ignore_paths."
             )
             continue
-        if any((root / artefact).exists() for root in roots):
+        if any(there.kind(os.fspath(root / artefact)) for root in roots):
             continue
         problems.append(
             f"{where}: disposition says {verdict} and names `{artefact}`, "
@@ -160,7 +164,7 @@ _TEST_CITED_VERDICTS = frozenset({"FIXED"})
 _TEST_PATH_RE = re.compile(r"(?<![\w/])(?:tests?/[\w./\-]+\.py|test_[\w]+\.py)(?![\w])")
 
 
-def _test_citation_problems(where: str, verdict: str, text: str, roots: Sequence[Path]) -> list[str]:
+def _test_citation_problems(where: str, verdict: str, text: str, roots: Sequence[Path], there: Listing) -> list[str]:
     """Problems for a fix disposition (``require_test_citation``): it must name a test file, and that file must exist."""
     cited = {m.replace("\\", "/") for m in _TEST_PATH_RE.findall(text)}
     if not cited:
@@ -170,38 +174,41 @@ def _test_citation_problems(where: str, verdict: str, text: str, roots: Sequence
                 f"test pins it: cite the test path (tests/...py) in the disposition."
             )
         ]
-    if any(any((root / path).exists() or (root / path.split("/", 1)[-1]).exists() for root in roots) for path in cited):
+    if any(there.kind(os.fspath(root / name)) for path in cited for root in roots for name in (path, path.split("/", 1)[-1])):
         return []
     return [f"{where}: disposition says {verdict} and cites test {sorted(cited)[0]!r}, which does not exist under the repository."]
 
 
+def _dispositions(path: Path) -> "Union[list[tuple[int, str, str]], str]":
+    """``(line, verdict, text)`` of every disposition in one audit file, or why the file cannot be read."""
+    try:
+        lines = read_source(path).splitlines()
+    except SourceReadError as exc:  # best-effort: the problem is reported to the caller as a finding
+        return exc.message
+    return [(lineno, *parsed) for lineno, line in enumerate(lines, start=1) if (parsed := parse_disposition(line)) is not None]
+
+
 def _file_problems(
     path: Path,
+    dispositions: "Union[list[tuple[int, str, str]], str]",
     assertive: set[str],
     ignored: set[str],
     roots: Sequence[Path],
     migration_prefixes: set[str],
     migrations_name: str,
+    there: Listing,
     require_test_citation: bool = False,
 ) -> tuple[list[str], int]:
     """``(problems, dispositions seen)`` for one audit file; an unreadable file is itself a problem."""
-    try:
-        lines = read_source(path).splitlines()
-    except SourceReadError as exc:  # best-effort: the problem is reported to the caller as a finding
-        return [f"{path.name}: could not be read, so its dispositions were not checked: {exc.message}"], 0
+    if isinstance(dispositions, str):
+        return [f"{path.name}: could not be read, so its dispositions were not checked: {dispositions}"], 0
     problems: list[str] = []
-    seen = 0
-    for lineno, line in enumerate(lines, start=1):
-        parsed = parse_disposition(line)
-        if parsed is None:
-            continue
-        seen += 1
-        verdict, text = parsed
+    for lineno, verdict, text in dispositions:
         if verdict in assertive:
-            problems.extend(_claim_problems(f"{path.name}:{lineno}", verdict, text, ignored, roots, migration_prefixes, migrations_name))
+            problems.extend(_claim_problems(f"{path.name}:{lineno}", verdict, text, ignored, roots, migration_prefixes, migrations_name, there))
             if require_test_citation and verdict in _TEST_CITED_VERDICTS:
-                problems.extend(_test_citation_problems(f"{path.name}:{lineno}", verdict, text, roots))
-    return problems, seen
+                problems.extend(_test_citation_problems(f"{path.name}:{lineno}", verdict, text, roots, there))
+    return problems, len(dispositions)
 
 
 def find_unsupported_dispositions(
@@ -236,9 +243,10 @@ def find_unsupported_dispositions(
     # A file whose findings are ALL deferred is normal, while a run where no line matches the
     # disposition shape at all means this check is reading the wrong format and would pass everything.
     seen_any = 0
-    for path in files:
+    there = Listing()
+    for path, told in zip(files, facts_of_files(files, _dispositions, audit_dir)):
         file_problems, seen = _file_problems(
-            path, assertive, ignored, (repo_root, *search_roots), migration_prefixes, migrations_dir.name, require_test_citation
+            path, told, assertive, ignored, (repo_root, *search_roots), migration_prefixes, migrations_dir.name, there, require_test_citation
         )
         problems.extend(file_problems)
         seen_any += seen

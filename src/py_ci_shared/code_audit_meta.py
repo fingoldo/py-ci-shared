@@ -50,6 +50,7 @@ from typing import TYPE_CHECKING, Any
 from ._core.outcome import refreshed_skip
 from ._core import BaselineGrowthError, EmptyScanError, dump_json, load_json, refresh_requested, write_ratchet
 from ._core.source import text_lines
+from ._core.visit_cache import facts_of_files
 from ._core.refresh import refresh_option_registrar
 
 if TYPE_CHECKING:
@@ -159,20 +160,27 @@ def repo_consumer_roots(root: Path) -> list[Path]:
     return []
 
 
-def _exempt_by_marker(root: Path, f: "Finding") -> bool:
-    """Whether the finding's own line carries a valid ``# audit-exempt: <check> -- <reason>`` marker.
+def _marked_lines(path: Path) -> "dict[int, str]":
+    """The lines of a file that name the marker, by their number: in nearly every file none."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        log.warning("cannot read %s to check its audit-exempt markers (%s); the finding stays", path.name, type(exc).__name__)
+        return {}
+    return {number: line for number, line in enumerate(text_lines(text), 1) if "audit-exempt" in line} if "audit-exempt" in text else {}
+
+
+def _without_exempted(root: Path, findings: "list[Finding]") -> "list[Finding]":
+    """The *findings* whose own line carries no valid ``# audit-exempt: <check> -- <reason>`` marker.
 
     A reasoned, in-place exemption: the decision lives beside the code it excuses, so it is not a baseline entry
-    that can only be carried forward. An unreadable file is not exempt.
+    that can only be carried forward. A finding in an unreadable file stays.
     """
     from .code_audit import is_line_exempt
 
-    try:
-        lines = text_lines((root / f.file).read_text(encoding="utf-8", errors="replace"))
-    except OSError as exc:
-        log.warning("cannot read %s to check its audit-exempt markers (%s); the finding stays", f.file, type(exc).__name__)
-        return False
-    return is_line_exempt(lines, f.line, f.check)
+    names = list(dict.fromkeys(f.file for f in findings))
+    marked = dict(zip(names, facts_of_files([root / name for name in names], _marked_lines, root)))
+    return [f for f in findings if f.line not in marked[f.file] or not is_line_exempt([marked[f.file][f.line]], 1, f.check)]
 
 
 def _run_scanners(
@@ -213,11 +221,63 @@ def _refresh_code_audit_baseline(baseline_path: Path, current_keys: set[str], re
     refreshed_skip(f"code-audit baseline refreshed at {baseline_path.name} " f"({len(current_keys)} existing finding(s))")
 
 
-def _scanners_run(*_: Any, checks: "list[str] | None" = None, **__: Any) -> int:
-    """The weight of a call in a shared pass that is split over workers: a scanner takes a little less time than a gate."""
-    from .code_audit import get_scanners
+_WHOLE = (1, 1)
 
-    return max(1, round(0.85 * len(checks if checks is not None else get_scanners())))
+
+def _checks_of(part: "tuple[int, int]", checks: "list[str] | None") -> "list[str] | None":
+    """The names of the scanners that *part*, ``(number, of how many)``, runs: every so-manyth one of those that run at all."""
+    from .code_audit import registry
+
+    number, count = part
+    if not 1 <= number <= count:
+        raise ValueError(f"part={part!r}: expected (number, count) with 1 <= number <= count, such as (1, 3)")
+    return checks if count == 1 else sorted(registry._select_scanners(checks))[number - 1 :: count]
+
+
+def _entries_of(part: "tuple[int, int]", checks: "list[str] | None", entries: "set[str]") -> "set[str]":
+    """Those of the baseline's *entries* that *part* judges. The first part has also the ones that no scanner of this run can report."""
+    from .code_audit import registry
+
+    if part == _WHOLE:
+        return entries
+    everyone, own = set(registry._select_scanners(checks)), set(_checks_of(part, checks) or ())
+    scanner = {entry: registry.resolve_check(entry.partition("::")[0]) for entry in entries}
+    return {entry for entry in entries if scanner[entry] in own or (part[0] == 1 and scanner[entry] not in everyone)}
+
+
+def _part_to_run(part: "tuple[int, int]", refresh: bool) -> "tuple[int, int]":
+    """*part*, but for a refresh the first one does it all and the others are skipped: the parts share one baseline file."""
+    if not refresh or part == _WHOLE:
+        return part
+    if part[0] > 1:
+        refreshed_skip("the code-audit baseline is refreshed by the first part")
+    return _WHOLE
+
+
+def _scanners_run(*_: Any, checks: "list[str] | None" = None, part: "tuple[int, int]" = _WHOLE, **__: Any) -> int:
+    """The weight of a call in a shared pass that is split over workers: a scanner takes a little less time than a gate."""
+    from .code_audit import registry
+
+    own = _checks_of(part, checks)  # a name that is no scanner is reported by the run, not here
+    return max(1, round(0.85 * len(registry._select_scanners(None) if own is None else own)))
+
+
+def _current_findings(
+    root: Path, checks: "list[str] | None", part: "tuple[int, int]", exclude_dirs: frozenset[str], consumer_roots: Iterable[Path]
+) -> "list[Finding]":
+    """What the scanners of *part* find, without the exempted lines; the test fails when one of them raised."""
+    import pytest
+
+    current, failed = _run_scanners(root, _checks_of(part, checks), exclude_dirs, consumer_roots)
+    if failed:
+        # A scanner that raised has no findings to report, so an empty list from it is not a clean result (audit S-01).
+        pytest.fail(
+            "code-audit scanners raised, so their findings are unknown:\n  " + "\n  ".join(f"{name}: {err}" for name, err in sorted(failed.items())),
+            pytrace=False,
+        )
+    if part[0] > 1:
+        current = [f for f in current if f.check != "unparsable"]  # every part sees such a file, the first one reports it
+    return _without_exempted(root, current)
 
 
 def assert_no_new_code_audit_findings(
@@ -229,6 +289,7 @@ def assert_no_new_code_audit_findings(
     fail_on_drained: bool = True,
     consumer_roots: Iterable[Path] | None = None,
     min_files: int = 1,
+    part: "tuple[int, int]" = _WHOLE,
 ) -> None:
     """Run ``py_ci_shared.code_audit.run_all()`` against ``root`` and either
     rewrite ``baseline_path`` (a refresh was requested: ``--refresh-code-audit-baseline``,
@@ -261,6 +322,8 @@ def assert_no_new_code_audit_findings(
             import or access counts as used by the possibly_dead_import check. ``None`` (the default) derives them
             with :func:`repo_consumer_roots`; ``[]`` disables that.
         min_files: the fewest Python files that ``root`` may hold; with fewer the test fails, also when a refresh was asked for.
+        part: ``(number, count)``: run only that share of the scanners and judge only its entries of the baseline. With one test for each of the *count* parts,
+            pytest-xdist can give them to different workers. A refresh is done by the first part, which then runs every scanner; the others are skipped.
 
     A file that cannot be parsed is a finding (check ``unparsable``). A file that git ignores is not read, so a scratch file
     does not make this test red on one machine only.
@@ -271,19 +334,15 @@ def assert_no_new_code_audit_findings(
     _check_floor(root, merged_exclude, min_files)
     if consumer_roots is None:
         consumer_roots = repo_consumer_roots(root)
-    current, failed = _run_scanners(root, checks, merged_exclude, consumer_roots)
-    current = [f for f in current if not _exempt_by_marker(root, f)]
-    if failed:
-        # A scanner that raised has no findings to report, so an empty list from it is not a clean result (audit S-01).
-        pytest.fail(
-            "code-audit scanners raised, so their findings are unknown:\n  " + "\n  ".join(f"{name}: {err}" for name, err in sorted(failed.items())),
-            pytrace=False,
-        )
+    _checks_of(part, checks)  # refuses a part that does not exist, before anything is skipped
+    refresh = refresh_requested(REFRESH_FLAG, request)
+    part = _part_to_run(part, refresh)
+    current = _current_findings(root, checks, part, merged_exclude, consumer_roots)
     keyed = _keys(current)
     current_by_key = {k: f for f, k in keyed}
     current_keys = set(current_by_key)
 
-    if refresh_requested(REFRESH_FLAG, request):
+    if refresh:
         _refresh_code_audit_baseline(baseline_path, current_keys, request)
     if not baseline_path.exists():
         pytest.fail(
@@ -292,7 +351,7 @@ def assert_no_new_code_audit_findings(
             f"(or PY_CI_SHARED_REFRESH=code-audit) and commit it."
         )
 
-    baseline = set(load_json(baseline_path))
+    baseline = _entries_of(part, checks, set(load_json(baseline_path)))
 
     # Transitional: a baseline written before the key format changed holds
     # ``check::file:line`` entries, which match nothing under the new scheme. Without

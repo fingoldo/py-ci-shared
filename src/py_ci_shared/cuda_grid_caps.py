@@ -42,7 +42,8 @@ from ._core import Baseline, Finding, ImportAliases, nodes_of, walk
 from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import ASSIGNMENTS, assigned_names, value_behind
 from ._cuda_units import int_literal, launch_block
-from ._core.scan import by_line, findings_under
+from ._core.gate_scan import findings_under
+from ._core.scan import by_line
 from ._core import ParsedFile
 from ._core.shared_helpers import identifiers_in
 
@@ -94,7 +95,7 @@ class _Module:
     def note_launched(self, exprs: "Iterable[ast.AST]") -> None:
         """Remember the constants that the grid *exprs* name; a parameter or a local of the same name is another value."""
         names = ImportAliases.from_tree(self.tree, scoped=True)
-        self.launched.update(id(names.value_of(n)) for expr in exprs for n in walk(expr) if isinstance(n, ast.Name))
+        self.launched.update(id(names.value_of(n)) for expr in exprs for n in nodes_of(expr, ast.Name))
 
     def is_marked(self, *nodes: ast.AST) -> bool:
         return any(has_marker(self.lines, MARKER, *own_lines(node)) for node in nodes)
@@ -109,7 +110,7 @@ def _cap(node: ast.AST) -> Optional[int]:
 def _min_caps(expr: ast.AST, tree: ast.Module, skip: "set[str]") -> "list[tuple[int, ast.Call, ast.expr]]":
     """``(cap, min call, the literal)`` for each ``min(...)`` in *expr* with a cap among its operands; a name in *skip* is no cap."""
     out = []
-    for node in walk(expr):
+    for node in nodes_of(expr, ast.Call):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "min" and len(node.args) >= 2:
             for arg in node.args:
                 literal = value_behind(arg, tree)
@@ -136,7 +137,7 @@ class _Function:
         for _ in range(_HOPS):
             nxt: "list[tuple[ast.AST, ast.AST]]" = []
             for sub, _owner in frontier:
-                for name in {n.id for n in walk(sub) if isinstance(n, ast.Name)} - seen - skip:
+                for name in {n.id for n in nodes_of(sub, ast.Name) if isinstance(n, ast.Name)} - seen - skip:
                     seen.add(name)
                     for value, stmt in self.assigns.get(name, []):
                         nxt.append((value, stmt))
@@ -149,13 +150,13 @@ def _block_and_range_names(call: ast.Call, fn_node: "Optional[ast.AST]") -> "set
     names: "set[str]" = set()
     func = call.func
     if isinstance(func, ast.Subscript) and isinstance(func.slice, ast.Tuple) and len(func.slice.elts) >= 2:
-        names |= {n.id for n in walk(func.slice.elts[1]) if isinstance(n, ast.Name)}
+        names |= {n.id for n in nodes_of(func.slice.elts[1], ast.Name) if isinstance(n, ast.Name)}
     elif len(call.args) > 1:
-        names |= {n.id for n in walk(call.args[1]) if isinstance(n, ast.Name)}
+        names |= {n.id for n in nodes_of(call.args[1], ast.Name) if isinstance(n, ast.Name)}
     if fn_node is not None:
         for node in nodes_of(fn_node, ast.Call):
             if isinstance(node.func, ast.Name) and node.func.id == "range":
-                names |= {n.id for arg in node.args for n in walk(arg) if isinstance(n, ast.Name)}
+                names |= {n.id for arg in node.args for n in nodes_of(arg, ast.Name) if isinstance(n, ast.Name)}
     return names
 
 

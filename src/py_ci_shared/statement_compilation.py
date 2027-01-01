@@ -24,13 +24,15 @@ or a module/class ``pytestmark``); and a patch whose replacement is an autospec 
 from __future__ import annotations
 
 import ast
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import ImportAliases, ScanResult, scan_python
+from ._core.node_index import nodes_of
+from ._core import ImportAliases, ParsedFile
 from ._core.node_index import walk as _fast_walk
 from ._core.node_index import dotted_chain
+from ._core.perfile import collected_over
 from ._core.shared_helpers import argument, assigned_names
 
 __all__ = [
@@ -138,15 +140,32 @@ def _enclosing_marked(tree: ast.Module) -> set[int]:
     if _pytestmark_is_routing(tree.body):
         return set(range(1, max((getattr(n, "end_lineno", 0) or 0) for n in _fast_walk(tree)) + 2))
     covered: set[int] = set()
-    for node in _fast_walk(tree):
+    for node in nodes_of(tree, *_Marked):
         if isinstance(node, _Marked) and _routing_marked(node):
             start = min([node.lineno, *(d.lineno for d in node.decorator_list)])
             covered |= set(range(start, (node.end_lineno or node.lineno) + 1))
     return covered
 
 
-def _scan(test_files: Iterable[Path], root: Path, min_files: int) -> ScanResult:
-    return scan_python([Path(p) for p in test_files], root=root, min_files=min_files)
+def _mocked_in(parsed: ParsedFile, constructors: frozenset[str], wanted: Optional[tuple[str, ...]], excluded: tuple[str, ...]) -> Iterator[str]:
+    """The problems of one test file."""
+    aliases = ImportAliases.from_tree(parsed.tree)
+    marked = _enclosing_marked(parsed.tree)
+    for node in nodes_of(parsed.tree, ast.Call):
+        if not _is_patch_call(node, aliases):
+            continue
+        target = _target(node)
+        name = target.rsplit(".", 1)[-1]
+        if name not in constructors or node.lineno in marked or _is_autospecced(node) or _is_method_target(target):
+            continue
+        if target.startswith(excluded) or (wanted is not None and not target.startswith(wanted)):
+            continue
+        yield (
+            f"{parsed.rel}:{node.lineno}: patches the statement constructor `{name}`, so no statement is built and "
+            f"nothing is compiled: the test passes against SQL the database would reject. Patch the session or "
+            f"the engine and assert on the compiled statement, or mark the test @pytest.mark.routing if it is "
+            f"only about which path was chosen."
+        )
 
 
 def find_mocked_statement_constructors(
@@ -165,33 +184,17 @@ def find_mocked_statement_constructors(
     "sqlalchemy.")``); *excluded_prefixes* drops targets under modules that are not SQL at all. A file that cannot be
     read or parsed is reported, and so is a corpus where fewer than *min_files* files parsed.
     """
-    scan = _scan(test_files, root, min_files)
+    wanted = tuple(module_prefixes) if module_prefixes is not None else None
+    excluded = tuple(excluded_prefixes)
+    mocked, scan = collected_over(
+        [Path(p) for p in test_files], lambda parsed: _mocked_in(parsed, constructors, wanted, excluded), root=root, min_files=min_files
+    )
     problems = [f"{p.rel}:{p.line}: {p.kind}: {p.message} - not checked" for p in (() if allow_unparsed else scan.unparsed)]
     try:
         scan.check_floor()
     except AssertionError as exc:
         problems.append(str(exc))
-    wanted = tuple(module_prefixes) if module_prefixes is not None else None
-    excluded = tuple(excluded_prefixes)
-    for parsed in scan:
-        aliases = ImportAliases.from_tree(parsed.tree)
-        marked = _enclosing_marked(parsed.tree)
-        for node in _fast_walk(parsed.tree):
-            if not isinstance(node, ast.Call) or not _is_patch_call(node, aliases):
-                continue
-            target = _target(node)
-            name = target.rsplit(".", 1)[-1]
-            if name not in constructors or node.lineno in marked or _is_autospecced(node) or _is_method_target(target):
-                continue
-            if target.startswith(excluded) or (wanted is not None and not target.startswith(wanted)):
-                continue
-            problems.append(
-                f"{parsed.rel}:{node.lineno}: patches the statement constructor `{name}`, so no statement is built and "
-                f"nothing is compiled: the test passes against SQL the database would reject. Patch the session or "
-                f"the engine and assert on the compiled statement, or mark the test @pytest.mark.routing if it is "
-                f"only about which path was chosen."
-            )
-    return problems
+    return problems + mocked
 
 
 def assert_no_mocked_statement_constructors(test_files: Iterable[Path], root: Path, *, min_files: int = 1, allow_unparsed: bool = False, **kwargs: Any) -> None:

@@ -58,14 +58,17 @@ import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Optional, Union
+from typing import Callable, Optional, Union
 
 from ._core.node_index import nodes_of
+from ._core.source import resolve_cached
 from ._core.corpus import iter_files_pruned
 from ._core.node_index import docstring_ids
-from ._core import Baseline, CorpusError, Finding, ImportAliases, ParsedFile, ScanResult, parse_file, read_source, scan_python
+from ._core import Baseline, CorpusError, Finding, ImportAliases, ParsedFile, ScanResult, parse_file, read_source
 from ._core import walk as shared_walk
 from ._core.gate_contract import check_scan
+from ._core.perfile import CheckedScan, collected_over
+from ._core.documents import yaml_of
 from .marker_runner_coverage import expression_selects, keyword_selects
 from .marker_runner_coverage import runners as _pytest_runners
 
@@ -286,7 +289,7 @@ def _commands(path: Path) -> list[tuple[str, str]]:
     import yaml
 
     try:
-        data = yaml.safe_load(read_source(path)) or {}
+        data = yaml_of(read_source(path)) or {}
     except yaml.YAMLError as exc:
         raise CorpusError(f"{path}: not valid YAML ({type(exc).__name__}), so the gate cannot tell what runs the tests") from None
     if not isinstance(data, dict) or not ("repos" in data or "jobs" in data):
@@ -337,22 +340,20 @@ def _guarded_dirs(roots: Sequence[Path], repo_root: Path, guards: frozenset[str]
     Such a guard refuses the whole session before collection when a database URL names production, so every test file below
     that directory reaches only databases the guard let through. A guard called outside a ``pytest_*`` function, or never
     called, guards nothing: the hook is what stops the session."""
-    dirs: set[str] = set()
     if not guards:
-        return dirs
-    for root in roots:
-        for conftest in iter_files_pruned(Path(root), ("conftest.py",)):
-            if conftest.name != "conftest.py":
-                continue
-            tree = parse_file(conftest)
-            aliases = ImportAliases.from_tree(tree)
-            for node in shared_walk(tree):
-                if not (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("pytest_")):
-                    continue
-                if any(isinstance(c, ast.Call) and aliases.is_called(c, guards) for c in shared_walk(node)):
-                    rel = conftest.resolve().relative_to(repo_root.resolve()).as_posix()
-                    dirs.add(posixpath.dirname(rel))
-    return dirs
+        return set()
+    conftests = [path for root in roots for path in iter_files_pruned(Path(root), ("conftest.py",)) if path.name == "conftest.py"]
+    guarding, scan = collected_over(conftests, lambda parsed: [parsed.path] if _refuses(parsed.tree, guards) else [], min_files=0)
+    for problem in scan.unparsed:
+        parse_file(problem.path)  # raises what is wrong with it
+    return {posixpath.dirname(resolve_cached(conftest).relative_to(resolve_cached(repo_root)).as_posix()) for conftest in guarding}
+
+
+def _refuses(tree: ast.Module, guards: frozenset[str]) -> bool:
+    """Whether a ``pytest_*`` hook of a conftest calls one of *guards*."""
+    aliases = ImportAliases.from_tree(tree)
+    hooks = (node for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef) if node.name.startswith("pytest_"))
+    return any(isinstance(call, ast.Call) and aliases.is_called(call, guards) for hook in hooks for call in shared_walk(hook))
 
 
 def _guarded(rel: str, dirs: set[str]) -> bool:
@@ -376,21 +377,26 @@ def _names(entry: _Entry, file: str, markers: "set[str]") -> bool:
 # the gate
 
 
-def _merged_scan(roots: Sequence[Path], *, min_files: int, allow_unparsed: bool, use_git: Optional[bool]) -> ScanResult:
-    merged = ScanResult(root=None, min_files=min_files)
+_Found = list[tuple[Path, _Facts]]
+
+
+def _destructive_files(roots: Sequence[Path], of_file: "Callable[[ParsedFile], _Found]", use_git: Optional[bool]) -> "tuple[_Found, ScanResult]":
+    """What *of_file* gives for the test files under each of *roots*, and one scan that counts all of them."""
+    found: _Found = []
+    merged = CheckedScan(root=None)
     for root in roots:
-        part = scan_python(root, min_files=0, patterns=TEST_PATTERNS, use_git=use_git)
-        merged.files.extend(part.files)
+        of_root, part = collected_over(root, of_file, min_files=0, patterns=TEST_PATTERNS, use_git=use_git)
+        found.extend(of_root)
+        merged.checked += part.parsed_count
         merged.unparsed.extend(part.unparsed)
-    check_scan(merged, min_files=min_files, allow_unparsed=allow_unparsed)
-    return merged
+    return found, merged
 
 
-def _repo_relative(parsed: ParsedFile, repo_root: Path) -> str:
+def _repo_relative(path: Path, repo_root: Path) -> str:
     try:
-        return parsed.path.resolve().relative_to(repo_root.resolve()).as_posix()
+        return resolve_cached(path).relative_to(resolve_cached(repo_root)).as_posix()
     except ValueError:
-        raise CorpusError(f"{parsed.path} is not under repo_root {repo_root}; pass the repository root that holds the hook configs") from None
+        raise CorpusError(f"{path} is not under repo_root {repo_root}; pass the repository root that holds the hook configs") from None
 
 
 def _allow_key(rel: str, allow: Mapping[str, str]) -> Optional[str]:
@@ -474,28 +480,24 @@ def find_destructive_tests_throwaway_only(
     allow_runners = _reasoned(allow_runners, "allow_runners", "what disposable server that step starts")
     roots = [Path(tests_root)] if isinstance(tests_root, (str, Path)) else [Path(r) for r in tests_root]
     root_path = _resolve_root(hook_config_paths, repo_root)
-    scan = _merged_scan(roots, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)
+    names = {"accessors": throwaway_accessors, "forbidden": forbidden_accessors, "markers": db_markers, "connects": connect_calls}
+    settings = {role: frozenset(given) for role, given in names.items()}
+    env_pattern = re.compile(forbidden_env_pattern)
+
+    def of_file(parsed: ParsedFile) -> _Found:
+        facts = _facts(parsed, **settings, env_pattern=env_pattern)
+        return [(parsed.path, facts)] if facts.destructive else []
+
+    destructive, scan = _destructive_files(roots, of_file, use_git)
+    check_scan(scan, min_files=min_files, allow_unparsed=allow_unparsed)
     configs = _config_files(hook_config_paths)
     entries = _entries((command for config in configs for command in _commands(config)), addopts=addopts, runner_pattern=re.compile(runner_pattern))
     entries = [e if not any(key in e.label for key in allow_runners) else replace(e, throwaway=True) for e in entries]
-    env_pattern = re.compile(forbidden_env_pattern)
     guarded_dirs = _guarded_dirs(roots, root_path, frozenset(refusal_guards))
     findings: list[Finding] = []
-    destructive = 0
     used_allow: set[str] = set()
-    for parsed in scan:
-        facts = _facts(
-            parsed,
-            accessors=frozenset(throwaway_accessors),
-            forbidden=frozenset(forbidden_accessors),
-            markers=frozenset(db_markers),
-            connects=frozenset(connect_calls),
-            env_pattern=env_pattern,
-        )
-        if not facts.destructive:
-            continue
-        rel = _repo_relative(parsed, root_path)
-        destructive += 1
+    for path, facts in destructive:
+        rel = _repo_relative(path, root_path)
         allowed = _allow_key(rel, allow)
         if allowed is not None:
             used_allow.add(allowed)
@@ -505,9 +507,9 @@ def find_destructive_tests_throwaway_only(
         Finding(key, 1, RULE_STALE_ALLOW, f"allowlisted ({allow[key]!r}) but no destructive test file matches it any more; remove the entry")
         for key in sorted(set(allow) - used_allow)
     )
-    if destructive < min_destructive_files:
+    if len(destructive) < min_destructive_files:
         raise AssertionError(
-            f"only {destructive} destructive test file(s) found; expected at least {min_destructive_files}. The scan is not reaching the tests."
+            f"only {len(destructive)} destructive test file(s) found; expected at least {min_destructive_files}. The scan is not reaching the tests."
         )
     return sorted(findings, key=lambda f: (f.path, f.line, f.rule))
 

@@ -46,15 +46,16 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Baseline, Finding, ImportAliases, child_nodes
+from ._core import Baseline, Finding, ImportAliases
 from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import ASSIGNMENTS, assigned_names
-from ._core.source import spelled_out
 from ._core.shared_helpers import callee_name
 from ._core.shared_helpers import module_constants
 from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.scan import ParsedFile
 from ._core.scan import ScanResult
+from ._core.node_index import nodes_of
+from ._core.scopes import qualified_functions, scope_nodes
 from typing import Any
 
 __all__ = ["RULE", "assert_constant_fallback_cache_key", "find_constant_fallback_cache_key"]
@@ -82,14 +83,7 @@ def _is_literal(node: Optional[ast.AST], constants: dict[str, ast.AST], depth: i
 
 
 def _own(scope: ast.AST) -> list[ast.AST]:
-    out: list[ast.AST] = []
-    stack = list(child_nodes(scope))
-    while stack:
-        node = stack.pop()
-        out.append(node)
-        if not isinstance(node, (*_FUNCTIONS, ast.Lambda, ast.ClassDef)):
-            stack.extend(child_nodes(node))
-    return out
+    return scope_nodes(scope)
 
 
 _Func = Union[ast.FunctionDef, ast.AsyncFunctionDef]
@@ -143,28 +137,11 @@ def _check_key_function(func: _Func, qualname: str, constants: dict[str, ast.AST
     return out
 
 
-def _visit_functions(node: ast.AST, prefix: str, constants: dict[str, ast.AST], rel: str, lines: list[str]) -> list[Finding]:
-    """Walk classes and functions below *node*, checking each key function with its qualified name."""
-    out: list[Finding] = []
-    # An explicit stack in source order, not recursion: a deep expression below a function must not reach the recursion limit.
-    pending: list[tuple[ast.AST, str]] = [(child, prefix) for child in reversed(child_nodes(node))]
-    while pending:
-        child, child_prefix = pending.pop()
-        if isinstance(child, ast.ClassDef):
-            inner = f"{child_prefix}{child.name}."
-        elif isinstance(child, _FUNCTIONS):
-            if _is_key_function(child):
-                out.extend(_check_key_function(child, f"{child_prefix}{child.name}", constants, rel, lines))
-            inner = f"{child_prefix}{child.name}.<locals>."
-        else:
-            inner = child_prefix
-        pending.extend((grandchild, inner) for grandchild in reversed(child_nodes(child)))
-    return out
-
-
 def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, lines: Optional[list[str]] = None) -> list[Finding]:  # noqa: ARG001 - matcher table: every matcher takes (node, aliases)
     """The findings in one parsed file. ``lines`` are its source lines, for the suppression comment."""
-    return _visit_functions(tree, "", module_constants(tree), rel, lines or [])
+    wanted = [(qualname, func) for qualname, func in qualified_functions(tree) if _is_key_function(func)]
+    constants = module_constants(tree)
+    return [finding for qualname, func in wanted for finding in _check_key_function(func, qualname, constants, rel, lines or [])]
 
 
 def _find_check(
@@ -181,9 +158,8 @@ def _find_check(
     def visit(parsed: ParsedFile) -> None:
         if any(fragment in parsed.rel for fragment in skipped):
             return
-        text = spelled_out(parsed.source)
-        if "except" not in text or not (_NAME.search(text) or _DECORATOR.search(text)):
-            return  # a finding is an except handler in a function whose NAME (or decorator) matches these unanchored patterns, so the text matches them too
+        if "except" not in parsed.source or not any(_is_key_function(func) for func in nodes_of(parsed.tree, *_FUNCTIONS)):
+            return  # a finding is an except handler in a key function
         out.extend(_findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.lines))
 
     def finish(scan: ScanResult) -> "list[Finding]":

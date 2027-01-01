@@ -46,6 +46,7 @@ from typing import Any, Optional, Union
 from ._core import DEFAULT_EXCLUDE, Finding, ParsedFile, ScanResult, SourceError, iter_files, read_source, relative_posix
 from ._core.node_index import nodes_of, tree_memo
 from ._core.source import comment_tokens, text_lines
+from ._core.visit_cache import facts_of_files
 from ._gate_run import enforce_findings
 from ._core.perfile import FileCheck, checked_per_file, run_check
 
@@ -91,6 +92,9 @@ def _tokens(f: ParsedFile) -> "Optional[list[tokenize.TokenInfo]]":
     return tree_memo(f.tree, "py_ci_shared.stale_citation_tokens", build)
 
 
+_TEXT_TOKENS = (tokenize.STRING, getattr(tokenize, "FSTRING_MIDDLE", -1))
+
+
 def _texts(f: ParsedFile) -> Iterable[tuple[int, int, str, bool]]:
     """``(start_line, end_line, text, is_code_string)`` for every comment and string token of the file."""
     tokens = _tokens(f)
@@ -99,7 +103,7 @@ def _texts(f: ParsedFile) -> Iterable[tuple[int, int, str, bool]]:
     for tok in tokens:
         if tok.type == tokenize.COMMENT:
             yield tok.start[0], tok.end[0], tok.string, False
-        elif tok.type == tokenize.STRING or tok.type == getattr(tokenize, "FSTRING_MIDDLE", -1):
+        elif tok.type in _TEXT_TOKENS:
             yield tok.start[0], tok.end[0], tok.string, True
 
 
@@ -289,9 +293,9 @@ def _roots(root: Union[str, Path, Iterable[Union[str, Path]]]) -> list[Path]:
     return [Path(entry) for entry in root]
 
 
-def _extra_past_end_findings(rel: str, source: str, index: _Index) -> list[Finding]:
+def _extra_past_end_findings(rel: str, lines: "list[tuple[int, str]]", index: _Index) -> list[Finding]:
     out: list[Finding] = []
-    for lineno, line in enumerate(text_lines(source), start=1):
+    for lineno, line in lines:
         for m in _ANY_CITATION.finditer(line):
             target = index.resolve(m.group("path"))
             if target is None:
@@ -303,9 +307,9 @@ def _extra_past_end_findings(rel: str, source: str, index: _Index) -> list[Findi
     return out
 
 
-def _extra_symbol_findings(rel: str, source: str, index: _Index) -> list[Finding]:
+def _extra_symbol_findings(rel: str, lines: "list[tuple[int, str]]", index: _Index) -> list[Finding]:
     out: list[Finding] = []
-    for lineno, line in enumerate(text_lines(source), start=1):
+    for lineno, line in lines:
         for pattern in _CITATIONS:
             for m in pattern.finditer(line):
                 target = index.resolve(m.group("path"))
@@ -337,18 +341,26 @@ def _extra_findings(
     out: list[Finding] = []
     exclude = DEFAULT_EXCLUDE | frozenset(exclude_parts)
     for base in _roots(root):
-        for path in iter_files(base, globs, exclude=exclude):
+        files = iter_files(base, globs, exclude=exclude)
+        for path, lines in zip(files, facts_of_files(files, _citing_lines, base)):
             rel = relative_posix(path, base)
-            try:
-                source = read_source(path)
-            except SourceError as exc:
-                out.append(Finding(rel, 1, RULE_UNREADABLE, f"not scanned for stale citations: {exc}"))
+            if isinstance(lines, str):
+                out.append(Finding(rel, 1, RULE_UNREADABLE, f"not scanned for stale citations: {lines}"))
                 continue
             if RULE_PAST_END in wanted:
-                out.extend(_extra_past_end_findings(rel, source, index))
+                out.extend(_extra_past_end_findings(rel, lines, index))
             if RULE_SYMBOL in wanted:
-                out.extend(_extra_symbol_findings(rel, source, index))
+                out.extend(_extra_symbol_findings(rel, lines, index))
     return out
+
+
+def _citing_lines(path: Path) -> "Union[list[tuple[int, str]], str]":
+    """``(number, line)`` of every line that cites a place in a source file, or why the file cannot be read."""
+    try:
+        source = read_source(path)
+    except SourceError as exc:
+        return str(exc)
+    return [(lineno, line) for lineno, line in enumerate(text_lines(source), start=1) if any(p.search(line) for p in (_ANY_CITATION, *_CITATIONS))]
 
 
 def _find_check(

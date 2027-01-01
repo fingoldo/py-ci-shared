@@ -341,5 +341,5 @@ def test_a_file_is_keyed_from_the_shared_bytes_cache(tmp_path, monkeypatch):
     target.write_bytes(b"x = 1\n")
     old = time.time() - 3600
     os.utime(target, (old, old))
-    assert api_floor._run_vermin(str(target), "3.8", []) == []
+    assert api_floor._run_vermin(str(target), "3.8", api_floor._vermin_version(), []) == []
     assert str(target) in source._BYTES

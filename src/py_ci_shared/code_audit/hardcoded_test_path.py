@@ -5,7 +5,8 @@ import ast
 import re
 from pathlib import Path
 
-from ._base import walk_tree, Finding, is_line_exempt, is_test_file, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse
+from .._core.node_index import nodes_of
+from ._base import _rel, Finding, is_line_exempt, is_test_file, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["scan_hardcoded_absolute_path_in_test"]
 
@@ -45,17 +46,18 @@ def scan_hardcoded_absolute_path_in_test(
     crash, but a coverage gap that looks like coverage).
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         if not is_test_file(py, root):
-            continue
+            return
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
 
-        for node in walk_tree(tree):
-            if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
+        for node in nodes_of(tree, ast.Constant):
+            if not (isinstance(node.value, str)):
                 continue
             if not _ABS_PATH_RE.match(node.value):
                 continue
@@ -73,4 +75,6 @@ def scan_hardcoded_absolute_path_in_test(
                     "permanently no-ops the test there. Use a relative/tmp_path/env-var-derived path instead."
                 ),
             ))
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

@@ -22,6 +22,7 @@ from ._core import Finding, SourceError, read_source
 from ._core.shared_helpers import normalize_distribution_name as norm
 from ._core.shared_helpers import shell_tokens
 from ._core.source import resolve_cached
+from ._core.documents import toml_of
 from ._shell_words import is_known, shown, unknown, without_markers
 from ._toml_compat import tomllib
 
@@ -66,6 +67,7 @@ class Repo:
     root: Path
     problems: list[Finding] = field(default_factory=list)
     _toml: dict[Path, Optional[dict[str, Any]]] = field(default_factory=dict)
+    _projects: dict[Path, dict[str, Path]] = field(default_factory=dict)  # by the folder that they are looked for from
 
     def rel(self, path: Path) -> str:
         try:
@@ -97,7 +99,7 @@ class Repo:
             data: Optional[dict[str, Any]] = None
             if path.is_file():
                 try:
-                    data = tomllib.loads(read_source(path))
+                    data = toml_of(read_source(path))
                 except SourceError as exc:
                     self.unreadable(path, exc)
                 except tomllib.TOMLDecodeError as exc:
@@ -142,8 +144,11 @@ class Repo:
 
     def project_named(self, name: str, cwd: Path) -> Optional[Path]:
         """The folder of the project of this repository called *name*: at or above *cwd*, the root, or a member of the root's workspace."""
-        near = list(self.upwards(cwd)) if self.inside(cwd) else []
-        return next((d for d in [*near, self.root, *self.members(self.root)] if self.project_name(d) == norm(name)), None)
+        if cwd not in self._projects:
+            known = self._projects[cwd] = {}
+            for directory in [*(self.upwards(cwd) if self.inside(cwd) else ()), self.root, *self.members(self.root)]:
+                known.setdefault(self.project_name(directory), directory)
+        return self._projects[cwd].get(norm(name))
 
     def lock_names(self, cwd: Path) -> Optional[set[str]]:
         """Package names in the nearest ``uv.lock`` at or above *cwd* (within the repo), or None."""
@@ -195,7 +200,8 @@ class Provided:
 # requirements
 
 
-def split_requirement(spec: str) -> Optional[tuple[str, list[str], Optional[str]]]:
+@functools.lru_cache(maxsize=4096)
+def split_requirement(spec: str) -> Optional[tuple[str, tuple[str, ...], Optional[str]]]:
     """``(name, extras, marker)`` of a PEP 508 line, a ``name @ url`` line or a ``git+...#egg=name`` URL; None when not one."""
     spec = spec.strip()
     marker: Optional[str] = None
@@ -204,14 +210,14 @@ def split_requirement(spec: str) -> Optional[tuple[str, list[str], Optional[str]
         if ";" in tail:
             marker = tail.split(";", 1)[1].strip()
         m = PEP508.match(head)
-        return (m.group("name"), split_extras(m.group("extras")), marker) if m else None
+        return (m.group("name"), tuple(split_extras(m.group("extras"))), marker) if m else None
     if re.match(r"^(git|hg|svn|bzr)\+|^https?://", spec):
         egg = re.search(r"[#&]egg=([A-Za-z0-9._-]+)(?:\[([^\]]*)\])?", spec)
-        return (egg.group(1), split_extras(egg.group(2)), None) if egg else None
+        return (egg.group(1), tuple(split_extras(egg.group(2))), None) if egg else None
     m = PEP508.match(spec)
     if not m or not re.fullmatch(r"(?:[<>=!~]=?[^,]*(?:,|$)\s*)*|\(.*\)|", (m.group("rest") or "").strip()):
         return None
-    return m.group("name"), split_extras(m.group("extras")), m.group("marker")
+    return m.group("name"), tuple(split_extras(m.group("extras"))), m.group("marker")
 
 
 def split_extras(text: Optional[str]) -> list[str]:

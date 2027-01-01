@@ -48,7 +48,8 @@ import re
 import subprocess
 import tokenize
 import warnings
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -57,7 +58,9 @@ from ._core.inputs import utc_now
 from ._core.source import comment_tokens, text_lines
 from ._core import DEFAULT_EXCLUDE, CorpusError, SourceReadError, iter_files, parse_text, read_source
 from ._core import walk as shared_walk
+from ._core.visit_cache import facts_of_files
 from ._core.vocabulary import HASH_COMMENT_SUFFIXES
+from ._core.documents import toml_of
 
 __all__ = [
     "BlameError",
@@ -92,9 +95,13 @@ _HASH_SUFFIXES = HASH_COMMENT_SUFFIXES | {".py"}
 _DEFAULT_SUFFIXES = (".dart", ".py", ".ts", ".tsx", ".js", ".mjs", ".sh", ".sql", ".yaml", ".yml")
 #: Directory names never scanned, on top of the shared default set.
 DEFAULT_SKIP_DIRS: frozenset[str] = DEFAULT_EXCLUDE | frozenset({".dart_tool"})
+#: Where a TODO can be: a file without it needs no reader that tells a comment from a string.
+_TODO_AFTER_A_HASH_RE = re.compile(rf"#\s*{_MARKERS}\b", re.IGNORECASE)
 _BLAME_HEADER_RE = re.compile(r"^[0-9a-f]{7,64}\s+\d+\s+(\d+)")
 #: Line ranges per `git blame` call: keeps the command line far below the Windows 32k limit.
 _BLAME_BATCH = 200
+#: `git blame` processes at a time: each waits for the disk more than it works.
+_BLAMES_AT_ONCE = 4
 
 # Words that carry an English sentence but essentially never stand alone as a token in code.
 # Deliberately conservative: keywords and plausible identifiers (`is`, `in`, `and`, `or`, `for`,
@@ -266,6 +273,8 @@ _POSTPONED_RE = re.compile(
     r"|\bwill be (?:shown|rendered|decoded|wired)\b|\bonce [^.]{1,60} is built\b|\bno (?:panel|screen) shows [^.]{1,60} yet\b",
     re.IGNORECASE,
 )
+#: Each alternative of the pattern above holds one of these; looking for five words is ten times as quick as the pattern over a whole file.
+_POSTPONED_WORDS = (" yet", "a later change", "comes back the day", "will be ", "is built")
 
 
 def _todo(comment: str) -> Optional["re.Match[str]"]:
@@ -321,6 +330,21 @@ def _blame_times(repo_root: Path, rel_path: str, lines: Sequence[int]) -> dict[i
                 times[current_line] = int(line.split()[1])
                 current_line = None
     return times
+
+
+def _times_or_error(repo_root: Path, wanted: "Mapping[str, Sequence[int]]") -> "dict[str, dict[int, int] | BlameError]":
+    """What :func:`_blame_times` says about the lines of each file, or the error it raised; a few files at a time."""
+
+    def ask(rel: str) -> "dict[int, int] | BlameError":
+        try:
+            return _blame_times(repo_root, rel, wanted[rel])
+        except BlameError as exc:
+            return exc
+
+    if len(wanted) < 2:
+        return {rel: ask(rel) for rel in wanted}
+    with ThreadPoolExecutor(max_workers=min(_BLAMES_AT_ONCE, len(wanted))) as pool:
+        return dict(zip(wanted, pool.map(ask, wanted)))
 
 
 def _history_problem(repo_root: Path) -> Optional[str]:
@@ -383,17 +407,43 @@ def _shapes_this_file_matches(source: str) -> frozenset[str]:
     return frozenset(found)
 
 
-def _candidates(path: Path, require_issue_ref: bool, unreadable: Optional[list[str]] = None, postponed: bool = False) -> dict[int, tuple[str, str]]:
+def _is_disabled_code(path: Path, file_lines: Sequence[str], index: int) -> bool:
+    line = file_lines[index]
+    if not (_COMMENTED_HASH_CALL_RE if path.suffix in _HASH_SUFFIXES else _COMMENTED_CODE_RE).match(line):
+        return False
+    return _body_is_code(_comment_body(line) or "", python=path.suffix == ".py") and not _block_reads_as_prose(file_lines, index)
+
+
+def _may_hold_a_candidate(path: Path, source: str, file_lines: Sequence[str], postponed: bool) -> bool:
+    """Whether the text of a Python file holds anything that is a candidate once it proves to be a comment; only then is the slow tokenizer needed."""
+    if _TODO_AFTER_A_HASH_RE.search(source):
+        return True
+    if postponed:
+        small = source.lower()
+        if any(words in small for words in _POSTPONED_WORDS) and _POSTPONED_RE.search(source):
+            return True
+    return any(line.lstrip().startswith("#") and _is_disabled_code(path, file_lines, index) for index, line in enumerate(file_lines))
+
+
+def _text_of(path: Path, unreadable: Optional[list[str]]) -> Optional[str]:
+    """The text of *path*; ``None`` for a file that is no text and that *unreadable* now names."""
     try:
-        source = read_source(path)
+        return read_source(path)
     except SourceReadError as exc:
         if unreadable is not None:
             unreadable.append(f"{path}: cannot be read as text, so its comments were not checked: {exc}")
-            return {}
-        source = path.read_bytes().decode("utf-8", errors="replace")  # comment text only; a lossy decode cannot hide a marker
+            return None
+        return path.read_bytes().decode("utf-8", errors="replace")  # comment text only; a lossy decode cannot hide a marker
+
+
+def _candidates(path: Path, require_issue_ref: bool, unreadable: Optional[list[str]] = None, postponed: bool = False) -> dict[int, tuple[str, str]]:
+    source = _text_of(path, unreadable)
+    if source is None:
+        return {}
     file_lines = text_lines(source)
     out: dict[int, tuple[str, str]] = {}
-    hash_lang = path.suffix in _HASH_SUFFIXES
+    if path.suffix == ".py" and not _may_hold_a_candidate(path, source, file_lines, postponed):
+        return out
     matched_shapes: Optional[frozenset[str]] = None
     for lineno, comment in sorted(_comments(path, source, file_lines).items()):
         line = file_lines[lineno - 1] if lineno - 1 < len(file_lines) else comment
@@ -402,16 +452,20 @@ def _candidates(path: Path, require_issue_ref: bool, unreadable: Optional[list[s
             if not (todo and require_issue_ref and _has_issue_ref(todo)):
                 out[lineno] = ("TODO" if todo else "postponed", line.strip()[:100])
             continue
-        code_re = _COMMENTED_HASH_CALL_RE if hash_lang else _COMMENTED_CODE_RE
-        body = _comment_body(line) or ""
-        if code_re.match(line) and _body_is_code(body, python=path.suffix == ".py") and not _block_reads_as_prose(file_lines, lineno - 1):
+        if lineno <= len(file_lines) and _is_disabled_code(path, file_lines, lineno - 1):
             if path.suffix == ".py":
                 if matched_shapes is None:
                     matched_shapes = _shapes_this_file_matches(source)
-                if _called_names(body) & matched_shapes:
+                if _called_names(_comment_body(line) or "") & matched_shapes:
                     continue  # a label naming the call shape the code beside it matches, not a call somebody disabled
             out[lineno] = ("commented-out code", line.strip()[:100])
     return out
+
+
+def _judged(path: Path, require_issue_ref: bool, allow_unparsed: bool, postponed: bool) -> "tuple[dict[int, tuple[str, str]], list[str]]":
+    """The candidates of one file, and why it could not be read when that is a problem."""
+    unreadable: "list[str]" = []
+    return _candidates(path, require_issue_ref, None if allow_unparsed else unreadable, postponed), unreadable
 
 
 # (rel path, line, kind, text, author time epoch)
@@ -450,25 +504,28 @@ def _scan(
             problems.append(f"{d}: {exc}")
             continue
         scanned += len(files)
-        unreadable: Optional[list[str]] = None if allow_unparsed else problems
-        for path in files:
-            rel = path.relative_to(root).as_posix()
-            candidates = _candidates(path, require_issue_ref, unreadable, postponed)
-            if not candidates:
-                continue
-            try:
-                times = _blame_times(root, rel, sorted(candidates))
-            except BlameError as exc:
-                problems.append(f"{exc}; its {len(candidates)} candidate comment(s) could not be dated.")
-                continue
-            for lineno, (kind, text) in sorted(candidates.items()):
-                stamp = times.get(lineno)
-                if stamp is None:
-                    problems.append(f"{rel}:{lineno}: git blame returned no date for this line - `{text}`.")
-                    continue
-                dated.append((rel, lineno, kind, text, stamp))
+        judged = facts_of_files(files, lambda path: _judged(path, require_issue_ref, allow_unparsed, postponed), root)
+        found = [(path.relative_to(root).as_posix() if candidates else "", candidates, unreadable) for path, (candidates, unreadable) in zip(files, judged)]
+        answers = _times_or_error(root, {rel: sorted(candidates) for rel, candidates, _ in found if candidates})
+        for rel, candidates, unreadable in found:
+            problems += unreadable
+            if candidates:
+                _date(rel, candidates, answers[rel], problems, dated)
     problems += _floor_problems(root, scanned, min_files)
     return problems, dated
+
+
+def _date(rel: str, candidates: "Mapping[int, tuple[str, str]]", times: "dict[int, int] | BlameError", problems: "list[str]", dated: "list[_Dated]") -> None:
+    """Put the candidate comments of one file into *dated*, and into *problems* what has no date."""
+    if isinstance(times, BlameError):
+        problems.append(f"{times}; its {len(candidates)} candidate comment(s) could not be dated.")
+        return
+    for lineno, (kind, text) in sorted(candidates.items()):
+        stamp = times.get(lineno)
+        if stamp is None:
+            problems.append(f"{rel}:{lineno}: git blame returned no date for this line - `{text}`.")
+        else:
+            dated.append((rel, lineno, kind, text, stamp))
 
 
 def _floor_problems(root: Path, scanned: int, min_files: int) -> list[str]:
@@ -598,12 +655,11 @@ def assert_no_stale_todos(
 def _configured(repo_root: Path) -> dict:
     """The repo's own ``[tool.py_ci_shared.gates.stale_comment_age]`` table (``scan_dirs``, ``max_age_days``, ``warn_days``),
     or ``{}``: the summary then judges the same scope and limits as the consumer's gate."""
-    from ._toml_compat import tomllib
 
     pyproject = repo_root / "pyproject.toml"
     if not pyproject.is_file():
         return {}
-    data = tomllib.loads(read_source(pyproject))
+    data = toml_of(read_source(pyproject))
     table = data.get("tool", {}).get("py_ci_shared", {}).get("gates", {}).get("stale_comment_age", {})
     return table if isinstance(table, dict) else {}
 

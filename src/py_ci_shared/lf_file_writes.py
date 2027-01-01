@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 from ._core import Finding, ImportAliases, ParsedFile, ScanResult, child_nodes, tree_cached
-from ._core.node_index import nodes_of, walk as _fast_walk
+from ._core.node_index import nodes_of
 from ._core.markers import has_marker, own_lines
 from ._core.shared_helpers import argument, constant_of
 from ._core.source import spelled_out
@@ -120,7 +120,7 @@ class _Resolver:
         out = [expr]
         if depth >= 6:
             return out
-        for sub in _fast_walk(expr):
+        for sub in nodes_of(expr, ast.Name):
             if isinstance(sub, ast.Name):
                 for scope in scopes:
                     for value in self.assigned.get(scope, {}).get(sub.id, []):
@@ -138,8 +138,8 @@ class _Resolver:
         if self.name_re is not None:
             # Matched against identifiers only: `baseline_path` names a committed ratchet file, while a literal
             # such as "bench_baseline.json" usually names a benchmark subject.
-            names = {n.id for e in chain for n in _fast_walk(e) if isinstance(n, ast.Name)}
-            names |= {n.attr for e in chain for n in _fast_walk(e) if isinstance(n, ast.Attribute)}
+            names = {n.id for e in chain for n in nodes_of(e, ast.Name) if isinstance(n, ast.Name)}
+            names |= {n.attr for e in chain for n in nodes_of(e, ast.Attribute) if isinstance(n, ast.Attribute)}
             return any(self.name_re.search(n) for n in names)
         return False
 

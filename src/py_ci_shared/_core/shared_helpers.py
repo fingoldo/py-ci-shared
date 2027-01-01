@@ -20,7 +20,7 @@ from .assignments import assigned as assigned
 from .assignments import assigned_names as assigned_names
 from .assignments import stored_targets as stored_targets
 from .assignments import target_parts as target_parts
-from .node_index import binop_operands, tree_memo, walk
+from .node_index import binop_operands, nodes_of, tree_memo, walk
 from .source import parse_expression
 from .unparse import unparse_stable
 from .vocabulary import TEST_DIR_NAMES as TEST_DIR_NAMES
@@ -41,9 +41,8 @@ def exported_by(node: ast.AST) -> Optional[ast.expr]:
 
 def bindings(tree: ast.AST) -> Iterator[tuple[ast.expr, ast.expr]]:
     """The pairs of :func:`assigned` for every assignment anywhere in *tree*, in walk order."""
-    for node in walk(tree):
-        if isinstance(node, ASSIGNMENTS):
-            yield from assigned(node)
+    for node in nodes_of(tree, *ASSIGNMENTS):
+        yield from assigned(node)
 
 
 def name_bindings(tree: ast.AST) -> Iterator[tuple[str, ast.expr]]:
@@ -293,6 +292,16 @@ def dotted_key(node: ast.AST) -> str:
 def callee_name(node: ast.AST) -> Optional[str]:
     """:func:`final_name` of *node*, of its callee when it is a call: what a decorator or a context manager is called."""
     return final_name(node.func if isinstance(node, ast.Call) else node)
+
+
+def is_snippet(node: Optional[ast.expr], tree: ast.Module) -> bool:
+    """Whether the source to parse is written out where it is parsed, or in a name of the same scope."""
+    if node is None:
+        return False
+    node = value_behind(node, tree)
+    if isinstance(node, ast.Call) and node.args and final_name(node.func) == "dedent":
+        node = value_behind(node.args[0], tree)
+    return isinstance(node, ast.JoinedStr) or (isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)))
 
 
 def balanced_body(source: str, open_index: int, opener: str = "{", closer: str = "}") -> str:

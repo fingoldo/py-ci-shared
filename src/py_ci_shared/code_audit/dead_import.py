@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import ast
+import logging
 import re
 import unicodedata
 from pathlib import Path
 from collections.abc import Iterable
 
+from .._core.node_index import nodes_of, tree_memo
 from .._core.shared_helpers import exported_by, module_statements
-from .._core.source import parse_expression
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from .._core.source import SourceReadError, parse_expression, read_source, spelled_out
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, walk_nodes
+
+logger = logging.getLogger(__name__)
 
 __all__ = ["scan_possibly_dead_import"]
 
@@ -134,7 +138,7 @@ def _from_import_bindings(node: ast.ImportFrom, src_lines: list[str]) -> list[tu
 def _quoted_annotation_names(tree: ast.Module) -> set[str]:
     """The names inside annotations that are written as strings: ``x: "Foo | None"``."""
     annotations: list[ast.expr] = []
-    for node in walk_tree(tree):
+    for node in nodes_of(tree, ast.arg, ast.AnnAssign, ast.FunctionDef, ast.AsyncFunctionDef):
         if isinstance(node, (ast.arg, ast.AnnAssign)) and node.annotation is not None:
             annotations.append(node.annotation)
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.returns is not None:
@@ -146,14 +150,14 @@ def _quoted_annotation_names(tree: ast.Module) -> set[str]:
                 parsed = parse_expression(quoted.value)
             except SyntaxError:
                 continue  # a string of a ``Literal[...]`` is no annotation
-            names.update(node.id for node in walk_nodes(parsed) if isinstance(node, ast.Name))
+            names.update(node.id for node in nodes_of(parsed, ast.Name))
     return names
 
 
 def _names_referenced_in_file(tree: ast.Module) -> set[str]:
     """Every bare ``Name`` reference in ``tree``, those of quoted annotations included. An import statement holds no ``Name``, so what shares its line
     (``import os; HOME = os.getcwd()``) counts."""
-    referenced = {node.id for node in walk_tree(tree) if isinstance(node, ast.Name)} | _quoted_annotation_names(tree)
+    referenced = {node.id for node in nodes_of(tree, ast.Name)} | _quoted_annotation_names(tree)
     # `__all__ = ["name", ...]` entries and dynamic-lookup string arguments count as usage.
     return referenced | _string_spelled_references(tree)
 
@@ -175,17 +179,19 @@ def _string_spelled_references(tree: ast.Module) -> set[str]:
     the entries of a module-level ``__all__`` and the string arguments of a dynamic-lookup call
     (``getattr``/``hasattr``/``setattr``/``delattr``/``importlib.import_module``/``__import__``). Any other
     string literal (a dict key, a log message, a label) is NOT a reference to an import of the same name."""
+    return set(tree_memo(tree, "dead_import.string_spelled", lambda: _read_string_spelled(tree)))
+
+
+def _read_string_spelled(tree: ast.Module) -> set[str]:
     names: set[str] = set()
     for node in module_statements(tree.body):
         exports = _listed_in_all(node)
         if exports is not None:
             # Any expression, not just a literal: ``__all__ = sorted({"a", "b"})`` names the same re-exports.
-            for elt in walk_nodes(exports):
+            for elt in nodes_of(exports, ast.Constant):
                 if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
                     names.add(elt.value)
-    for call in walk_tree(tree):
-        if not isinstance(call, ast.Call):
-            continue
+    for call in nodes_of(tree, ast.Call):
         func = call.func
         callee = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else None
         if callee not in _DYNAMIC_LOOKUP_CALLS:
@@ -202,7 +208,7 @@ def _consumed_names(tree: ast.Module) -> tuple[set[str], set[str]]:
     Both come from ONE walk of the tree: as two walks for two disjoint node types they took 0.73 s against 0.39 s over src/pyutilz."""
     attr_names = _string_spelled_references(tree)
     imported: set[str] = set()
-    for node in walk_tree(tree):
+    for node in nodes_of(tree, ast.Attribute, ast.ImportFrom):
         if isinstance(node, ast.Attribute):
             attr_names.add(node.attr)
         elif isinstance(node, ast.ImportFrom):
@@ -227,11 +233,30 @@ def _unreferenced_bindings(py: Path, tree: ast.Module) -> list[tuple[str, int, s
     return [b for b in bindings if b[0] not in referenced]
 
 
-def _is_consumed_by_another_files_from_import(name: str, this_file: Path, from_import_names_by_file: dict[Path, set[str]]) -> bool:
+def _importing_files(open_names: set[str], from_import_names_by_file: dict[Path, set[str]]) -> dict[str, list[Path]]:
+    """The files that do ``from <anything> import name``, for each of *open_names*."""
+    out: dict[str, list[Path]] = {name: [] for name in open_names}
+    for path, names in from_import_names_by_file.items():
+        for name in names & open_names:
+            out[name].append(path)
+    return out
+
+
+def _is_consumed_by_another_files_from_import(name: str, this_file: Path, importing: dict[str, list[Path]]) -> bool:
     """True if some file OTHER than ``this_file`` does ``from <anything> import name``. Excludes
     ``this_file`` itself so the import binding being checked can't trivially "consume itself" by
     virtue of being a ``from`` import in the first place."""
-    return any(name in names for other, names in from_import_names_by_file.items() if other != this_file)
+    return any(other != this_file for other in importing[name])
+
+
+def _spells_one_of(names: set[str], py: Path) -> bool:
+    """Whether one of *names* stands in the text of *py* as a whole word, an escape in a string read as what it means."""
+    try:
+        text = spelled_out(read_source(py))
+    except SourceReadError as exc:
+        logger.debug("%s cannot be read, so it consumes nothing: %s", py, exc)
+        return False
+    return any(name in text and re.search(rf"\b{name}\b", text) for name in names)  # the first test is fast, and ``io`` stands in every ``function``
 
 
 def scan_possibly_dead_import(
@@ -271,27 +296,51 @@ def scan_possibly_dead_import(
     unreferenced: list[tuple[Path, str, int, str]] = []
     corpus_attr_names: set[str] = set()
     from_import_names_by_file: dict[Path, set[str]] = {}
-    for corpus_root in [root, *(c for c in consumer_roots if c.is_dir() and c.resolve() != root.resolve())]:
-        for py in _iter_py_files(corpus_root, exclude_dirs):
-            tree = _safe_parse(py)
-            if tree is None:
-                continue
-            attr_names, from_import_names_by_file[py] = _consumed_names(tree)
-            corpus_attr_names |= attr_names
-            if corpus_root is root:
-                unreferenced.extend((py, *binding) for binding in _unreferenced_bindings(py, tree))
+
+    def visit(py: Path) -> None:
+        tree = _safe_parse(py)
+        if tree is None:
+            return
+        attr_names, from_import_names_by_file[py] = _consumed_names(tree)
+        corpus_attr_names.update(attr_names)
+        unreferenced.extend((py, *binding) for binding in _unreferenced_bindings(py, tree))
+
+    each_py_file(root, exclude_dirs, visit)
+
+    # A consumer can only clear a name that is still open, and only by spelling it: every other file of the consumers is read as text and not as a tree.
+    unreferenced = [one for one in unreferenced if one[1] not in corpus_attr_names]
+    open_names = {name for _, name, _, _ in unreferenced}
+    importing = _importing_files(open_names, from_import_names_by_file)
+    wanted = {name for py, name, _, _ in unreferenced if not _is_consumed_by_another_files_from_import(name, py, importing)}
+
+    consumed_attrs: set[str] = set()
+    consumed_from: dict[Path, set[str]] = {}
+
+    def consume(py: Path) -> None:
+        tree = _safe_parse(py) if _spells_one_of(wanted, py) else None
+        if tree is not None:
+            attr_names, consumed_from[py] = _consumed_names(tree)
+            consumed_attrs.update(attr_names)
+
+    for consumer_root in consumer_roots:
+        if not wanted or not consumer_root.is_dir() or consumer_root.resolve() == root.resolve():
+            continue
+        each_py_file(consumer_root, exclude_dirs, consume)
+    corpus_attr_names |= consumed_attrs
+    from_import_names_by_file.update(consumed_from)
+    importing = _importing_files(open_names, from_import_names_by_file)
 
     findings: list[Finding] = []
     for py, name, lineno, display in unreferenced:
         if name in corpus_attr_names:
             continue  # possibly a facade re-export consumed as <module>.name elsewhere
-        if _is_consumed_by_another_files_from_import(name, py, from_import_names_by_file):
+        if _is_consumed_by_another_files_from_import(name, py, importing):
             continue  # a facade re-export consumed via `from this_module import name` elsewhere
         findings.append(
             Finding(
                 check="possibly_dead_import",
                 severity="Low",
-                file=py.relative_to(root).as_posix(),
+                file=_rel(py, root),
                 line=lineno,
                 snippet=_line_text(_read_src_lines(py), lineno),
                 detail=(

@@ -73,41 +73,47 @@ def _env_canary(d: Path) -> None:
     assert not told, told
 
 
+def _rewrite(path: Path, data: bytes) -> None:
+    if path.read_bytes() != data:
+        path.write_bytes(data)
+
+
+def _indexed(d: Path, *settings: "tuple[str, str]") -> None:
+    """Put the corpus into the index of a repository of its own; one that is there already is left alone, so a second run sees what the first one saw."""
+    from py_ci_shared._core.git import run_git
+
+    if (d / ".git").exists():
+        return
+    for args in (("init", "-q"), *(("config", *setting) for setting in settings), ("add", "-A")):
+        run_git(d, *args, check=True)
+
+
 def _committed_line_endings_canary(d: Path) -> None:
     """The gate reads git index blobs: commit the corpus first, with ``{CR}`` in a fixture written as a bare CR (a real
     one in a committed fixture would trip this repository's own line-ending checks)."""
-    from py_ci_shared._core.git import run_git
-
-    for p in sorted(d.rglob("*")):
+    for p in [] if (d / ".git").exists() else sorted(d.rglob("*")):
         if p.is_file():
             # The fixtures are committed with LF; a checkout under core.autocrlf=true hands us CRLF, which would make every
             # control look like a CRLF violation. Normalise first so the seeded bytes do not depend on the checkout.
-            p.write_bytes(p.read_bytes().replace(b"\r\n", b"\n").replace(b"{CR}", b"\r"))
-    for args in (("init", "-q"), ("config", "core.autocrlf", "false"), ("config", "core.safecrlf", "false"), ("add", "-A")):
-        run_git(d, *args, check=True)
+            _rewrite(p, p.read_bytes().replace(b"\r\n", b"\n").replace(b"{CR}", b"\r"))
+    _indexed(d, ("core.autocrlf", "false"), ("core.safecrlf", "false"))
     _gate("committed_line_endings").assert_committed_line_endings(d)
 
 
 def _script_portability_canary(d: Path) -> None:
     """The gate reads modes and attributes from git: put the corpus into an index first."""
-    from py_ci_shared._core.git import run_git
-
-    for args in (("init", "-q"), ("config", "core.filemode", "false"), ("config", "core.safecrlf", "false"), ("add", "-A")):
-        run_git(d, *args, check=True)
+    _indexed(d, ("core.filemode", "false"), ("core.safecrlf", "false"))
     _gate("script_portability").assert_script_portability(d)
 
 
 def _tracked_secret_shapes_canary(d: Path) -> None:
     """The gate reads git index blobs: commit the corpus first. ``{TOKEN}`` in a fixture becomes a fake token built here, so no
     token-shaped text sits in this repository's own files."""
-    from py_ci_shared._core.git import run_git
-
     fake = "seedtok_" + "0f1e2d3c4b5a6978" * 2  # pragma: allowlist secret
-    for p in sorted(d.rglob("*")):
+    for p in [] if (d / ".git").exists() else sorted(d.rglob("*")):
         if p.is_file():
-            p.write_bytes(p.read_bytes().replace(b"{TOKEN}", fake.encode()))
-    for args in (("init", "-q"), ("add", "-A")):
-        run_git(d, *args, check=True)
+            _rewrite(p, p.read_bytes().replace(b"{TOKEN}", fake.encode()))
+    _indexed(d)
     _gate("tracked_secret_shapes").assert_no_tracked_secret_shapes(d, shapes={"seed_token": "seedtok_[0-9a-f]{20,}"})
 
 

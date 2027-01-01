@@ -6,13 +6,14 @@ import ast
 import re
 from pathlib import Path
 
+from .._core.node_index import nodes_of
 from .._core.shared_helpers import assigned_names
 from .._core.sql_text import executed_sql
 from ._base import (
-    walk_tree,
+    _rel,
     Finding,
     _DEFAULT_EXCLUDE_DIRS,
-    _iter_py_files,
+    each_py_file,
     _line_text,
     _read_src_lines,
     _safe_parse,
@@ -89,7 +90,7 @@ def _plain_targets(target: ast.expr) -> list[str] | None:
 def _read_names(scope: ast.AST, ignore: ast.AST) -> set[str]:
     """Every name LOADED in this scope, skipping the subtree that binds them."""
     skip = set(map(id, walk_nodes(ignore)))
-    return {node.id for node in walk_nodes(scope) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and id(node) not in skip}
+    return {node.id for node in nodes_of(scope, ast.Name) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and id(node) not in skip}
 
 
 _FETCH_METHODS = frozenset({"fetchone", "fetchall", "fetchmany"})
@@ -103,7 +104,7 @@ def _from_cursor(expr: ast.expr, cursor_names: "set[str]") -> bool:
     """
     if isinstance(expr, ast.Name) and expr.id in cursor_names:
         return True
-    for sub in walk_nodes(expr):
+    for sub in nodes_of(expr, ast.Call):
         if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and sub.func.attr in _FETCH_METHODS:
             receiver = sub.func.value
             if not cursor_names or (isinstance(receiver, ast.Name) and receiver.id in cursor_names) or not isinstance(receiver, ast.Name):
@@ -118,7 +119,7 @@ def _executed_selects(func: ast.AST, tree: ast.Module) -> tuple[list[tuple[list[
     """Return the SELECT lists ``func`` executes (with their call lines) and the cursor names they run on."""
     executed: list[tuple[list[str], int]] = []
     cursor_names: set[str] = set()
-    for node in walk_nodes(func):
+    for node in nodes_of(func, ast.Call):
         if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in _SELECT_CALLS):
             continue
         columns = _select_columns(executed_sql(node, tree))
@@ -199,16 +200,15 @@ def scan_sql_selects_unread_column(
     dynamically or turned into a dict is left alone -- the column may be read out of sight.
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
 
-        for func in walk_tree(tree):
-            if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
+        for func in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
             executed, cursor_names = _executed_selects(func, tree)
             if len(executed) != 1:
                 # More than one SELECT in a function, and this cannot say which unpacking belongs
@@ -228,4 +228,6 @@ def scan_sql_selects_unread_column(
                 unread = _unread_bindings(func, target, names, columns)
                 if unread:
                     findings.append(_unread_column_finding(rel, sql_line, src_lines, unread, unpack_line))
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

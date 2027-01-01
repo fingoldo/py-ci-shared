@@ -5,6 +5,7 @@ no-mocking convention as this package's other tests.
 from __future__ import annotations
 
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -146,6 +147,23 @@ class TestBlameMechanics:
         assert len(problems) == 30
         blames = [a for a in calls if a[0] == "blame"]
         assert len(blames) == 8 and all(a.count("-L") <= 4 for a in blames)
+
+    def test_files_are_dated_side_by_side_and_reported_in_their_order(self, tmp_path, monkeypatch):
+        for name in "abcd":
+            repo = _repo(tmp_path, f"lib/{name}.py", f"# TODO: item {name}\nx = 1\n")
+        together = threading.Barrier(2, timeout=60)
+        real = sca._blame_times
+
+        def _spy(root, rel, lines):
+            together.wait()  # passes only when another file is being dated at the same time
+            if rel == "lib/c.py":
+                raise sca.BlameError(f"{rel}: git blame failed: broken")
+            return real(root, rel, lines)
+
+        monkeypatch.setattr(sca, "_blame_times", _spy)
+        problems = find_stale_comments(repo, ["lib"], max_age_days=30)
+        assert [p.split(":")[0] for p in problems] == ["lib/c.py", "lib/a.py", "lib/b.py", "lib/d.py"]
+        assert problems[0].endswith("its 1 candidate comment(s) could not be dated.")
 
     def test_adjacent_lines_share_one_range(self):
         assert sca._ranges([5, 3, 4, 9, 10, 12]) == [(3, 5), (9, 10), (12, 12)]
@@ -460,3 +478,30 @@ def test_an_explicit_empty_scan_dirs_scans_nothing_instead_of_the_configured_dir
     stale_comment_age.stale_warning_summary([tmp_path], scan_dirs=[])
     stale_comment_age.stale_warning_summary([tmp_path])
     assert scanned == [[], ["configured"]]
+
+
+class TestOnlyFilesThatCanHoldACandidateAreTokenized:
+    """The tokenizer took half a minute over a repository of twelve thousand files, in fourteen of which a comment was a candidate."""
+
+    @pytest.mark.parametrize(
+        ("body", "kinds"),
+        [
+            ("x = 1  # todo: later\n", {1: "TODO"}),
+            ("#\tFIXME\nx = 1\n", {1: "TODO"}),
+            ("x = 1\n# compute(x)\ny = 2\n", {2: "commented-out code"}),
+            ("x = 1  # is not shown yet\n", {1: "postponed"}),
+            ("x = 1  # WILL BE Rendered\n", {1: "postponed"}),
+            ("x = '# TODO: a string'\n", {}),
+            ("x = '''\n# compute(x)\n'''\n", {}),
+        ],
+    )
+    def test_the_quick_question_loses_no_candidate(self, tmp_path, body, kinds):
+        path = tmp_path / "m.py"
+        path.write_text(body, encoding="utf-8")
+        assert {line: kind for line, (kind, _) in sca._candidates(path, False, [], True).items()} == kinds
+
+    def test_a_file_without_one_is_not_tokenized(self, tmp_path, monkeypatch):
+        path = tmp_path / "m.py"
+        path.write_text("x = 1  # the first (of two) values\n# prose with the word todo in it\n", encoding="utf-8")
+        monkeypatch.setattr(sca, "comment_tokens", lambda source, **_: pytest.fail("the file was tokenized"))
+        assert sca._candidates(path, False, [], True) == {}

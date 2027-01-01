@@ -45,13 +45,15 @@ from __future__ import annotations
 
 import ast
 import logging
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Optional
 
 from ._core.node_index import nodes_of
-from ._core import ImportAliases, SourceError, child_nodes, parse_file, read_source, relative_posix
+from ._core import ImportAliases, SourceError, parse_file, read_source, relative_posix
 from ._core.source import spelled_out
+from ._core.scopes import statement_nodes
+from ._core.visit_cache import call_gate, visit_files
 
 __all__ = ["DEFAULT_MOCK_NAMES", "assert_doubles_are_spec_bound", "files_driving", "find_unbound_doubles", "is_bare_mock"]
 
@@ -61,7 +63,6 @@ DEFAULT_MOCK_NAMES = frozenset({"Mock", "MagicMock", "AsyncMock", "NonCallableMo
 #: ``patch(...)`` spellings whose ``as`` target is a MagicMock unless given a spec.
 _PATCHERS = frozenset({"patch", "patch.object", "patch.multiple"})
 _SPEC_KEYWORDS = ("spec", "spec_set", "autospec")
-_NESTED = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
 
 
 def _truthy_keyword(call: ast.Call, names: Iterable[str]) -> bool:
@@ -104,16 +105,8 @@ def _is_bare_patch(node: ast.AST, aliases: ImportAliases) -> bool:
 
 def _scopes(tree: ast.Module) -> Iterator[list[ast.AST]]:
     """The nodes of the module scope and of every function, each without its nested scopes, in source order."""
-    bodies: list[list[ast.stmt]] = [tree.body]
-    bodies += [n.body for n in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef)]
-    for body in bodies:
-        nodes: list[ast.AST] = []
-        stack: list[ast.AST] = [n for n in body if not isinstance(n, _NESTED)]
-        while stack:
-            node = stack.pop()
-            nodes.append(node)
-            stack.extend(c for c in child_nodes(node) if not isinstance(c, _NESTED))
-        yield sorted(nodes, key=lambda n: (getattr(n, "lineno", 0), getattr(n, "col_offset", 0)))
+    for scope in (tree, *nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef)):
+        yield sorted(statement_nodes(scope), key=lambda n: (getattr(n, "lineno", 0), getattr(n, "col_offset", 0)))
 
 
 def _bindings(node: ast.AST) -> list[tuple[ast.expr, ast.expr]]:
@@ -219,13 +212,40 @@ def files_driving(files: Iterable[Path], entry_points: Iterable[str]) -> list[Pa
     """The test files that mention one of the duck-typed entry points. A file that cannot be read is kept, so the
     check reports it rather than dropping it."""
     wanted = tuple(entry_points)
-    out = []
-    for path in files:
-        text = _text_or_none(path)
-        spelled = spelled_out(text or "")
-        if text is None or any(name in spelled for name in wanted):
-            out.append(path)
-    return out
+    return [path for path in files if _drives(path, wanted)]
+
+
+def _drives(path: Path, wanted: Iterable[str]) -> bool:
+    text = _text_or_none(path)
+    spelled = spelled_out(text or "")
+    return text is None or any(name in spelled for name in wanted)
+
+
+def _problem_of(path: Path, rel: str, entry_points: frozenset[str], name_hints: frozenset[str], allow_unparsed: bool) -> Optional[str]:
+    """What is wrong with the doubles of one test file, or that they could not be checked unless *allow_unparsed*."""
+    try:
+        lines = find_unbound_doubles(path, entry_points=entry_points, name_hints=name_hints)
+    except SourceError as exc:
+        return None if allow_unparsed else f"{rel}:{(exc.line if exc.line is not None else 1)}: {exc.kind}: {exc.message} - its doubles were not checked"
+    if not lines:
+        return None
+    return (
+        f"{rel} builds a spec-less mock at line(s) {lines} and hands it to duck-typed "
+        f"code; a bare Mock auto-creates whatever attribute that code resolves through, "
+        f"which silently routes the call to a different object"
+    )
+
+
+def _judged(files: Sequence[Path], repo_root: Path, entry_points: frozenset[str], name_hints: frozenset[str], allow_unparsed: bool) -> list[Optional[str]]:
+    """For each of *files* that mentions an entry point: its problem, or None."""
+    subjects: list[Optional[str]] = []
+
+    def visit(path: Path) -> None:
+        if _drives(path, entry_points):
+            subjects.append(_problem_of(path, relative_posix(path, repo_root), entry_points, name_hints, allow_unparsed))
+
+    visit_files(files, visit, repo_root)
+    return subjects
 
 
 def assert_doubles_are_spec_bound(
@@ -235,32 +255,20 @@ def assert_doubles_are_spec_bound(
     name_hints: Iterable[str],
     repo_root: Path,
     min_subjects: int = 1,
+    allow_unparsed: bool = False,
 ) -> None:
     """Fail when a spec-less mock is used where production duck-types on an attribute, or a subject file cannot
-    be parsed."""
+    be parsed (unless *allow_unparsed*)."""
     import pytest
 
     entries = frozenset(entry_points)
     hints = frozenset(h.lower() for h in name_hints)
-    subjects = files_driving(files, entries)
+    corpus = list(files)
+    subjects = call_gate(lambda: _judged(corpus, repo_root, entries, hints, allow_unparsed))
 
     if len(subjects) < min_subjects:
         pytest.fail(f"only {len(subjects)} test file(s) mention {sorted(entries)} -- expected at least " f"{min_subjects}. The scan lost its subject.")
 
-    problems: list[str] = []
-    for path in subjects:
-        rel = relative_posix(path, repo_root)
-        try:
-            lines = find_unbound_doubles(path, entry_points=entries, name_hints=hints)
-        except SourceError as exc:
-            problems.append(f"{rel}:{(exc.line if exc.line is not None else 1)}: {exc.kind}: {exc.message} - its doubles were not checked")
-            continue
-        if lines:
-            problems.append(
-                f"{rel} builds a spec-less mock at line(s) {lines} and hands it to duck-typed "
-                f"code; a bare Mock auto-creates whatever attribute that code resolves through, "
-                f"which silently routes the call to a different object"
-            )
-
+    problems = [problem for problem in subjects if problem is not None]
     if problems:
         pytest.fail(f"{len(problems)} file(s) with unbound doubles:\n  " + "\n  ".join(problems))

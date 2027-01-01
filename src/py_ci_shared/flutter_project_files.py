@@ -31,6 +31,8 @@ from ._core import Finding, ParsedFile, ScanResult, SourceProblem, iter_files, r
 from ._core.outcome import add_note
 from ._gate_run import enforce_findings
 from .comment_repo_paths import _EMPTY_TREE
+from ._core.visit_cache import facts_of_files
+from ._core.documents import yaml_of
 
 __all__ = ["REFRESH_FLAG", "assert_flutter_project_files", "find_flutter_project_file_problems"]
 
@@ -55,25 +57,39 @@ def _line_of(text: str, pattern: str) -> int:
     return text.count("\n", 0, m.start()) + 1 if m else 1
 
 
-def _package_text(root: Path, use_git: Optional[bool]) -> tuple[str, str]:
-    """Everything that can import a package, and everything that can name one."""
-    names: list[str] = []
-    imports = [read_text_if_not_binary(p) or "" for p in iter_files(root, ("*.dart", "analysis_options*.yaml"), use_git=use_git)]
-    for path in iter_files(root, ("*",), use_git=use_git):
-        rel = relative_posix(path, root)
-        if any(path.match(p) for p in _NAMED_IN) or (rel.startswith(_HOOKS) and "." not in path.name):
-            text = read_text_if_not_binary(path) or ""
-            names.append("\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#")))
-    return "\n".join(imports), "\n".join(names)
+def _imported(files: list[Path], packages: "tuple[str, ...]", root: Path) -> set[str]:
+    """Those of *packages* that one of *files* imports."""
+
+    def of_file(path: Path) -> "tuple[str, ...]":
+        text = read_text_if_not_binary(path) or ""
+        return tuple(name for name in packages if f"package:{name}/" in text)
+
+    return set().union(*facts_of_files(files, of_file, root))
+
+
+def _named(packages: "tuple[str, ...]", root: Path, use_git: Optional[bool]) -> set[str]:
+    """Those of *packages* that a script, a hook or the settings of a tool name outside of a comment."""
+
+    def of_file(path: Path) -> "tuple[str, ...]":
+        text = "\n".join(line for line in (read_text_if_not_binary(path) or "").splitlines() if not line.lstrip().startswith("#"))
+        return tuple(name for name in packages if re.search(rf"(?<![\w-]){name}(?![\w-])", text))
+
+    files = [
+        path
+        for path in iter_files(root, ("*",), use_git=use_git)
+        if any(path.match(p) for p in _NAMED_IN) or ("." not in path.name and relative_posix(path, root).startswith(_HOOKS))
+    ]
+    return set().union(*facts_of_files(files, of_file, root))
 
 
 def _unused(root: Path, spec: Mapping[str, Any], text: str, known: Mapping[str, str], use_git: Optional[bool]) -> Iterator[Finding]:
     declared = spec.get("dev_dependencies") or {}
-    imports, names = _package_text(root, use_git)
+    packages = tuple(map(str, declared))
+    used = _imported(iter_files(root, ("*.dart", "analysis_options*.yaml"), use_git=use_git), packages, root) | _named(packages, root, use_git)
     for name, version in declared.items():
         if (isinstance(version, dict) and "sdk" in version) or known.get(name, "").strip():
             continue
-        if f"package:{name}/" in imports or re.search(rf"(?<![\w-]){name}(?![\w-])", names):
+        if str(name) in used:
             continue
         if name in spec or (root / f"{name}.yaml").is_file() or ("build_runner" in declared and _BRINGS_A_BUILDER.fullmatch(name)):
             continue
@@ -82,9 +98,10 @@ def _unused(root: Path, spec: Mapping[str, Any], text: str, known: Mapping[str, 
 
 
 def _not_imported(root: Path, spec: Mapping[str, Any], text: str, held: Mapping[str, str], use_git: Optional[bool]) -> Iterator[Finding]:
-    imports = "\n".join(read_text_if_not_binary(p) or "" for p in iter_files(root / "lib", ("*.dart",), use_git=use_git))
-    for name in spec.get("dependencies") or {}:
-        if name != "flutter" and f"package:{name}/" not in imports and not held.get(name, "").strip():
+    declared = tuple(map(str, spec.get("dependencies") or {}))
+    imported = _imported(iter_files(root / "lib", ("*.dart",), use_git=use_git), declared, root)
+    for name in declared:
+        if name != "flutter" and name not in imported and not held.get(name, "").strip():
             line = _line_of(text, rf"^\s+{re.escape(name)}\s*:")
             yield Finding("pubspec.yaml", line, RULE_DEPENDENCY, f"no file under lib/ imports {name}", key=f"{RULE_DEPENDENCY}::{name}")
 
@@ -125,7 +142,7 @@ def _parsed(root: Path, rel: str, text: str, scan: ScanResult) -> Mapping[str, A
     import yaml  # a dependency of the package, imported where it is needed like in the other gates
 
     try:
-        value = json.loads(text) if rel.endswith(".json") else yaml.safe_load(text)
+        value = json.loads(text) if rel.endswith(".json") else yaml_of(text)
     except (ValueError, yaml.YAMLError) as exc:
         mark = getattr(exc, "problem_mark", None)
         line = getattr(exc, "lineno", None) or (mark.line + 1 if mark else 1)

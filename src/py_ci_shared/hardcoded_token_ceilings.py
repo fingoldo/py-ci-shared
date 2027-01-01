@@ -41,8 +41,8 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 from ._core import Finding, ParsedFile, ScanResult
-from ._core.node_index import postorder_fold
-from ._core.node_index import walk as _fast_walk
+from ._core.node_index import nodes_of, postorder_fold
+from ._core.source import spelled_out
 from ._core.markers import has_marker, own_lines
 from ._gate_report import enclosing_functions, report, skip_set
 from ._core.perfile import FileCheck, checked_per_file, run_check
@@ -62,6 +62,11 @@ _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 def _canon(name: object) -> str:
     """``maxOutputTokens`` / ``MAX_OUTPUT_TOKENS`` -> ``max_output_tokens``."""
     return _CAMEL.sub("_", str(name)).lower()
+
+
+def _letters(text: str) -> str:
+    """*text* in lower case without underscores, in which every spelling that :func:`_canon` takes for one name is the same."""
+    return text.replace("_", "").lower()
 
 
 _Consts = dict[str, int]
@@ -243,11 +248,14 @@ def _assign_sites(node: Union[ast.Assign, ast.AnnAssign], names: frozenset[str],
                 yield value, name, literal, shape
 
 
+_SITE_TYPES = (ast.Call, ast.Dict, ast.BoolOp, ast.Assign, ast.AnnAssign, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+
+
 def _sites(tree: ast.Module, names: frozenset[str]) -> Iterator[_Site]:
     """``(node, name, literal, shape)`` for every literal ceiling in *tree*, each node and literal once."""
     consts = _module_consts(tree)
     seen: set[tuple[int, int]] = set()
-    for node in _fast_walk(tree):
+    for node in nodes_of(tree, *_SITE_TYPES):
         found: Iterator[_Site] = iter(())
         if isinstance(node, ast.Call):
             found = _call_sites(node, names, consts)
@@ -289,9 +297,13 @@ def _collect_check(
     root: Union[str, Path], *, names: Iterable[str], allow_below: int, skip_dir_names: Iterable[str], include_tests: bool, use_git: Optional[bool]
 ) -> FileCheck:
     wanted = frozenset(_canon(n) for n in names)
+    letters = sorted(map(_letters, wanted))  # in the same order in every process, or the visit cache takes it for another check
     findings: list[Finding] = []
 
     def visit(parsed: ParsedFile) -> None:
+        text = _letters(spelled_out(parsed.source))
+        if not any(name in text for name in letters):
+            return
         findings.extend(_file_findings(parsed, wanted, allow_below))
 
     def finish(scan: ScanResult) -> "tuple[list[Finding], ScanResult]":

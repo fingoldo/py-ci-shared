@@ -25,6 +25,8 @@ from pathlib import Path
 from typing import Any
 
 from ._core import read_source
+from ._core.documents import yaml_of
+from ._core.documents import toml_of
 
 __all__ = ["DEFAULT_TOOLS", "assert_gates_honest", "find_gates_that_cannot_fail", "find_tools_run_without_their_config", "gate_commands"]
 
@@ -67,13 +69,12 @@ def _words(text: str) -> set[str]:
 
 def gate_commands(precommit_path: "Path | None", workflows: Iterable[Path], *, scope: "str | None" = None) -> dict[str, tuple[str, str]]:
     """``{label: (command, the gate's own name text)}`` for every hook and workflow step, within *scope*."""
-    import yaml
 
     found: dict[str, tuple[str, str]] = {}
     if precommit_path is not None:
-        found.update(_hook_commands(yaml.safe_load(read_source(precommit_path)) or {}, scope))
+        found.update(_hook_commands(yaml_of(read_source(precommit_path)) or {}, scope))
     for workflow in workflows:
-        found.update(_workflow_commands(workflow, yaml.safe_load(read_source(workflow)) or {}, scope))
+        found.update(_workflow_commands(workflow, yaml_of(read_source(workflow)) or {}, scope))
     return found
 
 
@@ -125,9 +126,8 @@ def find_tools_run_without_their_config(
     commands: Mapping[str, tuple[str, str]], pyproject: Path, *, tools: Mapping[str, tuple[str, tuple[str, ...]]] = DEFAULT_TOOLS
 ) -> list[str]:
     """Commands that invoke a configured tool without passing its config."""
-    from ._toml_compat import tomllib
 
-    config = tomllib.loads(read_source(pyproject))
+    config = toml_of(read_source(pyproject))
     configured = {tool for tool, (table, _flags) in tools.items() if table in (config.get("tool") or {})}
     problems: list[str] = []
     for label, (command, _names) in sorted(commands.items()):

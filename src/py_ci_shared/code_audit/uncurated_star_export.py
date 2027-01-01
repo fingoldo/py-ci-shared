@@ -4,7 +4,7 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-from ._base import Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["scan_uncurated_star_exports"]
 
@@ -77,16 +77,17 @@ def scan_uncurated_star_exports(
     x_architecture_api_consistency.md F5).
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         if py.name != "__init__.py":
-            continue
+            return
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         if _module_defines_all(tree):
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         for dotted, lineno, level in _star_import_targets(tree):
             target_path = _resolve_relative_module_path(py, dotted, level)
             if not target_path.exists():
@@ -107,4 +108,6 @@ def scan_uncurated_star_exports(
                     f"can silently shadow it with no signal at either import site."
                 ),
             ))
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

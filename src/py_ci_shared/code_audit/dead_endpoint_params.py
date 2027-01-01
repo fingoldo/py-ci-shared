@@ -5,8 +5,9 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from .._core.node_index import nodes_of
 from .._core.aliases import ImportAliases
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, _subscript_index, walk_nodes
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse, _subscript_index
 
 __all__ = ["scan_dead_endpoint_parameters"]
 
@@ -62,7 +63,7 @@ def _request_bound_params(fn: ast.FunctionDef | ast.AsyncFunctionDef, aliases: I
 
 def _loaded_names(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
     """Every name read in *fn*'s body, nested functions included. The docstring is a string, not a name."""
-    return {n.id for stmt in fn.body for n in walk_nodes(stmt) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+    return {n.id for stmt in fn.body for n in nodes_of(stmt, ast.Name) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
 
 
 def scan_dead_endpoint_parameters(
@@ -93,17 +94,18 @@ def scan_dead_endpoint_parameters(
     not a crash.
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         # Read once per file rather than lazily: _read_src_lines returns an empty list on a read failure, not
         # None, so a "have I read it yet" guard could not tell the two apart.
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
+        rel = _rel(py, root)
         aliases = ImportAliases.from_tree(tree)
-        for fn in walk_tree(tree):
-            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) or not _is_route(fn):
+        for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
+            if not _is_route(fn):
                 continue
             params = _request_bound_params(fn, aliases)
             if not params:
@@ -125,4 +127,6 @@ def scan_dead_endpoint_parameters(
                         ),
                     )
                 )
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

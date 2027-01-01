@@ -470,6 +470,7 @@ def test_declarations_constants_and_comment_lines_come_from_the_index_and_the_sh
     import tokenize
 
     from py_ci_shared import phantom_code_references as module
+    from py_ci_shared._core import scan_python
 
     source = (
         "import os\nfrom pkg import thing as other\n\nLIMIT = 3\nFLAG: bool = True\n\n\nclass Box:\n    '''Doc `Box`.'''\n    size = 1\n\n    def __init__(self, width):\n        self.width = width  # keeps `width` here\n\n\n"
@@ -497,22 +498,13 @@ def test_declarations_constants_and_comment_lines_come_from_the_index_and_the_sh
             module._collect_class(node, reference_names, members, bases)
         else:
             module._collect_non_class(node, reference_names)
-    real_walk = module._fast_walk
-
-    def no_module_walk(node):
-        assert not isinstance(node, ast.Module), "full walk of a module"
-        return real_walk(node)
-
-    monkeypatch.setattr(module, "_fast_walk", no_module_walk)
+    assert not hasattr(module, "_fast_walk")
     assert not hasattr(module, "tokenize")  # no tokenizer of its own left: the comment tokens are `_core.source.comment_tokens`
     assert module.python_comment_lines(source, tree) == sorted(reference_lines.items())
-    names: set[str] = set()
-    got_members: dict = {}
-    got_bases: dict = {}
-    module._collect_file(path, names, got_members, got_bases)
-    assert names == reference_names | {"mod"} and got_members == members and got_bases == bases
-    assert module._names_imported_by(path) == frozenset({"os", "other"})
-    exact, words, constants = module._data_name_index([path], tmp_path)
+    (parsed,) = scan_python([path], root=tmp_path)
+    assert module._declared_in(parsed) == [(reference_names, members, bases)]
+    assert module._names_imported_in(tree) == frozenset({"os", "other"})
+    exact, words, constants = module._data_name_index(module._python_facts(parsed))
     assert {"key", "other_key"} <= exact and "key" in words and "key" in constants
 
 
@@ -527,14 +519,14 @@ def test_a_python_file_without_a_backtick_is_neither_tokenized_nor_asked_for_its
     broken = tmp_path / "broken.py"
     broken.write_text("def f(:\n    pass\n", encoding="utf-8")
     comment_calls: list[str] = []
-    import_calls: list[str] = []
-    real_lines, real_imports = module.python_comment_lines, module._names_imported_by
+    import_calls: list[object] = []
+    real_lines, real_imports = module.python_comment_lines, module._names_imported_in
     monkeypatch.setattr(module, "python_comment_lines", lambda source, tree: comment_calls.append(source[:12]) or real_lines(source, tree))
-    monkeypatch.setattr(module, "_names_imported_by", lambda path: import_calls.append(path.name) or real_imports(path))
+    monkeypatch.setattr(module, "_names_imported_in", lambda tree: import_calls.append(tree) or real_imports(tree))
     out = module.find_phantom_code_references([plain, ticked, broken], tmp_path, module.python_declarations([plain, ticked]))
     assert any(v.startswith("ticked.py:5:") and "nosuchpkg.thing" in v for v in out)
     assert any(v.startswith("broken.py:") for v in out)
-    assert len(comment_calls) == 1 and import_calls == ["ticked.py"]
+    assert len(comment_calls) == 1 and len(import_calls) == 1
 
 
 def test_a_checkout_below_a_directory_named_tests_still_has_production_code(tmp_path: Path) -> None:

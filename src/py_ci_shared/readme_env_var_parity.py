@@ -36,9 +36,7 @@ from collections.abc import Iterable, Callable
 from pathlib import Path
 from typing import Any, Optional
 
-from ._core import Baseline, ImportAliases, ScanResult, refresh_requested, scan_python
-from ._core.node_index import walk as _fast_walk
-from ._core.source import spelled_out
+from ._core import Baseline, ImportAliases, ScanResult, refresh_requested
 from ._core.refresh import refresh_option_registrar
 from ._core.perfile import FileCheck, checked_per_file, listed_check, run_check
 from ._core import ParsedFile
@@ -108,7 +106,7 @@ def _loop_var_literal_bindings(tree: ast.AST, name_literals: dict[str, set[str]]
     target is a bare name and whose iterable resolves (directly, or via
     ``name_literals``) to a literal string tuple/list/set."""
     loop_var_literals: dict[str, set[str]] = {}
-    for node in _fast_walk(tree):
+    for node in nodes_of(tree, ast.For, ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp):
         if isinstance(node, ast.For):
             pairs = [(node.target, node.iter)]
         elif isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
@@ -136,7 +134,7 @@ def _module_level_str_constants(tree: ast.AST) -> dict[str, str]:
     """
     consts: dict[str, str] = {}
     ambiguous: set[str] = set()
-    for node in _fast_walk(tree):
+    for node in nodes_of(tree, ast.Assign, ast.AnnAssign):
         if isinstance(node, ast.Assign) and len(node.targets) == 1:
             target, value = node.targets[0], node.value
         elif isinstance(node, ast.AnnAssign) and node.value is not None:
@@ -186,7 +184,7 @@ def _env_var_reads_in_file(
     consts = _module_level_str_constants(tree)
     found: list[tuple[str, ast.AST]] = []
     discarded = {id(stmt.value) for stmt in nodes_of(tree, ast.Expr)}
-    for node in _fast_walk(tree):
+    for node in nodes_of(tree, ast.Call, ast.Subscript, ast.Compare):
         names: set[str] = set()
         if isinstance(node, ast.Call) and id(node) in discarded and aliases.qualified_name(node) in _WRITE_WHEN_DISCARDED:
             continue
@@ -202,15 +200,10 @@ def _env_var_reads_in_file(
     return found
 
 
-def _scan(files: Iterable[Path], min_files: int = 0) -> ScanResult:
-    return scan_python([Path(p) for p in files], min_files=min_files)
-
-
 def _file_reads(parsed: ParsedFile, reader_funcs: "frozenset[str]") -> "list[tuple[str, ast.AST]]":
     """``(name, node)`` for every env-var read in one file."""
-    spelled = ("environ", "getenv", *reader_funcs)  # a read is os.environ[...], os.getenv(...) (any alias spells one of them) or a call of a project reader
-    text = spelled_out(parsed.source)
-    if not any(word in text for word in spelled):
+    spelled = {"environ", "getenv", "getenvb", *reader_funcs}  # a read is os.environ[...], os.getenv(...) (any alias spells one of them) or a call of a project reader
+    if parsed.words.isdisjoint(spelled):
         return []
     name_literals = _module_level_name_literals(parsed.tree)
     loop_var_literals = _loop_var_literal_bindings(parsed.tree, name_literals)

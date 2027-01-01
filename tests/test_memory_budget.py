@@ -304,3 +304,11 @@ def test_a_tree_parsed_from_text_counts_towards_the_budget(tmp_path, monkeypatch
         parse_file(path)
     assert source._TEXT_KEYS == {}  # files and texts share one order: the text was used longest ago
     assert source._COST_TOTAL == sum(source._COST.values()) and parse_cache_size() == 8
+
+
+def test_a_shared_pass_keeps_its_own_smaller_budget_when_the_variable_asks_for_more(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The variable of mlframe, 64, was meant for its other tests and made the pass hold 134 trees that nobody asked for again."""
+    monkeypatch.setattr(memory, "pass_is_running", lambda: True)
+    for asked, budget in (("64", memory.PASS_PARSE_CACHE_BYTES), ("1", 2**20), ("", memory.PASS_PARSE_CACHE_BYTES), ("0", None)):
+        monkeypatch.setenv("PY_CI_SHARED_PARSE_CACHE_MB", asked)
+        assert memory.parse_cache_budget_bytes() == budget

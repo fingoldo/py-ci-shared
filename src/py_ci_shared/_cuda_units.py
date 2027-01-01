@@ -13,6 +13,7 @@ from ._core.shared_helpers import assigned_names
 from ._core.shared_helpers import module_constants
 from collections.abc import Iterable
 from ._core.vocabulary import CUPY_NAMES
+from ._core.node_index import nodes_of
 
 _KERNEL_CLASSES = frozenset({"RawKernel", "RawModule", "ElementwiseKernel", "ReductionKernel"})
 
@@ -104,7 +105,18 @@ def _emit(tree: ast.Module, constants: dict[str, ast.AST], seen: set[int], expr:
     yield KernelUnit(text, target, stmt if target is expr else _statement_of(tree, target) or stmt)
 
 
+def _may_hold_a_kernel(tree: ast.Module, aliases: ImportAliases) -> bool:
+    """Whether the module has the word that every kernel has, or gives a text to a kernel class: without either no expression of it is a unit."""
+    if any(isinstance(node.value, str) and "__global__" in node.value for node in nodes_of(tree, ast.Constant)):
+        return True
+    return any(_kernel_class_call(call, aliases) for call in nodes_of(tree, ast.Call))
+
+
 def kernel_units(tree: ast.Module, aliases: ImportAliases) -> Iterator[KernelUnit]:
+    return _units_of(tree, aliases) if _may_hold_a_kernel(tree, aliases) else iter(())
+
+
+def _units_of(tree: ast.Module, aliases: ImportAliases) -> Iterator[KernelUnit]:
     constants = module_constants(tree)
     seen: set[int] = set()
 
@@ -208,6 +220,8 @@ def launch_block(call: ast.Call) -> "Optional[tuple[list[ast.AST], bool]]":
     if isinstance(func, ast.Subscript) and isinstance(func.slice, ast.Tuple) and len(func.slice.elts) >= 2:
         block = func.slice.elts[1]
         return (list(block.elts) if isinstance(block, ast.Tuple) else [block]), False
+    if len(call.args) < 3:
+        return None
     if is_launch(call):
         return list(call.args[1].elts), True  # type: ignore[attr-defined]
     if (

@@ -97,6 +97,8 @@ def _hash_sink_arguments(node: ast.Call, aliases: Optional[ImportAliases] = None
     ``h.update(x)``; a constructor however it is reached (``hashlib.sha256(x)``, ``sha256(x)`` after ``from hashlib
     import sha256``, an alias); ``hashlib.new(name, x)``, whose data is the SECOND argument; and ``data=x`` on either.
     """
+    if not node.args and not node.keywords:
+        return []
     func = node.func
     data_kw = [kw.value for kw in node.keywords if kw.arg == "data"]
     if isinstance(func, ast.Attribute) and func.attr == "update":
@@ -172,7 +174,12 @@ def _copy_names(tree: ast.Module) -> frozenset[str]:
     return frozenset(n for n in copies if counts[n] == 1)
 
 
+_COPYING = frozenset({"tobytes", "data", "memoryview"})
+
+
 def _file_findings(parsed: ParsedFile) -> list[Finding]:
+    if parsed.words.isdisjoint(_COPYING) or parsed.words.isdisjoint(_HASH_CONSTRUCTORS | {"update"}):
+        return []
     aliases = ImportAliases.from_tree(parsed.tree)
     calls = sorted(nodes_of(parsed.tree, ast.Call), key=lambda n: (n.lineno, n.col_offset))
     copies, arrays = _copy_names(parsed.tree), _array_names(parsed.tree)
@@ -190,7 +197,7 @@ def find_hashes_fed_by_array_copy(roots: Sequence[Path], exclude: Iterable[str] 
     return run_check(_find_check(roots, exclude))
 
 
-def _assert_check(roots: Sequence[Path], exclude: Iterable[str] = (), allow: Iterable[str] = (), *, min_files: int = 1) -> FileCheck:
+def _assert_check(roots: Sequence[Path], exclude: Iterable[str] = (), allow: Iterable[str] = (), *, min_files: int = 1, allow_unparsed: bool = False) -> FileCheck:
     allowed = {entry.strip() for entry in allow if entry.strip()}
 
     def report(found: "list[Finding]", scan: ScanResult) -> None:
@@ -200,7 +207,7 @@ def _assert_check(roots: Sequence[Path], exclude: Iterable[str] = (), allow: Ite
             scan.check_floor()
         except AssertionError as exc:
             problems.append(str(exc))
-        if scan.unparsed:
+        if scan.unparsed and not allow_unparsed:
             problems.append(unparsed_listing(scan.unparsed, newline + "  "))
         findings = [f for f in found if f"{f.path.as_posix()}:{f.lineno}" not in allowed]
         if findings:
@@ -225,7 +232,7 @@ def _assert_check(roots: Sequence[Path], exclude: Iterable[str] = (), allow: Ite
 
 
 @checked_per_file(_assert_check)
-def assert_no_hash_fed_by_array_copy(roots: Sequence[Path], exclude: Iterable[str] = (), allow: Iterable[str] = (), *, min_files: int = 1) -> None:
+def assert_no_hash_fed_by_array_copy(roots: Sequence[Path], exclude: Iterable[str] = (), allow: Iterable[str] = (), *, min_files: int = 1, allow_unparsed: bool = False) -> None:
     """Raise ``AssertionError`` listing every hash fed by an array copy that is not explicitly allowed, every file that
     could not be parsed, and a scan with fewer than *min_files* parsed files.
 
@@ -233,4 +240,4 @@ def assert_no_hash_fed_by_array_copy(roots: Sequence[Path], exclude: Iterable[st
     identical digest, so a site that needs allowing is usually a site where the value is not going into a
     hash at all, which this check already excludes.
     """
-    run_check(_assert_check(roots, exclude, allow, min_files=min_files))
+    run_check(_assert_check(roots, exclude, allow, min_files=min_files, allow_unparsed=allow_unparsed))

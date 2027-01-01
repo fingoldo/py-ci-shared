@@ -26,7 +26,8 @@ import builtins
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import Baseline, Finding, walk
+from ._core.node_index import nodes_of
+from ._core import Baseline, Finding
 from ._core.shared_helpers import is_main_guard
 from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.scan import ParsedFile, ScanResult
@@ -39,7 +40,7 @@ _BUILTINS = frozenset(dir(builtins))
 
 def _calls_a_module_name(guard: ast.If) -> bool:
     for stmt in guard.body:
-        for node in walk(stmt):
+        for node in nodes_of(stmt, ast.Call):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id not in _BUILTINS:
                 return True
     return False

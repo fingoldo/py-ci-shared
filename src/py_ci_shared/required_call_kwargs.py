@@ -30,11 +30,11 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 from ._core.node_index import nodes_of
-from ._core import Finding, ImportAliases
+from ._core import Finding, ImportAliases, ParsedFile
 from ._core.gate_contract import check_scan
 from ._core.markers import marker_hint, marker_reason, own_lines
 from ._core.shared_helpers import constant_of
-from ._gate_report import scan_tree, skip_set
+from ._gate_report import collect_findings
 
 __all__ = ["ASYNCPG", "MARKER", "RULE", "assert_required_call_kwargs", "find_required_call_kwargs"]
 
@@ -76,6 +76,21 @@ def _missing(call: ast.Call, keywords: dict[str, bool], tree: ast.AST) -> Option
     return f"passes none of {', '.join(sorted(keywords))}; pass one of them, or forward **kwargs that carry it"
 
 
+def _file_findings(parsed: ParsedFile, table: dict[str, dict[str, bool]]) -> list[Finding]:
+    aliases = ImportAliases.from_tree(parsed.tree)
+    out: list[Finding] = []
+    for node in nodes_of(parsed.tree, ast.Call):
+        qualified = aliases.qualified_name(node.func)
+        keywords = table.get(qualified or "")
+        problem = _missing(node, keywords, parsed.tree) if keywords else None
+        if problem is None:
+            continue
+        reason = marker_reason(parsed.lines, MARKER, *own_lines(node))
+        if not reason:
+            out.append(Finding(parsed.rel, node.lineno, RULE, f"`{qualified}(...)` {problem}{marker_hint(MARKER, reason)}"))
+    return out
+
+
 def find_required_call_kwargs(
     root: Union[str, Path],
     *,
@@ -91,22 +106,11 @@ def find_required_call_kwargs(
     *rules* defaults to :data:`ASYNCPG`. Raises ``EmptyScanError`` below *min_files* parsed files and
     ``UnparsedFilesError`` for a file that cannot be read or parsed (unless *allow_unparsed*)."""
     table = _table(ASYNCPG if rules is None else rules)
-    scan = scan_tree(root, skip=skip_set(skip_dir_names, include_tests=include_tests), use_git=use_git)
+    found, scan = collect_findings(
+        root, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git, file_findings=lambda parsed: _file_findings(parsed, table)
+    )
     check_scan(scan, min_files=min_files, allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        aliases = ImportAliases.from_tree(parsed.tree)
-        for node in nodes_of(parsed.tree, ast.Call):
-            qualified = aliases.qualified_name(node.func)
-            keywords = table.get(qualified or "")
-            problem = _missing(node, keywords, parsed.tree) if keywords else None
-            if problem is None:
-                continue
-            reason = marker_reason(parsed.lines, MARKER, *own_lines(node))
-            if reason:
-                continue
-            out.append(Finding(parsed.rel, node.lineno, RULE, f"`{qualified}(...)` {problem}{marker_hint(MARKER, reason)}"))
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return found
 
 
 def assert_required_call_kwargs(

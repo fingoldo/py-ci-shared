@@ -31,13 +31,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core.node_index import nodes_of
-from ._core import ImportAliases, ParsedFile, ScanResult, child_nodes
+from ._core.node_index import block_children, nodes_of
+from ._core import ImportAliases, ParsedFile, ScanResult
 from ._core.node_index import walk as _fast_walk
 from ._core.perfile import FileCheck, checked_per_file, listed_check, run_check
 from ._core.source import spelled_out
 from ._core.shared_helpers import assigned_names, is_main_guard
 from ._core.vocabulary import MAPPING_CONSTRUCTORS, MAPPING_MUTATORS
+from ._core.scopes import scope_nodes
 
 __all__ = ["RegistryWrite", "find_runtime_registry_writes", "assert_writes_have_replay"]
 
@@ -65,6 +66,8 @@ def _module_level_statements(body: Iterable[ast.stmt]) -> Iterator[ast.stmt]:
     """Module-scope statements, descending into ``if``/``try``/``with``/``for``/``while`` blocks but not into defs."""
     for node in body:
         yield node
+        if "body" not in node._fields:
+            continue  # a simple statement
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             continue
         for field in ("body", "orelse", "finalbody"):
@@ -157,8 +160,8 @@ def _import_time_helpers(trees: Iterable[Union[ast.Module, tuple[str, ast.Module
 def _statement_helpers(node: ast.AST, aliases: ImportAliases, rel: str) -> list[_Helper]:
     """Helpers one module-scope statement runs at import: its decorators, and the calls in an expression/assignment."""
     found: list[Optional[_Helper]] = [_helper_of(deco, aliases, rel) for deco in getattr(node, "decorator_list", ())]
-    if isinstance(node, (ast.Expr, ast.Assign, ast.AnnAssign, ast.AugAssign)):
-        found.extend(_helper_of(sub, aliases, rel) for sub in _fast_walk(node) if isinstance(sub, ast.Call))
+    if isinstance(node, (ast.Expr, ast.Assign, ast.AnnAssign, ast.AugAssign)) and not isinstance(node.value, ast.Constant):
+        found.extend(_helper_of(sub, aliases, rel) for sub in nodes_of(node, ast.Call))
     return [h for h in found if h]
 
 
@@ -198,12 +201,7 @@ def _writes_in(
     """``(line, name_of(written object))`` for every write inside ``func`` (not in nested defs) whose object *name_of* recognises; by default the registry."""
     aliases = local_aliases or {}
     hits: list[tuple[int, Any]] = []
-    stack = list(child_nodes(func))
-    while stack:
-        node = stack.pop()
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-            continue
-        stack.extend(child_nodes(node))
+    for node in scope_nodes(func):
         if isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del)):
             reg = name_of(node.value, registries, aliases)
             if reg:
@@ -229,8 +227,8 @@ def _import_aliases_of(tree: ast.Module, registries: set[str]) -> dict[str, str]
 def _functions(tree: ast.Module) -> Iterator[tuple[_FunctionNode, bool, list[_FunctionNode]]]:
     """``(function, defined_in_a_class, enclosing functions outermost first)`` for every function in *tree*."""
 
-    # An explicit stack in source order, not recursion: a deep expression in a generated module must not reach the recursion limit.
-    pending: list[tuple[ast.AST, bool, list[_FunctionNode]]] = [(child, False, []) for child in reversed(child_nodes(tree))]
+    # An explicit stack in source order, not recursion. A definition stands in a block, so no expression is entered.
+    pending: list[tuple[ast.AST, bool, list[_FunctionNode]]] = [(child, False, []) for child in reversed(block_children(tree))]
     while pending:
         child, in_class, outer = pending.pop()
         if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -240,12 +238,12 @@ def _functions(tree: ast.Module) -> Iterator[tuple[_FunctionNode, bool, list[_Fu
             inner_in_class, inner_outer = True, outer
         else:
             inner_in_class, inner_outer = in_class, outer
-        pending.extend((grandchild, inner_in_class, inner_outer) for grandchild in reversed(child_nodes(child)))
+        pending.extend((grandchild, inner_in_class, inner_outer) for grandchild in reversed(block_children(child)))
 
 
 def _called_names(func: _FunctionNode) -> set[str]:
     """Bare names of the functions *func* calls."""
-    return {n.func.id for n in _fast_walk(func) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+    return {n.func.id for n in nodes_of(func, ast.Call) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
 
 
 def _candidate_name(node: ast.expr, _registries: set[str], local_aliases: Mapping[str, str]) -> "Optional[tuple[Optional[str], Optional[str]]]":

@@ -30,10 +30,9 @@ import ast
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
-from ._core.node_index import block_children, names_read
-from ._core.node_index import walk as _fast_walk
-from ._core.shared_helpers import assigned, name_bindings
-from ._core.source import spelled_out
+from ._core.node_index import block_children, names_read, nodes_of
+from ._core.scopes import functions_around
+from ._core.shared_helpers import bindings, name_bindings
 from ._core.perfile import FileCheck, checked_per_file, listed_check, run_check
 from ._core import ParsedFile, ScanResult
 
@@ -63,12 +62,11 @@ class OrderLosingFilter:
 def _index_masks(func: ast.AST) -> dict[str, set[str]]:
     """``{mask name: the index names it was built from}`` for boolean masks built from an index array inside ``func``."""
     masks: dict[str, set[str]] = {}
-    for node in _fast_walk(func):
-        for t, value in assigned(node):  # m[idx] = True
-            if not (isinstance(value, ast.Constant) and value.value is True):
-                continue
-            if isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name) and not isinstance(t.slice, (ast.Constant, ast.Slice)):
-                masks.setdefault(t.value.id, set()).update(names_read(t.slice))
+    for t, value in bindings(func):  # m[idx] = True
+        if not (isinstance(value, ast.Constant) and value.value is True):
+            continue
+        if isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name) and not isinstance(t.slice, (ast.Constant, ast.Slice)):
+            masks.setdefault(t.value.id, set()).update(names_read(t.slice))
     # m = np.isin(x, idx) / m = col.is_in(idx) / m = np.in1d(x, idx)
     for name, call in name_bindings(func):
         if isinstance(call, ast.Call) and call.args and (getattr(call.func, "attr", None) or getattr(call.func, "id", None)) in _MEMBERSHIP_CALLS:
@@ -79,7 +77,7 @@ def _index_masks(func: ast.AST) -> dict[str, set[str]]:
 def _positional_indices(func: ast.AST) -> set[str]:
     """Index names ``func`` selects rows with positionally: ``.iloc[i]``, ``.take(i)``, ``.gather(i)``."""
     out: set[str] = set()
-    for node in _fast_walk(func):
+    for node in nodes_of(func, ast.Subscript, ast.Call):
         if isinstance(node, ast.Subscript) and getattr(node.value, "attr", None) == "iloc":
             out |= names_read(node.slice)
         if isinstance(node, ast.Call) and getattr(node.func, "attr", None) in ("take", "gather") and node.args:
@@ -96,7 +94,7 @@ def _selections(func: ast.AST, masks: dict[str, set[str]]):
             arg = arg.args[0]
         return arg.id if isinstance(arg, ast.Name) and arg.id in masks else None
 
-    for node in _fast_walk(func):
+    for node in nodes_of(func, ast.Call, ast.Subscript):
         if isinstance(node, ast.Call) and getattr(node.func, "attr", None) == "filter" and node.args and mask_of(node.args[0]):
             yield node.lineno, mask_of(node.args[0])
         if isinstance(node, ast.Subscript) and not isinstance(node.ctx, ast.Store) and mask_of(node.slice):
@@ -123,15 +121,20 @@ def _functions(tree: ast.Module):
 
 def _file_findings(parsed: ParsedFile) -> "list[OrderLosingFilter]":
     out: list[OrderLosingFilter] = []
-    text = spelled_out(parsed.source)
-    if not any(word in text for word in _POSITIONAL_WORDS):
+    if parsed.words.isdisjoint(_POSITIONAL_WORDS):
         return out  # a finding needs a positional selection (``.iloc[...]``, ``.take(...)``, ``.gather(...)``), whose attribute name is spelled in the text
     tree, rel = parsed.tree, parsed.rel
     seen: set[tuple[str, str]] = set()
-    for scope, func in _functions(tree):
+    selecting = [node for node in nodes_of(tree, ast.Attribute) if node.attr in _POSITIONAL_WORDS]
+    around = {id(func) for func in functions_around(tree, selecting)}
+    for scope, func in _functions(tree) if around else ():
+        if id(func) not in around:
+            continue
         positional = _positional_indices(func)
+        if not positional:
+            continue
         masks = {m: idx for m, idx in _index_masks(func).items() if idx & positional}
-        for lineno, mask in _selections(func, masks):
+        for lineno, mask in _selections(func, masks) if masks else ():
             if (scope, mask) in seen:
                 continue
             seen.add((scope, mask))

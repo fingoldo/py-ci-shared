@@ -35,6 +35,7 @@ from ._core.gate_contract import check_scan
 from ._core.perfile import FileCheck, checked_per_file, run_check
 from ._core.scan import ParsedFile, ScanResult
 from ._core.markers import marker_hint, marker_reason
+from ._core.source import resolve_cached
 from ._gate_report import skip_set, tree_check
 
 __all__ = ["MARKER", "RULE", "assert_global_write_via_reexport_alias", "find_global_write_via_reexport_alias"]
@@ -58,35 +59,23 @@ def _sibling(target: str, path: Path) -> Optional[Path]:
     return candidate if candidate.is_file() else None
 
 
-def _binding_of(tree: ast.Module, name: str) -> "tuple[Optional[str], bool]":
-    """``(origin, bound)`` of *name* at the top of *tree*: the module it is imported from when an import is its only binding, else ``None``; and whether anything binds it."""
-    origin: Optional[str] = None
-    for node in tree.body:
-        if isinstance(node, ast.ImportFrom) and any((a.asname or a.name) == name for a in node.names):
-            origin = "." * node.level + (node.module or "")
-        elif isinstance(node, (ast.Import, ast.ImportFrom)) and any((a.asname or a.name.split(".")[0]) == name for a in node.names):
-            origin = origin or "?"
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == name:
-            return None, True
-        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            if any(n.id == name and isinstance(n.ctx, ast.Store) for t in targets for n in nodes_of(t, ast.Name)):
-                return None, True
-    return origin, origin is not None
-
-
 def _bindings(tree: ast.Module) -> "dict[str, tuple[Optional[str], bool]]":
-    """:func:`_binding_of` for every ALL_CAPS name the top level of *tree* names."""
-    names: "set[str]" = set()
+    """``(origin, bound)`` of every ALL_CAPS name that the top of *tree* binds: the module it is imported from when an import is its only binding, else
+    ``None``; and whether anything binds it."""
+    origins: "dict[str, str]" = {}
+    own: "set[str]" = set()
     for node in tree.body:
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            names.update(a.asname or a.name.split(".")[0] for a in node.names)
+        if isinstance(node, ast.ImportFrom):
+            origins.update((a.asname or a.name, "." * node.level + (node.module or "")) for a in node.names)
+        elif isinstance(node, ast.Import):
+            for a in node.names:
+                origins.setdefault(a.asname or a.name.split(".")[0], "?")
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            names.add(node.name)
+            own.add(node.name)
         elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            names.update(n.id for t in targets for n in nodes_of(t, ast.Name))
-    return {name: _binding_of(tree, name) for name in names if _GLOBAL.fullmatch(name)}
+            own.update(n.id for t in targets for n in nodes_of(t, ast.Name) if isinstance(n.ctx, ast.Store))
+    return {name: (None if name in own else origins[name], True) for name in {*origins, *own} if _GLOBAL.fullmatch(name)}
 
 
 def _writes(tree: ast.Module) -> Iterator[tuple[ast.Name, str, ast.stmt]]:
@@ -112,6 +101,8 @@ class _Write:
 
 
 def _writes_of(parsed: ParsedFile, base: Path, accept_lines: "Collection[str]") -> "list[_Write]":
+    if not any(isinstance(node.ctx, ast.Store) and _GLOBAL.fullmatch(node.attr) for node in nodes_of(parsed.tree, ast.Attribute)):
+        return []
     written = [write for write in _writes(parsed.tree) if _GLOBAL.fullmatch(write[1])]
     if not written:
         return []
@@ -144,14 +135,14 @@ def _find_check(
     writes: "list[_Write]" = []
 
     def visit(parsed: ParsedFile) -> None:
-        summaries[(base / parsed.rel).resolve()] = _bindings(parsed.tree)
+        summaries[resolve_cached(base / parsed.rel)] = _bindings(parsed.tree)
         writes.extend(_writes_of(parsed, base, accept_lines))
 
     def binding(module: Path, name: str) -> "tuple[Optional[str], bool]":
-        known = summaries.get(module.resolve())
+        known = summaries.get(resolve_cached(module))
         if known is None:  # a sibling outside the scanned files
             try:
-                return _binding_of(parse_file(module), name)
+                known = _bindings(parse_file(module))
             except SourceError:  # best-effort: a file of the tree that does not parse is reported by the scan
                 return None, True
         return known.get(name, (None, False))

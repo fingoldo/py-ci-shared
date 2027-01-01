@@ -99,6 +99,7 @@ _PICKLE_LOADS = frozenset(
 )
 #: ``pickle.Unpickler(fh).load()``: the load is a method of an Unpickler instance built in the same expression.
 _UNPICKLER_CTORS = frozenset({"pickle.Unpickler", "pickle._Unpickler", "_pickle.Unpickler", "cPickle.Unpickler", "dill.Unpickler", "cloudpickle.Unpickler"})
+_LAST_NAMES = frozenset(name.rpartition(".")[2] for name in _PICKLE_LOADS) | {"load"}
 _KERAS_LOADERS = frozenset({"keras.models.load_model", "keras.saving.load_model", "tensorflow.keras.models.load_model", "tf.keras.models.load_model"})
 _GADGET_MODULES = frozenset(
     {"builtins", "__builtin__", "types", "functools", "os", "posix", "nt", "subprocess", "importlib", "sys", "operator", "runpy", "shutil", "pty", "socket"}
@@ -279,10 +280,10 @@ class _Sink:
 def _check_unpicklers(tree: ast.Module, aliases: ImportAliases, consts: dict[str, ast.AST], sink: _Sink) -> set[int]:
     """(a) Restricted unpicklers: report their ``find_class`` problems; return the ids of the functions that make up a safe loader."""
     safe_loader_functions: set[int] = set()
-    for node in shared_walk(tree):
+    for node in nodes_of(tree, ast.ClassDef):
         if not (isinstance(node, ast.ClassDef) and _is_unpickler_class(node, aliases)):
             continue
-        safe_loader_functions.update(id(member) for member in shared_walk(node) if isinstance(member, _FUNCTIONS))
+        safe_loader_functions.update(id(member) for member in nodes_of(node, *_FUNCTIONS))
         if not any(isinstance(item, ast.FunctionDef) and item.name == "find_class" for item in node.body):
             sink.report(node, f"{node.name}: an Unpickler subclass without find_class keeps the default, unrestricted class lookup (full gadget surface)")
         for item in node.body:
@@ -340,10 +341,14 @@ def _keyword_loader_message(node: ast.Call, qualified: str, aliases: ImportAlias
     return None
 
 
+#: The last names of what :func:`_keyword_loader_message` knows.
+_KEYWORD_LOADERS = frozenset({"load", "load_model", "YAML", "load_all", "unsafe_load", "unsafe_load_all", "full_load", "full_load_all"})
+
+
 def _check_keyword_loaders(tree: ast.Module, aliases: ImportAliases, sink: _Sink) -> None:
     """(b)(c)(e) Keyword-driven loaders anywhere in the file."""
     for node in nodes_of(tree, ast.Call):
-        if isinstance(node, ast.Call):
+        if not _KEYWORD_LOADERS.isdisjoint(aliases.called_names(node)):
             messages = (_keyword_loader_message(node, name, aliases, tree) for name in aliases.qualified_names(node))
             message = next((text for text in messages if text is not None), None)
             if message is not None:
@@ -381,9 +386,11 @@ def _scope_calls_of(tree: ast.Module, scope: ast.AST) -> list[ast.Call]:
 def _load_target(call: ast.Call, aliases: ImportAliases, tree: ast.Module) -> Optional[ast.Call]:
     """The call whose first argument is the deserialised source: *call* itself for a ``pickle.loads``-family function, the ``Unpickler(fh)`` constructor
     for ``Unpickler(fh).load()``, also when a name holds the unpickler (``reader = Unpickler(fh)``, then ``reader.load()``), else None."""
+    func = call.func
+    if isinstance(func, ast.Attribute) and func.attr not in _LAST_NAMES:
+        return None  # the qualified name of a chain ends with its last attribute
     if not _PICKLE_LOADS.isdisjoint(aliases.qualified_names(call)):
         return call
-    func = call.func
     reader = value_behind(func.value, tree) if isinstance(func, ast.Attribute) and func.attr == "load" else None
     return reader if isinstance(reader, ast.Call) and not _UNPICKLER_CTORS.isdisjoint(aliases.qualified_names(reader)) else None
 
@@ -439,7 +446,7 @@ def _arg_names(call: ast.Call, aliases: ImportAliases) -> set[str]:
 def _related_names(scope: ast.AST, seeds: set[str], aliases: ImportAliases) -> set[str]:
     """*seeds* plus every name connected to them by an assignment in *scope* (``data = fh.read()`` ties ``data`` to ``fh``)."""
     pairs: list[set[str]] = []
-    for node in shared_walk(scope):
+    for node in nodes_of(scope, ast.Assign, ast.AnnAssign, ast.AugAssign, ast.NamedExpr, ast.For, ast.AsyncFor):
         if isinstance(node, ast.Assign):
             pairs.append(_names_of(node, aliases))
         elif isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
@@ -484,7 +491,7 @@ def _dominating_call_ids(scope: ast.AST) -> set[int]:
     out: set[int] = set()
 
     def add(node: ast.AST) -> None:
-        out.update(id(n) for n in shared_walk(node) if isinstance(n, ast.Call))
+        out.update(id(n) for n in nodes_of(node, ast.Call))
 
     def block(stmts: list[ast.stmt]) -> None:
         for stmt in stmts:
@@ -529,6 +536,9 @@ def _unverified_load(call: ast.Call, calls: list[ast.Call], scope: ast.AST, tree
 
 def _check_pickle_loads(tree: ast.Module, aliases: ImportAliases, safe_loader_functions: set[int], sink: _Sink) -> None:
     """(d) Pickle-family loads with no preceding hash or signature check in the same function."""
+    loading = {id(call) for call in nodes_of(tree, ast.Call) if _load_target(call, aliases, tree) is not None}
+    if not loading:
+        return
     extra = [
         (n, n.name if isinstance(n, ast.ClassDef) else "<lambda>") for n in nodes_of(tree, ast.ClassDef, ast.Lambda)
     ]  # a class body and a lambda run code of their own, with no function around them to hold a verification
@@ -537,7 +547,7 @@ def _check_pickle_loads(tree: ast.Module, aliases: ImportAliases, safe_loader_fu
             continue
         calls = _scope_calls_of(tree, scope)
         for call in calls:
-            if _unverified_load(call, calls, scope, tree, aliases):
+            if id(call) in loading and _unverified_load(call, calls, scope, tree, aliases):
                 sink.report(call, f"{_call_label(call)} in {qualname} with no earlier sha256/hmac/verify call: unpickling unverified bytes executes code")
 
 
@@ -552,9 +562,9 @@ def _findings_in(tree: ast.Module, rel: str, aliases: ImportAliases, lines: Opti
 
 def _verified_by_enclosing(tree: ast.Module, scope: ast.AST, call: ast.Call) -> bool:
     """A nested function loads what its enclosing function verified earlier."""
-    for node in shared_walk(tree):
+    for node in nodes_of(tree, *_FUNCTIONS):
         if isinstance(node, _FUNCTIONS) and node is not scope and any(n is scope for n in shared_walk(node)):
-            for inner in shared_walk(node):
+            for inner in nodes_of(node, ast.Call):
                 if (
                     isinstance(inner, ast.Call)
                     and (inner.lineno, inner.col_offset) < (call.lineno, call.col_offset)

@@ -36,7 +36,8 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ParsedFile, ScanResult, nodes_of, scan_python
+from ._core import DEFAULT_EXCLUDE, Finding, ImportAliases, ParsedFile, ScanResult, nodes_of
+from ._core.perfile import FileCheck, run_check
 from ._gate_run import enforce_findings
 
 __all__ = [
@@ -162,6 +163,19 @@ def _conftest_copies(f: ParsedFile, signatures: Mapping[str, Iterable[str]]) -> 
     return out
 
 
+def _test_file_copies(f: ParsedFile, catalogue: Mapping[str, str], signatures: Mapping[str, Iterable[str]]) -> list[Finding]:
+    if _imports_central(f):
+        return []
+    by_name = _name_matches(f.path.stem, catalogue)
+    if by_name and not _scans_a_corpus(f):
+        by_name = []
+    by_content = [t for t in _content_matches(f.source, signatures) if t not in by_name]
+    return [
+        Finding(f.rel, 1, RULE, f"duplicates central `{target}` (matched by {how}); it does not import py_ci_shared")
+        for target, how in [*((t, "name") for t in by_name), *((t, "content") for t in by_content)]
+    ]
+
+
 def find_local_copies(
     repo_root: Union[str, Path],
     *,
@@ -192,27 +206,22 @@ def find_local_copies(
     catalogue: dict[str, str] = {n: n for n in (central if central is not None else central_gate_names())}
     catalogue.update(CODE_AUDIT_SCANNERS)
     catalogue.update(extra_central or {})
-    sigs = dict(CONTENT_SIGNATURES if signatures is None else signatures)
+    sigs = {target: tuple(patterns) for target, patterns in (CONTENT_SIGNATURES if signatures is None else signatures).items()}
+    conftest_sigs = {**CONFTEST_SIGNATURES, **sigs}
     findings: list[Finding] = []
-    scans: list[ScanResult] = []
-    for sub in test_dirs:
-        scan = scan_python(root / sub, root=root, exclude=DEFAULT_EXCLUDE | frozenset(exclude_parts), use_git=use_git)
-        scans.append(scan)
-        for f in scan:
-            if f.path.name == "conftest.py":
-                if include_conftest:
-                    findings += _conftest_copies(f, {**CONFTEST_SIGNATURES, **sigs})
-                continue
-            if not f.path.name.startswith("test_") or (meta is not None and not meta & set(Path(f.rel).parts[:-1])):
-                continue
-            if _imports_central(f):
-                continue
-            by_name = _name_matches(f.path.stem, catalogue)
-            if by_name and not _scans_a_corpus(f):
-                by_name = []
-            by_content = [t for t in _content_matches(f.source, sigs) if t not in by_name]
-            for target, how in [*((t, "name") for t in by_name), *((t, "content") for t in by_content)]:
-                findings.append(Finding(f.rel, 1, RULE, f"duplicates central `{target}` (matched by {how}); it does not import py_ci_shared"))
+
+    def visit(f: ParsedFile) -> None:
+        if f.path.name == "conftest.py":
+            if include_conftest:
+                findings.extend(_conftest_copies(f, conftest_sigs))
+        elif f.path.name.startswith("test_") and (meta is None or meta & set(Path(f.rel).parts[:-1])):
+            findings.extend(_test_file_copies(f, catalogue, sigs))
+
+    exclude = DEFAULT_EXCLUDE | frozenset(exclude_parts)
+    # the scans go to the caller, who counts their files
+    scans: list[ScanResult] = [
+        run_check(FileCheck(root / sub, visit, lambda scan: scan, rel_root=root, exclude=exclude, use_git=use_git, keep_files=True)) for sub in test_dirs
+    ]
     findings.sort(key=lambda x: (x.path, x.message))
     return findings, scans
 

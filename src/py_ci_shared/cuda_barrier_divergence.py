@@ -36,7 +36,8 @@ from typing import Callable, Optional, Union
 from ._core import Baseline, Finding
 from ._cuda_units import KernelUnit, kernel_marked, statement_marked
 from ._cuda_walk import UNIFORM, KernelCall, KernelFunc, prepare_unit, line_offset, walk_functions
-from ._core.scan import by_message, findings_under
+from ._core.gate_scan import findings_under
+from ._core.scan import by_message
 from functools import partial
 from ._cuda_walk import findings_of_kernels
 

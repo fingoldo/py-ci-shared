@@ -23,6 +23,7 @@ Usage::
 from __future__ import annotations
 
 import ast
+from collections import Counter
 from pathlib import Path
 from typing import Any, Optional, Union
 
@@ -50,7 +51,12 @@ def _shape(fn: _FuncDef) -> tuple:
     body = fn.body
     if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
         body = body[1:]
-    return (type(fn).__name__, len(fn.decorator_list), tuple(type(stmt).__name__ for stmt in body))
+    return (type(fn).__name__, len(fn.decorator_list), tuple([type(stmt).__name__ for stmt in body]))
+
+
+def _names(fn: _FuncDef) -> tuple:
+    """The names that *fn* uses, in order: two twins use the same."""
+    return tuple([node.id if node.__class__ is ast.Name else node.attr for node in nodes_of(fn, ast.Name, ast.Attribute)])  # type: ignore[union-attr]
 
 
 def _signature(fn: _FuncDef) -> tuple:
@@ -70,13 +76,13 @@ def _findings_in(tree: ast.Module, rel: str, min_dump_chars: int) -> list:
         tests = [node for node in body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test")]
         if len(tests) < 2:
             continue  # a twin needs another test in the same scope
-        shapes = [_shape(node) for node in tests]
-        count: dict = {}
-        for shape in shapes:
-            count[shape] = count.get(shape, 0) + 1
+        kinds = [_shape(node) for node in tests]
+        alike = Counter(kinds)
+        shapes = [(kind, _names(node) if alike[kind] > 1 else ()) for node, kind in zip(tests, kinds)]
+        count = Counter(shapes)
         for node, shape in zip(tests, shapes):
             if count[shape] < 2:
-                continue  # no other test has this kind, decorator count and statement types, so none can have its dump
+                continue  # no other test has this kind, decorator count, statement types and names, so none can have its dump
             dump = _body_dump(node)
             if len(dump) < min_dump_chars:
                 continue

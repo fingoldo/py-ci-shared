@@ -58,6 +58,8 @@ class PandasFrameCopyWarning(UserWarning):
 DEFAULT_RECORD_NAMES = ("rows", "records")
 _LIST_BUILDERS = frozenset({"list", "tuple", "sorted", "reversed"})
 _MOST_NAMES = 50
+_ASSIGNING = frozenset(ASSIGNMENTS)
+_BINDING = frozenset((ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.alias, ast.ExceptHandler))
 _READING_METHODS = frozenset({"keys", "values", "items", "get", "copy"})
 
 
@@ -74,12 +76,12 @@ class _Names:
         table = self._tables.get(id(scope))
         if table is None:
             table = self._tables[id(scope)] = {}
-            pairs = [pair for node in scope.nodes if isinstance(node, ASSIGNMENTS) for pair in assigned_names(node)]
-            sums = [node.target for node in scope.nodes if isinstance(node, ast.AugAssign) and isinstance(node.op, ast.Add)]
+            pairs = [pair for node in scope.nodes if node.__class__ in _ASSIGNING for pair in assigned_names(node)]
+            sums = [node.target for node in scope.nodes if node.__class__ is ast.AugAssign and isinstance(node.op, ast.Add)]  # type: ignore[attr-defined]
             grown = [target.id for target in sums if isinstance(target, ast.Name)]
-            others = Counter(node.id for node in scope.nodes if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load))
+            others = Counter([node.id for node in scope.nodes if node.__class__ is ast.Name and node.ctx.__class__ is not ast.Load])  # type: ignore[attr-defined]
             others.subtract([name for name, _ in pairs] + grown)  # ``rows += more`` leaves a list a list
-            others.update(_bound_otherwise(scope))
+            others.update(list(_bound_otherwise(scope)))
             for name, value in pairs:
                 table.setdefault(name, []).append(value)
             for name in others:
@@ -112,6 +114,8 @@ def _bound_otherwise(scope: Scope) -> Iterator[str]:
         if scope.node.args.kwarg is not None:
             yield scope.node.args.kwarg.arg
     for node in scope.nodes:
+        if node.__class__ not in _BINDING:
+            continue
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             yield node.name
         elif isinstance(node, ast.alias):
@@ -264,6 +268,10 @@ def _find_check(
     record_names: "Collection[str]" = DEFAULT_RECORD_NAMES,
 ) -> FileCheck:
     def per_file(parsed: ParsedFile) -> "Iterable[Finding]":
+        if "DataFrame" not in parsed.words:
+            return ()
+        if "DataFrame" not in parsed.words:
+            return []
         return _findings_in(parsed.tree, parsed.rel, ImportAliases.from_tree(parsed.tree), parsed.lines, record_names)
 
     return findings_check(root, per_file, min_files=min_files, allow_unparsed=allow_unparsed, use_git=use_git)

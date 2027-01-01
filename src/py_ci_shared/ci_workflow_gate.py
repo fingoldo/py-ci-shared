@@ -44,6 +44,7 @@ from typing import Any, Optional, Union
 
 from .ci_workflow_paths import strip_yaml_comment
 from ._core import read_source
+from ._core.documents import yaml_of
 
 __all__ = ["assert_ci_jobs_agree", "assert_continue_on_error_is_reviewed", "find_ci_job_disagreements", "find_continue_on_error_steps"]
 
@@ -262,13 +263,12 @@ def _needs_findings(name: str, jobs: "dict[str, Any]", advisory: "set[str]") -> 
 def find_ci_job_disagreements(root: Union[str, Path], *, advisory_jobs: Iterable[str] = ()) -> list[str]:
     """What the jobs of ``root/.github/workflows`` disagree on: a preparation step or variable that one whole-suite job has and another lacks, an
     install or download whose failure is masked, a shallow fetch after a full checkout, and a required check that does not see every job."""
-    import yaml
 
     advisory = set(advisory_jobs)
     out: list[str] = []
     suites: list[tuple[str, set[str]]] = []
     for path in sorted((Path(root) / ".github" / "workflows").glob("*.y*ml")):
-        data = yaml.safe_load(read_source(path))
+        data = yaml_of(read_source(path))
         jobs = {n: j for n, j in ((data or {}).get("jobs") or {}).items() if isinstance(j, dict)}
         for name, job in jobs.items():
             run, where = _run_text(job), f"{path.name}::{name}"

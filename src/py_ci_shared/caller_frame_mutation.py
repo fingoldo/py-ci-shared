@@ -36,6 +36,7 @@ Usage in a consumer's meta test::
 from __future__ import annotations
 
 import ast
+import functools
 import warnings
 from collections.abc import Collection, Iterable, Mapping
 from fnmatch import fnmatchcase
@@ -43,10 +44,10 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ._core import Baseline, Finding
-from ._core import walk as shared_walk
 from ._core.markers import has_marker
 from ._core.perfile import FileCheck, checked_per_file, run_check, under_check
-from ._core.shared_helpers import stored_targets
+from ._core.node_index import nodes_of
+from ._core.shared_helpers import ASSIGNMENTS, stored_targets
 
 __all__ = [
     "DEFAULT_DOCSTRING_PHRASES",
@@ -97,6 +98,10 @@ def _stored_subscript_base(target: ast.AST) -> Optional[str]:
     return base.id if isinstance(base, ast.Name) else None
 
 
+#: The nodes that :func:`_mutations` finds something in.
+_CHANGING = (ast.Delete, ast.AugAssign, *ASSIGNMENTS, ast.Call)
+
+
 def _mutations(node: ast.AST) -> list[tuple[str, int, str]]:
     """``(parameter, line, shape)`` for each mutation the single node performs."""
     out: list[tuple[str, int, str]] = []
@@ -131,7 +136,7 @@ def _inplace_mutation(node: ast.Call, line: int) -> list[tuple[str, int, str]]:
 
 
 def _rebound(func: Union[ast.FunctionDef, ast.AsyncFunctionDef], name: str) -> bool:
-    return any(isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Store) for n in shared_walk(func))
+    return any(n.id == name and isinstance(n.ctx, ast.Store) for n in nodes_of(func, ast.Name))
 
 
 def _exempt(func: Union[ast.FunctionDef, ast.AsyncFunctionDef], name_parts: Collection[str], phrases: Collection[str]) -> bool:
@@ -140,6 +145,12 @@ def _exempt(func: Union[ast.FunctionDef, ast.AsyncFunctionDef], name_parts: Coll
         return True
     doc = (ast.get_docstring(func) or "").lower()
     return any(phrase in doc for phrase in phrases)
+
+
+@functools.lru_cache(maxsize=65_536)
+def _names_a_frame(param: str, patterns: "tuple[str, ...]") -> bool:
+    """Does *param* match one of *patterns*? A repository uses few names for its parameters."""
+    return any(fnmatchcase(param, pattern) for pattern in patterns)
 
 
 def _findings_in(
@@ -153,14 +164,18 @@ def _findings_in(
 ) -> list[Finding]:
     out: list[Finding] = []
     seen: set[tuple[int, str]] = set()
-    for func in (n for n in shared_walk(tree) if isinstance(n, _FUNCTIONS)):
+    patterns = tuple(frame_params)
+    takes_a_frame = [func for func in nodes_of(tree, *_FUNCTIONS) if any(_names_a_frame(p, patterns) for p in _params(func))]
+    asked = [node for node in nodes_of(tree, *_CHANGING) if not isinstance(node, ast.Call) or node.keywords] if takes_a_frame else []
+    changing = {id(node): found for node in asked if (found := _mutations(node))}
+    for func in takes_a_frame if changing else ():
         if f"{rel}::{func.name}" in allowed or _exempt(func, name_parts, phrases):
             continue
-        mine = {p for p in _params(func) if any(fnmatchcase(p, pat) for pat in frame_params) and not _rebound(func, p)}
+        mine = {p for p in _params(func) if _names_a_frame(p, patterns) and not _rebound(func, p)}
         if not mine:
             continue
-        for node in shared_walk(func):
-            for param, line, shape in _mutations(node):
+        for node in nodes_of(func, *_CHANGING):
+            for param, line, shape in changing.get(id(node), ()):
                 if param not in mine or (line, param) in seen:
                     continue
                 seen.add((line, param))

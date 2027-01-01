@@ -35,11 +35,11 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Optional, Union
 
-from ._core import Finding, ImportAliases, child_nodes, nodes_of, walk
+from ._core import Finding, ImportAliases, ParsedFile, child_nodes, nodes_of, walk
 from ._core.gate_contract import check_scan
 from ._core.markers import marker_hint, marker_reason, own_lines
 from ._core.shared_helpers import assigned, assigned_names, constant_of, is_test_path
-from ._gate_report import scan_tree, skip_set
+from ._gate_report import collect_findings
 from ._core.vocabulary import COLLECTION_ADDERS
 
 __all__ = ["MARKER", "RULE", "assert_thread_lifecycle", "find_thread_lifecycle"]
@@ -105,7 +105,7 @@ def _loop_variables(node: ast.AST, key: tuple[str, ...]) -> Iterator[ast.Name]:
     loops = [(node.target, node.iter)] if isinstance(node, (ast.For, ast.AsyncFor)) else [(g.target, g.iter) for g in getattr(node, "generators", ())]
     for target, source in loops:
         if _key(_container(source)) == key:
-            yield from (n for n in walk(target) if isinstance(n, ast.Name))
+            yield from (n for n in nodes_of(target, ast.Name))
 
 
 def _ends_it(node: ast.AST, key: tuple[str, ...], ends: frozenset[str]) -> bool:
@@ -147,7 +147,7 @@ def _owners(call: ast.Call, parents: dict[ast.AST, ast.AST], scope: ast.AST) -> 
     """The names and attributes the thread object is stored in, also when a local name hands it on (``t = Thread(...); ts.append(t)``)."""
     direct = _receivers(call, parents)
     local = {owner.id for owner in direct if isinstance(owner, ast.Name)}
-    uses = [node for node in walk(scope) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in local]
+    uses = [node for node in nodes_of(scope, ast.Name) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in local]
     return [*direct, *(owner for use in uses for owner in _receivers(use, parents))]
 
 
@@ -192,7 +192,7 @@ def _is_daemon_class(cls: ast.ClassDef) -> bool:
     """The class makes its own objects daemons, or takes the flag from its caller (then this module does not tell)."""
     if any(name == "daemon" and _is_true(value) for stmt in cls.body for name, value in assigned_names(stmt)):
         return True
-    for node in walk(cls):
+    for node in nodes_of(cls, ast.Call):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "__init__":
             if any(kw.arg == "daemon" and not (isinstance(kw.value, ast.Constant) and kw.value.value in (False, None)) for kw in node.keywords):
                 return True
@@ -227,6 +227,29 @@ def _constructed(tree: ast.Module, aliases: ImportAliases) -> Iterator[tuple[ast
             yield call, shown, ends
 
 
+def _file_findings(parsed: ParsedFile) -> list[Finding]:
+    made = list(_constructed(parsed.tree, ImportAliases.from_tree(parsed.tree)))
+    parents = _parents(parsed.tree) if made else {}
+    test_file = is_test_path(parsed.rel)
+    out: list[Finding] = []
+    for call, shown, ends in made:
+        if _accepted(call, ends, parsed.tree, parents, test_file):
+            continue
+        reason = marker_reason(parsed.lines, MARKER, *own_lines(call))
+        if reason:
+            continue
+        ended = "never cancelled, joined" if "cancel" in ends else "never joined"
+        out.append(
+            Finding(
+                parsed.rel,
+                call.lineno,
+                RULE,
+                f"non-daemon `{shown}` is {ended}, daemonised, or owned by a context manager; it keeps the interpreter alive at exit{marker_hint(MARKER, reason)}",
+            )
+        )
+    return out
+
+
 def find_thread_lifecycle(
     root: Union[str, Path],
     *,
@@ -237,29 +260,9 @@ def find_thread_lifecycle(
     use_git: Optional[bool] = None,
 ) -> list[Finding]:
     """Every thread made under *root* with no daemon flag, join, or context-manager owner, sorted by path and line."""
-    scan = scan_tree(root, skip=skip_set(skip_dir_names, include_tests=include_tests), use_git=use_git)
+    found, scan = collect_findings(root, skip_dir_names=skip_dir_names, include_tests=include_tests, use_git=use_git, file_findings=_file_findings)
     check_scan(scan, min_files=min_files, allow_unparsed=allow_unparsed)
-    out: list[Finding] = []
-    for parsed in scan:
-        made = list(_constructed(parsed.tree, ImportAliases.from_tree(parsed.tree)))
-        parents = _parents(parsed.tree) if made else {}
-        test_file = is_test_path(parsed.rel)
-        for call, shown, ends in made:
-            if _accepted(call, ends, parsed.tree, parents, test_file):
-                continue
-            reason = marker_reason(parsed.lines, MARKER, *own_lines(call))
-            if reason:
-                continue
-            ended = "never cancelled, joined" if "cancel" in ends else "never joined"
-            out.append(
-                Finding(
-                    parsed.rel,
-                    call.lineno,
-                    RULE,
-                    f"non-daemon `{shown}` is {ended}, daemonised, or owned by a context manager; it keeps the interpreter alive at exit{marker_hint(MARKER, reason)}",
-                )
-            )
-    return sorted(out, key=lambda f: (f.path, f.line))
+    return found
 
 
 def assert_thread_lifecycle(

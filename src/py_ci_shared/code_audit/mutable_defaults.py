@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from .._core.node_index import nodes_of
 from .._core.ast_try import TRY_NODES
 from .._core.aliases import ImportAliases
 from .._core.shared_helpers import ASSIGNMENTS, assigned, stored_targets, target_parts, union_members
@@ -12,11 +13,11 @@ from collections import Counter
 from collections.abc import Iterator
 
 from ._base import (
-    walk_tree,
+    _rel,
     Finding,
     _DEFAULT_EXCLUDE_DIRS,
     _arg_names,
-    _iter_py_files,
+    each_py_file,
     _line_text,
     _read_src_lines,
     _safe_parse,
@@ -247,13 +248,13 @@ def _branch_paths(func: ast.AST) -> "dict[int, _BranchPath]":
     mutually exclusive by construction.
     """
     paths: dict[int, _BranchPath] = {}
-    bound = Counter(node.id for node in walk_nodes(func) if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load))
-    bound.update(node.arg for node in walk_nodes(func) if isinstance(node, ast.arg))
+    bound = Counter(node.id for node in nodes_of(func, ast.Name) if not isinstance(node.ctx, ast.Load))
+    bound.update(node.arg for node in nodes_of(func, ast.arg))
     in_loops = {
         part.id
-        for loop in walk_nodes(func)
+        for loop in nodes_of(func, ast.For, ast.AsyncFor, ast.While)
         if isinstance(loop, (ast.For, ast.AsyncFor, ast.While))
-        for part in walk_nodes(loop)
+        for part in nodes_of(loop, ast.Name)
         if isinstance(part, ast.Name) and not isinstance(part.ctx, ast.Load)
     }
     bound.update(in_loops)  # one binding in a loop is a new one on every pass
@@ -304,7 +305,7 @@ def _augassign_target_is_a_scalar_counter(func: ast.AST, local_name: str, node: 
     """
     if not (isinstance(node.value, ast.Constant) and isinstance(node.value.value, (int, float)) and not isinstance(node.value.value, bool)):
         return False
-    for other in walk_nodes(func):
+    for other in nodes_of(func, ast.Subscript, ast.While, ast.If, ast.Call):
         if isinstance(other, ast.Subscript):
             index = _subscript_index(other)  # 3.8 wraps the index in ast.Index; `.slice` alone never matched a Name there
             if isinstance(index, ast.Name) and index.id == local_name:
@@ -388,6 +389,12 @@ def _find_param_aliasing_mutation(func: ast.FunctionDef | ast.AsyncFunctionDef, 
     parameter) during the first real run of this scanner.
     """
     param_names = {name for name in _arg_names(func) if not _looks_like_a_shared_output_buffer(name)}
+    if not any(
+        isinstance(target, ast.Name) and isinstance(value, ast.Name) and value.id in param_names
+        for node in nodes_of(func, *ASSIGNMENTS)
+        for target, value in assigned(node)
+    ):
+        return []  # no local is another name of a parameter: the branches of the function need not be mapped
     param_annotations = _param_annotations(func)
     paths = _branch_paths(func)
     aliases: dict[str, str] = {}  # local_name -> param_name
@@ -429,15 +436,14 @@ def scan_parameter_aliasing_mutation(
     Severity: P0 (silent cross-call state corruption, same class as a mutable-default leak).
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
-        for node in walk_tree(tree):
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
+        rel = _rel(py, root)
+        for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
             for param_name, local_name, lineno in _find_param_aliasing_mutation(node, ImportAliases.from_tree(tree)):
                 findings.append(
                     Finding(
@@ -453,6 +459,8 @@ def scan_parameter_aliasing_mutation(
                         ),
                     )
                 )
+
+    each_py_file(root, exclude_dirs, visit)
     return findings
 
 
@@ -467,15 +475,14 @@ def scan_mutable_defaults(
     observable bug today but reader trap and future-bug bait).
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
-        for node in walk_tree(tree):
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-                continue
+        rel = _rel(py, root)
+        for node in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda):
             fname = node.name if not isinstance(node, ast.Lambda) else "lambda"
             args = node.args
             # Pair every positional default with its corresponding name.
@@ -505,4 +512,6 @@ def scan_mutable_defaults(
                         detail=detail,
                     )
                 )
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

@@ -461,12 +461,13 @@ def test_an_empty_module_listed_with_a_line_is_not_a_stale_report():
     import ast
     from types import SimpleNamespace
 
-    from py_ci_shared.unexecuted_function_bodies import _check_matches_source
+    from py_ci_shared.unexecuted_function_bodies import _check_matches_source, _source_of
 
     report = SimpleNamespace(path="coverage.json")
-    empty = SimpleNamespace(tree=ast.parse(""), rel="p/__init__.py")
+    empty = _source_of(SimpleNamespace(tree=ast.parse(""), source="", path=Path("p/__init__.py"), rel="p/__init__.py"), frozenset(), frozenset())  # type: ignore[arg-type]
     _check_matches_source({"executed_lines": [1], "missing_lines": []}, empty, report)  # type: ignore[arg-type]
-    code = SimpleNamespace(tree=ast.parse("x = 1\n\n\ny = 2\n"), rel="p/m.py")
+    text = "x = 1\n\n\ny = 2\n"
+    code = _source_of(SimpleNamespace(tree=ast.parse(text), source=text, path=Path("p/m.py"), rel="p/m.py"), frozenset(), frozenset())  # type: ignore[arg-type]
     with pytest.raises(CoverageReportError):
         _check_matches_source({"executed_lines": [2], "missing_lines": []}, code, report)  # type: ignore[arg-type]
 

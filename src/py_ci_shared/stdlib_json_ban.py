@@ -29,8 +29,8 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any, Optional, Union
 
+from ._core.node_index import nodes_of
 from ._core import Finding, ImportAliases, ParsedFile, ScanResult
-from ._core.node_index import walk as _fast_walk
 from ._core.markers import has_marker
 from ._core.source import spelled_out
 from ._gate_report import report, skip_set, tree_check
@@ -51,7 +51,7 @@ def _is_json(module: Optional[str]) -> bool:
 def _imports(tree: ast.Module) -> list[tuple[int, str]]:
     aliases = ImportAliases.from_tree(tree, scoped=True)
     out: list[tuple[int, str]] = []
-    for node in _fast_walk(tree):
+    for node in nodes_of(tree, ast.Import, ast.ImportFrom, ast.Call):
         if isinstance(node, ast.Import):
             out += [(node.lineno, f"import {a.name}" + (f" as {a.asname}" if a.asname else "")) for a in node.names if _is_json(a.name)]
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and _is_json(node.module):
@@ -63,7 +63,7 @@ def _imports(tree: ast.Module) -> list[tuple[int, str]]:
     return sorted(out)
 
 
-def _allowed(rel: str, allow: Mapping[str, str]) -> Optional[str]:
+def _allowed(rel: str, allow: Iterable[str]) -> Optional[str]:
     return next((pattern for pattern in allow if rel == pattern or fnmatch.fnmatchcase(rel, pattern)), None)
 
 
@@ -80,10 +80,11 @@ def _collect_check(
     """The check whose ``finish`` returns ``(findings, scan, problems of the allow list)``."""
     findings: list[Finding] = []
     used: set[str] = set()
+    patterns = tuple(allow)  # an empty mapping would look like one more thing that the visits collect in
 
     def visit(parsed: ParsedFile) -> None:
         hits = _file_hits(parsed)
-        pattern = _allowed(parsed.rel, allow)
+        pattern = _allowed(parsed.rel, patterns)
         if pattern is not None and hits:
             used.add(pattern)
             return

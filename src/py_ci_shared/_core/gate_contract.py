@@ -24,11 +24,43 @@ __all__ = ["CORPUS_FUNCTIONS", "UNPARSED_PARAM", "check_scan", "contract_gaps", 
 
 UNPARSED_PARAM = "allow_unparsed"
 #: A module that calls one of these enumerates a corpus, so its entries owe the contract.
-CORPUS_FUNCTIONS = frozenset({"scan_python", "scan_tree", "iter_files", "read_text_corpus", "_iter_py_files"})
+CORPUS_FUNCTIONS = frozenset(
+    {
+        "FileCheck",
+        "_iter_py_files",
+        "collect_check",
+        "collect_findings",
+        "collected_over",
+        "facts_of_files",
+        "facts_of_texts",
+        "findings_over",
+        "findings_under",
+        "iter_files",
+        "listed_check",
+        "scan_python",
+        "text_facts",
+        "text_facts_scan",
+        "tree_check",
+        "visit_files",
+    }
+)
 #: Entries that enumerate a corpus but never parse a Python source file, or that report one that cannot be parsed as a finding, so ``allow_unparsed``
 #: would be a parameter nothing reads. Keyed ``module.function``; each reason says what the entry reads instead. ``tests/test_gate_entry_contract.py``
 #: fails when a key names nothing, so the list cannot rot.
 NEVER_PARSES: dict[str, str] = {
+    "loc_budget.assert_no_new_oversized_file": "counts the lines of a file; nothing is parsed",
+    "script_portability.assert_script_portability": "reads scripts as text; one that cannot be read is a finding of its own",
+    "phantom_markdown_links.assert_no_phantom_markdown_links": "reads Markdown as text; a document that cannot be read is a finding of its own",
+    "audit_disposition_parity.assert_dispositions_name_real_artefacts": "reads audit reports as text; one that cannot be read is a problem of its own",
+    "ci_install_covers_entry_imports.assert_entry_imports_without_extras": "starts the entries it is given; reads no source",
+    "gate_population_canary.assert_canary_is_matched": "imports the one gate it is given",
+    "gate_population_canary.assert_every_gate_declares_its_population": "a gate that cannot be parsed is reported like one without a population",
+    "gate_population_canary.assert_population_is_not_empty": "imports the one gate it is given",
+    "guard_without_fixture.assert_every_guard_named_by_a_test": "reads guards and tests as text; one that cannot be read is a finding, which the baseline can hold",
+    "llm_output_caps.assert_each_known_cap_states_its_reason": "takes the known caps from the caller",
+    "llm_output_caps.assert_known_caps_only_shrink": "takes the caps that were found and the known ones from the caller",
+    "llm_output_caps.assert_no_new_output_caps": "takes the caps that were found and the known ones from the caller",
+    "skip_as_pass.assert_no_new_skip_as_pass": "reads guards as text; one that cannot be read is a finding, which the baseline can hold",
     "audit_wave_filenames.assert_no_new_audit_wave_filenames": "judges file names only; nothing is parsed",
     "code_audit_meta.assert_no_new_code_audit_findings": "an unparsable file is a finding of its own, which the baseline can hold",
     "banned_names_exist.assert_banned_names_exist": "compares a list of names with a text it is handed",
@@ -43,6 +75,7 @@ NEVER_PARSES: dict[str, str] = {
     "flutter_project_files.assert_flutter_project_files": "judges file names and import lines; nothing is parsed",
     "pickle_state_completeness.assert_pickle_round_trips": "runtime pickle round trip; no source is parsed",
     "required_variables_are_called_required.assert_required_variables_are_called_required": "reads Dockerfiles, shell and documents as text",
+    "package_doctests.assert_package_doctests_pass": "looks for a prompt in the bytes; a module that will not import is reported, and tolerate_unimportable excuses it",
     "repo_hygiene.assert_repo_hygiene": "checks file names, bytes and BOMs; no parse step",
     "timezone_honest.assert_timezone_honest": "text scan of call sites; no parse step, so no file can be unparsed",
 }
@@ -50,6 +83,13 @@ NEVER_PARSES: dict[str, str] = {
 
 #: Entries whose input is handed in ready-made, so there is no corpus to floor: the floor would count nothing.
 NO_CORPUS: dict[str, str] = {
+    "audit_disposition_parity.assert_dispositions_name_real_artefacts": "fails when the folder has no report, and when no line in them is a disposition",
+    "ci_install_covers_entry_imports.assert_entry_imports_without_extras": "takes the entries from the caller, and fails without one",
+    "gate_population_canary.assert_canary_is_matched": "takes one gate from the caller",
+    "gate_population_canary.assert_population_is_not_empty": "takes one gate from the caller, and is itself the floor of that gate",
+    "llm_output_caps.assert_each_known_cap_states_its_reason": "takes the known caps from the caller",
+    "llm_output_caps.assert_known_caps_only_shrink": "takes the caps that were found and the known ones from the caller",
+    "llm_output_caps.assert_no_new_output_caps": "takes the caps that were found and the known ones from the caller",
     "banned_names_exist.assert_banned_names_exist": "takes the names and the source from the caller, and fails when either is empty",
     "flutter_gates_adopted.assert_flutter_gates_are_run_or_declined": "its corpus is the registry of this package; it fails without a pubspec.yaml",
     "docs_inventory_parity.assert_no_inventory_drift": "takes a precomputed problem list; enumerates no corpus of its own",

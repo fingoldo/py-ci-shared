@@ -64,6 +64,8 @@ DRIVERS = frozenset(
 )
 _CONNECTING_CALLS = frozenset({"connect", "create_pool"})
 _ENGINES = frozenset({"create_engine", "create_async_engine"})
+#: The calls of which a function that opens a real database has one.
+OPENERS = _CONNECTING_CALLS | _ENGINES
 #: What runs before each test of a class.
 _SET_UPS = frozenset({"setUp", "asyncSetUp", "setUpClass", "setup_method", "setup_class"})
 
@@ -585,7 +587,7 @@ def opens_a_database(call: ast.Call, aliases: ImportAliases) -> bool:
 
 
 def _calls(node: ast.AST) -> "Iterator[ast.Call]":
-    return (inner for inner in walk(node) if isinstance(inner, ast.Call))
+    return (inner for inner in nodes_of(node, ast.Call))
 
 
 def _asks_for(function: _Function) -> "set[str]":
@@ -664,7 +666,7 @@ class SuiteFile:
         keeps = any(
             isinstance(node, ast.Assign) and isinstance(node.value, ast.Attribute) and node.value.attr in _CONNECTING_CALLS for node in walk(root)
         ) and root is not self.tree
-        for node in walk(root):
+        for node in nodes_of(root, ast.Attribute, ast.Call):
             if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):  # sqlite3.connect = fake
                 found.add(self.aliases.qualified_name(node) or "")
             elif isinstance(node, ast.Call):
@@ -677,9 +679,9 @@ class SuiteFile:
 
     def _replaced_modules(self, root: ast.AST) -> "set[str]":
         """The drivers that a statement about ``sys.modules`` names: ``monkeypatch.setitem(sys.modules, "psycopg2", fake)``."""
-        about = [node for node in walk(root) if isinstance(node, ast.Attribute) and self.aliases.qualified_name(node) == "sys.modules"]
+        about = [node for node in nodes_of(root, ast.Attribute) if isinstance(node, ast.Attribute) and self.aliases.qualified_name(node) == "sys.modules"]
         around = [parent for node in about for parent in (parent_of(self.tree, node),) if parent is not None]
-        strings = {inner.value for node in around for inner in walk(node) if isinstance(inner, ast.Constant) and isinstance(inner.value, str)}
+        strings = {inner.value for node in around for inner in nodes_of(node, ast.Constant) if isinstance(inner, ast.Constant) and isinstance(inner.value, str)}
         return strings & DRIVERS
 
     def replaces_the_driver(self, module_names: Collection[str], roots: "Optional[Iterable[ast.AST]]" = None) -> bool:

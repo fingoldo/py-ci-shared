@@ -38,6 +38,7 @@ from typing import Optional
 
 from ._core.console import capped
 from ._core import dump_json, load_json, read_source, write_ratchet
+from ._core.documents import yaml_of
 
 __all__ = [
     "assert_ignore_list_only_shrinks",
@@ -58,18 +59,16 @@ def _split_codes(value: str) -> list[str]:
 
 def workflow_input_codes(workflow: Path, *, job: str, key: str = "ignore") -> list[str]:
     """The comma-separated codes a reusable-workflow job passes as ``with: <key>``."""
-    import yaml
 
-    data = yaml.safe_load(read_source(workflow)) or {}
+    data = yaml_of(read_source(workflow)) or {}
     value = (((data.get("jobs") or {}).get(job) or {}).get("with") or {}).get(key, "")
     return _split_codes(str(value))
 
 
 def precommit_arg_codes(precommit: Path, *, hook: str, flag: str = "--ignore") -> list[str]:
     """The codes a pre-commit hook (matched by ``id`` or ``alias``) passes after *flag*."""
-    import yaml
 
-    data = yaml.safe_load(read_source(precommit)) or {}
+    data = yaml_of(read_source(precommit)) or {}
     hooks = [h for repo in data.get("repos", []) or [] for h in repo.get("hooks", []) or [] if hook in (h.get("id"), h.get("alias"))]
     if len(hooks) != 1:
         raise LookupError(f"{precommit.name}: {len(hooks)} hooks named {hook!r}, expected exactly one")

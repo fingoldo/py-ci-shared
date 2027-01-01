@@ -25,6 +25,8 @@ pytest was started from (the file ``py-ci-shared run`` reads) is a different fil
 with a usage error naming both, so the plugin and the CLI never run different gate sets in silence. ``--py-ci-gates=on``
 with no table found is a usage error too.
 
+The gates that a repository writes itself keep the rules of this package without being asked: see :mod:`py_ci_shared._own_gates`. That needs no table.
+
 Every gate is timed. Past its ``budget_s`` (registry default, or ``budget_s`` in its table) the item warns, or fails
 when the table sets ``budget = "fail"``.
 """
@@ -34,13 +36,15 @@ from __future__ import annotations
 import logging
 import os
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, cast
 
 import pytest  # optional-import-ok: a pytest plugin or test helper, loaded only under pytest; the distribution lives in the dev extra
 
 from ._core.config import PLUGIN_KEYS, ConfigError, GateRun, RepoConfig, find_repo_root, load_config
+from ._core.lockstep import rules_hold
 from ._core.refresh import ENV_VAR, GENERIC_OPTION, GROW_ENV_VAR, GROW_OPTION, register_refresh_options
 from ._core.runner import ERROR, FAILED, REFRESHED_STATUS, SKIPPED, budget_verdict, run_gate
+from ._own_gates import OWN_LIMITS, OwnGates
 from ._pytest_workers import plan_workers
 from .randomly_seed_guard import bound_randomly_reseeders
 
@@ -49,6 +53,7 @@ __all__ = ["GateFile", "GateFindingsError", "GateItem", "LEAK_GUARD_PLUGIN", "py
 logger = logging.getLogger(__name__)
 
 _CONFIG_KEY = pytest.StashKey[Optional[RepoConfig]]()
+_OWN_GATES_KEY = pytest.StashKey[OwnGates]()
 LEAK_GUARD_PLUGIN = "py_ci_shared.resource_leak_guard"
 
 
@@ -96,6 +101,11 @@ def _export_grow(config: Any) -> None:
 def pytest_configure(config: Any) -> None:
     """Register the marker, export the refresh tokens, locate ``[tool.py_ci_shared]`` and load the sibling plugins its config enables."""
     config.addinivalue_line("markers", "py_ci_shared: a gate item generated from [tool.py_ci_shared]")
+    for name, what in OWN_LIMITS.items():
+        config.addinivalue_line("markers", f"{name}: {what} (py_ci_shared.meta_memory_budget)")
+    own = config.stash[_OWN_GATES_KEY] = OwnGates(Path(str(config.rootpath)))
+    config.add_cleanup(own.close)
+    rules_hold()
     bound_randomly_reseeders(config)  # pytest-randomly hands thinc an out-of-range seed; see randomly_seed_guard
     _export_grow(config)
     tokens = _refresh_tokens(config)
@@ -279,9 +289,34 @@ def pytest_cmdline_main(config: Any) -> None:
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(session: Any, config: Any, items: list[Any]) -> None:
     """Add one test item per gate enabled in ``[tool.py_ci_shared]`` when the plugin is switched on for this run."""
+    rules = config.stash[_OWN_GATES_KEY].item(session, items)
+    if rules is not None:
+        items.append(rules)
     repo_config = config.stash.get(_CONFIG_KEY, None)
     if not _wanted(config, repo_config):
         return
     assert repo_config is not None
     parent = GateFile.from_parent(session, path=repo_config.repo_root / "pyproject.toml")
     items.extend(parent.collect())
+
+
+def _verdict(budget: Any) -> Optional[str]:
+    """What a budget that is around a test says at its end."""
+    try:
+        next(budget)
+    except StopIteration as ended:
+        return cast("Optional[str]", ended.value)
+    return None
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_call(item: Any) -> Any:
+    """Hold a test of one of the repository's own gates to the budgets that its ``conftest.py`` does not set."""
+    own = item.config.stash[_OWN_GATES_KEY]
+    running = list(own.budgets(item)) if own.holds(item) else []
+    for budget in running:
+        next(budget)
+    outcome = yield
+    messages = [message for message in map(_verdict, reversed(running)) if message]
+    if messages and outcome.excinfo is None:
+        outcome.force_exception(pytest.fail.Exception("\n".join(messages), pytrace=False))

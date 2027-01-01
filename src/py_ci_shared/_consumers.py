@@ -27,8 +27,8 @@ from typing import Callable, Optional
 
 from ._core import CoreError, read_source
 from ._core.git import GitError, git_text, run_git
-from ._toml_compat import tomllib
 from ._core.shared_helpers import toml_quoted as _toml_str
+from ._core.documents import toml_of
 
 logger = logging.getLogger(__name__)
 
@@ -69,7 +69,7 @@ class CheckoutResult:
 
 def load_consumers(path: Path) -> list[Consumer]:
     """The ``[[consumer]]`` tables of *path*; a table without ``name``, ``repo`` or ``branch`` raises ``CoreError``."""
-    data = tomllib.loads(read_source(Path(path)))
+    data = toml_of(read_source(Path(path)))
     out: list[Consumer] = []
     for i, table in enumerate(data.get("consumer", []) or []):
         missing = [k for k in ("name", "repo", "branch") if not table.get(k)]
@@ -190,7 +190,7 @@ def write_repos_file(path: Path, cloned: Sequence[tuple[Consumer, Path]], skippe
 
 def not_checked_markdown(repos_file: Path) -> str:
     """A markdown table of the consumers a checkout skipped, or an empty string when it skipped none."""
-    skipped = tomllib.loads(repos_file.read_text(encoding="utf-8")).get("skipped", [])
+    skipped = toml_of(repos_file.read_text(encoding="utf-8")).get("skipped", [])
     if not skipped:
         return ""
     rows = "\n".join(f"| {entry['name']} | {entry['repo']} | private, {TOKEN_ENV} not set |" for entry in skipped)

@@ -6,8 +6,9 @@ import ast
 from pathlib import Path
 from typing import Optional
 
+from .._core.node_index import nodes_of
 from .._core.shared_helpers import assigned, target_parts
-from ._base import walk_tree, Finding, _DEFAULT_EXCLUDE_DIRS, _iter_py_files, _line_text, _read_src_lines, _safe_parse, walk_nodes
+from ._base import _rel, Finding, _DEFAULT_EXCLUDE_DIRS, each_py_file, _line_text, _read_src_lines, _safe_parse
 
 __all__ = ["scan_mutation_during_iteration"]
 
@@ -187,9 +188,7 @@ def _call_findings(child: ast.Call, node: ast.For | ast.AsyncFor, iter_chain: st
 def _loop_mutation_findings(node: ast.For | ast.AsyncFor, iter_chain: str, rel: str, src_lines: list[str]) -> list[Finding]:
     """Every mutation of ``iter_chain`` inside the body of loop ``node``."""
     findings: list[Finding] = []
-    for child in walk_nodes(node):
-        if child is node:
-            continue
+    for child in nodes_of(node, ast.Delete, ast.Assign, ast.AnnAssign, ast.Call):
         if isinstance(child, ast.Delete):
             findings.extend(_delete_findings(child, node, iter_chain, rel, src_lines))
         if isinstance(child, (ast.Assign, ast.AnnAssign)):
@@ -218,17 +217,18 @@ def scan_mutation_during_iteration(
     pins the discipline for future contributors.
     """
     findings: list[Finding] = []
-    for py in _iter_py_files(root, exclude_dirs):
+
+    def visit(py: Path) -> None:
         tree = _safe_parse(py)
         if tree is None:
-            continue
+            return
         src_lines = _read_src_lines(py)
-        rel = py.relative_to(root).as_posix()
-        for node in walk_tree(tree):
-            if not isinstance(node, (ast.For, ast.AsyncFor)):
-                continue
+        rel = _rel(py, root)
+        for node in nodes_of(tree, ast.For, ast.AsyncFor):
             iter_chain = _iter_target_chain(node.iter)
             if iter_chain is None:
                 continue  # Iterated chain wasn't a live view we can track.
             findings.extend(_loop_mutation_findings(node, iter_chain, rel, src_lines))
+
+    each_py_file(root, exclude_dirs, visit)
     return findings

@@ -17,6 +17,8 @@ last one; a gate that bans a target asks :meth:`ImportAliases.qualified_names`, 
 from __future__ import annotations
 
 import ast
+import functools
+import os
 import weakref
 from collections.abc import Collection, Iterator
 from pathlib import Path
@@ -48,12 +50,17 @@ def package_of(path: Path, src_root: Path, root_package: str) -> str:
 
     ``src_root/a/b.py`` -> ``root_package.a``; ``src_root/a/__init__.py`` -> ``root_package.a``.
     """
+    folder, root = os.path.split(path)[0], os.fspath(src_root)
     try:
-        rel = path.parent.relative_to(src_root)
-    except ValueError:
-        rel = path.resolve().parent.relative_to(src_root.resolve())
-    parts = [p for p in rel.parts if p not in ("", ".")]
-    return ".".join([root_package, *parts]) if root_package else ".".join(parts)
+        return _package_of_folder(folder, root, root_package)
+    except ValueError:  # best-effort: the same answer from real paths, not kept because it depends on the current directory
+        return ".".join(filter(None, (root_package, *Path(folder).resolve().relative_to(Path(root).resolve()).parts)))
+
+
+@functools.lru_cache(maxsize=16_384)
+def _package_of_folder(folder: str, src_root: str, root_package: str) -> str:
+    """:func:`package_of` a module in *folder*: a repository has a few hundred folders and thousands of files."""
+    return ".".join(filter(None, (root_package, *Path(folder).relative_to(src_root).parts)))
 
 
 def module_of(path: Path, src_root: Path, root_package: str) -> str:
@@ -86,6 +93,9 @@ _COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 _CAPTURES = tuple(getattr(ast, name) for name in ("MatchAs", "MatchStar", "MatchMapping") if hasattr(ast, name))
 
 
+_MAY_BIND = frozenset((ast.Assign, ast.NamedExpr, ast.AnnAssign, ast.AugAssign, ast.For, ast.AsyncFor, ast.With, ast.AsyncWith, ast.ExceptHandler, *_CAPTURES))
+
+
 def _runs_in(scope: ast.AST, child: ast.AST, below: Optional[ast.AST]) -> bool:
     """Whether code in *child*, a child of *scope*, runs in the scope that *scope* opens (False when it opens none). *below* is the child of *child* it is
     in."""
@@ -108,6 +118,8 @@ def _scope_params(scope: ast.AST) -> "list[str]":
 
 def _bound_targets(n: ast.AST) -> "list[tuple[ast.AST, Optional[ast.expr]]]":
     """``(target, assigned value or None)`` pairs the node *n* binds (assignment, loop, ``with``, walrus, ``except`` and ``case`` targets)."""
+    if n.__class__ not in _MAY_BIND:
+        return []
     if isinstance(n, (ast.Assign, ast.NamedExpr)):
         return list(assigned(n))
     if isinstance(n, ast.AnnAssign):
@@ -177,6 +189,7 @@ class ImportAliases:
         self._bound: "dict[tuple[int, str], Optional[tuple[str, ...]]]" = {}
         self._chains: "dict[int, Optional[list[ast.AST]]]" = {}  # a chain depends only on the tree: computed once per node, the tree itself left out
         self._from_inside: "Optional[dict[int, dict[tuple[str, ast.AST], None]]]" = None
+        self._answers: "dict[int, tuple[str, ...]]" = {}  # id of a name of the tree -> its targets
 
     @classmethod
     def from_tree(cls, tree: ast.AST, *, package: Optional[str] = None, scoped: bool = False) -> "ImportAliases":
@@ -226,7 +239,7 @@ class ImportAliases:
             return None
         if self._tree_ref is None:
             return self.mapping.get(root.id, root.id) + tail
-        heads = self._resolve_scoped(root)
+        heads = self._resolved(root)
         return heads[-1] + tail if heads else None
 
     def called(self, node: ast.AST) -> Optional[str]:
@@ -268,7 +281,7 @@ class ImportAliases:
         root, tail = _chain(node)
         if root is None:
             return ()
-        heads = self._resolve_scoped(root) if self._tree_ref is not None else self._targets.get(root.id, (root.id,))
+        heads = self._resolved(root) if self._tree_ref is not None else self._targets.get(root.id, (root.id,))
         return tuple([head + tail for head in heads]) if tail else heads
 
     # ---- scope-aware resolution (opt-in, see from_tree(scoped=True)) ------------------------------------------------
@@ -402,8 +415,18 @@ class ImportAliases:
 
     def _alias_of(self, value: ast.expr, own_name: str) -> "tuple[str, ...]":
         """One-hop alias: ``p = pickle`` / ``L = pickle.loads`` resolve to what the right-hand side resolves to."""
-        root, _ = _chain(value)
-        return () if root is None or root.id == own_name else self.qualified_names(value)
+        root, tail = _chain(value)
+        return () if root is None or root.id == own_name else tuple([head + tail for head in self._resolve_scoped(root)])
+
+    def _resolved(self, name: ast.Name) -> "tuple[str, ...]":
+        """:meth:`_resolve_scoped`, remembered: dozens of gates ask about the same callees. Not for a look-up inside another one, which can be half done."""
+        key = id(name)
+        known = self._answers.get(key)
+        if known is None:
+            known = self._resolve_scoped(name)
+            if self._chains.get(key) is not None:  # a node of this tree: the id of any other one can be given out again
+                self._answers[key] = known
+        return known
 
     def _resolve_scoped(self, name: ast.Name) -> "tuple[str, ...]":
         if self._enclosing_scopes(name) is None:
